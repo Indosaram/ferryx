@@ -420,9 +420,10 @@ async function answerConsentCard(ctx, { action = 'approve', label = 'consent', w
   const started = Date.now();
   // The card can only be found inside the app window, and that window's rectangle is only known
   // from the live compositor; a configured rectangle is a fallback for hosts that cannot report it.
-  const area = within ?? await liveWindowRect({ env: isolatedEnv(ctx.config, ctx.config.guiEnv ?? {}) }) ?? ctx.guiWindow;
+  let area = within ?? await liveWindowRect({ env: isolatedEnv(ctx.config, ctx.config.guiEnv ?? {}), pid: ctx.ownedGuis?.at?.(-1) ?? null }) ?? ctx.guiWindow;
   const tesseract = resolveTesseract(ctx.config.tesseract ?? null);
   let last = null;
+  let lastRaiseAt = Date.now();
   for (;;) {
     const shot = await captureFrame(gui, { deadlineMs: 15_000 });
     if (!shot) return { answered: false, reason: 'no screenshot frame', shot: null };
@@ -430,6 +431,10 @@ async function answerConsentCard(ctx, { action = 'approve', label = 'consent', w
     // A card is only usable if its action row is inside the frame: the window may be larger than
     // the captured output, and OCR boxes are frame pixels.
     const card = shot.image ? locateConsentCard(shot.image, { within: area, tolerance: 12 }) : null;
+    if (!card && !within && Date.now() - lastRaiseAt >= 4_000) {
+      lastRaiseAt = Date.now();
+      area = await liveWindowRect({ env: isolatedEnv(ctx.config, ctx.config.guiEnv ?? {}), pid: ctx.ownedGuis?.at?.(-1) ?? null, deadlineMs: 2_000 }) ?? area;
+    }
     if (card) {
       const buttons = card.buttons ?? (shot.image ? measureActionButtons(shot.image, card) : { allow: null, deny: null });
       let target = action === 'deny' ? buttons.deny : buttons.allow;
@@ -456,9 +461,17 @@ async function answerConsentCard(ctx, { action = 'approve', label = 'consent', w
       ctx.ev.writePng(`consent-${label}-before.png`, shot.bytes);
       ctx.ev.transcript({ consentClick: { label, action, point: target, via, card, buttons } });
       await gui.click(target.x, target.y);
-      const after = await captureFrame(gui, { deadlineMs: 10_000 });
+      let after = await captureFrame(gui, { deadlineMs: 10_000 });
+      // On macOS, the first click into an inactive WKWebView window can be consumed by window
+      // activation alone, leaving the same card on screen; click the same button once more when
+      // the card is still present right after.
+      if (process.platform === 'darwin' && after?.image && locateConsentCard(after.image, { within: area, tolerance: 12 })) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        await gui.click(target.x, target.y);
+        after = await captureFrame(gui, { deadlineMs: 10_000 }) ?? after;
+      }
       if (after) ctx.ev.writePng(`consent-${label}-after.png`, after.bytes);
-      return { answered: true, card, buttons, point: target, shot, after, via };
+      return { answered: true, card, buttons, point: target, shot, after, via, windowRect: area };
     }
     if (Date.now() - started >= bound) return { answered: false, reason: `no consent card within ${bound}ms`, shot: last };
     await new Promise((resolve) => setTimeout(resolve, 500));
@@ -1309,7 +1322,7 @@ const SCENARIO_BODIES = {
     const paired = await pendingPair;
     ev.assert('q9:card-located', answered.answered, { expected: 'consent card found in the app window', observed: answered.reason ?? answered.card });
     if (answered.answered) {
-      ev.assert('q9:card-top-of-window', answered.card.top <= (ctx.guiWindow?.top ?? 0) + 220, { expected: 'card near the window top', observed: answered.card });
+      ev.assert('q9:card-top-of-window', answered.card.top <= ((answered.windowRect ?? ctx.guiWindow)?.top ?? 0) + 220, { expected: 'card near the window top', observed: answered.card });
       ev.assert('q9:approve-resolves-pair', paired.code === 0 && paired.json?.type === 'paired', { expected: 'paired', observed: paired.json ?? paired.stderr.slice(0, 240) });
     } else {
       ev.assert('q9:approve-resolves-pair', false, { expected: 'paired', observed: paired.stderr.slice(0, 300) });
