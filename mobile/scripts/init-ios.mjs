@@ -14,7 +14,17 @@ import {
 } from "./ios-patches.mjs";
 
 const mobile = fileURLToPath(new URL("..", import.meta.url));
-const cli = path.join(mobile, "../node_modules/@tauri-apps/cli/tauri.js");
+// Resolve the Tauri CLI without assuming a repo-root node_modules: prefer the package's own
+// install (mobile/node_modules), then fall back to the monorepo root. A mobile-only checkout
+// (the `box` VM uploads mobile/ as the project root) has no parent node_modules at all.
+const cli = [
+  path.join(mobile, "node_modules/@tauri-apps/cli/tauri.js"),
+  path.join(mobile, "../node_modules/@tauri-apps/cli/tauri.js"),
+].find((p) => existsSync(p));
+if (!cli) {
+  console.error("tauri CLI not found; run `bun add -d @tauri-apps/cli` in mobile/");
+  process.exit(1);
+}
 const apple = path.join(mobile, "src-tauri/gen/apple");
 const team = process.env.APPLE_DEVELOPMENT_TEAM || undefined;
 // CarPlay is a managed capability: claiming the entitlement without Apple's grant makes signing
