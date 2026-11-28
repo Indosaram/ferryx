@@ -22,6 +22,15 @@ applyAppearanceSettings(loadAppearanceSettings());
 mockWindows("main");
 mockIPC((command) => {
   if (command === "cmd_browser_download_list" || command === "cmd_browser_list") return [];
+  if (command === "cmd_supervisor_converse") {
+    return {
+      reply: {
+        id: "qa-reply-1",
+        text: "Inspected the page via browser tools and ready for your next step.",
+        createdAt: Date.now(),
+      },
+    };
+  }
   return null;
 });
 

@@ -3568,9 +3568,53 @@ mod transport {
         pairing_record(line.trim().as_bytes(), now_unix_ms)
     }
 
-    fn ssh_rd_bridge_args(
+    const POSIX_RD_BRIDGE_CMD: &str =
+        "for b in ferryx-cli \"$HOME/.local/bin/ferryx-cli\" /usr/local/bin/ferryx-cli /Applications/Ferryx.app/Contents/MacOS/ferryx; do command -v \"$b\" >/dev/null 2>&1 && exec \"$b\" rd-bridge; [ -x \"$b\" ] && exec \"$b\" rd-bridge; done; printf '%s\\n' '{\"error\":{\"code\":\"RD_HOST_OFFLINE\",\"message\":\"Ferryx is not installed on this SSH host\"}}'; exit 127";
+
+    const WINDOWS_RD_BRIDGE_SCRIPT: &str = concat!(
+        "$candidates = @(",
+        "(Join-Path $env:LOCALAPPDATA 'Ferryx\\bin\\ferryx-cli.exe'), ",
+        "(Join-Path $env:USERPROFILE '.local\\bin\\ferryx-cli.exe'), ",
+        "(Join-Path $env:LOCALAPPDATA 'Ferryx\\ferryx.exe'), ",
+        "(Join-Path $env:LOCALAPPDATA 'Microsoft\\WindowsApps\\ferryx.exe'), ",
+        "(Join-Path $env:ProgramFiles 'Ferryx\\ferryx.exe')",
+        "); ",
+        "$bin = $null; ",
+        "foreach ($name in @('ferryx-cli.exe', 'ferryx-cli', 'ferryx.exe', 'ferryx')) { ",
+        "  $cmd = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; ",
+        "  if ($cmd -and $cmd.Source) { $bin = $cmd.Source; break } ",
+        "}; ",
+        "if (-not $bin) { ",
+        "  foreach ($p in $candidates) { if ($p -and (Test-Path -LiteralPath $p)) { $bin = $p; break } } ",
+        "}; ",
+        "if (-not $bin) { ",
+        "  [Console]::Out.WriteLine('{\"error\":{\"code\":\"RD_HOST_OFFLINE\",\"message\":\"Ferryx is not installed on this SSH host\"}}'); ",
+        "  exit 127 ",
+        "}; ",
+        "$psi = New-Object System.Diagnostics.ProcessStartInfo; ",
+        "$psi.FileName = $bin; ",
+        "$psi.Arguments = 'rd-bridge'; ",
+        "$psi.UseShellExecute = $false; ",
+        "$child = [System.Diagnostics.Process]::Start($psi); ",
+        "$child.WaitForExit(); ",
+        "exit $child.ExitCode"
+    );
+
+    pub(crate) fn ssh_rd_bridge_remote_command(
+        env: Option<&crate::ssh::runtime::RemoteEnvironment>,
+    ) -> String {
+        match env {
+            Some(env) if env.platform == crate::ssh::runtime::RemotePlatform::Windows => {
+                env.executor.command(WINDOWS_RD_BRIDGE_SCRIPT)
+            }
+            _ => POSIX_RD_BRIDGE_CMD.to_owned(),
+        }
+    }
+
+    pub(crate) fn ssh_rd_bridge_args(
         host: &crate::ssh::SshHost,
         master_socket: Option<&std::path::Path>,
+        env: Option<&crate::ssh::runtime::RemoteEnvironment>,
     ) -> Vec<String> {
         let mut args = match master_socket {
             Some(socket) => crate::ssh::master::client_reuse_args(socket),
@@ -3606,9 +3650,7 @@ mod transport {
             }
         }
         args.push(host.target());
-        args.push(
-            "for b in ferryx-cli \"$HOME/.local/bin/ferryx-cli\" /usr/local/bin/ferryx-cli /Applications/Ferryx.app/Contents/MacOS/ferryx; do command -v \"$b\" >/dev/null 2>&1 && exec \"$b\" rd-bridge; [ -x \"$b\" ] && exec \"$b\" rd-bridge; done; printf '%s\\n' '{\"error\":{\"code\":\"RD_HOST_OFFLINE\",\"message\":\"Ferryx is not installed on this SSH host\"}}'; exit 127".to_owned(),
-        );
+        args.push(ssh_rd_bridge_remote_command(env));
         args
     }
 
@@ -3618,8 +3660,13 @@ mod transport {
     ) -> Result<OpenedSshRdBridge, IpcError> {
         use tokio::io::AsyncBufReadExt as _;
         let program = crate::ssh::exec::resolve_ssh_program().unwrap_or_else(|_| "ssh".to_owned());
+        let env = crate::ssh::runtime::detect(host).await.ok();
         let lease = crate::ssh::master::acquire(host).await.ok().flatten();
-        let args = ssh_rd_bridge_args(host, lease.as_ref().map(|held| held.socket()));
+        let args = ssh_rd_bridge_args(
+            host,
+            lease.as_ref().map(|held| held.socket()),
+            env.as_ref(),
+        );
         let mut cmd = tokio::process::Command::new(&program);
         cmd.args(&args)
             .stdin(std::process::Stdio::piped())
@@ -4565,6 +4612,56 @@ mod transport {
             let err_line = r#"{"error":{"code":"RD_HOST_DISABLED","message":"remote desktop hosting is off"}}"#;
             let err = parse_ssh_bridge_header(err_line, 1234).unwrap_err();
             assert_eq!(code_of(&err), RD_HOST_DISABLED);
+        }
+
+        #[test]
+        fn ssh_rd_bridge_args_builds_posix_and_windows_commands() {
+            use crate::ssh::runtime::{RemoteEnvironment, RemoteExecutor, RemotePlatform};
+            use crate::ssh::{SshAuthMethod, SshHost, SshHostSource};
+
+            let host = SshHost {
+                id: "win-1".into(),
+                label: "Windows Box".into(),
+                hostname: "100.80.1.9".into(),
+                username: Some("sook".into()),
+                port: Some(22),
+                identity_file: None,
+                jump_host: None,
+                source: SshHostSource::Manual,
+                auth_method: SshAuthMethod::Key,
+                disabled: None,
+                shell: None,
+            };
+
+            let posix_args = ssh_rd_bridge_args(&host, None, None);
+            let posix_cmd = posix_args.last().expect("posix command");
+            assert!(posix_cmd.contains("exec \"$b\" rd-bridge"));
+            assert!(posix_cmd.contains("RD_HOST_OFFLINE"));
+
+            let win_env = RemoteEnvironment {
+                platform: RemotePlatform::Windows,
+                executor: RemoteExecutor::Powershell,
+                arch: Some("x86_64".into()),
+                home: Some(r"C:\Users\sook".into()),
+            };
+            let win_args = ssh_rd_bridge_args(&host, None, Some(&win_env));
+            let win_cmd = win_args.last().expect("windows command");
+            assert!(win_cmd.starts_with("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand "));
+            let encoded = win_cmd.rsplit(' ').next().expect("base64 payload");
+            let raw_utf16 = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .expect("valid base64");
+            let u16s: Vec<u16> = raw_utf16
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            let decoded = String::from_utf16(&u16s).expect("valid utf16");
+            assert!(decoded.contains("ProcessStartInfo"));
+            assert!(decoded.contains("UseShellExecute = $false"));
+            assert!(decoded.contains("$psi.Arguments = 'rd-bridge'"));
+            assert!(decoded.contains("ferryx-cli.exe"));
+            assert!(decoded.contains("ferryx.exe"));
+            assert!(decoded.contains("RD_HOST_OFFLINE"));
         }
     }
 }

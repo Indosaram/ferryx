@@ -1,13 +1,14 @@
-import { LoaderCircle, Send, Sparkles, Square, X } from "lucide-react";
+import { LoaderCircle, Power, Send, Sparkles, Square, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 
-import { desktopUnifiedClient } from "../../../lib/supervisor";
+import { extractIpcErrorMessage } from "../../../lib/sshHosts";
+import { parseConverseReply } from "../../../lib/supervisorPanel/actions";
 import {
-  newRequestId,
-  parseSubmitReceipt,
-  submitEnvelope,
-  type UnifiedSupervisorClient,
-} from "../../../lib/unifiedSupervisor";
+  converseSupervisor,
+  enableAgentControlOwner,
+  isStructuredIpcError,
+  startSupervisor,
+} from "../../../lib/tauri";
 import type { BrowserStoreTab } from "../../../state/browserStore";
 import type { BrowserAgentActivity } from "./MahoAgentControl";
 import { displayHost } from "./mahoBrowserTabActions";
@@ -15,11 +16,17 @@ import { displayHost } from "./mahoBrowserTabActions";
 export type PageAgentEntry = {
   id: string;
   prompt: string;
-  status: "submitting" | "admitted" | "awaiting_owner" | "conversational" | "needs_choice" | "error";
+  status: "submitting" | "replied" | "error";
   summary: string;
-  goalId?: string;
   errorCode?: string;
+  canEnableSupervisor?: boolean;
 };
+
+export type PageAgentConverseFn = (request: {
+  text: string;
+  mentions: string[];
+  requestId: string;
+}) => Promise<unknown>;
 
 export function buildBrowserPageAgentInstruction(tab: BrowserStoreTab | null, prompt: string): string {
   const trimmed = prompt.trim();
@@ -27,11 +34,37 @@ export function buildBrowserPageAgentInstruction(tab: BrowserStoreTab | null, pr
   const title = tab.title.trim();
   const lines = [
     `[Browser page context: browserId=${tab.browserId}, url=${tab.url}${title ? `, title=${title}` : ""}]`,
-    "Operate on this browser tab using the Ferryx browser agent tools.",
+    `Operate on this browser tab using Ferryx browser commands targeting --browser-id ${tab.browserId} (e.g. ferryx browser snapshot --browser-id ${tab.browserId}, click, fill, type, navigate, eval, console, errors) or the browser bridge tool.`,
     "",
     trimmed,
   ];
   return lines.join("\n");
+}
+
+function isSupervisorOffError(code: string | undefined, message: string): boolean {
+  const upperCode = (code ?? "").toUpperCase();
+  if (
+    upperCode === "SUPERVISOR_OFFLINE"
+    || upperCode === "SUPERVISOR_UNAVAILABLE"
+    || upperCode === "ENGINE_UNAVAILABLE"
+    || upperCode === "NOT_CONFIGURED"
+    || upperCode === "HUB_UNAVAILABLE"
+  ) {
+    return true;
+  }
+  return /supervisor.*(off|stopped|not running|no supervisor identity|not enabled)|engine unavailable/i.test(message);
+}
+
+function newPageAgentRequestId(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  return `page-agent-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+}
+
+async function defaultEnableSupervisor(): Promise<void> {
+  await enableAgentControlOwner();
+  await startSupervisor();
 }
 
 export type MahoPageAgentPanelProps = {
@@ -40,7 +73,8 @@ export type MahoPageAgentPanelProps = {
   pendingPrompt?: { id: number; text: string } | null;
   onPendingPromptHandled?: () => void;
   onClose: () => void;
-  client?: UnifiedSupervisorClient;
+  converse?: PageAgentConverseFn;
+  enableSupervisor?: () => Promise<void>;
 };
 
 export function MahoPageAgentPanel({
@@ -49,11 +83,13 @@ export function MahoPageAgentPanel({
   pendingPrompt = null,
   onPendingPromptHandled,
   onClose,
-  client = desktopUnifiedClient,
+  converse = converseSupervisor,
+  enableSupervisor = defaultEnableSupervisor,
 }: MahoPageAgentPanelProps) {
   const [draft, setDraft] = useState("");
   const [entries, setEntries] = useState<PageAgentEntry[]>([]);
   const [submitting, setSubmitting] = useState(false);
+  const [enabling, setEnabling] = useState(false);
   const handledPromptIdRef = useRef<number | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -65,7 +101,7 @@ export function MahoPageAgentPanel({
     async (rawPrompt: string) => {
       const prompt = rawPrompt.trim();
       if (!prompt || submitting) return;
-      const entryId = newRequestId("desktop", "submit");
+      const entryId = newPageAgentRequestId();
       setEntries((current) => [
         ...current,
         { id: entryId, prompt, status: "submitting", summary: "Attaching agent to page…" },
@@ -73,59 +109,33 @@ export function MahoPageAgentPanel({
       setSubmitting(true);
       try {
         const instruction = buildBrowserPageAgentInstruction(tab, prompt);
-        const envelope = submitEnvelope(entryId, null, {
+        const value = await converse({
           text: instruction,
-          doneWhen: prompt,
-          verifier: "",
+          mentions: [],
+          requestId: entryId,
         });
-        const result = await client.request(envelope);
-        if (result.kind === "error") {
-          setEntries((current) =>
-            current.map((item) =>
-              item.id === entryId
-                ? {
-                    ...item,
-                    status: "error",
-                    errorCode: result.code,
-                    summary: result.message || result.code,
-                  }
-                : item,
-            ),
-          );
-          return;
-        }
-        client.refresh();
-        const parsed = parseSubmitReceipt(result.value);
-        setEntries((current) =>
-          current.map((item) => {
-            if (item.id !== entryId) return item;
-            if (parsed.outcome === "admitted" || parsed.outcome === "awaiting_owner") {
-              return {
-                ...item,
-                status: parsed.outcome,
-                goalId: parsed.goalId,
-                summary:
-                  parsed.acknowledgment
-                  || (parsed.outcome === "awaiting_owner"
-                    ? "Waiting for your approval."
-                    : "Agent attached and working on this page."),
-              };
-            }
-            if (parsed.outcome === "conversational") {
-              return { ...item, status: "conversational", summary: parsed.reason || "Answered." };
-            }
-            if (parsed.outcome === "needs_choice") {
-              return { ...item, status: "needs_choice", summary: parsed.detail || parsed.missing };
-            }
-            return { ...item, status: "admitted", summary: "Sent to agent." };
-          }),
-        );
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const reply = parseConverseReply(value);
+        const summary = reply?.text?.trim() || "Agent received the page instruction.";
         setEntries((current) =>
           current.map((item) =>
             item.id === entryId
-              ? { ...item, status: "error", errorCode: "INTERNAL_ERROR", summary: message }
+              ? { ...item, status: "replied", summary }
+              : item,
+          ),
+        );
+      } catch (error) {
+        const errorCode = isStructuredIpcError(error) ? error.code : undefined;
+        const message = extractIpcErrorMessage(error, "The agent did not receive that request.");
+        setEntries((current) =>
+          current.map((item) =>
+            item.id === entryId
+              ? {
+                  ...item,
+                  status: "error",
+                  errorCode,
+                  summary: message,
+                  canEnableSupervisor: isSupervisorOffError(errorCode, message),
+                }
               : item,
           ),
         );
@@ -133,7 +143,35 @@ export function MahoPageAgentPanel({
         setSubmitting(false);
       }
     },
-    [client, submitting, tab],
+    [converse, submitting, tab],
+  );
+
+  const handleEnableAndRetry = useCallback(
+    async (prompt: string) => {
+      if (enabling || submitting) return;
+      setEnabling(true);
+      try {
+        await enableSupervisor();
+      } catch (error) {
+        const errorCode = isStructuredIpcError(error) ? error.code : undefined;
+        const message = extractIpcErrorMessage(error, "Could not turn on the supervisor.");
+        setEntries((current) => [
+          ...current,
+          {
+            id: newPageAgentRequestId(),
+            prompt: "Turn on Supervisor",
+            status: "error",
+            errorCode,
+            summary: message,
+          },
+        ]);
+        setEnabling(false);
+        return;
+      }
+      setEnabling(false);
+      await submitPrompt(prompt);
+    },
+    [enableSupervisor, enabling, submitPrompt, submitting],
   );
 
   useEffect(() => {
@@ -234,7 +272,11 @@ export function MahoPageAgentPanel({
               <p className="font-medium text-foreground">{entry.prompt}</p>
               <p
                 role={entry.status === "error" ? "alert" : "status"}
-                className={entry.status === "error" ? "text-[11px] text-destructive" : "text-[11px] text-muted-foreground"}
+                className={
+                  entry.status === "error"
+                    ? "whitespace-pre-wrap text-[11px] text-destructive"
+                    : "whitespace-pre-wrap text-[11px] text-muted-foreground"
+                }
               >
                 {entry.status === "submitting" ? (
                   <span className="inline-flex items-center gap-1">
@@ -247,6 +289,17 @@ export function MahoPageAgentPanel({
                   entry.summary
                 )}
               </p>
+              {entry.canEnableSupervisor ? (
+                <button
+                  type="button"
+                  disabled={enabling || submitting}
+                  onClick={() => void handleEnableAndRetry(entry.prompt)}
+                  className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 text-[11px] font-medium text-foreground hover:bg-accent disabled:opacity-50"
+                >
+                  <Power className="size-3" aria-hidden="true" />
+                  {enabling ? "Starting supervisor…" : "Turn on Supervisor & retry"}
+                </button>
+              ) : null}
             </div>
           ))
         )}
@@ -258,7 +311,7 @@ export function MahoPageAgentPanel({
             ref={inputRef}
             rows={2}
             value={draft}
-            disabled={submitting}
+            disabled={submitting || enabling}
             onChange={(event) => setDraft(event.target.value)}
             onKeyDown={handleKeyDown}
             aria-label="Ask agent on this page"
@@ -267,7 +320,7 @@ export function MahoPageAgentPanel({
           />
           <button
             type="submit"
-            disabled={!draft.trim() || submitting}
+            disabled={!draft.trim() || submitting || enabling}
             aria-label="Send to page agent"
             className="inline-flex size-7 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
           >
