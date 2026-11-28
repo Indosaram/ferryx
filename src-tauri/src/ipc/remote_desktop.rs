@@ -4641,8 +4641,10 @@ mod transport {
             let win_env = RemoteEnvironment {
                 platform: RemotePlatform::Windows,
                 executor: RemoteExecutor::Powershell,
-                arch: Some("x86_64".into()),
-                home: Some(r"C:\Users\sook".into()),
+                version: "5.1".into(),
+                home: r"C:\Users\sook".into(),
+                temp: r"C:\Users\sook\AppData\Local\Temp".into(),
+                git: true,
             };
             let win_args = ssh_rd_bridge_args(&host, None, Some(&win_env));
             let win_cmd = win_args.last().expect("windows command");
