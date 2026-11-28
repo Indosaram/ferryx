@@ -3,7 +3,16 @@ import { readFileSync } from "node:fs";
 import {
   AGP_VERSION, GRADLE_VERSION, NDK_VERSION, patchAgp, patchAppGradle, patchGradleWrapper, patchTheme,
 } from "./android-patches.mjs";
-import { patchEntitlements, patchInfoPlist, patchLaunchScreen, patchProjectYml } from "./ios-patches.mjs";
+import {
+  patchCarPlayEntitlements,
+  patchCarPlayFrameworks,
+  patchCarPlayInfoPlist,
+  patchCarPlayProjectYml,
+  patchEntitlements,
+  patchInfoPlist,
+  patchLaunchScreen,
+  patchProjectYml,
+} from "./ios-patches.mjs";
 
 // Fixtures are the raw tauri-cli 2.11.4 mobile templates the init scripts patch.
 const fixture = name => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
@@ -169,5 +178,46 @@ describe("ios patches", () => {
     expect(patched).not.toContain("<dict/>");
     expect(patched).toMatch(/<dict>\n\t<key>aps-environment<\/key>\n\t<string>development<\/string>\n<\/dict>/);
     expect(patchEntitlements(patched)).toBe(patched);
+  });
+});
+
+// The CarPlay surface is opt-in (FERRYX_CARPLAY=1) because the entitlement is managed: these
+// transforms must be complete and idempotent, or a granted build still ships without a car scene.
+describe("carplay patches", () => {
+  test("project spec compiles the scene directory and links CarPlay", () => {
+    const once = patchCarPlayFrameworks(patchCarPlayProjectYml(fixture("project.yml")));
+    expect(once).toMatch(/\n      - path: CarPlay\n/);
+    expect(once).toMatch(/\n      - sdk: CarPlay\.framework\n/);
+    expect(patchCarPlayFrameworks(patchCarPlayProjectYml(once))).toBe(once);
+  });
+
+  test("info plist declares the CarPlay scene with the module-qualified delegate", () => {
+    const plist = '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">\n<dict>\n\t<key>CFBundleName</key>\n\t<string>Ferryx</string>\n</dict>\n</plist>\n';
+    const once = patchCarPlayInfoPlist(plist);
+    expect(once).toContain("CPTemplateApplicationSceneSessionRoleApplication");
+    expect(once).toContain("$(PRODUCT_MODULE_NAME).FerryxCarPlaySceneDelegate");
+    expect(patchCarPlayInfoPlist(once)).toBe(once);
+  });
+
+  test("entitlements gain the voice grant beside the push grant", () => {
+    const once = patchCarPlayEntitlements(patchEntitlements(""));
+    // The push grant keeps its indentation: the insertion must not eat the next line's tab.
+    expect(once).toContain("\t<key>aps-environment</key>");
+    expect(once).toContain("<key>com.apple.developer.carplay-voice-based-conversation</key>");
+    expect(patchCarPlayEntitlements(once)).toBe(once);
+  });
+
+  test("a self-closing entitlements root takes the CarPlay grant", () => {
+    const once = patchCarPlayEntitlements('<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">\n<dict/>\n</plist>\n');
+    expect(once).not.toContain("<dict/>");
+    expect(once).toContain("<key>com.apple.developer.carplay-voice-based-conversation</key>");
+    expect(patchCarPlayEntitlements(once)).toBe(once);
+  });
+
+  test("template drift fails loudly instead of shipping a half-patched project", () => {
+    expect(() => patchCarPlayProjectYml("targets: {}\n")).toThrow(/CarPlay scene delegate/);
+    expect(() => patchCarPlayFrameworks("targets: {}\n")).toThrow(/CarPlay/);
+    expect(() => patchCarPlayInfoPlist("<plist></plist>")).toThrow(/CarPlay scene manifest/);
+    expect(() => patchCarPlayEntitlements("<plist><array></array></plist>")).toThrow(/CarPlay grant/);
   });
 });

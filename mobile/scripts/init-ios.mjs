@@ -2,12 +2,25 @@ import { execFileSync } from "node:child_process";
 import { copyFileSync, cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { patchEntitlements, patchInfoPlist, patchLaunchScreen, patchProjectYml } from "./ios-patches.mjs";
+import {
+  patchCarPlayEntitlements,
+  patchCarPlayFrameworks,
+  patchCarPlayInfoPlist,
+  patchCarPlayProjectYml,
+  patchEntitlements,
+  patchInfoPlist,
+  patchLaunchScreen,
+  patchProjectYml,
+} from "./ios-patches.mjs";
 
 const mobile = fileURLToPath(new URL("..", import.meta.url));
 const cli = path.join(mobile, "../node_modules/@tauri-apps/cli/tauri.js");
 const apple = path.join(mobile, "src-tauri/gen/apple");
 const team = process.env.APPLE_DEVELOPMENT_TEAM || undefined;
+// CarPlay is a managed capability: claiming the entitlement without Apple's grant makes signing
+// fail, so every CarPlay transform is opt-in. A default init leaves a project Apple has not
+// approved untouched, and FERRYX_CARPLAY=1 is the one switch that turns the surface on.
+const carplay = process.env.FERRYX_CARPLAY === "1";
 
 if (!team) console.warn("WARNING: APPLE_DEVELOPMENT_TEAM is unset; set it (or pick a team in Xcode) before archiving.");
 // `ios init` only generates the Xcode project (XcodeGen); it does not compile the app.
@@ -25,6 +38,11 @@ const yml = readFileSync(path.join(apple, "project.yml"), "utf8");
 // forever (xcodebuild then refuses with "requires a development team").
 const needsYmlPatch = !yml.includes("PrivacyInfo.xcprivacy") || (team !== undefined && !yml.includes(`DEVELOPMENT_TEAM: ${team}`));
 if (needsYmlPatch) patch("project.yml", s => patchProjectYml(s, team));
+if (carplay) {
+  // The scene sources are copied in before xcodegen runs so the generated target lists them.
+  cpSync(path.join(mobile, "ios-templates/CarPlay"), path.join(apple, "CarPlay"), { recursive: true });
+  patch("project.yml", s => patchCarPlayFrameworks(patchCarPlayProjectYml(s)));
+}
 patch("LaunchScreen.storyboard", patchLaunchScreen);
 // The entitlements file is part of the generated target, so push APNs capability must be
 // re-applied here or a regenerated project would ship without it.
@@ -38,7 +56,9 @@ execFileSync("xcodegen", ["generate", "--spec", "project.yml"], { cwd: apple, st
 // Entitlements are emitted BY xcodegen, so this must come after it: patching earlier is silently
 // undone, which shipped a project with no `aps-environment` and no compile error to show for it.
 if (existsSync(entitlements)) patch("ferryx-mobile_iOS/ferryx-mobile_iOS.entitlements", patchEntitlements);
+if (carplay && existsSync(entitlements)) patch("ferryx-mobile_iOS/ferryx-mobile_iOS.entitlements", patchCarPlayEntitlements);
 const plistDir = readdirSync(apple).find(n => n.endsWith("_iOS") && existsSync(path.join(apple, n, "Info.plist")));
 if (!plistDir) throw new Error("generated *_iOS/Info.plist not found");
 patch(path.join(plistDir, "Info.plist"), patchInfoPlist);
-console.log(`ios project patched: iPhone-only, privacy manifest, export compliance, dark launch screen, team ${team ?? "<unset>"}.`);
+if (carplay) patch(path.join(plistDir, "Info.plist"), patchCarPlayInfoPlist);
+console.log(`ios project patched: iPhone-only, privacy manifest, export compliance, dark launch screen, team ${team ?? "<unset>"}${carplay ? ", CarPlay voice surface" : ""}.`);

@@ -74,6 +74,13 @@ scripts, never by hand. Rerun them after deleting `gen/`; never run raw
 - LaunchScreen background `#0a0a0a`; committed alpha-free AppIcon set copied into `Assets.xcassets`.
 - Regenerates the Xcode project with `xcodegen`.
 
+With `FERRYX_CARPLAY=1` the same script also copies `ios-templates/CarPlay/` into the generated
+project and applies the CarPlay transforms (scene directory, `CarPlay.framework`,
+`CPTemplateApplicationSceneSessionRoleApplication` in Info.plist, and the
+`com.apple.developer.carplay-voice-based-conversation` entitlement). The flag exists because that
+entitlement is a managed capability: claiming it without Apple's grant makes signing fail, so a
+default init must not touch it. Design and limits: `docs/carplay/`.
+
 `bun run --cwd mobile test` checks every transform against the tauri-cli 2.11.4
 templates in `scripts/fixtures/`.
 

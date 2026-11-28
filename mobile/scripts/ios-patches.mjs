@@ -78,6 +78,88 @@ export function patchEntitlements(source) {
   return replaceRequired(source, /<dict>\s*/, "<dict>\n\t<key>aps-environment</key>\n\t<string>development</string>\n", "entitlements root dict");
 }
 
+/**
+ * CarPlay is a managed capability: a build that claims the entitlement without Apple's grant
+ * fails to sign, so every CarPlay transform is opt-in behind `FERRYX_CARPLAY=1`.
+ *
+ * `com.apple.developer.carplay-voice-based-conversation` (iOS 26.4+) is the category that fits a
+ * supervisor the user talks to. It requires voice as the primary modality, no text or imagery in
+ * response to a query, and at most three templates deep including the root.
+ */
+export const CARPLAY_ENTITLEMENT = "com.apple.developer.carplay-voice-based-conversation";
+
+/** The scene delegate class the Info.plist manifest names, inside the app's module. */
+export const CARPLAY_SCENE_CLASS = "FerryxCarPlaySceneDelegate";
+
+/**
+ * project.yml: compile the scene delegate. It lives in `CarPlay/`, which is copied into the
+ * generated project next to `Sources/`, so the target must list it as a source directory.
+ * Idempotent: a project already listing it is returned unchanged.
+ */
+export function patchCarPlayProjectYml(source) {
+  if (/^ *- path: CarPlay\n/m.test(source)) return source;
+  return replaceRequired(
+    source,
+    /(\n      - path: LaunchScreen\.storyboard\n)/,
+    "$1      - path: CarPlay\n",
+    "target sources for the CarPlay scene delegate",
+  );
+}
+
+/**
+ * project.yml: link CarPlay.framework. Importing CarPlay compiles without it, but the app fails
+ * to link, so the dependency belongs next to the sources. Idempotent.
+ */
+export function patchCarPlayFrameworks(source) {
+  if (/^ *- sdk: CarPlay\.framework\n/m.test(source)) return source;
+  return replaceRequired(
+    source,
+    /(\n      - sdk: CoreGraphics\.framework\n)/,
+    "$1      - sdk: CarPlay.framework\n",
+    "target framework dependencies for CarPlay",
+  );
+}
+
+/**
+ * Info.plist: declare the CarPlay scene. Without `CPTemplateApplicationSceneSessionRoleApplication`
+ * in the manifest, iOS never instantiates the delegate and the app simply has no car surface, with
+ * no error to show for it.
+ */
+export function patchCarPlayInfoPlist(source) {
+  if (source.includes("CPTemplateApplicationSceneSessionRoleApplication")) return source;
+  const manifest = [
+    "\t<key>UIApplicationSceneManifest</key>",
+    "\t<dict>",
+    "\t\t<key>UIApplicationSupportsMultipleScenes</key>",
+    "\t\t<true/>",
+    "\t\t<key>UISceneConfigurations</key>",
+    "\t\t<dict>",
+    "\t\t\t<key>CPTemplateApplicationSceneSessionRoleApplication</key>",
+    "\t\t\t<array>",
+    "\t\t\t\t<dict>",
+    "\t\t\t\t\t<key>UISceneConfigurationName</key>",
+    "\t\t\t\t\t<string>Ferryx CarPlay</string>",
+    "\t\t\t\t\t<key>UISceneDelegateClassName</key>",
+    `\t\t\t\t\t<string>$(PRODUCT_MODULE_NAME).${CARPLAY_SCENE_CLASS}</string>`,
+    "\t\t\t\t</dict>",
+    "\t\t\t</array>",
+    "\t\t</dict>",
+    "\t</dict>",
+  ].join("\n");
+  return replaceRequired(source, /<\/dict>\s*<\/plist>\s*$/, `${manifest}\n</dict>\n</plist>\n`, "Info.plist root dict for the CarPlay scene manifest");
+}
+
+/** Entitlements: the CarPlay grant itself, alongside whatever APNs already put there. */
+export function patchCarPlayEntitlements(source) {
+  if (source.includes(`<key>${CARPLAY_ENTITLEMENT}</key>`)) return source;
+  const entry = `<key>${CARPLAY_ENTITLEMENT}</key>\n\t<true/>`;
+  if (!source.trim()) return emptyEntitlements().replace("</dict>", `\t${entry}\n</dict>`);
+  if (/<dict\s*\/>/.test(source)) return source.replace(/<dict\s*\/>/, `<dict>\n\t${entry}\n</dict>`);
+  // Consume only the newline, not the next line's indentation: matching `\s*` swallowed the tab
+  // in front of `aps-environment` and left the plist misaligned.
+  return replaceRequired(source, /<dict>[ \t]*\r?\n/, `<dict>\n\t${entry}\n`, "entitlements root dict for the CarPlay grant");
+}
+
 /** A complete entitlements plist, for when `tauri ios init` leaves the file empty. */
 function emptyEntitlements() {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n\t<key>aps-environment</key>\n\t<string>development</string>\n</dict>\n</plist>\n`;
