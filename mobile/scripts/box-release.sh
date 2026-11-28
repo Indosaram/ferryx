@@ -37,7 +37,10 @@ security import /tmp/dist.p12 -k "$KC" -P ferryx -T /usr/bin/codesign -T /usr/bi
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k sign "$KC" 2>&1 | tail -1
 security list-keychains -d user -s "$KC" ~/Library/Keychains/login.keychain-db /Library/Keychains/System.keychain
 mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
-cp /tmp/dist.mobileprovision ~/Library/MobileDevice/Provisioning\ Profiles/
+PROF_UUID=$(security cms -D -i /tmp/dist.mobileprovision | plutil -extract UUID raw -o - -)
+PROF_NAME=$(security cms -D -i /tmp/dist.mobileprovision | plutil -extract Name raw -o - -)
+cp /tmp/dist.mobileprovision ~/Library/MobileDevice/Provisioning\ Profiles/$PROF_UUID.mobileprovision
+echo "-- profile: $PROF_NAME ($PROF_UUID)"
 echo "-- identities:"; security find-identity -p codesigning "$KC" 2>&1 | grep -c "Apple Distribution" || true
 
 echo "== ui bundle =="
@@ -71,11 +74,11 @@ rm -rf src-tauri/gen/apple/CarPlay
 mkdir -p src-tauri/gen/apple/Externals/arm64 src-tauri/gen/apple/Externals/x86_64 src-tauri/gen/apple/assets
 
 echo "== ios init =="
-FERRYX_CARPLAY=1 APPLE_DEVELOPMENT_TEAM=5DUM8WPB4C bun run ios:init 2>&1 | tail -2
+FERRYX_CARPLAY=1 APPLE_DEVELOPMENT_TEAM=5DUM8WPB4C APPLE_PROVISIONING_PROFILE="$PROF_NAME" bun run ios:init 2>&1 | tail -2
 
 echo "== release build (signed) =="
 set +e
-APPLE_DEVELOPMENT_TEAM=5DUM8WPB4C bun scripts/tauri.mjs ios build --target aarch64 > /tmp/rel.log 2>&1
+APPLE_DEVELOPMENT_TEAM=5DUM8WPB4C APPLE_PROVISIONING_PROFILE="$PROF_NAME" bun scripts/tauri.mjs ios build --target aarch64 > /tmp/rel.log 2>&1
 RC=$?
 set -e
 echo "rc=$RC"

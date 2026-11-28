@@ -13,21 +13,33 @@ function replaceRequired(source, pattern, replacement, label) {
  * compliance key, and the privacy manifest as an explicit resource.
  * `team` is APPLE_DEVELOPMENT_TEAM (undefined leaves signing to Xcode/owner).
  */
-export function patchProjectYml(source, team) {
+export function patchProjectYml(source, team, profileName) {
   // Idempotent: strip the lines this patch owns so re-running it (with a different team, or after a
   // project was generated earlier) rewrites them instead of appending duplicates. DEVELOPMENT_TEAM is
   // only stripped when a team is being written, so an init without one cannot drop a template value.
   let owned = source
     .replace(/^ *TARGETED_DEVICE_FAMILY: "1"\n/gm, "")
     .replace(/^ *ITSAppUsesNonExemptEncryption: false\n/gm, "")
-    .replace(/^ *NSMicrophoneUsageDescription: .*\n/gm, "");
+    .replace(/^ *NSMicrophoneUsageDescription: .*\n/gm, "")
+    .replace(/^ *CODE_SIGN_STYLE: Manual\n/gm, "")
+    .replace(/^ *PROVISIONING_PROFILE_SPECIFIER: .*\n/gm, "")
+    .replace(/^ *CODE_SIGN_IDENTITY: .*\n/gm, "");
   if (team) owned = owned.replace(/^ *DEVELOPMENT_TEAM: [A-Z0-9]+\n/gm, "");
   // Re-running would otherwise append a second privacy-manifest source entry.
   owned = owned.replace(/^ *- path: PrivacyInfo\.xcprivacy\n *buildPhase: resources\n/gm, "");
   let s = replaceRequired(
     owned,
     /(\n    settings:\n      base:\n)/,
-    `$1        TARGETED_DEVICE_FAMILY: "1"\n${team ? `        DEVELOPMENT_TEAM: ${team}\n` : ""}`,
+    `$1        TARGETED_DEVICE_FAMILY: "1"\n${team ? `        DEVELOPMENT_TEAM: ${team}\n` : ""}${
+      // A box VM has no Xcode account, so an automatic-signing build cannot resolve a profile.
+      // Naming the profile pins the archive to the one Apple issued for this capability.
+      profileName
+        ? `        CODE_SIGN_STYLE: Manual\n        PROVISIONING_PROFILE_SPECIFIER: ${profileName}\n` +
+          // A keychain holding both a development and a distribution identity makes Xcode
+          // pick the development one, which an App Store profile does not include.
+          `        CODE_SIGN_IDENTITY: "Apple Distribution"\n`
+        : ""
+    }`,
     "app target settings.base",
   );
   s = replaceRequired(

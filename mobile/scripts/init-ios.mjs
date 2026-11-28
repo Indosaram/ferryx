@@ -27,6 +27,9 @@ if (!cli) {
 }
 const apple = path.join(mobile, "src-tauri/gen/apple");
 const team = process.env.APPLE_DEVELOPMENT_TEAM || undefined;
+// A box VM has no Xcode account, so automatic signing cannot resolve a profile there. Setting
+// this pins the archive to a named profile instead; an interactive Xcode build leaves it unset.
+const profileName = process.env.APPLE_PROVISIONING_PROFILE || undefined;
 // CarPlay is a managed capability: claiming the entitlement without Apple's grant makes signing
 // fail, so every CarPlay transform is opt-in. A default init leaves a project Apple has not
 // approved untouched, and FERRYX_CARPLAY=1 is the one switch that turns the surface on.
@@ -47,7 +50,7 @@ const yml = readFileSync(path.join(apple, "project.yml"), "utf8");
 // still carries the old signing settings, and skipping here left it without a DEVELOPMENT_TEAM
 // forever (xcodebuild then refuses with "requires a development team").
 const needsYmlPatch = !yml.includes("PrivacyInfo.xcprivacy") || (team !== undefined && !yml.includes(`DEVELOPMENT_TEAM: ${team}`));
-if (needsYmlPatch) patch("project.yml", s => patchProjectYml(s, team));
+if (needsYmlPatch) patch("project.yml", s => patchProjectYml(s, team, profileName));
 if (carplay) {
   // The scene sources are copied in before xcodegen runs so the generated target lists them.
   cpSync(path.join(mobile, "ios-templates/CarPlay"), path.join(apple, "CarPlay"), { recursive: true });
