@@ -54,8 +54,7 @@ async fn make_mux_pair() -> (Arc<RelayMuxClient>, tokio::task::JoinHandle<()>) {
         }
     });
 
-    let initiator =
-        AttachInitiator::new(&dev_priv, &machine.public_key, "m1", "s1", "1").unwrap();
+    let initiator = AttachInitiator::new(&dev_priv, &machine.public_key, "m1", "s1", "1").unwrap();
     let (client_secure, _) = initiator.connect(client_io).await.unwrap();
     let mux = RelayMuxClient::handshake(
         client_secure,
@@ -92,7 +91,10 @@ async fn concurrent_callers_coalesce_into_a_single_dial() {
             })
             .await
             .unwrap();
-            let OpenChannelOutcome::Stream { mut stream, path, .. } = outcome else {
+            let OpenChannelOutcome::Stream {
+                mut stream, path, ..
+            } = outcome
+            else {
                 panic!("expected stream");
             };
             assert_eq!(path, AttachPath::Relay);
@@ -175,7 +177,9 @@ async fn unsupported_host_caches_legacy_fallback_without_redialing() {
                 let _ = srv.send_frame(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             }
         });
-        let init = AttachInitiator::new(&dev_secret.to_bytes(), &machine.public_key, "m1", "s1", "1").unwrap();
+        let init =
+            AttachInitiator::new(&dev_secret.to_bytes(), &machine.public_key, "m1", "s1", "1")
+                .unwrap();
         let (client_secure, _) = init.connect(client_io).await.unwrap();
         match handshake_stream(client_secure).await {
             Ok(mux) => Ok((mux, AttachPath::Relay)),

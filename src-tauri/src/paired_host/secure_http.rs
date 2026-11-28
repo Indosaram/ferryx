@@ -165,9 +165,7 @@ pub fn client_attach_public_key() -> Result<String, ClientError> {
 }
 
 fn session_id_valid(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// Maps a refused allocation to a typed code. Never carries relay prose.
@@ -223,7 +221,11 @@ pub async fn allocate_e2e_session(
         .send()
         .await
         .map_err(|error| {
-            ClientError::local(if error.is_timeout() { "TIMEOUT" } else { "HOST_UNAVAILABLE" })
+            ClientError::local(if error.is_timeout() {
+                "TIMEOUT"
+            } else {
+                "HOST_UNAVAILABLE"
+            })
         })?;
     let status = response.status();
     let mut bytes = Vec::new();
@@ -238,6 +240,30 @@ pub async fn allocate_e2e_session(
         bytes.extend_from_slice(&chunk);
     }
     if !status.is_success() {
+        // The typed code collapses 409/502/503 into HOST_UNAVAILABLE, which is right for
+        // callers but erases which one happened. The relay's own status and code are the
+        // only place that distinction exists, so record them here before mapping.
+        let relay_code = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("code")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| {
+                        value
+                            .pointer("/error/code")
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "-".to_owned());
+        tracing::warn!(
+            machine_id = %machine_id,
+            kind = ?kind,
+            http_status = status.as_u16(),
+            relay_code = %relay_code,
+            "relay refused the egress session allocation"
+        );
         return Err(allocation_error(status.as_u16(), &bytes));
     }
     #[derive(serde::Deserialize)]
@@ -277,7 +303,9 @@ impl HttpResponse {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 /// Parses one response from the front of `buf`. `Ok(None)` means more bytes are needed;
@@ -301,7 +329,10 @@ pub(crate) fn parse_response(
     let mut lines = head.split("\r\n");
     let status_line = lines.next().ok_or_else(invalid)?;
     let mut parts = status_line.splitn(3, ' ');
-    if !parts.next().is_some_and(|version| version.starts_with("HTTP/1.")) {
+    if !parts
+        .next()
+        .is_some_and(|version| version.starts_with("HTTP/1."))
+    {
         return Err(invalid());
     }
     let status: u16 = parts
@@ -377,7 +408,10 @@ pub(crate) fn parse_response(
     if rest.len() < length {
         return Ok(None);
     }
-    Ok(Some((response(rest[..length].to_vec()), body_start + length)))
+    Ok(Some((
+        response(rest[..length].to_vec()),
+        body_start + length,
+    )))
 }
 
 /// Encodes one HTTP/1.1 request for the machine's loopback gateway.
@@ -426,11 +460,8 @@ fn attach_candidates(
     // origins the host itself published (which carry no token). An empty set from either simply
     // contributes nothing, so a host that publishes nothing keeps today's behaviour exactly.
     let mut candidates = Vec::with_capacity(3);
-    let published = super::path_select::candidates_for_published(
-        published_origins,
-        relay_origin,
-        machine_id,
-    );
+    let published =
+        super::path_select::candidates_for_published(published_origins, relay_origin, machine_id);
     // Grant redemption has no host record yet (the pairing exchange is what creates one), so it
     // runs relay-only. Everything attached to a known host races its verified direct route.
     if let Some(host_id) = host_id {
@@ -485,6 +516,39 @@ async fn establish_stream(
     )
     .await
     .map(|(stream, _)| stream)
+}
+
+/// Records why one attach candidate lost the race. The race used to answer `()`, so a
+/// bare `HOST_UNAVAILABLE` at the end named neither the route that failed nor the reason.
+fn record_candidate_failure(
+    sink: &Mutex<Vec<(AttachPath, String)>>,
+    path: AttachPath,
+    cause: impl std::fmt::Display,
+) {
+    sink.lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .push((path, cause.to_string()));
+}
+
+/// The machine-side detail when a client error carries one; the code alone otherwise.
+fn describe_client_error(error: &ClientError) -> String {
+    match error.machine_error.as_deref() {
+        Some(machine) => format!("{} ({})", error.code, machine.message),
+        None => error.code.clone(),
+    }
+}
+
+/// Every candidate's failure, rendered for one log line.
+fn describe_candidate_failures(sink: &Mutex<Vec<(AttachPath, String)>>) -> String {
+    let failures = sink.lock().unwrap_or_else(|poison| poison.into_inner());
+    if failures.is_empty() {
+        return "no candidate reported a cause".to_owned();
+    }
+    failures
+        .iter()
+        .map(|(path, cause)| format!("{path:?}: {cause}"))
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 async fn establish_stream_with_path(
@@ -565,6 +629,9 @@ async fn establish_stream_with_path(
                 .map_err(|_| ClientError::local("INTERNAL_ERROR"))?,
         );
         let relay_error: Arc<Mutex<Option<ClientError>>> = Arc::new(Mutex::new(None));
+        let candidate_failures: Arc<Mutex<Vec<(AttachPath, String)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let candidate_failures_bg = Arc::clone(&candidate_failures);
         let http_clone = http.clone();
         let bearer_arc = Arc::new(allocation_bearer.to_owned());
         let machine_arc = Arc::new(machine_id.to_owned());
@@ -585,9 +652,16 @@ async fn establish_stream_with_path(
                 let epoch = Arc::clone(&epoch_arc);
                 let relay_origin = Arc::clone(&relay_origin_arc);
                 let relay_error = Arc::clone(&relay_error_bg);
+                let failures = Arc::clone(&candidate_failures_bg);
+                let path = candidate.path;
                 async move {
                     if let Some(expected) = candidate.expected_machine_id.as_deref() {
                         if expected != machine_id.as_str() {
+                            record_candidate_failure(
+                                failures.as_ref(),
+                                path,
+                                format!("route is for machine {expected}, host is {machine_id}"),
+                            );
                             return Err(());
                         }
                     }
@@ -604,6 +678,7 @@ async fn establish_stream_with_path(
                         {
                             Ok(id) => id,
                             Err(err) => {
+                                record_candidate_failure(failures.as_ref(), path, &err.code);
                                 *relay_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(err);
                                 return Err(());
                             }
@@ -611,10 +686,20 @@ async fn establish_stream_with_path(
                         let ws_base = relay_origin
                             .replacen("https://", "wss://", 1)
                             .replacen("http://", "ws://", 1);
-                        let url = format!("{}/tunnel/opaque/{session_id}", ws_base.trim_end_matches('/'));
-                        let (ws, _) = tokio_tungstenite::connect_async(url)
-                            .await
-                            .map_err(|_| ())?;
+                        let url = format!(
+                            "{}/tunnel/opaque/{session_id}",
+                            ws_base.trim_end_matches('/')
+                        );
+                        let (ws, _) =
+                            tokio_tungstenite::connect_async(url)
+                                .await
+                                .map_err(|error| {
+                                    record_candidate_failure(
+                                        failures.as_ref(),
+                                        path,
+                                        format!("relay tunnel dial failed: {error}"),
+                                    );
+                                })?;
                         let attached = crate::remote::attach_client::attach_opaque_session(
                             ws,
                             &identity,
@@ -624,7 +709,13 @@ async fn establish_stream_with_path(
                             &epoch,
                         )
                         .await
-                        .map_err(|_| ())?;
+                        .map_err(|error| {
+                            record_candidate_failure(
+                                failures.as_ref(),
+                                path,
+                                format!("relay attach handshake failed: {error}"),
+                            );
+                        })?;
                         return Ok((attached, start.elapsed()));
                     }
                     let ws_base = candidate
@@ -634,7 +725,13 @@ async fn establish_stream_with_path(
                     let url = format!("{}/api/v1/attach", ws_base.trim_end_matches('/'));
                     let (ws, _) = tokio_tungstenite::connect_async(url)
                         .await
-                        .map_err(|_| ())?;
+                        .map_err(|error| {
+                            record_candidate_failure(
+                                failures.as_ref(),
+                                path,
+                                format!("direct dial failed: {error}"),
+                            );
+                        })?;
                     let attached = crate::remote::attach_client::attach_opaque_session(
                         ws,
                         &identity,
@@ -644,7 +741,13 @@ async fn establish_stream_with_path(
                         &epoch,
                     )
                     .await
-                    .map_err(|_| ())?;
+                    .map_err(|error| {
+                        record_candidate_failure(
+                            failures.as_ref(),
+                            path,
+                            format!("direct attach handshake failed: {error}"),
+                        );
+                    })?;
                     Ok((attached, start.elapsed()))
                 }
             },
@@ -662,8 +765,22 @@ async fn establish_stream_with_path(
             return Ok((winner.channel, winner.path));
         }
         if let Some(err) = relay_error.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            tracing::warn!(
+                host_id = host_id.unwrap_or("-"),
+                machine_id = %machine_id,
+                code = %err.code,
+                cause = %describe_client_error(&err),
+                "paired host egress unavailable: relay candidate reported the cause"
+            );
             return Err(err);
         }
+        tracing::warn!(
+            host_id = host_id.unwrap_or("-"),
+            machine_id = %machine_id,
+            candidates = candidates.len(),
+            failures = %describe_candidate_failures(candidate_failures.as_ref()),
+            "paired host egress unavailable: every attach candidate failed"
+        );
         Err(ClientError::local("HOST_UNAVAILABLE"))
     })
     .await
@@ -709,8 +826,8 @@ impl SecureHttpSession {
         body: Option<&[u8]>,
         limit: usize,
     ) -> Result<(HttpResponse, bool), (ClientError, bool)> {
-        let bytes =
-            encode_request(method, path_and_query, headers, body).map_err(|error| (error, false))?;
+        let bytes = encode_request(method, path_and_query, headers, body)
+            .map_err(|error| (error, false))?;
         let mut sent_any = false;
         for chunk in bytes.chunks(MAX_ATTACH_FRAME) {
             if self.stream.send_frame(chunk).await.is_err() {
@@ -761,7 +878,9 @@ type Slot = Arc<tokio::sync::Mutex<Option<SecureHttpSession>>>;
 static SESSIONS: LazyLock<Mutex<HashMap<(String, u64), Slot>>> = LazyLock::new(Default::default);
 
 fn session_slot(host_id: &str, generation: u64) -> Slot {
-    let mut sessions = SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut sessions = SESSIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     // A re-pair or forget retires every older generation's session.
     sessions.retain(|(id, current), _| id != host_id || *current == generation);
     Arc::clone(
@@ -771,9 +890,7 @@ fn session_slot(host_id: &str, generation: u64) -> Slot {
     )
 }
 
-async fn open_mux_channel(
-    target: &SecureTarget<'_>,
-) -> Result<OpenChannelOutcome, ClientError> {
+async fn open_mux_channel(target: &SecureTarget<'_>) -> Result<OpenChannelOutcome, ClientError> {
     let key = MuxKey {
         host_id: target.host_id.to_owned(),
         generation: target.generation,
@@ -812,7 +929,8 @@ async fn mux_http_request(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let bytes =
         encode_request(method, path_and_query, headers, body).map_err(|error| (error, false))?;
-    if stream.write_all(&bytes).await.is_err() {
+    if let Err(error) = stream.write_all(&bytes).await {
+        tracing::warn!(%error, "paired host mux request write failed");
         return Err((ClientError::local("HOST_UNAVAILABLE"), false));
     }
     let _ = stream.shutdown().await;
@@ -825,7 +943,17 @@ async fn mux_http_request(
             return Ok(response);
         }
         match stream.read(&mut chunk).await {
-            Ok(0) | Err(_) => return Err((ClientError::local("HOST_UNAVAILABLE"), true)),
+            Ok(0) => {
+                tracing::warn!(
+                    buffered = buf.len(),
+                    "paired host mux request read ended before a response"
+                );
+                return Err((ClientError::local("HOST_UNAVAILABLE"), true));
+            }
+            Err(error) => {
+                tracing::warn!(%error, buffered = buf.len(), "paired host mux request read failed");
+                return Err((ClientError::local("HOST_UNAVAILABLE"), true));
+            }
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     }
@@ -844,33 +972,73 @@ pub async fn shared_request(
     limit: usize,
     idempotent: bool,
 ) -> Result<HttpResponse, ClientError> {
-    if let OpenChannelOutcome::Stream {
-        mut stream, reused, ..
-    } = open_mux_channel(target).await?
-    {
-        match mux_http_request(&mut stream, method, path_and_query, headers, body, limit).await {
-            Ok(response) => return Ok(response),
-            Err((error, reached))
-                if reused && error.code == "HOST_UNAVAILABLE" && (idempotent || !reached) =>
+    // A mux stream that breaks under a request says nothing about the host: drop the channel
+    // so the next caller dials fresh, and answer this request through the legacy per-stream
+    // tunnel instead of failing it. A request that may already have reached the host is
+    // replayed only when it is idempotent.
+    let mut mux_error: Option<ClientError> = None;
+    match open_mux_channel(target).await {
+        Ok(OpenChannelOutcome::Stream {
+            mut stream, reused, ..
+        }) => {
+            match mux_http_request(&mut stream, method, path_and_query, headers, body, limit).await
             {
-                relay_mux::evict_generation(target.host_id, target.generation);
-                if let OpenChannelOutcome::Stream { mut stream, .. } =
-                    open_mux_channel(target).await?
-                {
-                    return mux_http_request(
-                        &mut stream,
-                        method,
-                        path_and_query,
-                        headers,
-                        body,
-                        limit,
-                    )
-                    .await
-                    .map_err(|(err, _)| err);
+                Ok(response) => return Ok(response),
+                Err((error, reached)) if error.code == "HOST_UNAVAILABLE" => {
+                    relay_mux::evict_generation(target.host_id, target.generation);
+                    if idempotent || !reached {
+                        // One fresh mux dial first when the channel had been reused: it is
+                        // cheaper than a whole new legacy session, and the previous stream may
+                        // simply have aged out.
+                        if reused {
+                            match open_mux_channel(target).await {
+                                Ok(OpenChannelOutcome::Stream {
+                                    stream: mut fresh, ..
+                                }) => {
+                                    match mux_http_request(
+                                        &mut fresh,
+                                        method,
+                                        path_and_query,
+                                        headers,
+                                        body,
+                                        limit,
+                                    )
+                                    .await
+                                    {
+                                        Ok(response) => return Ok(response),
+                                        Err((error, _)) if error.code == "HOST_UNAVAILABLE" => {
+                                            relay_mux::evict_generation(
+                                                target.host_id,
+                                                target.generation,
+                                            );
+                                            mux_error = Some(error);
+                                        }
+                                        Err((error, _)) => return Err(error),
+                                    }
+                                }
+                                Ok(OpenChannelOutcome::UseLegacy) => mux_error = Some(error),
+                                Err(fresh) => mux_error = Some(fresh),
+                            }
+                        } else {
+                            mux_error = Some(error);
+                        }
+                    } else {
+                        return Err(error);
+                    }
                 }
+                Err((error, _)) => return Err(error),
             }
-            Err((error, _)) => return Err(error),
         }
+        Ok(OpenChannelOutcome::UseLegacy) => {}
+        Err(error) => mux_error = Some(error),
+    }
+    if let Some(error) = mux_error {
+        tracing::warn!(
+            host = %target.host_id,
+            generation = target.generation,
+            code = %error.code,
+            "paired host mux request failed; answering through the legacy tunnel"
+        );
     }
     let slot = session_slot(target.host_id, target.generation);
     let mut guard = slot.lock().await;
@@ -1138,7 +1306,9 @@ mod tests {
     #[test]
     fn a_content_length_response_completes_only_when_the_body_has_arrived() {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
-        assert!(parse_response(&raw[..raw.len() - 3], 1024).unwrap().is_none());
+        assert!(parse_response(&raw[..raw.len() - 3], 1024)
+            .unwrap()
+            .is_none());
         let (response, consumed) = parse_response(raw, 1024).unwrap().unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(response.header("content-type"), Some("application/json"));
@@ -1149,7 +1319,9 @@ mod tests {
     #[test]
     fn a_chunked_response_is_reassembled() {
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n";
-        assert!(parse_response(&raw[..raw.len() - 2], 1024).unwrap().is_none());
+        assert!(parse_response(&raw[..raw.len() - 2], 1024)
+            .unwrap()
+            .is_none());
         let (response, consumed) = parse_response(raw, 1024).unwrap().unwrap();
         assert_eq!(response.body, b"{\"a\":1}");
         assert_eq!(consumed, raw.len());
@@ -1173,7 +1345,10 @@ mod tests {
     fn a_bodyless_status_needs_no_length() {
         let raw = b"HTTP/1.1 204 No Content\r\n\r\n";
         let (response, consumed) = parse_response(raw, 16).unwrap().unwrap();
-        assert_eq!((response.status, response.body.len(), consumed), (204, 0, raw.len()));
+        assert_eq!(
+            (response.status, response.body.len(), consumed),
+            (204, 0, raw.len())
+        );
     }
 
     #[test]
@@ -1181,16 +1356,28 @@ mod tests {
         let body = br#"{"error":{"code":"E2E_REQUIRED","message":"x","retryable":false,"requestId":"","details":{}}}"#;
         assert_eq!(allocation_error(426, body).code, "REPAIR_REQUIRED");
         assert_eq!(allocation_error(401, b"{}").code, "E2E_UNSUPPORTED");
-        assert_eq!(allocation_error(409, br#"{"code":"MACHINE_OFFLINE"}"#).code, "HOST_UNAVAILABLE");
+        assert_eq!(
+            allocation_error(409, br#"{"code":"MACHINE_OFFLINE"}"#).code,
+            "HOST_UNAVAILABLE"
+        );
     }
 
     #[test]
     fn an_old_relay_refusal_is_e2e_unsupported() {
         assert_eq!(allocation_error(404, b"").code, "E2E_UNSUPPORTED");
         assert_eq!(allocation_error(405, b"").code, "E2E_UNSUPPORTED");
-        assert_eq!(allocation_error(401, br#"{"code":"UNAUTHORIZED"}"#).code, "E2E_UNSUPPORTED");
-        assert_eq!(allocation_error(401, br#"{"code":"TOKEN_REVOKED"}"#).code, "UNAUTHORIZED");
-        assert_eq!(allocation_error(404, br#"{"code":"MACHINE_NOT_FOUND"}"#).code, "PAIRED_HOST_WRONG_MACHINE");
+        assert_eq!(
+            allocation_error(401, br#"{"code":"UNAUTHORIZED"}"#).code,
+            "E2E_UNSUPPORTED"
+        );
+        assert_eq!(
+            allocation_error(401, br#"{"code":"TOKEN_REVOKED"}"#).code,
+            "UNAUTHORIZED"
+        );
+        assert_eq!(
+            allocation_error(404, br#"{"code":"MACHINE_NOT_FOUND"}"#).code,
+            "PAIRED_HOST_WRONG_MACHINE"
+        );
         assert_eq!(allocation_error(426, b"").code, "REPAIR_REQUIRED");
         assert_eq!(allocation_error(409, b"").code, "HOST_UNAVAILABLE");
     }
