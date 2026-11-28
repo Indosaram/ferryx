@@ -3692,7 +3692,7 @@ mod transport {
         let mut reader = tokio::io::BufReader::new(stdout);
         let mut line = String::new();
         let read_result = tokio::time::timeout(
-            std::time::Duration::from_secs(25),
+            std::time::Duration::from_secs(50),
             reader.read_line(&mut line),
         )
         .await;
