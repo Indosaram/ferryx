@@ -76,6 +76,35 @@ mkdir -p src-tauri/gen/apple/Externals/arm64 src-tauri/gen/apple/Externals/x86_6
 echo "== ios init =="
 FERRYX_CARPLAY=1 APPLE_DEVELOPMENT_TEAM=5DUM8WPB4C APPLE_PROVISIONING_PROFILE="$PROF_NAME" bun run ios:init 2>&1 | tail -2
 
+echo "== export options =="
+# The Tauri template ships `method: debugging`, which cannot export an App Store profile.
+cat > src-tauri/gen/apple/ExportOptions.plist <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>method</key>
+    <string>app-store-connect</string>
+    <key>destination</key>
+    <string>export</string>
+    <key>signingStyle</key>
+    <string>manual</string>
+    <key>teamID</key>
+    <string>5DUM8WPB4C</string>
+    <key>provisioningProfiles</key>
+    <dict>
+        <key>com.ferryx.mobile</key>
+        <string>$PROF_NAME</string>
+    </dict>
+    <key>uploadSymbols</key>
+    <true/>
+    <key>stripSwiftSymbols</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+echo "method=app-store-connect profile=$PROF_NAME"
+
 echo "== release build (signed) =="
 set +e
 APPLE_DEVELOPMENT_TEAM=5DUM8WPB4C APPLE_PROVISIONING_PROFILE="$PROF_NAME" bun scripts/tauri.mjs ios build --target aarch64 > /tmp/rel.log 2>&1
