@@ -275,6 +275,17 @@ impl ClientError {
             ambiguous: false,
         }
     }
+    /// A transport failure: the request never reached a decision on the host.
+    ///
+    /// The code stays `HOST_UNAVAILABLE` (callers branch on it) and `machine_error` stays
+    /// `None`, so every "is this a transport failure?" predicate keeps its meaning — the
+    /// host answered nothing, so nothing may be relabeled as definitive. The cause is
+    /// logged at the failure site instead, because a bare `HOST_UNAVAILABLE` cannot
+    /// distinguish a refused dial from a reset mid-body.
+    pub(crate) fn transport_unavailable(cause: impl std::fmt::Display) -> Self {
+        tracing::warn!(%cause, "paired host transport unavailable");
+        Self::local("HOST_UNAVAILABLE")
+    }
     /// R5-N3: a structured machine rejection is definitive — the remote
     /// processed and refused the request, so it must stay non-ambiguous.
     /// Only transport/decode uncertainty (no machine_error) may be relabeled.
@@ -1442,7 +1453,7 @@ impl MachineClient {
             ) => {
                 let (socket, response) = result
                     .map_err(|_| ClientError::local("TIMEOUT"))?
-                    .map_err(|_| ClientError::local("HOST_UNAVAILABLE"))?;
+                    .map_err(|e| ClientError::transport_unavailable(format!("desktop websocket connect failed: {e}")))?;
                 Ok((socket, rd_dgram_channel_id(response.headers())))
             }
         }
@@ -1857,7 +1868,7 @@ impl MachineClient {
             result = tokio::time::timeout(Duration::from_secs(30), super::secure_http::connect_net_websocket(request, config)) =>
                 result.map_err(|_| ClientError::local("TIMEOUT"))?.map_err(|e| {
                     tracing::error!("Failed to connect to paired host websocket: {:?}", e);
-                    ClientError::local("HOST_UNAVAILABLE")
+                    ClientError::transport_unavailable(format!("paired host websocket connect failed: {e}"))
                 })?,
         };
         Ok(socket)
@@ -1907,7 +1918,7 @@ impl MachineClient {
             while let Some(chunk) = response
                 .chunk()
                 .await
-                .map_err(|_| ClientError::local("HOST_UNAVAILABLE"))?
+                .map_err(|e| ClientError::transport_unavailable(format!("response body read failed: {e}")))?
             {
                 if bytes.len() + chunk.len() > 64 * 1024 {
                     return Err(ClientError::local("PAYLOAD_TOO_LARGE"));
@@ -2146,7 +2157,7 @@ impl MachineClient {
         tokio::select! { biased;
             _=cancellation.changed()=>Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
             result=tokio::time::timeout(Duration::from_secs(budget),async {
-                let mut response=request.send().await.map_err(|_| ClientError::local("HOST_UNAVAILABLE"))?;
+                let mut response=request.send().await.map_err(|e| ClientError::transport_unavailable(format!("request send failed: {e}")))?;
                 let status=response.status();
                 if status.is_redirection() { return Err(ClientError::local("PAIRED_HOST_REDIRECT_REJECTED")); }
                 let limit=if directory {m::DIRECTORY_JSON_MAX_BYTES} else {route.response_limit};
@@ -2167,7 +2178,7 @@ impl MachineClient {
                     .map(str::to_owned);
                 let bytes=tokio::time::timeout(Duration::from_secs(budget),async {
                     let mut bytes=Vec::new();
-                    while let Some(chunk)=response.chunk().await.map_err(|_| ClientError::local("HOST_UNAVAILABLE"))? {
+                    while let Some(chunk)=response.chunk().await.map_err(|e| ClientError::transport_unavailable(format!("response body read failed: {e}")))? {
                         if bytes.len()+chunk.len()>limit { return Err(ClientError::local("PAYLOAD_TOO_LARGE")); } bytes.extend_from_slice(&chunk);
                     } Ok(bytes)
                 }).await.map_err(|_| ClientError::local("TIMEOUT"))??;

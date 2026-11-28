@@ -282,6 +282,24 @@ pub(crate) async fn post_offer(
     if matches!(status.as_u16(), 403..=405) {
         return Err(DirectConnectError::Unsupported);
     }
+    // 402 is the relay refusing this account's direct offer (no paid plan / suspended), not a
+    // transient break: the host is reachable and the relay is answering. Reporting it as a
+    // transport failure made every retry look like a network fault and logged a bare
+    // "402 Payment Required" with no hint that the relay had answered. Unsupported is the same
+    // class as 403..=405 — the host offers no usable direct route — and the worker's backoff
+    // already treats it as a long-lived condition instead of a flapping one.
+    if status.as_u16() == 402 {
+        // The relay names the reason in the body (REMOTE_SUSPENDED vs PLAN_LIMIT_REACHED) along
+        // with the plan and grace deadline. Dropping it left the operator with a bare status code
+        // and no way to tell a suspended account from an exhausted plan.
+        let body = response.text().await.unwrap_or_default();
+        tracing::warn!(
+            %status,
+            detail = %body.chars().take(512).collect::<String>(),
+            "relay refused the direct offer; staying on relay"
+        );
+        return Err(DirectConnectError::Unsupported);
+    }
     if !status.is_success() {
         return Err(transport(format!("offer rejected: {status}")));
     }

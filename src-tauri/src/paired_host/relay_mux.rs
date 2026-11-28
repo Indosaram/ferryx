@@ -235,13 +235,22 @@ where
             reg.dialing.remove(key);
             DialOutcome::Unsupported
         }
-        Err(Ok(MuxHandshakeError::Transport(_))) => {
-            registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .dialing
-                .remove(key);
-            DialOutcome::Failed(ClientError::local("HOST_UNAVAILABLE"))
+        Err(Ok(MuxHandshakeError::Transport(error))) => {
+            // A transport failure proves nothing about whether the daemon can multiplex: the
+            // stream can break during the handshake on a host that would otherwise serve mux.
+            // The legacy per-stream tunnel is known to work, so serve this request over it
+            // instead of failing, and remember the host for this generation so later requests
+            // skip the doomed dial. `evict_host` and a generation change clear the memory.
+            tracing::warn!(
+                host_id = %key.host_id,
+                generation = key.generation,
+                error = %error,
+                "relay mux handshake failed; falling back to the legacy per-stream tunnel"
+            );
+            let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
+            reg.legacy_no_mux.insert(key.clone());
+            reg.dialing.remove(key);
+            DialOutcome::Unsupported
         }
         Err(Err(client_err)) => {
             registry
