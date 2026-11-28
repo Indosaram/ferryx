@@ -2,7 +2,18 @@
 # Signed App Store archive for the CarPlay voice surface.
 # Runs from the MONOREPO ROOT on the box VM: box uploads tracked files only, so the UI is
 # built here from `ui/` rather than shipped as a prebuilt `mobile/ui-dist`.
+#
+# Signing assets are handed in through the environment, never baked into this file:
+#   SIGN_P12, SIGN_P12_PASS, SIGN_PROFILE  the distribution .p12, its password, and the
+#                                          App Store .mobileprovision
+#   ASC_KEY_B64, ASC_KEY_ID, ASC_ISSUER    optional TestFlight upload credentials
 set -euo pipefail
+SIGN_P12="${SIGN_P12:-/tmp/dist.p12}"
+SIGN_P12_PASS="${SIGN_P12_PASS:-}"
+SIGN_PROFILE="${SIGN_PROFILE:-/tmp/dist.mobileprovision}"
+for f in "$SIGN_P12" "$SIGN_PROFILE"; do
+  [ -f "$f" ] || { echo "missing signing asset: $f" >&2; exit 2; }
+done
 export PATH="$HOME/.bun/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 # Two levels up from mobile/scripts/ is the repo root. A mobile-only upload has no ui/
 # sibling, and naming the real missing input beats a confusing "No such file or directory".
@@ -33,13 +44,13 @@ security delete-keychain "$KC" 2>/dev/null || true
 security create-keychain -p sign "$KC"
 security set-keychain-settings -lut 21600 "$KC"
 security unlock-keychain -p sign "$KC"
-security import /tmp/dist.p12 -k "$KC" -P ferryx -T /usr/bin/codesign -T /usr/bin/security
+security import "$SIGN_P12" -k "$KC" -P "$SIGN_P12_PASS" -T /usr/bin/codesign -T /usr/bin/security
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k sign "$KC" 2>&1 | tail -1
 security list-keychains -d user -s "$KC" ~/Library/Keychains/login.keychain-db /Library/Keychains/System.keychain
 mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
-PROF_UUID=$(security cms -D -i /tmp/dist.mobileprovision | plutil -extract UUID raw -o - -)
-PROF_NAME=$(security cms -D -i /tmp/dist.mobileprovision | plutil -extract Name raw -o - -)
-cp /tmp/dist.mobileprovision ~/Library/MobileDevice/Provisioning\ Profiles/$PROF_UUID.mobileprovision
+PROF_UUID=$(security cms -D -i "$SIGN_PROFILE" | plutil -extract UUID raw -o - -)
+PROF_NAME=$(security cms -D -i "$SIGN_PROFILE" | plutil -extract Name raw -o - -)
+cp "$SIGN_PROFILE" ~/Library/MobileDevice/Provisioning\ Profiles/$PROF_UUID.mobileprovision
 echo "-- profile: $PROF_NAME ($PROF_UUID)"
 echo "-- identities:"; security find-identity -p codesigning "$KC" 2>&1 | grep -c "Apple Distribution" || true
 
@@ -137,3 +148,17 @@ if [ -n "$IPA" ]; then
   echo "-- CarPlay scene in Info.plist:"; plutil -extract UIApplicationSceneManifest xml1 -o - "$APP/Info.plist" 2>/dev/null | grep -c "CarPlay" || true
 fi
 echo "== RELEASE OK =="
+
+# A box job runs on a fresh VM, so the IPA exists only inside the job that built it.
+# Build and upload therefore have to be one job; a separate upload job finds no artifact.
+if [ -n "${ASC_KEY_B64:-}" ]; then
+  echo "== upload to TestFlight =="
+  mkdir -p ~/private_keys
+  printf '%s' "$ASC_KEY_B64" | base64 -d > ~/private_keys/AuthKey.p8
+  chmod 600 ~/private_keys/AuthKey.p8
+  xcrun altool --upload-app -f "$IPA" --type ios \
+    --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER" 2>&1 | tail -16
+  echo "== UPLOAD DONE =="
+else
+  echo "(no ASC_KEY_B64; skipping upload)"
+fi
