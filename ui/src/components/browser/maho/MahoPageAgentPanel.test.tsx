@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { BrowserStoreTab } from "../../../state/browserStore";
 import type { BrowserAgentActivity } from "./MahoAgentControl";
-import { buildBrowserPageAgentInstruction, MahoPageAgentPanel } from "./MahoPageAgentPanel";
+import { buildBrowserPageAgentInstruction, MahoPageAgentPanel, type PageAgentConverseFn } from "./MahoPageAgentPanel";
 
 afterEach(() => {
   cleanup();
@@ -55,7 +55,7 @@ describe("MahoPageAgentPanel", () => {
   });
 
   it("converses with the app-channel supervisor without requiring a projectId and renders the reply", async () => {
-    const converse = vi.fn(async () => ({
+    const converse = vi.fn<PageAgentConverseFn>(async () => ({
       reply: { id: "reply-1", text: "Two checks passed; clicking Merge on PR #51 now.", createdAt: 1000 },
     }));
     render(
@@ -72,7 +72,7 @@ describe("MahoPageAgentPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send to page agent" }));
 
     await waitFor(() => expect(converse).toHaveBeenCalledTimes(1));
-    const arg = converse.mock.calls[0][0];
+    const [arg] = converse.mock.calls[0]!;
     expect(arg.mentions).toEqual([]);
     expect(arg.text).toContain("browserId=tab-pr-1");
     expect(arg.text).toContain("Summarize the checks and click Merge");
@@ -81,7 +81,7 @@ describe("MahoPageAgentPanel", () => {
 
   it("auto-submits a pendingPrompt and offers one-click supervisor enable + retry when offline", async () => {
     const converse = vi
-      .fn()
+      .fn<PageAgentConverseFn>()
       .mockRejectedValueOnce({ code: "SUPERVISOR_OFFLINE", message: "Daemon hub is stopped" })
       .mockResolvedValueOnce({
         reply: { id: "reply-2", text: "Filled the checkout form.", createdAt: 2000 },
