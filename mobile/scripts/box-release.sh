@@ -78,6 +78,8 @@ FERRYX_CARPLAY=1 APPLE_DEVELOPMENT_TEAM=5DUM8WPB4C APPLE_PROVISIONING_PROFILE="$
 
 echo "== export options =="
 # The Tauri template ships `method: debugging`, which cannot export an App Store profile.
+# The heredoc is quoted so nothing else expands, then the profile name is substituted:
+# Xcode resolves the profile by name, and a literal `$PROF_NAME` matches nothing.
 cat > src-tauri/gen/apple/ExportOptions.plist <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -94,7 +96,7 @@ cat > src-tauri/gen/apple/ExportOptions.plist <<'PLIST'
     <key>provisioningProfiles</key>
     <dict>
         <key>com.ferryx.mobile</key>
-        <string>$PROF_NAME</string>
+        <string>__PROFILE_NAME__</string>
     </dict>
     <key>uploadSymbols</key>
     <true/>
@@ -103,6 +105,12 @@ cat > src-tauri/gen/apple/ExportOptions.plist <<'PLIST'
 </dict>
 </plist>
 PLIST
+python3 - "$PROF_NAME" <<'PY'
+import pathlib, sys
+name = sys.argv[1]
+p = pathlib.Path("src-tauri/gen/apple/ExportOptions.plist")
+p.write_text(p.read_text().replace("__PROFILE_NAME__", name))
+PY
 echo "method=app-store-connect profile=$PROF_NAME"
 
 echo "== release build (signed) =="
