@@ -152,6 +152,14 @@ describe("VaultApprovalCard", () => {
     );
   });
 
+  it("marks the interpreter warning as destructive", async () => {
+    backend([interpreterApproval]);
+    render(<VaultApprovalCard />);
+    const warning = await screen.findByTestId("vault-interpreter-warning");
+    expect(warning.className).toContain("bg-destructive/10");
+    expect(warning.className).toContain("text-destructive");
+  });
+
   it("does not require the interpreter box for a non-interpreter program", async () => {
     backend([execApproval]);
     render(<VaultApprovalCard />);

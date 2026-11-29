@@ -61,6 +61,20 @@ describe("VaultAuditSection", () => {
     expect(verdict).toHaveTextContent("rotate affected credentials");
   });
 
+  it("renders structured sequence and reason when the message carries neither", async () => {
+    vault.verifyVaultAudit.mockRejectedValue({
+      code: "AUDIT_TAMPER",
+      message: "verification failed",
+      details: { seq: 7, reason: "PreviousHashMismatch" },
+    });
+    render(<VaultAuditSection />);
+    fireEvent.click(screen.getByTestId("vault-audit-verify"));
+    const verdict = await screen.findByTestId("vault-audit-unverified");
+    expect(verdict).toHaveTextContent("verification failed");
+    expect(screen.getByTestId("vault-audit-seq")).toHaveTextContent("7");
+    expect(screen.getByTestId("vault-audit-reason")).toHaveTextContent("PreviousHashMismatch");
+  });
+
   it("never calls a failed chain intact", async () => {
     vault.verifyVaultAudit.mockRejectedValue({ code: "BROKER_UNAVAILABLE", message: "no writer" });
     render(<VaultAuditSection />);

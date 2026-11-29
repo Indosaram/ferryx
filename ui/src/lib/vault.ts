@@ -147,6 +147,13 @@ export function vaultErrorCode(err: unknown): string {
   return extractVaultError(err).code;
 }
 
+/** The broker emits six raw digits; keep an already formatted code unchanged. */
+export function formatSasCode(raw: string): string {
+  const digits = raw.trim();
+  if (!/^\d{6}$/.test(digits)) return digits;
+  return `${digits.slice(0, 3)}-${digits.slice(3)}`;
+}
+
 function hasTauriInternals(): boolean {
   if (typeof window === "undefined") return false;
   return "__TAURI_INTERNALS__" in window;

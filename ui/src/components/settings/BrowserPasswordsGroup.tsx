@@ -21,6 +21,7 @@ import { SegmentedControl } from "../ui/SegmentedControl";
 import { SettingsGroup } from "./primitives";
 import { VaultAuditSection } from "./vault/VaultAuditSection";
 import { VaultDevicesSection } from "./vault/VaultDevicesSection";
+import { VaultMcpSection } from "./vault/VaultMcpSection";
 import { VaultPolicySection } from "./vault/VaultPolicySection";
 import { VaultSecretsSection } from "./vault/VaultSecretsSection";
 
@@ -28,7 +29,7 @@ const MIN_LENGTH = 8;
 const MAX_LENGTH = 128;
 const DEFAULT_LENGTH = 20;
 
-type PasswordsTab = "logins" | "secrets" | "policy" | "audit" | "devices";
+type PasswordsTab = "logins" | "secrets" | "policy" | "audit" | "devices" | "mcp";
 
 const TABS: readonly { value: PasswordsTab; label: string }[] = [
   { value: "logins", label: "Browser logins" },
@@ -36,6 +37,7 @@ const TABS: readonly { value: PasswordsTab; label: string }[] = [
   { value: "policy", label: "Policy" },
   { value: "audit", label: "Audit" },
   { value: "devices", label: "Devices" },
+  { value: "mcp", label: "Agent MCP" },
 ];
 
 /**
@@ -390,6 +392,7 @@ export function BrowserPasswordsGroup() {
         {tab === "policy" ? <VaultPolicySection /> : null}
         {tab === "audit" ? <VaultAuditSection /> : null}
         {tab === "devices" ? <VaultDevicesSection /> : null}
+        {tab === "mcp" ? <VaultMcpSection /> : null}
       </div>
     </SettingsGroup>
   );

@@ -62,7 +62,7 @@ export function VaultMcpSection() {
   };
 
   return (
-    <div className="space-y-2">
+    <div data-testid="vault-mcp-section" className="space-y-2">
       {!loaded ? (
         <div data-testid="vault-mcp-unloaded" className="text-[11px]">
           {error ? (

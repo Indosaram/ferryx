@@ -128,7 +128,7 @@ export function VaultApprovalCard() {
           {isInterpreter ? (
             <div
               data-testid="vault-interpreter-warning"
-              className="mt-2 rounded-md bg-status-warning-container p-2 text-[11px] text-status-warning-on"
+              className="mt-2 rounded-md border border-destructive/40 bg-destructive/10 p-2 text-[11px] text-destructive"
             >
               <p className="flex items-start gap-1.5 font-medium">
                 <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />

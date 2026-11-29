@@ -13,7 +13,7 @@ import {
 type VerifyState =
   | { status: "idle" }
   | { status: "ok"; verification: VaultAuditVerification }
-  | { status: "failed"; code: string; message: string };
+  | { status: "failed"; code: string; message: string; seq?: number; reason?: string };
 
 /** Read-only audit trail with an explicit chain verification. */
 export function VaultAuditSection() {
@@ -47,8 +47,11 @@ export function VaultAuditSection() {
         (failure: unknown) => {
           // A failed walk is either a tampered chain or an unreachable broker; both mean the
           // ledger cannot be trusted right now, so neither is reported as intact.
-          const { code, message } = extractVaultError(failure);
-          setState({ status: "failed", code, message });
+          const { code, message, details } = extractVaultError(failure);
+          const info = details && typeof details === "object" ? (details as Record<string, unknown>) : {};
+          const seq = typeof info.seq === "number" ? info.seq : typeof info.errorSeq === "number" ? info.errorSeq : undefined;
+          const reason = typeof info.reason === "string" ? info.reason : undefined;
+          setState({ status: "failed", code, message, seq, reason });
         },
       )
       .finally(() => setBusy(false));
@@ -92,6 +95,12 @@ export function VaultAuditSection() {
         >
           <p className="font-medium">The audit chain could not be verified ({state.code}).</p>
           <p className="mt-0.5 break-words">{state.message}</p>
+          {state.seq !== undefined ? (
+            <p data-testid="vault-audit-seq" className="mt-0.5">Broke at event {state.seq}.</p>
+          ) : null}
+          {state.reason ? (
+            <p data-testid="vault-audit-reason" className="mt-0.5 break-words">Reason: {state.reason}</p>
+          ) : null}
           <p className="mt-0.5">Treat the ledger as untrusted and rotate affected credentials.</p>
         </div>
       ) : null}

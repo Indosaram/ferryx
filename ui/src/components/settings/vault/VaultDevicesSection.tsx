@@ -5,6 +5,7 @@ import { Button } from "../../ui/button";
 import {
   approveVaultDeviceJoin,
   extractVaultError,
+  formatSasCode,
   listVaultDeviceJoins,
   listVaultDevices,
   removeVaultDevice,
@@ -113,7 +114,7 @@ export function VaultDevicesSection() {
               </p>
               <p className="mt-1 text-muted-foreground">Confirm the same code appears on both screens:</p>
               <p data-testid="vault-sas-code" className="mt-0.5 font-mono text-[13px] tabular-nums">
-                {join.sasCode}
+                {formatSasCode(join.sasCode)}
               </p>
               <label className="mt-1.5 flex items-start gap-2">
                 <input

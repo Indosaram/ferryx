@@ -36,6 +36,12 @@ describe("VaultDevicesSection", () => {
     expect(await screen.findByTestId("vault-sas-code")).toHaveTextContent("412-908");
   });
 
+  it("formats a raw six-digit SAS as two groups of three", async () => {
+    vault.listVaultDeviceJoins.mockResolvedValue([{ ...join, sasCode: "412908" }]);
+    render(<VaultDevicesSection />);
+    expect(await screen.findByTestId("vault-sas-code")).toHaveTextContent("412-908");
+  });
+
   it("refuses to approve a join until both codes are confirmed", async () => {
     render(<VaultDevicesSection />);
     const approve = await screen.findByTestId("vault-join-approve");
