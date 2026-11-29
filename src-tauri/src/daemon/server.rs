@@ -7247,6 +7247,10 @@ impl DaemonServer {
         // the developer's real vault.
         if crate::vault::broker_starts_in_this_process() {
             self.vault.start(crate::vault::vault_home()).await;
+            #[cfg(not(test))]
+            if let Some(broker) = self.vault.broker().await {
+                crate::vault::cloud_secrets::install_default_lookup(broker);
+            }
         }
 
         // Both platform listeners share this call site: unix binds the socket path, every other

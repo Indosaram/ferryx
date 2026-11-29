@@ -6,6 +6,8 @@
 //! `vault-agent.token` where there are no unix sockets).
 
 pub mod broker_host;
+pub mod cli;
+pub mod cloud_secrets;
 pub mod owner_ipc;
 
 pub use broker_host::{

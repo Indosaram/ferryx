@@ -57,8 +57,36 @@ pub fn load_var(key: &str) -> Option<String> {
             return Some(trimmed.to_string());
         }
     }
-    let path = secrets_file_path()?;
-    load_var_from(&path, key)
+    load_var_from_sources(
+        key,
+        &crate::vault::cloud_secrets::injected_secret,
+        secrets_file_path().as_deref(),
+    )
+}
+
+/// Tests the precedence without touching process-global state or the real home directory.
+pub fn load_var_from_sources(
+    key: &str,
+    vault_lookup: impl Fn(&str) -> Option<String>,
+    legacy_path: Option<&Path>,
+) -> Option<String> {
+    if let Some(value) = vault_lookup(key) {
+        return Some(value);
+    }
+    let path = legacy_path?;
+    let value = load_var_from(path, key)?;
+    warn_legacy_plaintext_once();
+    Some(value)
+}
+
+fn warn_legacy_plaintext_once() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        tracing::warn!(
+            "cloud provider secrets were loaded from a plaintext env file; \
+             move them into the vault and remove that file"
+        );
+    });
 }
 
 pub fn load_var_from(path: &Path, key: &str) -> Option<String> {
@@ -364,6 +392,45 @@ not a valid line
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn vault_value_is_preferred_over_legacy_file_and_survives_its_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("compute-secrets.env");
+        std::fs::write(&legacy, "DAYTONA_API_KEY=from-legacy\n").unwrap();
+        let key = "DAYTONA_API_KEY";
+        assert_eq!(
+            load_var_from_sources(key, |_| Some("from-vault".into()), Some(&legacy)).as_deref(),
+            Some("from-vault")
+        );
+        std::fs::remove_file(&legacy).unwrap();
+        assert_eq!(
+            load_var_from_sources(key, |_| Some("from-vault".into()), None).as_deref(),
+            Some("from-vault")
+        );
+        assert_eq!(
+            load_var_from_sources(key, |_| None, None),
+            None
+        );
+    }
+
+    #[test]
+    fn legacy_file_is_consulted_only_after_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("compute-secrets.env");
+        std::fs::write(&legacy, "DAYTONA_API_KEY=from-legacy\n").unwrap();
+        let mut calls = Vec::new();
+        let value = load_var_from_sources(
+            "DAYTONA_API_KEY",
+            |key| {
+                calls.push(key.to_owned());
+                None
+            },
+            Some(&legacy),
+        );
+        assert_eq!(value.as_deref(), Some("from-legacy"));
+        assert_eq!(calls, vec!["DAYTONA_API_KEY".to_owned()]);
     }
 
     #[test]

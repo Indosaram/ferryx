@@ -349,6 +349,12 @@ impl VaultBrokerSlot {
         }
     }
 
+    /// Broker held by this daemon generation, when one is running.
+    pub async fn broker(&self) -> Option<Arc<Broker>> {
+        let guard = self.host.lock().await;
+        guard.as_ref().and_then(VaultBrokerHost::broker).cloned()
+    }
+
     /// Readiness without waiting on a running owner operation.
     #[must_use]
     pub fn status(&self) -> VaultBrokerStatus {

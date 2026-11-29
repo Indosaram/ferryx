@@ -209,7 +209,9 @@ stop <name> | resume <name> | delete <name>\n  \
 socket <name>            (MODE=A: prints the local socket path)\n  \
 mhc <name> -- <args...>  (MODE=B: runs the engine on the box)\n  \
 exec <name> -- <cmd...>  (one-shot command on the box, exit code passthrough)\n  \
-reconcile                (the reaper entry calls this every 5 minutes)";
+reconcile                (the reaper entry calls this every 5 minutes)
+  \
+secrets migrate [--cleanup] [--json]  (owner-gated copy into vault items)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloudCliCommand {
@@ -261,6 +263,7 @@ pub enum CloudCliCommand {
     Mhc { name: String, argv: Vec<String> },
     Exec { name: String, argv: Vec<String> },
     Reconcile,
+    SecretsMigrate { cleanup: bool, json: bool },
 }
 
 /// Parse `ferryx-cli cloud ...`.
@@ -559,6 +562,23 @@ where
             })
         }
         "reconcile" if rest.is_empty() => Ok(CloudCliCommand::Reconcile),
+        "secrets" => {
+            let mut cleanup = false;
+            let mut json = false;
+            let mut saw_migrate = false;
+            for item in rest {
+                match item.as_str() {
+                    "migrate" => saw_migrate = true,
+                    "--cleanup" => cleanup = true,
+                    "--json" => json = true,
+                    other => return Err(format!("unknown cloud secrets option `{other}`\n{CLOUD_USAGE}")),
+                }
+            }
+            if !saw_migrate {
+                return Err(format!("missing cloud secrets command\n{CLOUD_USAGE}"));
+            }
+            Ok(CloudCliCommand::SecretsMigrate { cleanup, json })
+        }
         _ => Err(format!("unknown cloud verb `{verb}`\n{CLOUD_USAGE}")),
     }
 }
@@ -658,6 +678,9 @@ async fn run(command: CloudCliCommand) -> i32 {
     if matches!(command, CloudCliCommand::Help) {
         println!("{CLOUD_USAGE}");
         return EXIT_OK;
+    }
+    if let CloudCliCommand::SecretsMigrate { cleanup, json } = command {
+        return crate::vault::cli::run_migrate_secrets(cleanup, json).await;
     }
     if let CloudCliCommand::Providers { json } = command {
         return list_providers(json);
@@ -3629,6 +3652,20 @@ mod tests {
             parse(&["ferryx-cli", "cloud", "socket", "box-1"]),
             Ok(CloudCliCommand::Socket { name: "box-1".into() })
         );
+    }
+
+    #[test]
+    fn secrets_migrate_is_a_counts_only_owner_verb() {
+        assert_eq!(
+            parse(&["ferryx-cli", "cloud", "secrets", "migrate"]),
+            Ok(CloudCliCommand::SecretsMigrate { cleanup: false, json: false })
+        );
+        assert_eq!(
+            parse(&["ferryx-cli", "cloud", "secrets", "migrate", "--cleanup", "--json"]),
+            Ok(CloudCliCommand::SecretsMigrate { cleanup: true, json: true })
+        );
+        assert!(parse(&["ferryx-cli", "cloud", "secrets"]).is_err());
+        assert!(parse(&["ferryx-cli", "cloud", "secrets", "migrate", "--secret", "x"]).is_err());
     }
 
     #[test]
