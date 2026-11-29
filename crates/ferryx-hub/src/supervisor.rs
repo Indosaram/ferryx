@@ -3811,6 +3811,7 @@ pub mod ownership;
 pub mod goal_report;
 pub mod health;
 pub mod lessons;
+pub mod measurements;
 pub mod memory;
 pub mod obligations;
 pub mod memory_import;

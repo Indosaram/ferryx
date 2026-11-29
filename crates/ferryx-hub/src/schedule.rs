@@ -635,7 +635,7 @@ pub async fn health_lines(pool: &SqlitePool) -> Result<Vec<String>> {
     )
     .fetch_all(pool)
     .await?;
-    Ok(rows
+    let mut lines: Vec<String> = rows
         .into_iter()
         .map(|(id, expression, next)| {
             format!(
@@ -643,7 +643,17 @@ pub async fn health_lines(pool: &SqlitePool) -> Result<Vec<String>> {
                 next.unwrap_or_else(|| "paused".into())
             )
         })
-        .collect())
+        .collect();
+    // The supervisor's last seven UTC days: the table `docs/supervisor/measurements.md`
+    // explains. Cron lines above keep their `•` prefix; these are grouped under one header.
+    let measured = crate::supervisor::measurements::last_n_days(pool, 7).await?;
+    lines.push("supervisor measurements (last 7 UTC days):".to_owned());
+    lines.extend(
+        crate::supervisor::measurements::format_health_table(&measured)
+            .lines()
+            .map(str::to_owned),
+    );
+    Ok(lines)
 }
 
 /// Runs one scheduled job and writes a `cron_runs` row. A publishing job is refused

@@ -1383,13 +1383,20 @@ pub async fn status(State(state): State<HttpState>) -> Json<Value> {
     }))
 }
 
-pub async fn health() -> Json<Value> {
+pub async fn health(State(state): State<HttpState>) -> Json<Value> {
+    // The supervisor's last seven UTC days: the daily rows behind
+    // `docs/supervisor/measurements.md`, so the desktop and the phone read the same numbers as
+    // `ferryx-cli hub health`. A rollup failure is a null block, never an unhealthy hub.
+    let measurements = crate::supervisor::measurements::health_summary(&state.pool)
+        .await
+        .ok();
     Json(json!({
         "ok": true,
         "service": "ferryx-hub",
         "status": "ok",
         "uptime_seconds": started().elapsed().as_secs(),
         "time": now_rfc3339(),
+        "supervisor_measurements": measurements,
     }))
 }
 
@@ -1974,6 +1981,16 @@ mod tests {
             (health["ok"].clone(), health["status"].clone()),
             (json!(true), json!("ok"))
         );
+        // The health JSON carries the same seven measurement days the control status reply does.
+        let days = health["supervisor_measurements"]["days"]
+            .as_array()
+            .expect("measurement days");
+        assert_eq!(days.len(), 7);
+        assert_eq!(days[0]["model_calls_total"], 0);
+        assert!(health["supervisor_measurements"]["table"]
+            .as_str()
+            .expect("measurement table")
+            .contains("wake p50/p95"));
     }
 
     #[test]

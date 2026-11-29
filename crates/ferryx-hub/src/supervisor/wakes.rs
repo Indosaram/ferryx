@@ -719,6 +719,31 @@ async fn last_delivery(
     Ok(last.map(|last| parse_time(&last, now)))
 }
 
+/// The earliest moment the wakes a turn consumed started waiting: a deferred wake's `due_at`,
+/// otherwise its creation. `None` when no wake id names a readable row.
+async fn earliest_wake_start(
+    pool: &SqlitePool,
+    wake_ids: &[i64],
+) -> Result<Option<DateTime<Utc>>, SupervisorError> {
+    let mut earliest: Option<DateTime<Utc>> = None;
+    for id in wake_ids {
+        let row: Option<(Option<String>, String)> = sqlx::query_as(
+            "SELECT due_at, created_at FROM supervisor_pending_wakes WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+        let Some((due_at, created_at)) = row else {
+            continue;
+        };
+        let Some(start) = super::measurements::wake_start(due_at.as_deref(), &created_at) else {
+            continue;
+        };
+        earliest = Some(earliest.map_or(start, |earliest| earliest.min(start)));
+    }
+    Ok(earliest)
+}
+
 /// Settles a turn (or, with no turn, closes wakes of an ended goal): one receipt per wake and
 /// the wakes consumed, in one transaction.
 async fn settle_wakes(
@@ -728,6 +753,12 @@ async fn settle_wakes(
     now: DateTime<Utc>,
 ) -> Result<(), SupervisorError> {
     let stamp = now.to_rfc3339();
+    // T7: how long a delivered turn waited, from the earliest consumed wake's start. Read before
+    // the settle and recorded after its commit, so a measurement never holds up a settle.
+    let started = match turn {
+        Some((_, "delivered")) => earliest_wake_start(pool, wake_ids).await?,
+        _ => None,
+    };
     let mut tx = pool.begin_write().await?;
     let (turn_id, disposition) = match turn {
         Some((turn_id, state)) => {
@@ -765,6 +796,17 @@ async fn settle_wakes(
         .await?;
     }
     tx.commit().await?;
+    if let (Some(start), Some((turn_id, _))) = (started, turn) {
+        let latency = now.signed_duration_since(start).num_milliseconds();
+        if latency >= 0 {
+            let day = start.format("%Y-%m-%d").to_string();
+            if let Err(error) =
+                super::measurements::record_wake_latency(pool, &day, latency, &stamp).await
+            {
+                tracing::warn!(%error, turn_id, day = %day, "wake latency sample was not recorded");
+            }
+        }
+    }
     Ok(())
 }
 

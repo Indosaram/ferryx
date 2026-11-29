@@ -5687,6 +5687,10 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         launch.hub.owner_session().storage_key(),
     )));
     tasks.push(tokio::spawn(ferryx_hub::retention::serve(launch.hub.pool.clone())));
+    // T7: hourly supervisor measurement rollup (see docs/supervisor/measurements.md).
+    tasks.push(tokio::spawn(ferryx_hub::supervisor::measurements::serve(
+        launch.hub.pool.clone(),
+    )));
     tasks.push(tokio::spawn(ferryx_hub::inbox_cards::approval::run_age_sweep(
         launch.hub.pool.clone(),
     )));

@@ -388,7 +388,6 @@ async fn reports_batch_on_the_oldest_and_an_owner_pause_skips_the_window() {
     let handler = Recorder::plain();
     let judge = CountingJudge::new(0.9);
     let scheduler = WakeScheduler::new(pool.clone(), handler.clone()).with_judge(judge.clone());
-
     let setup = scheduler.tick(epoch()).await.unwrap();
     assert_eq!(
         setup.delivered.len(),
@@ -398,6 +397,13 @@ async fn reports_batch_on_the_oldest_and_an_owner_pause_skips_the_window() {
     assert!(handler.last().has(WakeCause::TurnSettled));
     assert!(handler.last().urgent);
     assert_eq!(judge.calls(), 0, "a settle is never judged");
+    // T7: the settle wake was created and delivered in the same tick (0 ms wait).
+    let samples: Vec<(String, i64)> =
+        sqlx::query_as("SELECT day, latency_ms FROM supervisor_wake_latencies ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(samples, vec![("2026-10-27".to_owned(), 0)], "{samples:?}");
 
     let t0 = epoch() + secs(100);
     for (offset, event_id) in [(0, "rep-0"), (1, "rep-1"), (2, "rep-2"), (3, "rep-3")] {
@@ -440,6 +446,20 @@ async fn reports_batch_on_the_oldest_and_an_owner_pause_skips_the_window() {
         )
         .await,
         0
+    );
+    // T7: the report batch had due_at = t0 + 30 s and delivered right on time (0 ms past due).
+    let samples: Vec<(String, i64)> =
+        sqlx::query_as("SELECT day, latency_ms FROM supervisor_wake_latencies ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        samples,
+        vec![
+            ("2026-10-27".to_owned(), 0),
+            ("2026-10-27".to_owned(), 0),
+        ],
+        "{samples:?}"
     );
 
     let t1 = t0 + secs(60);
