@@ -64,7 +64,7 @@ fn seed_fifty_legacy_logins(dir: &Path, keystore: &MemoryKeyStore) -> Vec<Expect
 
 fn paired_controller(state: &mut AuthorityState, now: Instant) -> ControllerId {
     let id = ControllerId::generate();
-    let secret = "test-controller-secret-1234";
+    let secret = "test-controller-secret-0123456789abcdef0123";
     let approval = state
         .request_pairing(id, "qa-agent", secret, now)
         .expect("pairing requested");
