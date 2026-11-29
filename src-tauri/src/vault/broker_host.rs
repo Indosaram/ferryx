@@ -948,7 +948,7 @@ mod tests {
                 serde_json::json!({ "method": "audit.verify", "params": {} }),
             )
             .await,
-            Err(super::owner_ipc::OwnerError::Broker(
+            Err(crate::vault::owner_ipc::OwnerError::Broker(
                 VaultBrokerError::Unavailable
             ))
         );
