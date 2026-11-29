@@ -8,7 +8,7 @@ use keyferryx_core::lease::{Lease, LeaseError, LeaseStateStore, Purpose};
 use zeroize::Zeroizing;
 
 use crate::browser::agent::authority::AuthorityState;
-use crate::browser::agent::protocol::ControllerId;
+use crate::browser::agent::ControllerId;
 
 use super::autofill::fill_for_page;
 use super::origin::{canonicalize_origin, credential_origin_matches, origin_of_page};

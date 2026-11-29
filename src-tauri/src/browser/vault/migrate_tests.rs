@@ -5,8 +5,8 @@ use keyferryx_core::identity::{load_for_broker, DeviceId, Identity, MemoryStore}
 use keyferryx_core::lease::{Lease, LeaseInput, Purpose};
 use keyferryx_core::store::{ItemId, ItemKind, Store};
 
-use crate::browser::agent::authority::{ApprovalResolution, AuthorityState, GrantScope};
-use crate::browser::agent::protocol::ControllerId;
+use crate::browser::agent::authority::AuthorityState;
+use crate::browser::agent::{ApprovalResolution, ControllerId, GrantScope};
 
 use super::agent_fill::{
     browser_fill_login, AgentFillContext, AgentFillError, LeaseVerification, VerifiedLease,

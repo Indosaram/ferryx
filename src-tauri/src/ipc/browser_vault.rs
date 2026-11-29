@@ -10,7 +10,9 @@
 //! or backend locks. Closing a tab (`forget_browser`) and the status error path therefore never
 //! wait on a keystore. Lock order: `opening`, then `store`, then `prompts`; `backend` is a leaf.
 
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
