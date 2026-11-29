@@ -127,7 +127,7 @@ impl AuditSink for BrokerAuditSink<'_> {
             ts,
             device_id: self.identity.device_id().to_string(),
             writer_epoch: self.writer_epoch,
-            event: event_name(&record.event).to_owned(),
+            event: event_name(&record.event)?.to_owned(),
             principal: Some(record.principal.clone()),
             item_id: record.item_id.clone(),
             lease_id: record.lease_id.clone(),
@@ -156,23 +156,27 @@ impl AuditSink for BrokerAuditSink<'_> {
     }
 }
 
-const fn event_name(event: &Event) -> &'static str {
+fn event_name(event: &Event) -> Result<&'static str, DeviceSyncError> {
     match event {
-        Event::LeaseIssued => "lease_issued",
-        Event::LeaseUsed => "lease_used",
-        Event::LeaseDenied => "lease_denied",
-        Event::Approved => "approved",
-        Event::Rejected => "rejected",
-        Event::Revoked => "revoked",
-        Event::ItemAdded => "item_added",
-        Event::ItemUpdated => "item_updated",
-        Event::ItemDeleted => "item_deleted",
-        Event::DeviceAdded => "device_added",
-        Event::DeviceRevoked => "device_revoked",
-        Event::PolicyApplied => "policy_applied",
-        Event::PolicyIntegrity => "policy_integrity",
-        Event::BrokerStarted => "broker_started",
-        Event::BrokerStopped => "broker_stopped",
+        Event::LeaseIssued => Ok("lease_issued"),
+        Event::LeaseUsed => Ok("lease_used"),
+        Event::LeaseDenied => Ok("lease_denied"),
+        Event::Approved => Ok("approved"),
+        Event::Rejected => Ok("rejected"),
+        Event::Revoked => Ok("revoked"),
+        Event::ItemAdded => Ok("item_added"),
+        Event::ItemUpdated => Ok("item_updated"),
+        Event::ItemDeleted => Ok("item_deleted"),
+        Event::DeviceAdded => Ok("device_added"),
+        Event::DeviceRevoked => Ok("device_revoked"),
+        Event::PolicyApplied => Ok("policy_applied"),
+        Event::PolicyIntegrity => Ok("policy_integrity"),
+        Event::BrokerStarted => Ok("broker_started"),
+        Event::BrokerStopped => Ok("broker_stopped"),
+        other => {
+            tracing::warn!(?other, "Unhandled non-exhaustive keyferryx audit event");
+            Err(DeviceSyncError::Audit)
+        }
     }
 }
 
