@@ -68,6 +68,7 @@ pub mod retention;
 pub mod schedule;
 pub mod security;
 pub mod sessions;
+pub mod spend_guard;
 pub mod storage;
 pub mod supervisor;
 pub mod table_image;

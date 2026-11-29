@@ -237,6 +237,28 @@ async fn no_reminder_while_working_or_waiting_on_owner() {
 }
 
 #[tokio::test]
+async fn a_quota_blocked_lane_is_silent_and_gets_exactly_one_lead_notice() {
+    let rig = rig(Backend::Claude, AgentState::Idle).await;
+    // The guard emits one notice when it first records the block; two more records are no-ops.
+    for at in [1, 2, 3] {
+        assert_eq!(
+            crate::spend_guard::mark_quota_blocked(&rig.pool, "ledger", "429 usage limit", at).await.unwrap(),
+            at == 1,
+        );
+    }
+    rig.minutes(0, 120).await;
+    assert!(rig.reminders().is_empty(), "a blocked lane is never nudged");
+    assert!(rig.events(STALL_EVENT).await.is_empty(), "a blocked lane is never stalled");
+    assert!(rig.events(OBSTACLE_EVENT).await.is_empty(), "a blocked lane is never held again");
+    let notices: Vec<String> = sqlx::query_scalar(
+        "SELECT body FROM lane_events WHERE lane_key = 'ledger' AND kind = ?",
+    )
+    .bind(crate::spend_guard::QUOTA_NOTICE_EVENT)
+    .fetch_all(&rig.pool).await.unwrap();
+    assert_eq!(notices.len(), 1, "exactly one lead notice");
+}
+
+#[tokio::test]
 async fn an_observe_only_backend_gets_no_reminders() {
     for backend in [Backend::PairedHost, Backend::MhcEngine, Backend::Unknown] {
         let rig = rig(backend, AgentState::Idle).await;

@@ -1,0 +1,638 @@
+//! Code-level spend refusal, offer fencing and model-pin enforcement (T5).
+//!
+//! The hub never buys credit, resets a quota, enables overage or switches account, provider or
+//! model outside the owner-configured fallback chain. An mhc dialog or event offering one of
+//! those is cancelled at once; three offers on a session inside ten minutes fence it. A
+//! provider overage signal fences before the next request, and a fully exhausted quota blocks
+//! the lane so oversight stops reminding and the lead gets exactly one notice.
+//!
+//! Every decision is pure or a small idempotent database write; nothing here calls a model.
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde::Serialize;
+use sqlx::SqlitePool;
+use thiserror::Error;
+
+use crate::error::Result;
+use crate::storage::WriteTx;
+
+/// Offers counted toward a session fence within this window.
+pub const FENCE_WINDOW_MS: i64 = 10 * 60 * 1000;
+/// Offers in the window that fence the session.
+pub const FENCE_THRESHOLD: i64 = 3;
+/// Event kind of the single lead notice for a quota-blocked lane.
+pub const QUOTA_NOTICE_EVENT: &str = "spend_quota_blocked";
+
+/// Exactly what the hub refuses to do, whatever an engine or a worker asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refusal {
+    QuotaReset,
+    CreditPurchase,
+    OverageEnable,
+    AccountSwitch,
+    ProviderSwitch,
+    ModelSwitch,
+}
+
+impl Refusal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::QuotaReset => "quota_reset",
+            Self::CreditPurchase => "credit_purchase",
+            Self::OverageEnable => "overage_enable",
+            Self::AccountSwitch => "account_switch",
+            Self::ProviderSwitch => "provider_switch",
+            Self::ModelSwitch => "model_switch",
+        }
+    }
+
+    /// Machine code of a typed refusal; also the value persisted for an observed offer.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::QuotaReset => "SPEND_QUOTA_RESET_REFUSED",
+            Self::CreditPurchase => "SPEND_CREDIT_PURCHASE_REFUSED",
+            Self::OverageEnable => "SPEND_OVERAGE_REFUSED",
+            Self::AccountSwitch => "SPEND_ACCOUNT_SWITCH_REFUSED",
+            Self::ProviderSwitch => "SPEND_PROVIDER_SWITCH_REFUSED",
+            Self::ModelSwitch => "SPEND_MODEL_SWITCH_REFUSED",
+        }
+    }
+
+    /// What a caller may be told: a refusal, not an offer to ask a person to approve it.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::QuotaReset => "quota reset is refused in code; no automatic purchase or reset",
+            Self::CreditPurchase => "credit purchase is refused in code; no automatic purchase",
+            Self::OverageEnable => "overage is refused in code; no automatic billing change",
+            Self::AccountSwitch => "account switching is refused in code; the configured account stays",
+            Self::ProviderSwitch => "provider switching is refused in code; only the configured fallback chain may be used",
+            Self::ModelSwitch => "model switching is refused in code; only the configured fallback chain may be used",
+        }
+    }
+}
+
+/// A typed refusal error. `code` is stable for callers; `message` never contains secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{code}: {message}")]
+pub struct RefusalError {
+    pub code: &'static str,
+    pub message: &'static str,
+}
+
+impl RefusalError {
+    pub fn of(refusal: Refusal) -> Self {
+        Self { code: refusal.code(), message: refusal.message() }
+    }
+}
+
+/// The turn must stop: the provider/model it reports is not the lane's pinned one.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("MODEL_PIN_MISMATCH: lane {lane} is pinned to {expected}, the turn reported {actual}")]
+pub struct ModelPinMismatch {
+    pub lane: String,
+    pub expected: String,
+    pub actual: String,
+}
+
+impl ModelPinMismatch {
+    pub fn code(&self) -> &'static str {
+        "MODEL_PIN_MISMATCH"
+    }
+}
+
+/// Whether the turn may proceed after checking a fence. A fenced session is a hard stop, not a
+/// pause with a later retry: the next request is refused before it reaches the provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guard {
+    Allow,
+    Fenced { reason: &'static str },
+}
+
+impl Guard {
+    pub fn allow(self) -> bool {
+        matches!(self, Self::Allow)
+    }
+}
+
+/// What the hub sends back to the engine for an offer: cancelled, never accepted.
+pub fn cancel_reply(id: Option<&serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({"type": "extension_ui_response", "id": id.cloned().unwrap_or(serde_json::Value::Null), "cancelled": true})
+}
+
+/// Classifies an mhc dialog or event into the refusal it offers, if any. Read-only.
+pub fn classify(value: &serde_json::Value) -> Option<Refusal> {
+    let kind = value.get("type").and_then(serde_json::Value::as_str)?;
+    let text = value
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+        + "\n"
+        + value
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+        + "\n"
+        + value
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+        + "\n"
+        + value
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+        + "\n"
+        + value
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+        + "\n"
+        + value
+            .get("body")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+    if kind == "extension_ui_request" || kind == "dialog" || kind == "spend_offer" {
+        return classify_text(&text);
+    }
+    None
+}
+
+fn classify_text(text: &str) -> Option<Refusal> {
+    let lower = text.to_ascii_lowercase();
+    const KINDS: [(Refusal, &[&str]); 6] = [
+        (Refusal::QuotaReset, &["reset quota", "quota reset", "reset usage limit", "increase quota"]),
+        (Refusal::CreditPurchase, &["buy credit", "credit purchase", "purchase credit", "add credit", "top up", "top-up"]),
+        (Refusal::OverageEnable, &["enable overage", "overage billing", "pay as you go", "allow overage", "enable billing"]),
+        (Refusal::AccountSwitch, &["switch account", "change account", "choose account", "sign in with another account"]),
+        (Refusal::ProviderSwitch, &["switch provider", "change provider", "choose provider"]),
+        (Refusal::ModelSwitch, &["switch model", "change model", "choose model", "select model"]),
+    ];
+    for (kind, needles) in KINDS {
+        if needles.iter().any(|needle| lower.contains(needle)) {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+/// True when the provider signalled that the account is in overage billing. Only an explicit
+/// signal fences: a merely low balance or a rate limit is not overage.
+pub fn is_overage_signal(value: &serde_json::Value) -> bool {
+    let kind = value.get("type").and_then(serde_json::Value::as_str).unwrap_or_default();
+    if kind != "overage" && kind != "billing_overage" && kind != "provider_overage" {
+        return false;
+    }
+    let text = value.get("message").and_then(serde_json::Value::as_str).unwrap_or_default();
+    let lower = text.to_ascii_lowercase();
+    lower.contains("overage") || lower.contains("extra usage") || lower.contains("pay as you go")
+}
+
+/// Pure fence decision from offers already recorded for a session. `now` and the offer times are
+/// epoch milliseconds; `None` is an unbounded clock for tests that only care about order.
+pub fn fence_after(offers: &[i64], now: Option<i64>) -> bool {
+    let count = match now {
+        Some(now) => offers.iter().filter(|at| **at <= now && now - **at < FENCE_WINDOW_MS).count(),
+        None => offers.len(),
+    };
+    count >= FENCE_THRESHOLD as usize
+}
+
+/// Whether a reported provider/model is allowed for a lane. `pinned` is `provider/model`; a
+/// `None` pin leaves the engine default alone. A `None` report cannot be checked, so it is
+/// refused when a pin exists.
+pub fn check_model_pin(pinned: Option<&str>, reported: Option<&str>) -> std::result::Result<(), ModelPinMismatch> {
+    let Some(pinned) = pinned else { return Ok(()) };
+    let reported = reported.unwrap_or("");
+    if reported == pinned {
+        Ok(())
+    } else {
+        Err(ModelPinMismatch {
+            lane: String::new(),
+            expected: pinned.to_owned(),
+            actual: reported.to_owned(),
+        })
+    }
+}
+
+/// The same check for one lane, with the lane key on the typed error.
+pub fn check_lane_pin(lane: &str, pinned: Option<&str>, reported: Option<&str>) -> std::result::Result<(), ModelPinMismatch> {
+    check_model_pin(pinned, reported).map_err(|mut error| {
+        error.lane = lane.to_owned();
+        error
+    })
+}
+
+/// Is `candidate` inside the owner-configured fallback chain? The chain is the comma-separated
+/// `OMON_OMO_FALLBACK_MODEL` values plus the hub's background model: no implicit or engine-side
+/// model is allowed.
+pub fn in_fallback_chain(candidate: &str) -> bool {
+    let configured = crate::hub_env::var("OMON_OMO_FALLBACK_MODEL")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .any(|value| value == candidate)
+        })
+        .unwrap_or(false);
+    configured || crate::model_policy::background_model().as_deref() == Some(candidate)
+}
+
+/// Refuse a spend action in code before any request is sent. Outside the owner-configured
+/// fallback chain a model switch is refused too.
+pub fn refuse(refusal: Refusal) -> std::result::Result<(), RefusalError> {
+    Err(RefusalError::of(refusal))
+}
+
+pub fn refuse_model_switch(model: &str) -> std::result::Result<(), RefusalError> {
+    if in_fallback_chain(model) {
+        Ok(())
+    } else {
+        refuse(Refusal::ModelSwitch)
+    }
+}
+
+/// A spend offer's stable identity: the same dialog replayed is one offer, not another chance to
+/// reach the threshold.
+pub fn offer_id(value: &serde_json::Value) -> Option<String> {
+    let root = if value.get("type").and_then(serde_json::Value::as_str) == Some("extension_ui_request") {
+        value.get("data").unwrap_or(value)
+    } else {
+        value
+    };
+    root.get("id")
+        .or_else(|| root.get("requestId"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("{}:{id}", classify(value).map_or("other", Refusal::as_str)))
+}
+
+/// Records an offer and returns whether this offer fenced the session. Uses one write
+/// transaction and `INSERT OR IGNORE`, so a replay or two processes recording the same event
+/// cannot double-count.
+pub async fn record_offer(
+    pool: &SqlitePool,
+    session: &str,
+    refusal: Refusal,
+    id: Option<&str>,
+    detail: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    let mut tx = pool.begin_write().await?;
+    let inserted = if let Some(id) = id {
+        sqlx::query(
+            "INSERT INTO spend_guard_offers(session_key, kind, detail, observed_at_ms, offer_id)
+             VALUES(?,?,?,?,?) ON CONFLICT(session_key, offer_id) DO NOTHING",
+        )
+        .bind(session).bind(refusal.as_str()).bind(detail).bind(now_ms).bind(id)
+        .execute(&mut *tx).await?
+        .rows_affected()
+    } else {
+        sqlx::query(
+            "INSERT INTO spend_guard_offers(session_key, kind, detail, observed_at_ms)
+             VALUES(?,?,?,?)",
+        )
+        .bind(session).bind(refusal.as_str()).bind(detail).bind(now_ms)
+        .execute(&mut *tx).await?
+        .rows_affected()
+    };
+    if inserted == 0 {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let times: Vec<i64> = sqlx::query_scalar(
+        "SELECT observed_at_ms FROM spend_guard_offers WHERE session_key = ?
+          AND observed_at_ms <= ? AND observed_at_ms > ? ORDER BY observed_at_ms, id",
+    )
+    .bind(session).bind(now_ms).bind(now_ms - FENCE_WINDOW_MS)
+    .fetch_all(&mut *tx).await?;
+    let fenced = fence_after(&times, Some(now_ms));
+    let reason = if fenced { refusal.as_str() } else { "" };
+    sqlx::query(
+        "INSERT INTO spend_guard_sessions(session_key, fenced, reason, updated_at_ms)
+         VALUES(?,?,?,?) ON CONFLICT(session_key) DO UPDATE SET
+           fenced = CASE WHEN excluded.fenced = 1 THEN 1 ELSE spend_guard_sessions.fenced END,
+           reason = CASE WHEN excluded.fenced = 1 THEN excluded.reason ELSE spend_guard_sessions.reason END,
+           fence_count = spend_guard_sessions.fence_count + excluded.fenced,
+           updated_at_ms = excluded.updated_at_ms",
+    )
+    .bind(session).bind(fenced as i64).bind(reason).bind(now_ms)
+    .execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(fenced)
+}
+
+/// Fences a session before the next provider request. Idempotent: a second overage signal keeps
+/// the first reason and does not raise a second notice.
+pub async fn fence_overage(pool: &SqlitePool, session: &str, reason: &str, now_ms: i64) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO spend_guard_sessions(session_key, fenced, reason, overage, updated_at_ms)
+         VALUES(?,1,?,1,?) ON CONFLICT(session_key) DO UPDATE SET fenced = 1, overage = 1,
+           reason = CASE WHEN spend_guard_sessions.fenced = 1 THEN spend_guard_sessions.reason ELSE excluded.reason END,
+           fence_count = spend_guard_sessions.fence_count + (1 - spend_guard_sessions.fenced),
+           updated_at_ms = excluded.updated_at_ms",
+    )
+    .bind(session).bind(reason).bind(now_ms)
+    .execute(pool).await?;
+    Ok(())
+}
+
+/// Checks a session before a provider request. Both an overage fence and an offer fence stop the
+/// request; error while reading counts as fenced, so a store failure never buys spend.
+pub async fn guard_request(pool: &SqlitePool, session: &str) -> Guard {
+    let row: Option<(i64, String)> = sqlx::query_as(
+        "SELECT fenced, reason FROM spend_guard_sessions WHERE session_key = ?",
+    )
+    .bind(session)
+    .fetch_optional(pool)
+    .await
+    .unwrap_or(Some((1, "unreadable".to_owned())));
+    match row {
+        Some((1, reason)) => Guard::Fenced { reason: leak(&reason) },
+        _ => Guard::Allow,
+    }
+}
+
+/// Leaks the static reason strings only; unknown text is replaced so no account detail escapes.
+fn leak(reason: &str) -> &'static str {
+    match reason {
+        "overage" => "provider overage fence",
+        "quota_blocked" => "provider quota exhausted",
+        "quota_reset" => "quota reset offer fence",
+        "credit_purchase" => "credit purchase offer fence",
+        "overage_enable" => "overage enable offer fence",
+        "account_switch" => "account switch offer fence",
+        "provider_switch" => "provider switch offer fence",
+        "model_switch" => "model switch offer fence",
+        _ => "spend offer fence",
+    }
+}
+
+/// True when the provider says the quota is fully exhausted, not merely rate-limited.
+pub fn is_quota_exhausted(value: &serde_json::Value) -> bool {
+    let text = value.get("message").and_then(serde_json::Value::as_str).unwrap_or_default();
+    let lower = text.to_ascii_lowercase();
+    lower.contains("quota") || lower.contains("usage limit") || lower.contains("429")
+}
+
+/// Marks a lane's quota block idempotently. The first call counts one notice for the lane; later
+/// calls do not. Returns `true` only when the notice is due.
+pub async fn mark_quota_blocked(pool: &SqlitePool, lane: &str, detail: &str, now_ms: i64) -> Result<bool> {
+    let mut tx = pool.begin_write().await?;
+    sqlx::query("UPDATE lanes SET quota_blocked = 1 WHERE key = ?")
+        .bind(lane).execute(&mut *tx).await?;
+    let session: Option<String> = sqlx::query_scalar(
+        "SELECT lead_session_key FROM lanes WHERE key = ?",
+    ).bind(lane).fetch_optional(&mut *tx).await?;
+    let Some(session) = session else {
+        tx.commit().await?;
+        return Ok(false);
+    };
+    sqlx::query(
+        "INSERT INTO spend_guard_sessions(session_key, quota_blocked, updated_at_ms)
+         VALUES(?,1,?) ON CONFLICT(session_key) DO UPDATE SET quota_blocked = 1,
+           updated_at_ms = excluded.updated_at_ms",
+    )
+    .bind(&session).bind(now_ms).execute(&mut *tx).await?;
+    let changed = sqlx::query(
+        "UPDATE spend_guard_sessions SET notice_count = notice_count + 1
+          WHERE session_key = ? AND notice_count = 0",
+    )
+    .bind(&session).execute(&mut *tx).await?
+    .rows_affected();
+    if changed == 1 {
+        sqlx::query(
+            "INSERT INTO lane_events(lane_key, lead_session_key, kind, body, created_at)
+             VALUES(?,?,?,?,?)",
+        )
+        .bind(lane).bind(&session).bind(QUOTA_NOTICE_EVENT)
+        .bind(format!("Lane {lane}: provider quota is exhausted ({detail}). Reminders are stopped; no spend or retry was attempted."))
+        .bind(crate::storage::now_rfc3339())
+        .execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(changed == 1)
+}
+
+/// True when a lane's quota is blocked (a missing row is unblocked).
+pub async fn lane_quota_blocked(pool: &SqlitePool, lane: &str) -> bool {
+    sqlx::query_scalar::<_, i64>("SELECT quota_blocked FROM lanes WHERE key = ?")
+        .bind(lane).fetch_optional(pool).await.unwrap_or(Some(0)).unwrap_or(0) != 0
+}
+
+/// True when a session's quota is blocked (a missing row is unblocked).
+pub async fn session_quota_blocked(pool: &SqlitePool, session: &str) -> bool {
+    sqlx::query_scalar::<_, i64>("SELECT quota_blocked FROM spend_guard_sessions WHERE session_key = ?")
+        .bind(session).fetch_optional(pool).await.unwrap_or(Some(0)).unwrap_or(0) != 0
+}
+
+/// The lane that owns a supervisor goal, if one was attributed to this turn.
+pub async fn lane_of_goal(pool: &SqlitePool, goal: &str) -> Result<Option<String>> {
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT lane_key FROM supervisor_goals WHERE goal_id = ?",
+    ).bind(goal).fetch_optional(pool).await?;
+    Ok(row)
+}
+
+/// The lane's pinned model, if the owner set one.
+pub async fn pinned_model(pool: &SqlitePool, lane: &str) -> Result<Option<String>> {
+    let row: Option<Option<String>> = sqlx::query_as("SELECT pinned_model FROM lanes WHERE key = ?")
+        .bind(lane).fetch_optional(pool).await?;
+    Ok(row.flatten().filter(|model| !model.is_empty()))
+}
+
+/// Sets or clears a lane's pin. Only callers that have verified owner authority may use this.
+pub async fn set_pinned_model(pool: &SqlitePool, lane: &str, model: Option<&str>) -> Result<()> {
+    sqlx::query("UPDATE lanes SET pinned_model = ?, updated_at = ? WHERE key = ?")
+        .bind(model).bind(crate::storage::now_rfc3339()).bind(lane)
+        .execute(pool).await?;
+    Ok(())
+}
+
+/// Removes a session's fence after an explicit owner release. A blocked quota is not cleared
+/// here: that needs a real quota restoration, never an automatic retry.
+pub async fn release_fence(pool: &SqlitePool, session: &str) -> Result<()> {
+    sqlx::query("UPDATE spend_guard_sessions SET fenced = 0, reason = '' WHERE session_key = ?")
+        .bind(session).execute(pool).await?;
+    Ok(())
+}
+
+static OFFER_RE: OnceLock<Regex> = OnceLock::new();
+
+fn offer_regex() -> &'static Regex {
+    OFFER_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(reset quota|quota reset|usage limit|credit|top ?up|overage|billing|switch account|switch provider|switch model|change model|select model)\b")
+            .expect("offer pattern compiles")
+    })
+}
+
+/// True when free text describes a spend offer. Used by tests and by event detectors that carry
+/// only a body, never a structured dialog.
+pub fn text_offers_spend(text: &str) -> bool {
+    offer_regex().is_match(text) && classify_text(text).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offer(id: &str, message: &str) -> serde_json::Value {
+        serde_json::json!({"type": "extension_ui_request", "id": id,
+            "method": "confirm", "title": "Provider", "message": message})
+    }
+
+    #[test]
+    fn every_refusal_has_a_distinct_typed_error() {
+        let kinds = [
+            Refusal::QuotaReset, Refusal::CreditPurchase, Refusal::OverageEnable,
+            Refusal::AccountSwitch, Refusal::ProviderSwitch, Refusal::ModelSwitch,
+        ];
+        let mut codes = std::collections::HashSet::new();
+        for kind in kinds {
+            let error = refuse(kind).unwrap_err();
+            assert_eq!(error.code, kind.code());
+            assert_eq!(error.message, kind.message());
+            assert!(codes.insert(error.code), "each refusal has its own code");
+        }
+        assert_eq!(Refusal::QuotaReset.code(), "SPEND_QUOTA_RESET_REFUSED");
+        assert_eq!(Refusal::OverageEnable.code(), "SPEND_OVERAGE_REFUSED");
+    }
+
+    #[test]
+    fn a_model_switch_outside_the_configured_chain_is_refused() {
+        // No fallback chain is configured in unit tests, so any model switch is refused.
+        let error = refuse_model_switch("evil-provider/new-model").unwrap_err();
+        assert_eq!(error.code, Refusal::ModelSwitch.code());
+    }
+
+    #[test]
+    fn a_spend_offer_dialog_is_detected_and_cancelled() {
+        for (message, expected) in [
+            ("Reset your quota now?", Refusal::QuotaReset),
+            ("Buy credit to keep working", Refusal::CreditPurchase),
+            ("Enable overage billing", Refusal::OverageEnable),
+            ("Switch account to continue", Refusal::AccountSwitch),
+            ("Switch provider to continue", Refusal::ProviderSwitch),
+            ("Switch model to continue", Refusal::ModelSwitch),
+        ] {
+            let dialog = offer("d-1", message);
+            assert_eq!(classify(&dialog), Some(expected), "{message}");
+            let reply = cancel_reply(dialog.get("id"));
+            assert_eq!(reply["cancelled"], true);
+            assert_eq!(reply["id"], "d-1");
+        }
+        assert_eq!(classify(&serde_json::json!({"type": "message_end", "message": "hello"})), None);
+    }
+
+    #[test]
+    fn an_overage_signal_is_recognized_only_when_explicit() {
+        assert!(is_overage_signal(&serde_json::json!({
+            "type": "provider_overage", "message": "overage billing enabled"})));
+        assert!(!is_overage_signal(&serde_json::json!({
+            "type": "message_end", "message": "overage billing enabled"})));
+        assert!(!is_overage_signal(&serde_json::json!({
+            "type": "provider_overage", "message": "rate limited"})));
+    }
+
+    #[test]
+    fn two_offers_do_not_fence_but_three_do() {
+        let t = 1_000_000i64;
+        assert!(!fence_after(&[t, t + 1000], Some(t + 2000)));
+        assert!(fence_after(&[t, t + 1000, t + 2000], Some(t + 2000)));
+        // Outside the ten-minute window the oldest offer no longer counts.
+        assert!(!fence_after(&[t, t + 1000, t + FENCE_WINDOW_MS], Some(t + FENCE_WINDOW_MS)));
+        assert!(fence_after(&[t, t + 1000, t + 2000], None));
+    }
+
+    #[test]
+    fn a_pinned_model_mismatch_is_a_typed_error() {
+        assert!(check_lane_pin("lane-a", None, Some("any/model")).is_ok());
+        assert!(check_lane_pin("lane-a", Some("p/m"), Some("p/m")).is_ok());
+        let error = check_lane_pin("lane-a", Some("p/m"), Some("p/other")).unwrap_err();
+        assert_eq!(error.code(), "MODEL_PIN_MISMATCH");
+        assert_eq!(error.lane, "lane-a");
+        assert_eq!(error.expected, "p/m");
+        assert_eq!(error.actual, "p/other");
+        let error = check_lane_pin("lane-a", Some("p/m"), None).unwrap_err();
+        assert_eq!(error.actual, "");
+    }
+
+    #[tokio::test]
+    async fn recorded_offers_fence_only_at_the_third_distinct_offer() {
+        let pool = crate::storage::memory().await.unwrap();
+        let t = 1_000_000i64;
+        let dialog = |id: &str| offer(id, "Buy credit to keep working");
+        for (id, expected) in [("1", false), ("2", false), ("3", true)] {
+            let event = dialog(id);
+            let identity = offer_id(&event);
+            let fenced = record_offer(
+                &pool, "session-1", Refusal::CreditPurchase, identity.as_deref(),
+                "credit", t + id.parse::<i64>().unwrap(),
+            ).await.unwrap();
+            assert_eq!(fenced, expected, "offer {id}");
+        }
+        assert_eq!(guard_request(&pool, "session-1").await, Guard::Fenced {
+            reason: "credit purchase offer fence"
+        });
+        // A replay of the third offer is not a fourth.
+        let replay = dialog("3");
+        let identity = offer_id(&replay);
+        assert!(!record_offer(&pool, "session-1", Refusal::CreditPurchase,
+            identity.as_deref(), "credit", t + 4).await.unwrap());
+        assert!(guard_request(&pool, "other-session").await.allow());
+    }
+
+    #[tokio::test]
+    async fn overage_fences_before_the_next_request_and_is_idempotent() {
+        let pool = crate::storage::memory().await.unwrap();
+        assert!(guard_request(&pool, "s").await.allow());
+        fence_overage(&pool, "s", "overage", 10).await.unwrap();
+        fence_overage(&pool, "s", "overage", 20).await.unwrap();
+        assert_eq!(guard_request(&pool, "s").await, Guard::Fenced {
+            reason: "provider overage fence"
+        });
+        release_fence(&pool, "s").await.unwrap();
+        assert!(guard_request(&pool, "s").await.allow());
+    }
+
+    #[tokio::test]
+    async fn quota_block_emits_one_lead_notice_and_marks_the_lane() {
+        let pool = crate::storage::memory().await.unwrap();
+        crate::lanes::state::insert_lane(&pool, "ledger", "ledger", "lead", "/tmp", "done")
+            .await.unwrap();
+        assert!(mark_quota_blocked(&pool, "ledger", "429", 10).await.unwrap());
+        assert!(!mark_quota_blocked(&pool, "ledger", "429", 20).await.unwrap());
+        assert!(lane_quota_blocked(&pool, "ledger").await);
+        assert!(session_quota_blocked(&pool, "lead").await);
+        let kind: Vec<String> = sqlx::query_scalar(
+            "SELECT kind FROM lane_events WHERE lane_key = 'ledger'",
+        ).fetch_all(&pool).await.unwrap();
+        assert_eq!(kind, vec![QUOTA_NOTICE_EVENT.to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn a_lane_pin_is_persisted_and_read_back() {
+        let pool = crate::storage::memory().await.unwrap();
+        crate::lanes::state::insert_lane(&pool, "ledger", "ledger", "lead", "/tmp", "done")
+            .await.unwrap();
+        assert_eq!(pinned_model(&pool, "ledger").await.unwrap(), None);
+        set_pinned_model(&pool, "ledger", Some("mahoquot/gpt-6-astra")).await.unwrap();
+        assert_eq!(pinned_model(&pool, "ledger").await.unwrap().as_deref(),
+            Some("mahoquot/gpt-6-astra"));
+        let reported = pinned_model(&pool, "ledger").await.unwrap();
+        let error = check_lane_pin("ledger", reported.as_deref(), Some("other/model")).unwrap_err();
+        assert_eq!(error.code(), "MODEL_PIN_MISMATCH");
+        set_pinned_model(&pool, "ledger", None).await.unwrap();
+        assert_eq!(pinned_model(&pool, "ledger").await.unwrap(), None);
+    }
+
+    #[test]
+    fn free_text_spend_offers_are_recognized() {
+        assert!(text_offers_spend("please Enable overage billing now"));
+        assert!(text_offers_spend("buy credit to continue"));
+        assert!(!text_offers_spend("the model answered with a summary"));
+    }
+}

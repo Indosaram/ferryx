@@ -192,9 +192,10 @@ pub enum Due {
     Ceiling(String),
 }
 
-/// What is due for a lane at `now`. Pure: no IO, no clock.
-pub fn decide(s: &Snapshot, backend: Backend, state: AgentState, totals: &Totals, now: i64) -> Vec<Due> {
-    if !backend.active() {
+/// What is due for a lane at `now`. Pure: no IO, no clock. A quota-blocked lane gets no
+/// reminder, stall alert or ceiling action; the single lead notice is emitted by the guard.
+pub fn decide(s: &Snapshot, backend: Backend, state: AgentState, totals: &Totals, now: i64, quota_blocked: bool) -> Vec<Due> {
+    if !backend.active() || quota_blocked {
         return Vec::new();
     }
     if !s.ceiling_reported {
