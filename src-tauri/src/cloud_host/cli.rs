@@ -688,6 +688,8 @@ async fn run(command: CloudCliCommand) -> i32 {
     let registry = registry_from_env();
     match command {
         CloudCliCommand::Help | CloudCliCommand::Providers { .. } => EXIT_OK,
+        // Handled before this match; retained here so the dispatch stays exhaustive.
+        CloudCliCommand::SecretsMigrate { .. } => EXIT_OK,
         CloudCliCommand::Acquire { provider, ttl, owner_pid, task_id, json } => {
             acquire_box(&registry, provider.as_deref(), ttl, owner_pid, task_id.as_deref(), json).await
         }

@@ -14,8 +14,7 @@ use std::sync::Arc;
 use keyferryx_core::identity::Identity;
 use keyferryx_core::service::owner::ItemInput;
 use keyferryx_core::service::{device_id, identity_store, Broker};
-use keyferryx_core::store::types::ItemKind;
-use keyferryx_core::store::Store;
+use keyferryx_core::store::{ItemKind, ItemSummary, Store};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -268,11 +267,17 @@ fn present_providers(broker: &Broker) -> Result<Vec<String>, String> {
     VaultStore::open(broker)?.with_store(|store| {
         store
             .list()
-            .map(|entries| {
+            .map(|entries: Vec<ItemSummary>| {
                 entries
                     .into_iter()
                     .filter(|entry| entry.tags.iter().any(|tag| tag == CLOUD_PROVIDER_TAG))
-                    .map(|entry| entry.title)
+                    .map(|entry| {
+                        entry
+                            .title
+                            .strip_prefix(ITEM_TITLE_PREFIX)
+                            .unwrap_or(&entry.title)
+                            .to_owned()
+                    })
                     .collect()
             })
             .map_err(|error| error.to_string())

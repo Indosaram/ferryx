@@ -8,7 +8,9 @@
 //! platforms the backend reports unsupported rather than guessing at a local
 //! keyring implementation.
 
-use super::{legacy_account, KeyringBackend};
+use super::KeyringBackend;
+#[cfg(target_os = "macos")]
+use super::legacy_account;
 
 /// Uses the platform credential store where one is pinned in this crate.
 pub struct OsKeyring;
@@ -30,6 +32,8 @@ impl KeyringBackend for OsKeyring {
     }
 
     fn delete(&self, provider: &str) -> Result<(), String> {
+        #[cfg(not(target_os = "macos"))]
+        let _ = provider;
         #[cfg(target_os = "macos")]
         {
             use security_framework::passwords::delete_generic_password;
