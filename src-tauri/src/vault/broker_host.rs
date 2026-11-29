@@ -66,6 +66,7 @@ pub enum VaultBrokerError {
     Busy,
     KeychainUnavailable,
     Unavailable,
+    DeviceSync(super::device_sync::DeviceSyncError),
 }
 
 impl VaultBrokerError {
@@ -76,6 +77,7 @@ impl VaultBrokerError {
             Self::Busy => "BROKER_BUSY",
             Self::KeychainUnavailable => "KEYCHAIN_UNAVAILABLE",
             Self::Unavailable => "BROKER_UNAVAILABLE",
+            Self::DeviceSync(error) => error.code(),
         }
     }
 
@@ -83,7 +85,7 @@ impl VaultBrokerError {
         match self {
             Self::Busy => VaultBrokerErrorCode::BrokerBusy,
             Self::KeychainUnavailable => VaultBrokerErrorCode::KeychainUnavailable,
-            Self::Unavailable => VaultBrokerErrorCode::BrokerUnavailable,
+            Self::Unavailable | Self::DeviceSync(_) => VaultBrokerErrorCode::BrokerUnavailable,
         }
     }
 }
@@ -150,6 +152,7 @@ pub fn vault_home() -> PathBuf {
 pub struct VaultBrokerHost {
     broker: Option<Arc<Broker>>,
     tasks: Option<JoinSet<()>>,
+    presence: Arc<dyn Presence>,
     status: VaultBrokerStatus,
     home: PathBuf,
 }
@@ -190,18 +193,23 @@ impl VaultBrokerHost {
                 .await
             };
             let error = match attempt {
-                Ok(broker) => return Self::from_broker(broker, home, runtime).await,
+                Ok(broker) => return Self::from_broker(broker, home, runtime, presence).await,
                 Err(error) => error,
             };
             // Only a lock its predecessor is still draining is worth waiting for.
             if error != VaultBrokerError::Busy || Instant::now() >= deadline {
-                return Self::degraded(home, error);
+                return Self::degraded(home, error, presence);
             }
             tokio::time::sleep(BROKER_ACQUIRE_RETRY).await;
         }
     }
 
-    async fn from_broker(broker: Arc<Broker>, home: PathBuf, runtime: PathBuf) -> Self {
+    async fn from_broker(
+        broker: Arc<Broker>,
+        home: PathBuf,
+        runtime: PathBuf,
+        presence: Arc<dyn Presence>,
+    ) -> Self {
         let status = VaultBrokerStatus {
             ready: true,
             code: None,
@@ -211,6 +219,7 @@ impl VaultBrokerHost {
             Ok(tasks) => Self {
                 broker: Some(broker),
                 tasks: Some(tasks),
+                presence,
                 status,
                 home,
             },
@@ -219,15 +228,16 @@ impl VaultBrokerHost {
                     broker.shutdown().await.map_err(|_| VaultBrokerError::Unavailable)
                 })
                 .await;
-                Self::degraded(home, error)
+                Self::degraded(home, error, presence)
             }
         }
     }
 
-    fn degraded(home: PathBuf, error: VaultBrokerError) -> Self {
+    fn degraded(home: PathBuf, error: VaultBrokerError, presence: Arc<dyn Presence>) -> Self {
         Self {
             broker: None,
             tasks: None,
+            presence,
             status: VaultBrokerStatus {
                 ready: false,
                 code: Some(error.status_code()),
@@ -247,6 +257,12 @@ impl VaultBrokerHost {
     #[must_use]
     pub fn broker(&self) -> Option<&Arc<Broker>> {
         self.broker.as_ref()
+    }
+
+    /// Presence confirmation boundary owned by this broker generation.
+    #[must_use]
+    pub fn presence(&self) -> Arc<dyn Presence> {
+        Arc::clone(&self.presence)
     }
 
     /// Broker home used by this generation.
@@ -371,7 +387,7 @@ impl VaultBrokerSlot {
         self.publish(host).await;
     }
 
-    async fn publish(&self, host: VaultBrokerHost) {
+    pub(crate) async fn publish(&self, host: VaultBrokerHost) {
         let status = host.status();
         if status.ready {
             tracing::info!(
@@ -415,7 +431,7 @@ impl VaultBrokerSlot {
         let guard = self.host.lock().await;
         let host = guard.as_ref().ok_or(VaultBrokerError::Unavailable)?;
         let broker = host.broker().ok_or(VaultBrokerError::Unavailable)?;
-        super::owner_ipc::dispatch(broker, id, op).await
+        super::owner_ipc::dispatch_with_presence(broker, host.presence(), id, op).await
     }
 }
 
