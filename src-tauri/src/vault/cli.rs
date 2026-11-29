@@ -13,7 +13,7 @@ pub mod transport;
 mod tests;
 
 use std::ffi::OsString;
-use std::io::{self, Write as _};
+use std::io;
 use std::process::ExitCode;
 use std::sync::Arc;
 
