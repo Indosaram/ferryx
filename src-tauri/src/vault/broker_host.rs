@@ -97,27 +97,29 @@ fn map_start_error(error: &keyferryx_core::service::BrokerError) -> VaultBrokerE
 }
 
 /// Runs blocking vault work on a worker thread, keeping its distinct error type.
-async fn blocking<T, F>(operation: F) -> Result<T, VaultBrokerError>
+async fn blocking<T, E, F>(operation: F) -> Result<T, E>
 where
     T: Send + 'static,
-    F: FnOnce() -> Result<T, VaultBrokerError> + Send + 'static,
+    E: From<VaultBrokerError> + Send + 'static,
+    F: FnOnce() -> Result<T, E> + Send + 'static,
 {
     match tokio::task::spawn_blocking(operation).await {
         Ok(result) => result,
         Err(error) => {
             tracing::error!(%error, "Vault blocking worker failed");
-            Err(VaultBrokerError::Unavailable)
+            Err(VaultBrokerError::Unavailable.into())
         }
     }
 }
 
 /// Runs an async broker operation whose internals do synchronous presence, SQLite and audit
 /// work on a worker thread. The nested `block_on` keeps those blocking steps off executor threads.
-async fn blocking_async<T, F, Fut>(operation: F) -> Result<T, VaultBrokerError>
+async fn blocking_async<T, E, F, Fut>(operation: F) -> Result<T, E>
 where
     T: Send + 'static,
+    E: From<VaultBrokerError> + Send + 'static,
     F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Result<T, VaultBrokerError>> + Send,
+    Fut: std::future::Future<Output = Result<T, E>> + Send,
 {
     let runtime = tokio::runtime::Handle::current();
     blocking(move || runtime.block_on(operation())).await
@@ -946,7 +948,9 @@ mod tests {
                 serde_json::json!({ "method": "audit.verify", "params": {} }),
             )
             .await,
-            Err(VaultBrokerError::Unavailable)
+            Err(super::owner_ipc::OwnerError::Broker(
+                VaultBrokerError::Unavailable
+            ))
         );
 
         slot.restart_after_abort().await;

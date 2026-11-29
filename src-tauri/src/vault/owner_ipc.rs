@@ -147,6 +147,17 @@ pub async fn dispatch(broker: &Arc<Broker>, id: String, op: Value) -> OwnerResul
         .and_then(Value::as_str)
         .ok_or(VaultBrokerError::Unavailable)?
         .to_owned();
+    if method == "status" {
+        let pending_approvals = broker
+            .pending_approvals()
+            .map_err(map_broker_error)?;
+        return Ok(json!({
+            "ready": true,
+            "device_id": broker.device_id().to_string(),
+            "writer_epoch": broker.writer_epoch(),
+            "pending_approvals": pending_approvals,
+        }));
+    }
     let params = op.get("params").cloned().unwrap_or_else(|| json!({}));
     let request = Envelope {
         id,
@@ -154,11 +165,19 @@ pub async fn dispatch(broker: &Arc<Broker>, id: String, op: Value) -> OwnerResul
         params,
     };
     let result = keyferryx_core::service::owner::dispatch_owner(broker, &request).await;
-    result.map_err(|error| match error {
+    result.map_err(map_broker_error)
+}
+
+fn map_broker_error(error: BrokerError) -> OwnerError {
+    match error {
         BrokerError::Busy => VaultBrokerError::Busy.into(),
         BrokerError::Identity(_) => VaultBrokerError::KeychainUnavailable.into(),
-        _ => VaultBrokerError::Unavailable.into(),
-    })
+        BrokerError::Stopped => VaultBrokerError::Unavailable.into(),
+        other => {
+            let code = keyferryx_core::service::error_code(&other);
+            IpcError::new(IpcErrorCode::Custom(code.to_owned()), other.to_string()).into()
+        }
+    }
 }
 
 #[cfg(test)]
