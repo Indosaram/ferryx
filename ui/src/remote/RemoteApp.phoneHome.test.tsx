@@ -241,6 +241,7 @@ describe("RemoteApp phone home", () => {
     expect(start).toHaveAttribute("data-destination", "worktrees");
     act(() => fireEvent.click(screen.getByTestId("phone-home-nav-supervisor")));
     expect(await screen.findByTestId("phone-supervisor-home")).toBeInTheDocument();
+    act(() => fireEvent.click(screen.getByTestId("phone-supervisor-more")));
     act(() => fireEvent.click(screen.getByTestId("account-open")));
     expect(await screen.findByTestId("account-delete-open")).toBeInTheDocument();
   });

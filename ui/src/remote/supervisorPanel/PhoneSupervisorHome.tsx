@@ -4,10 +4,12 @@ import {
   Ellipsis,
   History,
   Layers,
+  Palette,
   Pause,
   Play,
   Plus,
   Shield,
+  UserRound,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
@@ -40,6 +42,8 @@ export type PhoneSupervisorHomeProps = {
   readonly onStartSession?: () => void;
   readonly computerLabel?: string;
   readonly headerAction?: ReactNode;
+  readonly onOpenAccount?: () => void;
+  readonly onOpenAppearance?: () => void;
   readonly resume?: { readonly title: string; readonly subtitle: string; readonly onOpen: () => void } | null;
   readonly lease?: ReactNode;
   readonly prLane?: PrLane | null;
@@ -57,7 +61,7 @@ const ROW_BUTTON =
   "flex min-h-[54px] w-full min-w-0 items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-chat-row-hover active:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
 export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
-  const { state, now, actions, headerAction, resume, onStartSession } = props;
+  const { state, now, actions, headerAction, onOpenAccount, onOpenAppearance, resume, onStartSession } = props;
   const scrollRef = useRef<HTMLDivElement>(null);
   const pull = usePullToRefresh(scrollRef, props.onRefresh);
   const pullContent = pullContentProps(pull);
@@ -195,7 +199,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                         onConverse={callConverse}
                       />
                     ) : null}
-                    {snapshot && !snapshot.setupRequired ? (
+                    {(snapshot && !snapshot.setupRequired) || onStartSession || onOpenAppearance || onOpenAccount ? (
                       <div ref={menuRef} className="relative">
                         <button
                           type="button"
@@ -215,16 +219,18 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                             role="menu"
                             className="absolute right-0 top-full z-30 mt-1 min-w-[210px] overflow-hidden rounded-[13px] border border-chat-border bg-popover p-1 shadow-elevation-4"
                           >
-                            <button
-                              type="button"
-                              role="menuitem"
-                              disabled={pausing}
-                              onClick={() => void togglePause()}
-                              className="flex min-h-11 w-full items-center justify-between rounded-lg px-3 text-left text-sm text-foreground hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-                            >
-                              <span>{view?.paused ? "Resume supervisor" : "Pause supervisor"}</span>
-                              {view?.paused ? <Play aria-hidden className="size-4" /> : <Pause aria-hidden className="size-4" />}
-                            </button>
+                            {snapshot && !snapshot.setupRequired && view ? (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                disabled={pausing}
+                                onClick={() => void togglePause()}
+                                className="flex min-h-11 w-full items-center justify-between rounded-lg px-3 text-left text-sm text-foreground hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                              >
+                                <span>{view.paused ? "Resume supervisor" : "Pause supervisor"}</span>
+                                {view.paused ? <Play aria-hidden className="size-4" /> : <Pause aria-hidden className="size-4" />}
+                              </button>
+                            ) : null}
                             {onStartSession ? (
                               <button
                                 type="button"
@@ -237,6 +243,35 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                               >
                                 <span>New session</span>
                                 <Plus aria-hidden className="size-4" />
+                              </button>
+                            ) : null}
+                            {onOpenAppearance ? (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => {
+                                  setMenuOpen(false);
+                                  onOpenAppearance();
+                                }}
+                                className="flex min-h-11 w-full items-center justify-between rounded-lg px-3 text-left text-sm text-foreground hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                              >
+                                <span>Appearance</span>
+                                <Palette aria-hidden className="size-4" />
+                              </button>
+                            ) : null}
+                            {onOpenAccount ? (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                data-testid="account-open"
+                                onClick={() => {
+                                  setMenuOpen(false);
+                                  onOpenAccount();
+                                }}
+                                className="flex min-h-11 w-full items-center justify-between rounded-lg px-3 text-left text-sm text-foreground hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                              >
+                                <span>Account</span>
+                                <UserRound aria-hidden className="size-4" />
                               </button>
                             ) : null}
                           </div>

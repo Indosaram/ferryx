@@ -196,6 +196,7 @@ function MachineSection({ section, sidebar, first, heading, sharedQuery }: Secti
       {first ? sidebar.status : null}
       <SectionState section={section} sidebar={sidebar} />
       {model && live ? (
+        <div className={cn(touch && "mx-3 mb-2 overflow-hidden rounded-[14px] bg-chat-surface-raised py-1")}>
         <SidebarView
           model={model}
           live={live}
@@ -233,6 +234,7 @@ function MachineSection({ section, sidebar, first, heading, sharedQuery }: Secti
             </div>
           )}
         />
+        </div>
       ) : null}
     </section>
   );
@@ -245,11 +247,21 @@ function MachineSection({ section, sidebar, first, heading, sharedQuery }: Secti
  */
 export function RemoteSidebar(sidebar: RemoteSidebarProps) {
   const [query, setQuery] = useState("");
-  const heading = sidebar.sections.length > 1;
-  const sections = sidebar.view === "worktrees" ? sidebar.sections : sidebar.sections.slice(0, 1);
-  if (sections.length === 0) return <>{sidebar.status}</>;
+  const [selectedMachineId, setSelectedMachineId] = useState<string>("all");
+  const allSections = sidebar.view === "worktrees" ? sidebar.sections : sidebar.sections.slice(0, 1);
+  if (allSections.length === 0) return <>{sidebar.status}</>;
   const touch = sidebar.density === "touch";
-  const list = sections.map((section, index) => (
+  const showHostChips = touch && sidebar.view === "worktrees" && allSections.length > 1;
+  const activeMachineFilter =
+    showHostChips && selectedMachineId !== "all" && allSections.some((s) => s.machineId === selectedMachineId)
+      ? selectedMachineId
+      : "all";
+  const visibleSections =
+    activeMachineFilter === "all"
+      ? allSections
+      : allSections.filter((s) => s.machineId === activeMachineFilter);
+  const heading = visibleSections.length > 1 || (showHostChips && activeMachineFilter !== "all");
+  const list = visibleSections.map((section, index) => (
     <MachineSection
       key={section.machineId}
       section={section}
@@ -263,6 +275,49 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
   return (
     <>
       {sidebar.view === "worktrees" ? <SidebarFilter value={query} onChange={setQuery} density="touch" /> : null}
+      {showHostChips ? (
+        <div
+          data-testid="remote-worktrees-host-filter"
+          role="tablist"
+          aria-label="Filter computers"
+          className="flex shrink-0 gap-1.5 overflow-x-auto px-3 pb-2 pt-0.5 scrollbar-sleek"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeMachineFilter === "all"}
+            onClick={() => setSelectedMachineId("all")}
+            className={cn(
+              "inline-flex min-h-11 shrink-0 items-center rounded-full px-3.5 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              activeMachineFilter === "all"
+                ? "bg-primary/15 text-status-working"
+                : "bg-chat-surface-raised text-chat-foreground-secondary",
+            )}
+          >
+            All · {allSections.length}
+          </button>
+          {allSections.map((section) => {
+            const selected = activeMachineFilter === section.machineId;
+            return (
+              <button
+                key={section.machineId}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                onClick={() => setSelectedMachineId(section.machineId)}
+                className={cn(
+                  "inline-flex min-h-11 shrink-0 items-center rounded-full px-3.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                  selected
+                    ? "bg-primary/15 font-semibold text-status-working"
+                    : "bg-chat-surface-raised text-chat-foreground-secondary",
+                )}
+              >
+                {section.label}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
       <div data-testid="remote-sidebar-scroller" className="flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden scrollbar-sleek">
         {list}
       </div>

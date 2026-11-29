@@ -85,4 +85,27 @@ describe("remote sidebar on a phone", () => {
       expect(section.querySelector(".overflow-y-auto")).toBeNull();
     }
   });
+
+  it("shows computer filter chips on multi-machine touch worktrees and filters sections", () => {
+    render(
+      <RemoteSidebar
+        sections={[section("this-mac", "ok", true), section("maho-win", "ok", true)]}
+        density="touch"
+        pending={null}
+        onSelect={() => undefined}
+        view="worktrees"
+      />,
+    );
+    const filter = screen.getByTestId("remote-worktrees-host-filter");
+    expect(filter).toHaveTextContent("All · 2");
+    expect(screen.getAllByTestId("remote-sidebar-section")).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole("tab", { name: "maho-win" }));
+    const filtered = screen.getAllByTestId("remote-sidebar-section");
+    expect(filtered).toHaveLength(1);
+    expect(filtered[0].dataset.machineId).toBe("maho-win");
+
+    fireEvent.click(screen.getByRole("tab", { name: "All · 2" }));
+    expect(screen.getAllByTestId("remote-sidebar-section")).toHaveLength(2);
+  });
 });

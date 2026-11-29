@@ -1,12 +1,281 @@
-// Real-browser QA for the Supervisor panel (no daemon): the showcase renders every panel
-// component and state from the shared fixtures, with inert writes.
-//   ?theme=dark|light (default dark)  &touch=1 forces the phone scale on every block (390 px).
-import React from "react";
+import React, { useMemo, useState } from "react";
 import ReactDOM from "react-dom/client";
 
 import "../index.css";
 import "../settings-runtime.css";
+import { DesktopActivityBar } from "../components/activity/DesktopActivityBar";
+import { DesktopSupervisorWorkspace } from "../components/supervisorPanel/DesktopSupervisorWorkspace";
 import { SupervisorPanelShowcase } from "../components/supervisorPanel/SupervisorPanelShowcase";
+import type { SidebarLiveSignals, SidebarModel } from "../components/sidebar/sidebarModel";
+import type { ActivitySummary } from "../lib/activity";
+import { laneLifecycleKey } from "../lib/sidebarPersistence";
+import type { PanelActions } from "../lib/supervisorPanel/actions";
+import { panelSnapshotFixture } from "../lib/supervisorPanel/fixtures";
+import type { UnifiedSupervisorClient, UnifiedSupervisorView } from "../lib/unifiedSupervisor";
+import type { VoiceCallPort } from "../lib/voiceCall";
+import { PhoneHomeView } from "../remote/home/PhoneHomeView";
+import type { PhoneDestination } from "../remote/home/usePhoneNavigation";
+import { WorktreesHome } from "../remote/home/WorktreesHome";
+import { RemoteSidebar } from "../remote/RemoteSidebar";
+import type { RemoteSidebarSection } from "../remote/useRemoteSidebarModel";
+
+const QA_NOW = Date.UTC(2026, 10, 2, 14, 17, 0);
+
+const qaVoicePort: VoiceCallPort = {
+  status: async () => ({
+    available: true,
+    reason: null,
+    sttModel: "whisper-1",
+    ttsModel: "tts-1",
+    sttSource: "key",
+    speakAvailable: false,
+    speakReason: null,
+    ttsVoice: "alloy",
+    sampleRate: 24_000,
+    channels: 1,
+    maxUtteranceMs: 30_000,
+    minSpeechMs: 400,
+    silenceMs: 700,
+  }),
+  record: async () => "UklGRg==",
+  stopRecording: () => undefined,
+  transcribe: async () => "status",
+  speak: async () => ({ audioBase64: "", mimeType: "audio/wav", characters: 0, durationMs: 0 }),
+  play: async () => undefined,
+  stopPlayback: () => undefined,
+};
+
+const qaUnifiedView: UnifiedSupervisorView = {
+  identity: { supervisorId: "sup-qa", ownerPrincipal: "owner" },
+  projects: [{ projectId: "ferryx", name: "ferryx" }],
+  goals: [],
+  health: null,
+  error: null,
+};
+
+const qaUnifiedClient: UnifiedSupervisorClient = {
+  request: async () => ({ kind: "ok", value: { outcome: "conversational", acknowledgment: "All systems nominal." } }),
+  conversation: async () => ({ kind: "ok", value: { messages: [], next: 0 } }),
+  memory: async () => ({ kind: "ok", value: {} }),
+  remember: async () => ({ kind: "ok", value: {} }),
+  refresh: () => undefined,
+};
+
+function makeSidebarModel(
+  workspaceId: string,
+  projectLabel: string,
+  worktrees: readonly { slug: string; label: string }[],
+): SidebarModel {
+  return {
+    schemaVersion: 1,
+    revision: 1,
+    generatedAt: "2026-11-29T00:00:00.000Z",
+    source: "desktop",
+    collapsedGroupIds: [],
+    advancedFeatures: false,
+    emptyState: null,
+    signals: { unreadWorktreePaths: {}, agentStateByPath: {} },
+    projects: [
+      {
+        groupId: workspaceId,
+        label: projectLabel,
+        hostLabel: null,
+        members: [{ workspaceId, kind: "local", machineId: null }],
+        primaryWorkspaceId: workspaceId,
+        status: null,
+        filterLabels: [projectLabel],
+        worktreesEmptyHint: null,
+        worktrees: worktrees.map((w) => {
+          const path = `/work/${projectLabel}/${w.slug}`;
+          return {
+            key: `sidebar-worktree:${workspaceId}:${path}`,
+            workspaceId,
+            path,
+            worktreeSlug: w.slug,
+            lifecycleKey: laneLifecycleKey({ workspaceId, path, worktreeSlug: w.slug }),
+            lifecycle: "active",
+            pinnedTabs: [],
+            label: w.label,
+            hostLabel: null,
+            stale: false,
+            listingFailure: null,
+          };
+        }),
+      },
+    ],
+  };
+}
+
+function makeSignals(entries: readonly { path: string; activity: "working" | "waiting" }[]): SidebarLiveSignals {
+  const activityByWorktreePath: Record<string, ActivitySummary> = {};
+  for (const e of entries) {
+    const working = e.activity === "working";
+    const waiting = e.activity === "waiting";
+    activityByWorktreePath[e.path] = {
+      workingCount: working ? 1 : 0,
+      waitingCount: waiting ? 1 : 0,
+      doneCount: 0,
+      runningCount: 1,
+      hasWorking: working,
+      hasWaiting: waiting,
+      hasDone: false,
+      hasUnread: false,
+    };
+  }
+  return { activityByWorktreePath };
+}
+
+const qaSections: readonly RemoteSidebarSection[] = [
+  {
+    machineId: "this-mac",
+    label: "This Mac",
+    state: "ok",
+    error: null,
+    model: makeSidebarModel("ws-ferryx", "ferryx", [
+      { slug: "relay-fix", label: "relay-fix" },
+      { slug: "main", label: "main" },
+    ]),
+    signals: makeSignals([{ path: "/work/ferryx/relay-fix", activity: "waiting" }]),
+  },
+  {
+    machineId: "maho-win",
+    label: "maho-win",
+    state: "ok",
+    error: null,
+    model: makeSidebarModel("ws-roblox", "roblox-game-forge", [
+      { slug: "physics-fix", label: "physics-fix" },
+      { slug: "win-tests", label: "win-tests" },
+    ]),
+    signals: makeSignals([
+      { path: "/work/roblox-game-forge/physics-fix", activity: "waiting" },
+      { path: "/work/roblox-game-forge/win-tests", activity: "working" },
+    ]),
+  },
+  {
+    machineId: "omarchy",
+    label: "omarchy",
+    state: "ok",
+    error: null,
+    model: makeSidebarModel("ws-site", "site", [{ slug: "main", label: "main" }]),
+    signals: makeSignals([{ path: "/work/site/main", activity: "working" }]),
+  },
+];
+
+function useQaActions() {
+  const [snapshot, setSnapshot] = useState(panelSnapshotFixture);
+  const [lastOpened, setLastOpened] = useState<string | null>(null);
+  const actions: PanelActions = useMemo(
+    () => ({
+      answer: async (target) => {
+        setSnapshot((curr) => ({
+          ...curr,
+          decisions: curr.decisions.filter((d) => d.sessionRef !== target.sessionRef),
+        }));
+        return { ok: true };
+      },
+      setPaused: async (paused) => {
+        setSnapshot((curr) => ({ ...curr, paused }));
+        return { ok: true };
+      },
+      setLanePaused: async () => ({ ok: true }),
+      converse: async (text) => ({
+        ok: true,
+        reply: { text: `Handled: ${text}`, evidence: [{ kind: "receipt", id: "qa-1" }] },
+      }),
+      stop: async (sessionRef) => {
+        setSnapshot((curr) => ({
+          ...curr,
+          handling: curr.handling.filter((h) => h.sessionRef !== sessionRef),
+        }));
+        return { ok: true };
+      },
+      undo: async (actionId) => {
+        setSnapshot((curr) => ({
+          ...curr,
+          log: curr.log.filter((l) => l.id !== actionId),
+        }));
+        return { ok: true };
+      },
+      turnOn: async () => {
+        setSnapshot((curr) => ({ ...curr, setupRequired: false }));
+        return { ok: true };
+      },
+      openSession: (ref) => setLastOpened(ref),
+    }),
+    [],
+  );
+  return { snapshot, actions, lastOpened };
+}
+
+function QaMobileApp({ initialTab }: { readonly initialTab: PhoneDestination }) {
+  const { snapshot, actions, lastOpened } = useQaActions();
+  const [tab, setTab] = useState<PhoneDestination>(initialTab);
+  return (
+    <div
+      data-testid="qa-mobile-shell"
+      data-last-opened={lastOpened ?? ""}
+      className="remote-app-root flex h-[100dvh] w-full flex-col overflow-hidden bg-chat-screen text-chat-foreground"
+    >
+      <PhoneHomeView
+        destination={tab}
+        onSelectTab={setTab}
+        panel={{
+          state: { kind: "ready", snapshot },
+          now: QA_NOW,
+          actions,
+          onRefresh: () => undefined,
+          onStartSession: () => setTab("worktrees"),
+          onOpenAccount: () => undefined,
+          onOpenAppearance: () => undefined,
+          voice: { port: qaVoicePort, view: qaUnifiedView, client: qaUnifiedClient, projectId: "ferryx" },
+        }}
+        worktrees={
+          <WorktreesHome onOpenAccount={() => undefined}>
+            <div data-testid="remote-worktrees-inline" className="flex min-h-0 flex-1 flex-col">
+              <RemoteSidebar
+                sections={qaSections}
+                density="touch"
+                pending={null}
+                view="worktrees"
+                onSelect={(target) => actions.openSession(`${target.machineId}:${target.node.worktreeSlug ?? "main"}`)}
+              />
+            </div>
+          </WorktreesHome>
+        }
+      />
+    </div>
+  );
+}
+
+function QaDesktopApp() {
+  const { snapshot, actions, lastOpened } = useQaActions();
+  return (
+    <div
+      data-testid="qa-desktop-shell"
+      data-last-opened={lastOpened ?? ""}
+      className="flex h-screen w-screen overflow-hidden bg-background text-foreground"
+    >
+      <DesktopActivityBar
+        mode="supervisor"
+        onModeChange={() => undefined}
+        supervisorBadge={snapshot.decisions.length || null}
+        worktreesBadge={2}
+        sidebarOpen={true}
+        onToggleSidebar={() => undefined}
+        onOpenResources={() => undefined}
+        onOpenSettings={() => undefined}
+        isMac={true}
+      />
+      <DesktopSupervisorWorkspace
+        snapshot={snapshot}
+        actions={actions}
+        nowMs={QA_NOW}
+        call={{ view: qaUnifiedView, client: qaUnifiedClient, projectId: "ferryx", port: () => qaVoicePort }}
+        trafficLightClearancePx={28}
+      />
+    </div>
+  );
+}
 
 const params = new URLSearchParams(window.location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
@@ -14,14 +283,21 @@ document.documentElement.classList.remove(theme === "light" ? "dark" : "light");
 document.documentElement.classList.add(theme);
 document.documentElement.dataset.theme = theme;
 const touch = params.get("touch") === "1";
+const mode = params.get("mode");
 
 const rootEl = document.getElementById("root");
 if (rootEl) {
   ReactDOM.createRoot(rootEl).render(
     <React.StrictMode>
-      <div className="min-h-screen w-full bg-background">
-        <SupervisorPanelShowcase touch={touch} />
-      </div>
+      {mode === "v10-mobile" ? (
+        <QaMobileApp initialTab={params.get("tab") === "worktrees" ? "worktrees" : "supervisor"} />
+      ) : mode === "v10-desktop" ? (
+        <QaDesktopApp />
+      ) : (
+        <div className="min-h-screen w-full bg-background">
+          <SupervisorPanelShowcase touch={touch} />
+        </div>
+      )}
     </React.StrictMode>,
   );
   requestAnimationFrame(() => {

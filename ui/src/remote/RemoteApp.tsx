@@ -6863,7 +6863,15 @@ export const RemoteHostConnection: React.FC<{
           }
         : null;
   const phoneWorktrees = (
-    <WorktreesHome onOpenAccount={() => setAccountSheetOpen(true)} contextTitle={model.context.workspaceId ? contextName(model.context) : null}>
+    <WorktreesHome
+      headerAction={
+        <div className="flex items-center">
+          <RemoteAppearanceButton open={appearanceOpen} onOpen={() => setAppearanceOpen(true)} />
+          <AccountButton onOpen={() => setAccountSheetOpen(true)} />
+        </div>
+      }
+      contextTitle={model.context.workspaceId ? contextName(model.context) : null}
+    >
       <RemoteWorkspaceMirror
         inline
         model={effectiveModel}
@@ -6918,12 +6926,8 @@ export const RemoteHostConnection: React.FC<{
                 phonePanel.refresh(),
                 ...accountDiscovery.machines.map((machine) => accountDiscovery.retryMachine(machine.machineId)),
               ]),
-            headerAction: (
-              <div className="flex items-center">
-                <RemoteAppearanceButton open={appearanceOpen} onOpen={() => setAppearanceOpen(true)} />
-                <AccountButton onOpen={() => setAccountSheetOpen(true)} />
-              </div>
-            ),
+            onOpenAccount: () => setAccountSheetOpen(true),
+            onOpenAppearance: () => setAppearanceOpen(true),
             resume: phoneResume,
             lease: panelLease,
             voice: phoneCall,

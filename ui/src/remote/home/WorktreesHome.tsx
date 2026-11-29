@@ -1,10 +1,7 @@
-// The Worktrees destination: the same project -> worktree -> session inventory the drawer
-// shows, laid out inline under the shared phone home header.
 import { useContext, useRef, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
 import { AccountButton } from "./AccountButton";
-import { PhoneHomeHeader } from "./PhoneHomeHeader";
 import { PullToRefreshIndicator } from "./PullToRefreshIndicator";
 import { PullToRefreshContext, pullContentProps, usePullToRefresh, type RefreshHandler } from "./usePullToRefresh";
 
@@ -25,14 +22,26 @@ export function WorktreesHome({ children, headerAction, contextTitle, onOpenAcco
   const trailing = headerAction ?? (onOpenAccount ? <AccountButton onOpen={onOpenAccount} /> : undefined);
   const contextRefresh = useContext(PullToRefreshContext);
   const refresh = onRefresh ?? contextRefresh;
-  // The list scrolls inside the mirror; the hook only starts a pull when every scroller between
-  // the touched row and this wrapper is at its top.
   const scrollRef = useRef<HTMLDivElement>(null);
   const pull = usePullToRefresh(scrollRef, refresh);
   const pullContent = pullContentProps(pull);
+  const context = contextTitle?.trim();
+
   return (
     <div data-testid="worktrees-home" className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
-      <PhoneHomeHeader title="Worktrees" contextTitle={contextTitle} trailing={trailing} />
+      <header data-testid="phone-home-header" className="flex shrink-0 flex-col gap-0.5 px-4 pb-2 pt-1">
+        <div className="flex h-[52px] items-center justify-end gap-1">{trailing}</div>
+        <div className="px-1">
+          <h1 className="text-[32px] font-bold leading-[38px] tracking-[-0.01em] text-chat-foreground">
+            Worktrees
+          </h1>
+          {context ? (
+            <p data-testid="phone-home-context" className="mt-0.5 truncate text-sm text-chat-foreground-secondary">
+              {context}
+            </p>
+          ) : null}
+        </div>
+      </header>
       <div ref={scrollRef} className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {refresh ? <PullToRefreshIndicator {...pull} /> : null}
         <div className={cn("flex min-h-0 min-w-0 flex-1 flex-col", pullContent.className)} style={pullContent.style}>

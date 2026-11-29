@@ -9,6 +9,7 @@ import type { PanelSnapshot, PrLane } from "../../lib/supervisorPanel/contract";
 import { buildPanelView } from "../../lib/supervisorPanel/model";
 import { buildPrLaneView, type WorktreeOnBranch } from "../../lib/supervisorPanel/prLane";
 import type { UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
+import type { VoiceCallPort } from "../../lib/voiceCall";
 import { ProjectMemorySwitches } from "../supervisor/ProjectMemorySwitches";
 import { SupervisorCallButton } from "../supervisor/SupervisorCallButton";
 import { LiveDecision } from "./LiveDecision";
@@ -32,6 +33,7 @@ export interface DesktopSupervisorWorkspaceProps {
     readonly view: UnifiedSupervisorView | null;
     readonly client: UnifiedSupervisorClient | null;
     readonly projectId: string | null;
+    readonly port?: (() => VoiceCallPort) | null;
   };
   readonly trafficLightClearancePx?: number;
 }
@@ -320,7 +322,7 @@ export function DesktopSupervisorWorkspace({
                 view={call?.view ?? null}
                 client={call?.client ?? null}
                 projectId={call?.projectId ?? null}
-                port={call?.client ? undefined : null}
+                port={call?.port !== undefined ? call.port : call?.client ? undefined : null}
                 onConverse={callConverse}
               />
             </div>
