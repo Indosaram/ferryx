@@ -40,15 +40,7 @@ pub struct WorkerPrompt {
     pub options: Vec<String>,
 }
 
-/// Where a prompt came from. Only a typed approval/prompt event may be answered;
-/// screen-derived text is never a prompt the supervisor may act on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PromptSource {
-    /// mhc RPC event or a Ferryx agent hook / agent-state event.
-    TypedEvent,
-    /// Screen text, an older peer, or an unknown source: observe-only.
-    ObserveOnly,
-}
+pub use crate::security::PromptSource;
 
 /// Where a recorded decision came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

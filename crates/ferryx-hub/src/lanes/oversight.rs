@@ -182,7 +182,7 @@ pub enum StateSource {
 /// One typed agent event in the per-session/lane sequence domain.
 ///
 /// `snapshot` marks a full state resync: it may restart the sequence and always clears a gap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentEvent {
     pub sequence: u64,
     pub state: AgentState,
@@ -211,7 +211,6 @@ impl AgentEvent {
 }
 
 /// Per-stream supervision state: the last sequence and whether a gap left it untrustworthy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventSupervision {
     pub state: AgentState,
@@ -325,7 +324,7 @@ impl SupervisionTracker {
 
     /// The last supervision state of `session`, Unknown when nothing trustworthy was seen.
     pub fn state(&self, session: &str) -> EventSupervision {
-        self.streams.get(session).copied().unwrap_or_default()
+        self.streams.get(session).cloned().unwrap_or_default()
     }
 
     /// Drops the stream when a session/lane ends; a reused id starts at a fresh snapshot.

@@ -237,6 +237,8 @@ fn session(host: &str, id: &str, agent: &str, state: &str, source: &str, changed
         state: state.to_owned(),
         state_source: source.to_owned(),
         screen_readable: true,
+        event_sequence: None,
+        event_is_snapshot: false,
         state_since_ms: Some(changed),
         screen_changed_at_ms: Some(changed),
         pending_prompt: None,

@@ -269,7 +269,7 @@ impl DecisionGate {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(session)
-            .copied()
+            .cloned()
             .unwrap_or_default()
     }
 
