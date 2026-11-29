@@ -944,6 +944,8 @@ struct TurnCollector {
     model: Option<String>,
     /// The configured policy the answer must come from; `None` is the engine default.
     expected: Option<(String, String)>,
+    /// Owner-pinned `provider/model` of the lane, checked against the engine's report.
+    pinned: Option<String>,
 }
 
 fn assistant_text(message: &Value) -> String {
@@ -1000,6 +1002,19 @@ impl TurnCollector {
                         )));
                     }
                 }
+                if let Some(pinned) = &self.pinned {
+                    let reported = self.model.as_deref().map(|model| {
+                        match self.provider.as_deref() {
+                            Some(provider) if !provider.is_empty() => format!("{provider}/{model}"),
+                            _ => model.to_owned(),
+                        }
+                    });
+                    if let Err(error) = crate::spend_guard::check_model_pin(
+                        Some(pinned), reported.as_deref(),
+                    ) {
+                        return Step::Refuse(SupervisorFault::provider(&error.to_string()));
+                    }
+                }
                 match message.get("stopReason").and_then(Value::as_str) {
                     Some("error" | "aborted") => {
                         self.error = Some(
@@ -1025,12 +1040,17 @@ impl TurnCollector {
             }
             // The engine substituted a model: the plan forbids any fallback, so the answer is
             // discarded rather than attributed to the configured model.
-            Some("model_changed")
-                if event.get("source").and_then(Value::as_str) == Some("fallback") =>
-            {
-                Step::Refuse(SupervisorFault::provider(
-                    "the engine fell back to another model during a supervisor turn; the turn was discarded",
-                ))
+            // Any model change outside the configured chain is a spend refusal, not a retry.
+            Some("model_changed") => {
+                let model = event.get("model").and_then(|m| {
+                    m.get("id").and_then(Value::as_str).or_else(|| m.as_str())
+                }).unwrap_or_default();
+                if crate::spend_guard::refuse_model_switch(model).is_err() {
+                    return Step::Refuse(SupervisorFault::provider(&format!(
+                        "the engine fell back to {model} outside the configured fallback chain; the turn was discarded"
+                    )));
+                }
+                Step::More
             }
             Some("agent_settled") => Step::Settled(match self.error.take() {
                 Some(error) => Err(SupervisorFault::from_turn_error(&error)),
@@ -1148,6 +1168,9 @@ struct Inner {
     lead_recovery: RwLock<Option<String>>,
     /// Calls the sink did not take (no pool yet, or a failed write), kept for inspection.
     unrecorded: Mutex<Vec<crate::usage::ModelCall>>,
+    /// The spend guard shares the usage sink's pool: offers, fences and quota blocks are
+    /// persisted beside the call log. `None` (tests, direct use) refuses no turn.
+    spend: RwLock<Option<sqlx::SqlitePool>>,
 }
 
 /// One conversation's scope and the lock serialising its turns.
@@ -1264,6 +1287,71 @@ impl Inner {
                 kept.push(call);
             }
         }
+    }
+
+    /// The spend-guard pool, when the hub has installed one.
+    fn spend_pool(&self) -> Option<sqlx::SqlitePool> {
+        self.spend.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Records an mhc spend offer and fences the role at the third offer in ten minutes.
+    fn record_spend_offer(&self, role: &str, refusal: crate::spend_guard::Refusal, event: &Value) {
+        let Some(pool) = self.spend_pool() else { return };
+        let id = crate::spend_guard::offer_id(event);
+        let detail = event.get("message").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let now = chrono::Utc::now().timestamp_millis();
+        let role = role.to_owned();
+        tokio::spawn(async move {
+            match crate::spend_guard::record_offer(&pool, &role, refusal, id.as_deref(), &detail, now).await {
+                Ok(true) => tracing::warn!(%role, kind = refusal.as_str(), "three spend offers in ten minutes; the session is fenced"),
+                Ok(false) => tracing::info!(%role, kind = refusal.as_str(), "a spend offer was cancelled"),
+                Err(error) => tracing::warn!(%error, %role, "a spend offer could not be recorded"),
+            }
+        });
+    }
+
+    /// Fences the role's session when the provider signals overage.
+    fn fence_overage(&self, role: &str, event: &Value) {
+        let Some(pool) = self.spend_pool() else { return };
+        let reason = event.get("message").and_then(Value::as_str).unwrap_or("overage");
+        let role = role.to_owned();
+        let reason = reason.to_owned();
+        tokio::spawn(async move {
+            let now = chrono::Utc::now().timestamp_millis();
+            if let Err(error) = crate::spend_guard::fence_overage(&pool, &role, "overage", now).await {
+                tracing::warn!(%error, %role, "an overage signal could not be persisted: {reason}");
+            }
+        });
+    }
+
+    /// Marks a role's spend session quota-blocked when the turn cannot be attributed to a lane.
+    /// The role key is a supervisor session, so no lane is mislabelled.
+    fn mark_quota_blocked(&self, role: &str, event: &Value) {
+        let Some(pool) = self.spend_pool() else { return };
+        let reason = event.get("message").and_then(Value::as_str).unwrap_or("quota").to_owned();
+        let role = role.to_owned();
+        tokio::spawn(async move {
+            let now = chrono::Utc::now().timestamp_millis();
+            match crate::spend_guard::fence_overage(&pool, &role, "quota_blocked", now).await {
+                Ok(()) => tracing::warn!(%role, detail = %reason, "the provider quota is exhausted"),
+                Err(error) => tracing::warn!(%error, %role, "a quota block could not be persisted"),
+            }
+        });
+    }
+
+    /// Blocks a lane when its attributed turn reports an exhausted quota. The guard emits the
+    /// lead notice once; repeated signals are idempotent.
+    fn mark_lane_quota_blocked(&self, lane: &str, event: &Value) {
+        let Some(pool) = self.spend_pool() else { return };
+        let reason = event.get("message").and_then(Value::as_str).unwrap_or("quota").to_owned();
+        let lane = lane.to_owned();
+        tokio::spawn(async move {
+            let now = chrono::Utc::now().timestamp_millis();
+            match crate::spend_guard::mark_quota_blocked(&pool, &lane, &reason, now).await {
+                Ok(notice) => tracing::warn!(%lane, detail = %reason, notice, "the provider quota is exhausted"),
+                Err(error) => tracing::warn!(%error, %lane, "a lane quota block could not be persisted"),
+            }
+        });
     }
 
     fn is_stopped(&self) -> bool {
@@ -1820,6 +1908,16 @@ impl Inner {
         if spec.cancellable && *cancel.borrow() != epoch {
             return (Err(SupervisorFault::Cancelled), None);
         }
+        // A fenced session gets no provider request at all: check before the engine is
+        // acquired, so an overage signal in the previous turn cannot buy another turn.
+        if let Some(pool) = self.spend_pool() {
+            match crate::spend_guard::guard_request(&pool, &spec.key).await {
+                crate::spend_guard::Guard::Fenced { reason } => {
+                    return (Err(SupervisorFault::quota(reason)), None);
+                }
+                crate::spend_guard::Guard::Allow => {}
+            }
+        }
         let engine = tokio::select! {
             engine = self.engine() => engine,
             () = cancel_signal(cancel, epoch, spec.cancellable) => return (Err(SupervisorFault::Cancelled), None),
@@ -1948,10 +2046,22 @@ impl Inner {
                 self.call.model = self.collector.model.take();
             }
         }
+        let goal_lane = match self.spend_pool() {
+            Some(pool) => match call.cause.goal_id.as_deref() {
+                Some(goal) => crate::spend_guard::lane_of_goal(&pool, goal).await.ok().flatten(),
+                None => None,
+            },
+            None => None,
+        };
+        let pinned = match (&self.spend_pool(), &goal_lane) {
+            (Some(pool), Some(lane)) => crate::spend_guard::pinned_model(pool, lane).await.ok().flatten(),
+            _ => None,
+        };
         let mut meter = Meter {
             call,
             collector: TurnCollector {
                 expected: spec.model.clone(),
+                pinned,
                 ..TurnCollector::default()
             },
         };
@@ -1974,6 +2084,27 @@ impl Inner {
                     };
                     if let Some(reply) = ui_cancellation(&event) {
                         let _ = engine.client.send(&reply);
+                    }
+                    if let Some(decision) = crate::spend_guard::classify(&event) {
+                        let _ = engine.client.send(&crate::spend_guard::cancel_reply(event.get("id")));
+                        self.record_spend_offer(&spec.key, decision, &event);
+                        return (
+                            Err(SupervisorFault::provider(crate::spend_guard::RefusalError::of(decision).message)),
+                            cleanup(engine, handle, events, true, close, false),
+                        );
+                    }
+                    if crate::spend_guard::is_overage_signal(&event) {
+                        self.fence_overage(&spec.key, &event);
+                        return (
+                            Err(SupervisorFault::quota("provider overage signal; the session is fenced before the next request")),
+                            cleanup(engine, handle, events, true, close, false),
+                        );
+                    }
+                    if crate::spend_guard::is_quota_exhausted(&event) {
+                        match goal_lane.as_deref() {
+                            Some(lane) => self.mark_lane_quota_blocked(lane, &event),
+                            None => self.mark_quota_blocked(&spec.key, &event),
+                        }
                     }
                     // Emitted before this prompt was started: the tail of a turn the engine
                     // ran on its own (an extension's triggered message) that this prompt
@@ -2238,6 +2369,7 @@ impl MhcSupervisor {
                 usage: RwLock::new(None),
                 lead_recovery: RwLock::new(None),
                 unrecorded: Mutex::new(Vec::new()),
+                spend: RwLock::new(None),
             }),
         }
     }
@@ -2340,6 +2472,11 @@ impl MhcSupervisor {
             Ok(None) => {}
             Err(error) => tracing::warn!(%error, "the lead recovery summary was not loaded"),
         }
+        *self
+            .inner
+            .spend
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(pool.clone());
         for call in kept {
             if let Err(error) = crate::usage::record_call(&pool, &call).await {
                 tracing::warn!(%error, "a supervisor engine call was not recorded");

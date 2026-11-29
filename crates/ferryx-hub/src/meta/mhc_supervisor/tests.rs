@@ -2941,6 +2941,49 @@ async fn an_app_turn_reaches_submit_and_the_session_tools_through_the_engine() {
     assert_eq!(goals, 1);
 }
 
+/// A decision turn whose provider/model report does not match the lane's owner pin is aborted
+/// with a typed mismatch; no answer from another model is ever accepted.
+#[tokio::test]
+async fn a_pinned_model_mismatch_aborts_the_turn() {
+    let harness = Harness::new("pin-mismatch", all_capabilities());
+    let supervisor = harness.supervisor();
+    let pool = crate::storage::memory().await.unwrap();
+    supervisor.set_usage_sink(pool.clone()).await;
+    let lane = "pinned-lane";
+    crate::lanes::state::insert_lane(&pool, lane, "pinned", "lead", "/tmp", "done")
+        .await.unwrap();
+    crate::spend_guard::set_pinned_model(&pool, lane, Some("mahoquot/gpt-6-astra"))
+        .await.unwrap();
+    // The pinned model is read from the lane attributed to the cause; a decision turn with a
+    // cause whose goal maps to this lane must refuse a report from another model.
+    let goal = "11111111-1111-4111-8111-111111111111";
+    let supervisor_id = "22222222-2222-4222-8222-222222222222";
+    let project_id = "33333333-3333-4333-8333-333333333333";
+    let now = "2026-01-01T00:00:00Z";
+    sqlx::query("INSERT INTO supervisor_identity(supervisor_id, owner_principal, created_at) VALUES(?,?,?)")
+        .bind(supervisor_id).bind("owner:u1").bind(now).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO supervisor_projects(project_id, supervisor_id, name, repo_identity, created_at) VALUES(?,?,?,?,?)")
+        .bind(project_id).bind(supervisor_id).bind("p").bind("repo").bind(now)
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO lane_goal(lane_key, updated_at) VALUES(?, ?)")
+        .bind(lane).bind(now).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal, run_state, created_at, updated_at) \
+         VALUES(?, ?, ?, ?, 'owner:u1', 'running', ?, ?)",
+    )
+    .bind(goal).bind(supervisor_id).bind(project_id).bind(lane).bind(now).bind(now)
+    .execute(&pool).await.unwrap();
+
+    let cause = crate::usage::CallCause::new("goal:wake").goal(goal, Some(1));
+    let fault = crate::usage::with_cause(cause, supervisor.decide("USAGE_ROUTED"))
+        .await.unwrap_err();
+    assert_eq!(fault.code(), "MHC_PROVIDER");
+    assert!(fault.to_string().contains("other/other-model"), "{fault}");
+    harness.peer.wait_for("the abort of the mismatched turn", |frames| {
+        frames.iter().filter(|frame| frame["type"] == "abort").count() == 1
+    }).await;
+}
+
 #[test]
 fn a_submit_with_project_and_cwd_hints_is_parsed() {
     let call = session_call(

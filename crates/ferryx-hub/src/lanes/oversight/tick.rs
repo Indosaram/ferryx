@@ -92,8 +92,14 @@ impl Oversight {
         if row.ended {
             return Ok(None);
         }
+        let quota_blocked = crate::spend_guard::lane_quota_blocked(&self.pool, &lane.key).await;
+        if quota_blocked {
+            // The one lead notice is emitted by the guard when the block is first recorded.
+            // Nothing else is due while quota is exhausted: no reminder, nudge or ceiling hold.
+            return Ok(None);
+        }
         let totals = totals(&self.pool, &lane.key, row.run).await?;
-        for due in decide(&row.snapshot, backend, state, &totals, now) {
+        for due in decide(&row.snapshot, backend, state, &totals, now, false) {
             self.act(lane, row.run, &due).await?;
         }
         let mut tx = self.pool.begin_write().await?;
