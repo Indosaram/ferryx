@@ -337,10 +337,7 @@ async fn admit(pool: &sqlx::SqlitePool, judge: &Judge, producer: Producer, text:
                 && !report_gate::is_empty_body(&report.body)
                 && !report_gate::is_leak(&report.body)
             {
-                match report_gate::classify_salience(judge, &report).await {
-                    Ok(salience) => report.salience = salience,
-                    Err(error) => eprintln!("cron salience unavailable for {job_id}; preserving owner report: {error}"),
-                }
+                report.salience = report_gate::classify_salience(&report);
             }
             report.topic_key = format!("{}:{}:{}:{}", report.topic_key, target.platform,
                 target.chat_id, target.thread_id.as_deref().unwrap_or(""));
@@ -372,7 +369,7 @@ async fn admit(pool: &sqlx::SqlitePool, judge: &Judge, producer: Producer, text:
                 };
                 let mut report = ferryx_hub::chat::slack_turn::delivery_report(pool, &turn, text, final_answer).await?;
                 ferryx_hub::chat::slack_turn::apply_commitments(&mut report, commitments);
-                if let Err(error) = report_gate::consolidate_turn_report(pool, judge, &gate_session, &mut report).await {
+                if let Err(error) = report_gate::consolidate_turn_report(pool, &gate_session, &mut report).await {
                     eprintln!("turn report comparison unavailable; preserving new report: {error}");
                 }
                 (gate_session, report)

@@ -27,7 +27,7 @@ impl Fixture {
     }
 
     async fn tick(&self) -> usize {
-        dispatch_tick(&self.pool, &crate::judge::Judge::forced_noul(1.0), self.now, |_, _| async { true })
+        dispatch_tick(&self.pool, self.now, |_, _| async { true })
             .await.unwrap()
     }
 
@@ -43,7 +43,7 @@ impl Fixture {
                 .bind("action_loop:github:Indosaram/ferryx#50").bind("fixture-head-a")
                 .execute(&self.pool).await.unwrap();
             now = now.max(at + chrono::Duration::seconds(31));
-            let admitted = dispatch_tick(&self.pool, &crate::judge::Judge::forced_noul(1.0), now, |_, _| async { true }).await.unwrap();
+            let admitted = dispatch_tick(&self.pool, now, |_, _| async { true }).await.unwrap();
             pr_turns += admitted;
             now += chrono::Duration::minutes(1);
         }
@@ -52,7 +52,7 @@ impl Fixture {
         sqlx::query("INSERT INTO lane_events(lead_session_key,kind,body,created_at,subject_id,state_id) VALUES(?,'inbox_urgent',?,?,?,?)")
             .bind(&self.lead).bind(urgent).bind(urgent_at.to_rfc3339()).bind("inbox_urgent:fixture").bind("due-fixture")
             .execute(&self.pool).await.unwrap();
-        let urgent_turns = dispatch_tick(&self.pool, &crate::judge::Judge::forced_noul(1.0), now.max(urgent_at), |_, _| async { true }).await.unwrap();
+        let urgent_turns = dispatch_tick(&self.pool, now.max(urgent_at), |_, _| async { true }).await.unwrap();
         assert_eq!(pr_turns, 1, "PR deliveries collapse to one lead turn");
         assert_eq!(urgent_turns, 1, "urgent inbox still gets a turn");
         pr_turns + urgent_turns
@@ -107,7 +107,7 @@ async fn quiet_events_ride_on_the_next_waking_turn() {
         .bind(&fixture.lead).bind(fixture.now.to_rfc3339()).execute(&fixture.pool).await.unwrap();
     let mut heard = String::new();
     // When: an urgent event arrives at the same instant, without aging the window.
-    let turns = dispatch_tick(&fixture.pool, &crate::judge::Judge::forced_noul(0.0), fixture.now, |_, text| {
+    let turns = dispatch_tick(&fixture.pool, fixture.now, |_, text| {
         heard = text;
         async { true }
     }).await.unwrap();

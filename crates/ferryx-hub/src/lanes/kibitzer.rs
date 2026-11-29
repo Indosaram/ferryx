@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use crate::error::{HubError, Result};
-use crate::judge::{Judge, Purpose};
+
 
 const SPACING: TimeDelta = TimeDelta::minutes(30);
 
@@ -224,21 +224,40 @@ fn kibitzer_prompt() -> String {
     )
 }
 
-/// Consumes one armed generation. A judge or model failure puts the generation back.
-/// A hold, or a decision whose `wake` is false, stays consumed.
-pub async fn evaluate(
-    pool: &SqlitePool,
-    lead: &str,
-    judge: &Judge,
-    model: &dyn ModelTurn,
-) -> Result<bool> {
-    evaluate_at(pool, lead, judge, model, Utc::now()).await
+/// Something concrete the owner can act on now: an open owner item, a new inbox item not
+/// decided yet, a blocked/not-done/failed lane of this lead, a cron problem waiting on the owner,
+/// or an undelivered question/blocker event. This is the kibitzer's deterministic waking class,
+/// in place of a per-wake judge call.
+async fn owner_action_available(pool: &SqlitePool, lead: &str) -> Result<bool> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT
+           (SELECT COUNT(*) FROM inbox_decisions d JOIN inbox_items i ON i.id = d.item_id
+             WHERE d.class = 'owner' AND d.status = 'open')
+         + (SELECT COUNT(*) FROM inbox_items i
+             WHERE NOT EXISTS (SELECT 1 FROM inbox_decisions d WHERE d.item_id = i.id))
+         + (SELECT COUNT(*) FROM lanes
+             WHERE lead_session_key = ? AND status IN ('blocked','not_done','failed'))
+         + (SELECT COUNT(*) FROM cron_problems WHERE status = 'needs_owner')
+         + (SELECT COUNT(*) FROM lane_events
+             WHERE lead_session_key = ? AND delivered_at IS NULL
+               AND kind IN ('blocked','question','stale','not_done','cron_problem'))",
+    )
+    .bind(lead)
+    .bind(lead)
+    .fetch_one(pool)
+    .await?;
+    Ok(count > 0)
+}
+
+/// Consumes one armed generation. A model failure puts the generation back; a quiet class (no
+/// owner action available), a hold, or a decision whose `wake` is false stays consumed.
+pub async fn evaluate(pool: &SqlitePool, lead: &str, model: &dyn ModelTurn) -> Result<bool> {
+    evaluate_at(pool, lead, model, Utc::now()).await
 }
 
 pub async fn evaluate_at(
     pool: &SqlitePool,
     lead: &str,
-    judge: &Judge,
     model: &dyn ModelTurn,
     now: DateTime<Utc>,
 ) -> Result<bool> {
@@ -262,7 +281,16 @@ pub async fn evaluate_at(
     if reserved.rows_affected() != 1 {
         return Ok(false);
     }
-    let directives = match crate::owner_directives::current(pool, judge).await {
+    // Quiet class: with nothing to act on, no model turn is worth a wake.
+    match owner_action_available(pool, lead).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(false),
+        Err(error) => {
+            restore_admitted(pool, lead, admitted).await?;
+            return Err(error);
+        }
+    }
+    let directives = match crate::owner_directives::current(pool).await {
         Ok(projection) => projection.map(|projection| projection.body),
         Err(error) => {
             tracing::warn!("owner directive projection unavailable for the kibitzer: {error}");
@@ -276,24 +304,6 @@ pub async fn evaluate_at(
             return Err(error);
         }
     };
-    let choice = match judge
-        .choice(
-            Purpose::KibitzerWake,
-            &crate::judge::scrub_for_external(&document),
-            "Would the owner want the agent to proactively do or ask something right now?",
-            &["wake", "hold"],
-        )
-        .await
-    {
-        Ok(choice) => choice,
-        Err(_) => {
-            restore_admitted(pool, lead, admitted).await?;
-            return Ok(false);
-        }
-    };
-    if choice.as_str() != "wake" {
-        return Ok(false);
-    }
     let reply = match model
         .complete(&format!("{}\n\n{document}", kibitzer_prompt()))
         .await
@@ -669,14 +679,13 @@ mod tests {
         let now = DateTime::parse_from_rfc3339("2026-10-21T02:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let judge = Judge::forced("wake");
         let model = Scripted {
             text: r#"{"wake":true,"reason":"ask","suggested":"ping","target_lane":null}"#.into(),
             fail: false,
             expect: &[],
             reject: &[],
         };
-        assert!(evaluate_at(&pool, "meta", &judge, &model, now)
+        assert!(evaluate_at(&pool, "meta", &model, now)
             .await
             .unwrap());
         let body: String = sqlx::query_scalar(
@@ -694,7 +703,7 @@ mod tests {
         .unwrap();
         let state = report_state(&pool, "meta").await.unwrap();
         assert_eq!(identity, (Some("kibitzer:meta".into()), Some(state), "wake".into()));
-        assert!(!evaluate_at(&pool, "meta", &judge, &model, now)
+        assert!(!evaluate_at(&pool, "meta", &model, now)
             .await
             .unwrap());
 
@@ -708,7 +717,7 @@ mod tests {
             expect: &[],
             reject: &[],
         };
-        assert!(!evaluate_at(&pool, "meta", &judge, &failing, now)
+        assert!(!evaluate_at(&pool, "meta", &failing, now)
             .await
             .unwrap());
         let (generation, consumed): (i64, i64) =
@@ -758,7 +767,7 @@ mod tests {
             expect: &[],
             reject: &[],
         };
-        assert!(evaluate_at(&pool, lead, &Judge::forced("wake"), &model, now)
+        assert!(evaluate_at(&pool, lead, &model, now)
             .await
             .unwrap());
         let pending: i64 = sqlx::query_scalar(
@@ -852,7 +861,7 @@ mod tests {
             reject: &["Old invoice", "already handled"],
         };
         assert!(
-            evaluate_at(&pool, "meta", &Judge::forced("wake"), &model, now)
+            evaluate_at(&pool, "meta", &model, now)
                 .await
                 .unwrap()
         );

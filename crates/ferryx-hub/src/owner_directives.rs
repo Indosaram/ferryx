@@ -5,7 +5,7 @@
 //! with their dates, superseded pairwise (newest wins, a boundary beats an agreement of the same
 //! date), and rendered as one fenced block of at most 40 lines. The block is stored by content
 //! hash in `owner_directive_projection`, so a cron run can name the directives it saw.
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
 use crate::error::{HubError, Result};
-use crate::judge::{scrub_for_external, scrub_text, Judge, Purpose};
+use crate::judge::{scrub_text, Judge, Purpose};
 
 /// The projection never exceeds this many lines, fences and header included.
 pub const MAX_LINES: usize = 40;
@@ -527,145 +527,87 @@ pub fn memory_root_from_env() -> Option<PathBuf> {
     resolved
 }
 
+/// Korean particles attached to a subject: "알림을", "알림은" and "알림이" name the same subject.
+const KOREAN_PARTICLES: &[&str] = &[
+    "에서는", "에게서", "이라는", "으로서", "으로써", "에서", "에게", "으로", "부터", "까지",
+    "처럼", "보다", "마다", "밖에", "이나", "라도", "하고", "은", "는", "이", "가", "을", "를",
+    "에", "의", "도", "만", "과", "와", "로", "나", "든", "야", "요",
+];
+
+/// Words that state the polarity or the act of a directive, not its subject: two directives that
+/// only share these are about different things ("send the digest" vs "do not send mail").
+const POLARITY_WORDS: &[&str] = &[
+    // English function words and stop/send verbs.
+    "the", "and", "for", "not", "never", "always", "please", "only", "when", "with", "from",
+    "this", "that", "them", "they", "you", "your", "send", "tell", "check", "report", "notify",
+    "keep", "stop", "make", "add", "let", "remove", "directly",
+    // Korean function words, polarity and send/report verbs (raw and particle-stripped forms).
+    "보내", "보내지", "보내세요", "보낸", "보내라", "마", "마시", "마세요", "마라", "주세",
+    "주세요", "주시", "주시면", "부탁", "하지", "하세요", "합니다", "했", "했어", "올리", "올려",
+    "올리거나", "켜", "켜지", "둠", "아니", "아니고", "말고", "말라", "않", "안", "못", "그",
+    "저", "것", "수", "때", "좀", "더", "다시", "지금", "항상", "절대", "이런", "저런", "위",
+    "아래", "및", "등", "없음", "없", "잘", "잘못",
+];
+
+/// One keyword's subject form: lowercased, with a Korean particle stripped when a subject is
+/// left. Latin words are already their own subject.
+fn subject_word(raw: &str) -> String {
+    let word = raw.to_lowercase();
+    if word.chars().any(|ch| ch.is_ascii()) {
+        return word;
+    }
+    for particle in KOREAN_PARTICLES {
+        if let Some(stem) = word.strip_suffix(particle) {
+            if stem.chars().count() >= 2 {
+                return stem.to_owned();
+            }
+        }
+    }
+    word
+}
+
 fn keywords(text: &str) -> BTreeSet<String> {
     text.split(|ch: char| !ch.is_alphanumeric())
-        .filter(|word| {
+        .filter(|word| !word.is_empty())
+        .filter_map(|raw| {
+            let raw = raw.to_lowercase();
+            let word = subject_word(&raw);
+            if POLARITY_WORDS.contains(&raw.as_str()) || POLARITY_WORDS.contains(&word.as_str()) {
+                return None;
+            }
             let count = word.chars().count();
-            if word.chars().any(|ch| ch.is_ascii()) {
+            let long_enough = if word.chars().any(|ch| ch.is_ascii()) {
                 count >= 3
             } else {
                 count >= 2
-            }
+            };
+            long_enough.then_some(word)
         })
-        .map(str::to_lowercase)
         .collect()
 }
 
-fn share_keywords(a: &Directive, b: &Directive) -> bool {
-    let left = keywords(&a.text);
-    keywords(&b.text).iter().any(|word| left.contains(word))
+/// The scope key of a directive: the subject keywords of its text, sorted and deduplicated.
+/// Stable across runs and languages; no model reads the wording.
+fn scope_key(directive: &Directive) -> BTreeSet<String> {
+    keywords(&directive.text)
 }
 
-const MAX_VERDICT_CACHE_ENTRIES: usize = 2048;
-
-#[derive(Default)]
-struct VerdictCache {
-    map: HashMap<(String, String), bool>,
-    order: VecDeque<(String, String)>,
-}
-
-impl VerdictCache {
-    fn get(&self, key: &(String, String)) -> Option<bool> {
-        self.map.get(key).copied()
-    }
-
-    fn insert(&mut self, key: (String, String), value: bool) {
-        if let Some(existing) = self.map.get_mut(&key) {
-            *existing = value;
-            return;
-        }
-        while self.map.len() >= MAX_VERDICT_CACHE_ENTRIES {
-            match self.order.pop_front() {
-                Some(oldest) => {
-                    self.map.remove(&oldest);
-                }
-                None => {
-                    self.map.clear();
-                    break;
-                }
-            }
-        }
-        self.order.push_back(key.clone());
-        self.map.insert(key, value);
-    }
-}
-
-/// Judge answers per (older, newer) pair, so a rebuild does not ask the same question twice.
-fn verdicts() -> &'static Mutex<VerdictCache> {
-    static VERDICTS: OnceLock<Mutex<VerdictCache>> = OnceLock::new();
-    VERDICTS.get_or_init(|| Mutex::new(VerdictCache::default()))
-}
-
-fn pair_key(older: &Directive, newer: &Directive) -> (String, String) {
-    (
-        format!("{}:{}", older.id, short_hash(&older.text)),
-        format!("{}:{}", newer.id, short_hash(&newer.text)),
-    )
+/// True when two directives address the same subject, i.e. their scope keys share a subject
+/// keyword. Two different scope keys never conflict, so a newer directive about another subject
+/// keeps the older one; one about the same subject supersedes it.
+fn same_scope(a: &Directive, b: &Directive) -> bool {
+    let left = scope_key(a);
+    scope_key(b).iter().any(|word| left.contains(word))
 }
 
 /// Loads, supersedes and stores the projection; returns what was stored. With no directives
-/// the stored body is empty, so a removed directive leaves no stale block behind. Only pairs that share a keyword and differ in precedence reach the
-/// judge (`Purpose::DirectiveConflict`); a failed judge call keeps both directives.
-pub async fn build_and_store(
-    pool: &SqlitePool,
-    memory_root: &Path,
-    judge: &Judge,
-) -> Result<Projection> {
+/// the stored body is empty, so a removed directive leaves no stale block behind. Two directives
+/// with the same scope key (the newer one has the higher precedence) conflict and the newer wins;
+/// different scope keys never conflict, so a newer directive about another subject keeps the
+/// older one. No model call is involved.
+pub async fn build_and_store(pool: &SqlitePool, memory_root: &Path) -> Result<Projection> {
     let directives = load(memory_root).await?;
-    let mut decided: HashMap<(String, String), bool> = HashMap::new();
-    for older in &directives {
-        for newer in &directives {
-            if newer.precedence() <= older.precedence() || !share_keywords(older, newer) {
-                continue;
-            }
-            let key = pair_key(older, newer);
-            let cached = verdicts()
-                .lock()
-                .map_err(|_| HubError::message("owner directive verdict cache poisoned"))?
-                .get(&key);
-            let verdict = match cached {
-                Some(verdict) => verdict,
-                None => {
-                    let state = format!(
-                        "Older directive ({} {}): {}\nNewer directive ({} {}): {}",
-                        older.date,
-                        older.kind.as_str(),
-                        older.text,
-                        newer.date,
-                        newer.kind.as_str(),
-                        newer.text
-                    );
-                    match judge
-                        .choice(
-                            Purpose::DirectiveConflict,
-                            &scrub_for_external(&state),
-                            CONFLICT_INSTRUCTIONS,
-                            &CONFLICT_OPTIONS,
-                        )
-                        .await
-                    {
-                        Ok(choice) => {
-                            let verdict = choice.selected == "conflicts";
-                            if !choice.is_fallback && !choice.is_capped {
-                                verdicts()
-                                    .lock()
-                                    .map_err(|_| {
-                                        HubError::message("owner directive verdict cache poisoned")
-                                    })?
-                                    .insert(key.clone(), verdict);
-                            }
-                            verdict
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                older = %older.id,
-                                newer = %newer.id,
-                                "directive conflict judge failed, keeping both: {error}"
-                            );
-                            false
-                        }
-                    }
-                }
-            };
-            decided.insert(key, verdict);
-        }
-    }
-    let (active, superseded) = supersede(directives, &|older, newer| {
-        decided
-            .get(&pair_key(older, newer))
-            .copied()
-            .unwrap_or(false)
-    });
+    let (active, superseded) = supersede(directives, &same_scope);
     let body = project(&active);
     let projection = store(pool, body, superseded).await?;
     sqlx::query("INSERT INTO hub_meta(key,value) VALUES('owner_directive_root',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
@@ -732,12 +674,12 @@ async fn source_hash(memory_root: &Path) -> Result<String> {
 /// The projection for a prompt. With a configured memory root it is rebuilt when the source
 /// files changed since the last build; otherwise, or on a rebuild failure (logged), the last
 /// stored projection is returned.
-pub async fn current(pool: &SqlitePool, judge: &Judge) -> Result<Option<Projection>> {
+pub async fn current(pool: &SqlitePool) -> Result<Option<Projection>> {
     let root = tokio::task::spawn_blocking(memory_root_from_env)
         .await
         .map_err(|error| HubError::message(format!("owner memory root task failed: {error}")))?;
     if let Some(root) = root {
-        match refresh(pool, &root, judge).await {
+        match refresh(pool, &root).await {
             Ok(projection) => return Ok(projection),
             Err(error) => tracing::warn!(
                 root = %root.display(),
@@ -750,16 +692,16 @@ pub async fn current(pool: &SqlitePool, judge: &Judge) -> Result<Option<Projecti
 
 /// Refreshes only the memory root already registered by the hub's prompt path.
 /// Isolated databases with injected projections never inspect the user's home.
-pub async fn for_delivery(pool: &SqlitePool, judge: &Judge) -> Result<Option<Projection>> {
+pub async fn for_delivery(pool: &SqlitePool) -> Result<Option<Projection>> {
     let root: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = 'owner_directive_root'")
         .fetch_optional(pool).await?;
     match root {
-        Some(root) => refresh(pool, Path::new(&root), judge).await,
+        Some(root) => refresh(pool, Path::new(&root)).await,
         None => latest(pool).await,
     }
 }
 
-async fn refresh(pool: &SqlitePool, root: &Path, judge: &Judge) -> Result<Option<Projection>> {
+async fn refresh(pool: &SqlitePool, root: &Path) -> Result<Option<Projection>> {
     let hash = source_hash(root).await?;
     let cached: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = 'owner_directive_source'")
         .fetch_optional(pool).await?;
@@ -770,7 +712,7 @@ async fn refresh(pool: &SqlitePool, root: &Path, judge: &Judge) -> Result<Option
             return Ok(Some(projection));
         }
     }
-    let built = build_and_store(pool, root, judge).await?;
+    let built = build_and_store(pool, root).await?;
     sqlx::query("INSERT INTO hub_meta(key,value) VALUES('owner_directive_source',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
         .bind(source).execute(pool).await?;
     Ok(Some(built))
@@ -857,10 +799,6 @@ INSTRUCTION: Never handle credit card details directly.\n";
         assert!(state.chars().count() <= DELIVERY_PROMPT_ENVELOPE_CHARS);
     }
 
-    fn same_subject(older: &Directive, newer: &Directive) -> bool {
-        older.text.contains("build-in-public") && newer.text.contains("build-in-public")
-    }
-
     #[test]
     fn parses_every_source_with_its_date() {
         let all = parse_all(AGREEMENTS, BOUNDARIES, HUMAN);
@@ -882,7 +820,7 @@ INSTRUCTION: Never handle credit card details directly.\n";
     #[test]
     fn newer_boundary_supersedes_older_agreement() {
         let all = parse_all(AGREEMENTS, BOUNDARIES, HUMAN);
-        let (active, superseded) = supersede(all, &same_subject);
+        let (active, superseded) = supersede(all, &same_scope);
         assert_eq!(superseded.len(), 1);
         assert_eq!(superseded[0].id, "agreement:547cefebd6");
         assert!(active
@@ -909,7 +847,7 @@ INSTRUCTION: Never handle credit card details directly.\n";
             text: "build-in-public on".into(),
             id: "boundary:y".into(),
         };
-        let (active, superseded) = supersede(vec![agreement.clone(), boundary.clone()], &same_subject);
+        let (active, superseded) = supersede(vec![agreement.clone(), boundary.clone()], &same_scope);
         assert_eq!(active, vec![boundary]);
         assert_eq!(superseded, vec![agreement]);
     }
@@ -1048,14 +986,13 @@ INSTRUCTION: Never handle credit card details directly.\n";
         std::fs::create_dir_all(root.join("system")).unwrap();
         let path = root.join("system/boundaries.md");
         std::fs::write(&path, "- [2026-10-30] CI 알림을 보내 주세요.\n").unwrap();
-        let judge = Judge::forced("independent");
-        let before = build_and_store(&pool, &root, &judge).await.unwrap();
+        let before = build_and_store(&pool, &root).await.unwrap();
         std::fs::write(&path, "- [2026-10-31] CI 알림을 보내지 마세요.\n").unwrap();
-        let after = for_delivery(&pool, &judge).await.unwrap().unwrap();
+        let after = for_delivery(&pool).await.unwrap().unwrap();
         assert_ne!(after.hash, before.hash);
         assert_eq!(latest(&pool).await.unwrap().unwrap().hash, after.hash);
         let another_pool = crate::storage::memory().await.unwrap();
-        let another = refresh(&another_pool, &root, &judge).await.unwrap().unwrap();
+        let another = refresh(&another_pool, &root).await.unwrap().unwrap();
         assert_eq!(another.hash, after.hash);
         assert!(latest(&another_pool).await.unwrap().is_some());
         std::fs::remove_dir_all(root).unwrap();
@@ -1064,7 +1001,7 @@ INSTRUCTION: Never handle credit card details directly.\n";
     #[tokio::test]
     async fn cron_prompt_contains_projection() {
         let pool = crate::storage::memory().await.unwrap();
-        let (active, superseded) = supersede(parse_all(AGREEMENTS, BOUNDARIES, HUMAN), &same_subject);
+        let (active, superseded) = supersede(parse_all(AGREEMENTS, BOUNDARIES, HUMAN), &same_scope);
         let stored = store(&pool, project(&active), superseded).await.unwrap();
         let latest = latest(&pool).await.unwrap().unwrap();
         assert_eq!(latest.hash, stored.hash);
@@ -1077,23 +1014,48 @@ INSTRUCTION: Never handle credit card details directly.\n";
         assert!(prompt.find(HEADER) < prompt.find("daily digest"));
     }
 
-    #[test]
-    fn verdict_cache_is_bounded_and_evicts_oldest() {
-        let mut cache = VerdictCache::default();
-        for i in 0..(MAX_VERDICT_CACHE_ENTRIES + 10) {
-            cache.insert((format!("old-{i}"), format!("new-{i}")), i % 2 == 0);
+    fn directive(text: &str, date: NaiveDate) -> Directive {
+        Directive {
+            kind: DirectiveKind::Agreement,
+            date,
+            text: text.into(),
+            id: format!("agreement:{}", short_hash(text)),
         }
-        assert_eq!(cache.map.len(), MAX_VERDICT_CACHE_ENTRIES);
-        assert_eq!(cache.get(&("old-0".to_owned(), "new-0".to_owned())), None);
-        assert_eq!(cache.get(&("old-9".to_owned(), "new-9".to_owned())), None);
-        assert_eq!(
-            cache.get(&("old-10".to_owned(), "new-10".to_owned())),
-            Some(true)
+    }
+
+    #[test]
+    fn a_scope_key_keeps_the_subject_and_drops_polarity_and_particles() {
+        let date = NaiveDate::from_ymd_opt(2026, 10, 30).unwrap();
+        // Particles do not change the subject: 알림을/알림은 are the same subject.
+        let one = scope_key(&directive("CI 알림을 보내지 마세요", date));
+        let two = scope_key(&directive("CI 알림은 보내 주세요", date));
+        assert!(one.contains("알림"), "{one:?}");
+        assert_eq!(one, two);
+        // Polarity and action words are not a subject.
+        assert!(!one.contains("보내지") && !one.contains("마세요") && !one.contains("주세요"));
+        // The same text always yields the same key.
+        assert_eq!(one, scope_key(&directive("CI 알림을 보내지 마세요", date)));
+    }
+
+    #[test]
+    fn the_same_scope_supersedes_and_a_different_scope_never_conflicts() {
+        let older_date = NaiveDate::from_ymd_opt(2026, 10, 20).unwrap();
+        let newer_date = NaiveDate::from_ymd_opt(2026, 10, 30).unwrap();
+        let same_old = directive("CI 알림을 보내 주세요", older_date);
+        let same_new = directive("CI 알림을 보내지 마세요", newer_date);
+        assert!(same_scope(&same_old, &same_new));
+        let (active, superseded) = supersede(vec![same_old.clone(), same_new.clone()], &same_scope);
+        assert_eq!(active, vec![same_new]);
+        assert_eq!(superseded, vec![same_old]);
+
+        // A newer directive about another subject keeps the older one on the same date too.
+        let other = directive("새벽에는 결제 알림을 보내지 마세요", newer_date);
+        assert!(!same_scope(&directive("CI 알림을 보내 주세요", older_date), &other));
+        let (active, superseded) = supersede(
+            vec![directive("CI 알림을 보내 주세요", older_date), other.clone()],
+            &same_scope,
         );
-        let last = MAX_VERDICT_CACHE_ENTRIES + 9;
-        assert_eq!(
-            cache.get(&(format!("old-{last}"), format!("new-{last}"))),
-            Some(last % 2 == 0)
-        );
+        assert!(active.contains(&other));
+        assert!(superseded.is_empty());
     }
 }
