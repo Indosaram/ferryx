@@ -35,6 +35,16 @@ pub(super) fn find_printenv() -> PathBuf {
     panic!("printenv binary not found at /usr/bin/printenv or /bin/printenv");
 }
 
+pub(super) fn find_sleep() -> PathBuf {
+    for candidate in ["/usr/bin/sleep", "/bin/sleep"] {
+        let path = PathBuf::from(candidate);
+        if path.exists() {
+            return path;
+        }
+    }
+    panic!("sleep binary not found at /usr/bin/sleep or /bin/sleep");
+}
+
 pub(super) fn contains_canary_encoding(bytes: &[u8]) -> bool {
     let needles = [
         CANARY.as_bytes().to_vec(),

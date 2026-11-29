@@ -10522,6 +10522,35 @@ async fn structured_chat_close_session(
     Ok(structured_chat_ok(serde_json::json!({"ok": true})))
 }
 
+/// Verifies that a remote vault lease request's `remote_machine_id` and `remote_attach_pubkey_b64`
+/// match the authenticated paired device before the vault broker is touched.
+fn verify_remote_lease_device_binding(
+    device: &DeviceInfo,
+    request: &crate::vault::remote_lease::VaultLeaseRequestV1,
+) -> Result<(), Refusal> {
+    let expected_machine_id = device
+        .account_machine_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(device.id.as_str());
+    if request.remote_machine_id != expected_machine_id {
+        return Err(machine_error(StatusCode::FORBIDDEN, "MACHINE_IDENTITY_MISMATCH").into());
+    }
+    let Some(expected_attach_pubkey) = device
+        .attach_public_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Err(machine_error(StatusCode::FORBIDDEN, "ATTACH_KEY_MISSING").into());
+    };
+    if request.remote_attach_pubkey_b64 != expected_attach_pubkey {
+        return Err(machine_error(StatusCode::FORBIDDEN, "ATTACH_KEY_MISMATCH").into());
+    }
+    Ok(())
+}
+
 /// `POST /api/v1/vault/lease`: fulfills a remote sealed vault lease on the vault-owning master.
 async fn vault_remote_lease_request(
     State(state): State<Arc<RemoteGatewayState>>,
@@ -10534,6 +10563,7 @@ async fn vault_remote_lease_request(
     let request: crate::vault::remote_lease::VaultLeaseRequestV1 =
         super::machine_protocol::decode_json(&body, super::machine_protocol::MACHINE_JSON_MAX_BYTES)
             .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
+    verify_remote_lease_device_binding(&device, &request)?;
     let Some(slot) = state.vault_broker() else {
         return Err(machine_error(StatusCode::SERVICE_UNAVAILABLE, "BROKER_UNAVAILABLE").into());
     };
@@ -10566,6 +10596,83 @@ async fn vault_remote_lease_request(
     }
 }
 
+/// `GET /api/v1/vault/revocations`: streams live [`VaultRevokeV1`] NDJSON frames from the
+/// vault broker's revocation broadcast hub to an authenticated machine-control paired device.
+async fn vault_remote_revocations_stream(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let device = authenticate_machine_request(&state, &headers).map_err(|response| *response)?;
+    if device.access_scope != DeviceAccessScope::Machine
+        || device.permission != DevicePermission::Control
+    {
+        return Err(machine_error(StatusCode::FORBIDDEN, "MACHINE_ACCESS_REQUIRED").into());
+    }
+    let revoked_watch = state
+        .auth_manager
+        .device_revocation(&device.id)
+        .map_err(|_| machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED"))?;
+    let Some(slot) = state.vault_broker() else {
+        return Err(machine_error(StatusCode::SERVICE_UNAVAILABLE, "BROKER_UNAVAILABLE").into());
+    };
+    if !slot.is_ready() {
+        return Err(machine_error(StatusCode::SERVICE_UNAVAILABLE, "BROKER_UNAVAILABLE").into());
+    }
+
+    let rx = slot.revocations().subscribe();
+    let stream = futures_util::stream::unfold(
+        (rx, revoked_watch),
+        |(mut rx, mut revoked_watch)| async move {
+            loop {
+                if *revoked_watch.borrow() {
+                    return None;
+                }
+                let next_revoke = tokio::select! {
+                    biased;
+                    changed = revoked_watch.changed() => {
+                        if changed.is_err() || *revoked_watch.borrow() {
+                            return None;
+                        }
+                        continue;
+                    }
+                    received = rx.recv() => match received {
+                        Ok(revoke) => revoke,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            crate::vault::remote_lease::VaultRevokeV1::all()
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                    },
+                };
+                match serde_json::to_vec(&next_revoke) {
+                    Ok(mut line) => {
+                        line.push(b'\n');
+                        return Some((
+                            Ok::<axum::body::Bytes, std::convert::Infallible>(
+                                axum::body::Bytes::from(line),
+                            ),
+                            (rx, revoked_watch),
+                        ));
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "Failed to serialize vault revocation frame");
+                        continue;
+                    }
+                }
+            }
+        },
+    );
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/x-ndjson"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response())
+}
+
 pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
     let cors_state = Arc::clone(&state);
     let cors = CorsLayer::new()
@@ -10596,6 +10703,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             post(vault_remote_lease_request).layer(axum::extract::DefaultBodyLimit::max(
                 super::machine_protocol::MACHINE_JSON_MAX_BYTES,
             )),
+        )
+        .route(
+            "/api/v1/vault/revocations",
+            get(vault_remote_revocations_stream),
         )
         .route("/api/v1/themes", get(super::theme_api::list_themes))
         .route(

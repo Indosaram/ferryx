@@ -1,11 +1,16 @@
-//! Revocation broadcast hub mapping master revokes to [`super::VaultRevokeV1`] frames.
+//! Revocation broadcast hub mapping master revokes to [`super::VaultRevokeV1`] frames
+//! and live subscribers applying revocations into [`super::RemoteVaultBroker`].
 
+use std::sync::Arc;
+
+use futures_util::{Stream, StreamExt};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use super::VaultRevokeV1;
+use super::{RemoteLeaseError, RemoteVaultBroker, VaultRevokeV1};
 
 const REVOCATION_CHANNEL_CAPACITY: usize = 64;
+const MAX_REVOCATION_LINE_BYTES: usize = 16 * 1024;
 
 /// Fan-out bus carrying [`VaultRevokeV1`] from master revoke actions to connected remotes.
 #[derive(Clone, Debug)]
@@ -92,4 +97,83 @@ pub fn revoke_from_owner_op(op: &serde_json::Value) -> Option<VaultRevokeV1> {
         }
         _ => None,
     }
+}
+
+/// Drives live revocations from a master broadcast receiver into `broker`.
+///
+/// If the receiver lags and misses frames, fails closed by applying [`VaultRevokeV1::all`].
+pub async fn run_revocation_receiver(
+    broker: Arc<RemoteVaultBroker>,
+    mut rx: broadcast::Receiver<VaultRevokeV1>,
+) {
+    loop {
+        match rx.recv().await {
+            Ok(revoke) => {
+                broker.apply_revoke(&revoke);
+            }
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                tracing::warn!(skipped, "Remote vault revocation subscriber lagged; revoking all");
+                broker.apply_revoke(&VaultRevokeV1::all());
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
+/// Consumes an NDJSON stream of [`VaultRevokeV1`] frames (from `GET /api/v1/vault/revocations`)
+/// and applies each revocation live to `broker`.
+///
+/// Malformed or oversized frames fail closed by revoking all cached grants before returning an error.
+///
+/// # Errors
+/// Returns [`RemoteLeaseError::BrokerUnavailable`] on transport error or
+/// [`RemoteLeaseError::InvalidRequest`] on malformed/oversized frames.
+pub async fn run_revocation_ndjson_stream<S, E>(
+    broker: Arc<RemoteVaultBroker>,
+    stream: S,
+) -> Result<(), RemoteLeaseError>
+where
+    S: Stream<Item = Result<bytes::Bytes, E>>,
+    E: std::fmt::Display,
+{
+    let mut stream = std::pin::pin!(stream);
+    let mut buffer = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| {
+            tracing::warn!(%error, "Vault revocation stream interrupted");
+            RemoteLeaseError::BrokerUnavailable
+        })?;
+        buffer.extend_from_slice(&chunk);
+        while let Some(newline) = buffer.iter().position(|&byte| byte == b'\n') {
+            let line: Vec<u8> = buffer.drain(..=newline).collect();
+            apply_ndjson_line(&broker, &line)?;
+        }
+        if buffer.len() > MAX_REVOCATION_LINE_BYTES {
+            broker.apply_revoke(&VaultRevokeV1::all());
+            return Err(RemoteLeaseError::InvalidRequest(
+                "revocation frame exceeds size limit".to_owned(),
+            ));
+        }
+    }
+    if !buffer.is_empty() {
+        apply_ndjson_line(&broker, &buffer)?;
+    }
+    Ok(())
+}
+
+fn apply_ndjson_line(
+    broker: &RemoteVaultBroker,
+    raw_line: &[u8],
+) -> Result<(), RemoteLeaseError> {
+    let trimmed = raw_line.trim_ascii();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let revoke: VaultRevokeV1 = serde_json::from_slice(trimmed).map_err(|error| {
+        tracing::warn!(%error, "Malformed vault revocation frame; revoking all");
+        broker.apply_revoke(&VaultRevokeV1::all());
+        RemoteLeaseError::InvalidRequest("malformed revocation frame".to_owned())
+    })?;
+    broker.apply_revoke(&revoke);
+    Ok(())
 }

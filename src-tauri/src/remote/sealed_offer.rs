@@ -4,7 +4,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use rand::RngCore;
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const SEALED_OFFER_PREFIX: &str = "ferryx-offer-v1";
 pub const SEALED_OFFER_HEADER: usize = 32 + 12;
@@ -30,22 +30,33 @@ fn associated_data(machine_id: &str, enrollment_epoch: &str) -> String {
     format!("{SEALED_OFFER_PREFIX}:{machine_id}:{enrollment_epoch}")
 }
 
-fn derive_key(shared: &[u8], ephemeral_public: &[u8], recipient_public: &[u8]) -> [u8; 32] {
+fn derive_key(
+    shared: &[u8],
+    ephemeral_public: &[u8],
+    recipient_public: &[u8],
+) -> Zeroizing<[u8; 32]> {
     let mut hasher = Blake2b512::new();
     hasher.update(shared);
     hasher.update(ephemeral_public);
     hasher.update(recipient_public);
-    let digest = hasher.finalize();
-    let mut key = [0u8; 32];
+    let mut digest = hasher.finalize();
+    let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&digest[..32]);
+    digest.as_mut_slice().zeroize();
     key
 }
 
-fn decode_key(value: &str) -> Result<[u8; 32], SealError> {
-    let bytes = STANDARD
-        .decode(value)
+fn decode_key(value: &str) -> Result<Zeroizing<[u8; 32]>, SealError> {
+    let bytes = Zeroizing::new(
+        STANDARD
+            .decode(value)
+            .map_err(|_| SealError::BadKeyEncoding)?,
+    );
+    let array: [u8; 32] = bytes
+        .as_slice()
+        .try_into()
         .map_err(|_| SealError::BadKeyEncoding)?;
-    bytes.try_into().map_err(|_| SealError::BadKeyEncoding)
+    Ok(Zeroizing::new(array))
 }
 
 /// Seals `plaintext` so only the holder of `recipient_attach_public_key` can open it under
@@ -55,15 +66,16 @@ pub(crate) fn seal_with_aad(
     aad: &str,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, SealError> {
-    let recipient = PublicKey::from(decode_key(recipient_attach_public_key)?);
+    let recipient = PublicKey::from(*decode_key(recipient_attach_public_key)?);
     let ephemeral = StaticSecret::random_from_rng(rand::rngs::OsRng);
     let ephemeral_public = PublicKey::from(&ephemeral);
     let shared = ephemeral.diffie_hellman(&recipient);
-    let key = Zeroizing::new(derive_key(
-        shared.as_bytes(),
+    let shared_bytes = Zeroizing::new(shared.to_bytes());
+    let key = derive_key(
+        &*shared_bytes,
         ephemeral_public.as_bytes(),
         recipient.as_bytes(),
-    ));
+    );
 
     let mut nonce_bytes = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
@@ -94,7 +106,7 @@ pub(crate) fn open_with_aad(
     if sealed.len() <= SEALED_OFFER_HEADER {
         return Err(SealError::ShortSealed);
     }
-    let recipient_private = Zeroizing::new(decode_key(&recipient_attach_identity.private_key)?);
+    let recipient_private = decode_key(&recipient_attach_identity.private_key)?;
     let recipient_public = decode_key(&recipient_attach_identity.public_key)?;
     let ephemeral_public: [u8; 32] = sealed[..32]
         .try_into()
@@ -104,11 +116,8 @@ pub(crate) fn open_with_aad(
 
     let secret = StaticSecret::from(*recipient_private);
     let shared = secret.diffie_hellman(&PublicKey::from(ephemeral_public));
-    let key = Zeroizing::new(derive_key(
-        &shared.to_bytes(),
-        &ephemeral_public,
-        &recipient_public,
-    ));
+    let shared_bytes = Zeroizing::new(shared.to_bytes());
+    let key = derive_key(&*shared_bytes, &ephemeral_public, &*recipient_public);
     let cipher = ChaCha20Poly1305::new_from_slice(&*key).map_err(|_| SealError::BadKeyEncoding)?;
     cipher
         .decrypt(

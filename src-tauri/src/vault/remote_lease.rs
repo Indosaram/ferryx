@@ -13,13 +13,23 @@
 //! and executes only pinned programs with canonical re-hashing, cleared environment, and
 //! output redaction.
 
+use std::collections::HashMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::time::Duration;
+
 use keyferryx_core::lease::Purpose;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 mod broker;
 #[cfg(test)]
+mod broker_tests;
+#[cfg(test)]
 mod e2e_tests;
+#[cfg(test)]
+mod http_tests;
 mod master;
 mod redact;
 mod revocation;
@@ -27,10 +37,73 @@ mod seal;
 #[cfg(test)]
 mod tests;
 
-pub use broker::{PinnedExecInvocation, PinnedExecOutcome, RemoteVaultBroker, ZeroizingRemoteGrant};
+pub use broker::RemoteVaultBroker;
 pub use master::handle_remote_lease_request;
-pub use revocation::{revoke_from_owner_op, RemoteLeaseRevocationHub};
+pub use revocation::{
+    revoke_from_owner_op, run_revocation_ndjson_stream, run_revocation_receiver,
+    RemoteLeaseRevocationHub,
+};
 pub use seal::{open_lease_payload, seal_lease_payload, SealedLeasePayload, LEASE_SEAL_PREFIX};
+
+/// One unsealed remote lease held solely in zeroizing memory.
+pub struct ZeroizingRemoteGrant {
+    pub lease_id: Uuid,
+    pub item_id: Uuid,
+    pub principal: String,
+    pub item_title: String,
+    pub purpose: Purpose,
+    pub expires_at: i64,
+    pub max_uses: u32,
+    pub uses: u32,
+    lease_token: Zeroizing<String>,
+    secret_value: Zeroizing<String>,
+}
+
+impl ZeroizingRemoteGrant {
+    #[must_use]
+    pub(crate) fn secret_value(&self) -> &str {
+        &self.secret_value
+    }
+
+    #[must_use]
+    pub(crate) fn lease_token(&self) -> &str {
+        &self.lease_token
+    }
+}
+
+impl fmt::Debug for ZeroizingRemoteGrant {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ZeroizingRemoteGrant")
+            .field("lease_id", &self.lease_id)
+            .field("item_id", &self.item_id)
+            .field("principal", &self.principal)
+            .field("item_title", &self.item_title)
+            .field("expires_at", &self.expires_at)
+            .field("max_uses", &self.max_uses)
+            .field("uses", &self.uses)
+            .field("lease_token", &redact::REDACTED)
+            .field("secret_value", &redact::REDACTED)
+            .finish()
+    }
+}
+
+/// Inputs for one pinned program execution on the remote machine.
+#[derive(Clone, Debug)]
+pub struct PinnedExecInvocation {
+    pub params: HashMap<String, String>,
+    pub cwd: PathBuf,
+    pub timeout: Option<Duration>,
+}
+
+/// Redacted result of one pinned execution.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PinnedExecOutcome {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub uses: u32,
+}
 
 /// Capability advertised only while this peer supports sealed remote vault leases.
 pub const VAULT_REMOTE_LEASE_CAPABILITY: &str = "vaultRemoteLeaseV1";
@@ -75,6 +148,19 @@ pub struct VaultRevokeV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_id: Option<Uuid>,
     pub revoke_all: bool,
+}
+
+impl VaultRevokeV1 {
+    /// Fail-closed revocation clearing every cached grant on a remote broker.
+    #[must_use]
+    pub const fn all() -> Self {
+        Self {
+            lease_id: None,
+            principal: None,
+            item_id: None,
+            revoke_all: true,
+        }
+    }
 }
 
 /// Typed errors for remote sealed leases. Messages never contain secret values or tokens.

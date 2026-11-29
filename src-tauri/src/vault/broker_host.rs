@@ -388,7 +388,7 @@ impl VaultBrokerSlot {
         self.publish(host).await;
     }
 
-    async fn publish(&self, host: VaultBrokerHost) {
+    pub(crate) async fn publish(&self, host: VaultBrokerHost) {
         let status = host.status();
         if status.ready {
             tracing::info!(
