@@ -17,15 +17,34 @@ import {
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
+import { SegmentedControl } from "../ui/SegmentedControl";
 import { SettingsGroup } from "./primitives";
+import { VaultAuditSection } from "./vault/VaultAuditSection";
+import { VaultDevicesSection } from "./vault/VaultDevicesSection";
+import { VaultPolicySection } from "./vault/VaultPolicySection";
+import { VaultSecretsSection } from "./vault/VaultSecretsSection";
 
 const MIN_LENGTH = 8;
 const MAX_LENGTH = 128;
 const DEFAULT_LENGTH = 20;
 
-/** Lists, edits and deletes saved browser passwords and generates new ones. */
+type PasswordsTab = "logins" | "secrets" | "policy" | "audit" | "devices";
+
+const TABS: readonly { value: PasswordsTab; label: string }[] = [
+  { value: "logins", label: "Browser logins" },
+  { value: "secrets", label: "Secrets" },
+  { value: "policy", label: "Policy" },
+  { value: "audit", label: "Audit" },
+  { value: "devices", label: "Devices" },
+];
+
+/**
+ * Lists, edits and deletes saved browser passwords, generates new ones, and manages the agent
+ * vault's secrets, policy, audit trail, devices and MCP registrations.
+ */
 export function BrowserPasswordsGroup() {
   const [status, setStatus] = useState<VaultStatus | null>(null);
+  const [tab, setTab] = useState<PasswordsTab>("logins");
   const [items, setItems] = useState<VaultItemSummary[]>([]);
   const [query, setQuery] = useState("");
   const [revealed, setRevealed] = useState<Record<string, string>>({});
@@ -81,23 +100,11 @@ export function BrowserPasswordsGroup() {
 
   if (status === null) return null;
 
-  if (!status.available) {
-    // A missing keyring is an environment fact, not a failure: explain it in plain words.
-    const noKeyring = !status.error || status.error === VAULT_UNAVAILABLE_CODE || status.errorCode === VAULT_UNAVAILABLE_CODE;
-    return (
-      <SettingsGroup title="Passwords">
-        {noKeyring ? (
-          <div role="status" data-testid="vault-unavailable" className="text-[11px] text-muted-foreground">
-            {VAULT_UNAVAILABLE_TEXT}
-          </div>
-        ) : (
-          <div role="alert" data-testid="vault-unavailable" className="text-[11px] text-destructive">
-            {status.error}
-          </div>
-        )}
-      </SettingsGroup>
-    );
-  }
+  // A missing keyring is an environment fact, not a failure: explain it in plain words. Only the
+  // browser-login tab depends on it, so the vault tabs stay usable without one.
+  const noKeyring =
+    !status.available &&
+    (!status.error || status.error === VAULT_UNAVAILABLE_CODE || status.errorCode === VAULT_UNAVAILABLE_CODE);
 
   const toggleReveal = (id: string) => {
     if (id in revealed) {
@@ -149,8 +156,17 @@ export function BrowserPasswordsGroup() {
     void generateVaultPassword({ length: clamped }).then(setGenerated, fail);
   };
 
-  return (
-    <SettingsGroup title="Passwords">
+  const unavailableNotice = noKeyring ? (
+    <div role="status" data-testid="vault-unavailable" className="text-[11px] text-muted-foreground">
+      {VAULT_UNAVAILABLE_TEXT}
+    </div>
+  ) : (
+    <div role="alert" data-testid="vault-unavailable" className="text-[11px] text-destructive">
+      {status.error}
+    </div>
+  );
+
+  const loginsBody = (
       <div className="flex flex-col gap-3">
         <Input
           value={query}
@@ -354,6 +370,26 @@ export function BrowserPasswordsGroup() {
             {error}
           </span>
         ) : null}
+      </div>
+  );
+
+  return (
+    <SettingsGroup
+      title="Passwords & secrets"
+      description="Saved browser logins, and the agent vault's secrets, policy, audit trail and devices."
+    >
+      <div className="flex flex-col gap-3">
+        <SegmentedControl
+          label="Passwords and secrets"
+          value={tab}
+          onChange={setTab}
+          options={TABS.map((option) => ({ value: option.value, label: option.label }))}
+        />
+        {tab === "logins" ? (status.available ? loginsBody : unavailableNotice) : null}
+        {tab === "secrets" ? <VaultSecretsSection /> : null}
+        {tab === "policy" ? <VaultPolicySection /> : null}
+        {tab === "audit" ? <VaultAuditSection /> : null}
+        {tab === "devices" ? <VaultDevicesSection /> : null}
       </div>
     </SettingsGroup>
   );
