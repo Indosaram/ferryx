@@ -1296,11 +1296,11 @@ impl Inner {
     fn record_spend_offer(&self, role: &str, refusal: crate::spend_guard::Refusal, event: &Value) {
         let Some(pool) = self.spend_pool() else { return };
         let id = crate::spend_guard::offer_id(event);
-        let detail = event.get("message").and_then(Value::as_str).unwrap_or_default();
+        let detail = event.get("message").and_then(Value::as_str).unwrap_or_default().to_owned();
         let now = chrono::Utc::now().timestamp_millis();
         let role = role.to_owned();
         tokio::spawn(async move {
-            match crate::spend_guard::record_offer(&pool, &role, refusal, id.as_deref(), detail, now).await {
+            match crate::spend_guard::record_offer(&pool, &role, refusal, id.as_deref(), &detail, now).await {
                 Ok(true) => tracing::warn!(%role, kind = refusal.as_str(), "three spend offers in ten minutes; the session is fenced"),
                 Ok(false) => tracing::info!(%role, kind = refusal.as_str(), "a spend offer was cancelled"),
                 Err(error) => tracing::warn!(%error, %role, "a spend offer could not be recorded"),

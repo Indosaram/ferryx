@@ -439,7 +439,7 @@ pub async fn lane_of_goal(pool: &SqlitePool, goal: &str) -> Result<Option<String
 
 /// The lane's pinned model, if the owner set one.
 pub async fn pinned_model(pool: &SqlitePool, lane: &str) -> Result<Option<String>> {
-    let row: Option<Option<String>> = sqlx::query_as("SELECT pinned_model FROM lanes WHERE key = ?")
+    let row: Option<Option<String>> = sqlx::query_scalar("SELECT pinned_model FROM lanes WHERE key = ?")
         .bind(lane).fetch_optional(pool).await?;
     Ok(row.flatten().filter(|model| !model.is_empty()))
 }
