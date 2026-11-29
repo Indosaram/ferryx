@@ -312,7 +312,7 @@ impl SupervisionTracker {
     /// Applies a typed event from `backend` to the stream named `session` (a session id or a
     /// lane key). A backend without typed events returns `false` and changes nothing.
     pub fn apply(&mut self, backend: Backend, session: &str, event: AgentEvent) -> bool {
-        if !backend.typed_events() {
+        if !backend.typed_events() || event.source != StateSource::TypedEvent {
             return false;
         }
         self.streams

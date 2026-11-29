@@ -132,7 +132,7 @@ pub struct FleetSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_sequence: Option<u64>,
     /// Whether that typed event is a full snapshot that resyncs a sequence gap.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub event_is_snapshot: bool,
     pub state_since_ms: Option<i64>,
     pub screen_changed_at_ms: Option<i64>,

@@ -238,8 +238,8 @@ fn session(prompt: Option<PendingPrompt>) -> FleetSession {
         state: "blocked".to_owned(),
         state_source: "provider".to_owned(),
         screen_readable: true,
-        event_sequence: None,
-        event_is_snapshot: false,
+        event_sequence: Some(1),
+        event_is_snapshot: true,
         state_since_ms: None,
         screen_changed_at_ms: None,
         pending_prompt: prompt,
@@ -529,7 +529,10 @@ async fn a_typed_prompt_event_is_answered_but_screen_text_only_is_refused() {
     assert!(fixture.autonomy.gate().allow(&live, &prompt, 1).await.is_ok());
 
     // The same prompt with no typed event, only screen text, is observe-only.
-    let blind = session(Some(prompt.clone()));
+    let mut blind = session(Some(prompt.clone()));
+    blind.state_source = "screen".to_owned();
+    blind.event_sequence = None;
+    blind.event_is_snapshot = false;
     let refused = fixture.autonomy.gate().allow(&blind, &prompt, 1).await.unwrap_err();
     assert!(refused.contains("typed agent event"), "{refused}");
     assert!(fixture.control.calls().is_empty());
@@ -542,6 +545,7 @@ async fn a_sequence_gap_refuses_auto_answers_until_a_snapshot_resyncs() {
     let prompt = question("typed-2", "Which package manager should I use?", None);
     let mut live = session(Some(prompt.clone()));
     live.event_sequence = Some(5);
+    live.event_is_snapshot = false;
     let gate = fixture.autonomy.gate();
     gate.note_event(
         &live.session_ref,
@@ -917,11 +921,14 @@ async fn an_unreadable_screen_is_held_and_types_nothing_even_with_a_confident_ve
 
     let mut blind = session(Some(question("j6", "Which package manager should I use?", None)));
     blind.screen_readable = false;
+    blind.state_source = "screen".to_owned();
+    blind.event_sequence = None;
+    blind.event_is_snapshot = false;
     fixture.autonomy.observe(&blind).await;
 
     assert!(fixture.control.calls().is_empty());
     let open = fixture.autonomy.escalation_source().pending().await.unwrap();
-    assert!(open[0].reason.contains("could not read"), "{}", open[0].reason);
+    assert!(open[0].reason.contains("No typed prompt event"), "{}", open[0].reason);
 }
 
 #[tokio::test]

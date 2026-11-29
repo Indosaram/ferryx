@@ -277,17 +277,33 @@ impl DecisionGate {
     /// `event_sequence`, or a screen-tier reading, is observe-only.
     fn prompt_source(&self, session: &FleetSession) -> PromptSource {
         let backend = Backend::of_pane(&session.agent, true);
-        if !backend.typed_events() || session.state_source == "screen" {
+        if !backend.typed_events()
+            || session.state_source == "screen"
+            || session.state_source.is_empty()
+        {
             return PromptSource::ObserveOnly;
         }
-        let state = self.supervision(&session.session_ref);
-        if state.source != StateSource::TypedEvent || state.in_gap() {
+        let Some(_seq) = session.event_sequence else {
             return PromptSource::ObserveOnly;
-        }
-        let prompt_id = session.pending_prompt.as_ref().map(|prompt| prompt.prompt_id.as_str());
-        let typed_prompt = prompt_id
-            .is_some_and(|id| state.typed_prompt.contains(id));
-        if session.event_sequence.is_some() && (typed_prompt || session.event_is_snapshot) {
+        };
+        let tracked = self
+            .events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&session.session_ref)
+            .cloned();
+        if let Some(state) = tracked {
+            if state.source != StateSource::TypedEvent || state.in_gap() {
+                return PromptSource::ObserveOnly;
+            }
+            let prompt_id = session.pending_prompt.as_ref().map(|prompt| prompt.prompt_id.as_str());
+            let typed_prompt = prompt_id.is_some_and(|id| state.typed_prompt.contains(id));
+            if typed_prompt || session.event_is_snapshot {
+                PromptSource::TypedEvent
+            } else {
+                PromptSource::ObserveOnly
+            }
+        } else if session.event_is_snapshot {
             PromptSource::TypedEvent
         } else {
             PromptSource::ObserveOnly
