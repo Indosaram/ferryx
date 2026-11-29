@@ -179,7 +179,7 @@ pub fn migrate_env_file_with<K: KeyringBackend + ?Sized>(
 
     let mut report = CloudMigrationReport::default();
     for (provider, values) in providers {
-        if present.contains(provider) {
+        if present.iter().any(|existing| existing == provider) {
             report.skipped += 1;
         } else {
             let secret = values
