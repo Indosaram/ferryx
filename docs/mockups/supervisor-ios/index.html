@@ -1,0 +1,773 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Supervisor redesign v10 - full sessions, worktrees, call &amp; desktop</title>
+<style>
+:root{
+  --screen:#0a0a0a;
+  --cell:#1a1b1b;
+  --fill:#2a2b2b;
+  --sep:#363636;
+  --fg:#f5f5f5;
+  --fg2:#a1a1a1;
+  --fg3:#858585;
+  --primary:#346bf1;
+  --on-primary:#ffffff;
+  --link:#4a7cf5;
+  --warn:#fbbf24;
+  --work:#60a5fa;
+  --ok:#86efac;
+  --danger:#ff6467;
+  --idle:#737373;
+  --term:#282c34;
+  --font:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display",system-ui,sans-serif;
+  --mono:ui-monospace,"SF Mono",Menlo,monospace;
+  caret-color:var(--primary);
+  color-scheme:dark;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+::selection{background:#346bf155}
+body{background:#050505;color:var(--fg);font-family:var(--font);-webkit-font-smoothing:antialiased;padding:36px 28px 64px}
+.page-head{max-width:1280px;margin:0 auto 28px}
+.page-head h1{font-size:26px;font-weight:700;letter-spacing:-.02em}
+.page-head p{color:var(--fg2);font-size:15px;line-height:1.55;margin-top:8px;max-width:940px}
+.page-head b{color:var(--fg)}
+.board{display:flex;flex-direction:column;align-items:center;gap:36px;max-width:2200px;margin:0 auto}
+.group-h{width:100%;max-width:1280px;font-size:18px;font-weight:700;color:var(--fg);letter-spacing:-.01em;margin-bottom:-14px}
+.rowset{display:flex;flex-wrap:wrap;gap:32px;justify-content:center;width:100%;max-width:1280px}
+figure{display:flex;flex-direction:column;gap:12px;width:390px}
+figure.wide{width:1280px}
+figcaption b{display:block;font-size:15px;font-weight:600}
+figcaption span{display:block;font-size:13px;color:var(--fg2);line-height:1.45;margin-top:3px}
+
+/* iPhone frame */
+.phone{position:relative;width:390px;height:844px;border-radius:52px;background:var(--screen);overflow:hidden;
+  box-shadow:0 0 0 10px #161616,0 0 0 11px #2a2a2a,0 30px 60px -20px #000;display:flex;flex-direction:column}
+.status{height:54px;flex:none;display:flex;align-items:center;justify-content:space-between;padding:6px 34px 0 42px;font-size:16px;font-weight:600;position:relative;z-index:2}
+.status .island{position:absolute;left:50%;top:11px;width:122px;height:36px;border-radius:20px;background:#000;transform:translateX(-50%)}
+.status .sys{display:flex;gap:6px;align-items:center}
+.scroll{flex:1;overflow-y:auto;overflow-x:hidden;scrollbar-width:none;padding-bottom:20px}
+.scroll::-webkit-scrollbar{display:none}
+.home-ind{position:absolute;bottom:8px;left:50%;transform:translateX(-50%);width:134px;height:5px;border-radius:3px;background:#f5f5f5;z-index:5}
+
+/* Mobile nav & typography */
+.nav2{height:52px;display:flex;align-items:center;justify-content:flex-end;gap:4px;padding:0 12px}
+.icon-btn{width:44px;height:44px;display:grid;place-items:center;border-radius:22px;color:var(--link);background:none;border:0;cursor:pointer}
+.icon-btn .disc{width:34px;height:34px;border-radius:17px;background:var(--cell);display:grid;place-items:center}
+.call-btn .disc{background:#346bf126;color:var(--work)}
+.back{display:flex;align-items:center;gap:2px;color:var(--link);font-size:17px;height:44px;background:none;border:0;font-family:inherit;cursor:pointer}
+.hero{padding:2px 20px 0}
+.hero h1{font-size:34px;line-height:41px;font-weight:700;letter-spacing:-.01em}
+.hero p{font-size:15px;line-height:20px;color:var(--fg2);margin-top:3px}
+.search{margin:12px 16px 0;height:36px;border-radius:10px;background:#1f2020;display:flex;align-items:center;gap:6px;padding:0 10px;color:var(--fg3);font-size:16px}
+.seg3{display:flex;background:#1f2020;border-radius:9px;padding:2px;margin:12px 16px 0}
+.seg3 span{flex:1;text-align:center;font-size:13px;font-weight:600;height:28px;line-height:28px;border-radius:7px;color:var(--fg2)}
+.seg3 span.on{background:#3a3b3b;color:var(--fg)}
+.hchips{display:flex;gap:6px;padding:12px 16px 0;overflow:hidden}
+.hchip{height:30px;padding:0 11px;border-radius:15px;background:#1a1b1b;color:var(--fg2);font-size:13px;font-weight:500;display:inline-flex;align-items:center;flex:none}
+.hchip.on{background:#346bf126;color:var(--work)}
+
+/* Mobile cards, rows, switches */
+.card{margin:18px 16px 0;background:var(--cell);border-radius:20px;padding:18px 18px 16px;display:flex;flex-direction:column;gap:12px}
+.card .who{display:flex;align-items:center;gap:6px;font-size:15px;color:var(--fg2)}
+.card .who .chev{margin-left:auto}
+.card .q{font-size:21px;line-height:27px;font-weight:700;letter-spacing:-.01em}
+.card .r{font-size:15px;line-height:20px;color:var(--fg2)}
+.btns{display:flex;gap:8px}
+.btn{flex:1;min-height:48px;border-radius:13px;border:0;font-family:inherit;font-size:17px;font-weight:600;padding:0 14px;display:inline-flex;align-items:center;justify-content:center;gap:6px;cursor:pointer}
+.btn.primary{background:var(--primary);color:var(--on-primary)}
+.btn.gray{background:var(--fill);color:var(--fg)}
+.pager{display:flex;justify-content:center;gap:7px;margin-top:12px}
+.pager i{width:7px;height:7px;border-radius:4px;background:#4a4a4a}
+.pager i.on{background:var(--fg)}
+.summary{margin:24px 16px 0;background:var(--cell);border-radius:14px;overflow:hidden}
+.sec{margin-top:18px;padding:0 16px}
+.sec-h{padding:0 14px 6px;font-size:13px;color:var(--fg2);text-transform:uppercase;display:flex;align-items:center;justify-content:space-between}
+.sec-h .add{color:var(--link);text-transform:none;font-size:13px;font-weight:500}
+.list{background:var(--cell);border-radius:14px;overflow:hidden}
+.row{display:flex;align-items:center;gap:12px;min-height:54px;padding:10px 16px;position:relative}
+.row + .row::before{content:"";position:absolute;top:0;left:52px;right:0;height:1px;background:var(--sep);transform:scaleY(.5)}
+.row.plain + .row.plain::before{left:16px}
+.row .txt{flex:1;min-width:0}
+.row .t{font-size:16.5px;line-height:21px}
+.row .s{font-size:13.5px;line-height:18px;color:var(--fg2)}
+.row .s code{font-family:var(--mono);font-size:12.5px}
+.st{font-size:13.5px;color:var(--fg2);flex:none}
+.st.warn{color:var(--warn)}
+.st.work{color:var(--work)}
+.glyph{width:24px;flex:none;display:grid;place-items:center}
+.num{font-size:17px;color:var(--fg2);font-variant-numeric:tabular-nums}
+.chev{color:var(--fg3);flex:none}
+.sw{width:51px;height:31px;border-radius:16px;background:#39393d;position:relative;flex:none}
+.sw::after{content:"";position:absolute;top:2px;left:2px;width:27px;height:27px;border-radius:14px;background:#fff}
+.sw.on{background:#30a46c}
+.sw.on::after{left:22px}
+.foot{font-size:13px;line-height:18px;color:var(--fg2);padding:7px 14px 0}
+.wt-sub{margin-left:16px;padding-left:12px;border-left:1px solid #2e3034}
+
+/* Bottom Tab Bar */
+.tabbar{flex:none;display:flex;justify-content:space-around;padding:6px 0 30px;background:#121212f2;border-top:.5px solid #2a2a2a}
+.tab{display:flex;flex-direction:column;align-items:center;gap:2px;font-size:10px;font-weight:500;color:var(--fg3);min-width:96px;min-height:44px;position:relative}
+.tab.on{color:var(--link)}
+.tab .bdg{position:absolute;top:-3px;left:calc(50% + 6px);min-width:18px;height:18px;border-radius:9px;background:var(--danger);color:#fff;font-size:12px;font-weight:600;display:grid;place-items:center;padding:0 5px}
+
+/* Existing Ferryx Mobile Session Screen */
+.mtb{height:56px;flex:none;display:flex;align-items:center;gap:2px;padding:0 4px;background:#111111;border-bottom:1px solid #262626}
+.mtb-btn{width:40px;height:44px;display:grid;place-items:center;border-radius:20px;color:var(--fg2);background:none;border:0;flex:none}
+.mtb-btn.on{background:#1d1e20;color:var(--fg)}
+.bars{display:flex;flex-direction:column;align-items:flex-start;gap:4px}
+.bars i{display:block;height:1.5px;border-radius:1px;background:currentColor}
+.bars i:nth-child(1),.bars i:nth-child(2){width:15px}
+.bars i:nth-child(3){width:8px}
+.mtb-ttl{flex:1;min-width:0;padding:0 2px}
+.mtb-ttl .l1{display:flex;align-items:center;gap:6px;font-size:15px;font-weight:500;color:var(--fg)}
+.mtb-ttl .l1 span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mtb-ttl .wdot{width:6px;height:6px;border-radius:3px;background:var(--warn);flex:none}
+.mtb-ttl .l2{display:flex;align-items:center;gap:4px;font-size:12.5px;color:var(--fg2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.scnt{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;padding:0 4px;border:1px solid var(--fg2);border-radius:4px;font-size:11px;font-weight:500;font-variant-numeric:tabular-nums}
+.sstrip{display:flex;align-items:center;gap:10px;min-height:56px;padding:6px 12px;background:#111111;border-bottom:1px solid #363636;font-size:13.5px;color:var(--fg2);flex:none}
+.sstrip .tx{flex:1;min-width:0;line-height:18px}
+.sstrip .tx b{color:var(--fg);font-weight:500}
+.sstrip .sbtn{height:44px;padding:0 14px;border-radius:10px;border:0;background:#1a1b1b;color:var(--fg);font:inherit;font-size:14px;font-weight:500;flex:none}
+.termv{flex:1;background:var(--term);padding:12px 14px;font-family:var(--mono);font-size:12.5px;line-height:19px;color:#d7dae0;overflow:hidden}
+.termv .p{color:#7f848e}.termv .g{color:#98c379}.termv .y{color:#e5c07b}
+.keys{flex:none;display:flex;gap:6px;padding:8px 10px 34px;background:#141414;border-top:.5px solid #2a2a2a;overflow:hidden}
+.keys span{min-width:44px;height:36px;border-radius:8px;background:#262729;display:grid;place-items:center;font-size:13.5px;padding:0 10px;color:var(--fg)}
+
+/* UNIFIED PIXEL SPEAKING CALL SCREEN (Mobile + Desktop 1:1) */
+.pcall{flex:1;display:flex;flex-direction:column;background:#0b0d10;position:relative;overflow:hidden}
+.pcall-h{display:flex;align-items:center;gap:8px;padding:10px 16px 12px;border-bottom:1px solid #1b1e24;flex:none}
+.pcall-h b{font-size:15px;font-weight:600;color:#fafafa}
+.pcall-h .pcall-state{margin-left:auto}
+.pcall-state{display:inline-flex;align-items:center;gap:7px;font-family:var(--mono);font-size:12px;letter-spacing:.04em;color:var(--work);font-variant-numeric:tabular-nums}
+.pcall-state .sq{width:6px;height:6px;background:currentColor}
+.hb-stage{flex:1;min-height:260px;position:relative;display:grid;place-items:center;background:#070809}
+.hb-stage canvas{width:100%;height:100%;display:block}
+.pcall-cap{padding:14px 18px 16px;display:flex;flex-direction:column;gap:6px;border-top:1px solid #171a20;background:#0b0d10;flex:none}
+.cap-me{font-size:13.5px;line-height:19px;color:var(--fg3);text-align:left}
+.cap-sup{font-size:15.5px;line-height:22px;font-weight:500;color:var(--fg);text-align:left}
+.pcall-f{display:flex;align-items:center;gap:8px;padding:10px 12px 34px;border-top:1px solid #1b1e24;background:#101216;flex:none}
+.pcall-f .inp{flex:1;min-width:0;height:44px;border-radius:10px;background:#181b21;border:1px solid #2a2f38;padding:0 12px;display:flex;align-items:center;color:#8b8f97;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pcall-f .mbtn{height:44px;border-radius:10px;border:0;font:inherit;font-size:15px;font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:6px;cursor:pointer;flex:none}
+.pcall-f .mbtn.mute{width:44px;background:#232730;color:#fafafa}
+.pcall-f .mbtn.end{padding:0 14px;background:#e5484d;color:#fff}
+
+/* Desktop frame */
+.win{width:1280px;height:780px;border-radius:12px;overflow:hidden;background:#23262d;display:flex;box-shadow:0 0 0 1px #3a3d44,0 30px 70px -20px #000;font-size:13px;position:relative}
+.lights{position:absolute;display:flex;gap:8px;padding:14px 0 0 14px;z-index:4}
+.lights i{width:12px;height:12px;border-radius:6px;background:#ff5f57}.lights i:nth-child(2){background:#febc2e}.lights i:nth-child(3){background:#28c840}
+.rail{width:52px;flex:none;background:#1b1d22;display:flex;flex-direction:column;align-items:center;padding:44px 0 12px;gap:6px;border-right:1px solid #ffffff12}
+.rail .ri{width:36px;height:36px;border-radius:9px;display:grid;place-items:center;color:#8b8f97;position:relative}
+.rail .ri.on{background:#ffffff14;color:#fafafa}
+.rail .ri .dot{position:absolute;top:5px;right:5px;width:8px;height:8px;border-radius:4px;background:var(--warn)}
+.rail .sp{flex:1}
+.dbtn{width:28px;height:28px;border-radius:7px;display:grid;place-items:center;color:#a1a1a1;background:none;border:0;cursor:pointer}
+.d-side{width:256px;flex:none;background:#20232a;border-right:1px solid #ffffff12;display:flex;flex-direction:column}
+.d-side .top{height:44px;display:flex;align-items:center;justify-content:space-between;padding:0 10px 0 16px}
+.d-side .top b{font-size:14px;font-weight:600;color:#fafafa}
+.d-side .top .act{display:flex;gap:2px}
+.d-filt{margin:2px 10px 6px;height:28px;border-radius:7px;background:#17191f;border:1px solid #ffffff12;padding:0 8px;display:flex;align-items:center;gap:6px;color:#8b8f97;font-size:12px}
+.d-pills{display:flex;gap:4px;padding:2px 10px 6px}
+.d-pill{height:24px;padding:0 8px;border-radius:6px;background:#2a2e37;color:#a1a1a1;font-size:11.5px;display:inline-flex;align-items:center}
+.d-pill.on{background:#3a3f4b;color:#fafafa;font-weight:500}
+.d-sec-l{font-size:11px;color:#8b8f97;padding:8px 16px 4px;font-weight:500;display:flex;justify-content:space-between}
+.d-nav{padding:2px 8px;display:flex;flex-direction:column;gap:2px}
+.d-sess{display:flex;align-items:center;gap:8px;min-height:36px;padding:4px 10px;border-radius:7px;color:#d4d4d8;font-size:12.5px}
+.d-sess .tx{flex:1;min-width:0}
+.d-sess .nm{display:block;color:#fafafa;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.d-sess .sub{display:block;color:#8b8f97;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.d-sess .st{font-size:11px;color:#8b8f97;flex:none}
+.d-sess .st.warn{color:var(--warn)}
+.d-sess .st.work{color:var(--work)}
+.d-note{margin:auto 12px 12px;padding:10px 11px;border-radius:9px;background:#272b34;color:#a1a1a1;font-size:11.5px;line-height:16px}
+.d-note b{color:#fafafa;font-weight:500}
+
+/* Desktop Worktrees tree (DESIGN.md §4) */
+.tree{padding:4px 8px;display:flex;flex-direction:column;gap:2px}
+.proj{display:flex;align-items:center;gap:6px;height:28px;padding:0 8px;color:#fafafa;font-weight:600;font-size:12px}
+.proj .rm{margin-left:auto;font-weight:400;font-size:11px;color:#8b8f97}
+.proj .rm.warn{color:var(--warn)}
+.proj .rm.work{color:var(--work)}
+.wt-list{margin-left:14px;padding-left:10px;border-left:1px solid #ffffff12;display:flex;flex-direction:column;gap:1px}
+.wt{display:flex;align-items:center;gap:6px;height:28px;padding:0 8px;border-radius:6px;color:#d4d4d8;font-size:12px;position:relative}
+.wt.on{background:#353535;color:#fafafa;font-weight:600}
+.wt.on::before{content:"";position:absolute;left:-11px;top:0;bottom:0;width:1px;background:#737373}
+.wt .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wt .sl{font-size:11px;color:#a1a1a1;flex:none}
+.wt .sl.warn{color:var(--warn)}
+.wt .sl.work{color:var(--work)}
+.side-foot{margin-top:auto;padding:8px 14px;border-top:1px solid #ffffff12;font-size:11px;color:#a1a1a1}
+
+/* Desktop Terminal Main */
+.d-term-wrap{flex:1;min-width:0;display:flex;flex-direction:column;background:var(--term)}
+.tabs{height:36px;display:flex;align-items:flex-end;gap:2px;padding:0 8px;background:#171717;flex:none}
+.tabs .tb{height:30px;padding:0 14px;display:flex;align-items:center;gap:8px;border-radius:8px 8px 0 0;color:#a1a1a1;font-size:12.5px}
+.tabs .tb.on{background:var(--term);color:#fafafa}
+.d-strip{display:flex;align-items:center;gap:10px;height:40px;padding:0 14px;background:#2e323b;border-bottom:1px solid #ffffff12;color:#fafafa;font-size:12.5px;flex:none}
+.d-strip span{flex:1;color:#d4d4d8}
+.d-strip b{color:#fafafa}
+.dterm{flex:1;padding:16px 20px;font-family:var(--mono);font-size:12.5px;line-height:20px;color:#d7dae0;overflow:hidden}
+.dterm .p{color:#7f848e}.dterm .g{color:#98c379}.dterm .y{color:#e5c07b}
+
+/* Desktop Supervisor Main */
+.d-main{flex:1;min-width:0;display:flex;flex-direction:column;background:#23262d}
+.d-mh{height:44px;display:flex;align-items:center;gap:10px;padding:0 20px;border-bottom:1px solid #ffffff12}
+.d-mh b{font-size:14px;font-weight:600;color:#fafafa}
+.d-mh span{font-size:12px;color:#a1a1a1}
+.d-mh .call-pill{margin-left:auto;height:28px;padding:0 11px;border-radius:7px;border:0;background:#346bf126;color:var(--work);font:inherit;font-size:12.5px;font-weight:600;display:inline-flex;align-items:center;gap:6px;cursor:pointer}
+.d-cols{flex:1;min-height:0;display:flex}
+.d-col-l{flex:1;min-width:0;padding:18px 20px;display:flex;flex-direction:column;gap:14px;border-right:1px solid #ffffff12;overflow:hidden}
+.d-col-r{width:368px;flex:none;padding:18px 16px;display:flex;flex-direction:column;gap:12px;background:#20232a;overflow:hidden}
+.d-rh{font-size:11px;color:#8b8f97;text-transform:uppercase;letter-spacing:.04em;padding:0 2px;display:flex;justify-content:space-between}
+.dcard{background:#2e323b;border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:9px}
+.dcard .who{display:flex;align-items:center;gap:6px;font-size:12px;color:#a1a1a1}
+.dcard .who .chev{margin-left:auto}
+.dcard .q{font-size:15.5px;line-height:21px;font-weight:600;color:#fafafa}
+.dcard .r{font-size:12.5px;line-height:17px;color:#a1a1a1}
+.d-cmd{background:#1b1e24;border-radius:6px;padding:7px 9px;font-family:var(--mono);font-size:12px;color:#c8ccd4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dbt{flex:1;height:32px;border-radius:8px;border:0;font:inherit;font-size:13px;font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:6px;cursor:pointer}
+.dbt.p{background:var(--primary);color:#fff}
+.dbt.g{background:#40454f;color:#fafafa}
+.dbt kbd{font:inherit;font-size:11px;opacity:.7;font-weight:500}
+.d-prog{background:#2e323b;border-radius:10px;padding:11px 12px;display:flex;align-items:center;gap:10px}
+.d-prog .tx{flex:1;min-width:0}
+.d-prog b{display:block;font-size:13px;color:#fafafa;font-weight:500}
+.d-prog span{display:block;font-size:12px;color:#a1a1a1}
+.d-log{display:flex;flex-direction:column;gap:8px}
+.d-li{background:#2a2e37;border-radius:9px;padding:9px 11px;display:flex;flex-direction:column;gap:4px}
+.d-li .top2{display:flex;align-items:center;gap:6px;font-size:12.5px;color:#fafafa}
+.d-li .top2 .tm{margin-left:auto;font-size:11px;color:#8b8f97;font-variant-numeric:tabular-nums}
+.d-li .why2{font-size:11.5px;color:#a1a1a1;line-height:16px}
+.d-li .uact{display:flex;gap:6px;margin-top:2px}
+.uchip{height:22px;padding:0 8px;border-radius:5px;background:#346bf124;color:var(--link);font-size:11.5px;font-weight:600;display:inline-flex;align-items:center}
+.d-rule{display:flex;align-items:center;gap:10px;padding:9px 11px;border-radius:9px;background:#2a2e37}
+.d-rule .tx{flex:1;min-width:0}
+.d-rule b{display:block;font-size:12.5px;color:#fafafa;font-weight:500}
+.d-rule span{display:block;font-size:11.5px;color:#a1a1a1}
+.sw.sm{width:34px;height:20px;border-radius:10px}
+.sw.sm::after{width:16px;height:16px;top:2px;left:2px}
+.sw.sm.on::after{left:16px}
+
+/* Desktop Call Overlay */
+.d-scrim{position:absolute;inset:0;background:#0000009e;display:grid;place-items:center;z-index:10}
+.d-call{width:540px;background:#0b0d10;border:1px solid #262a32;border-radius:18px;box-shadow:0 28px 70px #000e;overflow:hidden;display:flex;flex-direction:column}
+.d-call-h{display:flex;align-items:center;gap:10px;padding:14px 18px;border-bottom:1px solid #1b1e24}
+.d-call-h b{font-size:14px;font-weight:600;color:#fafafa}
+.d-call-h .pcall-state{margin-left:auto}
+.d-call-stage{height:230px;position:relative;display:grid;place-items:center;background:#070809}
+.d-call-stage canvas{width:100%;height:100%;display:block}
+.d-call-cap{padding:12px 20px 14px;display:flex;flex-direction:column;gap:5px;border-top:1px solid #171a20;background:#0b0d10}
+.d-call-cap .cap-me{font-size:12.5px;text-align:left}
+.d-call-cap .cap-sup{font-size:14px;line-height:20px;text-align:left;font-weight:500}
+.d-call-f{display:flex;align-items:center;gap:8px;padding:10px 14px;border-top:1px solid #1b1e24;background:#101216}
+.d-call-f .inp{flex:1;height:34px;border-radius:8px;background:#181b21;border:1px solid #2a2f38;padding:0 11px;display:flex;align-items:center;color:#8b8f97;font-size:12.5px}
+.d-call-f .cbtn{height:34px;padding:0 12px;border-radius:8px;border:0;font:inherit;font-size:12.5px;font-weight:600;display:inline-flex;align-items:center;gap:6px;cursor:pointer}
+.d-call-f .cbtn.mute{background:#232730;color:#fafafa}
+.d-call-f .cbtn.end{background:#e5484d;color:#fff}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <symbol id="i-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></symbol>
+  <symbol id="i-chev-d" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><circle cx="12" cy="8" r="4.5"/><path d="M20 21a8 8 0 0 0-16 0"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></symbol>
+  <symbol id="i-msg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></symbol>
+  <symbol id="i-server" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="8" x="2" y="2" rx="2"/><rect width="20" height="8" x="2" y="14" rx="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></symbol>
+  <symbol id="i-hand" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 11V6a2 2 0 0 0-4 0"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></symbol>
+  <symbol id="i-retry" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></symbol>
+  <symbol id="i-branch" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24" fill="currentColor"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></symbol>
+  <symbol id="i-history" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></symbol>
+  <symbol id="i-bot" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2M20 14h2M15 13v2M9 13v2"/></symbol>
+  <symbol id="i-termsq" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 11 2-2-2-2M11 13h4"/><rect width="18" height="18" x="3" y="3" rx="2"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/><circle cx="12" cy="13" r="2"/><path d="M14 13h3M7 13h3"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20M2 12h20"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8M12 17v4"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 7h-9M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></symbol>
+  <symbol id="i-phone" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></symbol>
+  <symbol id="i-phone-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-3.33-2.67m-2.67-3.34a19.79 19.79 0 0 1-3.07-8.63A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91"/><line x1="22" x2="2" y1="2" y2="22"/></symbol>
+  <symbol id="i-mic-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="2" x2="22" y1="2" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" x2="12" y1="19" y2="22"/></symbol>
+  <symbol id="i-wifi" viewBox="0 0 24 24" fill="currentColor"><path d="M12 18.5a1.8 1.8 0 1 1 0 3.6 1.8 1.8 0 0 1 0-3.6ZM12 13c2 0 3.8.8 5.1 2.1l-1.6 1.6A5 5 0 0 0 12 15.3a5 5 0 0 0-3.5 1.4L6.9 15.1A7.2 7.2 0 0 1 12 13Zm0-5c3.4 0 6.4 1.4 8.6 3.6L19 13.2A9.9 9.9 0 0 0 12 10.3c-2.7 0-5.2 1.1-7 2.9l-1.6-1.6A12.1 12.1 0 0 1 12 8Z"/></symbol>
+  <symbol id="g-needs" viewBox="0 0 16 16"><path d="M8 1.5 15 14H1z" fill="#fbbf24"/><path d="M8 6v3.5M8 11.6v.1" stroke="#1a1b1b" stroke-width="1.6" stroke-linecap="round" fill="none"/></symbol>
+  <symbol id="g-work" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" stroke="#60a5fa" stroke-width="2" fill="none" stroke-dasharray="26 12"/></symbol>
+  <symbol id="g-done" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="#86efac"/><path d="m5 8.2 2 2 4-4.4" stroke="#1a1b1b" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="g-idle" viewBox="0 0 16 16"><circle cx="8" cy="8" r="4" fill="#737373"/></symbol>
+</defs></svg>
+
+<header class="page-head">
+  <h1>Supervisor 리디자인 v10 (완전판): 전체 세션 리스트 + 워크트리 뷰 + 통화 + 데스크톱</h1>
+  <p>모바일 6화면(<b>Supervisor</b> · <b>전체 세션 리스트</b> · <b>워크트리 뷰</b> · <b>기존 일반 세션 화면</b> · <b>통화</b> · <b>Rules</b>)과 데스크톱 3화면(<b>Supervisor 탭</b> · <b>Worktrees 탭</b> · <b>통화 패널</b>) 전체 구성입니다. 어느 목록·카드에서 세션을 눌러도 <b>기존 일반 터미널/세션 뷰</b>가 그대로 열립니다.</p>
+</header>
+
+<main class="board">
+  <h2 class="group-h">Mobile · 6개 전체 화면 (Supervisor / All sessions / Worktrees / 기존 세션 / 통화 / Rules)</h2>
+  <div class="rowset">
+    <figure>
+      <figcaption><b>M1 · Supervisor 탭 (단일 화면)</b><span>지금 답할 질문 1개 + All sessions / Done automatically / Rules 3줄. 하단 탭은 Supervisor | Worktrees.</span></figcaption>
+      <div class="phone">
+        <div class="status"><span>9:41</span><i class="island"></i><span class="sys"><svg aria-hidden="true" width="17" height="17"><use href="#i-wifi"/></svg></span></div>
+        <div class="scroll">
+          <div class="nav2">
+            <button type="button" class="icon-btn call-btn" aria-label="Call supervisor"><span class="disc"><svg aria-hidden="true" width="17" height="17"><use href="#i-phone"/></svg></span></button>
+            <button type="button" class="icon-btn" aria-label="More"><span class="disc"><svg aria-hidden="true" width="18" height="18"><use href="#i-more"/></svg></span></button>
+          </div>
+          <div class="hero"><h1>Supervisor</h1><p>2 questions for you · watching 5</p></div>
+          <article class="card">
+            <div class="who"><svg aria-hidden="true" width="16" height="16"><use href="#g-needs"/></svg>Fix relay reconnect · This Mac<svg aria-hidden="true" class="chev" width="14" height="14"><use href="#i-chev"/></svg></div>
+            <p class="q">Run the relay database migration?</p>
+            <p class="r">Recommended: Allow. Only the dev database changes.</p>
+            <div class="btns"><button type="button" class="btn primary">Allow</button><button type="button" class="btn gray">Deny</button></div>
+          </article>
+          <div class="pager" aria-label="Question 1 of 2"><i class="on"></i><i></i></div>
+          <div class="summary">
+            <div class="row"><span class="glyph"><svg aria-hidden="true" width="16" height="16"><use href="#i-layers"/></svg></span><div class="txt"><p class="t">All sessions</p></div><span class="num">5</span><svg aria-hidden="true" class="chev" width="14" height="14"><use href="#i-chev"/></svg></div>
+            <div class="row"><span class="glyph"><svg aria-hidden="true" width="16" height="16"><use href="#i-history"/></svg></span><div class="txt"><p class="t">Done automatically</p></div><span class="num">4</span><svg aria-hidden="true" class="chev" width="14" height="14"><use href="#i-chev"/></svg></div>
+            <div class="row"><span class="glyph"><svg aria-hidden="true" width="16" height="16"><use href="#i-shield"/></svg></span><div class="txt"><p class="t">Rules</p></div><span class="num">4 on</span><svg aria-hidden="true" class="chev" width="14" height="14"><use href="#i-chev"/></svg></div>
+          </div>
+        </div>
+        <nav class="tabbar" aria-label="Tabs">
+          <span class="tab on"><svg aria-hidden="true" width="26" height="26"><use href="#i-bot"/></svg>Supervisor<span class="bdg">2</span></span>
+          <span class="tab"><svg aria-hidden="true" width="26" height="26"><use href="#i-folder"/></svg>Worktrees</span>
+        </nav>
+        <i class="home-ind"></i>
+      </div>
+    </figure>
+
+    <figure>
+      <figcaption><b>M2 · 전체 세션 리스트 (All sessions)</b><span>모든 컴퓨터의 세션을 상태순(Waiting / Running / Finished)으로 모은 리스트. 필터로 바로 좁히고, 탭하면 M4 기존 세션 화면으로 이동.</span></figcaption>
+      <div class="phone">
+        <div class="status"><span>9:41</span><i class="island"></i><span class="sys"><svg aria-hidden="true" width="17" height="17"><use href="#i-wifi"/></svg></span></div>
+        <div class="scroll">
+          <div class="nav2" style="justify-content:space-between">
+            <button type="button" class="back"><svg aria-hidden="true" width="22" height="22"><use href="#i-back"/></svg>Supervisor</button>
+            <button type="button" class="icon-btn" aria-label="New session"><span class="disc"><svg aria-hidden="true" width="18" height="18"><use href="#i-plus"/></svg></span></button>
+          </div>
+          <div class="hero"><h1>All sessions</h1></div>
+          <div class="seg3"><span class="on">All · 5</span><span>Waiting · 2</span><span>Running · 2</span></div>
+          <section class="sec">
+            <div class="sec-h"><span>Waiting for you</span><span>2</span></div>
+            <div class="list">
+              <div class="row"><span class="glyph"><svg aria-hidden="true" width="16" height="16"><use href="#g-needs"/></svg></span><div class="txt"><p class="t">Fix relay reconnect</p><p class="s">This Mac · ferryx/relay-fix · 2m</p></div><span class="st warn">Waiting</span><svg aria-hidden="true" class="chev" width="14" height="14"><use href="#i-chev"/></svg></div>
+              <div class="row"><span class="glyph"><svg aria-hidden="true" width="16" height="16"><use href="#g-needs"/></svg></span><div class="txt"><p class="t">Roblox build</p><p class="s">maho-win · roblox-game-forge · 4m</p></div><span class="st warn">Waiting</span><svg aria-hidden="true" class="chev" width="14" height="14"><use href="#i-chev"/></svg></div>
+            </div>
+          </section>
+          <section class="sec">
+            <div class="sec-h"><span>Running</span><span>2</span></div>
+            <div class="list">
+              <div class="row"><span class="glyph"><svg aria-hidden="true" width="16" height="16"><use href="#g-work"/></svg></span><div class="txt"><p class="t">Windows installer tests</p><p class="s">maho-win · retrying 502 · next 14:20</p></div><span class="st work">Retrying</span><svg aria-hidden="true" class="chev" width="14" height="14"><use href="#i-chev"/></svg></div>
+              <div class="row"><span class="glyph"><svg aria-hidden="true" width="16" height="16"><use href="#g-work"/></svg></span><div class="txt"><p class="t">Release notes for 11.2</p><p class="s">omarchy · site/main · 6m</p></div><svg aria-hidden="true" class="chev" width="14" height="14"><use href="#i-chev"/></svg></div>
+            </div>
+          </section>
+          <section class="sec">
+            <div class="sec-h"><span>Finished</span><span>1</span></div>
+            <div class="list">
+              <div class="row"><span class="glyph"><svg aria-hidden="true" width="16" height="16"><use href="#g-done"/></svg></span><div class="txt"><p class="t">Worktree list refresh</p><p class="s">This Mac · ferryx/main · 1h</p></div><svg aria-hidden="true" class="chev" width="14" height="14"><use href="#i-chev"/></svg></div>
+            </div>
+          </section>
+        </div>
+        <i class="home-ind"></i>
+      </div>
+    </figure>
+
+    <figure>
+      <figcaption><b>M3 · Worktrees 탭 (모바일 워크트리 뷰)</b><span>컴퓨터 칩 + 검색 + 프로젝트 → 워크트리 → 세션 계층 리스트. 프로젝트별 + New worktree와 새 터미널 생성을 여기서 바로 합니다.</span></figcaption>
+      <div class="phone">
+        <div class="status"><span>9:41</span><i class="island"></i><span class="sys"><svg aria-hidden="true" width="17" height="17"><use href="#i-wifi"/></svg></span></div>
+        <div class="scroll">
+          <div class="nav2">
+            <button type="button" class="icon-btn" aria-label="New worktree"><span class="disc"><svg aria-hidden="true" width="18" height="18"><use href="#i-plus"/></svg></span></button>
+            <button type="button" class="icon-btn" aria-label="Account"><span class="disc"><svg aria-hidden="true" width="18" height="18"><use href="#i-user"/></svg></span></button>
+          </div>
+          <div class="hero"><h1>Worktrees</h1></div>
+          <div class="search"><svg aria-hidden="true" width="16" height="16"><use href="#i-search"/></svg>Filter worktrees</div>
+          <div class="hchips"><span class="hchip on">All · 3</span><span class="hchip">This Mac</span><span class="hchip">maho-win</span><span class="hchip">omarchy</span></div>
+          <section class="sec">
+            <div class="sec-h"><span>ferryx · This Mac</span><span class="add">+ Worktree</span></div>
+            <div class="list">
+              <div class="row"><span class="glyph"><svg aria-hidden="true" width="16" height="16"><use href="#i-branch"/></svg></span><div class="txt"><p class="t">relay-fix</p><p class="s">Fix relay reconnect · Claude</p></div><span class="st warn">Waiting</span><svg aria-hidden="true" class="chev" width="14" height="14"><use href="#i-chev"/></svg></div>
+              <div class="row"><span class="glyph"><svg aria-hidden="true" width="16" height="16"><use href="#i-branch"/></svg></span><div class="txt"><p class="t">main</p><p class="s">Worktree list refresh · 2 tabs</p></div><svg aria-hidden="true" class="chev" width="14" height="14"><use href="#i-chev"/></svg></div>
+            </div>
+          </section>
+          <section class="sec">
+            <div class="sec-h"><span>ferryx · maho-win</span><span class="add">+ Worktree</span></div>
+            <div class="list">
+              <div class="row"><span class="glyph"><svg aria-hidden="true" width="16" height="16"><use href="#i-branch"/></svg></span><div class="txt"><p class="t">win-tests</p><p class="s">Windows installer tests · Codex</p></div><span class="st work">Retrying</span><svg aria-hidden="true" class="chev" width="14" height="14"><use href="#i-chev"/></svg></div>
+            </div>
+          </section>
+          <section class="sec">
+            <div class="sec-h"><span>roblox-game-forge · maho-win</span></div>
+            <div class="list">
+              <div class="row"><span class="glyph"><svg aria-hidden="true" width="16" height="16"><use href="#i-branch"/></svg></span><div class="txt"><p class="t">physics-fix</p><p class="s">Roblox build · Codex</p></div><span class="st warn">Waiting</span><svg aria-hidden="true" class="chev" width="14" height="14"><use href="#i-chev"/></svg></div>
+            </div>
+          </section>
+          <section class="sec">
+            <div class="sec-h"><span>site · omarchy</span></div>
+            <div class="list">
+              <div class="row"><span class="glyph"><svg aria-hidden="true" width="16" height="16"><use href="#i-branch"/></svg></span><div class="txt"><p class="t">main</p><p class="s">Release notes for 11.2 · 6m</p></div><svg aria-hidden="true" class="chev" width="14" height="14"><use href="#i-chev"/></svg></div>
+            </div>
+          </section>
+        </div>
+        <nav class="tabbar" aria-label="Tabs">
+          <span class="tab"><svg aria-hidden="true" width="26" height="26"><use href="#i-bot"/></svg>Supervisor<span class="bdg">2</span></span>
+          <span class="tab on"><svg aria-hidden="true" width="26" height="26"><use href="#i-folder"/></svg>Worktrees</span>
+        </nav>
+        <i class="home-ind"></i>
+      </div>
+    </figure>
+
+    <figure>
+      <figcaption><b>M4 · 기존 일반 세션 화면 (그대로 유지)</b><span>M1(질문 카드), M2(전체 세션), M3(워크트리) 어디서 눌러도 똑같이 열리는 기존 Ferryx 세션 화면(MobileTopBar + SupervisorSessionStrip + 터미널).</span></figcaption>
+      <div class="phone">
+        <div class="status" style="background:#111111"><span>9:41</span><i class="island"></i><span class="sys"><svg aria-hidden="true" width="17" height="17"><use href="#i-wifi"/></svg></span></div>
+        <header class="mtb">
+          <button type="button" class="mtb-btn" aria-label="Back to home"><svg aria-hidden="true" width="18" height="18"><use href="#i-back"/></svg></button>
+          <button type="button" class="mtb-btn" aria-label="Change workspace context"><span class="bars"><i></i><i></i><i></i></span></button>
+          <div class="mtb-ttl">
+            <div class="l1"><span>Fix relay reconnect</span><i class="wdot"></i></div>
+            <div class="l2">relay-fix · <svg aria-hidden="true" width="11" height="11"><use href="#i-server"/></svg> This Mac</div>
+          </div>
+          <button type="button" class="mtb-btn" aria-label="Sessions (5)"><span class="scnt">5</span></button>
+          <button type="button" class="mtb-btn" aria-label="Chat"><svg aria-hidden="true" width="16" height="16"><use href="#i-msg"/></svg></button>
+          <button type="button" class="mtb-btn on" aria-label="Terminal"><svg aria-hidden="true" width="16" height="16"><use href="#i-termsq"/></svg></button>
+          <button type="button" class="mtb-btn" aria-label="More actions"><svg aria-hidden="true" width="16" height="16"><use href="#i-more"/></svg></button>
+        </header>
+        <div class="sstrip">
+          <svg aria-hidden="true" width="16" height="16" style="color:var(--fg);flex:none"><use href="#i-hand"/></svg>
+          <span class="tx"><b>The supervisor left this one for you.</b> Answer it below.</span>
+          <button type="button" class="sbtn">Answer</button>
+        </div>
+        <div class="termv"><span class="p">$</span> cargo test reconnect<br>running 14 tests<br>test resume_after_drop ... <span class="y">FAILED</span><br><br>error: column "resume_token" does not exist<br><br>I need to add the column before the reconnect tests can pass.<br><br><span class="y">? Run sqlx migrate run --database-url $RELAY_DB</span><br>&nbsp;&nbsp;<span class="g">❯ Allow</span><br>&nbsp;&nbsp;&nbsp;&nbsp;Deny</div>
+        <div class="keys"><span>esc</span><span>tab</span><span>ctrl</span><span>↑</span><span>↓</span><span>⌘V</span></div>
+        <i class="home-ind"></i>
+      </div>
+    </figure>
+
+    <figure>
+      <figcaption><b>M5 · 통화 화면 (데스크톱 D3와 1:1 동일)</b><span>상태 분기 없음. 항상 Speaking 픽셀 애니메이션 + 00:24 타이머, 좌측 정렬 자막, 하단 입력창·Mute·End 바.</span></figcaption>
+      <div class="phone">
+        <div class="status" style="background:#0b0d10"><span>9:41</span><i class="island"></i><span class="sys"><svg aria-hidden="true" width="17" height="17"><use href="#i-wifi"/></svg></span></div>
+        <div class="pcall">
+          <div class="pcall-h">
+            <svg aria-hidden="true" width="16" height="16" style="color:var(--work)"><use href="#i-phone"/></svg>
+            <b>Supervisor call</b>
+            <span class="pcall-state"><i class="sq"></i>00:24</span>
+          </div>
+          <div class="hb-stage"><canvas data-heartbeat="speaking"></canvas></div>
+          <div class="pcall-cap">
+            <p class="cap-me">“What is maho-win doing right now?”</p>
+            <p class="cap-sup">Roblox build failed 3 tests and is waiting for you. Installer tests hit a 502 and retry at 14:20.</p>
+          </div>
+          <div class="pcall-f">
+            <span class="inp">Type instead of speaking…</span>
+            <button type="button" class="mbtn mute" aria-label="Mute"><svg aria-hidden="true" width="18" height="18"><use href="#i-mic-off"/></svg></button>
+            <button type="button" class="mbtn end"><svg aria-hidden="true" width="16" height="16"><use href="#i-phone-off"/></svg>End</button>
+          </div>
+        </div>
+        <i class="home-ind"></i>
+      </div>
+    </figure>
+
+    <figure>
+      <figcaption><b>M6 · Rules (규칙 설정)</b><span>iOS 설정 앱 스타일 토글 4개 + 사용자 규칙.</span></figcaption>
+      <div class="phone">
+        <div class="status"><span>9:41</span><i class="island"></i><span class="sys"><svg aria-hidden="true" width="17" height="17"><use href="#i-wifi"/></svg></span></div>
+        <div class="scroll">
+          <div class="nav2" style="justify-content:flex-start"><button type="button" class="back"><svg aria-hidden="true" width="22" height="22"><use href="#i-back"/></svg>Supervisor</button></div>
+          <div class="hero"><h1>Rules</h1></div>
+          <section class="sec">
+            <div class="sec-h"><span>When something goes wrong</span></div>
+            <div class="list">
+              <div class="row plain"><div class="txt"><p class="t">Retry server errors</p><p class="s">1, 2, 5, 10 min, then every 10 min</p></div><span class="sw on"></span></div>
+              <div class="row plain"><div class="txt"><p class="t">Restart silent sessions</p><p class="s">After 5 min with no output, once</p></div><span class="sw on"></span></div>
+              <div class="row plain"><div class="txt"><p class="t">Resume after usage limits</p><p class="s">When the limit resets</p></div><span class="sw on"></span></div>
+            </div>
+            <p class="foot">Every automatic action appears in Done automatically with an Undo option when reversible.</p>
+          </section>
+          <section class="sec">
+            <div class="sec-h"><span>Always ask me</span></div>
+            <div class="list">
+              <div class="row plain"><div class="txt"><p class="t">Before anything irreversible</p><p class="s">Deleting, pushing, migrating a database</p></div><span class="sw on"></span></div>
+            </div>
+          </section>
+          <section class="sec">
+            <div class="sec-h"><span>Your own rules</span></div>
+            <div class="list">
+              <div class="row plain"><div class="txt"><p class="t">On maho-win, never retry more than 3 times</p></div><svg aria-hidden="true" class="chev" width="14" height="14"><use href="#i-chev"/></svg></div>
+              <div class="row plain" style="color:var(--link)"><svg aria-hidden="true" width="18" height="18"><use href="#i-plus"/></svg><div class="txt"><p class="t">Add a rule in your own words</p></div></div>
+            </div>
+          </section>
+        </div>
+        <i class="home-ind"></i>
+      </div>
+    </figure>
+  </div>
+
+  <h2 class="group-h">Desktop · 3개 전체 화면 (Supervisor 탭 / Worktrees 탭 / 통화 패널)</h2>
+  <div class="rowset" style="flex-direction:column;align-items:center">
+    <figure class="wide">
+      <figcaption><b>D1 · 데스크톱 별도 Supervisor 탭 (전체 세션 리스트 + 2단 메인)</b><span>왼쪽 사이드바에 전체 세션 리스트(필터 포함 · 클릭 시 기존 일반 터미널 탭 포커스), 가운데에 Needs you + In progress, 오른쪽에 Done automatically + Rules 토글.</span></figcaption>
+      <div class="win">
+        <div class="lights"><i></i><i></i><i></i></div>
+        <nav class="rail" aria-label="Views">
+          <span class="ri on" aria-label="Supervisor"><svg aria-hidden="true" width="19" height="19"><use href="#i-bot"/></svg></span>
+          <span class="ri" aria-label="Worktrees"><svg aria-hidden="true" width="19" height="19"><use href="#i-folder"/></svg></span>
+          <span class="ri" aria-label="Browser"><svg aria-hidden="true" width="19" height="19"><use href="#i-globe"/></svg></span>
+          <span class="ri" aria-label="Remote Desktop"><svg aria-hidden="true" width="19" height="19"><use href="#i-monitor"/></svg></span>
+          <span class="sp"></span>
+          <span class="ri" aria-label="Settings"><svg aria-hidden="true" width="19" height="19"><use href="#i-gear"/></svg></span>
+        </nav>
+        <aside class="d-side">
+          <div class="top"><b>All sessions</b><div class="act"><button type="button" class="dbtn" aria-label="More"><svg aria-hidden="true" width="16" height="16"><use href="#i-more"/></svg></button></div></div>
+          <div class="d-pills"><span class="d-pill on">All 5</span><span class="d-pill">Waiting 2</span><span class="d-pill">Running 2</span></div>
+          <div class="d-sec-l"><span>Waiting for you</span><span>2</span></div>
+          <div class="d-nav">
+            <div class="d-sess"><svg aria-hidden="true" width="14" height="14"><use href="#g-needs"/></svg><span class="tx"><span class="nm">Fix relay reconnect</span><span class="sub">This Mac · ferryx/relay-fix</span></span><span class="st warn">2m</span></div>
+            <div class="d-sess"><svg aria-hidden="true" width="14" height="14"><use href="#g-needs"/></svg><span class="tx"><span class="nm">Roblox build</span><span class="sub">maho-win · physics-fix</span></span><span class="st warn">4m</span></div>
+          </div>
+          <div class="d-sec-l"><span>Running</span><span>2</span></div>
+          <div class="d-nav">
+            <div class="d-sess"><svg aria-hidden="true" width="14" height="14"><use href="#g-work"/></svg><span class="tx"><span class="nm">Windows installer tests</span><span class="sub">maho-win · retrying 502</span></span><span class="st work">9m</span></div>
+            <div class="d-sess"><svg aria-hidden="true" width="14" height="14"><use href="#g-work"/></svg><span class="tx"><span class="nm">Release notes 11.2</span><span class="sub">omarchy · site/main</span></span><span class="st">6m</span></div>
+          </div>
+          <div class="d-sec-l"><span>Finished</span><span>1</span></div>
+          <div class="d-nav">
+            <div class="d-sess"><svg aria-hidden="true" width="14" height="14"><use href="#g-done"/></svg><span class="tx"><span class="nm">Worktree list refresh</span><span class="sub">This Mac · ferryx/main</span></span><span class="st">1h</span></div>
+          </div>
+          <div class="d-note">세션을 클릭하면 <b>기존 일반 터미널 탭(D2)</b>으로 바로 포커스됩니다.</div>
+        </aside>
+        <section class="d-main">
+          <div class="d-mh">
+            <b>Supervisor</b>
+            <span>2 questions for you · watching 5 sessions on 3 computers</span>
+            <button type="button" class="call-pill"><svg aria-hidden="true" width="14" height="14"><use href="#i-phone"/></svg>Call supervisor</button>
+          </div>
+          <div class="d-cols">
+            <div class="d-col-l">
+              <div class="d-rh"><span>Needs you</span><span>2</span></div>
+              <article class="dcard">
+                <div class="who"><svg aria-hidden="true" width="14" height="14"><use href="#g-needs"/></svg>Fix relay reconnect · This Mac<svg aria-hidden="true" class="chev" width="14" height="14"><use href="#i-chev"/></svg></div>
+                <p class="q">Run the relay database migration?</p>
+                <div class="d-cmd">sqlx migrate run --database-url $RELAY_DB</div>
+                <p class="r">Recommended: Allow. Adds one nullable column on the dev database; production is untouched.</p>
+                <div class="btns"><button type="button" class="dbt p">Allow <kbd>⏎</kbd></button><button type="button" class="dbt g">Deny <kbd>⌘⌫</kbd></button></div>
+              </article>
+              <article class="dcard">
+                <div class="who"><svg aria-hidden="true" width="14" height="14"><use href="#g-needs"/></svg>Roblox build · maho-win<svg aria-hidden="true" class="chev" width="14" height="14"><use href="#i-chev"/></svg></div>
+                <p class="q">3 tests still fail after 2 fix attempts. What next?</p>
+                <p class="r">Recommended: Revert change. All 3 failures started with the physics change; reverting passed locally.</p>
+                <div class="btns"><button type="button" class="dbt p">Revert change</button><button type="button" class="dbt g">Keep trying</button><button type="button" class="dbt g" style="flex:none;padding:0 12px">Stop</button></div>
+              </article>
+              <div class="d-rh" style="margin-top:4px"><span>In progress</span><span>1</span></div>
+              <div class="d-prog"><svg aria-hidden="true" width="14" height="14"><use href="#g-work"/></svg><span class="tx"><b>Windows installer tests · maho-win</b><span>Server error 502 · tried 2 times · next retry 14:20</span></span><button type="button" class="dbt g" style="flex:none;padding:0 12px;height:28px;font-size:12px">Stop</button></div>
+            </div>
+            <aside class="d-col-r">
+              <div class="d-rh"><span>Done automatically · today</span><span>4</span></div>
+              <div class="d-log">
+                <div class="d-li"><div class="top2"><svg aria-hidden="true" width="13" height="13"><use href="#g-done"/></svg><span>Answered Release notes: v2026.1102.1</span><span class="tm">14:04</span></div><p class="why2">Matched your last 4 stable tag picks.</p><div class="uact"><span class="uchip">Undo</span></div></div>
+                <div class="d-li"><div class="top2"><svg aria-hidden="true" width="13" height="13"><use href="#g-done"/></svg><span>Restarted Sheet gestures</span><span class="tm">14:01</span></div><p class="why2">No output for 5 min while reporting Working.</p></div>
+                <div class="d-li"><div class="top2"><svg aria-hidden="true" width="13" height="13"><use href="#g-done"/></svg><span>Resumed mhc cleanup</span><span class="tm">13:58</span></div><p class="why2">Usage limit reset on omarchy.</p></div>
+              </div>
+              <div class="d-rh" style="margin-top:8px"><span>Rules</span><span>4 on</span></div>
+              <div class="d-rule"><span class="tx"><b>Retry server errors</b><span>1, 2, 5, 10 min backoff</span></span><span class="sw sm on"></span></div>
+              <div class="d-rule"><span class="tx"><b>Restart silent sessions</b><span>After 5 min without output</span></span><span class="sw sm on"></span></div>
+              <div class="d-rule"><span class="tx"><b>Resume after usage limits</b><span>When quota resets</span></span><span class="sw sm on"></span></div>
+              <div class="d-rule"><span class="tx"><b>Ask before irreversible</b><span>Delete, push, DB migrate</span></span><span class="sw sm on"></span></div>
+            </aside>
+          </div>
+        </section>
+      </div>
+    </figure>
+
+    <figure class="wide">
+      <figcaption><b>D2 · 데스크톱 Worktrees 탭 (워크트리 뷰 + 기존 일반 터미널)</b><span>DESIGN.md §4 워크트리 트리 그대로입니다. D1에서 세션을 눌러도 이 터미널 화면으로 오고, 레일 Supervisor 아이콘의 노란 점으로 대기 질문을 알립니다.</span></figcaption>
+      <div class="win">
+        <div class="lights"><i></i><i></i><i></i></div>
+        <nav class="rail" aria-label="Views">
+          <span class="ri" aria-label="Supervisor"><svg aria-hidden="true" width="19" height="19"><use href="#i-bot"/></svg><i class="dot"></i></span>
+          <span class="ri on" aria-label="Worktrees"><svg aria-hidden="true" width="19" height="19"><use href="#i-folder"/></svg></span>
+          <span class="ri" aria-label="Browser"><svg aria-hidden="true" width="19" height="19"><use href="#i-globe"/></svg></span>
+          <span class="ri" aria-label="Remote Desktop"><svg aria-hidden="true" width="19" height="19"><use href="#i-monitor"/></svg></span>
+          <span class="sp"></span>
+          <span class="ri" aria-label="Settings"><svg aria-hidden="true" width="19" height="19"><use href="#i-gear"/></svg></span>
+        </nav>
+        <aside class="d-side">
+          <div class="top"><b>Worktrees</b><button type="button" class="dbtn" aria-label="New project"><svg aria-hidden="true" width="16" height="16"><use href="#i-plus"/></svg></button></div>
+          <div class="d-filt"><svg aria-hidden="true" width="13" height="13"><use href="#i-search"/></svg>Filter worktrees</div>
+          <div class="d-sec-l"><span>Projects</span><span>4</span></div>
+          <div class="tree">
+            <div class="proj"><svg aria-hidden="true" width="13" height="13"><use href="#i-chev-d"/></svg>ferryx<span class="rm">This Mac</span></div>
+            <div class="wt-list">
+              <div class="wt"><span class="nm">relay-fix</span><span class="sl warn">needs input</span></div>
+              <div class="wt on"><span class="nm">win-tests</span><span class="sl work">retrying</span></div>
+              <div class="wt"><span class="nm">main</span></div>
+              <div class="wt"><span class="nm">daemon-lifetime</span></div>
+            </div>
+            <div class="proj" style="margin-top:4px"><svg aria-hidden="true" width="13" height="13"><use href="#i-chev"/></svg>roblox-game-forge<span class="rm warn">needs input</span></div>
+            <div class="proj"><svg aria-hidden="true" width="13" height="13"><use href="#i-chev"/></svg>site<span class="rm work">omarchy</span></div>
+            <div class="proj"><svg aria-hidden="true" width="13" height="13"><use href="#i-chev"/></svg>piratetalk</div>
+          </div>
+          <div class="side-foot">2 running · 2 needs input</div>
+        </aside>
+        <section class="d-term-wrap">
+          <div class="tabs">
+            <span class="tb on"><svg aria-hidden="true" width="13" height="13"><use href="#i-termsq"/></svg>Windows installer tests</span>
+            <span class="tb"><svg aria-hidden="true" width="13" height="13"><use href="#i-termsq"/></svg>Fix relay reconnect</span>
+            <span class="tb"><svg aria-hidden="true" width="13" height="13"><use href="#i-termsq"/></svg>Worktree list refresh</span>
+          </div>
+          <div class="d-strip">
+            <svg aria-hidden="true" width="14" height="14" style="color:var(--work)"><use href="#i-retry"/></svg>
+            <span><b>Supervisor is retrying this session</b> · server error 502 · next retry 14:20</span>
+            <button type="button" class="dbt g" style="flex:none;padding:0 12px;height:28px;font-size:12px">Take over</button>
+          </div>
+          <div class="dterm"><span class="p">PS C:\Users\sook\ferryx-wt\win-tests&gt;</span> cargo test --test msix_install<br>&nbsp;&nbsp;Compiling ferryx v2026.1128.1<br><span class="y">error</span>: upstream proxy returned 502<br><br><span class="p"># supervisor: retry 2 of 4 (backoff 2m)</span><br><span class="p">PS C:\Users\sook\ferryx-wt\win-tests&gt;</span> cargo test --test msix_install<br>&nbsp;&nbsp;Running tests/msix_install.rs<br>test install_fresh ... <span class="g">ok</span><br>test install_upgrade ... <span class="g">ok</span><br>test install_rollback ...</div>
+        </section>
+      </div>
+    </figure>
+
+    <figure class="wide">
+      <figcaption><b>D3 · 데스크톱 통화 패널 (모바일 M5와 1:1 동일)</b><span>Call supervisor 클릭 시 열리는 오버레이. 상태 분기 없이 Speaking 픽셀 애니메이션 + 타이머 + 음성/타이핑 통합.</span></figcaption>
+      <div class="win">
+        <div class="lights"><i></i><i></i><i></i></div>
+        <nav class="rail" aria-label="Views">
+          <span class="ri on" aria-label="Supervisor"><svg aria-hidden="true" width="19" height="19"><use href="#i-bot"/></svg></span>
+          <span class="ri" aria-label="Worktrees"><svg aria-hidden="true" width="19" height="19"><use href="#i-folder"/></svg></span>
+          <span class="ri" aria-label="Browser"><svg aria-hidden="true" width="19" height="19"><use href="#i-globe"/></svg></span>
+          <span class="ri" aria-label="Remote Desktop"><svg aria-hidden="true" width="19" height="19"><use href="#i-monitor"/></svg></span>
+          <span class="sp"></span>
+          <span class="ri" aria-label="Settings"><svg aria-hidden="true" width="19" height="19"><use href="#i-gear"/></svg></span>
+        </nav>
+        <aside class="d-side"><div class="top"><b>All sessions</b></div></aside>
+        <section class="d-main"><div class="d-mh"><b>Supervisor</b><span>2 questions for you · watching 5 sessions on 3 computers</span></div></section>
+        <div class="d-scrim">
+          <div class="d-call" role="dialog" aria-label="Supervisor call">
+            <div class="d-call-h">
+              <svg aria-hidden="true" width="15" height="15" style="color:var(--work)"><use href="#i-phone"/></svg>
+              <b>Supervisor call</b>
+              <span class="pcall-state"><i class="sq"></i>00:24</span>
+            </div>
+            <div class="d-call-stage"><canvas data-heartbeat="speaking"></canvas></div>
+            <div class="d-call-cap">
+              <p class="cap-me">“What is maho-win doing right now?”</p>
+              <p class="cap-sup">Roblox build failed 3 tests and is waiting for you. Installer tests hit a 502 and retry at 14:20.</p>
+            </div>
+            <div class="d-call-f">
+              <span class="inp">Type instead of speaking…</span>
+              <button type="button" class="cbtn mute"><svg aria-hidden="true" width="14" height="14"><use href="#i-mic-off"/></svg>Mute</button>
+              <button type="button" class="cbtn end"><svg aria-hidden="true" width="14" height="14"><use href="#i-phone-off"/></svg>End</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </figure>
+  </div>
+</main>
+
+<script>
+(() => {
+  const BAYER = [
+    0/16,  8/16,  2/16, 10/16,
+    12/16, 4/16, 14/16,  6/16,
+    3/16, 11/16,  1/16,  9/16,
+    15/16, 7/16, 13/16,  5/16
+  ];
+  const RAMP = ["#111a2e", "#1c315e", "#2650a8", "#346bf1", "#60a5fa", "#dbeafe"];
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const clamp = (v, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, v));
+  const gauss = (x, m, s) => Math.exp(-(((x - m) / s) ** 2));
+
+  class PixelCallCanvas {
+    constructor(canvas) {
+      this.canvas = canvas;
+      this.ctx = canvas.getContext("2d");
+      this.step = 5;
+      this.resize();
+      addEventListener("resize", () => this.resize(), { passive: true });
+    }
+    resize() {
+      const rect = this.canvas.getBoundingClientRect();
+      this.w = Math.max(200, Math.round(rect.width));
+      this.h = Math.max(160, Math.round(rect.height));
+      this.dpr = Math.min(2, devicePixelRatio || 1);
+      this.canvas.width = Math.round(this.w * this.dpr);
+      this.canvas.height = Math.round(this.h * this.dpr);
+    }
+    draw(nowSec) {
+      const { ctx, w, h, dpr, step } = this;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      const cx = w * 0.5;
+      const cy = h * 0.5;
+      const rad = Math.min(w, h) * 0.44;
+      const bp = (nowSec % 0.92) / 0.92;
+      const beat = Math.max(gauss(bp, 0.10, 0.055), 0.78 * gauss(bp, 0.28, 0.048));
+      const r1 = ((bp - 0.06 + 1) % 1) * 1.35;
+
+      const cols = Math.floor(w / step);
+      const rows = Math.floor(h / step);
+      const buckets = RAMP.map(() => new Path2D());
+      const bgDots = new Path2D();
+
+      for (let gy = 0; gy < rows; gy++) {
+        const y = gy * step + step * 0.5;
+        const ny = (y - cy) / rad;
+        for (let gx = 0; gx < cols; gx++) {
+          const x = gx * step + step * 0.5;
+          const nx = (x - cx) / rad;
+          const dist = Math.hypot(nx, ny);
+          const u = gx / cols;
+
+          const voice = 0.32 + 0.30 * Math.abs(Math.sin(nowSec * 6.4 + u * 9.5) * Math.cos(nowSec * 3.1 - u * 4.2));
+          const band = Math.exp(-((Math.abs(ny) / (0.14 + voice * 0.65)) ** 2.4)) * Math.exp(-(((u - 0.5) / 0.40) ** 2));
+          const ring = gauss(dist, r1, 0.11) * Math.max(0, 1 - r1 * 0.82) * 0.68;
+          const core = Math.exp(-((dist / (0.34 + 0.16 * beat)) ** 2) * 2.0) * 0.82;
+          const edge = clamp(1 - Math.hypot((x - cx) / (w * 0.52), (y - cy) / (h * 0.52)) ** 2.4);
+          const v = Math.max(band * 0.95, ring, core) * edge;
+
+          const bayer = BAYER[(gy & 3) * 4 + (gx & 3)];
+          if (v < 0.055) {
+            if (((gx + gy) & 1) === 0 && edge > 0.12) {
+              bgDots.rect(Math.floor(x - 1), Math.floor(y - 1), 2, 2);
+            }
+            continue;
+          }
+          const dithered = clamp(v + (bayer - 0.5) * 0.24);
+          const lvl = Math.min(RAMP.length - 1, Math.floor(dithered * RAMP.length));
+          const sz = lvl >= 4 ? 3.5 : lvl >= 2 ? 3 : 2;
+          const half = sz * 0.5;
+          buckets[lvl].rect(Math.round(x - half), Math.round(y - half), sz, sz);
+        }
+      }
+
+      ctx.fillStyle = "#16191e";
+      ctx.fill(bgDots);
+      for (let i = 0; i < RAMP.length; i++) {
+        ctx.fillStyle = RAMP[i];
+        ctx.fill(buckets[i]);
+      }
+    }
+  }
+
+  const instances = Array.from(document.querySelectorAll("canvas[data-heartbeat]"), (c) => new PixelCallCanvas(c));
+  if (reduced) {
+    for (const inst of instances) inst.draw(0.12);
+  } else {
+    const start = performance.now();
+    const tick = (now) => {
+      const sec = (now - start) / 1000;
+      for (const inst of instances) inst.draw(sec);
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+})();
+</script>
+</body>
+</html>
