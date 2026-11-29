@@ -9,7 +9,7 @@ use sqlx::SqlitePool;
 
 use crate::goals::contract::RequirementSpec;
 use crate::goals::types::GoalMode;
-use crate::lanes::state::{self, LaneStatus, GOAL_CANCELLED_REASON, GOAL_CONVERGED_REASON};
+use crate::lanes::state::{self, LaneStatus, GOAL_CONVERGED_REASON};
 use crate::supervisor::{
     admit_request, bind_project_host, create_project, ensure_identity, goal_of, transition_goal,
     AdmitRequest, ChannelProvider, ExecutionKind, ExecutionTarget, RunState, SupervisorError,
