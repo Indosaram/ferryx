@@ -54,6 +54,13 @@ UPDATE supervisor_goals
  WHERE run_state = 'completed'
    AND lane_key IN (SELECT key FROM lanes WHERE status = 'failed');
 
+-- SQLite initializes sqlite_sequence with seq=0 when an INSERT/trigger statement compiles even
+-- if zero rows matched; remove empty 0-seq entries so upgrading an empty supervisor DB leaves
+-- sqlite_sequence untouched.
+DELETE FROM sqlite_sequence
+ WHERE seq = 0
+   AND name IN ('lane_history', 'supervisor_state_events');
+
 CREATE TRIGGER IF NOT EXISTS trg_supervisor_goal_lifecycle_insert
 BEFORE INSERT ON supervisor_goals
 FOR EACH ROW

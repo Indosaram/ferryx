@@ -871,6 +871,13 @@ async fn goal_action(
     let mut extra = serde_json::Map::new();
     match parsed {
         GoalPayload::Reason(reason) if action == Action::Pause => {
+            if goal.run_state.is_terminal() {
+                return Err(SupervisorError::GoalClosed {
+                    goal_id: goal_id.to_owned(),
+                    state: goal.run_state,
+                }
+                .into());
+            }
             let detail = match reason {
                 Some(reason) => format!("{OWNER_PAUSED}: {reason} (by {by})"),
                 None => format!("{OWNER_PAUSED}: by {by}"),
