@@ -61,8 +61,6 @@ pub fn resolve(key: &str, fallback: &dyn CloudSecretLookup) -> Option<String> {
     if let Some(value) = installed.and_then(|lookup| lookup.secret(key)) {
         return Some(value);
     }
-        return Some(value);
-    }
     fallback.secret(key)
 }
 
