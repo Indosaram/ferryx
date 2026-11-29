@@ -1,7 +1,9 @@
 //! Behavioral tests for the owner answer obligations: the 60s holding line of a message queued
 //! behind a running turn, the app transcript line, a restart re-arming pending rows, and the
 //! delivery outcomes that close (or must not close) an obligation.
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(feature = "hub-slack")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -103,6 +105,7 @@ async fn an_unanswered_owner_message_gets_a_holding_line_at_60s() {
 /// The regression the obligation exists for: a second owner message queued behind a turn that
 /// still holds the session lock. Its holding line must fire on its own clock, because the turn
 /// that would answer it has not even started.
+#[cfg(feature = "hub-slack")]
 #[tokio::test]
 async fn a_queued_message_behind_a_running_turn_still_gets_its_60s_line() {
     let pool = memory_pool_long_timeout().await;
