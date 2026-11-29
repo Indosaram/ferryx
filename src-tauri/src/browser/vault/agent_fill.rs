@@ -4,6 +4,7 @@
 //! `autofill::fill_for_page` (reusing the single isolated-world `fill.js` script) while enforcing
 //! exact origin matching and preserving the F6 `AuthorityState::eval_blocks_vault` exclusion.
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use keyferryx_core::lease::{Lease, LeaseError, LeaseStateStore, Purpose};
 use zeroize::Zeroizing;
 
@@ -46,18 +47,15 @@ pub struct VerifiedLease {
 }
 
 impl VerifiedLease {
-    /// Verifies `verification.token` against `lease_state` and binds the verified `lease`.
+    /// Verifies `verification.token` against `lease_state` and derives the bound `Lease` directly
+    /// from the verified canonical token payload.
+    ///
+    /// No caller-supplied `Lease` is accepted, so callers cannot pair a valid token for one item
+    /// or origin with forged metadata for another.
     pub fn verify(
-        lease: Lease,
         verification: &LeaseVerification<'_>,
         lease_state: &mut LeaseStateStore<'_>,
     ) -> Result<Self, AgentFillError> {
-        if lease.machine_id != verification.expected_machine {
-            return Err(AgentFillError::Lease(LeaseError::MachineMismatch));
-        }
-        if lease.principal != verification.expected_principal {
-            return Err(AgentFillError::Lease(LeaseError::PrincipalMismatch));
-        }
         keyferryx_core::lease::verify(
             verification.token,
             verification.now,
@@ -65,17 +63,41 @@ impl VerifiedLease {
             verification.expected_principal,
             lease_state,
         )?;
+        let lease = decode_canonical_lease(verification.token)?;
+        if lease.machine_id != verification.expected_machine {
+            return Err(AgentFillError::Lease(LeaseError::MachineMismatch));
+        }
+        if lease.principal != verification.expected_principal {
+            return Err(AgentFillError::Lease(LeaseError::PrincipalMismatch));
+        }
         Ok(Self { lease })
-    }
-
-    /// Wraps a `Lease` already verified by the broker boundary.
-    pub const fn from_verified(lease: Lease) -> Self {
-        Self { lease }
     }
 
     pub const fn lease(&self) -> &Lease {
         &self.lease
     }
+}
+
+/// Decodes a verified `base64url(postcard(lease)).base64url(signature)` token payload and
+/// enforces canonical encoding with no trailing bytes.
+fn decode_canonical_lease(token: &str) -> Result<Lease, AgentFillError> {
+    let (payload, signature) = token.split_once('.').ok_or(LeaseError::MalformedToken)?;
+    if payload.is_empty() || signature.is_empty() || signature.contains('.') {
+        return Err(AgentFillError::Lease(LeaseError::MalformedToken));
+    }
+    let bytes = URL_SAFE_NO_PAD
+        .decode(payload)
+        .map_err(|_| LeaseError::MalformedToken)?;
+    let (lease, trailing) =
+        postcard::take_from_bytes::<Lease>(&bytes).map_err(|_| LeaseError::MalformedToken)?;
+    if !trailing.is_empty() {
+        return Err(AgentFillError::Lease(LeaseError::MalformedToken));
+    }
+    let canonical = postcard::to_allocvec(&lease).map_err(|_| LeaseError::MalformedToken)?;
+    if canonical != bytes || URL_SAFE_NO_PAD.encode(&canonical) != payload {
+        return Err(AgentFillError::Lease(LeaseError::MalformedToken));
+    }
+    Ok(lease)
 }
 
 /// Browser authority and target page context for `browser_fill_login`.

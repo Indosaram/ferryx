@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use keyferryx_core::identity::{Identity, IdentityError};
+use keyferryx_core::identity::{Identity, IdentityError, IdentityStore};
 use keyferryx_core::store::{Item, ItemId, ItemKind, SecretString, StoreError};
 use rusqlite::OptionalExtension;
 
@@ -58,12 +58,21 @@ pub(crate) fn map_store_error(error: StoreError) -> VaultError {
     }
 }
 
+/// Loads or creates the broker device identity for `home` using `store`.
+pub(crate) fn load_identity_from(
+    home: &Path,
+    store: &dyn IdentityStore,
+) -> Result<Identity, VaultError> {
+    std::fs::create_dir_all(home)?;
+    let device = keyferryx_core::service::device_id(home).map_err(map_identity_error)?;
+    keyferryx_core::identity::load_for_broker(store, device).map_err(map_identity_error)
+}
+
 /// Loads or creates the broker device identity for `home`.
 pub(crate) fn load_identity(home: &Path) -> Result<Identity, VaultError> {
     std::fs::create_dir_all(home)?;
     let store = keyferryx_core::service::identity_store(home).map_err(map_identity_error)?;
-    let device = keyferryx_core::service::device_id(home).map_err(map_identity_error)?;
-    keyferryx_core::identity::load_for_broker(store.as_ref(), device).map_err(map_identity_error)
+    load_identity_from(home, store.as_ref())
 }
 
 fn open_meta_connection(home: &Path) -> Result<rusqlite::Connection, VaultError> {

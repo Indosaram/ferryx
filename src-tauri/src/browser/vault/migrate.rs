@@ -79,15 +79,23 @@ pub fn open_or_migrate_with_identity(
     identity: Identity,
     legacy_keystore: &dyn KeyStore,
 ) -> Result<MigrationOutcome, VaultError> {
+    let legacy_path = paths.legacy_dir.join(STORE_FILE);
     if is_browser_migrated(paths.unified_home)? {
         let store = UnifiedStore::open(paths.unified_home, identity)?;
+        // Recover from a crash between `write_meta` and `rename_legacy_to_backup` idempotently.
+        if legacy_path.exists() {
+            match rename_legacy_to_backup(&legacy_path) {
+                Ok(_) => {}
+                Err(VaultError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
         return Ok(MigrationOutcome {
             store: VaultStore::from_unified(store),
             status: MigrationStatus::AlreadyMigrated,
         });
     }
 
-    let legacy_path = paths.legacy_dir.join(STORE_FILE);
     if !legacy_path.exists() {
         let store = UnifiedStore::open(paths.unified_home, identity)?;
         return Ok(MigrationOutcome {
