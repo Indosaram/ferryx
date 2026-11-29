@@ -345,7 +345,7 @@ pub async fn percentiles(pool: &SqlitePool, day: &str) -> Result<(Option<i64>, O
 fn nearest_rank(sorted: &[i64], percentile: usize) -> i64 {
     // ceil(n * p / 100) in integer arithmetic: round up at least one rank, so a single sample
     // reports itself and a 1-in-5 slowest sample is the p95.
-    let rank = (sorted.len() * percentile + 99) / 100;
+    let rank = (sorted.len() * percentile).div_ceil(100);
     let rank = rank.clamp(1, sorted.len());
     sorted[rank - 1]
 }
