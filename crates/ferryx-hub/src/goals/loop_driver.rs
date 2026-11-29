@@ -114,21 +114,16 @@ fn hub_error(error: impl std::fmt::Display) -> GoalError {
     GoalError::Hub(crate::error::HubError::message(error.to_string()))
 }
 
-/// The lane's pane and status, or `None` for a lane that no longer exists.
+/// The lane's pane and status, or `None` for a lane that no longer exists. The one lifecycle
+/// read ([`crate::lanes::view`]): the status is the lane's own, never a goal's run state.
 async fn lane_row(
     pool: &SqlitePool,
     lane_key: &str,
 ) -> Result<Option<(Option<String>, LaneStatus)>, GoalError> {
-    let row: Option<(Option<String>, String)> =
-        sqlx::query_as("SELECT omo_thread_id, status FROM lanes WHERE key = ?")
-            .bind(lane_key)
-            .fetch_optional(pool)
-            .await?;
-    row.map(|(session_id, status)| {
-        let status = status.parse::<LaneStatus>().map_err(hub_error)?;
-        Ok((session_id.filter(|id| !id.is_empty()), status))
-    })
-    .transpose()
+    let Some(view) = crate::lanes::view(pool, lane_key).await.map_err(hub_error)? else {
+        return Ok(None);
+    };
+    Ok(Some((view.omo_thread_id, view.status)))
 }
 
 fn ended(status: LaneStatus) -> bool {

@@ -24,4 +24,7 @@ pub mod signals;
 pub mod state;
 pub mod supervised;
 pub mod threads;
+pub mod view;
 pub mod worktree;
+
+pub use view::{view, view_by_goal, LaneDispatchView, LaneRequestView, LaneView};

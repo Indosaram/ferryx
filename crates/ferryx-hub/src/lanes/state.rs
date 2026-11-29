@@ -1,7 +1,7 @@
 // allow: SIZE_OK — indivisible lane state machine table and transitions
 use std::str::FromStr;
 
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use thiserror::Error;
 
 use crate::storage::{now_rfc3339, WriteTx};
@@ -70,9 +70,12 @@ impl LaneStatus {
             ],
             LaneStatus::NotDone => &[LaneStatus::DoneClaimed],
             LaneStatus::VerifiedDone => {
-                // A goal contract's blind convergence check is itself the verification.
+                // A goal contract's blind convergence check is itself the verification, and a
+                // queued lane is one whose goal completed before it ever started: migration 0067
+                // repairs such a lane the same way.
                 if reason == Some(GOAL_CONVERGED_REASON) {
                     &[
+                        LaneStatus::Queued,
                         LaneStatus::DoneClaimed,
                         LaneStatus::Working,
                         LaneStatus::Blocked,
@@ -89,7 +92,20 @@ impl LaneStatus {
                     &[LaneStatus::VerifiedDone]
                 }
             }
-            LaneStatus::Failed => &[LaneStatus::Queued, LaneStatus::Working, LaneStatus::Blocked],
+            LaneStatus::Failed => {
+                // An owner stop is the goal's cancel: it ends the lane wherever the lane was.
+                if reason == Some(GOAL_CANCELLED_REASON) {
+                    &[
+                        LaneStatus::Queued,
+                        LaneStatus::Working,
+                        LaneStatus::Blocked,
+                        LaneStatus::DoneClaimed,
+                        LaneStatus::NotDone,
+                    ]
+                } else {
+                    &[LaneStatus::Queued, LaneStatus::Working, LaneStatus::Blocked]
+                }
+            }
         }
     }
 
@@ -110,6 +126,10 @@ pub struct UnknownLaneStatus(pub String);
 
 /// Transition reason of a lane whose goal contract converged on Ferryx-attested evidence.
 pub const GOAL_CONVERGED_REASON: &str = "goal_converged";
+
+/// Transition reason of a lane ended by its supervisor goal's cancel: the owner stopped the goal,
+/// so the lane ends as failed wherever it was in the table.
+pub const GOAL_CANCELLED_REASON: &str = "goal_cancelled";
 
 impl FromStr for LaneStatus {
     type Err = UnknownLaneStatus;
@@ -203,16 +223,7 @@ async fn apply_transition(
         .fetch_optional(pool)
         .await
         .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
-    let placeholders = allowed.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-    let fence = if fence_supervisor {
-        " AND NOT EXISTS(SELECT 1 FROM supervisor_goals WHERE lane_key = lanes.key)
-          AND NOT EXISTS(SELECT 1 FROM supervisor_requests WHERE source_message_id = ? || lanes.key)"
-    } else {
-        ""
-    };
-    let sql = format!(
-        "UPDATE lanes SET claim_retries = CASE WHEN status = 'not_done' AND ? = 'done_claimed' THEN 0 ELSE claim_retries END, status = ?, updated_at = ? WHERE key = ? AND status IN ({placeholders}){fence}"
-    );
+    let sql = move_sql(allowed, fence_supervisor);
     let mut query = sqlx::query(&sql)
         .bind(to.as_str())
         .bind(to.as_str())
@@ -256,6 +267,115 @@ async fn apply_transition(
     .bind(to.as_str())
     .bind(reason)
     .execute(pool)
+    .await
+    .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
+    Ok(true)
+}
+
+/// The UPDATE a lane move issues: the status the table allows, the claim-retry reset on a new
+/// claim, and (when fenced) the two `EXISTS` clauses that keep a supervisor-owned lane out.
+fn move_sql(allowed: &[LaneStatus], fence_supervisor: bool) -> String {
+    let placeholders = allowed.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let fence = if fence_supervisor {
+        " AND NOT EXISTS(SELECT 1 FROM supervisor_goals WHERE lane_key = lanes.key)
+          AND NOT EXISTS(SELECT 1 FROM supervisor_requests WHERE source_message_id = ? || lanes.key)"
+    } else {
+        ""
+    };
+    format!(
+        "UPDATE lanes SET claim_retries = CASE WHEN status = 'not_done' AND ? = 'done_claimed' THEN 0 ELSE claim_retries END, status = ?, updated_at = ? WHERE key = ? AND status IN ({placeholders}){fence}"
+    )
+}
+
+/// [`status_of`] inside the caller's transaction.
+pub(crate) async fn status_of_in(
+    conn: &mut SqliteConnection,
+    key: &str,
+) -> Result<Option<LaneStatus>, LaneTransitionError> {
+    let row: Option<String> = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
+        .bind(key)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
+    row.map(|status| {
+        status
+            .parse()
+            .map_err(|error: UnknownLaneStatus| LaneTransitionError::Storage(error.to_string()))
+    })
+    .transpose()
+}
+
+/// [`transition`] inside the caller's write transaction, so the lane move and its history entry
+/// commit with everything else the caller writes there. This is how a terminal supervisor goal
+/// settles its lane first (migration 0067 refuses the goal write otherwise): the lane's `status`
+/// is the lifecycle authority and the goal's terminal state is derived from it, never the other
+/// way around.
+///
+/// The move follows the same table and the same history row as [`transition`]; it is not fenced
+/// against the supervisor, because the supervisor is the only caller.
+/// [`LaneTransitionError::IllegalTransition`] when the table does not allow the move from the
+/// lane's current status, [`LaneTransitionError::LaneNotFound`] for a lane that does not exist.
+pub(crate) async fn transition_in(
+    conn: &mut SqliteConnection,
+    key: &str,
+    to: LaneStatus,
+    reason: Option<&str>,
+) -> Result<bool, LaneTransitionError> {
+    let previous: Option<String> = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
+        .bind(key)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
+    let Some(previous) = previous else {
+        return Err(LaneTransitionError::LaneNotFound(key.to_owned()));
+    };
+    let from = previous
+        .parse::<LaneStatus>()
+        .map_err(|error: UnknownLaneStatus| LaneTransitionError::Storage(error.to_string()))?;
+    let allowed = to.allowed_from(reason);
+    if !allowed.contains(&from) {
+        return Err(LaneTransitionError::IllegalTransition {
+            from: Some(from),
+            to,
+            reason: reason.map(str::to_owned),
+        });
+    }
+    let sql = move_sql(allowed, false);
+    let mut query = sqlx::query(&sql)
+        .bind(to.as_str())
+        .bind(to.as_str())
+        .bind(now_rfc3339())
+        .bind(key);
+    for status in allowed {
+        query = query.bind(status.as_str());
+    }
+    let updated = query
+        .execute(&mut *conn)
+        .await
+        .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
+    if updated.rows_affected() != 1 {
+        return Err(LaneTransitionError::IllegalTransition {
+            from: Some(from),
+            to,
+            reason: reason.map(str::to_owned),
+        });
+    }
+    if to == LaneStatus::Working {
+        sqlx::query("UPDATE lanes SET close_intent_json = NULL WHERE key = ?")
+            .bind(key)
+            .execute(&mut *conn)
+            .await
+            .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
+    }
+    sqlx::query(
+        "INSERT INTO lane_history(lane_key, at, from_status, to_status, reason) VALUES(?,?,?,?,?)",
+    )
+    .bind(key)
+    .bind(now_rfc3339())
+    .bind(previous)
+    .bind(to.as_str())
+    .bind(reason)
+    .execute(&mut *conn)
     .await
     .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
     Ok(true)
@@ -486,11 +606,33 @@ mod tests {
                 assert_eq!(forced, expected_forced, "forced {from:?} -> {to:?}");
                 let expected_converged = expected
                     || (to == LaneStatus::VerifiedDone
-                        && matches!(from, LaneStatus::Working | LaneStatus::Blocked | LaneStatus::NotDone));
+                        && matches!(
+                            from,
+                            LaneStatus::Queued
+                                | LaneStatus::Working
+                                | LaneStatus::Blocked
+                                | LaneStatus::NotDone
+                        ));
                 assert_eq!(
                     from.can_transition_to(to, Some(GOAL_CONVERGED_REASON)),
                     expected_converged,
                     "converged {from:?} -> {to:?}"
+                );
+                // An owner stop ends the lane wherever it is still open.
+                let expected_cancelled = expected
+                    || (to == LaneStatus::Failed
+                        && matches!(
+                            from,
+                            LaneStatus::Queued
+                                | LaneStatus::Working
+                                | LaneStatus::Blocked
+                                | LaneStatus::DoneClaimed
+                                | LaneStatus::NotDone
+                        ));
+                assert_eq!(
+                    from.can_transition_to(to, Some(GOAL_CANCELLED_REASON)),
+                    expected_cancelled,
+                    "cancelled {from:?} -> {to:?}"
                 );
             }
         }

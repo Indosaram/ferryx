@@ -120,7 +120,8 @@ pub struct CloseRequest<'a> {
 
 /// Marks the lane settled, stops its session and closes its worktree without force, from a
 /// recorded intent. The intent is final, so any live lane that holds one is finished: a goal
-/// path commits it with the goal's completion, before the lane's own status moves.
+/// path commits it with the goal's completion, which settles the lane first in the same
+/// transaction (migration 0067), so the lane is normally `verified_done` already here.
 pub async fn finish_close(pool: &SqlitePool, request: CloseRequest<'_>) -> Result<()> {
     let CloseRequest {
         key,
