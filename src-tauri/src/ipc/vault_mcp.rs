@@ -1,0 +1,154 @@
+//! Tauri IPC commands for opt-in agent MCP server registration (`crate::vault::mcp_register`).
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ipc::error::{IpcError, IpcErrorCode};
+use crate::vault::mcp_register::{
+    self, AgentRegistrationStatus, CliRunner, InstallMethod, McpAgent, McpRegisterError,
+    RegistrationState, SystemCliRunner,
+};
+
+/// Result returned by [`cmd_vault_mcp_set`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultMcpSetResult {
+    pub agent: McpAgent,
+    pub enabled: bool,
+    pub state: RegistrationState,
+    pub config_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<InstallMethod>,
+    pub preserved_user_entry: bool,
+}
+
+/// Converts a [`McpRegisterError`] into a structured [`IpcError`] (`{ code, message, details }`).
+#[must_use]
+pub fn mcp_error_to_ipc(error: McpRegisterError) -> IpcError {
+    let code = IpcErrorCode::Custom(error.code().to_owned());
+    let details = error.details();
+    IpcError::new(code, error.to_string()).with_details(details)
+}
+
+/// Parameters for [`set_agent_registration`].
+#[derive(Debug, Clone, Copy)]
+pub struct SetMcpRequest<'a> {
+    pub agent: &'a str,
+    pub enabled: bool,
+    pub home_override: Option<&'a Path>,
+}
+
+/// Core blocking handler for [`cmd_vault_mcp_set`], injectable for isolated `TempDir` tests.
+pub fn set_agent_registration(
+    request: &SetMcpRequest<'_>,
+    cli_runner: &dyn CliRunner,
+) -> Result<VaultMcpSetResult, IpcError> {
+    let parsed = McpAgent::parse(request.agent).map_err(mcp_error_to_ipc)?;
+    if request.enabled {
+        let outcome = mcp_register::install(parsed, request.home_override, cli_runner)
+            .map_err(mcp_error_to_ipc)?;
+        Ok(VaultMcpSetResult {
+            agent: parsed,
+            enabled: true,
+            state: RegistrationState::Enabled,
+            config_path: outcome.config_path.to_string_lossy().into_owned(),
+            backup_path: outcome.backup_path.map(|path| path.to_string_lossy().into_owned()),
+            method: Some(outcome.method),
+            preserved_user_entry: false,
+        })
+    } else {
+        let outcome =
+            mcp_register::uninstall(parsed, request.home_override).map_err(mcp_error_to_ipc)?;
+        let state = if outcome.preserved_user_entry {
+            RegistrationState::UserModified
+        } else {
+            RegistrationState::Disabled
+        };
+        Ok(VaultMcpSetResult {
+            agent: parsed,
+            enabled: false,
+            state,
+            config_path: outcome.config_path.to_string_lossy().into_owned(),
+            backup_path: outcome.backup_path.map(|path| path.to_string_lossy().into_owned()),
+            method: None,
+            preserved_user_entry: outcome.preserved_user_entry,
+        })
+    }
+}
+
+/// Lists MCP registration state (`enabled`, `disabled`, `user-modified`) per supported agent.
+#[tauri::command]
+pub async fn cmd_vault_mcp_list() -> Result<Vec<AgentRegistrationStatus>, IpcError> {
+    crate::ipc::run_blocking(|| {
+        mcp_register::list_registrations(None).map_err(mcp_error_to_ipc)
+    })
+    .await
+}
+
+/// Enables or disables `ferryx-vault` MCP registration for a single agent.
+#[tauri::command]
+pub async fn cmd_vault_mcp_set(
+    agent: String,
+    enabled: bool,
+) -> Result<VaultMcpSetResult, IpcError> {
+    crate::ipc::run_blocking(move || {
+        let request = SetMcpRequest { agent: &agent, enabled, home_override: None };
+        set_agent_registration(&request, &SystemCliRunner::default())
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::mcp_register::NoCliRunner;
+    use tempfile::TempDir;
+
+    #[test]
+    fn unsupported_agent_serializes_structured_ipc_error() {
+        let req = SetMcpRequest { agent: "cursor", enabled: true, home_override: None };
+        let err = set_agent_registration(&req, &NoCliRunner).unwrap_err();
+        let json = serde_json::to_value(&err).expect("serialize IpcError");
+        assert_eq!(json["code"], "AGENT_UNSUPPORTED");
+        assert!(json["message"].as_str().unwrap().contains("cursor"));
+        assert_eq!(json["details"]["agent"], "cursor");
+    }
+
+    #[test]
+    fn unparsable_config_returns_structured_config_unparsable_ipc_error() {
+        let home = TempDir::new().expect("tempdir");
+        std::fs::write(home.path().join(".claude.json"), "{broken json").expect("write broken");
+        let req = SetMcpRequest {
+            agent: "claude",
+            enabled: true,
+            home_override: Some(home.path()),
+        };
+        let err = set_agent_registration(&req, &NoCliRunner).unwrap_err();
+        let json = serde_json::to_value(&err).expect("serialize IpcError");
+        assert_eq!(json["code"], "CONFIG_UNPARSABLE");
+        assert!(json["details"]["path"].as_str().unwrap().ends_with(".claude.json"));
+    }
+
+    #[test]
+    fn set_agent_registration_round_trips_enable_and_disable_in_temp_home() {
+        let home = TempDir::new().expect("tempdir");
+        let enable = SetMcpRequest {
+            agent: "claude",
+            enabled: true,
+            home_override: Some(home.path()),
+        };
+        let enabled = set_agent_registration(&enable, &NoCliRunner).expect("enable");
+        assert_eq!(enabled.state, RegistrationState::Enabled);
+        let disable = SetMcpRequest {
+            agent: "claude",
+            enabled: false,
+            home_override: Some(home.path()),
+        };
+        let disabled = set_agent_registration(&disable, &NoCliRunner).expect("disable");
+        assert_eq!(disabled.state, RegistrationState::Disabled);
+        assert!(disabled.backup_path.is_some());
+    }
+}

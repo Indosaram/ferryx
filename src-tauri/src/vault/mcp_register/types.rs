@@ -1,0 +1,238 @@
+//! Domain types, status DTOs, and typed errors for opt-in MCP registration.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use super::formats::ConfigFormat;
+
+/// MCP server key registered in agent configs.
+pub const MCP_SERVER_NAME: &str = "ferryx-vault";
+/// Subcommand arguments passed to `ferryx-cli`.
+pub const MCP_ARGS: [&str; 2] = ["vault", "mcp"];
+
+/// Agents whose MCP configuration Ferryx knows how to register safely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpAgent {
+    Claude,
+    Codex,
+    OpenCode,
+    Mhc,
+}
+
+impl McpAgent {
+    /// Every supported agent in canonical display order.
+    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::OpenCode, Self::Mhc];
+
+    /// Stable lowercase wire identifier for this agent.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+            Self::Mhc => "mhc",
+        }
+    }
+
+    /// Parses an agent identifier, rejecting unknown names with `AGENT_UNSUPPORTED`.
+    pub fn parse(raw: &str) -> Result<Self, McpRegisterError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "claude" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            "opencode" => Ok(Self::OpenCode),
+            "mhc" => Ok(Self::Mhc),
+            _ => Err(McpRegisterError::AgentUnsupported { agent: raw.to_owned() }),
+        }
+    }
+
+    pub(crate) const fn format(self) -> ConfigFormat {
+        match self {
+            Self::Claude | Self::Mhc => ConfigFormat::McpServersJson,
+            Self::Codex => ConfigFormat::CodexToml,
+            Self::OpenCode => ConfigFormat::OpenCodeJson,
+        }
+    }
+
+    pub(crate) fn cli_add_spec(self, cli_path: &str) -> Option<(&'static str, Vec<String>)> {
+        match self {
+            Self::Claude => Some((
+                "claude",
+                vec![
+                    "mcp".into(),
+                    "add".into(),
+                    "--scope".into(),
+                    "user".into(),
+                    MCP_SERVER_NAME.into(),
+                    "--".into(),
+                    cli_path.to_owned(),
+                    MCP_ARGS[0].into(),
+                    MCP_ARGS[1].into(),
+                ],
+            )),
+            Self::Codex => Some((
+                "codex",
+                vec![
+                    "mcp".into(),
+                    "add".into(),
+                    MCP_SERVER_NAME.into(),
+                    "--".into(),
+                    cli_path.to_owned(),
+                    MCP_ARGS[0].into(),
+                    MCP_ARGS[1].into(),
+                ],
+            )),
+            Self::OpenCode | Self::Mhc => None,
+        }
+    }
+}
+
+impl fmt::Display for McpAgent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for McpAgent {
+    type Err = McpRegisterError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// Current registration state of `ferryx-vault` for one agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RegistrationState {
+    Enabled,
+    Disabled,
+    UserModified,
+}
+
+/// Per-agent status returned by [`super::list_registrations`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRegistrationStatus {
+    pub agent: McpAgent,
+    pub state: RegistrationState,
+    pub config_path: PathBuf,
+    pub config_exists: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+}
+
+/// Mechanism that performed an install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InstallMethod {
+    Cli,
+    ConfigFile,
+    AlreadyInstalled,
+}
+
+/// Parameters for [`super::install_with_options`], pinning a specific `ferryx-cli` path.
+#[derive(Debug, Clone, Copy)]
+pub struct InstallOptions<'a> {
+    pub agent: McpAgent,
+    pub home_override: Option<&'a Path>,
+    pub cli_path: &'a Path,
+}
+
+/// Outcome of [`super::install`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallResult {
+    pub agent: McpAgent,
+    pub method: InstallMethod,
+    pub config_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<PathBuf>,
+}
+
+/// Outcome of [`super::uninstall`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallResult {
+    pub agent: McpAgent,
+    pub removed: bool,
+    pub preserved_user_entry: bool,
+    pub config_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<PathBuf>,
+}
+
+/// Typed errors surfaced by MCP registration.
+#[derive(Debug, thiserror::Error)]
+pub enum McpRegisterError {
+    #[error("unsupported MCP agent: {agent}")]
+    AgentUnsupported { agent: String },
+    #[error("agent MCP config at {} is unparsable: {detail}", path.display())]
+    ConfigUnparsable { path: PathBuf, detail: String },
+    #[error(
+        "agent {agent} already has a user-managed \"{MCP_SERVER_NAME}\" entry in {}",
+        path.display()
+    )]
+    NameTaken { agent: McpAgent, path: PathBuf },
+    #[error("could not determine user home directory")]
+    HomeUnavailable,
+    #[error("agent CLI `{program}` failed (exit {status:?}): {stderr}")]
+    CliFailed { program: String, status: Option<i32>, stderr: String },
+    #[error("filesystem error at {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+impl McpRegisterError {
+    /// Stable uppercase error code for IPC and CLI consumers.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::AgentUnsupported { .. } => "AGENT_UNSUPPORTED",
+            Self::ConfigUnparsable { .. } => "CONFIG_UNPARSABLE",
+            Self::NameTaken { .. } => "NAME_TAKEN",
+            Self::HomeUnavailable => "HOME_UNAVAILABLE",
+            Self::CliFailed { .. } => "CLI_FAILED",
+            Self::Io { .. } => "IO_ERROR",
+        }
+    }
+
+    /// Structured JSON details matching the error variant.
+    #[must_use]
+    pub fn details(&self) -> Value {
+        match self {
+            Self::AgentUnsupported { agent } => json!({
+                "agent": agent,
+                "supported": McpAgent::ALL.iter().map(|item| item.as_str()).collect::<Vec<_>>(),
+            }),
+            Self::ConfigUnparsable { path, detail } => json!({
+                "path": path.to_string_lossy(),
+                "detail": detail,
+            }),
+            Self::NameTaken { agent, path } => json!({
+                "agent": agent.as_str(),
+                "serverName": MCP_SERVER_NAME,
+                "path": path.to_string_lossy(),
+            }),
+            Self::HomeUnavailable => json!({}),
+            Self::CliFailed { program, status, stderr } => json!({
+                "program": program,
+                "exitCode": status,
+                "stderr": stderr,
+            }),
+            Self::Io { path, source } => json!({
+                "path": path.to_string_lossy(),
+                "kind": format!("{:?}", source.kind()),
+            }),
+        }
+    }
+}

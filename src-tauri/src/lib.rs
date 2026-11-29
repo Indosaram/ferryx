@@ -2425,6 +2425,8 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         crate::ipc::browser_vault::cmd_browser_vault_fill,
         crate::ipc::browser_vault::cmd_browser_vault_save_pending,
         crate::ipc::browser_vault::cmd_browser_vault_dismiss_pending,
+        crate::ipc::vault_mcp::cmd_vault_mcp_list,
+        crate::ipc::vault_mcp::cmd_vault_mcp_set,
         cmd_browser_open_external,
         cmd_browser_remote_reclaim,
         cmd_browser_remote_revoke,
