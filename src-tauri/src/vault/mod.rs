@@ -6,6 +6,7 @@
 //! `vault-agent.token` where there are no unix sockets).
 
 pub mod broker_host;
+pub mod device_sync;
 pub mod owner_ipc;
 
 pub use broker_host::{
@@ -13,6 +14,7 @@ pub use broker_host::{
     VaultBrokerStatus, BROKER_ACQUIRE_TIMEOUT, VAULT_AGENT_PORT_FILE, VAULT_AGENT_SOCKET_FILE,
     VAULT_AGENT_TOKEN_FILE, VAULT_BROKER_CAPABILITY,
 };
+pub use device_sync::VAULT_SYNC_CAPABILITY;
 
 /// Whether this process should start the broker at daemon startup.
 ///

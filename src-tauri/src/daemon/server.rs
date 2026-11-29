@@ -9121,6 +9121,7 @@ impl DaemonServer {
                     // client that sees it can act on the vault instead of retrying.
                     if self.vault.is_ready() {
                         capabilities.push(crate::daemon::protocol::VAULT_BROKER_CAPABILITY.into());
+                        capabilities.push(crate::daemon::protocol::VAULT_SYNC_CAPABILITY.into());
                     }
                     DaemonResponse::CapabilitiesOk { capabilities }
                 },

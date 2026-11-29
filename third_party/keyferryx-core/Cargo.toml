@@ -1,0 +1,56 @@
+[package]
+name = "keyferryx-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = []
+scripted-presence = []
+
+[dependencies]
+age = { version = "0.11", default-features = false }
+base64 = "0.22"
+dirs = "6"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+fs4 = "0.13"
+getrandom = "0.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
+postcard = { version = "1", features = ["alloc"] }
+regex = "1"
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "time", "process", "io-util", "macros", "net", "sync", "rt-multi-thread", "signal"] }
+nix = { version = "0.30", features = ["socket", "user"] }
+hex = "0.4"
+uuid = { version = "1", features = ["serde", "v4"] }
+zeroize = "1"
+toml = "0.8"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSString"] }
+objc2-local-authentication = { version = "0.3", default-features = false, features = ["std", "LAContext", "LAError", "block2"] }
+security-framework = "3"
+security-framework-sys = "2"
+core-foundation = "0.10"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61", features = ["Security_Credentials_UI"] }
+windows-future = { version = "0.2", features = ["std"] }
+
+[dev-dependencies]
+base64 = "0.22"
+keyferryx-core = { path = ".", features = ["scripted-presence"] }
+serde_json = "1"
+tempfile = "3"

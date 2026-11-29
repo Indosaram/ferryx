@@ -120,7 +120,7 @@ vault-scripted-presence = ["keyferryx-core/scripted-presence"]
 
 [dependencies]
 ferryx-hub = { path = "../crates/ferryx-hub" }
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "a93e1e614399011eaceaa9a4f48fcb318a6fa891" }
+keyferryx-core = { path = "../third_party/keyferryx-core" }
 ferryx-rd-proto = { path = "../crates/ferryx-rd/ferryx-rd-proto", optional = true }
 ferryx-rd-net = { path = "../crates/ferryx-rd/ferryx-rd-net", optional = true, default-features = false }
 ferryx-rd-host = { path = "../crates/ferryx-rd/ferryx-rd-host", optional = true, default-features = false }
@@ -139,6 +139,7 @@ tokio = { version = "1.53", features = ["full"] }
 tokio-util = "0.7"
 portable-pty = { version = "0.9", path = "vendor/portable-pty" }
 base64 = "0.23"
+age = { version = "0.11", default-features = false, features = ["armor", "cli-common", "plugin"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 bytes = "1.12"
 libc = "0.2"
@@ -353,7 +354,7 @@ zbus = { version = "5.19", default-features = false, features = ["async-io", "bl
 
 [dev-dependencies]
 # Tests need the scripted OS-presence implementation without turning it on in production.
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "a93e1e614399011eaceaa9a4f48fcb318a6fa891", features = ["scripted-presence"] }
+keyferryx-core = { path = "../third_party/keyferryx-core", features = ["scripted-presence"] }
 tempfile = "3.17"
 tokio-test = "0.4"
 tokio = { version = "1.53", features = ["test-util"] }
