@@ -3404,15 +3404,13 @@ mod tests {
 /// back onto the main thread) and announces a genuine rate transition to that window.
 #[cfg(feature = "desktop")]
 fn requery_display_refresh<R: tauri::Runtime>(window: &tauri::Window<R>) {
-    let Some(webview) = window.app_handle().get_webview_window(window.label()) else {
-        return;
-    };
+    let window = window.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let info = crate::ipc::display_refresh::query_window_refresh_rate(&webview);
+        let info = crate::ipc::display_refresh::query_window_refresh_rate(&window);
         if let Some(change) =
-            crate::ipc::display_refresh::global_refresh_hub().observe(webview.label(), info)
+            crate::ipc::display_refresh::global_refresh_hub().observe(window.label(), info)
         {
-            if let Err(error) = webview.emit("rd-display-refresh-changed", change) {
+            if let Err(error) = window.emit("rd-display-refresh-changed", change) {
                 tracing::debug!(%error, "display refresh event failed");
             }
         }

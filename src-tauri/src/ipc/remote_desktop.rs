@@ -2423,9 +2423,12 @@ pub mod commands {
         });
     }
 
+    // These commands take the calling native Window, never WebviewWindow: Tauri refuses to
+    // extract a WebviewWindow once the window hosts a child webview (an embedded browser
+    // tab), and that refusal reached the UI as an unstructured IPC error.
     #[tauri::command]
     pub async fn cmd_rd_connect<R: tauri::Runtime>(
-        window: tauri::WebviewWindow<R>,
+        window: tauri::Window<R>,
         host_id: String,
         options: Option<RdConnectOptions>,
         frames: Channel<Response>,
@@ -2722,7 +2725,7 @@ pub mod commands {
 
     #[tauri::command]
     pub async fn cmd_rd_display_refresh<R: tauri::Runtime>(
-        window: tauri::WebviewWindow<R>,
+        window: tauri::Window<R>,
     ) -> Result<DisplayRefreshInfo, IpcError> {
         crate::ipc::run_blocking(move || Ok(display_refresh::query_window_refresh_rate(&window)))
             .await
@@ -3099,13 +3102,13 @@ pub mod commands {
 
     #[tauri::command]
     pub async fn cmd_rd_surface_attach<R: tauri::Runtime>(
-        window: tauri::WebviewWindow<R>,
+        window: tauri::Window<R>,
         rd_session_id: String,
         bounds: RdLogicalBounds,
     ) -> Result<RdSurfaceAttachResponse, IpcError> {
         let entry = session_or_not_found(&rd_session_id)?;
         // Surface creation dispatches synchronously to the UI thread on macOS.
-        let target = window.as_ref().window();
+        let target = window;
         let created = crate::ipc::run_blocking(move || {
             Ok(RdNativeSurface::new(&target).map(|mut surface| {
                 surface.update_bounds(Some(bounds.into()), true);
@@ -3251,7 +3254,7 @@ pub mod commands {
                 scale_factor: 2.0,
             };
             assert_not_found(
-                cmd_rd_surface_attach(window, MISSING.into(), bounds)
+                cmd_rd_surface_attach(window.as_ref().window(), MISSING.into(), bounds)
                     .await
                     .unwrap_err(),
             );

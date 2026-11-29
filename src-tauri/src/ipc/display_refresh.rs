@@ -152,7 +152,7 @@ fn fallback_info() -> DisplayRefreshInfo {
 /// teardown timeouts return the documented 60 Hz fallback, never block forever.
 #[cfg(feature = "desktop")]
 pub fn query_window_refresh_rate<R: tauri::Runtime>(
-    window: &tauri::WebviewWindow<R>,
+    window: &tauri::Window<R>,
 ) -> DisplayRefreshInfo {
     #[cfg(target_os = "macos")]
     {
@@ -202,7 +202,9 @@ pub fn query_window_refresh_rate<R: tauri::Runtime>(
 fn refresh_windows<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use tauri::{Emitter, Manager};
 
-    for (label, window) in app.webview_windows() {
+    // Every native window, not only webview_windows(): a window hosting child webviews
+    // (embedded browser tabs) is not a WebviewWindow but still shows remote desktop.
+    for (label, window) in app.windows() {
         let info = query_window_refresh_rate(&window);
         if let Some(change) = global_refresh_hub().observe(&label, info) {
             if let Err(error) = window.emit("rd-display-refresh-changed", change) {
@@ -242,7 +244,7 @@ mod platform {
     use objc2_app_kit::{NSApplicationDidChangeScreenParametersNotification, NSWindow};
     use objc2_foundation::{NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol};
 
-    pub fn query<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> DisplayRefreshInfo {
+    pub fn query<R: tauri::Runtime>(window: &tauri::Window<R>) -> DisplayRefreshInfo {
         let Ok(pointer) = window.ns_window() else {
             return fallback_info();
         };
@@ -325,7 +327,7 @@ mod platform {
         CallNextHookEx, SetWindowsHookExW, CWPSTRUCT, WH_CALLWNDPROC, WM_DISPLAYCHANGE,
     };
 
-    pub fn query<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> DisplayRefreshInfo {
+    pub fn query<R: tauri::Runtime>(window: &tauri::Window<R>) -> DisplayRefreshInfo {
         let Ok(hwnd) = window.hwnd() else {
             return fallback_info();
         };
@@ -427,7 +429,7 @@ mod platform {
     use gdk::prelude::*;
     use gtk::prelude::WidgetExt;
 
-    pub fn query<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> DisplayRefreshInfo {
+    pub fn query<R: tauri::Runtime>(window: &tauri::Window<R>) -> DisplayRefreshInfo {
         let Ok(gtk_window) = window.gtk_window() else {
             return fallback_info();
         };
