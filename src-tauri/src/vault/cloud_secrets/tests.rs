@@ -154,7 +154,7 @@ async fn vault_lookup_wins_and_wrong_provider_item_is_ignored() {
 #[test]
 fn legacy_keyring_is_read_only_and_only_used_as_fallback() {
     let keyring = Arc::new(FakeKeyring::with("daytona", "DAYTONA_API_KEY=legacy-value"));
-    let mut reader = LegacyReader::new(keyring.clone());
+    let reader = LegacyReader::new(keyring.clone());
     assert_eq!(reader.secret("DAYTONA_API_KEY").as_deref(), Some("legacy-value"));
     assert_eq!(reader.secret("E2B_API_KEY"), None);
     assert!(keyring.deleted.lock().unwrap().is_empty());

@@ -95,7 +95,7 @@ impl LegacyReader {
 }
 
 impl CloudSecretLookup for LegacyReader {
-    fn secret(&mut self, key: &str) -> Option<String> {
+    fn secret(&self, key: &str) -> Option<String> {
         let provider = provider_for_key(key)?;
         let raw = self.backend.get(provider)?;
         let prefix = format!("{key}=");
@@ -289,7 +289,7 @@ struct VaultReader {
 }
 
 impl CloudSecretLookup for VaultReader {
-    fn secret(&mut self, key: &str) -> Option<String> {
+    fn secret(&self, key: &str) -> Option<String> {
         let handle = VaultStore::open(&self.broker).ok()?;
         handle.with_store(|store| load_key_from_store(store, key)).ok().flatten()
     }

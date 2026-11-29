@@ -59,7 +59,7 @@ pub fn load_var(key: &str) -> Option<String> {
     }
     load_var_from_sources(
         key,
-        &mut crate::vault::cloud_secrets::injected_secret,
+        &crate::vault::cloud_secrets::injected_secret,
         secrets_file_path().as_deref(),
     )
 }
@@ -67,7 +67,7 @@ pub fn load_var(key: &str) -> Option<String> {
 /// Tests the precedence without touching process-global state or the real home directory.
 pub fn load_var_from_sources(
     key: &str,
-    mut vault_lookup: impl FnMut(&str) -> Option<String>,
+    vault_lookup: impl Fn(&str) -> Option<String>,
     legacy_path: Option<&Path>,
 ) -> Option<String> {
     if let Some(value) = vault_lookup(key) {
@@ -420,17 +420,17 @@ not a valid line
         let dir = tempfile::tempdir().unwrap();
         let legacy = dir.path().join("compute-secrets.env");
         std::fs::write(&legacy, "DAYTONA_API_KEY=from-legacy\n").unwrap();
-        let mut calls = Vec::new();
+        let calls = std::cell::RefCell::new(Vec::new());
         let value = load_var_from_sources(
             "DAYTONA_API_KEY",
             |key| {
-                calls.push(key.to_owned());
+                calls.borrow_mut().push(key.to_owned());
                 None
             },
             Some(&legacy),
         );
         assert_eq!(value.as_deref(), Some("from-legacy"));
-        assert_eq!(calls, vec!["DAYTONA_API_KEY".to_owned()]);
+        assert_eq!(calls.into_inner(), vec!["DAYTONA_API_KEY".to_owned()]);
     }
 
     #[test]
