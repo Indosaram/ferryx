@@ -41,6 +41,12 @@ impl Hub {
         // A checkpoint import staged `hub.sqlite.incoming`: swap it in before the pool exists.
         let pool =
             crate::checkpoint_import::open_with_staged_swap(&path, Utc::now().timestamp()).await?;
+        // T7: recompute the last two UTC days of supervisor measurements before anything is
+        // served, so the health surfaces have a row on a fresh install and a restart after
+        // midnight closes yesterday. Best-effort by design; see `supervisor::measurements`.
+        for day in crate::supervisor::measurements::rollup_days(Utc::now()) {
+            crate::supervisor::measurements::rollup_on_start(&pool, &day).await;
+        }
         crate::lanes::actions::migrate_legacy_file_only_lanes(&pool).await?;
         let stopper = crate::lanes::settle_stop::AgentControlStopper(Arc::clone(&control));
         crate::lanes::settle_driver::resume_recorded_close_intents(&pool, Some(&stopper)).await?;

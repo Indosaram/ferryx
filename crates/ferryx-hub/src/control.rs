@@ -536,6 +536,10 @@ pub async fn status_report_with(
         .map(|mode| mode.as_str())
         .unwrap_or("actionable");
     let status_hint = live.lease.as_ref().and_then(LiveLease::status_hint);
+    // The last seven UTC days of supervisor measurements: a compact table for a person and the
+    // daily rows for anything that reads this reply. A rollup failure leaves the block null and
+    // never changes `healthy`.
+    let measurements = crate::supervisor::measurements::health_summary(pool).await.ok();
     let setup = crate::supervisor::setup::setup_status(pool, engine.clone()).await.ok();
     if let Some(setup) = setup.as_ref().filter(|setup| setup.engine_enabled && !standby) {
         if setup.next_action == crate::supervisor::setup::NextAction::FixEngine {
@@ -592,6 +596,7 @@ pub async fn status_report_with(
             .map(|(source, status, updated_at)| json!({"source": source, "status": status, "updated_at": updated_at}))
             .collect::<Vec<_>>(),
         "supervisor_lease": live.lease,
+        "supervisor_measurements": measurements,
         "status_hint": status_hint,
     })
 }
@@ -950,6 +955,17 @@ mod tests {
         assert_eq!(stopped["cron"]["jobs"], 2);
         assert_eq!(stopped["cron"]["enabled"], 1);
         assert_eq!(stopped["problems"][0], "hub tasks are not running");
+        // The measurement block is part of every status reply: seven days, oldest first, and
+        // the table a person reads names the wake percentile column.
+        let days = stopped["supervisor_measurements"]["days"]
+            .as_array()
+            .expect("measurement days");
+        assert_eq!(days.len(), 7);
+        let table = stopped["supervisor_measurements"]["table"]
+            .as_str()
+            .expect("measurement table");
+        assert!(table.starts_with("day "), "{table}");
+        assert!(table.contains("wake p50/p95"), "{table}");
 
         clear_stopped(&pool).await.unwrap();
         let mut live = LiveHub {

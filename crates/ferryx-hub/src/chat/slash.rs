@@ -727,9 +727,10 @@ async fn cron(env: &SlashEnv<'_>, action: &str) -> Result<SlashReply> {
         return Ok(SlashReply::public("Usage: `/omo-cron [list]`"));
     }
     let lines = crate::schedule::health_lines(env.pool).await?;
+    // `health_lines` also carries the supervisor measurement table; only job lines are jobs.
+    let jobs = lines.iter().filter(|line| line.starts_with("• ")).count();
     Ok(SlashReply::public(format!(
-        "⏰ *Active OMO Cron Jobs* ({} total):\n{}",
-        lines.len(),
+        "⏰ *Active OMO Cron Jobs* ({jobs} total):\n{}",
         lines.join("\n")
     )))
 }

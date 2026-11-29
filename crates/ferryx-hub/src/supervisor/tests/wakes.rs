@@ -388,6 +388,13 @@ async fn reports_batch_on_the_oldest_and_an_owner_pause_skips_the_window() {
     let handler = Recorder::plain();
     let judge = CountingJudge::new(0.9);
     let scheduler = WakeScheduler::new(pool.clone(), handler.clone()).with_judge(judge.clone());
+    // T7: the pending wake was created 30 s before this tick, so the delivered turn's wake
+    // latency is that 30 s. `due_at` stays NULL (an immediate wake).
+    sqlx::query("UPDATE supervisor_pending_wakes SET created_at = ?, due_at = NULL")
+        .bind((epoch() - secs(30)).to_rfc3339())
+        .execute(pool)
+        .await
+        .unwrap();
 
     let setup = scheduler.tick(epoch()).await.unwrap();
     assert_eq!(
@@ -398,6 +405,13 @@ async fn reports_batch_on_the_oldest_and_an_owner_pause_skips_the_window() {
     assert!(handler.last().has(WakeCause::TurnSettled));
     assert!(handler.last().urgent);
     assert_eq!(judge.calls(), 0, "a settle is never judged");
+    // T7: one sample per delivered turn, on the day the wake started waiting.
+    let samples: Vec<(String, i64)> =
+        sqlx::query_as("SELECT day, latency_ms FROM supervisor_wake_latencies")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(samples, vec![("2026-10-27".to_owned(), 30_000)], "{samples:?}");
 
     let t0 = epoch() + secs(100);
     for (offset, event_id) in [(0, "rep-0"), (1, "rep-1"), (2, "rep-2"), (3, "rep-3")] {

@@ -1,0 +1,157 @@
+# Supervisor measurements
+
+Every number the supervisor health surfaces report, how each one is computed, and the baselines
+measured on 2026-11-27 and 2026-11-29. Plan: `.omo/plans/supervisor-cataly-gaps-20261129.md`
+(track T7). Background benchmark: `.omo/research/cataly-supervisor-benchmark-2026-11-27.md`.
+
+The point of this record is the Cataly rule we did not follow: a feature that is not measured is
+not known to be running. `supervisor_goals` stayed at 0 for a month while `judge_calls` reached
+17,343, and nothing on any surface said so.
+
+## Where the numbers live
+
+Migration `0070_supervisor_measurements.sql` adds two tables.
+
+| table | content |
+| --- | --- |
+| `supervisor_daily_measurements` | one row per UTC day (`day` is the primary key), every metric below |
+| `supervisor_wake_latencies` | raw wake-latency samples (`day`, `latency_ms`, `created_at`) for the daily percentiles |
+
+`crates/ferryx-hub/src/supervisor/measurements.rs` owns both tables.
+
+- A day is a UTC calendar date, `YYYY-MM-DD`. The caller passes it; nothing infers it from a
+  local clock.
+- `rollup_day(pool, day)` recomputes the whole day from the durable source tables and upserts the
+  one row keyed by `day`. It is a recomputation, not an increment, so a late-arriving row, a
+  restart, or a second process repeating the day changes the same row instead of counting
+  anything twice.
+- `rollup_days(now)` returns the two days one pass recomputes: the day that just ended and today,
+  so a write that landed just before midnight is readable after it and today's row follows a
+  running hub.
+- `serve(pool)` rolls up on boot and then once an hour. The interval only bounds how stale the
+  table is, never what it counts.
+- `rollup_on_start` is called from `hub::Hub::open`, so a fresh install and a restart both have a
+  row before anything is served. A rollup failure is logged and never keeps the hub from starting:
+  measurements are observability, not admission state.
+
+## Metrics
+
+Each row names the metric as it appears in `supervisor_daily_measurements` and in the health JSON,
+its source table, and the exact definition applied by `rollup_day`.
+
+| metric | source | definition |
+| --- | --- | --- |
+| `model_calls_total` | `supervisor_model_calls` | calls whose `created_at` is in `[day T00:00:00+00:00, next day T00:00:00+00:00)` |
+| `model_calls_ok` | `supervisor_model_calls` | of those, `outcome = 'ok'` |
+| `model_calls_failed` | `supervisor_model_calls` | of those, `outcome <> 'ok'` |
+| `model_calls_by_cause_json` | `supervisor_model_calls` | failed calls grouped by the typed `outcome` code (`MHC_PROTOCOL`, `MHC_PROVIDER`, `MHC_QUOTA`, `MHC_ENGINE_EXITED`, `MHC_TIMEOUT`, ...), keys sorted |
+| `judge_calls_total` | `judge_calls` | judge calls created that day |
+| `judge_calls_capped` | `judge_calls` | of those, `used_fallback = 1`: the judge could not decide (cap, timeout, failure) and the caller used the conservative answer |
+| `owner_messages_total` | `owner_answer_obligations` | owner messages admitted that day, each of which carries a reply obligation |
+| `owner_messages_answered_60s` | `owner_answer_obligations` | of those, answered within 60,000 ms of `admitted_at` (`julianday` difference, so the stored offset does not matter) |
+| `goals_admitted` | `supervisor_goals` | goals created that day |
+| `lanes_opened` | `lanes` | lanes created that day |
+| `lanes_closed` | `lanes` | lanes whose status is `verified_done` or `closed` and whose `updated_at` is that day |
+| `lanes_rejected` | `lanes` | lanes whose status is `not_done` or `failed` and whose `updated_at` is that day |
+| `reminders_sent` | `owner_answer_obligations` | owner messages whose last SLA reminder (`last_reminded_at`) falls on that day |
+| `holds_confirmed` | `lane_events` | distinct lanes with a `held_lane_active` notice that day; counting lanes, not notices, keeps a retried notice from inflating the day |
+| `engine_exits` | `supervisor_model_calls` | calls that failed with `outcome = 'MHC_ENGINE_EXITED'` that day |
+| `wake_latency_p50_ms` | `supervisor_wake_latencies` | median of that day's samples |
+| `wake_latency_p95_ms` | `supervisor_wake_latencies` | 95th percentile of that day's samples |
+
+Two definitions deserve the caveat.
+
+- `reminders_sent` counts owner-message SLA reminders. The lane quiet-lane reminders
+  (`lanes::oversight`, 10 and 20 quiet minutes) are a per-run counter
+  (`lane_oversight.reminders_sent`) with no timestamp, so they cannot be attributed to a day and
+  are not in this row.
+- `engine_exits` is the durable proxy: an engine exit that happened while a call was in flight.
+  A launch that died before producing any call is visible in supervisor setup health, not here.
+
+### Wake latency
+
+A delivered wake turn's latency is the time from the moment the earliest wake it consumed started
+waiting to the moment the turn settled.
+
+- Start of a wake: its `due_at` when the wake was deferred, its `created_at` when it was due at
+  once (`supervisor_pending_wakes`). The turn's start is the earliest such instant among the wakes
+  it consumed, so a batch that coalesced a slow event and a fast one reports the slow one.
+- End: the turn's settle time (`supervisor_wake_turns.settled_at`).
+- `supervisor/wakes.rs::settle_wakes` reads the start before the settle transaction and calls
+  `measurements::record_wake_latency` after that transaction commits. A measurement never holds up
+  a settle, and a failed insert is logged, not retried.
+- Percentiles are nearest rank: the sample at `ceil(p/100 * n)` of the day's sorted samples, 1-based
+  and clamped to the sample set. An empty day has no percentile and prints `-`.
+
+## Surfaces
+
+Every surface reads the same `health_summary`: a compact table for a person plus the daily rows
+for anything that parses them.
+
+- `ferryx-cli hub health` / the control `status` reply: the `supervisor_measurements` object
+  (`table`, `days`). A rollup failure leaves it `null`; it never changes `healthy`.
+- `GET /api/health`: the same object as `supervisor_measurements`, so the desktop and the phone
+  show the numbers the CLI shows.
+- `/omo-cron list` (`schedule::health_lines`): the seven-day table under one header line after the
+  cron jobs. Only lines starting with `•` are counted as jobs.
+
+The table (shape only; the row below carries the 2026-11-29 model-call numbers, every `-` is a
+measure that was never recorded for that day):
+
+```
+day         model  fail%  judge  cap%  goal  open  shut  rej  rem  hold  exit wake p50/p95
+-               -      -      -     -     -     -     -    -    -     -     -           -
+2026-11-29    171   100%      -     -     0     -     -    -    -     -     -           -
+```
+
+`fail%` and `cap%` are integer percentages rounded half-up; a zero denominator prints `-`.
+
+## Baselines
+
+Both baselines were read from the production hub database (`~/.ferryx/hub/hub.sqlite`,
+read-only) and daemon logs. They predate migration 0070, so they are recorded here as the
+reference point; the rolled-up rows for those days can only contain what the durable tables held
+then (`owner_answer_obligations` arrived with 0062, wake samples were never recorded, and a
+source table that did not exist yet counts as 0).
+
+### 2026-11-27 (first benchmark reading, 04:33 UTC)
+
+| measure | value |
+| --- | --- |
+| `supervisor_goals` / `supervisor_requests` / `supervisor_channel_bindings` | 0 / 0 / 0 |
+| `lanes` | 61, all cron repair lanes; no owner coding work delegated |
+| `supervisor_model_calls` | 10,597 total, 1,903 ok (**18%**), 8,694 failed (**82%**) |
+| model-call failure causes | `MHC_PROTOCOL` 5,169, `MHC_PROVIDER` 3,200+, `MHC_QUOTA`, `MHC_ENGINE_EXITED`, `MHC_TIMEOUT` |
+| `owner_ingest` share | 10,059 calls (95%), 83.1% failed, 243M input tokens |
+| `judge_calls` | 17,343 total, **45% capped** (`capped:unclassified` 5,844, `capped:none` 2,001) |
+| `owner_reply_failed` | 49 |
+| supervisor engine exits | 26 in three days |
+| `turn_failure_notices` | `ack_timeout` 23 |
+| `supervisor_actions` | 2,738 finished / 2 resumed / 1 answered |
+
+Reading: the loop that would use lanes never ran (0 goals, 0 requests), 82% of model calls failed,
+and nearly half of the judge calls could not decide. Nothing on the health surface said any of
+this.
+
+### 2026-11-29 (pre-install and handover)
+
+| measure | value |
+| --- | --- |
+| installed build before handover | 2026.1127.2 |
+| `supervisor_goals` / `supervisor_requests` / `supervisor_channel_bindings` | 0 / 0 / 0 |
+| `lanes` | 61 |
+| `supervisor_model_calls` on 2026-11-29 | 171 total, **0 ok** |
+| handover | 2026-11-29 12:54Z, 2026.1127.2 -> 2026.1129.1, commit `dcf53e8ee` |
+| sessions after handover | 13 / 13 intact (lossless) |
+
+Reading: two days after the first benchmark the goal and request path was still empty, and every
+model call made that day failed. The handover itself lost nothing (13 of 13 sessions kept), so the
+failures were not a session-recovery problem.
+
+## What is not measured yet
+
+- Lane quiet-reminder counts per day (per-run counter, no timestamp; see above).
+- Supervisor engine launches that die before their first model call.
+- Owner messages on adapters that do not create an `owner_answer_obligations` row.
+- Anything the memory-import path spends: it is counted only through `model_calls_*`, which is
+  why the 2026-11-27 `owner_ingest` share had to be computed by hand.
