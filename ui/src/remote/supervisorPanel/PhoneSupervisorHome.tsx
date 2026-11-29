@@ -429,7 +429,6 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                   {onStartSession ? (
                     <button
                       type="button"
-                      data-testid="phone-panel-start-session"
                       aria-label="Start a session"
                       onClick={onStartSession}
                       className="grid size-11 place-items-center rounded-full text-chat-link"

@@ -185,7 +185,7 @@ describe("RemoteApp phone home", () => {
     const home = await screen.findByTestId("mobile-home");
     expect(home).toHaveAttribute("data-home", "panel");
     expect(screen.queryByTestId("mobile-top-bar")).toBeNull();
-    expect(screen.getByTestId("mobile-home-tabbar")).toBeInTheDocument();
+    expect(screen.getByTestId("phone-home-nav")).toBeInTheDocument();
     expect(screen.queryByTestId("inbox-home")).toBeNull();
     expect(screen.queryByTestId("supervisor-lane-card")).toBeNull();
     expect(screen.queryByTestId("supervisor-home")).toBeNull();
@@ -214,11 +214,11 @@ describe("RemoteApp phone home", () => {
 
   it("switches to the Worktrees tab and back to Supervisor via the bottom tab bar", async () => {
     render(<RemoteApp />);
-    const wtTab = await screen.findByTestId("mobile-home-tab-worktrees");
+    const wtTab = await screen.findByTestId("phone-panel-start-session");
     act(() => fireEvent.click(wtTab));
     const start = await screen.findByTestId("mobile-home");
     expect(start).toHaveAttribute("data-destination", "worktrees");
-    act(() => fireEvent.click(screen.getByTestId("mobile-home-tab-supervisor")));
+    act(() => fireEvent.click(screen.getByTestId("phone-home-nav-supervisor")));
     expect(await screen.findByTestId("phone-supervisor-home")).toBeInTheDocument();
     act(() => fireEvent.click(screen.getByTestId("account-open")));
     expect(await screen.findByTestId("account-delete-open")).toBeInTheDocument();

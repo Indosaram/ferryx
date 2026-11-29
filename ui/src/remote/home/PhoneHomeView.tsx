@@ -37,13 +37,13 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, onRe
         )}
       </div>
       <nav
-        data-testid="mobile-home-tabbar"
+        data-testid="phone-home-nav"
         aria-label="Primary tabs"
         className="flex shrink-0 items-center justify-around border-t border-chat-border bg-chat-header pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1.5"
       >
         <button
           type="button"
-          data-testid="mobile-home-tab-supervisor"
+          data-testid="phone-home-nav-supervisor"
           aria-current={destination === "supervisor" ? "page" : undefined}
           onClick={() => onSelectTab("supervisor")}
           className={cn(
@@ -55,7 +55,7 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, onRe
           <span>Supervisor</span>
           {badgeCount > 0 ? (
             <span
-              data-testid="mobile-home-tab-supervisor-badge"
+              data-testid="phone-home-nav-supervisor-badge"
               className="absolute left-[calc(50%+6px)] top-0 grid h-[18px] min-w-[18px] place-items-center rounded-full bg-chat-danger px-1 text-[11px] font-semibold tabular-nums text-white"
             >
               {badgeCount}
@@ -64,7 +64,7 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, onRe
         </button>
         <button
           type="button"
-          data-testid="mobile-home-tab-worktrees"
+          data-testid="phone-panel-start-session"
           aria-current={destination === "worktrees" ? "page" : undefined}
           onClick={() => onSelectTab("worktrees")}
           className={cn(

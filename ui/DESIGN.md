@@ -508,9 +508,9 @@ Applies to the remote web client below 768px when signed in to an account
 
 ### Test ids
 
-`mobile-home` (`data-home`: `panel` or `panel-start`), `mobile-home-tabbar`,
-`mobile-home-tab-supervisor`, `mobile-home-tab-worktrees`, `phone-supervisor-home`,
-`phone-supervisor-subview`, `phone-panel-start-session`, `mobile-home-resume`,
+`mobile-home` (`data-home`: `panel` or `panel-start`), `phone-home-nav`,
+`phone-home-nav-supervisor`, `phone-panel-start-session`, `phone-supervisor-home`,
+`phone-supervisor-subview`, `mobile-home-resume`,
 `remote-worktrees-inline`, `account-open`, `account-delete-open`, `account-delete-email`,
 `account-delete-confirm`, `account-delete-error` (`data-code`), `supervisor-session-strip`
 (`data-state`), `supervisor-take-over`, `supervisor-resume`, `mobile-session-back`.

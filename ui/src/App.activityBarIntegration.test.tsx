@@ -358,7 +358,9 @@ describe("Activity Bar shell integration", () => {
 
     // Supervisor -> Worktrees -> Browser -> Remote Desktop -> Worktrees.
     act(() => { railTab("Supervisor").click(); });
-    expect(screen.getByTestId("workspace-surface")).toBeVisible();
+    expect(screen.getByTestId("desktop-supervisor-workspace")).toBeVisible();
+    expect(screen.getByTestId("workspace-surface")).toBeInTheDocument();
+    expect(screen.getByTestId("workspace-surface")).not.toBeVisible();
 
     act(() => { railTab("Worktrees").click(); });
     expect(screen.getByTestId("workspace-surface")).toBeVisible();

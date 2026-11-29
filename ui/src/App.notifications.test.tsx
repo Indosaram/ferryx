@@ -226,6 +226,7 @@ vi.mock("./lib/tauri", () => ({
   onNotificationActivated: native.onNotificationActivated,
   takeNotificationActivations: native.takeNotificationActivations,
   getSupervisorPanel: panel.load,
+  getSupervisorPrs: vi.fn(async () => ({ prs: [], outage: null, refreshedAtMs: 0 })),
   onSupervisorPanelEvent: panel.subscribe,
 }));
 
@@ -1115,11 +1116,11 @@ describe("App notification coordinator wiring", () => {
       expect(view.queryByTestId("mock-sidebar")).toBeNull();
 
       key("KeyI", true);
-      expect(view.getByTestId("mock-sidebar")).toBeInTheDocument();
+      expect(view.getByTestId("desktop-supervisor-workspace")).toBeInTheDocument();
 
       // Already open: the shortcut leaves it open.
       key("KeyI", true);
-      expect(view.getByTestId("mock-sidebar")).toBeInTheDocument();
+      expect(view.getByTestId("desktop-supervisor-workspace")).toBeInTheDocument();
     });
 
     const collapse = () => act(() => {
@@ -1129,7 +1130,7 @@ describe("App notification coordinator wiring", () => {
       }));
     });
 
-    it("counts the panel's decisions on the Activity Bar and reopens the drawer from it", async () => {
+    it("counts the panel's decisions on the Activity Bar and opens the Supervisor workspace from it", async () => {
       panel.load.mockResolvedValue(panelSnapshotFixture);
       const view = render(<App />);
       await act(async () => { await Promise.all(panel.load.mock.results.map((result) => result.value)); });
@@ -1140,7 +1141,7 @@ describe("App notification coordinator wiring", () => {
 
       fireEvent.click(view.getByRole("tab", { name: "Supervisor" }));
 
-      expect(view.getByTestId("mock-sidebar")).toBeInTheDocument();
+      expect(view.getByTestId("desktop-supervisor-workspace")).toBeInTheDocument();
     });
 
     it("follows panel decision events and ignores agent completions, which are not decisions", async () => {

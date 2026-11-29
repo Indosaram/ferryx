@@ -194,9 +194,9 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
       worktrees: <div data-testid="worktrees-slot" />,
     };
     render(<PhoneHomeView {...view} />);
-    expect(screen.getByTestId("mobile-home-tabbar")).toBeInTheDocument();
-    expect(screen.getByTestId("mobile-home-tab-supervisor-badge")).toHaveTextContent("2");
-    fireEvent.click(screen.getByTestId("mobile-home-tab-worktrees"));
+    expect(screen.getByTestId("phone-home-nav")).toBeInTheDocument();
+    expect(screen.getByTestId("phone-home-nav-supervisor-badge")).toHaveTextContent("2");
+    fireEvent.click(screen.getByTestId("phone-panel-start-session"));
     expect(onSelectTab).toHaveBeenCalledWith("worktrees");
   });
 });
