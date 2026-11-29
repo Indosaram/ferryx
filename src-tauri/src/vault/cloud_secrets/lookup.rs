@@ -10,14 +10,14 @@ use super::provider_for_key;
 
 /// Read-only lookup used by cloud-host key loading.
 pub trait CloudSecretLookup: Send + Sync {
-    fn secret(&self, key: &str) -> Option<String>;
+    fn secret(&mut self, key: &str) -> Option<String>;
 }
 
 impl<F> CloudSecretLookup for F
 where
-    F: Fn(&str) -> Option<String> + Send + Sync,
+    F: FnMut(&str) -> Option<String> + Send + Sync,
 {
-    fn secret(&self, key: &str) -> Option<String> {
+    fn secret(&mut self, key: &str) -> Option<String> {
         self(key)
     }
 }
@@ -49,7 +49,7 @@ pub fn install(lookup: Arc<dyn CloudSecretLookup>) {
 }
 
 /// Resolves one allowed key from the installed lookup, then the provided fallback.
-pub fn resolve(key: &str, fallback: &dyn CloudSecretLookup) -> Option<String> {
+pub fn resolve(key: &str, fallback: &mut dyn CloudSecretLookup) -> Option<String> {
     if provider_for_key(key).is_none() {
         return None;
     }
@@ -57,7 +57,7 @@ pub fn resolve(key: &str, fallback: &dyn CloudSecretLookup) -> Option<String> {
         .read()
         .expect("cloud lookup hook poisoned")
         .as_ref()
-        .and_then(|lookup| lookup.secret(key))
+        .and_then(|lookup| lookup.write().expect("cloud lookup hook poisoned").secret(key))
     {
         return Some(value);
     }
@@ -78,10 +78,10 @@ mod tests {
         let first = Arc::new(|key: &str| Some(format!("first:{key}")));
         install(Arc::clone(&first) as Arc<dyn CloudSecretLookup>);
         let guard = scoped(Arc::new(|_: &str| Some("second".to_owned())));
-        assert_eq!(resolve("DAYTONA_API_KEY", &|_: &str| None).as_deref(), Some("second"));
+        assert_eq!(resolve("DAYTONA_API_KEY", &mut |_: &str| None).as_deref(), Some("second"));
         drop(guard);
         assert_eq!(
-            resolve("DAYTONA_API_KEY", &|_: &str| None).as_deref(),
+            resolve("DAYTONA_API_KEY", &mut |_: &str| None).as_deref(),
             Some("first:DAYTONA_API_KEY")
         );
         install(Arc::new(|_: &str| None));
@@ -90,7 +90,7 @@ mod tests {
     #[test]
     fn rejected_keys_never_reach_a_lookup() {
         let mut calls = 0;
-        let result = resolve("SECRET_VALUE", &|key: &str| {
+        let result = resolve("SECRET_VALUE", &mut |key: &str| {
             let _ = key;
             calls += 1;
             Some("leak".to_owned())

@@ -59,7 +59,7 @@ pub fn load_var(key: &str) -> Option<String> {
     }
     load_var_from_sources(
         key,
-        &crate::vault::cloud_secrets::injected_secret,
+        &mut crate::vault::cloud_secrets::injected_secret,
         secrets_file_path().as_deref(),
     )
 }
@@ -67,7 +67,7 @@ pub fn load_var(key: &str) -> Option<String> {
 /// Tests the precedence without touching process-global state or the real home directory.
 pub fn load_var_from_sources(
     key: &str,
-    vault_lookup: impl Fn(&str) -> Option<String>,
+    mut vault_lookup: impl FnMut(&str) -> Option<String>,
     legacy_path: Option<&Path>,
 ) -> Option<String> {
     if let Some(value) = vault_lookup(key) {
