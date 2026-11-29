@@ -52,5 +52,4 @@ impl Store<'_> {
         self.recipients = recipients.to_vec();
         Ok(())
     }
-
 }

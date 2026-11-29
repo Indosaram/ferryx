@@ -621,7 +621,7 @@ mod tests {
     use std::num::NonZeroU64;
 
     use keyferryx_core::audit::{Audit, WriterLock};
-    use keyferryx_core::identity::{load_for_broker, DeviceId, FileStore, Identity};
+    use keyferryx_core::identity::{load_for_broker, DeviceId, Identity, MemoryStore};
     use keyferryx_core::presence::{PresenceMethod, ScriptedPresence};
     use keyferryx_core::store::{Item, ItemId, ItemKind, SecretString};
     use tempfile::TempDir;
@@ -643,9 +643,7 @@ mod tests {
             .tempdir()
             .unwrap();
         let device = DeviceId::new();
-        // The file store is available on Linux CI hosts without a Secret Service and never
-        // touches a developer's OS keystore. On macOS it is still available as a fallback.
-        let store = FileStore::new(&root.path().join("identity")).unwrap();
+        let store = MemoryStore::default();
         let identity = load_for_broker(&store, device).unwrap();
         let recipient = identity.recipient().to_string();
         let public = identity.verifying_key().to_bytes();
