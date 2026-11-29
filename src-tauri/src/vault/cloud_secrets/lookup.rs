@@ -90,13 +90,13 @@ mod tests {
     #[test]
     fn rejected_keys_never_reach_a_lookup() {
         let mut calls = 0;
-        let calls = std::cell::Cell::new(0);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
         let result = resolve("SECRET_VALUE", &|key: &str| {
             let _ = key;
-            calls.set(calls.get() + 1);
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Some("leak".to_owned())
         });
         assert_eq!(result, None);
-        assert_eq!(calls.get(), 0);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }
