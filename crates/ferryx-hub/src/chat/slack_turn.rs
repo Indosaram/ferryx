@@ -2352,8 +2352,8 @@ mod tests {
         use crate::report_gate::Decision;
         let pool = crate::storage::memory().await.unwrap();
         let progress = "원인 분석을 계속 진행하고 있고, 정리되는 대로 다시 공유드리려고 합니다. 로그와 배포 기록을 차례로 살펴보는 중이며 관련 설정도 함께 비교하고 있습니다.";
-        // An interim message carrying the answer is judged on its content and delivered.
-        let (decision, id) = gated(&pool, "result", "배포는 서명 인증서 만료로 실패했습니다.", false).await;
+        // An interim message carrying a failure/action is delivered immediately.
+        let (decision, id) = gated(&pool, "action", "배포는 서명 인증서 만료로 실패했습니다.", false).await;
         assert_eq!(decision, Decision::Sent);
         // Admitted but not yet posted: the owner has received nothing, so the final reply is sent.
         assert_eq!(gated(&pool, "internal", progress, true).await.0, Decision::Sent);

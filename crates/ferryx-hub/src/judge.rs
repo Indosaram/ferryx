@@ -2037,7 +2037,7 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
     fn counting_judge(pool: &SqlitePool, ran: &Path) -> Judge {
         Judge::bare()
             .with_pool(pool.clone())
-            .with_bin(script(&format!("echo hold >> {}", ran.display())))
+            .with_bin(script(&format!("echo 1 >> {}; echo hold", ran.display())))
             .with_notice_owner("owner")
             .with_caps(1000, 1000)
     }

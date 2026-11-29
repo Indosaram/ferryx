@@ -1475,7 +1475,7 @@ mod tests {
         // Given a fix report one agent session delivered in a thread of the owner's DM.
         let pool = crate::storage::memory().await.unwrap();
         let thread = slack_session("D1", Some("1.0"));
-        let mut fixed = turn_report("fix", "turn:a", "'삼국지: 패업' 발행이 막히던 원인을 찾아 코드를 고쳤습니다.", false);
+        let mut fixed = turn_report("fix", "turn:a", "'삼국지: 패업' 발행이 막히던 원인을 찾아 코드를 고쳤습니다. 배포를 승인해 주세요.", false);
         consolidate_turn_report(&pool, &thread, &mut fixed).await.unwrap();
         let id = queue(&pool, &thread, &fixed, false).await.unwrap().1.unwrap();
         crate::chat::reply::mark_delivered(&pool, id).await.unwrap();
@@ -1483,7 +1483,7 @@ mod tests {
         // When another agent session sends the same report with different punctuation and
         // spacing at the top of the same DM.
         let top = slack_session("D1", None);
-        let mut again = turn_report("again", "turn:b", "  '삼국지: 패업' 발행이 막히던 원인을 찾아, 코드를 고쳤습니다!  ", false);
+        let mut again = turn_report("again", "turn:b", "  '삼국지: 패업' 발행이 막히던 원인을 찾아, 코드를 고쳤습니다! 배포를 승인해 주세요.  ", false);
         consolidate_turn_report(&pool, &top, &mut again).await.unwrap();
 
         // Then the same body identity names the delivered report and the gate drops the repeat.

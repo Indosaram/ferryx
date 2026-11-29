@@ -540,13 +540,16 @@ const POLARITY_WORDS: &[&str] = &[
     // English function words and stop/send verbs.
     "the", "and", "for", "not", "never", "always", "please", "only", "when", "with", "from",
     "this", "that", "them", "they", "you", "your", "send", "tell", "check", "report", "notify",
-    "keep", "stop", "make", "add", "let", "remove", "directly",
+    "keep", "stop", "make", "add", "let", "remove", "directly", "alert", "alerts", "message",
+    "messages", "notification", "notifications", "to", "in", "on", "of", "at", "by", "is", "be",
+    "it", "do", "no", "me", "my", "we", "or", "as", "an",
     // Korean function words, polarity and send/report verbs (raw and particle-stripped forms).
     "보내", "보내지", "보내세요", "보낸", "보내라", "마", "마시", "마세요", "마라", "주세",
     "주세요", "주시", "주시면", "부탁", "하지", "하세요", "합니다", "했", "했어", "올리", "올려",
     "올리거나", "켜", "켜지", "둠", "아니", "아니고", "말고", "말라", "않", "안", "못", "그",
     "저", "것", "수", "때", "좀", "더", "다시", "지금", "항상", "절대", "이런", "저런", "위",
-    "아래", "및", "등", "없음", "없", "잘", "잘못",
+    "아래", "및", "등", "없음", "없", "잘", "잘못", "알림", "알림을", "알림은", "알림이",
+    "보고", "보고를", "보고는", "리포트", "메시지", "메시지를",
 ];
 
 /// One keyword's subject form: lowercased, with a Korean particle stripped when a subject is
@@ -576,11 +579,7 @@ fn keywords(text: &str) -> BTreeSet<String> {
                 return None;
             }
             let count = word.chars().count();
-            let long_enough = if word.chars().any(|ch| ch.is_ascii()) {
-                count >= 3
-            } else {
-                count >= 2
-            };
+            let long_enough = count >= 2;
             long_enough.then_some(word)
         })
         .collect()
