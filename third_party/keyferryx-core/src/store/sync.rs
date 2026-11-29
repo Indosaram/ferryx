@@ -3,9 +3,9 @@
 //! Sync peers exchange only opaque age ciphertext. This module reads and writes the exact
 //! blob bytes the store owns; no private key or plaintext is exposed.
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 
-use crate::store::{types::ItemId, Store, StoreError};
+use crate::store::{Store, StoreError, types::ItemId};
 
 /// Wire record carrying an item id, version and encrypted blob.
 #[derive(Clone, Debug, Eq, PartialEq)]
