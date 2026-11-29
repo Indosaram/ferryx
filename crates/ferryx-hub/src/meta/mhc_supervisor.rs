@@ -1047,7 +1047,7 @@ impl TurnCollector {
                 }).unwrap_or_default();
                 if crate::spend_guard::refuse_model_switch(model).is_err() {
                     return Step::Refuse(SupervisorFault::provider(&format!(
-                        "the engine switched to {model} outside the configured fallback chain; the turn was discarded"
+                        "the engine fell back to {model} outside the configured fallback chain; the turn was discarded"
                     )));
                 }
                 Step::More

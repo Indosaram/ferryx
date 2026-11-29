@@ -2966,8 +2966,8 @@ async fn a_pinned_model_mismatch_aborts_the_turn() {
     sqlx::query("INSERT INTO lane_goal(lane_key, updated_at) VALUES(?, ?)")
         .bind(lane).bind(now).execute(&pool).await.unwrap();
     sqlx::query(
-        "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal, created_at, updated_at) \
-         VALUES(?, ?, ?, ?, 'owner:u1', ?, ?)",
+        "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal, run_state, created_at, updated_at) \
+         VALUES(?, ?, ?, ?, 'owner:u1', 'running', ?, ?)",
     )
     .bind(goal).bind(supervisor_id).bind(project_id).bind(lane).bind(now).bind(now)
     .execute(&pool).await.unwrap();

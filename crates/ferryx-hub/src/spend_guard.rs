@@ -163,7 +163,7 @@ pub fn classify(value: &serde_json::Value) -> Option<Refusal> {
 fn classify_text(text: &str) -> Option<Refusal> {
     let lower = text.to_ascii_lowercase();
     const KINDS: [(Refusal, &[&str]); 6] = [
-        (Refusal::QuotaReset, &["reset quota", "quota reset", "reset usage limit", "increase quota"]),
+        (Refusal::QuotaReset, &["reset quota", "quota reset", "reset your quota", "reset usage limit", "increase quota"]),
         (Refusal::CreditPurchase, &["buy credit", "credit purchase", "purchase credit", "add credit", "top up", "top-up"]),
         (Refusal::OverageEnable, &["enable overage", "overage billing", "pay as you go", "allow overage", "enable billing"]),
         (Refusal::AccountSwitch, &["switch account", "change account", "choose account", "sign in with another account"]),
