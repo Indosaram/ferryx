@@ -238,6 +238,7 @@ pub fn reject_device_join(
                 lease_id: None,
                 purpose_kind: Some(pending.join.device_id),
                 approver: None,
+                denial_reason: None,
             },
         )
         .map_err(|_| DeviceSyncError::Audit)
@@ -276,6 +277,7 @@ pub fn approve_device_join(
                     lease_id: None,
                     purpose_kind: Some(join_id.to_owned()),
                     approver: None,
+                    denial_reason: None,
                 },
             )
             .map_err(|_| DeviceSyncError::Audit)?;
@@ -339,6 +341,7 @@ pub fn approve_device_join(
                 lease_id: None,
                 purpose_kind: None,
                 approver: Some(method_name(method).to_owned()),
+                denial_reason: None,
             },
         )
         .map_err(|_| DeviceSyncError::Audit)?;
@@ -594,6 +597,7 @@ pub fn remove_device(
                 lease_id: None,
                 purpose_kind: Some(device_id.to_owned()),
                 approver: Some(method_name(method).to_owned()),
+                denial_reason: None,
             },
         )
         .map_err(|_| DeviceSyncError::Audit)?;
