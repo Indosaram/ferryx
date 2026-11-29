@@ -180,13 +180,12 @@ afterEach(() => {
 });
 
 describe("RemoteApp phone home", () => {
-  it("opens on the Supervisor panel with no tab bar, Inbox or lanes list", async () => {
+  it("opens on the Supervisor tab with the bottom Supervisor | Worktrees tab bar and no retired Inbox", async () => {
     render(<RemoteApp />);
     const home = await screen.findByTestId("mobile-home");
     expect(home).toHaveAttribute("data-home", "panel");
     expect(screen.queryByTestId("mobile-top-bar")).toBeNull();
-    // Nothing from the retired home is reachable.
-    expect(screen.queryByTestId("mobile-home-tabs")).toBeNull();
+    expect(screen.getByTestId("mobile-home-tabbar")).toBeInTheDocument();
     expect(screen.queryByTestId("inbox-home")).toBeNull();
     expect(screen.queryByTestId("supervisor-lane-card")).toBeNull();
     expect(screen.queryByTestId("supervisor-home")).toBeNull();
@@ -213,13 +212,13 @@ describe("RemoteApp phone home", () => {
     await waitFor(() => expect(supervisorCalls).toContain("POST /api/v1/supervisor/start"));
   });
 
-  it("opens the Worktrees screen from + and returns to the panel", async () => {
+  it("switches to the Worktrees tab and back to Supervisor via the bottom tab bar", async () => {
     render(<RemoteApp />);
-    const plus = await screen.findByTestId("phone-panel-start-session");
-    act(() => fireEvent.click(plus));
+    const wtTab = await screen.findByTestId("mobile-home-tab-worktrees");
+    act(() => fireEvent.click(wtTab));
     const start = await screen.findByTestId("mobile-home");
     expect(start).toHaveAttribute("data-destination", "worktrees");
-    act(() => fireEvent.click(screen.getByTestId("phone-panel-start-back")));
+    act(() => fireEvent.click(screen.getByTestId("mobile-home-tab-supervisor")));
     expect(await screen.findByTestId("phone-supervisor-home")).toBeInTheDocument();
     act(() => fireEvent.click(screen.getByTestId("account-open")));
     expect(await screen.findByTestId("account-delete-open")).toBeInTheDocument();

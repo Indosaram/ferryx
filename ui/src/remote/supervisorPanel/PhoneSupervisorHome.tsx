@@ -1,29 +1,35 @@
-// The phone home: the supervisor panel at full width, composed from the same PanelSurface the
-// desktop sidebar uses (with `touch`: 44px targets, rem text). Status line, decisions
-// (recommended option first), what the supervisor is handling (with Stop), the sessions, today's
-// log (Unverified / Why / Undo), the rules line and a composer pinned above the safe area.
-// A decision header or a row opens that session's terminal screen. There is no tab bar: the
-// panel is the only home surface. "+" opens the Worktrees screen to start a session.
-// Pull-to-refresh and the edge-swipe back (owned by the Session screen) work as before.
-import { ChevronRight, Plus } from "lucide-react";
-import { useRef, useState, type ReactNode } from "react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Ellipsis,
+  History,
+  Layers,
+  Pause,
+  Play,
+  Plus,
+  Shield,
+} from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
-import { Composer } from "../../components/supervisorPanel/Composer";
-import { toComposerResult } from "../../components/supervisorPanel/composerResult";
-import { PanelSurface } from "../../components/supervisorPanel/PanelSurface";
+import { SupervisorCallButton } from "../../components/supervisor/SupervisorCallButton";
+import { LiveDecision } from "../../components/supervisorPanel/LiveDecision";
+import { localTimeLabel } from "../../components/supervisorPanel/PanelSurface";
+import { PrSection } from "../../components/supervisorPanel/PrSection";
+import { SetupCard } from "../../components/supervisorPanel/SetupCard";
+import { StatusGlyph } from "../../components/supervisorPanel/StatusGlyph";
+import { activeRuleCount, SupervisorRulesList } from "../../components/supervisorPanel/SupervisorRulesList";
 import { cn } from "../../lib/cn";
-import type { PanelActions } from "../../lib/supervisorPanel/actions";
+import type { PanelActionResult, PanelActions } from "../../lib/supervisorPanel/actions";
+import { buildAllSessionsList, type SessionFilter } from "../../lib/supervisorPanel/allSessions";
+import type { PrLane } from "../../lib/supervisorPanel/contract";
+import { buildPanelView } from "../../lib/supervisorPanel/model";
+import { buildPrLaneView } from "../../lib/supervisorPanel/prLane";
 import type { TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
-import type { MentionOption } from "../../components/supervisorPanel/types";
-import { PhoneHomeHeader } from "../home/PhoneHomeHeader";
+import type { UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
+import type { VoiceCallPort } from "../../lib/voiceCall";
 import { PullToRefreshIndicator } from "../home/PullToRefreshIndicator";
 import { pullContentProps, usePullToRefresh } from "../home/usePullToRefresh";
 import type { PanelState } from "./usePhonePanel";
-import type { PrLane } from "../../lib/supervisorPanel/contract";
-import { SupervisorCallButton } from "../../components/supervisor/SupervisorCallButton";
-import { useVoiceConversation } from "../../lib/useVoiceConversation";
-import type { VoiceCallPort } from "../../lib/voiceCall";
-import type { UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
 
 export type PhoneSupervisorHomeProps = {
   readonly state: PanelState;
@@ -31,22 +37,12 @@ export type PhoneSupervisorHomeProps = {
   readonly actions: PanelActions;
   readonly transcript?: TranscriptSource;
   readonly onRefresh: () => Promise<unknown> | void;
-  /** "+": go where a session is started. Absent: no button. */
   readonly onStartSession?: () => void;
-  /** The computer the setup card names. */
   readonly computerLabel?: string;
-  /** The Account entry. */
   readonly headerAction?: ReactNode;
-  /** The session already open on this phone; tapping it returns to the Session screen. */
   readonly resume?: { readonly title: string; readonly subtitle: string; readonly onOpen: () => void } | null;
-  /** Supervisor lease cards (standby computers, lease warnings), shown above the panel. */
   readonly lease?: ReactNode;
-  /** The hub's pull-request lane, when the phone read one. */
   readonly prLane?: PrLane | null;
-  /**
-   * The supervisor voice call: how this phone reaches the host's speech commands, and the host
-   * connection the call turns a transcript into. Absent: this build offers no call entry.
-   */
   readonly voice?: {
     readonly port: VoiceCallPort;
     readonly view: UnifiedSupervisorView;
@@ -55,100 +51,603 @@ export type PhoneSupervisorHomeProps = {
   } | null;
 };
 
+type PhoneSupervisorSubview = "home" | "sessions" | "activity" | "rules";
+
 const ROW_BUTTON =
-  "flex min-h-11 w-full min-w-0 items-center gap-2 rounded-lg px-3 py-2 text-left transition-colors hover:bg-chat-row-hover active:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+  "flex min-h-[54px] w-full min-w-0 items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-chat-row-hover active:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
 export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   const { state, now, actions, headerAction, resume, onStartSession } = props;
-  const voiceConversation = useVoiceConversation({
-    port: props.voice?.port ?? null,
-    send: (text) => actions.converse(text, []).then((result) => (result.ok && result.reply ? result.reply.text : "")),
-  });
   const scrollRef = useRef<HTMLDivElement>(null);
   const pull = usePullToRefresh(scrollRef, props.onRefresh);
   const pullContent = pullContentProps(pull);
-  const [seed, setSeed] = useState<{ text: string; nonce: number } | null>(null);
+
+  const [subview, setSubview] = useState<PhoneSupervisorSubview>("home");
+  const [decisionIdx, setDecisionIdx] = useState(0);
+  const [sessionFilter, setSessionFilter] = useState<SessionFilter>("all");
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [pausing, setPausing] = useState(false);
+  const [setupPending, setSetupPending] = useState(false);
+  const [setupError, setSetupError] = useState<string | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+
   const snapshot = state.kind === "ready" ? state.snapshot : null;
-  const mentions: MentionOption[] = (snapshot?.sessions ?? []).map((session) => ({
-    sessionRef: session.sessionRef,
-    title: session.title,
-    computer: session.hostLabel,
-  }));
-  const trailing = (
-    <div className="flex items-center gap-1">
-      {onStartSession ? (
-        <button
-          type="button"
-          data-testid="phone-panel-start-session"
-          aria-label="Start a session"
-          onClick={onStartSession}
-          className="grid size-11 place-items-center rounded-lg text-chat-foreground transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        >
-          <Plus aria-hidden="true" className="size-5" />
-        </button>
-      ) : null}
-      {headerAction}
-    </div>
+  const view = useMemo(() => (snapshot ? buildPanelView(snapshot, { nowMs: now }) : null), [snapshot, now]);
+  const allSessions = useMemo(
+    () => (snapshot && view ? buildAllSessionsList(snapshot, view, now) : []),
+    [snapshot, view, now],
   );
+  const prView = useMemo(
+    () => (props.prLane ? buildPrLaneView(props.prLane, []) : null),
+    [props.prLane],
+  );
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onClose = (event: Event) => {
+      if (event instanceof KeyboardEvent ? event.key === "Escape" : !menuRef.current?.contains(event.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onClose);
+    document.addEventListener("keydown", onClose);
+    return () => {
+      document.removeEventListener("pointerdown", onClose);
+      document.removeEventListener("keydown", onClose);
+    };
+  }, [menuOpen]);
+
+  const decisionCount = view?.decisions.length ?? 0;
+  const clampedDecisionIdx = decisionCount > 0 ? Math.min(decisionIdx, decisionCount - 1) : 0;
+  const activeDecision = view && decisionCount > 0 ? view.decisions[clampedDecisionIdx] : null;
+
+  const report = async (call: Promise<PanelActionResult>) => {
+    const result = await call;
+    setActionError(result.ok ? null : result.message);
+  };
+
+  const togglePause = async () => {
+    if (!view || pausing) return;
+    setPausing(true);
+    setMenuOpen(false);
+    await report(actions.setPaused(!view.paused));
+    setPausing(false);
+  };
+
+  const turnOn = async () => {
+    if (setupPending) return;
+    setSetupPending(true);
+    setSetupError(null);
+    const result = await actions.turnOn();
+    setSetupPending(false);
+    if (!result.ok) setSetupError(result.message);
+  };
+
+  const waitingSessions = allSessions.filter((s) => s.bucket === "waiting");
+  const runningSessions = allSessions.filter((s) => s.bucket === "running");
+  const finishedSessions = allSessions.filter((s) => s.bucket === "finished");
+  const rulesOnCount = snapshot ? activeRuleCount(snapshot.rules) : 0;
+
+  const subtitle = (() => {
+    if (!view) return "";
+    if (view.paused) return `Paused · watching ${allSessions.length} sessions`;
+    const needsTotal = view.decisions.length + view.waitingCount;
+    if (needsTotal > 0) {
+      const noun = needsTotal === 1 ? "question" : "questions";
+      return `${needsTotal} ${noun} for you · watching ${allSessions.length}`;
+    }
+    return `Watching ${allSessions.length} ${allSessions.length === 1 ? "session" : "sessions"}`;
+  })();
+
+  const callConverse = (text: string) =>
+    actions.converse(text, []).then((result) => (result.ok && result.reply ? result.reply.text : ""));
+
+  const renderSessionRow = (item: (typeof allSessions)[number]) => (
+    <button
+      key={item.sessionRef}
+      type="button"
+      data-testid="session-row"
+      data-state={item.glyph}
+      onClick={() => actions.openSession(item.sessionRef)}
+      className={ROW_BUTTON}
+    >
+      <StatusGlyph state={item.glyph} />
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-[16px] leading-snug text-chat-foreground">{item.title}</span>
+        <span className="block truncate text-[13.5px] leading-snug text-chat-foreground-secondary">{item.detail}</span>
+      </span>
+      {item.statusLabel ? (
+        <span
+          className={cn(
+            "shrink-0 text-[13.5px] font-medium",
+            item.retrying ? "text-status-working" : "text-status-warning",
+          )}
+        >
+          {item.statusLabel}
+        </span>
+      ) : null}
+      <ChevronRight aria-hidden className="size-4 shrink-0 text-chat-foreground-tertiary" />
+    </button>
+  );
+
   return (
-    <div data-testid="mobile-home" data-home="panel" className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen pt-[env(safe-area-inset-top)] px-safe">
-      <PhoneHomeHeader title="Ferryx" trailing={trailing} />
-      <main data-testid="phone-supervisor-home" className="flex min-h-0 min-w-0 flex-1 flex-col">
+    <div
+      data-testid="phone-supervisor-home"
+      data-subview={subview}
+      className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen"
+    >
+      <main className="flex min-h-0 min-w-0 flex-1 flex-col">
         <div ref={scrollRef} className="relative flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-y-contain scrollbar-sleek">
           <PullToRefreshIndicator {...pull} />
-          <div className={cn("flex w-full flex-col gap-5 px-4 pb-6", pullContent.className)} style={pullContent.style}>
-            {props.lease}
-            {props.voice ? (
-              <div data-testid="phone-supervisor-call" className="flex min-h-11 items-center gap-2 px-1">
-                <span className="text-sm font-medium text-chat-foreground-secondary">Talk to the supervisor</span>
-                <SupervisorCallButton
-                  view={props.voice.view}
-                  client={props.voice.client}
-                  projectId={props.voice.projectId}
-                  port={() => props.voice!.port}
+          <div className={cn("flex w-full flex-col gap-5 px-4 pb-6 pt-1", pullContent.className)} style={pullContent.style}>
+            {subview === "home" ? (
+              <>
+                <header className="flex flex-col gap-1">
+                  <div className="flex h-[52px] items-center justify-end gap-1">
+                    {snapshot && !snapshot.setupRequired ? (
+                      <SupervisorCallButton
+                        variant="mobile"
+                        view={props.voice?.view ?? null}
+                        client={props.voice?.client ?? null}
+                        projectId={props.voice?.projectId ?? null}
+                        port={props.voice ? () => props.voice!.port : null}
+                        onConverse={callConverse}
+                      />
+                    ) : null}
+                    {snapshot && !snapshot.setupRequired ? (
+                      <div ref={menuRef} className="relative">
+                        <button
+                          type="button"
+                          aria-label="More supervisor actions"
+                          aria-haspopup="menu"
+                          aria-expanded={menuOpen}
+                          data-testid="phone-supervisor-more"
+                          onClick={() => setMenuOpen((open) => !open)}
+                          className="grid size-11 place-items-center rounded-full text-chat-link transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                        >
+                          <span className="grid size-[34px] place-items-center rounded-full bg-chat-surface-raised">
+                            <Ellipsis aria-hidden className="size-4" />
+                          </span>
+                        </button>
+                        {menuOpen ? (
+                          <div
+                            role="menu"
+                            className="absolute right-0 top-full z-30 mt-1 min-w-[210px] overflow-hidden rounded-[13px] border border-chat-border bg-popover p-1 shadow-elevation-4"
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              disabled={pausing}
+                              onClick={() => void togglePause()}
+                              className="flex min-h-11 w-full items-center justify-between rounded-lg px-3 text-left text-sm text-foreground hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                            >
+                              <span>{view?.paused ? "Resume supervisor" : "Pause supervisor"}</span>
+                              {view?.paused ? <Play aria-hidden className="size-4" /> : <Pause aria-hidden className="size-4" />}
+                            </button>
+                            {onStartSession ? (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => {
+                                  setMenuOpen(false);
+                                  onStartSession();
+                                }}
+                                className="flex min-h-11 w-full items-center justify-between rounded-lg px-3 text-left text-sm text-foreground hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                              >
+                                <span>New session</span>
+                                <Plus aria-hidden className="size-4" />
+                              </button>
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+                    {headerAction}
+                  </div>
+                  <div className="px-1" data-testid="supervisor-status-line">
+                    <h1 className="text-[32px] font-bold leading-[38px] tracking-[-0.01em] text-chat-foreground">
+                      Supervisor
+                    </h1>
+                    {subtitle ? (
+                      <p className="mt-1 text-[15px] text-chat-foreground-secondary">{subtitle}</p>
+                    ) : null}
+                  </div>
+                </header>
+
+                {props.lease}
+
+                {actionError ? (
+                  <p role="alert" data-testid="supervisor-panel-error" className="px-1 text-sm text-status-warning">
+                    {actionError}
+                  </p>
+                ) : null}
+
+                {state.kind === "loading" ? (
+                  <p data-testid="phone-panel-loading" className="px-1 text-sm text-chat-foreground-secondary">
+                    Checking your computers…
+                  </p>
+                ) : snapshot && view ? (
+                  view.setupRequired ? (
+                    <SetupCard
+                      touch
+                      computer={props.computerLabel ?? "this computer"}
+                      onTurnOn={() => void turnOn()}
+                      pending={setupPending}
+                      error={setupError}
+                    />
+                  ) : (
+                    <>
+                      {view.paused ? (
+                        <div className="flex items-center gap-3 rounded-[14px] bg-chat-surface-raised px-4 py-3">
+                          <Pause aria-hidden className="size-5 shrink-0 text-chat-foreground-secondary" />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-[16px] font-semibold text-chat-foreground">Supervisor is paused</p>
+                            <p className="text-sm text-chat-foreground-secondary">
+                              Nothing is answered or retried until you resume.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={pausing}
+                            onClick={() => void togglePause()}
+                            className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-[10px] bg-primary/15 px-3.5 text-sm font-semibold text-chat-link disabled:opacity-50"
+                          >
+                            Resume
+                          </button>
+                        </div>
+                      ) : null}
+
+                      {activeDecision ? (
+                        <section aria-label="Needs you" className="flex flex-col gap-3">
+                          <LiveDecision
+                            key={activeDecision.sessionRef}
+                            decision={activeDecision}
+                            actions={actions}
+                            touch
+                          />
+                          {decisionCount > 1 ? (
+                            <div className="flex items-center justify-between px-1" data-testid="decision-pager">
+                              <button
+                                type="button"
+                                aria-label="Previous question"
+                                disabled={clampedDecisionIdx === 0}
+                                onClick={() => setDecisionIdx((i) => Math.max(0, i - 1))}
+                                className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg text-sm font-medium text-chat-link disabled:opacity-40"
+                              >
+                                <ChevronLeft aria-hidden className="size-4" />
+                                Prev
+                              </button>
+                              <div className="flex items-center gap-1.5" aria-label={`Question ${clampedDecisionIdx + 1} of ${decisionCount}`}>
+                                {view.decisions.map((item, idx) => (
+                                  <span
+                                    key={item.sessionRef}
+                                    className={cn(
+                                      "size-1.5 rounded-full",
+                                      idx === clampedDecisionIdx ? "bg-chat-foreground" : "bg-chat-foreground-tertiary/50",
+                                    )}
+                                  />
+                                ))}
+                              </div>
+                              <button
+                                type="button"
+                                aria-label="Next question"
+                                disabled={clampedDecisionIdx >= decisionCount - 1}
+                                onClick={() => setDecisionIdx((i) => Math.min(decisionCount - 1, i + 1))}
+                                className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg text-sm font-medium text-chat-link disabled:opacity-40"
+                              >
+                                Next
+                                <ChevronRight aria-hidden className="size-4" />
+                              </button>
+                            </div>
+                          ) : null}
+                        </section>
+                      ) : view.waitingCount > 0 ? (
+                        <section aria-label="Needs you" className="divide-y divide-chat-border overflow-hidden rounded-[14px] bg-chat-surface-raised">
+                          {waitingSessions.map(renderSessionRow)}
+                        </section>
+                      ) : (
+                        <div className="flex flex-col items-center gap-1.5 rounded-[16px] bg-chat-surface-raised px-5 py-7 text-center">
+                          <StatusGlyph state="done" className="size-6" />
+                          <p className="text-[17px] font-semibold text-chat-foreground">Nothing needs you</p>
+                          <p className="text-sm text-chat-foreground-secondary">Questions will show up here.</p>
+                        </div>
+                      )}
+
+                      <nav
+                        aria-label="Supervisor sections"
+                        className="divide-y divide-chat-border overflow-hidden rounded-[14px] bg-chat-surface-raised"
+                      >
+                        <button
+                          type="button"
+                          data-testid="phone-supervisor-open-sessions"
+                          onClick={() => setSubview("sessions")}
+                          className={ROW_BUTTON}
+                        >
+                          <Layers aria-hidden className="size-4 shrink-0 text-chat-foreground-secondary" />
+                          <span className="min-w-0 flex-1 text-[16px] text-chat-foreground">All sessions</span>
+                          <span className="text-[16px] tabular-nums text-chat-foreground-secondary">
+                            {allSessions.length}
+                          </span>
+                          <ChevronRight aria-hidden className="size-4 shrink-0 text-chat-foreground-tertiary" />
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="phone-supervisor-open-activity"
+                          onClick={() => setSubview("activity")}
+                          className={ROW_BUTTON}
+                        >
+                          <History aria-hidden className="size-4 shrink-0 text-chat-foreground-secondary" />
+                          <span className="min-w-0 flex-1 text-[16px] text-chat-foreground">Done automatically</span>
+                          <span className="text-[16px] tabular-nums text-chat-foreground-secondary">
+                            {view.log.total + view.handling.length}
+                          </span>
+                          <ChevronRight aria-hidden className="size-4 shrink-0 text-chat-foreground-tertiary" />
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="phone-supervisor-open-rules"
+                          onClick={() => setSubview("rules")}
+                          className={ROW_BUTTON}
+                        >
+                          <Shield aria-hidden className="size-4 shrink-0 text-chat-foreground-secondary" />
+                          <span className="min-w-0 flex-1 text-[16px] text-chat-foreground">Rules</span>
+                          <span className="text-[16px] tabular-nums text-chat-foreground-secondary">
+                            {rulesOnCount} on
+                          </span>
+                          <ChevronRight aria-hidden className="size-4 shrink-0 text-chat-foreground-tertiary" />
+                        </button>
+                      </nav>
+
+                      {prView ? <PrSection view={prView} actions={actions} touch /> : null}
+                    </>
+                  )
+                ) : (
+                  <p
+                    data-testid="phone-panel-error"
+                    role="alert"
+                    className="rounded-xl bg-chat-surface px-4 py-3 text-sm text-chat-foreground-secondary"
+                  >
+                    {state.kind === "error"
+                      ? state.message
+                      : "The supervisor is not available on this computer yet."}{" "}
+                    Pull down to try again.
+                  </p>
+                )}
+              </>
+            ) : subview === "sessions" ? (
+              <div data-testid="phone-supervisor-subview" className="flex flex-col gap-4">
+                <div className="flex h-[52px] items-center justify-between">
+                  <button
+                    type="button"
+                    onClick={() => setSubview("home")}
+                    className="inline-flex min-h-11 items-center gap-0.5 text-[17px] text-chat-link focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  >
+                    <ChevronLeft aria-hidden className="size-5" />
+                    Supervisor
+                  </button>
+                  {onStartSession ? (
+                    <button
+                      type="button"
+                      data-testid="phone-panel-start-session"
+                      aria-label="Start a session"
+                      onClick={onStartSession}
+                      className="grid size-11 place-items-center rounded-full text-chat-link"
+                    >
+                      <span className="grid size-[34px] place-items-center rounded-full bg-chat-surface-raised">
+                        <Plus aria-hidden className="size-5" />
+                      </span>
+                    </button>
+                  ) : null}
+                </div>
+                <h1 className="px-1 text-[32px] font-bold leading-[38px] text-chat-foreground">All sessions</h1>
+                <div
+                  role="tablist"
+                  aria-label="Filter sessions"
+                  className="grid grid-cols-3 rounded-[10px] bg-chat-surface p-0.5"
+                >
+                  {(
+                    [
+                      ["all", `All · ${allSessions.length}`],
+                      ["waiting", `Waiting · ${waitingSessions.length}`],
+                      ["running", `Running · ${runningSessions.length}`],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      role="tab"
+                      aria-selected={sessionFilter === key}
+                      onClick={() => setSessionFilter(key)}
+                      className={cn(
+                        "min-h-11 rounded-[8px] text-xs font-semibold transition-colors",
+                        sessionFilter === key
+                          ? "bg-chat-surface-raised text-chat-foreground"
+                          : "text-chat-foreground-secondary",
+                      )}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {(sessionFilter === "all" || sessionFilter === "waiting") && waitingSessions.length > 0 ? (
+                  <section aria-label="Waiting for you" className="flex flex-col gap-1.5">
+                    <h2 className="flex items-center justify-between px-3.5 text-xs uppercase text-chat-foreground-secondary">
+                      <span>Waiting for you</span>
+                      <span className="tabular-nums">{waitingSessions.length}</span>
+                    </h2>
+                    <div className="divide-y divide-chat-border overflow-hidden rounded-[14px] bg-chat-surface-raised">
+                      {waitingSessions.map(renderSessionRow)}
+                    </div>
+                  </section>
+                ) : null}
+
+                {(sessionFilter === "all" || sessionFilter === "running") && runningSessions.length > 0 ? (
+                  <section aria-label="Running" className="flex flex-col gap-1.5">
+                    <h2 className="flex items-center justify-between px-3.5 text-xs uppercase text-chat-foreground-secondary">
+                      <span>Running</span>
+                      <span className="tabular-nums">{runningSessions.length}</span>
+                    </h2>
+                    <div className="divide-y divide-chat-border overflow-hidden rounded-[14px] bg-chat-surface-raised">
+                      {runningSessions.map(renderSessionRow)}
+                    </div>
+                  </section>
+                ) : null}
+
+                {sessionFilter === "all" && finishedSessions.length > 0 ? (
+                  <section aria-label="Finished" className="flex flex-col gap-1.5">
+                    <h2 className="flex items-center justify-between px-3.5 text-xs uppercase text-chat-foreground-secondary">
+                      <span>Finished</span>
+                      <span className="tabular-nums">{finishedSessions.length}</span>
+                    </h2>
+                    <div className="divide-y divide-chat-border overflow-hidden rounded-[14px] bg-chat-surface-raised">
+                      {finishedSessions.map(renderSessionRow)}
+                    </div>
+                  </section>
+                ) : null}
+              </div>
+            ) : subview === "activity" && view ? (
+              <div data-testid="phone-supervisor-subview" className="flex flex-col gap-4">
+                <div className="flex h-[52px] items-center">
+                  <button
+                    type="button"
+                    onClick={() => setSubview("home")}
+                    className="inline-flex min-h-11 items-center gap-0.5 text-[17px] text-chat-link focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  >
+                    <ChevronLeft aria-hidden className="size-5" />
+                    Supervisor
+                  </button>
+                </div>
+                <h1 className="px-1 text-[32px] font-bold leading-[38px] text-chat-foreground">Done automatically</h1>
+                {actionError ? (
+                  <p role="alert" data-testid="supervisor-panel-error" className="px-1 text-sm text-status-warning">
+                    {actionError}
+                  </p>
+                ) : null}
+                {view.handling.length > 0 ? (
+                  <section aria-label="In progress" className="flex flex-col gap-1.5">
+                    <h2 className="px-3.5 text-xs uppercase text-chat-foreground-secondary">In progress</h2>
+                    <div className="divide-y divide-chat-border overflow-hidden rounded-[14px] bg-chat-surface-raised">
+                      {view.handling.map((entry) => {
+                        const ref = entry.sessionRef;
+                        const session = ref ? snapshot?.sessions.find((s) => s.sessionRef === ref) : undefined;
+                        return (
+                          <div key={entry.id} data-testid="handling-row" className="flex items-center gap-3 px-4 py-3">
+                            <StatusGlyph state="working" />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (ref) actions.openSession(ref);
+                              }}
+                              className="min-h-11 min-w-0 flex-1 text-left"
+                            >
+                              <span className="block truncate text-[16px] text-chat-foreground">
+                                {session?.title ?? entry.summary}
+                              </span>
+                              <span className="block text-[13.5px] text-chat-foreground-secondary">{entry.summary}</span>
+                            </button>
+                            {ref ? (
+                              <button
+                                type="button"
+                                aria-label={`Stop ${session?.title ?? entry.summary}`}
+                                onClick={() => void report(actions.stop(ref))}
+                                className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-full bg-status-warning-container px-3.5 text-sm font-semibold text-status-warning-on"
+                              >
+                                Stop
+                              </button>
+                            ) : null}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                ) : null}
+                <section aria-label="Earlier today" className="flex flex-col gap-1.5">
+                  <h2 className="px-3.5 text-xs uppercase text-chat-foreground-secondary">Earlier today</h2>
+                  {view.log.all.length === 0 ? (
+                    <p className="rounded-[14px] bg-chat-surface-raised px-4 py-4 text-sm text-chat-foreground-secondary">
+                      Nothing handled automatically today.
+                    </p>
+                  ) : (
+                    <ul className="divide-y divide-chat-border overflow-hidden rounded-[14px] bg-chat-surface-raised">
+                      {view.log.all.map((entry) => (
+                        <li
+                          key={entry.id}
+                          data-testid="action-log-line"
+                          className="flex items-start gap-3 px-4 py-3"
+                        >
+                          <StatusGlyph state="done" className="mt-1" />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-[15.5px] leading-snug text-chat-foreground">
+                              {entry.summary}
+                              {entry.unverified ? (
+                                <span className="ml-1.5 rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
+                                  Unverified
+                                </span>
+                              ) : null}
+                            </p>
+                            <p className="mt-0.5 text-xs text-chat-foreground-secondary">
+                              {localTimeLabel(entry.createdAtMs)} · {entry.basis}
+                            </p>
+                          </div>
+                          {entry.undoable ? (
+                            <button
+                              type="button"
+                              aria-label={`Undo: ${entry.summary}`}
+                              onClick={() => void report(actions.undo(entry.id))}
+                              className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-full bg-primary/15 px-3.5 text-sm font-semibold text-chat-link"
+                            >
+                              Undo
+                            </button>
+                          ) : null}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+              </div>
+            ) : subview === "rules" && snapshot ? (
+              <div data-testid="phone-supervisor-subview" className="flex flex-col gap-4">
+                <div className="flex h-[52px] items-center">
+                  <button
+                    type="button"
+                    onClick={() => setSubview("home")}
+                    className="inline-flex min-h-11 items-center gap-0.5 text-[17px] text-chat-link focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  >
+                    <ChevronLeft aria-hidden className="size-5" />
+                    Supervisor
+                  </button>
+                </div>
+                <h1 className="px-1 text-[32px] font-bold leading-[38px] text-chat-foreground">Rules</h1>
+                <SupervisorRulesList
+                  touch
+                  rules={snapshot.rules}
+                  onChangeRule={(instruction) => actions.converse(instruction, [])}
                 />
               </div>
             ) : null}
-            {state.kind === "loading" ? (
-              <p data-testid="phone-panel-loading" className="px-1 text-sm text-chat-foreground-secondary">
-                Checking your computers…
-              </p>
-            ) : snapshot ? (
-              <PanelSurface
-                snapshot={snapshot}
-                actions={actions}
-                touch
-                nowMs={now}
-                computerLabel={props.computerLabel}
-                hideComposer
-                transcript={props.transcript}
-                prLane={props.prLane ?? null}
-                onComposerText={(text) => setSeed((current) => ({ text, nonce: (current?.nonce ?? 0) + 1 }))}
-              />
-            ) : (
-              <p data-testid="phone-panel-error" role="alert" className="rounded-xl bg-chat-surface px-4 py-3 text-sm text-chat-foreground-secondary">
-                {state.kind === "error" ? state.message : "The supervisor is not available on this computer yet."} Pull down to try again.
-              </p>
-            )}
           </div>
         </div>
       </main>
       {resume ? (
         <aside aria-label="Open session" className="shrink-0 border-t border-chat-border bg-chat-header">
-          <button type="button" data-testid="mobile-home-resume" onClick={resume.onOpen} className={cn(ROW_BUTTON, "rounded-none px-4")}>
+          <button
+            type="button"
+            data-testid="mobile-home-resume"
+            onClick={resume.onOpen}
+            className={cn(ROW_BUTTON, "min-h-11 rounded-none px-4")}
+          >
             <span className="min-w-0 flex-1 truncate text-sm">
               <span className="text-chat-foreground-secondary">Back to </span>
               <span className="font-medium text-chat-foreground">{resume.title}</span>
             </span>
-            <span className="min-w-0 max-w-[40%] truncate text-xs text-chat-foreground-secondary">{resume.subtitle}</span>
-            <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-chat-foreground-secondary" />
+            <span className="min-w-0 max-w-[40%] truncate text-xs text-chat-foreground-secondary">
+              {resume.subtitle}
+            </span>
+            <ChevronRight aria-hidden className="size-4 shrink-0 text-chat-foreground-secondary" />
           </button>
         </aside>
-      ) : null}
-      {snapshot && !snapshot.setupRequired ? (
-        <div data-testid="phone-panel-composer" className="shrink-0 border-t border-chat-border bg-chat-header px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
-          <Composer touch sessions={mentions} seed={seed} voiceConversation={voiceConversation} onSend={async (text, refs) => toComposerResult(await actions.converse(text, refs))} />
-        </div>
       ) : null}
     </div>
   );

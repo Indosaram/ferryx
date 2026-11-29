@@ -1,41 +1,81 @@
-// The phone home container. The Supervisor panel is the home screen: no tab bar, no Inbox, no
-// lanes list. "+" on the panel opens the Worktrees list (where a session is started) as a screen
-// of its own with a way back; RemoteApp supplies that body because it owns the selection callbacks.
-import { ChevronLeft } from "lucide-react";
+import { Bot, FolderGit2 } from "lucide-react";
 import type { ReactNode } from "react";
 
+import { cn } from "../../lib/cn";
+import { buildPanelView } from "../../lib/supervisorPanel/model";
 import { PhoneSupervisorHome, type PhoneSupervisorHomeProps } from "../supervisorPanel/PhoneSupervisorHome";
 import type { PhoneDestination } from "./usePhoneNavigation";
 import { PullToRefreshContext } from "./usePullToRefresh";
 
 export type PhoneHomeViewProps = {
-  /** The autonomy panel, always: with no hub it renders the setup card, never a fallback home. */
   readonly panel: PhoneSupervisorHomeProps;
   readonly destination: PhoneDestination;
   readonly onSelectTab: (destination: PhoneDestination) => void;
   readonly worktrees: ReactNode;
-  /**
-   * Pull-to-refresh for the Worktrees screen; the spinner holds until the promise settles.
-   * Absent: the list does not pull. The Worktrees body reads it through `PullToRefreshContext`.
-   */
   readonly onRefresh?: (destination: PhoneDestination) => Promise<unknown> | void;
 };
 
 export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, onRefresh }: PhoneHomeViewProps) {
-  if (destination !== "worktrees") return <PhoneSupervisorHome {...panel} />;
   const refresh = onRefresh ? () => onRefresh(destination) : undefined;
+  const badgeCount =
+    panel.state.kind === "ready" && !panel.state.snapshot.setupRequired
+      ? buildPanelView(panel.state.snapshot, { nowMs: panel.now }).decisions.length
+      : 0;
+
   return (
-    <div data-testid="mobile-home" data-destination="worktrees" data-home="panel-start" className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen pt-[env(safe-area-inset-top)] px-safe">
-      <button
-        type="button"
-        data-testid="phone-panel-start-back"
-        onClick={() => onSelectTab("supervisor")}
-        className="flex min-h-11 shrink-0 items-center gap-1 px-3 text-sm text-chat-foreground transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+    <div
+      data-testid="mobile-home"
+      data-destination={destination}
+      data-home={destination === "worktrees" ? "panel-start" : "panel"}
+      className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen pt-[env(safe-area-inset-top)] px-safe"
+    >
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {destination === "worktrees" ? (
+          <PullToRefreshContext.Provider value={refresh}>{worktrees}</PullToRefreshContext.Provider>
+        ) : (
+          <PhoneSupervisorHome {...panel} />
+        )}
+      </div>
+      <nav
+        data-testid="mobile-home-tabbar"
+        aria-label="Primary tabs"
+        className="flex shrink-0 items-center justify-around border-t border-chat-border bg-chat-header pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1.5"
       >
-        <ChevronLeft aria-hidden="true" className="size-4" />
-        Back to the supervisor
-      </button>
-      <PullToRefreshContext.Provider value={refresh}>{worktrees}</PullToRefreshContext.Provider>
+        <button
+          type="button"
+          data-testid="mobile-home-tab-supervisor"
+          aria-current={destination === "supervisor" ? "page" : undefined}
+          onClick={() => onSelectTab("supervisor")}
+          className={cn(
+            "relative flex min-h-11 min-w-[96px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            destination === "supervisor" ? "text-chat-link" : "text-chat-foreground-tertiary",
+          )}
+        >
+          <Bot aria-hidden className="size-6" />
+          <span>Supervisor</span>
+          {badgeCount > 0 ? (
+            <span
+              data-testid="mobile-home-tab-supervisor-badge"
+              className="absolute left-[calc(50%+6px)] top-0 grid h-[18px] min-w-[18px] place-items-center rounded-full bg-chat-danger px-1 text-[11px] font-semibold tabular-nums text-white"
+            >
+              {badgeCount}
+            </span>
+          ) : null}
+        </button>
+        <button
+          type="button"
+          data-testid="mobile-home-tab-worktrees"
+          aria-current={destination === "worktrees" ? "page" : undefined}
+          onClick={() => onSelectTab("worktrees")}
+          className={cn(
+            "flex min-h-11 min-w-[96px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            destination === "worktrees" ? "text-chat-link" : "text-chat-foreground-tertiary",
+          )}
+        >
+          <FolderGit2 aria-hidden className="size-6" />
+          <span>Worktrees</span>
+        </button>
+      </nav>
     </div>
   );
 }

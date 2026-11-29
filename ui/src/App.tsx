@@ -14,6 +14,7 @@ import { AddProjectDialog, AddWorktreeDialog, RemoveProjectDialog, type Worktree
 import { ExternalWorktreeImportDialog } from "./components/ExternalWorktreeImportDialog";
 import { useExternalWorktreePrompt } from "./state/useExternalWorktreePrompt";
 import { Sidebar } from "./components/Sidebar";
+import { SupervisorPanelHost } from "./components/supervisorPanel/SupervisorPanelHost";
 import { ShortcutHints } from "./components/ShortcutHints";
 import { TerminalSplitView } from "./components/TerminalSplitView";
 import { LocalChatPane } from "./components/LocalChatPane";
@@ -3423,6 +3424,7 @@ function WorkspaceApp({
           ...queue,
           { backendSessionIds: [backendSessionId], activate: true, attemptGenerations: {}, attempts: 0, origin: "supervisor" },
         ]);
+        selectActivityMode("worktrees");
         // The adoption runs asynchronously over the daemon, so without this the click looks like
         // a no-op until the tab appears (or until the miss toast fires).
         toast.info("Opening this session…");
@@ -3445,9 +3447,10 @@ function WorkspaceApp({
         return;
       }
     }
+    selectActivityMode("worktrees");
     handleNotificationTarget(target);
     flashPane(target.sessionId);
-  }, [handleNotificationTarget]);
+  }, [handleNotificationTarget, selectActivityMode]);
 
   useEffect(() => {
     if (!pendingNotificationTarget) return;
@@ -5645,7 +5648,7 @@ function WorkspaceApp({
   // The worktree/terminal workspace stays mounted in every mode: unmounting it would tear down
   // PTY attachments and native surfaces, which is exactly the reload this Activity Bar exists to
   // avoid. Browser and Remote Desktop only hide it and draw their own canvas beside it.
-  const worktreeDrawerMode = activityMode === "supervisor" || activityMode === "worktrees" ? activityMode : null;
+  const worktreeDrawerMode = activityMode === "worktrees" ? activityMode : null;
   const workspaceSurfaceVisible = worktreeDrawerMode !== null;
   // Browser mode's whole surface lives in one hook: the Maho drawer, the canvas, the Command Bar
   // and the Ctrl+Tab switcher. Splitting it this way keeps the always-mounted worktree surface
@@ -5806,6 +5809,16 @@ function WorkspaceApp({
         onOpenSettings={handleOpenSettings}
         isMac={isMacPlatform}
       />
+      {activityMode === "supervisor" ? (
+        <SupervisorPanelHost
+          layout="workspace"
+          visible={true}
+          onFocusSession={handleFocusSupervisorSession}
+          workspaceId={activeProject.workspaceId}
+          registeredWorkspaceId={registeredProjectId}
+          trafficLightClearancePx={isMacPlatform ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
+        />
+      ) : null}
       {isSidebarOpen && worktreeDrawerMode ? (
         <Sidebar
           open={true}

@@ -1,62 +1,47 @@
-// The supervisor call: a full-screen surface where the owner speaks and the supervisor answers
-// with its own receipt. The orb is the whole state indicator, the transcript is the evidence, and
-// the typed composer stays available when speech is not.
-import { AudioLines, Mic, PhoneOff, Square } from "lucide-react";
+import { Mic, MicOff, Phone, PhoneOff } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { cn } from "../../lib/cn";
-import { useModalDialog } from "../useModalDialog";
 import type { UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
 import { answerVoiceTurn, type VoiceCallPort, type VoiceCallStatus } from "../../lib/voiceCall";
+import { useModalDialog } from "../useModalDialog";
+import { PixelCallCanvas } from "./PixelCallCanvas";
 
 type Phase = "opening" | "unavailable" | "idle" | "listening" | "transcribing" | "thinking" | "speaking" | "error";
 
-const PHASE_LABEL: Record<Phase, string> = {
-  opening: "Connecting",
-  unavailable: "Not available",
-  idle: "Ready",
-  listening: "Listening",
-  transcribing: "Transcribing",
-  thinking: "Thinking",
-  speaking: "Speaking",
-  error: "Stopped",
-};
-
-const ORB_TONE: Record<Phase, string> = {
-  opening: "bg-muted",
-  unavailable: "bg-muted",
-  idle: "bg-primary/20",
-  listening: "bg-status-success/25",
-  transcribing: "bg-status-working/25",
-  thinking: "bg-status-warning/25",
-  speaking: "bg-primary/40",
-  error: "bg-destructive/30",
-};
-
 type Line = { id: number; who: "owner" | "supervisor"; text: string };
+
+function formatElapsed(seconds: number): string {
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
 
 export function VoiceCallSurface({
   view,
   client,
   projectId,
   port,
+  onConverse,
   onClose,
 }: {
   view: UnifiedSupervisorView | null;
-  client: UnifiedSupervisorClient;
+  client: UnifiedSupervisorClient | null;
   projectId: string | null;
-  port: VoiceCallPort;
+  port: VoiceCallPort | null;
+  onConverse?: (text: string) => Promise<string>;
   onClose: () => void;
 }) {
-  const [phase, setPhase] = useState<Phase>("opening");
+  const [phase, setPhase] = useState<Phase>(port ? "opening" : "unavailable");
   const [status, setStatus] = useState<VoiceCallStatus | null>(null);
   const [lines, setLines] = useState<Line[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(port ? null : "Voice is not configured here. Type below instead.");
   const [draft, setDraft] = useState("");
+  const [muted, setMuted] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const nextId = useRef(1);
   const alive = useRef(true);
   const busy = useRef(false);
-  // Closing the call is always allowed: the surface tears down capture and playback on unmount.
   const { dialogRef } = useModalDialog({ onEscape: onClose });
 
   const say = useCallback((who: Line["who"], text: string) => {
@@ -65,7 +50,21 @@ export function VoiceCallSurface({
   }, []);
 
   useEffect(() => {
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
     alive.current = true;
+    if (!port) {
+      setPhase("unavailable");
+      return () => {
+        alive.current = false;
+      };
+    }
     void port
       .status()
       .then((next) => {
@@ -86,9 +85,21 @@ export function VoiceCallSurface({
     };
   }, [port]);
 
-  /** One turn: record, transcribe, ask the hub, speak its answer. */
+  const askSupervisor = useCallback(
+    async (text: string): Promise<string> => {
+      if (client) {
+        const turn = await answerVoiceTurn({ transcript: text, client, view, projectId });
+        if (turn.mutated) client.refresh();
+        return turn.speech;
+      }
+      if (onConverse) return onConverse(text);
+      return "";
+    },
+    [client, onConverse, projectId, view],
+  );
+
   const listen = useCallback(async () => {
-    if (busy.current || !status?.available) return;
+    if (busy.current || !port || !status?.available || muted) return;
     busy.current = true;
     setError(null);
     setPhase("listening");
@@ -104,18 +115,15 @@ export function VoiceCallSurface({
       }
       say("owner", transcript);
       setPhase("thinking");
-      const turn = await answerVoiceTurn({ transcript, client, view, projectId });
+      const replyText = await askSupervisor(transcript);
       if (!alive.current) return;
-      if (turn.mutated) client.refresh();
-      say("supervisor", turn.speech);
-      // Without a paid key there is no synthesis: the turn still happened and the answer is
-      // readable above. Falling through to speak() would surface a provider error instead.
-      if (!turn.speech.trim() || !status.speakAvailable) {
+      say("supervisor", replyText);
+      if (!replyText.trim() || !status.speakAvailable) {
         setPhase("idle");
         return;
       }
       setPhase("speaking");
-      const spoken = await port.speak(turn.speech);
+      const spoken = await port.speak(replyText);
       if (!alive.current) return;
       await port.play(spoken);
       if (!alive.current) return;
@@ -124,7 +132,6 @@ export function VoiceCallSurface({
       if (!alive.current) return;
       const message = cause instanceof Error ? cause.message : String(cause);
       if (message === "nothing-recorded") {
-        // A take with no speech is not an error the owner needs to read.
         setPhase("idle");
         return;
       }
@@ -133,10 +140,10 @@ export function VoiceCallSurface({
     } finally {
       busy.current = false;
     }
-  }, [client, port, projectId, say, status, view]);
+  }, [askSupervisor, muted, port, say, status]);
 
-  /** The orb: start a take, stop one, or interrupt the spoken answer. */
   const tapOrb = () => {
+    if (!port) return;
     if (phase === "listening") {
       port.stopRecording();
       return;
@@ -149,6 +156,18 @@ export function VoiceCallSurface({
     if (phase === "idle" || phase === "error") void listen();
   };
 
+  const toggleMute = () => {
+    setMuted((current) => {
+      const next = !current;
+      if (next && port) {
+        port.stopRecording();
+        port.stopPlayback();
+        if (phase === "listening" || phase === "speaking") setPhase("idle");
+      }
+      return next;
+    });
+  };
+
   const sendTyped = async () => {
     const text = draft.trim();
     if (!text || busy.current) return;
@@ -157,11 +176,10 @@ export function VoiceCallSurface({
     busy.current = true;
     setPhase("thinking");
     try {
-      const turn = await answerVoiceTurn({ transcript: text, client, view, projectId });
+      const replyText = await askSupervisor(text);
       if (!alive.current) return;
-      if (turn.mutated) client.refresh();
-      say("supervisor", turn.speech);
-      setPhase("idle");
+      say("supervisor", replyText);
+      setPhase(port && status?.available ? "idle" : "unavailable");
     } catch (cause) {
       if (!alive.current) return;
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -172,10 +190,19 @@ export function VoiceCallSurface({
   };
 
   const orbBusy = phase === "opening" || phase === "transcribing" || phase === "thinking";
-  const orbLabel = phase === "speaking" ? "Stop speaking" : phase === "listening" ? "Stop listening" : "Start talking";
+  const orbLabel =
+    phase === "speaking" ? "Stop speaking" : phase === "listening" ? "Stop listening" : "Start talking";
+  const hintText =
+    phase === "listening"
+      ? "Speak. It stops when you pause."
+      : phase === "speaking"
+        ? "Tap to interrupt."
+        : phase === "unavailable"
+          ? "Speech is not configured here. Type below instead."
+          : 'Tap and speak a task, or say "status".';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-stretch justify-center bg-[#0000009e] md:items-center md:p-4">
       <div
         ref={dialogRef}
         role="dialog"
@@ -183,76 +210,66 @@ export function VoiceCallSurface({
         aria-label="Supervisor call"
         data-testid="voice-call"
         data-phase={phase}
-        className="flex h-full max-h-[720px] w-full max-w-2xl animate-enter flex-col overflow-hidden rounded-2xl border border-border bg-popover shadow-elevation-4"
+        className="flex h-full w-full flex-col overflow-hidden bg-[#0b0d10] pt-[env(safe-area-inset-top)] text-[#f5f5f5] md:h-auto md:max-h-[720px] md:max-w-[540px] md:rounded-[18px] md:border md:border-[#262a32] md:pt-0 md:shadow-elevation-4"
       >
-        <header className="flex items-center gap-2 border-b border-border px-4 py-3 text-sm font-semibold text-foreground">
-          <AudioLines className="size-4 text-muted-foreground" aria-hidden />
-          <span>Supervisor call</span>
-          <span className="ml-auto font-mono text-[10px] font-normal text-muted-foreground" data-testid="voice-call-phase">
-            {PHASE_LABEL[phase]}
+        <header className="flex shrink-0 items-center gap-2.5 border-b border-[#1b1e24] px-4 py-3">
+          <Phone className="size-4 text-status-working" aria-hidden />
+          <span className="text-sm font-semibold text-[#fafafa]">Supervisor call</span>
+          <span
+            data-testid="voice-call-timer"
+            className="ml-auto inline-flex items-center gap-1.5 font-mono text-xs tabular-nums text-status-working"
+          >
+            <span aria-hidden className="size-1.5 bg-current" />
+            {formatElapsed(elapsedSeconds)}
           </span>
         </header>
 
-        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-5 px-6 py-8">
+        <div className="relative flex min-h-[230px] flex-1 items-center justify-center bg-[#070809] md:h-[230px] md:flex-none">
           <button
             type="button"
             onClick={tapOrb}
-            disabled={orbBusy || phase === "unavailable"}
+            disabled={orbBusy || phase === "unavailable" || muted}
             aria-label={orbLabel}
             data-testid="voice-call-orb"
             className={cn(
-              "relative flex size-40 shrink-0 items-center justify-center rounded-full transition-transform",
-              "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60",
-              ORB_TONE[phase],
-              phase === "listening" && "animate-pulse",
+              "relative flex h-full w-full items-center justify-center overflow-hidden bg-[#070809]",
+              "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default",
             )}
           >
-            <span className="absolute inset-4 rounded-full border border-white/10" aria-hidden />
-            {phase === "speaking" ? (
-              <Square className="size-10 text-foreground" aria-hidden />
-            ) : (
-              <Mic className="size-10 text-foreground" aria-hidden />
-            )}
+            <PixelCallCanvas className="h-full w-full" />
           </button>
-
-          <p className="text-[11px] leading-snug text-muted-foreground" data-testid="voice-call-hint">
-            {phase === "listening"
-              ? "Speak. It stops when you pause."
-              : phase === "speaking"
-                ? "Tap to interrupt."
-                : phase === "unavailable"
-                  ? "Speech is not configured here. Type below instead."
-                  : "Tap and speak a task, or say \"status\"."}
+          <p className="sr-only" data-testid="voice-call-hint">
+            {hintText}
           </p>
-
-          {error ? (
-            <p role="alert" data-testid="voice-call-error" className="max-w-md text-center text-[11px] leading-snug text-destructive">
-              {error}
-            </p>
-          ) : null}
-
-          {lines.length > 0 ? (
-            <ol
-              data-testid="voice-call-transcript"
-              className="flex max-h-52 w-full flex-col gap-1.5 overflow-y-auto scrollbar-sleek text-[12px] leading-snug"
-            >
-              {lines.map((line) => (
-                <li
-                  key={line.id}
-                  data-who={line.who}
-                  className={cn(
-                    "max-w-[85%] rounded-lg px-3 py-2",
-                    line.who === "owner" ? "self-end bg-primary/15 text-foreground" : "self-start bg-card text-foreground/90",
-                  )}
-                >
-                  {line.text}
-                </li>
-              ))}
-            </ol>
-          ) : null}
         </div>
 
-        <footer className="flex items-center gap-2 border-t border-border px-4 py-3">
+        {lines.length > 0 || error ? (
+          <div className="flex max-h-48 shrink-0 flex-col gap-1.5 overflow-y-auto border-t border-[#171a20] bg-[#0b0d10] px-5 py-3 scrollbar-sleek">
+            {error ? (
+              <p role="alert" data-testid="voice-call-error" className="text-left text-xs leading-snug text-destructive">
+                {error}
+              </p>
+            ) : null}
+            {lines.length > 0 ? (
+              <ol data-testid="voice-call-transcript" className="flex flex-col gap-1.5 text-left">
+                {lines.map((line) => (
+                  <li
+                    key={line.id}
+                    data-who={line.who}
+                    className={cn(
+                      "leading-snug",
+                      line.who === "owner" ? "text-[13px] text-[#858585]" : "text-sm font-medium text-[#f5f5f5]",
+                    )}
+                  >
+                    {line.who === "owner" ? `“${line.text}”` : line.text}
+                  </li>
+                ))}
+              </ol>
+            ) : null}
+          </div>
+        ) : null}
+
+        <footer className="flex shrink-0 items-center gap-2 border-t border-[#1b1e24] bg-[#101216] px-3 py-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-3.5 md:py-2.5">
           <input
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
@@ -263,31 +280,42 @@ export function VoiceCallSurface({
               }
             }}
             aria-label="Type instead of speaking"
-            placeholder="Type instead of speaking"
+            placeholder="Type instead of speaking…"
             data-testid="voice-call-input"
-            className="min-w-0 flex-1 rounded-md border border-border bg-background px-3 py-2 text-[12px] text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="h-11 min-w-0 flex-1 rounded-[10px] border border-[#2a2f38] bg-[#181b21] px-3 text-[15px] text-[#f5f5f5] placeholder:text-[#8b8f97] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-[34px] md:rounded-lg md:text-[12.5px]"
           />
           <button
             type="button"
             onClick={() => void sendTyped()}
             disabled={!draft.trim() || orbBusy}
             data-testid="voice-call-send"
-            className="rounded-md bg-primary px-3 py-2 text-[12px] font-medium text-primary-foreground disabled:opacity-50"
+            className="inline-flex h-11 shrink-0 items-center justify-center rounded-[10px] bg-primary px-3 text-sm font-semibold text-primary-foreground disabled:opacity-50 md:h-[34px] md:rounded-lg md:px-3 md:text-[12.5px]"
           >
             Send
+          </button>
+          <button
+            type="button"
+            onClick={toggleMute}
+            aria-label={muted ? "Unmute" : "Mute"}
+            aria-pressed={muted}
+            data-testid="voice-call-mute"
+            className="inline-flex h-11 w-11 shrink-0 items-center justify-center gap-1.5 rounded-[10px] bg-[#232730] text-[#fafafa] transition-colors hover:bg-[#2d323e] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-[34px] md:w-auto md:rounded-lg md:px-3 md:text-[12.5px] md:font-semibold"
+          >
+            {muted ? <Mic className="size-4 md:size-3.5" aria-hidden /> : <MicOff className="size-4 md:size-3.5" aria-hidden />}
+            <span className="hidden md:inline">{muted ? "Unmute" : "Mute"}</span>
           </button>
           <button
             type="button"
             onClick={onClose}
             aria-label="End the call"
             data-testid="voice-call-end"
-            className="inline-flex size-9 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="inline-flex h-11 shrink-0 items-center justify-center gap-1.5 rounded-[10px] bg-[#e5484d] px-3.5 text-[15px] font-semibold text-white transition-colors hover:bg-[#d63e43] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-[34px] md:rounded-lg md:px-3 md:text-[12.5px]"
           >
-            <PhoneOff className="size-4" aria-hidden />
+            <PhoneOff className="size-4 md:size-3.5" aria-hidden />
+            <span>End</span>
           </button>
         </footer>
       </div>
     </div>
   );
 }
-

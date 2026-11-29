@@ -16,6 +16,7 @@ import type { SupervisorCallResult, SupervisorMoveResult } from '../../lib/unifi
 import { getSupervisorPanel, getSupervisorPrs, listWorktrees, onSupervisorPanelEvent } from '../../lib/tauri';
 import type { PrLane } from '../../lib/supervisorPanel/contract';
 import type { WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
+import { DesktopSupervisorWorkspace } from './DesktopSupervisorWorkspace';
 import { LeaseNotices, StandbyCard, type LeaseAdoptResult } from './LeaseStatus';
 import { PanelSurface } from './PanelSurface';
 import { desktopVoicePort } from '../../lib/voiceCallPort';
@@ -52,6 +53,10 @@ export type SupervisorPanelHostProps = {
   registeredWorkspaceId?: string | null;
   /** Whether the supervisor panel is currently shown; defaults to sidebar visibility (true standalone). */
   visible?: boolean;
+  /** Desktop dedicated Supervisor rail tab uses the full 2-column workspace layout; sidebar stays compact. */
+  layout?: 'sidebar' | 'workspace';
+  /** Horizontal macOS traffic-light clearance (px) in the workspace header when sitting beside the rail. */
+  trafficLightClearancePx?: number;
 };
 
 async function adoptResult(call: Promise<SupervisorCallResult>): Promise<LeaseAdoptResult> {
@@ -79,6 +84,8 @@ export function SupervisorPanelHost({
   workspaceId = null,
   registeredWorkspaceId,
   visible,
+  layout = 'sidebar',
+  trafficLightClearancePx = 0,
 }: SupervisorPanelHostProps) {
   const sidebarVisible = useContext(SidebarSupervisorVisibilityContext);
   const isVisible = visible ?? sidebarVisible;
@@ -249,6 +256,40 @@ export function SupervisorPanelHost({
     isVisible || transcriptVersionRef.current !== null ? loadTranscript : null,
     transcriptVersionRef.current,
   );
+
+  if (layout === 'workspace') {
+    const standby = isStandbyRole(hub.hub.role) ? (
+      <StandbyCard
+        hub={hub.hub}
+        here="This computer"
+        moveHere={moveHere}
+        adoptArchived={(goalIds) => adoptResult(adoptArchived(goalIds))}
+      />
+    ) : undefined;
+    return (
+      <DesktopSupervisorWorkspace
+        snapshot={snapshot}
+        actions={actions}
+        nowMs={tick}
+        computerLabel="this computer"
+        standby={standby}
+        lease={<LeaseNotices hub={hub.hub} here="This computer" />}
+        prLane={prLane}
+        worktrees={worktrees}
+        projectMemory={projectMemory}
+        call={
+          lastUnified
+            ? {
+                view: lastUnified,
+                client: desktopUnifiedClient,
+                projectId: lastUnified.projects[0]?.projectId ?? null,
+              }
+            : undefined
+        }
+        trafficLightClearancePx={trafficLightClearancePx}
+      />
+    );
+  }
 
   return (
     <div

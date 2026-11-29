@@ -237,5 +237,21 @@ describe("VoiceCallSurface", () => {
     expect(port.stopRecording).toHaveBeenCalled();
     expect(port.stopPlayback).toHaveBeenCalled();
   });
+
+  it("renders the Speaking pixel canvas and call timer without phase chips, and toggles mute", async () => {
+    const { port } = fakePort();
+    renderSurface(port);
+    await waitFor(() => expect(screen.getByTestId("voice-call").dataset.phase).toBe("idle"));
+    expect(screen.getByTestId("voice-call-pixel-canvas")).toBeInTheDocument();
+    expect(screen.getByTestId("voice-call-timer")).toHaveTextContent(/^\d{2}:\d{2}$/);
+    expect(screen.queryByTestId("voice-call-phase")).toBeNull();
+
+    const mute = screen.getByTestId("voice-call-mute");
+    expect(mute).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(mute);
+    expect(mute).toHaveAttribute("aria-pressed", "true");
+    expect(port.stopRecording).toHaveBeenCalled();
+    expect(port.stopPlayback).toHaveBeenCalled();
+  });
 });
 

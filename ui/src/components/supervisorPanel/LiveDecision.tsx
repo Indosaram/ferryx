@@ -13,10 +13,12 @@ export function LiveDecision({
   decision,
   actions,
   touch,
+  showShortcuts,
 }: {
   decision: DecisionView;
   actions: PanelActions;
   touch?: boolean;
+  showShortcuts?: boolean;
 }) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -49,6 +51,7 @@ export function LiveDecision({
       onOpenTerminal={() => actions.openSession(decision.sessionRef)}
       pending={pending}
       error={error}
+      showShortcuts={showShortcuts}
     />
   );
 }

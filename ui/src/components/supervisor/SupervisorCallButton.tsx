@@ -1,5 +1,3 @@
-// The call entry in the supervisor header. The button owns only "is the call open"; the surface
-// owns the call, so the heavy device setup happens when the owner asks for it and never on mount.
 import { Phone } from "lucide-react";
 import { useState } from "react";
 import { createPortal } from "react-dom";
@@ -15,20 +13,29 @@ function CallOverlay({
   client,
   projectId,
   port,
+  onConverse,
   onClose,
 }: {
   view: UnifiedSupervisorView | null;
-  client: UnifiedSupervisorClient;
+  client: UnifiedSupervisorClient | null;
   projectId: string | null;
-  /** How this surface reaches the machine's speech commands; absent means this machine's IPC. */
-  port?: () => VoiceCallPort;
+  port?: (() => VoiceCallPort) | null;
+  onConverse?: (text: string) => Promise<string>;
   onClose: () => void;
 }) {
-  // One port per call: it owns the microphone stream and must be torn down with the surface.
-  const [voice] = useState(() => (port ?? desktopVoicePort)());
-  // The sidebar is inside scrolling/overflow containers, so the call is rendered at the body.
+  const [voice] = useState<VoiceCallPort | null>(() => {
+    if (port === null) return null;
+    return (port ?? desktopVoicePort)();
+  });
   return createPortal(
-    <VoiceCallSurface view={view} client={client} projectId={projectId} port={voice} onClose={onClose} />,
+    <VoiceCallSurface
+      view={view}
+      client={client}
+      projectId={projectId}
+      port={voice}
+      onConverse={onConverse}
+      onClose={onClose}
+    />,
     document.body,
   );
 }
@@ -38,13 +45,16 @@ export function SupervisorCallButton({
   client,
   projectId,
   port,
+  onConverse,
+  variant = "icon",
   className,
 }: {
   view: UnifiedSupervisorView | null;
-  client: UnifiedSupervisorClient;
+  client: UnifiedSupervisorClient | null;
   projectId: string | null;
-  /** The phone passes its gateway transport; the desktop omits it and uses local IPC. */
-  port?: () => VoiceCallPort;
+  port?: (() => VoiceCallPort) | null;
+  onConverse?: (text: string) => Promise<string>;
+  variant?: "icon" | "pill" | "mobile";
   className?: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -57,12 +67,24 @@ export function SupervisorCallButton({
         title="Call the supervisor"
         data-testid="supervisor-call"
         className={cn(
-          "inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground",
-          "hover:bg-white/[0.08] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          variant === "pill"
+            ? "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] bg-primary/15 px-2.5 text-[12.5px] font-semibold text-status-working transition-colors hover:bg-primary/25 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            : variant === "mobile"
+              ? "grid size-11 shrink-0 place-items-center rounded-full text-status-working transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              : "inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-white/[0.08] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
           className,
         )}
       >
-        <Phone className="size-3" aria-hidden />
+        {variant === "mobile" ? (
+          <span className="grid size-[34px] place-items-center rounded-full bg-primary/15">
+            <Phone className="size-4" aria-hidden />
+          </span>
+        ) : (
+          <>
+            <Phone className={variant === "pill" ? "size-3.5" : "size-3"} aria-hidden />
+            {variant === "pill" ? <span>Call supervisor</span> : null}
+          </>
+        )}
       </button>
       {open ? (
         <CallOverlay
@@ -70,10 +92,10 @@ export function SupervisorCallButton({
           client={client}
           projectId={projectId}
           port={port}
+          onConverse={onConverse}
           onClose={() => setOpen(false)}
         />
       ) : null}
     </>
   );
 }
-

@@ -469,50 +469,89 @@ Applies to the remote web client below 768px when signed in to an account
 
 ### Navigation
 
-- The Supervisor panel is the home (§14); there is no tab bar, no Inbox and no lanes list. "+" on
-  the panel opens the Worktrees screen (the drawer's inventory inline, with New terminal and New
-  worktree) where a session is started; "Back to the supervisor" returns. With no hub running the
-  panel body is the single setup card ("Turn on the supervisor on <computer>").
-- Opening a session from the panel or the Worktrees screen shows the Session screen (the existing
-  `MobileTopBar` plus chat/terminal body). `MobileTopBar` carries a back control
-  (`mobile-session-back`).
-- `usePhoneNavigation` *replaces* the history entry when "+" or Back switches home screens and
-  *pushes* one only on entering a session or opening an overlay (§6 History). `popstate` closes
-  the topmost overlay, then returns from a session to the home screen it came from.
+- Bottom tab bar with two tabs: **Supervisor** (carrying the pending-decision count badge when > 0)
+  and **Worktrees** (the project -> worktree -> session inventory with New worktree and New
+  terminal). There is no Inbox tab and no Home/Chat split inside Supervisor.
+- Inside **Supervisor**, the root screen shows one pending decision card at a time (with pager
+  controls when more than one waits) plus three grouped iOS inset rows: **All sessions**, **Done
+  automatically**, and **Rules**. Each row pushes an in-tab subview with a `< Supervisor` back
+  control. There is no permanent bottom text composer on the Supervisor home screen; voice and
+  typed conversation both live inside the **Supervisor call** surface opened from the header Call
+  button.
+- Opening a session from a Supervisor decision card, **All sessions**, or **Worktrees** opens the
+  single shared **Session screen** (the existing `MobileTopBar`, `SupervisorSessionStrip`, and
+  chat/terminal body unchanged). `MobileTopBar` carries a back control (`mobile-session-back`).
+- `usePhoneNavigation` *replaces* the history entry when switching tabs and *pushes* one only on
+  entering a session or opening an overlay (§6 History). `popstate` closes the topmost overlay,
+  then returns from a session to the tab it came from.
 
 ### Surfaces
 
-- Panel: see §14. A legacy supervisor goal is a property of its session row (a "Supervisor: <goal>"
-  line); pause/resume is the row menu's item.
-- Worktrees: the drawer's inventory rendered inline (`RemoteWorkspaceMirror inline`) with
-  New terminal and New worktree, plus an Account button. Sign out lives only in the Account
-  sheet (one place, confirmed, out of the thumb zone); the sheet holds the email, Sign out and
-  Delete account. Deletion asks the person to type their email; the
-  server's `CONFIRMATION_MISMATCH` / `SUBSCRIPTION_ACTIVE` answers are shown in text on
-  `--chat-danger`.
-- Session strip (`SupervisorSessionStrip`) sits under the top bar only for a supervised
-  session. Priority follows `paneSupervision`: paused (Resume) > left to you > held >
-  acting (quoted sent text on `bg-chat-surface-raised`, "Take over" pauses the lane, then focuses the
-  composer or terminal input) > watching (Pause here).
+- **Supervisor tab**: single-column iOS grouped-list layout on `--chat-screen` (`#0a0a0a`) with
+  `--chat-surface-raised` (`#1a1b1b`) grouped cells and `--chat-border` (`#363636`) hairline
+  separators. Large title (`Supervisor`), one-line status subtitle, top-right Call (`--chat-primary`
+  tinted) and `⋯` (Pause/Resume, Pull requests, Account) actions.
+- **All sessions subview**: segmented filter (`All`, `Waiting`, `Running`) over status-grouped
+  sessions (`Waiting for you`, `Running`, `Finished`).
+- **Done automatically subview**: live retrying entries with pill `Stop` action, followed by today's
+  completed automatic actions with basis always visible, grey `Unverified` chip when unverified,
+  and pill `Undo` when reversible.
+- **Rules subview**: iOS toggle switches (`#30a46c` active track, white thumb) for the four
+  standing rules (`upstreamRetry`, `stallRestart`, `quotaResume`, `askBeforeIrreversible`), plus
+  scoped rules and a plain-language rule input.
+- **Worktrees tab**: the drawer's inventory rendered inline (`RemoteWorkspaceMirror inline`) with
+  New terminal and New worktree, plus an Account button. Sign out lives only in the Account sheet
+  (one place, confirmed, out of the thumb zone); the sheet holds the email, Sign out and Delete
+  account.
+- **Session strip** (`SupervisorSessionStrip`): sits under `MobileTopBar` only for a supervised
+  session; unchanged.
 
 ### Test ids
 
-`mobile-home` (`data-home`: `panel` or `panel-start`), `phone-supervisor-home`,
-`phone-panel-start-session`, `phone-panel-start-back`, `mobile-home-resume`,
+`mobile-home` (`data-home`: `panel` or `panel-start`), `mobile-home-tabbar`,
+`mobile-home-tab-supervisor`, `mobile-home-tab-worktrees`, `phone-supervisor-home`,
+`phone-supervisor-subview`, `phone-panel-start-session`, `mobile-home-resume`,
 `remote-worktrees-inline`, `account-open`, `account-delete-open`, `account-delete-email`,
 `account-delete-confirm`, `account-delete-error` (`data-code`), `supervisor-session-strip`
 (`data-state`), `supervisor-take-over`, `supervisor-resume`, `mobile-session-back`.
 
-No new tokens: every colour is an existing `chat-*`, `status-*` or `accent` token.
+## 14. Supervisor workspace & call surface
 
-## 14. Supervisor panel
+Applies to `ui/src/components/supervisorPanel/` (desktop separate Supervisor rail tab, wide remote
+panel, and phone Supervisor home) and `ui/src/components/supervisor/VoiceCallSurface.tsx`.
 
-Applies to `ui/src/components/supervisorPanel/` (desktop left panel, phone home). Same components on
-both surfaces: the desktop scale is the default, `touch` switches to the phone rules of §6 (44px
-targets, `text-sm` / `text-xs` rem sizes, 16px composer text). Only shared semantic tokens appear
-(`bg-card`, `bg-secondary`, `bg-muted`, `text-foreground`, `text-muted-foreground`, `border-border`,
-`border-input`, `bg-primary`, `status-*`, `destructive`); inside `.remote-app-root` these already
-follow the chat palette. No new tokens.
+### Desktop Supervisor tab layout (v10)
+- Separate left-rail Activity Bar tab (`Supervisor` | `Worktrees` | `Browser` | `Remote Desktop`).
+  When `Supervisor` is active on desktop, the existing terminal workspace stays mounted (`hidden`)
+  so PTYs and native surfaces never tear down; selecting any session focuses its terminal tab and
+  switches the rail to `Worktrees`.
+- **Left sidebar (`256px`)**: `All sessions` header + `⋯` menu (Pause/Resume), filter pills
+  (`All`, `Waiting`, `Running`), and status-grouped session rows (`Waiting for you`, `Running`,
+  `Finished`).
+- **Main header (`44px`)**: `Supervisor` title, summary line, and right-aligned `Call supervisor`
+  button opening the unified call overlay.
+- **2-column main body** (no Home/Chat split):
+  - **Center-left (`flex-1`)**: `Needs you` decision cards (first card carries `⏎` / `⌘⌫` hints,
+    recommended option primary, command block on `--terminal` / muted surface, 1-line reason),
+    `In progress` live handling rows with `Stop`, and `Pull requests` when present.
+  - **Right (`368px`)**: `Done automatically · today` (single log, basis always visible, `Undo`
+    pill when reversible, `Unverified` chip when unverified) and `Rules` (4 toggle switches +
+    `ProjectMemorySwitches`).
+
+### Unified Supervisor Call Surface (`VoiceCallSurface`)
+- Identical 4-band layout on mobile (full-screen `#0b0d10`) and desktop (`540px` centered `#0b0d10`
+  dialog over `#0000009e` scrim):
+  1. **Header**: Phone icon (`--status-working`), `Supervisor call`, and right-aligned mono elapsed
+     timer (`MM:SS`) with a 6px square dot. No phase switcher chips and no visible state word labels.
+  2. **Pixel Canvas Stage (`#070809`)**: 60fps 2D canvas running the single **Speaking** pixel-matrix
+     animation (4x4 Bayer ordered dithering, 2-3.5px crisp square pixels, ramp `#111a2e` ->
+     `#1c315e` -> `#2650a8` -> `#346bf1` -> `#60a5fa` -> `#dbeafe`; single static frame under
+     `prefers-reduced-motion`). Tapping the canvas toggles listening / interrupts playback.
+  3. **Transcript Caption Strip (`#0b0d10`, top hairline `#171a20`)**: left-aligned owner utterance
+     and supervisor reply lines (plus alert error when speech/backend fails).
+  4. **Bottom Control Bar (`#101216`, top hairline `#1b1e24`)**: inline `Type instead of speaking…`
+     input, `Send` button, `Mute` button, and red `End` button (`#e5484d`). All mobile controls
+     clear 44px height.
 
 ### State glyphs (D12)
 Shape carries the state, colour only repeats it; every glyph is `role="img"` with the state word as
@@ -527,37 +566,12 @@ its `aria-label` and sits at `size-4` (`size-5` is not used; the hit area grows,
 Cut-outs use `stroke-background`. Unknown state renders idle with the detail "Status unknown".
 
 ### Decision card
-- Surface `rounded-xl border border-border bg-card p-3`, `gap-2` between parts. The border is the
-  plain `border-border`: urgency is carried by the needs glyph in the header row, never by a tinted
-  or amber border (§6 "no accent outline on a rounded card").
-- Header row (one button, opens the terminal): needs glyph, session name `font-medium`, `· computer`,
-  trailing underlined "Terminal" in `text-muted-foreground`.
-- Question `font-medium` (`text-[15px]` desktop, `text-base` phone). Command: one `font-mono`
-  line on `bg-muted rounded-md px-2 py-1.5`, `truncate`, full text in `title`; omitted when null.
-- **Recommendation line**: the S mark, then the reason in `text-muted-foreground`. The S mark is a
-  `size-5 rounded-md bg-primary text-primary-foreground text-xs font-semibold` tile with no gradient
-  and no glow; it is decorative (`aria-hidden`) and the line is prefixed by a `sr-only` "Recommended:".
-- Buttons: the recommended option is first and the only primary (`bg-primary text-primary-foreground`);
-  the rest are `bg-secondary border border-input`. `min-h-8` desktop, `min-h-11 flex-1` phone, `gap-2`.
+- Surface `rounded-xl border border-border bg-card p-3` (desktop) / `rounded-[20px] bg-chat-surface-raised p-4` (phone), `gap-2.5` between parts. No accent border or coloured edge bar.
+- Header row (one button, opens the existing terminal/session): needs glyph, session name `font-medium`, `· computer`, trailing chevron.
+- Question `font-semibold` (`text-[15px]` desktop, `text-[21px]` phone). Command: one `font-mono` line when present.
+- Recommendation line: plain `Recommended:` + reason in `text-muted-foreground`.
+- Buttons: the recommended option is first and the only primary (`bg-primary text-primary-foreground`); the rest are neutral filled (`bg-secondary`). `min-h-8` desktop, `min-h-12 flex-1` phone.
 - A card without a recommended option and reason is never rendered.
-
-### Rows, log and the rest
-- Session and handling rows: glyph, title (`font-medium truncate`), one `text-muted-foreground`
-  detail line, computer name at the end. A handling row has a sibling Stop button (never nested in the
-  row button), `aria-label="Stop <title>"`, `min-h-11 min-w-11` on phone.
-- Sections carry a visible `text-muted-foreground` title with a count: "Needs you", "The
-  supervisor is on it", "Sessions". A waiting or failed session without a card sits under "Needs
-  you" after the cards, so the headline's count always points at rows in that section.
-- Action log: two lines by default, "All N" / "Less" toggle; a line is one sentence, a muted time, a
-  "Why" disclosure (`aria-expanded`, basis in words) and "Undo" when reversible. Unverified claims
-  carry a grey "Unverified" chip (`bg-muted text-muted-foreground`), never a colour.
-- Rules line: `text-muted-foreground` sentence on a `border-t border-border` rule with a trailing
-  "Change" link-button.
-- Composer: `border border-input bg-card rounded-xl` box, borderless textarea ("Tell the
-  supervisor anything"), `size-8` (`size-11` phone) Send in `bg-primary`. `@` opens a
-  `role="listbox"` of sessions (`bg-popover border border-border rounded-lg`) with "title · computer".
-- Setup card: one `rounded-xl border border-border bg-card p-4` with a heading, one sentence and a
-  single primary "Turn on" button; shown instead of every other section.
 
 ### Floating surfaces, elevation and motion
 
