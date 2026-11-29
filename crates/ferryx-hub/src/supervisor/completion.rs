@@ -224,7 +224,11 @@ impl CompletionDriver {
     /// earlier judge failure whose retry is due). See the module docs.
     pub async fn verify(&self, goal_id: &str) -> Result<Verification, SupervisorError> {
         let Some(goal) = crate::lanes::view_by_goal(&self.pool, goal_id)
-            .await?
+            .await
+            .map_err(|error| match error {
+                crate::error::HubError::Sql(sql) => SupervisorError::Sql(sql),
+                other => SupervisorError::Storage(other.to_string()),
+            })?
             .and_then(|view| view.supervisor_goal)
         else {
             return Ok(skipped("NOT_FOUND"));
