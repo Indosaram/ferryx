@@ -199,9 +199,13 @@ fn fleet_session(
         agent: text("agent").unwrap_or_default().to_owned(),
         state: state.to_owned(),
         state_source: text("stateSource").unwrap_or("none").to_owned(),
-        // The daemon's own reading of whether it could read this pane's screen. An older peer
+        // Wire compat only: screen text is never a supervisor decision input. An older peer
         // that omits it reads as unreadable here, and no prompt of it is answered.
         screen_readable: value.get("screenReadable").and_then(Value::as_bool).unwrap_or(false),
+        // Typed agent-event provenance. Absent from older peers: no supervisor decision may
+        // treat such a session as typed.
+        event_sequence: value.get("eventSequence").and_then(Value::as_u64),
+        event_is_snapshot: value.get("eventIsSnapshot").and_then(Value::as_bool).unwrap_or(false),
         state_since_ms: millis("stateSince"),
         screen_changed_at_ms: millis("screenChangedAt"),
         pending_prompt: value

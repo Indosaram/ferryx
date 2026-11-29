@@ -508,6 +508,67 @@ async fn the_gate_uses_the_irreversible_classifier_not_a_word_list() {
 
 const POOL_CWD: &str = "/nonexistent/ferryx-autonomy-test";
 
+#[tokio::test]
+async fn a_typed_prompt_event_is_answered_but_screen_text_only_is_refused() {
+    let fixture = fixture().await;
+    teach(&fixture, 1, 3).await;
+    let prompt = question("typed-1", "Which package manager should I use?", None);
+    let mut live = session(Some(prompt.clone()));
+    live.event_sequence = Some(1);
+    live.event_is_snapshot = true;
+    fixture
+        .autonomy
+        .gate()
+        .note_event(
+            &live.session_ref,
+            Backend::Claude,
+            AgentEvent::prompt(1, AgentState::AwaitingOwner, StateSource::TypedEvent, &prompt.prompt_id),
+        );
+    assert!(fixture.autonomy.gate().allow(&live, &prompt, 1).await.is_ok());
+
+    // The same prompt with no typed event, only screen text, is observe-only.
+    let blind = session(Some(prompt.clone()));
+    let refused = fixture.autonomy.gate().allow(&blind, &prompt, 1).await.unwrap_err();
+    assert!(refused.contains("typed agent event"), "{refused}");
+    assert!(fixture.control.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_sequence_gap_refuses_auto_answers_until_a_snapshot_resyncs() {
+    let fixture = fixture().await;
+    teach(&fixture, 1, 3).await;
+    let prompt = question("typed-2", "Which package manager should I use?", None);
+    let mut live = session(Some(prompt.clone()));
+    live.event_sequence = Some(5);
+    let gate = fixture.autonomy.gate();
+    gate.note_event(
+        &live.session_ref,
+        Backend::Claude,
+        AgentEvent::prompt(1, AgentState::AwaitingOwner, StateSource::TypedEvent, &prompt.prompt_id),
+    );
+    gate.note_event(
+        &live.session_ref,
+        Backend::Claude,
+        AgentEvent::prompt(5, AgentState::AwaitingOwner, StateSource::TypedEvent, &prompt.prompt_id),
+    );
+    assert!(gate.supervision(&live.session_ref).in_gap());
+    assert!(gate.allow(&live, &prompt, 1).await.is_err());
+
+    // A full snapshot resyncs the stream and the typed prompt is trusted again.
+    gate.note_event(
+        &live.session_ref,
+        Backend::Claude,
+        AgentEvent {
+            sequence: 6,
+            state: AgentState::AwaitingOwner,
+            source: StateSource::TypedEvent,
+            snapshot: true,
+            prompt_id: Some(prompt.prompt_id.clone()),
+        },
+    );
+    assert!(gate.allow(&live, &prompt, 1).await.is_ok());
+}
+
 /// Teaches three owner answers, lets the supervisor answer `p4` on its own, and returns the
 /// answered action entry.
 async fn autonomous_answer(fixture: &Fixture) -> ActionEntry {

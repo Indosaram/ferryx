@@ -27,7 +27,8 @@ use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
 use super::answers::{
-    routine_answer, AnswerDecision as ContractVerdict, PromptDecision, PromptKind, WorkerPrompt,
+    routine_answer, AnswerDecision as ContractVerdict, PromptDecision, PromptKind, PromptSource,
+    WorkerPrompt,
 };
 use super::panel_contract::{AnswerDecision, PendingPrompt, RuleScope, StandingRule};
 use crate::error::Result;
@@ -64,6 +65,8 @@ pub struct AnswerContext<'a> {
     pub host_id: &'a str,
     /// The session's worktree: `rm -rf` inside it is not an external step.
     pub worktree: Option<&'a str>,
+    /// Whether the prompt arrived through a typed agent event. Screen text is observe-only.
+    pub prompt_source: PromptSource,
 }
 
 /// The goal contract's decisions for the session's goal at `goal_revision`.
@@ -228,7 +231,12 @@ pub fn decide(
             screen_readable: true,
             options: options.clone(),
         };
-        match routine_answer(&prompt, contract.goal_revision, contract.decisions) {
+        match routine_answer(
+            &prompt,
+            contract.goal_revision,
+            contract.decisions,
+            ctx.prompt_source,
+        ) {
             ContractVerdict::Answer {
                 option_index,
                 option_label,
@@ -791,6 +799,7 @@ mod tests {
             agent: "claude",
             host_id: "mac",
             worktree: Some("/work/ferryx"),
+            prompt_source: PromptSource::TypedEvent,
         }
     }
 
