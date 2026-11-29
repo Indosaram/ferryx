@@ -122,12 +122,23 @@ def updated_at(session_file):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime))
 
 
+def is_internal_reflection_cwd(cwd):
+    if not isinstance(cwd, str):
+        return False
+    norm = cwd.replace("\\", "/").lower()
+    return ("/.omo/memory/agents/" in norm and "/runtime/worktrees/" in norm) or "-reflection-run-" in norm
+
+
 def listed_ids(host):
     try:
         listed = data_of(rpc(host, {"type": "list_sessions"}, secret=False))
     except Exception:
         return []
-    return [s.get("sessionId") for s in listed.get("sessions") or [] if s.get("sessionId")]
+    return [
+        s.get("sessionId")
+        for s in listed.get("sessions") or []
+        if s.get("sessionId") and not is_internal_reflection_cwd(s.get("cwd"))
+    ]
 
 
 def endpoints():
@@ -154,6 +165,8 @@ def session_view(path, kind, secret, routing, limit):
         info = {}
     observation = {"observe": True} if "observe_reads" in info.get("capabilities", []) else {}
     state = data_of(rpc(path, dict({"type": "get_state"}, **extra, **observation), secret=secret))
+    if kind == "rpc_host" and is_internal_reflection_cwd(state.get("cwd")):
+        raise FileNotFoundError("internal reflection session skipped")
     session_id = state.get("sessionId") or routing
     address = routing or session_id
     try:
