@@ -60,10 +60,10 @@ impl Store<'_> {
     /// # Errors
     /// Returns [`StoreError::Integrity`] for a malformed id and SQLite errors on write.
     pub fn apply_sync_blob(&mut self, id: &ItemId, record: &SyncRecord) -> Result<(), StoreError> {
-        if let Some((current, _, _, _, _)) = self.sync_blob(id)? {
-            if current > record.version {
-                return Ok(());
-            }
+        if let Some((current, _, _, _, _)) = self.sync_blob(id)?
+            && current > record.version
+        {
+            return Ok(());
         }
         if record.deleted {
             if self.connection.execute(
