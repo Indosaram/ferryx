@@ -12,6 +12,7 @@ pub mod pause;
 pub mod placement;
 pub mod posts;
 pub mod pull_request;
+pub mod reconcile;
 pub mod runner;
 pub mod settle;
 pub mod settle_checks;

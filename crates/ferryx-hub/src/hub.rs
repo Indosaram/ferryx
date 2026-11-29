@@ -41,6 +41,8 @@ impl Hub {
         // A checkpoint import staged `hub.sqlite.incoming`: swap it in before the pool exists.
         let pool =
             crate::checkpoint_import::open_with_staged_swap(&path, Utc::now().timestamp()).await?;
+        // Admission stays closed until this generation has looked at every open lane.
+        let startup = crate::lanes::reconcile::install_startup_latch();
         // T7: recompute the last two UTC days of supervisor measurements before anything is
         // served, so the health surfaces have a row on a fresh install and a restart after
         // midnight closes yesterday. Best-effort by design; see `supervisor::measurements`.
@@ -49,7 +51,6 @@ impl Hub {
         }
         crate::lanes::actions::migrate_legacy_file_only_lanes(&pool).await?;
         let stopper = crate::lanes::settle_stop::AgentControlStopper(Arc::clone(&control));
-        crate::lanes::settle_driver::resume_recorded_close_intents(&pool, Some(&stopper)).await?;
         if config.import_invoked {
             if let Some(source) = &config.import_from {
                 import_once(&pool, source).await?;
@@ -67,6 +68,52 @@ impl Hub {
             crate::config::normalize_slack_home(config.slack_home_channel.as_deref().unwrap_or(""))
         {
             config.slack_home_channel = Some(channel);
+        }
+        // Finish recorded closes, report lost lanes once, and leave every worktree in place.
+        // A failure keeps admission closed; the dispatcher retries before its first drain.
+        let probe = crate::lanes::reconcile::AgentControlProbe(Arc::clone(&control));
+        let reconciled = match crate::lanes::reconcile::reconcile_open_lanes(
+            &pool,
+            &probe,
+            Some(&stopper),
+        )
+        .await
+        {
+            Ok(report) => {
+                tracing::info!(
+                    resumed = report.resumed,
+                    reattached = report.reattached,
+                    lost = report.lost,
+                    failed = report.failed,
+                    parked = report.parked,
+                    left = report.left,
+                    "open lanes were reconciled at startup"
+                );
+                true
+            }
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "startup lane reconciliation failed; new work stays blocked until a later pass succeeds"
+                );
+                false
+            }
+        };
+        match crate::lanes::reconcile::build_lead_recovery_summary(&pool).await {
+            Ok(summary) => {
+                if let Err(error) =
+                    crate::lanes::reconcile::persist_lead_recovery_summary(&pool, &summary).await
+                {
+                    tracing::warn!(%error, "the lead recovery summary was not persisted");
+                }
+                if let Some(supervisor) = crate::meta::mhc_supervisor::installed() {
+                    supervisor.set_lead_recovery_context(summary);
+                }
+            }
+            Err(error) => tracing::warn!(%error, "the lead recovery summary was not built"),
+        }
+        if reconciled {
+            startup.mark_ready();
         }
         let mut policy = NotifyPolicy::from_env();
         policy.mode = crate::sessions::watch::effective_notify_mode(&pool).await?;
