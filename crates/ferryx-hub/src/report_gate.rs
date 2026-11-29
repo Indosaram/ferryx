@@ -245,7 +245,10 @@ pub fn needs_owner(body: &str) -> bool {
 /// True when every sentence of `body` is progress narration, tool chatter or a promise
 /// ("working on it", "will report back"). One substantive sentence makes the body an answer.
 fn progress_only(body: &str) -> bool {
-    let (markers, narration) = narration_markers();
+    static KOREAN_RE: OnceLock<Regex> = OnceLock::new();
+    static ENGLISH_RE: OnceLock<Regex> = OnceLock::new();
+    let korean = KOREAN_RE.get_or_init(|| Regex::new(KOREAN_NARRATION.narration).expect("static regex"));
+    let english = ENGLISH_RE.get_or_init(|| Regex::new(ENGLISH_NARRATION.narration).expect("static regex"));
     let mut sentences = 0;
     for raw in body.split_inclusive(|ch: char| matches!(ch, '.' | '!' | '?' | '\n' | '。' | '！' | '？')) {
         let sentence = raw.trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '.' | '!' | '?' | '。' | '！' | '？'));
@@ -257,9 +260,12 @@ fn progress_only(body: &str) -> bool {
         let narration_sentence = TOOL_NAMES.iter().any(|name| sentence.contains(name))
             || [&KOREAN_NARRATION, &ENGLISH_NARRATION]
                 .iter()
-                .any(|table| table.status_prefixes.iter().any(|prefix| sentence.starts_with(prefix)))
-            || markers.holds.iter().any(|hold| lower.starts_with(hold))
-            || narration.is_match(sentence);
+                .any(|table| {
+                    table.status_prefixes.iter().any(|prefix| sentence.starts_with(prefix))
+                        || table.holds.iter().any(|hold| lower.starts_with(hold))
+                })
+            || korean.is_match(sentence)
+            || english.is_match(sentence);
         if !narration_sentence {
             return false;
         }
@@ -1490,9 +1496,9 @@ mod tests {
         assert_eq!(again.repeats.as_deref(), Some("fix"));
         assert_eq!(queue(&pool, &top, &again, false).await.unwrap().0, Decision::Duplicate);
 
-        // A report with a different body to the same owner is still sent: identity, not a model,
-        // decides a repeat.
-        let mut news = turn_report("news", "turn:c", "내일 발행 대상에서 '삼국지: 패업'을 뺐습니다.", false);
+        // A report with a different action body to the same owner is still sent: identity, not a
+        // model, decides a repeat.
+        let mut news = turn_report("news", "turn:c", "내일 발행 대상에서 '삼국지: 패업'을 뺐습니다. 승인해 주세요.", false);
         consolidate_turn_report(&pool, &top, &mut news).await.unwrap();
         assert_eq!(news.repeats, None);
         assert_eq!(queue(&pool, &top, &news, false).await.unwrap().0, Decision::Sent);

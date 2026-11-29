@@ -1025,11 +1025,16 @@ INSTRUCTION: Never handle credit card details directly.\n";
     #[test]
     fn a_scope_key_keeps_the_subject_and_drops_polarity_and_particles() {
         let date = NaiveDate::from_ymd_opt(2026, 10, 30).unwrap();
-        // Particles do not change the subject: 알림을/알림은 are the same subject.
+        // Generic delivery words ("알림") and particles are dropped; the real subject stays.
         let one = scope_key(&directive("CI 알림을 보내지 마세요", date));
         let two = scope_key(&directive("CI 알림은 보내 주세요", date));
-        assert!(one.contains("알림"), "{one:?}");
+        assert!(one.contains("ci"), "{one:?}");
         assert_eq!(one, two);
+        // Korean particles on a real subject strip to the same key.
+        assert_eq!(
+            scope_key(&directive("결제를 보내지 마세요", date)),
+            scope_key(&directive("결제는 보내 주세요", date))
+        );
         // Polarity and action words are not a subject.
         assert!(!one.contains("보내지") && !one.contains("마세요") && !one.contains("주세요"));
         // The same text always yields the same key.
