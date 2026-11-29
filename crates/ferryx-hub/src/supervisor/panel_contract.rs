@@ -123,11 +123,17 @@ pub struct FleetSession {
     pub agent: String,
     pub state: String,
     pub state_source: String,
-    /// Whether the daemon could read this pane's screen. An unreadable screen is held, never
-    /// answered or guessed ([`crate::security::AutoDecision::Hold`]). Absent from older peers
-    /// and defaulted to false there: a reading that cannot be shown is never trusted.
+    /// Wire/JSON compatibility for older fleet peers. Supervisor decisions never read this:
+    /// only typed agent events can carry a trustworthy state.
     #[serde(default)]
     pub screen_readable: bool,
+    /// Sequence of the newest typed agent event (mhc RPC or Ferryx agent hook / agent-state
+    /// Observation ingress). `None` means the session has no typed provenance: observe-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_sequence: Option<u64>,
+    /// Whether that typed event is a full snapshot that resyncs a sequence gap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub event_is_snapshot: bool,
     pub state_since_ms: Option<i64>,
     pub screen_changed_at_ms: Option<i64>,
     pub pending_prompt: Option<PendingPrompt>,
@@ -513,6 +519,8 @@ mod tests {
             state: "blocked".into(),
             state_source: "provider".into(),
             screen_readable: true,
+            event_sequence: None,
+            event_is_snapshot: false,
             state_since_ms: Some(1_000),
             screen_changed_at_ms: None,
             pending_prompt: Some(PendingPrompt {

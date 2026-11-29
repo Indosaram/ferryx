@@ -7,7 +7,7 @@
 //! - a permission, approval or plan prompt: any permission expansion stays owner-required,
 //!   whatever a decision says ([`crate::security::auto_answer_decided`] never answers
 //!   either);
-//! - an unreadable screen: held, never guessed;
+//! - a prompt that did not arrive as a typed agent event: held, never guessed from screen text;
 //! - a decision of an older goal revision: an owner correction superseded it;
 //! - a decision for another prompt id, or a label that is not exactly one of the options;
 //! - two current decisions for the same prompt that disagree.
@@ -34,10 +34,13 @@ pub enum PromptKind {
 pub struct WorkerPrompt {
     pub prompt_id: String,
     pub kind: PromptKind,
-    /// False when the observer could not read the screen reliably.
+    /// Legacy wire field. Kept for JSON compatibility; supervisor decisions never read it.
+    #[serde(default)]
     pub screen_readable: bool,
     pub options: Vec<String>,
 }
+
+pub use crate::security::PromptSource;
 
 /// Where a recorded decision came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,8 +66,8 @@ pub struct PromptDecision {
 pub enum OwnerReason {
     /// A permission, approval or plan prompt.
     PermissionRequired,
-    /// The screen could not be read.
-    Unreadable,
+    /// No typed prompt event: the prompt came from screen text or an untyped source.
+    UntypedPrompt,
     /// No decision of the current revision names this prompt id.
     NoCurrentDecision,
     /// The decided label is not exactly one of the prompt's options.
@@ -96,12 +99,13 @@ pub fn routine_answer(
     prompt: &WorkerPrompt,
     goal_revision: i64,
     decisions: &[PromptDecision],
+    source: PromptSource,
 ) -> AnswerDecision {
     if prompt.kind != PromptKind::Question {
         return owner(OwnerReason::PermissionRequired);
     }
-    if !prompt.screen_readable {
-        return owner(OwnerReason::Unreadable);
+    if source != PromptSource::TypedEvent {
+        return owner(OwnerReason::UntypedPrompt);
     }
     let current: Vec<&PromptDecision> = decisions
         .iter()

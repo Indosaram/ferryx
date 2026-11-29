@@ -240,6 +240,8 @@ mod tests {
             state: state.into(),
             state_source: source.into(),
             screen_readable: true,
+            event_sequence: None,
+            event_is_snapshot: false,
             state_since_ms: None,
             screen_changed_at_ms: screen_changed_ago_secs.map(|secs| NOW - secs * 1000),
             pending_prompt: None,

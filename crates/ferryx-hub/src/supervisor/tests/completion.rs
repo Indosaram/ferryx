@@ -31,7 +31,7 @@ use crate::supervisor::admission::{
 };
 use crate::supervisor::answers::{
     routine_answer, AnswerDecision, DecisionSource, OwnerReason, PromptDecision, PromptKind,
-    WorkerPrompt,
+    PromptSource, WorkerPrompt,
 };
 use crate::supervisor::completion::{
     CompletionDriver, CompletionHandler, Verification, GRANT_EXCEEDED, JUDGE_UNAVAILABLE,
@@ -1866,7 +1866,7 @@ fn a_routine_question_is_answered_only_from_a_current_decision_with_its_exact_pr
     let prompt = question("p-7", &["Use tabs", "Use spaces"]);
     let decisions = [decided(3, "p-7", "Use spaces", DecisionSource::Contract)];
     assert_eq!(
-        routine_answer(&prompt, 3, &decisions),
+        routine_answer(&prompt, 3, &decisions, PromptSource::TypedEvent),
         AnswerDecision::Answer {
             prompt_id: "p-7".into(),
             option_index: 1,
@@ -1876,20 +1876,30 @@ fn a_routine_question_is_answered_only_from_a_current_decision_with_its_exact_pr
     );
     // An owner correction moved the revision: the old decision no longer answers.
     assert_eq!(
-        routine_answer(&prompt, 4, &decisions),
+        routine_answer(&prompt, 4, &decisions, PromptSource::TypedEvent),
         AnswerDecision::Owner {
             reason: OwnerReason::NoCurrentDecision
         }
     );
     // Another prompt id, or a label that is not exactly offered, goes to the owner.
     assert_eq!(
-        routine_answer(&question("p-8", &["Use tabs", "Use spaces"]), 3, &decisions),
+        routine_answer(
+            &question("p-8", &["Use tabs", "Use spaces"]),
+            3,
+            &decisions,
+            PromptSource::TypedEvent
+        ),
         AnswerDecision::Owner {
             reason: OwnerReason::NoCurrentDecision
         }
     );
     assert_eq!(
-        routine_answer(&question("p-7", &["Use tabs", "use spaces"]), 3, &decisions),
+        routine_answer(
+            &question("p-7", &["Use tabs", "use spaces"]),
+            3,
+            &decisions,
+            PromptSource::TypedEvent
+        ),
         AnswerDecision::Owner {
             reason: OwnerReason::LabelNotOffered
         }
@@ -1899,19 +1909,20 @@ fn a_routine_question_is_answered_only_from_a_current_decision_with_its_exact_pr
         decided(3, "p-7", "Use tabs", DecisionSource::Owner),
     ];
     assert_eq!(
-        routine_answer(&prompt, 3, &split),
+        routine_answer(&prompt, 3, &split, PromptSource::TypedEvent),
         AnswerDecision::Owner {
             reason: OwnerReason::ConflictingDecisions
         }
     );
-    let unreadable = WorkerPrompt {
-        screen_readable: false,
+    // A screen-only prompt is never answered, whatever its text or the decisions say.
+    let screen_only = WorkerPrompt {
+        screen_readable: true,
         ..prompt.clone()
     };
     assert_eq!(
-        routine_answer(&unreadable, 3, &decisions),
+        routine_answer(&screen_only, 3, &decisions, PromptSource::ObserveOnly),
         AnswerDecision::Owner {
-            reason: OwnerReason::Unreadable
+            reason: OwnerReason::UntypedPrompt
         }
     );
 }
@@ -1925,7 +1936,7 @@ fn a_permission_prompt_always_goes_to_the_owner() {
         };
         let decisions = [decided(1, "p-9", "Allow", DecisionSource::Owner)];
         assert_eq!(
-            routine_answer(&prompt, 1, &decisions),
+            routine_answer(&prompt, 1, &decisions, PromptSource::TypedEvent),
             AnswerDecision::Owner {
                 reason: OwnerReason::PermissionRequired
             },

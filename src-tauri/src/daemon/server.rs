@@ -357,6 +357,8 @@ mod prompt_changed_event_tests {
             state: "idle".into(),
             state_source: "telemetry".into(),
             screen_readable: true,
+            event_sequence: None,
+            event_is_snapshot: false,
             state_since_ms: None,
             screen_changed_at_ms: None,
             pending_prompt: None,
