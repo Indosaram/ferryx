@@ -9,6 +9,7 @@ import { clearStoredAccountOrigin, clearStoredAccountSessionToken, storeAccountO
 import * as attachTunnelModule from "./attachTunnel";
 import type { FetchLikeInit, TunnelResponse, TunnelTransport, TunnelWebSocket } from "./attachTunnel";
 import { RemoteApp } from "./RemoteApp";
+import { requireSidebarRow } from "./remoteSidebarTestUtils";
 
 vi.mock("./RemoteTerminal", () => ({ RemoteTerminal: () => <div data-testid="mock-remote-terminal" /> }));
 
@@ -158,7 +159,10 @@ beforeEach(() => {
           ],
         });
       }
-      if (path.startsWith("/api/v1/sessions")) return json({ revision: "1", completeness: "complete", sessions: [SESSION] });
+      if (path.startsWith("/api/v1/sessions")) {
+        if ((init?.method ?? "GET").toUpperCase() === "POST") return json({ revision: "1", session: SESSION });
+        return json({ revision: "1", completeness: "complete", sessions: [SESSION] });
+      }
       if (path.startsWith("/api/v1/workspace/select")) return json({ ok: true });
       return { status: 404, headers: {}, body: new Uint8Array(0) };
     }),
@@ -210,6 +214,23 @@ describe("RemoteApp phone home", () => {
     await waitFor(() => expect(supervisorCalls).toContain("GET /api/v1/supervisor"));
     await act(async () => fireEvent.click(within(card).getByRole("button", { name: "Turn on" })));
     await waitFor(() => expect(supervisorCalls).toContain("POST /api/v1/supervisor/start"));
+  });
+
+  it("opens a discovered worktree from the Worktrees tab into the existing session screen and navigates back", async () => {
+    render(<RemoteApp />);
+    const wtTab = await screen.findByTestId("phone-panel-start-session");
+    act(() => fireEvent.click(wtTab));
+    const inline = await screen.findByTestId("remote-worktrees-inline");
+    const mainRow = await waitFor(() => requireSidebarRow("ws-1", "main", inline), { timeout: 3000 });
+    await act(async () => {
+      fireEvent.click(mainRow);
+    });
+    expect(await screen.findByTestId("phone-session-screen")).toBeInTheDocument();
+    expect(screen.getByTestId("mobile-top-bar")).toBeInTheDocument();
+    act(() => fireEvent.click(screen.getByTestId("mobile-session-back")));
+    const returned = await screen.findByTestId("mobile-home");
+    expect(returned).toHaveAttribute("data-destination", "worktrees");
+    expect(screen.getByTestId("phone-home-nav")).toBeInTheDocument();
   });
 
   it("switches to the Worktrees tab and back to Supervisor via the bottom tab bar", async () => {

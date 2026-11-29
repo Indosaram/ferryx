@@ -29,7 +29,7 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, onRe
       data-home={destination === "worktrees" ? "panel-start" : "panel"}
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen pt-[env(safe-area-inset-top)] px-safe"
     >
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {destination === "worktrees" ? (
           <PullToRefreshContext.Provider value={refresh}>{worktrees}</PullToRefreshContext.Provider>
         ) : (
