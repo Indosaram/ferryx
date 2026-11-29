@@ -3290,7 +3290,7 @@ describe("remote terminal grid contract", () => {
         exitCode: null,
       };
       act(() => sockets[2].onmessage?.({ data: JSON.stringify(nonAuthFrame) }));
-      expect(screen.getByTestId("remote-terminal-outcome-unknown")).toHaveTextContent("We couldn't confirm whether this terminal recovered.");
+      expect(screen.getByTestId("remote-terminal-outcome-unknown")).toHaveTextContent("Connection status is unclear. Retry to reconnect to this terminal.");
       expect(screen.queryByTestId("remote-terminal-outcome")).toBeNull();
 
       view.unmount();
@@ -3927,6 +3927,58 @@ describe("remote terminal grid contract", () => {
         });
       });
       expect(screen.queryByTestId("remote-terminal-replay-gap")).toBeNull();
+
+      view.unmount();
+    });
+
+    it("holds pre-readiness typing for explicit Send after reconnect and offers Retry now during backoff", async () => {
+      vi.useFakeTimers();
+      vi.stubGlobal("WebSocket", MockWebSocket);
+      const onInputDrop = vi.fn();
+      const view = render(
+        <RemoteTerminal
+          sessionId="session-ux-recover"
+          token="token-abc"
+          onInputDrop={onInputDrop}
+        />,
+      );
+      const ws1 = socket();
+      act(() => ws1.onclose?.());
+
+      expect(screen.getByTestId("remote-terminal-retry-now")).toBeInTheDocument();
+      expect(connectionStatus()).toHaveTextContent(/Connecting · retry in \d+s/);
+
+      fireEvent.keyDown(surface(), { key: "h" });
+      fireEvent.keyDown(surface(), { key: "i" });
+      expect(onInputDrop).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("remote-terminal-dropped-input-bar")).toHaveTextContent("Unsent: hi");
+      expect(screen.queryByTestId("remote-terminal-resend-dropped")).toBeNull();
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("remote-terminal-retry-now"));
+        await Promise.resolve();
+      });
+      const ws2 = socket();
+      expect(ws2).not.toBe(ws1);
+
+      act(() => {
+        ws2.onopen?.();
+        ws2.onmessage?.({
+          data: JSON.stringify({
+            type: "grid",
+            cols: 80,
+            rows: 20,
+            cursor: hiddenCursor,
+            lines: [],
+          }),
+        });
+      });
+
+      expect(ws2.send).not.toHaveBeenCalledWith(expect.stringContaining("hi"));
+      const sendBtn = screen.getByTestId("remote-terminal-resend-dropped");
+      fireEvent.click(sendBtn);
+      expect(ws2.send).toHaveBeenCalledWith("hi");
+      expect(screen.queryByTestId("remote-terminal-dropped-input-bar")).toBeNull();
 
       view.unmount();
     });

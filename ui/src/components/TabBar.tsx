@@ -25,7 +25,7 @@ import { useShortcutOverrides } from "../lib/shortcutOverrides";
 import { getSystemPermissionsStatus } from "../lib/tauri";
 import { isTerminalTab, type FileTab, type WorkspaceTab } from "../lib/types";
 import type { TerminalTabDisplay } from "../state/tabDisplay";
-import { SortableTab } from "./tab-dnd/SortableTab";
+import { SortableTab, type TabConnectionState } from "./tab-dnd/SortableTab";
 import type { TabDropEdge } from "./tab-dnd/tabDragTypes";
 import { IconButton } from "./ui/IconButton";
 import { fileManagerActionLabel } from "./WorktreeList";
@@ -82,6 +82,7 @@ type TabBarProps = {
   activityByTabId?: Record<string, ActivitySummary | undefined>;
   /** Tabs the supervisor typed into moments ago; they carry the eye. */
   supervisorActingTabIds?: Record<string, boolean>;
+  connectionStateByTabId?: Record<string, TabConnectionState>;
   /** Resolved live text/tooltip per terminal tab; falls back to `tab.label` when absent. */
   tabDisplayById?: Record<string, TerminalTabDisplay | undefined>;
   /**
@@ -177,6 +178,7 @@ export function TabBar({
   unreadTabIds,
   activityByTabId,
   supervisorActingTabIds,
+  connectionStateByTabId,
   tabDisplayById,
   targetHostPlatform,
 }: TabBarProps) {
@@ -674,6 +676,7 @@ export function TabBar({
                 sleeping={sleeping}
                 activity={activityByTabId?.[tab.id]}
                 supervisorActing={Boolean(supervisorActingTabIds?.[tab.id])}
+                connectionState={connectionStateByTabId?.[tab.id]}
                 displayText={tabDisplayById?.[tab.id]?.text ?? fileTabLabelById[tab.id]}
                 displayTooltip={tabDisplayById?.[tab.id]?.tooltip}
                 fileTitle={fileTitle}

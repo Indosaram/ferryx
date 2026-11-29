@@ -45,7 +45,7 @@ export type BrowserEnginePaths = {
   profilesDir: string;
 };
 
-export type OpenSettingsDetail = { section: "browser"; anchor?: string };
+export type OpenSettingsDetail = { section: "browser" | "remote"; anchor?: string };
 export type OpenBrowserUrlDetail = { url: string; profileId?: string };
 
 export async function listBrowserExtensions(profile?: string): Promise<BrowserExtensionListing> {
@@ -87,7 +87,7 @@ export async function getBrowserEnginePaths(): Promise<BrowserEnginePaths> {
 }
 
 /** Asks the app shell to open Settings on `section`, optionally scrolling to an element id. */
-export function openSettingsSection(section: "browser", anchor?: string): void {
+export function openSettingsSection(section: OpenSettingsDetail["section"], anchor?: string): void {
   window.dispatchEvent(
     new CustomEvent<OpenSettingsDetail>(OPEN_SETTINGS_EVENT, { detail: { section, anchor } }),
   );

@@ -106,7 +106,7 @@ describe("SSH reconnect after daemon exit", () => {
       render(<TerminalPane session={session} active onReconnect={onReconnect} onOpenNewShell={onOpenNewShell} />);
 
       // When: user clicks Reconnect SSH.
-      const button = screen.getByRole("button", { name: "Reconnect SSH" });
+      const button = screen.getByRole("button", { name: "Reconnect" });
       fireEvent.click(button);
       fireEvent.click(button);
 
@@ -131,8 +131,8 @@ describe("SSH reconnect after daemon exit", () => {
     const { rerender } = render(<TerminalPane session={reconnectingSession} active />);
 
     // Then: overlay is visible with spinner and title, without requiring button activation.
-    expect(screen.getByRole("region")).toHaveTextContent("Reconnecting SSH...");
-    expect(screen.queryByRole("button", { name: "Reconnect SSH" })).toBeNull();
+    expect(screen.getByRole("region")).toHaveTextContent("Reconnecting...");
+    expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
 
     // When: reconnection succeeds and remote state transitions back to connected.
     const recoveredSession: TerminalSession = {
@@ -186,7 +186,7 @@ describe("SSH reconnect after daemon exit", () => {
 
     // When: reconnect fails.
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Reconnect SSH" }));
+      fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
     });
 
     // Then: alert shows the error message and preserves the stable pane.
@@ -194,7 +194,7 @@ describe("SSH reconnect after daemon exit", () => {
 
     // When: user retries.
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Reconnect SSH" }));
+      fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
     });
 
     // Then: reattachment succeeds and overlay disappears without minting a replacement backend.
@@ -210,8 +210,8 @@ describe("SSH reconnect after daemon exit", () => {
     };
     render(<TerminalPane session={expiredSession} active />);
 
-    expect(screen.getByText("Remote session expired")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Reconnect SSH" })).toBeNull();
+    expect(screen.getByText("Remote session ended")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
   });
 
   it("shows a recoverable pane when the queried daemon does not know the session", () => {
@@ -223,9 +223,9 @@ describe("SSH reconnect after daemon exit", () => {
     };
     render(<TerminalPane session={missingSession} active onReconnect={vi.fn()} />);
 
-    expect(screen.queryByText("Remote session expired")).toBeNull();
-    expect(screen.getByText("Remote connection lost. Retry to reattach to the running session.")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Reconnect SSH" })).toBeEnabled();
+    expect(screen.queryByText("Remote session ended")).toBeNull();
+    expect(screen.getByText("The session may still be running on the host.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();
   });
 
   it.each([
@@ -239,10 +239,17 @@ describe("SSH reconnect after daemon exit", () => {
     const onOpenNewShell = vi.fn().mockResolvedValue(undefined);
     render(<TerminalPane session={session} active onReconnect={vi.fn()} onOpenNewShell={onOpenNewShell} />);
 
-    // When: the user takes the escape.
+    // When: the user takes the escape (recoverable states ask for confirmation first).
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Open new shell" }));
     });
+    if (_state === "reconnecting" || _state === "disconnected") {
+      expect(onOpenNewShell).not.toHaveBeenCalled();
+      expect(screen.getByTestId("terminal-pane-replace-confirm")).toBeInTheDocument();
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Confirm replacing running session" }));
+      });
+    }
 
     // Then: a replacement shell is requested for this pane.
     expect(onOpenNewShell).toHaveBeenCalledExactlyOnceWith("pane");

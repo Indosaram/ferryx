@@ -75,7 +75,7 @@ describe("TerminalPane docked status bar", () => {
     expect(onReconnect).toHaveBeenCalledWith("pane");
   });
 
-  it("docks a final exit at the bottom with its exit time, and Enter opens a new shell", () => {
+  it("keeps a final exit docked on the same top edge with its exit time, and Enter opens a new shell", () => {
     vi.setSystemTime(new Date(2026, 10, 11, 14, 2));
     const onOpenNewShell = vi.fn();
     render(
@@ -86,8 +86,8 @@ describe("TerminalPane docked status bar", () => {
       />,
     );
     const bar = screen.getByTestId("terminal-pane-overlay");
-    expect(bar).toHaveAttribute("data-pane-status-edge", "bottom");
-    expect(screen.getByTestId("terminal-native-viewport")).toHaveStyle({ top: "0px", bottom: "36px" });
+    expect(bar).toHaveAttribute("data-pane-status-edge", "top");
+    expect(screen.getByTestId("terminal-native-viewport")).toHaveStyle({ top: "36px", bottom: "0px" });
     expect(bar.querySelector("time")).toHaveAttribute("datetime", new Date(2026, 10, 11, 14, 2).toISOString());
 
     fireEvent.keyDown(screen.getByTestId("native-terminal"), { key: "Enter", shiftKey: true });

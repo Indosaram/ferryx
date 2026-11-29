@@ -213,15 +213,8 @@ describe("Session recovery presentation cross-flow integration matrix", () => {
         />,
       );
 
-      // Verify transport-appropriate recovering headline
-      if (transport === "ssh") {
-        expect(screen.getByRole("heading", { name: "Reconnecting SSH..." })).toBeInTheDocument();
-      } else if (transport === "paired") {
-        // GAP-4: a paired pane names the machine it reconnects to, distinct from local and SSH copy.
-        expect(screen.getByRole("heading", { name: "Reconnecting to paired machine..." })).toBeInTheDocument();
-      } else {
-        expect(screen.getByRole("heading", { name: "Reconnecting session..." })).toBeInTheDocument();
-      }
+      // Verify unified recovering headline
+      expect(screen.getByRole("heading", { name: "Reconnecting..." })).toBeInTheDocument();
 
       // Verify structured reason rendered in status container
       expect(screen.getByText(recoveringSession.recoveryState!.reason!)).toBeInTheDocument();
@@ -250,14 +243,16 @@ describe("Session recovery presentation cross-flow integration matrix", () => {
       expect(onOpenNewShell).not.toHaveBeenCalled();
       expect(disposeAdmission).not.toHaveBeenCalled();
 
-      // Re-clicking retry in-flight cancels the previous admission subscription
+      // While checking, Retry disables repeat clicks and signals busy state
+      expect(retryBtn).toBeDisabled();
+      expect(retryBtn).toHaveAttribute("aria-busy", "true");
       fireEvent.click(retryBtn);
-      expect(disposeAdmission).toHaveBeenCalledTimes(1);
+      expect(onRefreshSessionIdentity).toHaveBeenCalledTimes(1);
       expect(onOpenNewShell).not.toHaveBeenCalled();
 
       // Unmounting cancels in-flight admission
       unmount();
-      expect(disposeAdmission).toHaveBeenCalledTimes(2);
+      expect(disposeAdmission).toHaveBeenCalledTimes(1);
     });
 
     it("renders blocked outcome with structured reason, retry, and no dead new shell escape", async () => {

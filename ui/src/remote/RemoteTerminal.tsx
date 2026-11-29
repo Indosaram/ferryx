@@ -96,6 +96,7 @@ type RemoteTerminalProps = {
   readonly showKeyDock?: boolean;
   /** Dials a local transport instead of a gateway socket (desktop compatibility renderer). */
   readonly createLocalSocket?: (sessionId: string) => WebSocketLike;
+  readonly connectionNoticeShown?: boolean;
 };
 
 export const MIN_TERMINAL_FONT_SIZE = 10;
@@ -152,6 +153,7 @@ const MAX_AUTO_RECONNECT_ATTEMPTS = 6;
 // Past the fast budget a pane keeps one redial in flight at a slow steady cadence. A fence race
 // is not a decision, so it must never leave the pane dead until someone finds the Retry button.
 const SLOW_REDIAL_DELAY_MS = 30000;
+const MAX_HELD_DROPPED_CHARS = 1024;
 
 const KEY_SEQUENCES = {
   tab: "\t",
@@ -724,6 +726,7 @@ export function RemoteTerminal({
   showTitleBar = true,
   showKeyDock = true,
   createLocalSocket,
+  connectionNoticeShown = false,
 }: RemoteTerminalProps) {
   const socketRef = useRef<WebSocket | WebSocketLike | null>(null);
   const dialEpochRef = useRef(0);
@@ -808,6 +811,8 @@ export function RemoteTerminal({
   const [replayGap, setReplayGap] = useState(false);
   const [, setDroppedInputBytes] = useState(0);
   const droppedInputBytesRef = useRef(0);
+  const [heldDroppedInput, setHeldDroppedInput] = useState("");
+  const [retryDelaySec, setRetryDelaySec] = useState<number | null>(null);
   const { settings, refreshNativePreferences } = useTerminalSettings(
     isTauriRuntime() ? undefined : { baseUrl: transportUrl, token },
   );
@@ -862,6 +867,13 @@ export function RemoteTerminal({
       const byteLength = typeof payload === "string"
         ? new TextEncoder().encode(payload).byteLength
         : payload.byteLength;
+      const text = typeof payload === "string" ? payload : new TextDecoder().decode(payload);
+      if (text.length > 0) {
+        setHeldDroppedInput((prev) => {
+          const combined = prev + text;
+          return combined.length > MAX_HELD_DROPPED_CHARS ? combined.slice(-MAX_HELD_DROPPED_CHARS) : combined;
+        });
+      }
       droppedInputBytesRef.current += byteLength;
       setDroppedInputBytes(droppedInputBytesRef.current);
       setInputOverflow(true);
@@ -947,6 +959,23 @@ export function RemoteTerminal({
     retryOwnerRef.current();
   }, []);
 
+  const resendHeldDroppedInput = useCallback(() => {
+    if (!isTerminalReadyRef.current || heldDroppedInput.length === 0) return;
+    const text = heldDroppedInput;
+    setHeldDroppedInput("");
+    droppedInputBytesRef.current = 0;
+    setDroppedInputBytes(0);
+    setInputOverflow(false);
+    sendInput(text);
+  }, [heldDroppedInput, sendInput]);
+
+  const dismissHeldDroppedInput = useCallback(() => {
+    setHeldDroppedInput("");
+    droppedInputBytesRef.current = 0;
+    setDroppedInputBytes(0);
+    setInputOverflow(false);
+  }, []);
+
   useLayoutEffect(() => {
     // A held tail belongs to the session that was on screen; never leak it into the next one.
     resetSinkState();
@@ -956,6 +985,7 @@ export function RemoteTerminal({
     setPendingInputBytes(0);
     setInputOverflow(false);
     setDroppedInputBytes(0);
+    setHeldDroppedInput("");
     setLineDraft("");
     setDockModifiers(NO_DOCK_MODIFIERS);
   }, [sessionId, activeTabId]);
@@ -1200,6 +1230,7 @@ export function RemoteTerminal({
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
+      if (!disposed) setRetryDelaySec(null);
     };
 
     const clearHandshakeTimer = () => {
@@ -1257,8 +1288,11 @@ export function RemoteTerminal({
         : Math.min(MAX_BACKOFF_DELAY_MS, BASE_BACKOFF_DELAY_MS * Math.pow(2, cappedAttempt)) * (1 - 0.5 * Math.random());
       backoffAttempt += 1;
       clearReconnectTimer();
+      const delaySec = Math.max(1, Math.round(delay / 1000));
+      if (!disposed) setRetryDelaySec(delaySec);
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
+        if (!disposed) setRetryDelaySec(null);
         dial(true);
       }, delay);
     };
@@ -2363,16 +2397,19 @@ export function RemoteTerminal({
     lineInputRef.current?.focus({ preventScroll: true });
   };
 
+  const outcomeVisible = terminalOutcome?.state === "blocked" || terminalOutcome?.state === "affirmative_exit" || terminalOutcome?.generation === null;
+  const retryInSeconds = !connected && !outcomeVisible ? retryDelaySec : null;
   const connectionLabel = connected
     ? "Live"
     : terminalOutcome?.state === "blocked"
     ? "Blocked"
     : terminalOutcome?.state === "affirmative_exit"
     ? "Exited"
+    : retryInSeconds !== null
+    ? `Connecting · retry in ${retryInSeconds}s`
     : "Connecting";
   const chip = "flex items-center gap-1.5 rounded-full border border-chat-border bg-chat-surface px-2 py-0.5 text-xs leading-tight";
   const iconButton = "flex size-7 shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring [@media(pointer:coarse)]:size-11";
-  const outcomeVisible = terminalOutcome?.state === "blocked" || terminalOutcome?.state === "affirmative_exit" || terminalOutcome?.generation === null;
   // Only a real foreign holder refusal is displaceable; an expired epoch or a dead session
   // needs a different recovery, so the takeover action never appears there.
   const canTakeOver =
@@ -2428,11 +2465,21 @@ export function RemoteTerminal({
           <span
             data-testid="remote-terminal-connection-status"
             role="status"
-            className={connected ? "sr-only" : `${chip} text-chat-foreground-secondary`}
+            className={connected || (connectionNoticeShown && !outcomeVisible && retryInSeconds === null) ? "sr-only" : `${chip} text-chat-foreground-secondary`}
           >
             {connected ? null : <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />}
             {connectionLabel}
           </span>
+          {!connected && !outcomeVisible && retryInSeconds !== null ? (
+            <button
+              type="button"
+              data-testid="remote-terminal-retry-now"
+              onClick={retryTerminal}
+              className="rounded-full border border-chat-border bg-chat-surface px-2 py-0.5 text-xs font-medium leading-tight text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              Retry now
+            </button>
+          ) : null}
           {showKeyDock ? (
             <button
               type="button"
@@ -2451,6 +2498,45 @@ export function RemoteTerminal({
           )}
         </span>
       </div>
+      {heldDroppedInput.length > 0 ? (
+        <div
+          data-testid="remote-terminal-dropped-input-bar"
+          role="status"
+          className="flex shrink-0 flex-wrap items-center gap-2 border-b border-chat-border bg-chat-surface px-2.5 py-1.5 text-xs text-chat-foreground"
+        >
+          <span className="min-w-0 flex-1 truncate font-mono text-chat-foreground-secondary" title={heldDroppedInput}>
+            Unsent: {heldDroppedInput.replace(/\r\n|\r|\n/g, "↵")}
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {connected ? (
+              <button
+                type="button"
+                data-testid="remote-terminal-resend-dropped"
+                onClick={resendHeldDroppedInput}
+                className="rounded bg-chat-primary px-2 py-0.5 font-medium text-chat-primary-foreground transition-colors hover:bg-chat-primary/90"
+              >
+                Send
+              </button>
+            ) : null}
+            <button
+              type="button"
+              data-testid="remote-terminal-copy-dropped"
+              onClick={() => { void navigator.clipboard?.writeText(heldDroppedInput).catch(() => undefined); }}
+              className="rounded border border-chat-border px-2 py-0.5 text-chat-foreground transition-colors hover:bg-chat-surface-hover"
+            >
+              Copy
+            </button>
+            <button
+              type="button"
+              data-testid="remote-terminal-dismiss-dropped"
+              onClick={dismissHeldDroppedInput}
+              className="rounded px-1.5 py-0.5 text-chat-foreground-secondary transition-colors hover:text-chat-foreground"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      ) : null}
       <div
         ref={surfaceRef}
         data-testid="remote-terminal-grid"
@@ -2591,7 +2677,7 @@ export function RemoteTerminal({
               <span>
                 {terminalOutcome && (terminalOutcome.state === "blocked" || terminalOutcome.state === "affirmative_exit")
                   ? terminalOutcomeCopy(terminalOutcome, canTakeOver)
-                  : "We couldn't confirm whether this terminal recovered."}
+                  : "Connection status is unclear. Retry to reconnect to this terminal."}
               </span>
               <button
                 type="button"

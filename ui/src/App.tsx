@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { STARTUP_TIMEOUT_MS } from "./lib/startupTimeout";
+import { OPEN_SETTINGS_EVENT, type OpenSettingsDetail } from "./lib/browserExtensions";
 import { withTimeout } from "./lib/withTimeout";
 import { useDesktopContinuity } from "./lib/useDesktopContinuity";
 import { deriveContinuitySelection } from "./lib/continuitySelection";
@@ -4952,6 +4953,15 @@ function WorkspaceApp({
     window.addEventListener("ferryx:open-file-preview", onOpenFilePreview);
     return () => window.removeEventListener("ferryx:open-file-preview", onOpenFilePreview);
   }, [openFilePreviewTab]);
+
+  useEffect(() => {
+    const onOpenSettings = (event: Event) => {
+      const section = (event as CustomEvent<OpenSettingsDetail>).detail?.section;
+      handleOpenSettingsRef.current(section);
+    };
+    window.addEventListener(OPEN_SETTINGS_EVENT, onOpenSettings);
+    return () => window.removeEventListener(OPEN_SETTINGS_EVENT, onOpenSettings);
+  }, []);
 
   useEffect(() => {
     let disposed = false;

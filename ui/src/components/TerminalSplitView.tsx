@@ -62,6 +62,7 @@ import { ChangesPanel } from "./ChangesPanel";
 import { RemoteDesktopPane } from "./RemoteDesktopPane";
 import { DagGraphView } from "./dag/DagGraphView";
 import { TabBar } from "./TabBar";
+import type { TabConnectionState } from "./tab-dnd/SortableTab";
 import { NativeTerminalVisibilityProvider } from "../lib/nativeTerminalVisibility";
 import { isChatSupportedAgent } from "../lib/paneChatPreferences";
 import { useAttentionFrameEnabled } from "../lib/notificationSettings";
@@ -955,6 +956,36 @@ function TabGroupView({
     }
     return ids;
   }, [supervisor, supervisorNow, tabs, sessions]);
+  const connectionStateByTabId: Record<string, TabConnectionState> = {};
+  const connectionRank: Record<TabConnectionState, number> = { reconnecting: 1, disconnected: 2, blocked: 3 };
+  for (const tab of tabs) {
+    const tabLayout = layout.layoutsByTabId?.[tab.id];
+    const sessionIds = new Set<string>(Object.values(tabLayout?.sessionIdsByLeafId ?? {}));
+    if (isTerminalTab(tab)) sessionIds.add(tab.sessionId);
+    let worst: TabConnectionState | undefined;
+    for (const sid of sessionIds) {
+      const session = sessions[sid];
+      if (!session || isStandbyBackendSessionId(session.backendSessionId)) continue;
+      let state: TabConnectionState | undefined;
+      if (session.recoveryState?.phase === "blocked") {
+        state = "blocked";
+      } else if (
+        session.recoveryState?.phase === "recovering" ||
+        session.remoteConnectionState === "reconnecting"
+      ) {
+        state = "reconnecting";
+      } else if (
+        session.remoteConnectionState === "disconnected" ||
+        session.remoteConnectionState === "missing" ||
+        session.remoteConnectionState === "expired" ||
+        session.remoteConnectionState === "legacyLost"
+      ) {
+        state = "disconnected";
+      }
+      if (state && (!worst || connectionRank[state] > connectionRank[worst])) worst = state;
+    }
+    if (worst) connectionStateByTabId[tab.id] = worst;
+  }
   const activeTab = tabs.find((tab) => tab.id === group.activeTabId) ?? tabs[0] ?? null;
   const isFocused = layout.focusedGroupId === groupId;
 
@@ -993,6 +1024,7 @@ function TabGroupView({
         unreadTabIds={unreadTabIds}
         activityByTabId={activityByTabId}
         supervisorActingTabIds={supervisorActingTabIds}
+        connectionStateByTabId={connectionStateByTabId}
         tabDisplayById={tabDisplayById}
         targetHostPlatform={targetHostPlatform}
         {...fileTabMenuHandlers}

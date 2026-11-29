@@ -7466,6 +7466,7 @@ export const RemoteHostConnection: React.FC<{
               onTakeoverConsumed={() => setTerminalRetry((current) => current.generation === terminalRetry.generation
                 ? { ...current, takeoverSessionId: null } : current)}
               onTakeOver={() => handleTakeOverTerminal(effectiveSessionId)}
+              connectionNoticeShown={Boolean(connectionStripModel && token)}
             />
           ) : null}
       </RemoteWorkspaceMirror>

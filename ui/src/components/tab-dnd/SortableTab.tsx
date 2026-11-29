@@ -1,6 +1,7 @@
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import {
+  AlertCircle,
   Eye,
   File,
   FileAudio,
@@ -10,11 +11,13 @@ import {
   FileVideo,
   GitCompare,
   Globe,
+  Loader2,
   Monitor,
   NotebookPen,
   Pin,
   Sheet,
   TerminalSquare,
+  WifiOff,
   X,
   type LucideIcon,
 } from "lucide-react";
@@ -39,6 +42,8 @@ const FILE_ICON_MAP: Record<FileTabIconKind, LucideIcon> = {
   text: File,
 };
 
+export type TabConnectionState = "reconnecting" | "disconnected" | "blocked";
+
 type SortableTabProps = {
   tab: WorkspaceTab;
   groupId: string;
@@ -48,6 +53,7 @@ type SortableTabProps = {
   sleeping?: boolean;
   activity?: ActivitySummary;
   supervisorActing?: boolean;
+  connectionState?: TabConnectionState;
   displayText?: string;
   displayTooltip?: string;
   fileTitle?: string;
@@ -70,6 +76,7 @@ export const SortableTab = memo(function SortableTab({
   sleeping = false,
   activity,
   supervisorActing = false,
+  connectionState,
   displayText,
   displayTooltip,
   fileTitle,
@@ -190,6 +197,37 @@ export const SortableTab = memo(function SortableTab({
           ) : null}
           {supervisorActing ? (
             <Eye data-testid="tab-supervisor-indicator" aria-label="Supervisor typing" className="size-3 shrink-0 text-foreground" />
+          ) : null}
+          {connectionState === "reconnecting" ? (
+            <span
+              data-testid="tab-connection-indicator"
+              data-connection-state="reconnecting"
+              aria-label="Reconnecting"
+              title="Reconnecting"
+              className="inline-flex size-3 shrink-0 items-center justify-center"
+            >
+              <Loader2 className="size-3 animate-spin text-status-warning motion-reduce:animate-none" aria-hidden="true" />
+            </span>
+          ) : connectionState === "blocked" ? (
+            <span
+              data-testid="tab-connection-indicator"
+              data-connection-state="blocked"
+              aria-label="Session recovery blocked"
+              title="Session recovery blocked"
+              className="inline-flex size-3 shrink-0 items-center justify-center"
+            >
+              <AlertCircle className="size-3 text-destructive" aria-hidden="true" />
+            </span>
+          ) : connectionState === "disconnected" ? (
+            <span
+              data-testid="tab-connection-indicator"
+              data-connection-state="disconnected"
+              aria-label="Connection lost"
+              title="Connection lost"
+              className="inline-flex size-3 shrink-0 items-center justify-center"
+            >
+              <WifiOff className="size-3 text-status-warning" aria-hidden="true" />
+            </span>
           ) : null}
           {activityIndicator ? (
             <span

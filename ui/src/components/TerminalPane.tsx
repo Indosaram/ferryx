@@ -1,4 +1,4 @@
-import { Loader2, RefreshCw, TerminalSquare } from "lucide-react";
+import { Loader2, RefreshCw, Settings2, TerminalSquare } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { TerminalActivity } from "../lib/activity";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../lib/agentIcon";
@@ -9,6 +9,9 @@ import { cn } from "../lib/cn";
 import { localSplitIntent, retryLocalSplit, cancelLocalSplit } from "../lib/localSplitLifecycle";
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
 import { canReplaceShellSession } from "../lib/shellReplacement";
+import { formatOutageDuration, recoveryReasonCode, recoveryReasonCopy } from "../lib/recoveryReasonCopy";
+import { pairedHostInventory } from "../lib/pairedHostInventory";
+import { openSettingsSection } from "../lib/browserExtensions";
 import {
   isSessionAutoResumeHeld,
   isSessionSleeping,
@@ -127,6 +130,10 @@ export function TerminalPane({
   const dockSearch = Boolean(searchOpen && !isMacShortcutPlatform());
   const advancedFeatures = useAdvancedFeatures();
   const [replacementError, setReplacementError] = useState<string | null>(null);
+  const [retryState, setRetryState] = useState<"idle" | "checking" | "failed">("idle");
+  const [confirmReplace, setConfirmReplace] = useState(false);
+  const [pairedRechecking, setPairedRechecking] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
   const titleId = useId();
   const descId = useId();
   const autoResumeKeyRef = useRef<string | null>(null);
@@ -241,20 +248,49 @@ export function TerminalPane({
     Boolean(onRefreshSessionIdentity) &&
     Boolean(session.backendSessionId);
   const affordanceDescription = resolveAffordanceErrorDescription(affordance);
-  const errorDescription =
+  // The blocked branch prints its own reason line, and an in-flight reconnect names its reason in
+  // the status line, so the description only carries what no other line on the bar shows.
+  const rawDescription =
     replacementError ??
     (isSshSession
-      ? isRecoveryBlocked ? null : recoveryState?.reason ?? session.remoteFailure?.message ?? null
-      : isAgentSession
-        ? affordanceDescription ?? session.backendUnavailableReason ?? null
-        : session.backendUnavailableReason ?? affordanceDescription ?? null);
+      ? isRecoveryBlocked || isSshReconnecting ? null : recoveryState?.reason ?? session.remoteFailure?.message ?? null
+      : isRecoveryBlocked || isLocalReconnecting
+        ? null
+        : isAgentSession
+          ? affordanceDescription ?? session.backendUnavailableReason ?? null
+          : session.backendUnavailableReason ?? affordanceDescription ?? null);
+  const errorDescription = replacementError ?? recoveryReasonCopy(rawDescription);
+  const errorDescriptionCode = replacementError ? null : recoveryReasonCode(rawDescription);
+  const blockedReasonText = retryState === "failed"
+    ? "Retry didn't reconnect. " + (recoveryReasonCopy(recoveryState?.reason) ?? "Recovery is blocked.")
+    : recoveryReasonCopy(recoveryState?.reason) ?? "Recovery is blocked.";
+  const blockedReasonCode = recoveryReasonCode(recoveryState?.reason);
+  const reconnectingReasonText = recoveryReasonCopy(recoveryState?.phase === "recovering" ? recoveryState.reason : null);
+
+  // A reconnect that settles within the grace window changes nothing on screen: the docked bar
+  // would otherwise resize the PTY (SIGWINCH) twice for a blip. Past the window the notice docks.
+  const isTransientOutage = !isRecoveryBlocked && !isRecoveryExited && (isSshSession ? isSshReconnecting : isLocalReconnecting);
+  const isRecoverableOutage = !isRecoveryBlocked && !isRecoveryExited &&
+    (isSshSession ? isSshReconnecting || isSshDisconnected : isLocalReconnecting || isLocalDisconnected);
+
+  useEffect(() => {
+    if (!isRecoverableOutage) setConfirmReplace(false);
+  }, [isRecoverableOutage]);
+  useEffect(() => {
+    if (!isRecoveryBlocked && !isRecoveryRecovering) setRetryState("idle");
+  }, [isRecoveryBlocked, isRecoveryRecovering]);
 
   const handleReconnect = async () => {
     if (isPending && !canRetryRecovery) return;
     if (canRetryRecovery) {
       if (onRefreshSessionIdentity) {
+        if (retryState === "checking") return;
         admissionDisposeRef.current?.();
-        const dispose = onRefreshSessionIdentity(session.id, () => undefined);
+        setRetryState("checking");
+        const dispose = onRefreshSessionIdentity(session.id, (result) => {
+          if (result.kind === "pending") return;
+          setRetryState(result.kind === "blocked" ? "failed" : "idle");
+        });
         admissionDisposeRef.current = typeof dispose === "function" ? dispose : null;
         return;
       }
@@ -301,6 +337,13 @@ export function TerminalPane({
     // pending for the same reason: its own reconnect may never settle. Only a replacement already
     // in flight (`pendingLocal`) blocks that escape.
     if ((isPending && !isLocalReconnecting && !isSshSession) || pendingLocal || !onOpenNewShell) return;
+    // While the outage is recoverable the old session may still be running; replacing it detaches
+    // that work from this pane, so the first press only asks for confirmation.
+    if (isRecoverableOutage && !confirmReplace) {
+      setConfirmReplace(true);
+      return;
+    }
+    setConfirmReplace(false);
     setPendingLocal(true);
     setReplacementError(null);
     try {
@@ -364,11 +407,6 @@ export function TerminalPane({
   }, [active, affordance.canReconnect, isAgentSession, isExited, isPending, isRecoveryBlocked, isRecoveryExited, isRemoteGone, isSshSession, onOpenNewShell, onReconnect, session.backendSessionId, session.id, session.reconnectLifecycle]);
 
   const splitStatusShown = Boolean(splitIntent && session.reconnectLifecycle !== "idle");
-  // A reconnect that settles within the grace window changes nothing on screen: the docked bar
-  // would otherwise resize the PTY (SIGWINCH) twice for a blip. Past the window the notice docks.
-  const isTransientOutage = !isRecoveryBlocked && !isRecoveryExited && (isSshSession ? isSshReconnecting : isLocalReconnecting);
-  const isRecoverableOutage = !isRecoveryBlocked && !isRecoveryExited &&
-    (isSshSession ? isSshReconnecting || isSshDisconnected : isLocalReconnecting || isLocalDisconnected);
   const [graceElapsed, setGraceElapsed] = useState(false);
   useEffect(() => {
     if (!isTransientOutage) {
@@ -379,13 +417,23 @@ export function TerminalPane({
     return () => clearTimeout(timer);
   }, [isTransientOutage]);
   const statusBarHidden = isExited && isTransientOutage && !graceElapsed;
-  // Recoverable outages dock at the top (the session may come back); final states dock at the bottom.
-  const statusBarEdge: "top" | "bottom" = isRecoverableOutage ? "top" : "bottom";
-  const topDocked = isExited && statusBarEdge === "top";
+  // Every connection or exit state docks on the same edge, so moving from "reconnecting" to a final
+  // state never makes the bar jump across the pane.
+  const statusBarEdge = "top" as const;
+  const topDocked = isExited;
   const [exitedAt, setExitedAt] = useState<number | null>(null);
   useEffect(() => {
     setExitedAt(isExited ? Date.now() : null);
   }, [isExited]);
+  // An outage counts from its first observation so the bar can say how long the pane has been down.
+  const outageStartedAt = isRecoverableOutage || isRecoveryBlocked ? exitedAt : null;
+  useEffect(() => {
+    if (outageStartedAt === null || statusBarHidden) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [outageStartedAt, statusBarHidden]);
+  const outageElapsed = outageStartedAt === null ? null : formatOutageDuration(now - outageStartedAt);
   const statusBarShown = (splitStatusShown || isExited || isSuspended) && !statusBarHidden;
   useLayoutEffect(() => {
     const bar = statusBarRef.current;
@@ -460,12 +508,30 @@ export function TerminalPane({
       );
     }
     if (!pairedMachineFeaturesEnabled || !onOpenNewShell) {
+      const recheck = () => {
+        if (pairedRechecking) return;
+        setPairedRechecking(true);
+        void pairedHostInventory.refresh().catch(() => undefined).finally(() => setPairedRechecking(false));
+      };
       return <div data-testid="paired-terminal-unavailable" role="status" className="flex h-full items-center justify-center p-6 text-center text-sm text-muted-foreground">
-        <div>
-          <h2 className="font-medium text-foreground">Paired terminal unavailable</h2>
-          <p>Native remote terminal support is not available in this version. The saved pane is retained; no replacement shell has been started.</p>
-          {session.remoteConnectionState === "expired" ? <p>The owning daemon reported this session expired.</p> : null}
-          <p>Reconnect and file or image actions are disabled. No Local or SSH fallback is used.</p>
+        <div className="flex max-w-md flex-col items-center gap-2">
+          <h2 className="font-medium text-foreground">Can't reach this machine's terminal</h2>
+          <p>
+            {session.remoteConnectionState === "expired"
+              ? "The machine reported that this session ended."
+              : "Ferryx can't open terminals on this machine right now. It may be offline, or need an update or a fresh pairing."}
+          </p>
+          <p>Your pane is kept. Nothing has been started in its place.</p>
+          <div className="mt-2 flex flex-wrap justify-center gap-2">
+            <Button type="button" size="sm" variant="secondary" disabled={pairedRechecking} aria-busy={pairedRechecking} onClick={recheck} className="h-7 text-[11px]">
+              {pairedRechecking ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <RefreshCw className="size-3.5" aria-hidden="true" />}
+              <span>{pairedRechecking ? "Checking..." : "Check again"}</span>
+            </Button>
+            <Button type="button" size="sm" variant="ghost" onClick={() => openSettingsSection("remote")} className="h-7 text-[11px]">
+              <Settings2 className="size-3.5" aria-hidden="true" />
+              <span>Machine settings</span>
+            </Button>
+          </div>
         </div>
       </div>;
     }
@@ -646,25 +712,23 @@ export function TerminalPane({
               </div>
             )}
 
-            <h2 id={titleId} className="min-w-[4rem] shrink-[0.2] truncate text-[12px] font-medium text-foreground">
+            <h2 id={titleId} className="min-w-[4rem] shrink-0 text-[12px] font-medium text-foreground">
               {isSshSession
                 ? isRecoveryBlocked
                   ? "Session recovery blocked"
                   : isRecoveryExited
                     ? "Remote session exited"
                     : isSshReconnecting
-                  ? "Reconnecting SSH..."
+                  ? "Reconnecting..."
                   : isSshExpired
-                    ? "Remote session expired"
+                    ? "Remote session ended"
                     : isSshLegacyLost
-                      ? "Legacy SSH session lost"
-                      : "SSH disconnected"
+                      ? "Session can't be restored"
+                      : "Connection lost"
                 : isLocalReconnecting
                   ? session.reconnectLifecycle === "spawning" || session.reconnectLifecycle === "binding"
                     ? "Starting shell..."
-                    : isPairedSession
-                      ? "Reconnecting to paired machine..."
-                      : "Reconnecting session..."
+                    : "Reconnecting..."
                   : isRecoveryBlocked
                     ? "Session recovery blocked"
                     : isStandbyShell
@@ -674,26 +738,32 @@ export function TerminalPane({
                         ? "Starting shell..."
                         : "Shell not running"
                     : isAgentSession
-                      ? "Session disconnected"
+                      ? "Connection lost"
                       : isPairedSession && !isRecoveryExited
-                        ? "Paired terminal disconnected"
+                        ? "Connection lost"
                         : session.exitCode != null && session.exitCode !== 0
                         ? `Shell exited (code ${session.exitCode})`
                         : "Shell exited"}
             </h2>
 
-            {exitedAt !== null && !isRecoverableOutage ? (
+            {outageElapsed !== null ? (
+              <span data-testid="terminal-pane-outage-elapsed" className="min-w-0 text-[12px] tabular-nums text-muted-foreground">
+                {isRecoveryBlocked ? `down ${outageElapsed}` : `for ${outageElapsed}`}
+              </span>
+            ) : null}
+
+            {exitedAt !== null && !isRecoverableOutage && !isRecoveryBlocked ? (
               <time dateTime={new Date(exitedAt).toISOString()} className="min-w-0 truncate text-[12px] tabular-nums text-muted-foreground">
                 {new Date(exitedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
               </time>
             ) : null}
 
             {isAgentSession ? (
-              <p className="min-w-0 truncate text-[12px] text-muted-foreground">{agentName}</p>
+              <p className="min-w-0 break-words text-[12px] text-muted-foreground">{agentName}</p>
             ) : null}
 
             {errorDescription ? (
-              <p id={descId} role={replacementError ? "alert" : undefined} className="min-w-0 truncate text-[12px] text-muted-foreground" title={errorDescription}>
+              <p id={descId} role={replacementError ? "alert" : undefined} className="min-w-0 break-words text-[12px] text-muted-foreground" title={errorDescriptionCode ?? undefined}>
                 {errorDescription}
               </p>
             ) : null}
@@ -702,21 +772,23 @@ export function TerminalPane({
               <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2">
                 {isRecoveryBlocked ? (
                   <>
-                    <p role="status" className="min-w-0 truncate text-[12px] text-muted-foreground">{recoveryState?.reason ?? "Recovery is blocked."}</p>
+                    <p role="status" className="min-w-0 break-words text-[12px] text-muted-foreground" title={blockedReasonCode ?? undefined}>{blockedReasonText}</p>
                     <div className="flex shrink-0 items-center gap-2">
                       {canRetryRecovery ? (
                         <Button
                           type="button"
                           size="sm"
                           variant="secondary"
-                          disabled={isPending}
-                          aria-busy={isPending}
+                          disabled={isPending || retryState === "checking"}
+                          aria-busy={isPending || retryState === "checking"}
                           aria-label="Retry session recovery"
                           onClick={handleReconnect}
                           className="h-7 shrink-0 text-[11px]"
                         >
-                          <RefreshCw className="size-3.5" aria-hidden="true" />
-                          <span>Retry</span>
+                          {retryState === "checking"
+                            ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                            : <RefreshCw className="size-3.5" aria-hidden="true" />}
+                          <span>{retryState === "checking" ? "Checking..." : "Retry"}</span>
                         </Button>
                       ) : null}
                       {onOpenNewShell && canReplaceShellSession(session) ? (
@@ -725,56 +797,70 @@ export function TerminalPane({
                           size="sm"
                           variant={canRetryRecovery ? "ghost" : "secondary"}
                           disabled={isPending}
-                          aria-label="Open new shell"
+                          aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                           onClick={handleOpenNewShell}
                           className="h-7 shrink-0 text-[11px]"
                         >
-                          <span>Open new shell</span>
+                          <span>{confirmReplace ? "Replace session" : "Open new shell"}</span>
                         </Button>
                       ) : null}
                     </div>
                   </>
                 ) : isRecoveryExited ? (
                   <>
-                    <p role="status" className="min-w-0 truncate text-[12px] text-muted-foreground">The remote owner confirmed this session exited.</p>
+                    <p role="status" className="min-w-0 break-words text-[12px] text-muted-foreground">The remote owner confirmed this session exited.</p>
                     {onOpenNewShell && canReplaceShellSession(session) ? (
                       <Button
                         type="button"
                         size="sm"
                         variant="secondary"
-                        aria-label="Open new shell"
+                        aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                         onClick={handleOpenNewShell}
                         className="h-7 shrink-0 text-[11px]"
                       >
-                        <span>Open new shell</span>
+                        <span>{confirmReplace ? "Replace session" : "Open new shell"}</span>
                       </Button>
                     ) : null}
                   </>
                 ) : isSshReconnecting ? (
                   <>
-                    <div role="status" className="flex min-w-0 items-center gap-2 truncate text-[12px] text-muted-foreground">
+                    <div role="status" className="flex min-w-0 items-center gap-2 text-[12px] text-muted-foreground">
                       <Loader2 className="size-4 animate-spin text-muted-foreground motion-reduce:animate-none" aria-hidden="true" />
-                      <span>Reconnecting to remote session...</span>
+                      <span>{reconnectingReasonText ?? "Ferryx keeps trying."}</span>
                     </div>
-                    {canRetryRecovery ? <Button type="button" size="sm" variant="secondary" className="h-7 shrink-0 text-[11px]" aria-label="Retry session recovery" onClick={handleReconnect}>Retry</Button> : null}
+                    {canRetryRecovery ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        disabled={retryState === "checking"}
+                        aria-busy={retryState === "checking"}
+                        aria-label="Retry session recovery"
+                        onClick={handleReconnect}
+                        className="h-7 shrink-0 text-[11px]"
+                      >
+                        {retryState === "checking" ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : null}
+                        <span>{retryState === "checking" ? "Checking..." : "Retry now"}</span>
+                      </Button>
+                    ) : null}
                     {onOpenNewShell ? (
                       <Button
                         type="button"
                         size="sm"
                         variant="ghost"
                         disabled={pendingLocal}
-                        aria-label="Open new shell"
+                        aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                         onClick={handleOpenNewShell}
                         className="h-7 shrink-0 text-[11px]"
                       >
-                        <span>Open new shell</span>
+                        <span>{confirmReplace ? "Replace session" : "Open new shell"}</span>
                       </Button>
                     ) : null}
                   </>
                 ) : isSshExpired ? (
                   <>
-                    <p className="min-w-0 truncate text-[12px] text-muted-foreground">
-                      The remote process has exited or is no longer available on the host.
+                    <p className="min-w-0 break-words text-[12px] text-muted-foreground">
+                      The process is no longer running on the host.
                     </p>
                     {onOpenNewShell ? (
                       <Button
@@ -782,18 +868,18 @@ export function TerminalPane({
                         size="sm"
                         variant="secondary"
                         disabled={pendingLocal}
-                        aria-label="Open new shell"
+                        aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                         onClick={handleOpenNewShell}
                         className="h-7 shrink-0 text-[11px]"
                       >
-                        <span>Open new shell</span>
+                        <span>{confirmReplace ? "Replace session" : "Open new shell"}</span>
                       </Button>
                     ) : null}
                   </>
                 ) : isSshLegacyLost ? (
                   <>
-                    <p className="min-w-0 truncate text-[12px] text-muted-foreground">
-                      This session was started before process-preserving reconnection was supported and cannot be restored.
+                    <p className="min-w-0 break-words text-[12px] text-muted-foreground">
+                      It was started by an older Ferryx version that can't reattach to it.
                     </p>
                     {onOpenNewShell ? (
                       <Button
@@ -801,18 +887,18 @@ export function TerminalPane({
                         size="sm"
                         variant="secondary"
                         disabled={pendingLocal}
-                        aria-label="Open new shell"
+                        aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                         onClick={handleOpenNewShell}
                         className="h-7 shrink-0 text-[11px]"
                       >
-                        <span>Open new shell</span>
+                        <span>{confirmReplace ? "Replace session" : "Open new shell"}</span>
                       </Button>
                     ) : null}
                   </>
                 ) : (
                   <>
-                    <p className="min-w-0 truncate text-[12px] text-muted-foreground">
-                      Remote connection lost. Retry to reattach to the running session.
+                    <p className="min-w-0 break-words text-[12px] text-muted-foreground">
+                      The session may still be running on the host.
                     </p>
                     <Button
                       type="button"
@@ -820,12 +906,12 @@ export function TerminalPane({
                       variant="secondary"
                       disabled={isPending || !onReconnect}
                       aria-busy={isPending}
-                      aria-label={isPending ? "Reconnecting SSH" : "Reconnect SSH"}
+                      aria-label={isPending ? "Reconnecting" : "Reconnect"}
                       onClick={handleReconnect}
                       className="h-7 shrink-0 text-[11px]"
                     >
-                      {isPending ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : null}
-                      <span>{isPending ? "Reconnecting..." : "Reconnect SSH"}</span>
+                      {isPending ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <RefreshCw className="size-3.5" aria-hidden="true" />}
+                      <span>{isPending ? "Reconnecting..." : "Reconnect"}</span>
                     </Button>
                     {onOpenNewShell ? (
                       <Button
@@ -833,11 +919,11 @@ export function TerminalPane({
                         size="sm"
                         variant="ghost"
                         disabled={pendingLocal}
-                        aria-label="Open new shell"
+                        aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                         onClick={handleOpenNewShell}
                         className="h-7 shrink-0 text-[11px]"
                       >
-                        <span>Open new shell</span>
+                        <span>{confirmReplace ? "Replace session" : "Open new shell"}</span>
                       </Button>
                     ) : null}
                   </>
@@ -847,21 +933,23 @@ export function TerminalPane({
               <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2">
                 {isRecoveryBlocked ? (
                   <>
-                    <p role="status" className="min-w-0 truncate text-[12px] text-muted-foreground">{recoveryState?.reason ?? "Recovery is blocked."}</p>
+                    <p role="status" className="min-w-0 break-words text-[12px] text-muted-foreground" title={blockedReasonCode ?? undefined}>{blockedReasonText}</p>
                     <div className="flex shrink-0 items-center gap-2">
                       {canRetryRecovery ? (
                         <Button
                           type="button"
                           size="sm"
                           variant="secondary"
-                          disabled={isPending}
-                          aria-busy={isPending}
+                          disabled={isPending || retryState === "checking"}
+                          aria-busy={isPending || retryState === "checking"}
                           aria-label="Retry session recovery"
                           onClick={handleReconnect}
                           className="h-7 shrink-0 text-[11px]"
                         >
-                          <RefreshCw className="size-3.5" aria-hidden="true" />
-                          <span>Retry</span>
+                          {retryState === "checking"
+                            ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                            : <RefreshCw className="size-3.5" aria-hidden="true" />}
+                          <span>{retryState === "checking" ? "Checking..." : "Retry"}</span>
                         </Button>
                       ) : null}
                       {onOpenNewShell && canReplaceShellSession(session) ? (
@@ -870,32 +958,46 @@ export function TerminalPane({
                           size="sm"
                           variant={canRetryRecovery ? "ghost" : "secondary"}
                           disabled={isPending}
-                          aria-label="Open new shell"
+                          aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                           onClick={handleOpenNewShell}
                           className="h-7 shrink-0 text-[11px]"
                         >
-                          <span>Open new shell</span>
+                          <span>{confirmReplace ? "Replace session" : "Open new shell"}</span>
                         </Button>
                       ) : null}
                     </div>
                   </>
                 ) : isLocalReconnecting ? (
                   <>
-                    <div role="status" className="flex min-w-0 items-center gap-2 truncate text-[12px] text-muted-foreground">
+                    <div role="status" className="flex min-w-0 items-center gap-2 text-[12px] text-muted-foreground">
                       <Loader2 className="size-4 animate-spin text-muted-foreground motion-reduce:animate-none" aria-hidden="true" />
-                      <span>{recoveryState?.reason ?? "Reconnecting session..."}</span>
+                      <span>{reconnectingReasonText ?? "Ferryx keeps trying."}</span>
                     </div>
-                    {canRetryRecovery ? <Button type="button" size="sm" variant="secondary" className="h-7 shrink-0 text-[11px]" aria-label="Retry session recovery" onClick={handleReconnect}>Retry</Button> : null}
+                    {canRetryRecovery ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        disabled={retryState === "checking"}
+                        aria-busy={retryState === "checking"}
+                        aria-label="Retry session recovery"
+                        onClick={handleReconnect}
+                        className="h-7 shrink-0 text-[11px]"
+                      >
+                        {retryState === "checking" ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : null}
+                        <span>{retryState === "checking" ? "Checking..." : "Retry now"}</span>
+                      </Button>
+                    ) : null}
                     {onOpenNewShell && canReplaceShellSession(session) ? (
                       <Button
                         type="button"
                         size="sm"
                         variant={canRetryRecovery ? "ghost" : "secondary"}
-                        aria-label="Open new shell"
+                        aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                         onClick={handleOpenNewShell}
                         className="h-7 shrink-0 text-[11px]"
                       >
-                        <span>Open new shell</span>
+                        <span>{confirmReplace ? "Replace session" : "Open new shell"}</span>
                       </Button>
                     ) : null}
                   </>
@@ -919,7 +1021,7 @@ export function TerminalPane({
                     {isPending ? (
                       <>
                         <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-                        <span>Reconnecting session...</span>
+                        <span>Reconnecting...</span>
                       </>
                     ) : canRetryRecovery || affordance.canRetry ? (
                       <>
@@ -944,7 +1046,7 @@ export function TerminalPane({
                     {isPending ? (
                       <>
                         <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-                        <span>Reconnecting session...</span>
+                        <span>Reconnecting...</span>
                       </>
                     ) : (
                       <>
@@ -964,7 +1066,7 @@ export function TerminalPane({
                     className="h-7 shrink-0 text-[11px]"
                   >
                     <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-                    <span>Reconnecting session...</span>
+                    <span>Reconnecting...</span>
                   </Button>
                 ) : onOpenNewShell && canReplaceShellSession(session) ? (
                   <Button
@@ -972,11 +1074,11 @@ export function TerminalPane({
                     size="sm"
                     variant="secondary"
                     disabled={isPending}
-                    aria-label="Open new shell"
+                    aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                     onClick={handleOpenNewShell}
                     className="h-7 shrink-0 text-[11px]"
                   >
-                    <span>Open new shell</span>
+                    <span>{confirmReplace ? "Replace session" : "Open new shell"}</span>
                   </Button>
                 ) : null}
               </div>
@@ -984,21 +1086,23 @@ export function TerminalPane({
               <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2">
                 {isRecoveryBlocked ? (
                   <>
-                    <p role="status" className="min-w-0 truncate text-[12px] text-muted-foreground">{recoveryState?.reason ?? "Recovery is blocked."}</p>
+                    <p role="status" className="min-w-0 break-words text-[12px] text-muted-foreground" title={blockedReasonCode ?? undefined}>{blockedReasonText}</p>
                     <div className="flex shrink-0 items-center gap-2">
                       {canRetryRecovery ? (
                         <Button
                           type="button"
                           size="sm"
                           variant="secondary"
-                          disabled={isPending}
-                          aria-busy={isPending}
+                          disabled={isPending || retryState === "checking"}
+                          aria-busy={isPending || retryState === "checking"}
                           aria-label="Retry session recovery"
                           onClick={handleReconnect}
                           className="h-7 shrink-0 text-[11px]"
                         >
-                          <RefreshCw className="size-3.5" aria-hidden="true" />
-                          <span>Retry</span>
+                          {retryState === "checking"
+                            ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                            : <RefreshCw className="size-3.5" aria-hidden="true" />}
+                          <span>{retryState === "checking" ? "Checking..." : "Retry"}</span>
                         </Button>
                       ) : null}
                       {onOpenNewShell && canReplaceShellSession(session) ? (
@@ -1007,37 +1111,51 @@ export function TerminalPane({
                           size="sm"
                           variant={canRetryRecovery ? "ghost" : "secondary"}
                           disabled={isPending}
-                          aria-label="Open new shell"
+                          aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                           onClick={handleOpenNewShell}
                           className="h-7 shrink-0 text-[11px]"
                         >
-                          <span>Open new shell</span>
+                          <span>{confirmReplace ? "Replace session" : "Open new shell"}</span>
                         </Button>
                       ) : null}
                     </div>
                   </>
                 ) : isLocalReconnecting ? (
                   <>
-                    <div role="status" className="flex min-w-0 items-center gap-2 truncate text-[12px] text-muted-foreground">
+                    <div role="status" className="flex min-w-0 items-center gap-2 text-[12px] text-muted-foreground">
                       <Loader2 className="size-4 animate-spin text-muted-foreground motion-reduce:animate-none" aria-hidden="true" />
-                      <span>{recoveryState?.reason ?? (isPairedSession ? "Reconnecting to paired machine..." : "Reconnecting to session...")}</span>
+                      <span>{reconnectingReasonText ?? "Ferryx keeps trying."}</span>
                     </div>
-                    {canRetryRecovery ? <Button type="button" size="sm" variant="secondary" className="h-7 shrink-0 text-[11px]" aria-label="Retry session recovery" onClick={handleReconnect}>Retry</Button> : null}
+                    {canRetryRecovery ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        disabled={retryState === "checking"}
+                        aria-busy={retryState === "checking"}
+                        aria-label="Retry session recovery"
+                        onClick={handleReconnect}
+                        className="h-7 shrink-0 text-[11px]"
+                      >
+                        {retryState === "checking" ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : null}
+                        <span>{retryState === "checking" ? "Checking..." : "Retry now"}</span>
+                      </Button>
+                    ) : null}
                     {onOpenNewShell && canReplaceShellSession(session) ? (
                       <Button
                         type="button"
                         size="sm"
                         variant={canRetryRecovery ? "ghost" : "secondary"}
-                        aria-label="Open new shell"
+                        aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                         onClick={handleOpenNewShell}
                         className="h-7 shrink-0 text-[11px]"
                       >
-                        <span>Open new shell</span>
+                        <span>{confirmReplace ? "Replace session" : "Open new shell"}</span>
                       </Button>
                     ) : null}
                   </>
                 ) : isStandbyShell && isPending ? (
-                  <div className="flex min-w-0 items-center gap-2 truncate text-[12px] text-muted-foreground">
+                  <div className="flex min-w-0 items-center gap-2 text-[12px] text-muted-foreground">
                     <Loader2 className="size-4 animate-spin text-muted-foreground motion-reduce:animate-none" aria-hidden="true" />
                     <span>Starting a new shell in this directory...</span>
                   </div>
@@ -1051,8 +1169,8 @@ export function TerminalPane({
                         disabled={isPending}
                         aria-busy={isPending}
                         aria-label={isPending
-                          ? isPairedSession ? "Reconnecting paired session" : "Reconnecting shell"
-                          : canRetryRecovery ? "Retry session recovery" : isPairedSession ? "Reconnect paired session" : "Reconnect shell"}
+                          ? "Reconnecting"
+                          : canRetryRecovery ? "Retry session recovery" : "Reconnect"}
                         onClick={handleReconnect}
                         className="h-7 shrink-0 text-[11px]"
                       >
@@ -1064,7 +1182,7 @@ export function TerminalPane({
                         ) : (
                           <>
                             <RefreshCw className="size-3.5" aria-hidden="true" />
-                            <span>{canRetryRecovery ? "Retry" : isPairedSession ? "Reconnect paired session" : "Reconnect shell"}</span>
+                            <span>{canRetryRecovery ? "Retry" : "Reconnect"}</span>
                           </>
                         )}
                       </Button>
@@ -1074,16 +1192,21 @@ export function TerminalPane({
                       size="sm"
                       variant={canReattach || canRetryRecovery ? "ghost" : "secondary"}
                       disabled={isPending || !onOpenNewShell || !canReplaceShellSession(session)}
-                      aria-label={isStandbyShell ? "Start shell" : "Open new shell"}
+                      aria-label={isStandbyShell ? "Start shell" : confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                       onClick={handleOpenNewShell}
                       className="h-7 shrink-0 text-[11px]"
                     >
-                      <span>{isStandbyShell ? "Start shell" : "Open new shell"}</span>
+                      <span>{isStandbyShell ? "Start shell" : confirmReplace ? "Replace session" : "Open new shell"}</span>
                     </Button>
                   </>
                 )}
               </div>
             )}
+            {confirmReplace ? (
+              <p role="alert" data-testid="terminal-pane-replace-confirm" className="basis-full text-[12px] text-status-warning">
+                The current session may still be running. Press Replace session again to start a new shell here and close the old one.
+              </p>
+            ) : null}
             {isPending || isTransientOutage || !statusBarHasAction ? null : (
               <kbd aria-hidden="true" className="hidden shrink-0 rounded border border-border px-1 font-mono text-[10px] text-muted-foreground sm:inline">
                 Enter
