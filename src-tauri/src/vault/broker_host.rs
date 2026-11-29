@@ -476,7 +476,10 @@ impl VaultBrokerSlot {
         &self,
         id: String,
         op: serde_json::Value,
-    ) -> Result<serde_json::Value, VaultBrokerError> {
+    ) -> super::owner_ipc::OwnerResult {
+        if let Some(result) = super::owner_ipc::try_dispatch_mcp(&op).await {
+            return result;
+        }
         let guard = self.host.lock().await;
         let host = guard.as_ref().ok_or(VaultBrokerError::Unavailable)?;
         let broker = Arc::clone(host.broker().ok_or(VaultBrokerError::Unavailable)?);

@@ -7,10 +7,10 @@ use serde::{Deserialize, Serialize};
 use crate::ipc::error::{IpcError, IpcErrorCode};
 use crate::vault::mcp_register::{
     self, AgentRegistrationStatus, CliRunner, InstallMethod, McpAgent, McpRegisterError,
-    RegistrationState, SystemCliRunner,
+    RegistrationState,
 };
 
-/// Result returned by [`cmd_vault_mcp_set`].
+/// Result returned by `cmd_vault_mcp_set`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultMcpSetResult {
@@ -42,7 +42,7 @@ pub struct SetMcpRequest<'a> {
     pub home_override: Option<&'a Path>,
 }
 
-/// Core blocking handler for [`cmd_vault_mcp_set`], injectable for isolated `TempDir` tests.
+/// Core blocking handler for `cmd_vault_mcp_set`, injectable for isolated `TempDir` tests.
 pub fn set_agent_registration(
     request: &SetMcpRequest<'_>,
     cli_runner: &dyn CliRunner,
@@ -83,6 +83,7 @@ pub fn set_agent_registration(
 }
 
 /// Lists MCP registration state (`enabled`, `disabled`, `user-modified`) per supported agent.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cmd_vault_mcp_list() -> Result<Vec<AgentRegistrationStatus>, IpcError> {
     crate::ipc::run_blocking(|| {
@@ -92,6 +93,7 @@ pub async fn cmd_vault_mcp_list() -> Result<Vec<AgentRegistrationStatus>, IpcErr
 }
 
 /// Enables or disables `ferryx-vault` MCP registration for a single agent.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cmd_vault_mcp_set(
     agent: String,
@@ -99,7 +101,7 @@ pub async fn cmd_vault_mcp_set(
 ) -> Result<VaultMcpSetResult, IpcError> {
     crate::ipc::run_blocking(move || {
         let request = SetMcpRequest { agent: &agent, enabled, home_override: None };
-        set_agent_registration(&request, &SystemCliRunner::default())
+        set_agent_registration(&request, &mcp_register::SystemCliRunner::default())
     })
     .await
 }
@@ -144,14 +146,18 @@ mod tests {
         let rows = json.as_array().expect("status array");
         assert_eq!(rows.len(), McpAgent::ALL.len());
         for row in rows {
-            assert!(row["enabled"].is_boolean(), "{row}");
+            assert_eq!(row["enabled"], false, "{row}");
             assert_eq!(row["supported"], true, "{row}");
         }
 
-        let enable = SetMcpRequest { agent: "mhc", enabled: true, home_override: Some(home.path()) };
+        let enable = SetMcpRequest {
+            agent: "claude",
+            enabled: true,
+            home_override: Some(home.path()),
+        };
         let enabled = set_agent_registration(&enable, &NoCliRunner).expect("enable");
         let json = serde_json::to_value(&enabled).expect("serialize set result");
-        assert_eq!(json["agent"], "mhc");
+        assert_eq!(json["agent"], "claude");
         assert_eq!(json["enabled"], true);
         assert_eq!(json["supported"], true);
         assert_eq!(json["state"], "enabled");
@@ -159,6 +165,29 @@ mod tests {
         assert!(json["backupPath"].is_string());
         assert_eq!(json["method"], "config-file");
         assert_eq!(json["preservedUserEntry"], false);
+
+        let after_enable = mcp_register::list_registrations(Some(home.path())).expect("list after");
+        let after_json = serde_json::to_value(&after_enable).expect("serialize statuses after");
+        let claude = after_json
+            .as_array()
+            .expect("array")
+            .iter()
+            .find(|row| row["agent"] == "claude")
+            .expect("claude row");
+        assert_eq!(claude["enabled"], true, "{claude}");
+        assert_eq!(claude["supported"], true, "{claude}");
+
+        let disable = SetMcpRequest {
+            agent: "claude",
+            enabled: false,
+            home_override: Some(home.path()),
+        };
+        let disabled = set_agent_registration(&disable, &NoCliRunner).expect("disable");
+        let disabled_json = serde_json::to_value(&disabled).expect("serialize disable result");
+        assert_eq!(disabled_json["agent"], "claude");
+        assert_eq!(disabled_json["enabled"], false);
+        assert_eq!(disabled_json["supported"], true);
+        assert_eq!(disabled_json["state"], "disabled");
     }
 
     #[test]

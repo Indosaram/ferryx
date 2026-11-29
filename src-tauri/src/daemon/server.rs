@@ -9980,13 +9980,14 @@ impl DaemonServer {
                 Ok(DaemonRequest::VaultOwnerV1 { op }) => {
                     match self.vault.owner(uuid::Uuid::new_v4().to_string(), op).await {
                         Ok(result) => DaemonResponse::VaultOwnerV1Ok { result },
-                        Err(error) => DaemonResponse::Error {
-                            message: "The vault broker is not serving this request".to_string(),
-                            code: Some(error.code().to_string()),
-                            // A successor is acquiring the writer lock; a client retries shortly
-                            // instead of dropping the owner's operation.
-                            details: Some(serde_json::json!({ "retry": true })),
-                        },
+                        Err(error) => {
+                            let (message, code, details) = error.to_daemon_error();
+                            DaemonResponse::Error {
+                                message,
+                                code,
+                                details,
+                            }
+                        }
                     }
                 }
                 Ok(DaemonRequest::Shutdown) => {
