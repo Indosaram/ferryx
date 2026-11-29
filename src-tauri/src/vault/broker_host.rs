@@ -332,6 +332,7 @@ async fn serve_agent_surface(
 pub struct VaultBrokerSlot {
     status: std::sync::Mutex<VaultBrokerStatus>,
     host: tokio::sync::Mutex<Option<VaultBrokerHost>>,
+    revocations: super::remote_lease::RemoteLeaseRevocationHub,
 }
 
 impl Default for VaultBrokerSlot {
@@ -346,7 +347,23 @@ impl VaultBrokerSlot {
         Self {
             status: std::sync::Mutex::new(VaultBrokerStatus::unavailable()),
             host: tokio::sync::Mutex::new(None),
+            revocations: super::remote_lease::RemoteLeaseRevocationHub::new(),
         }
+    }
+
+    /// Broadcast hub notified whenever a master owner revoke succeeds.
+    #[must_use]
+    pub fn revocations(&self) -> &super::remote_lease::RemoteLeaseRevocationHub {
+        &self.revocations
+    }
+
+    /// Clones the live broker handle when this slot owns the writer lock.
+    pub async fn broker(&self) -> Option<Arc<Broker>> {
+        self.host
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|host| host.broker().cloned())
     }
 
     /// Readiness without waiting on a running owner operation.
@@ -412,10 +429,15 @@ impl VaultBrokerSlot {
         id: String,
         op: serde_json::Value,
     ) -> Result<serde_json::Value, VaultBrokerError> {
+        let broadcast_revoke = super::remote_lease::revoke_from_owner_op(&op);
         let guard = self.host.lock().await;
         let host = guard.as_ref().ok_or(VaultBrokerError::Unavailable)?;
         let broker = host.broker().ok_or(VaultBrokerError::Unavailable)?;
-        super::owner_ipc::dispatch(broker, id, op).await
+        let result = super::owner_ipc::dispatch(broker, id, op).await?;
+        if let Some(revoke) = broadcast_revoke {
+            self.revocations.broadcast(revoke);
+        }
+        Ok(result)
     }
 }
 

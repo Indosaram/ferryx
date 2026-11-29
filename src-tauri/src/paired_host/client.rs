@@ -150,6 +150,10 @@ pub enum Operation {
         operation: String,
         body: serde_json::Value,
     },
+    /// Sealed remote vault lease request (`POST /api/v1/vault/lease`, `vaultRemoteLeaseV1`).
+    VaultLeaseRequest {
+        request: crate::vault::remote_lease::VaultLeaseRequestV1,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -189,6 +193,8 @@ pub enum OperationResult {
     Resources(crate::daemon::resource_usage::HostResourceSnapshot),
     /// The holder's answer to a supervisor request or observation.
     Supervisor(serde_json::Value),
+    /// Sealed lease grant returned by a vault-owning master (`vaultRemoteLeaseV1`).
+    VaultLeaseGrant(crate::vault::remote_lease::VaultLeaseGrantV1),
 }
 /// Desktop projection of [m::Repositories]: a registered row carries the desktop
 /// workspace id (`daemon:<sha256>`) next to the host's own id, so the caller can open
@@ -499,6 +505,10 @@ impl Operation {
             Self::Resources => {
                 path = "resources";
                 r.capability = Some(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
+            }
+            Self::VaultLeaseRequest { .. } => {
+                path = "vault/lease";
+                r.capability = Some(crate::vault::VAULT_REMOTE_LEASE_CAPABILITY);
             }
             Self::SupervisorRequest { .. } => {
                 path = "supervisor/request";
@@ -886,6 +896,13 @@ impl Operation {
                 r.method = Method::POST;
                 r.body = Some(
                     serde_json::to_vec(&serde_json::json!({ "account": account, "fence": fence }))
+                        .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
+            }
+            Self::VaultLeaseRequest { request } => {
+                r.method = Method::POST;
+                r.body = Some(
+                    serde_json::to_vec(request)
                         .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
             }
@@ -2356,12 +2373,17 @@ impl MachineClient {
             }
             false
         };
-        if route
+        if let Some(missing) = route
             .capability
             .into_iter()
             .chain(additional_capability)
-            .any(|c| !satisfies_capability(c))
+            .find(|c| !satisfies_capability(c))
         {
+            if missing == crate::vault::VAULT_REMOTE_LEASE_CAPABILITY {
+                return Err(ClientError::local(
+                    crate::vault::remote_lease::VAULT_REMOTE_UNSUPPORTED_CODE,
+                ));
+            }
             return Err(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE"));
         }
         let bytes = if matches!(request.operation, Operation::Capabilities) {
@@ -2723,6 +2745,7 @@ fn map_result(
         | Operation::LaneLifecycle { .. } => {
             OperationResult::Supervisor(decode(bytes)?)
         }
+        Operation::VaultLeaseRequest { .. } => OperationResult::VaultLeaseGrant(decode(bytes)?),
     })
 }
 

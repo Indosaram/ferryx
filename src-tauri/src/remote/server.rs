@@ -5262,7 +5262,7 @@ async fn get_capabilities(
     // The reference-chat host id this host publishes for itself. A mutation target names it;
     // `machineId` is a different value and never stands in for it.
     let reference_host_id = crate::remote::reference_chat::files::reference_host_id();
-    let capability_names = gateway_capability_names(
+    let mut capability_names = gateway_capability_names(
         state.machine_services.is_some(),
         device.access_scope == DeviceAccessScope::Machine,
         device.permission == DevicePermission::Control,
@@ -5273,6 +5273,13 @@ async fn get_capabilities(
             .is_some_and(|services| services.workspaces.catalog().is_ok()),
         crate::hub_runtime::supervisor_available(),
     );
+    if state.machine_services.is_some()
+        && device.access_scope == DeviceAccessScope::Machine
+        && device.permission == DevicePermission::Control
+        && state.vault_remote_lease_ready()
+    {
+        capability_names.push(crate::vault::VAULT_REMOTE_LEASE_CAPABILITY);
+    }
     let mut document = serde_json::json!({
         "apiVersion": 1,
         "daemonEpoch": state.daemon_epoch.load(std::sync::atomic::Ordering::Acquire).to_string(),
@@ -10515,6 +10522,50 @@ async fn structured_chat_close_session(
     Ok(structured_chat_ok(serde_json::json!({"ok": true})))
 }
 
+/// `POST /api/v1/vault/lease`: fulfills a remote sealed vault lease on the vault-owning master.
+async fn vault_remote_lease_request(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, Refusal> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let _admission = super::workspace_api::admit(Arc::clone(&state), headers.clone(), true, &id).await?;
+    let device = authenticate_machine_request(&state, &headers).map_err(|response| *response)?;
+    let request: crate::vault::remote_lease::VaultLeaseRequestV1 =
+        super::machine_protocol::decode_json(&body, super::machine_protocol::MACHINE_JSON_MAX_BYTES)
+            .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
+    let Some(slot) = state.vault_broker() else {
+        return Err(machine_error(StatusCode::SERVICE_UNAVAILABLE, "BROKER_UNAVAILABLE").into());
+    };
+    let Some(broker) = slot.broker().await else {
+        return Err(machine_error(StatusCode::SERVICE_UNAVAILABLE, "BROKER_UNAVAILABLE").into());
+    };
+    let principal = format!("ferryx:remote:{}", device.id);
+    match crate::vault::remote_lease::handle_remote_lease_request(&broker, &principal, &request)
+        .await
+    {
+        Ok(grant) => Ok((
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(grant),
+        )
+            .into_response()),
+        Err(error) => {
+            use crate::vault::remote_lease::RemoteLeaseError;
+            let status = match error {
+                RemoteLeaseError::HttpExecutedOnMasterOnly
+                | RemoteLeaseError::UnsupportedPurpose
+                | RemoteLeaseError::InterpreterNotApproved => StatusCode::UNPROCESSABLE_ENTITY,
+                RemoteLeaseError::Denied | RemoteLeaseError::Rejected => StatusCode::FORBIDDEN,
+                RemoteLeaseError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+                RemoteLeaseError::BrokerUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            Err(machine_error(status, error.code()).into())
+        }
+    }
+}
+
 pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
     let cors_state = Arc::clone(&state);
     let cors = CorsLayer::new()
@@ -10540,6 +10591,12 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             get(super::repo_discovery::repositories),
         )
         .route("/api/v1/resources", get(super::resources_api::read))
+        .route(
+            "/api/v1/vault/lease",
+            post(vault_remote_lease_request).layer(axum::extract::DefaultBodyLimit::max(
+                super::machine_protocol::MACHINE_JSON_MAX_BYTES,
+            )),
+        )
         .route("/api/v1/themes", get(super::theme_api::list_themes))
         .route(
             "/api/v1/themes/{themeId}/background",

@@ -882,6 +882,8 @@ pub struct RemoteGatewayState {
     /// The daemon's paired-host service, set once by the daemon. The HTTP gateway forwards a
     /// paired computer's stop or decision answer through it in-process, as the calling device.
     paired_hosts: RwLock<Option<crate::paired_host::service::PairedHostService>>,
+    /// The daemon's in-process vault broker slot, set once by the daemon.
+    vault_broker: RwLock<Option<Arc<crate::vault::VaultBrokerSlot>>>,
     snapshot_cache: RwLock<Option<WorkspaceCacheEntry>>,
     snapshot_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
@@ -1239,6 +1241,7 @@ impl RemoteGatewayState {
             admission_controller: Arc::new(AdmissionController::new()),
             browser_service_epoch: AtomicU64::new(1),
             paired_hosts: RwLock::new(None),
+            vault_broker: RwLock::new(None),
             snapshot_cache: RwLock::new(None),
             snapshot_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
@@ -1256,6 +1259,21 @@ impl RemoteGatewayState {
 
     pub(crate) fn paired_hosts(&self) -> Option<crate::paired_host::service::PairedHostService> {
         self.paired_hosts.read().clone()
+    }
+
+    pub(crate) fn set_vault_broker(&self, vault: Arc<crate::vault::VaultBrokerSlot>) {
+        *self.vault_broker.write() = Some(vault);
+    }
+
+    pub(crate) fn vault_broker(&self) -> Option<Arc<crate::vault::VaultBrokerSlot>> {
+        self.vault_broker.read().clone()
+    }
+
+    pub(crate) fn vault_remote_lease_ready(&self) -> bool {
+        self.vault_broker
+            .read()
+            .as_ref()
+            .is_some_and(|slot| slot.is_ready())
     }
 
     #[cfg(test)]

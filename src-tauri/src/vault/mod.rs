@@ -7,12 +7,14 @@
 
 pub mod broker_host;
 pub mod owner_ipc;
+pub mod remote_lease;
 
 pub use broker_host::{
     vault_home, VaultBrokerError, VaultBrokerErrorCode, VaultBrokerHost, VaultBrokerSlot,
     VaultBrokerStatus, BROKER_ACQUIRE_TIMEOUT, VAULT_AGENT_PORT_FILE, VAULT_AGENT_SOCKET_FILE,
     VAULT_AGENT_TOKEN_FILE, VAULT_BROKER_CAPABILITY,
 };
+pub use remote_lease::VAULT_REMOTE_LEASE_CAPABILITY;
 
 /// Whether this process should start the broker at daemon startup.
 ///

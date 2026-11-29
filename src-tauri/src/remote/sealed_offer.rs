@@ -4,6 +4,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use rand::RngCore;
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
 
 pub const SEALED_OFFER_PREFIX: &str = "ferryx-offer-v1";
 pub const SEALED_OFFER_HEADER: usize = 32 + 12;
@@ -47,28 +48,26 @@ fn decode_key(value: &str) -> Result<[u8; 32], SealError> {
     bytes.try_into().map_err(|_| SealError::BadKeyEncoding)
 }
 
-/// Seals `plaintext` so only the holder of `recipient_attach_public_key` can open it.
-/// The relay carrying the result sees an ephemeral public key, a nonce, and ciphertext.
-pub fn seal_offer(
+/// Seals `plaintext` so only the holder of `recipient_attach_public_key` can open it under
+/// an explicit domain-separated associated-data string.
+pub(crate) fn seal_with_aad(
     recipient_attach_public_key: &str,
-    machine_id: &str,
-    enrollment_epoch: &str,
+    aad: &str,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, SealError> {
     let recipient = PublicKey::from(decode_key(recipient_attach_public_key)?);
     let ephemeral = StaticSecret::random_from_rng(rand::rngs::OsRng);
     let ephemeral_public = PublicKey::from(&ephemeral);
     let shared = ephemeral.diffie_hellman(&recipient);
-    let key = derive_key(
+    let key = Zeroizing::new(derive_key(
         shared.as_bytes(),
         ephemeral_public.as_bytes(),
         recipient.as_bytes(),
-    );
+    ));
 
     let mut nonce_bytes = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
-    let cipher = ChaCha20Poly1305::new_from_slice(&key).map_err(|_| SealError::BadKeyEncoding)?;
-    let aad = associated_data(machine_id, enrollment_epoch);
+    let cipher = ChaCha20Poly1305::new_from_slice(&*key).map_err(|_| SealError::BadKeyEncoding)?;
     let ciphertext = cipher
         .encrypt(
             Nonce::from_slice(&nonce_bytes),
@@ -86,16 +85,16 @@ pub fn seal_offer(
     Ok(sealed)
 }
 
-pub fn open_offer(
+/// Opens bytes sealed by [`seal_with_aad`] under the matching associated-data string.
+pub(crate) fn open_with_aad(
     recipient_attach_identity: &super::attach_identity::AttachIdentity,
-    machine_id: &str,
-    enrollment_epoch: &str,
+    aad: &str,
     sealed: &[u8],
 ) -> Result<Vec<u8>, SealError> {
     if sealed.len() <= SEALED_OFFER_HEADER {
         return Err(SealError::ShortSealed);
     }
-    let recipient_private = decode_key(&recipient_attach_identity.private_key)?;
+    let recipient_private = Zeroizing::new(decode_key(&recipient_attach_identity.private_key)?);
     let recipient_public = decode_key(&recipient_attach_identity.public_key)?;
     let ephemeral_public: [u8; 32] = sealed[..32]
         .try_into()
@@ -103,11 +102,14 @@ pub fn open_offer(
     let nonce_bytes = &sealed[32..SEALED_OFFER_HEADER];
     let ciphertext = &sealed[SEALED_OFFER_HEADER..];
 
-    let secret = StaticSecret::from(recipient_private);
+    let secret = StaticSecret::from(*recipient_private);
     let shared = secret.diffie_hellman(&PublicKey::from(ephemeral_public));
-    let key = derive_key(&shared.to_bytes(), &ephemeral_public, &recipient_public);
-    let cipher = ChaCha20Poly1305::new_from_slice(&key).map_err(|_| SealError::BadKeyEncoding)?;
-    let aad = associated_data(machine_id, enrollment_epoch);
+    let key = Zeroizing::new(derive_key(
+        &shared.to_bytes(),
+        &ephemeral_public,
+        &recipient_public,
+    ));
+    let cipher = ChaCha20Poly1305::new_from_slice(&*key).map_err(|_| SealError::BadKeyEncoding)?;
     cipher
         .decrypt(
             Nonce::from_slice(nonce_bytes),
@@ -117,6 +119,28 @@ pub fn open_offer(
             },
         )
         .map_err(|_| SealError::DecryptFailed)
+}
+
+/// Seals `plaintext` so only the holder of `recipient_attach_public_key` can open it.
+/// The relay carrying the result sees an ephemeral public key, a nonce, and ciphertext.
+pub fn seal_offer(
+    recipient_attach_public_key: &str,
+    machine_id: &str,
+    enrollment_epoch: &str,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, SealError> {
+    let aad = associated_data(machine_id, enrollment_epoch);
+    seal_with_aad(recipient_attach_public_key, &aad, plaintext)
+}
+
+pub fn open_offer(
+    recipient_attach_identity: &super::attach_identity::AttachIdentity,
+    machine_id: &str,
+    enrollment_epoch: &str,
+    sealed: &[u8],
+) -> Result<Vec<u8>, SealError> {
+    let aad = associated_data(machine_id, enrollment_epoch);
+    open_with_aad(recipient_attach_identity, &aad, sealed)
 }
 
 #[cfg(test)]

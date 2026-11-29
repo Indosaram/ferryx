@@ -60,6 +60,8 @@ pub const TERMINAL_CONTINUE_CAPABILITY: &str = "terminalContinueV1";
 pub const REMOTE_DESKTOP_CAPABILITY: &str = "remoteDesktopV1";
 /// Advertised only while this daemon owns the in-process keyferryx writer lock.
 pub const VAULT_BROKER_CAPABILITY: &str = crate::vault::VAULT_BROKER_CAPABILITY;
+/// Advertised only while this daemon supports relay-carried sealed remote vault leases.
+pub const VAULT_REMOTE_LEASE_CAPABILITY: &str = crate::vault::VAULT_REMOTE_LEASE_CAPABILITY;
 /// Error code of a `PasteWrite` chunk that was refused or unwound by `CancelPaste`. Its
 /// details carry the exact `bytesWritten` of that chunk.
 pub const PASTE_CANCELLED_CODE: &str = "PASTE_CANCELLED";

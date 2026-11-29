@@ -4737,7 +4737,9 @@ impl DaemonServer {
             });
         }
 
+        let vault = Arc::new(crate::vault::VaultBrokerSlot::new());
         remote_state.set_paired_hosts(paired_hosts.clone());
+        remote_state.set_vault_broker(Arc::clone(&vault));
         Self {
             paired_hosts,
             session_router,
@@ -4771,7 +4773,7 @@ impl DaemonServer {
             #[cfg(test)]
             test_pane_pids: Mutex::new(std::collections::HashSet::new()),
             protocol_reporters,
-            vault: Arc::new(crate::vault::VaultBrokerSlot::new()),
+            vault,
         }
     }
 
@@ -9121,6 +9123,8 @@ impl DaemonServer {
                     // client that sees it can act on the vault instead of retrying.
                     if self.vault.is_ready() {
                         capabilities.push(crate::daemon::protocol::VAULT_BROKER_CAPABILITY.into());
+                        capabilities
+                            .push(crate::daemon::protocol::VAULT_REMOTE_LEASE_CAPABILITY.into());
                     }
                     DaemonResponse::CapabilitiesOk { capabilities }
                 },
