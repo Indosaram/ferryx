@@ -31,6 +31,7 @@ pub const VAULT_CORRUPTED: &str = "BROWSER_VAULT_CORRUPTED";
 pub const VAULT_NOT_FOUND: &str = "BROWSER_VAULT_NOT_FOUND";
 pub const VAULT_PROMPT_EXPIRED: &str = "BROWSER_VAULT_PROMPT_EXPIRED";
 pub const VAULT_REAUTH_FAILED: &str = "BROWSER_VAULT_REAUTH_FAILED";
+pub const VAULT_MIGRATION_FAILED: &str = crate::browser::vault::MIGRATION_FAILED;
 
 struct Vault {
     store: Mutex<Option<VaultStore>>,
@@ -50,8 +51,8 @@ impl Vault {
         }
     }
 
-    /// Opens the store if it is not open yet. Blocking: may wait on an OS keystore prompt, but
-    /// without holding the store, prompts or backend locks.
+    /// Opens the legacy store if it is not open yet. Used by concurrency unit tests.
+    #[cfg(test)]
     fn ensure_open(&self, dir: &Path, keystore: &dyn keystore::KeyStore) -> Result<(), VaultError> {
         if self.store.lock().is_some() {
             return Ok(());
@@ -66,14 +67,51 @@ impl Vault {
         Ok(())
     }
 
-    /// Runs `f` on the open store and the pending prompts (opening the store first). Blocking.
-    fn with_open<T>(
+    /// Opens the unified vault (`keyferryx_core::store::Store`), running verified first-open
+    /// migration from `<legacy_dir>/vault.json` when needed and falling back cleanly on failure.
+    fn ensure_open_unified(
         &self,
-        dir: &Path,
+        paths: vault::MigrationPaths<'_>,
+        keystore: &dyn keystore::KeyStore,
+    ) -> Result<(), VaultError> {
+        if self.store.lock().is_some() {
+            return Ok(());
+        }
+        let _opening = self.opening.lock();
+        if self.store.lock().is_some() {
+            return Ok(());
+        }
+        *self.backend.lock() = keystore.backend();
+        let outcome = vault::open_or_migrate(paths, keystore)?;
+        match &outcome.status {
+            vault::MigrationStatus::Migrated { migrated_count, backup_path } => {
+                tracing::info!(
+                    migrated_count,
+                    backup = %backup_path.display(),
+                    "migrated browser vault logins into unified keyferryx store"
+                );
+            }
+            vault::MigrationStatus::Failed { code, reason } => {
+                tracing::error!(
+                    code,
+                    %reason,
+                    "browser vault migration aborted; keeping legacy store active"
+                );
+            }
+            vault::MigrationStatus::AlreadyMigrated | vault::MigrationStatus::NoLegacyStore => {}
+        }
+        *self.store.lock() = Some(outcome.store);
+        Ok(())
+    }
+
+    /// Runs `f` on the open unified store and the pending prompts (opening/migrating first).
+    fn with_open_unified<T>(
+        &self,
+        paths: vault::MigrationPaths<'_>,
         keystore: &dyn keystore::KeyStore,
         f: impl FnOnce(&mut VaultStore, &mut PendingPrompts) -> Result<T, VaultError>,
     ) -> Result<T, VaultError> {
-        self.ensure_open(dir, keystore)?;
+        self.ensure_open_unified(paths, keystore)?;
         let mut store = self.store.lock();
         let store = store.as_mut().ok_or_else(not_open)?;
         let mut prompts = self.prompts.lock();
@@ -103,6 +141,7 @@ pub(crate) fn vault_error(error: VaultError) -> IpcError {
         VaultError::NotFound(_) => IpcErrorCode::Custom(VAULT_NOT_FOUND.into()),
         VaultError::PromptExpired => IpcErrorCode::Custom(VAULT_PROMPT_EXPIRED.into()),
         VaultError::InvalidArgument(_) => IpcErrorCode::InvalidArgument,
+        VaultError::MigrationFailed(_) => IpcErrorCode::Custom(VAULT_MIGRATION_FAILED.into()),
         VaultError::Io(_) => IpcErrorCode::IoError,
     };
     IpcError::new(code, message)
@@ -122,10 +161,17 @@ where
     F: FnOnce(&mut VaultStore, &mut PendingPrompts) -> Result<T, VaultError> + Send + 'static,
 {
     let dir = vault_dir(app)?;
+    let unified_home = crate::vault::vault_home();
     let vault = Arc::clone(&VAULT);
     crate::ipc::run_blocking(move || {
         let keystore = keystore::platform(&dir);
-        vault.with_open(&dir, keystore.as_ref(), f).map_err(vault_error)
+        let paths = vault::MigrationPaths {
+            unified_home: &unified_home,
+            legacy_dir: &dir,
+        };
+        vault
+            .with_open_unified(paths, keystore.as_ref(), f)
+            .map_err(vault_error)
     })
     .await
 }
@@ -144,8 +190,13 @@ impl crate::browser::import::ingest::PasswordVault for AppVault {
         &self,
         f: &mut dyn FnMut(&mut VaultStore) -> Result<(), VaultError>,
     ) -> Result<(), VaultError> {
+        let unified_home = crate::vault::vault_home();
         let keystore = keystore::platform(&self.dir);
-        VAULT.ensure_open(&self.dir, keystore.as_ref())?;
+        let paths = vault::MigrationPaths {
+            unified_home: &unified_home,
+            legacy_dir: &self.dir,
+        };
+        VAULT.ensure_open_unified(paths, keystore.as_ref())?;
         let mut store = VAULT.store.lock();
         f(store.as_mut().ok_or_else(not_open)?)
     }
