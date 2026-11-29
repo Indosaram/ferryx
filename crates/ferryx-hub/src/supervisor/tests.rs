@@ -12,11 +12,14 @@
 //! `memory` covers native owner memory: teach, forget, correct, provenance and learning (todo 15).
 //! `cutover` covers reversible legacy adoption and cutover (todo 16).
 //! `transcript` covers the app conversation transcript (todo 7).
+//! `lifecycle` covers migration 0067: `lanes.status` as the one lifecycle authority, the
+//! atomic lane settlement of a terminal goal, and the repair of disagreeing rows.
 mod admission;
 mod bound_session;
 mod completion;
 mod cutover;
 mod fence;
+mod lifecycle;
 mod memory;
 mod memory_import;
 mod receipts;

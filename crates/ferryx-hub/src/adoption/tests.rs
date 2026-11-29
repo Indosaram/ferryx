@@ -85,6 +85,21 @@ async fn second_machine(dir: &Path) -> (String, String, String) {
     let supervisor_id = provisioned(&pool, "local").await;
     let open = submit(&pool, "slack-1", "Create result.txt containing READY.").await;
     let done = submit(&pool, "slack-2", "Write the release notes.").await;
+    // A terminal goal is only valid on a settled lane (migration 0067): settle the lane first,
+    // exactly as the goal path does.
+    let lane: String = sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
+        .bind(&done)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    crate::lanes::state::transition(
+        &pool,
+        &lane,
+        crate::lanes::state::LaneStatus::VerifiedDone,
+        Some(crate::lanes::state::GOAL_CONVERGED_REASON),
+    )
+    .await
+    .unwrap();
     sqlx::query("UPDATE supervisor_goals SET run_state = 'completed' WHERE goal_id = ?")
         .bind(&done)
         .execute(&pool)

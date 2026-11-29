@@ -49,7 +49,7 @@ use super::admission::{goal_grant, OperationClass};
 use super::dispatcher::{LANE_PAUSED, OWNER_APPROVAL_REQUIRED, TURN_LIMIT};
 use super::wakes::{StateHandler, WakeAck, WakeHandler, WakeTurn, STALE_SETTLE};
 use super::{
-    check_revision, execution_binding_of, goal_of, insert_dispatch, require_binding, require_goal,
+    check_revision, execution_binding_of, insert_dispatch, require_binding, require_goal,
     transition_goal, transition_goal_in, wakes, ExecutionBinding, RunState, SupervisorError,
     SupervisorGoal, WakeCause,
 };
@@ -61,7 +61,6 @@ use crate::goals::loop_driver::{verification_instruction, wrap_instruction};
 use crate::goals::types::{Decision, GoalError, GoalMode, RequirementStatus, StopReason};
 use crate::goals::{assess, evidence, turns};
 use crate::judge::Judge;
-use crate::lanes::state::{self, LaneStatus, GOAL_CONVERGED_REASON};
 use crate::storage::{now_rfc3339, WriteTx};
 
 /// State-detail prefix of a completed goal; the rest is its [`RunEvidence`] as JSON.
@@ -224,7 +223,10 @@ impl CompletionDriver {
     /// Grades the goal's settled run once, if the goal is `verifying` (or `degraded` by an
     /// earlier judge failure whose retry is due). See the module docs.
     pub async fn verify(&self, goal_id: &str) -> Result<Verification, SupervisorError> {
-        let Some(goal) = goal_of(&self.pool, goal_id).await? else {
+        let Some(goal) = crate::lanes::view_by_goal(&self.pool, goal_id)
+            .await?
+            .and_then(|view| view.supervisor_goal)
+        else {
             return Ok(skipped("NOT_FOUND"));
         };
         if goal.run_state != RunState::Verifying {
@@ -915,16 +917,6 @@ impl CompletionDriver {
         }
         wakes::poke();
         self.clear_retry(&goal.goal_id);
-        if let Err(error) = state::transition(
-            &self.pool,
-            &goal.lane_key,
-            LaneStatus::VerifiedDone,
-            Some(GOAL_CONVERGED_REASON),
-        )
-        .await
-        {
-            tracing::debug!(%error, lane = %goal.lane_key, "lane status was not projected to verified_done");
-        }
         Ok(Verification::Completed(Box::new(record)))
     }
 }

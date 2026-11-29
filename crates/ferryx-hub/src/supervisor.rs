@@ -6,10 +6,13 @@
 //! functions. Every multi-statement write runs in one `BEGIN IMMEDIATE` transaction
 //! ([`WriteTx`]) that never spans a model or network call: callers commit first, then act.
 //!
-//! A goal's [`RunState`] is separate from the lane lifecycle: `lanes.status` is projected from
-//! it, never scheduled from. A lane without a `supervisor_goals` row stays historical until an
-//! explicit adoption. Requirements stay in `lane_goal_requirements`; a supervisor goal
-//! references its `lane_goal` rather than copying them. `supervisor_goals.revision` is the
+//! `lanes.status` is the one lifecycle authority (migration 0067): a goal's [`RunState`] keeps
+//! only the scheduling sub-states and its terminal states (`completed`, `cancelled`) are derived
+//! from the lane, so a goal can never outrun its lane. A terminal transition settles the lane
+//! first, in the same transaction ([`transition_goal_in`]). A lane without a `supervisor_goals`
+//! row stays historical until an explicit adoption. Requirements stay in
+//! `lane_goal_requirements`; a supervisor goal references its `lane_goal` rather than copying
+//! them. `supervisor_goals.revision` is the
 //! authoritative revision of this path: every goal mutation names the revision it was decided
 //! against (run-state moves also name the state), and a stale one is refused with
 //! `REVISION_CONFLICT`. Owner corrections and owner holds (pause, await-owner, cancel) bump the
@@ -2299,6 +2302,23 @@ pub async fn goal_of(
     load_goal(&mut conn, goal_id).await
 }
 
+/// The goal admitted for `lane_key`. `supervisor_goals.lane_key` is unique, so this is the lane's
+/// one goal; `None` for a lane the supervisor never admitted (a legacy lane).
+pub async fn goal_of_lane(
+    pool: &SqlitePool,
+    lane_key: &str,
+) -> Result<Option<SupervisorGoal>, SupervisorError> {
+    let goal_id: Option<String> =
+        sqlx::query_scalar("SELECT goal_id FROM supervisor_goals WHERE lane_key = ?")
+            .bind(lane_key)
+            .fetch_optional(pool)
+            .await?;
+    let Some(goal_id) = goal_id else {
+        return Ok(None);
+    };
+    goal_of(pool, &goal_id).await
+}
+
 pub async fn execution_binding_of(
     pool: &SqlitePool,
     goal_id: &str,
@@ -2377,6 +2397,10 @@ async fn require_nothing_in_flight(
 /// the hold can never dispatch; cancelling also cancels pending waits. All in one transaction.
 /// A dispatch already claimed when a hold lands is not superseded here, because it may be in
 /// flight; the dispatcher releases it with [`confirm_claim_before_transmit`].
+///
+/// A terminal state (`completed`, `cancelled`) is derived from the lane: it settles the lane
+/// first, in this same transaction ([`settle_lane_for_goal`], migration 0067), so a goal never
+/// outruns its lane's `status`.
 /// After commit it pokes this process's wake scheduler ([`wakes::poke`]), so an owner pause,
 /// cancel or resume is delivered without waiting for the scheduler's rescan.
 pub async fn transition_goal(
@@ -2492,6 +2516,11 @@ async fn transition_goal_in(
             to,
         });
     }
+    // A terminal goal state is derived from the lane: the lane settles first, in this same
+    // transaction, so migration 0067's trigger never sees a goal that outran its lane.
+    if to.is_terminal() {
+        settle_lane_for_goal(&mut *conn, &goal, to).await?;
+    }
     if to == RunState::Running && !has_live_run(conn, goal_id).await? {
         return Err(SupervisorError::NoLiveRun {
             goal_id: goal_id.to_owned(),
@@ -2563,6 +2592,57 @@ async fn transition_goal_in(
         updated_at: now,
         ..goal
     })
+}
+
+/// Settles the lane a terminal goal needs, inside the caller's transaction, before the goal
+/// itself moves ([`transition_goal_in`]).
+///
+/// `lanes.status` is the lifecycle authority (migration 0067): a goal may never be `completed`
+/// or `cancelled` while its lane is open. `completed` needs a lane that ended done
+/// (`verified_done`, or `closed`), `cancelled` needs a lane that ended badly (`failed`, or
+/// `closed`); the goal path's own reason settles the lane, so the lane's history says why it
+/// moved. A lane that already ended consistently is left alone.
+async fn settle_lane_for_goal(
+    conn: &mut SqliteConnection,
+    goal: &SupervisorGoal,
+    to: RunState,
+) -> Result<(), SupervisorError> {
+    use crate::lanes::state::{
+        self as lane, LaneStatus, GOAL_CANCELLED_REASON, GOAL_CONVERGED_REASON,
+    };
+
+    let (target, reason) = match to {
+        RunState::Completed => (LaneStatus::VerifiedDone, GOAL_CONVERGED_REASON),
+        RunState::Cancelled => (LaneStatus::Failed, GOAL_CANCELLED_REASON),
+        // Only a terminal state settles a lane; the caller checks that.
+        _ => return Ok(()),
+    };
+    let stored = lane::status_of_in(&mut *conn, &goal.lane_key)
+        .await
+        .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+    let Some(status) = stored else {
+        return Ok(());
+    };
+    let consistent = match to {
+        RunState::Completed => {
+            matches!(status, LaneStatus::VerifiedDone | LaneStatus::Closed)
+        }
+        RunState::Cancelled => matches!(status, LaneStatus::Failed | LaneStatus::Closed),
+        _ => true,
+    };
+    if consistent {
+        return Ok(());
+    }
+    if !status.can_transition_to(target, Some(reason)) {
+        return Err(SupervisorError::Invalid(format!(
+            "goal {} cannot be {to} while lane {} is {status}; the lane is the lifecycle authority",
+            goal.goal_id, goal.lane_key
+        )));
+    }
+    lane::transition_in(&mut *conn, &goal.lane_key, target, Some(reason))
+        .await
+        .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+    Ok(())
 }
 
 /// Every goal, dispatch and receipt write is a supervisor side effect: the lease is asked

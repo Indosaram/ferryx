@@ -199,7 +199,16 @@ fn session_of(
 /// something new was written; `false` when the goal is not settled, when it is already reported,
 /// or when the report would be empty.
 pub async fn report_settled(pool: &SqlitePool, goal_id: &str) -> Result<bool, SupervisorError> {
-    let Some(goal) = super::goal_of(pool, goal_id).await? else {
+    // One read of the lane and its goal: the report names the lane's own title, and the settle
+    // is the goal's run state (which the lane settled first, migration 0067).
+    let view = crate::lanes::view_by_goal(pool, goal_id)
+        .await
+        .map_err(|error| SupervisorError::Storage(error.to_string()))?
+        .ok_or_else(|| SupervisorError::NotFound {
+            kind: "goal",
+            id: goal_id.to_owned(),
+        })?;
+    let Some(goal) = view.supervisor_goal.clone() else {
         return Err(SupervisorError::NotFound {
             kind: "goal",
             id: goal_id.to_owned(),
@@ -208,11 +217,7 @@ pub async fn report_settled(pool: &SqlitePool, goal_id: &str) -> Result<bool, Su
     if !is_settled(goal.run_state) {
         return Ok(false);
     }
-    let title: Option<String> = sqlx::query_scalar("SELECT title FROM lanes WHERE key = ?")
-        .bind(&goal.lane_key)
-        .fetch_optional(pool)
-        .await?;
-    let title = title.unwrap_or_else(|| goal.lane_key.clone());
+    let title = view.title.clone();
     let pr: Option<(String, String)> =
         sqlx::query_as("SELECT url, state FROM lane_pull_requests WHERE lane_key = ?")
             .bind(&goal.lane_key)
@@ -543,7 +548,28 @@ mod tests {
     }
 
     /// Moves the goal in the table the way a settle from the run would, without a live worker.
+    /// A terminal state settles its lane first, in the same write order the goal path uses
+    /// (migration 0067 refuses a goal that outran its lane).
     async fn settle(pool: &SqlitePool, goal_id: &str, state: RunState, detail: Option<&str>) {
+        use crate::lanes::state::{
+            self as lane, LaneStatus, GOAL_CANCELLED_REASON, GOAL_CONVERGED_REASON,
+        };
+        if state.is_terminal() {
+            let goal = crate::supervisor::goal_of(pool, goal_id).await.unwrap().unwrap();
+            let (target, reason) = match state {
+                RunState::Completed => (LaneStatus::VerifiedDone, GOAL_CONVERGED_REASON),
+                _ => (LaneStatus::Failed, GOAL_CANCELLED_REASON),
+            };
+            let ended = matches!(
+                lane::status_of(pool, &goal.lane_key).await.unwrap(),
+                Some(LaneStatus::VerifiedDone | LaneStatus::Closed | LaneStatus::Failed)
+            );
+            if !ended {
+                lane::transition(pool, &goal.lane_key, target, Some(reason))
+                    .await
+                    .unwrap();
+            }
+        }
         sqlx::query("UPDATE supervisor_goals SET run_state = ?, state_detail = ? WHERE goal_id = ?")
             .bind(state.as_str())
             .bind(detail)

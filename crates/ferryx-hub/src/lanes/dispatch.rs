@@ -1335,7 +1335,16 @@ mod tests {
         }
         assert_eq!(count().await, before);
 
-        // A goal that ended takes no more reports.
+        // A goal that ended takes no more reports. The lane is the lifecycle authority, so it
+        // ends first and the goal's terminal state follows it (migration 0067).
+        crate::lanes::state::transition(
+            &pool,
+            &other.lane_key,
+            crate::lanes::state::LaneStatus::Failed,
+            Some(crate::lanes::state::GOAL_CANCELLED_REASON),
+        )
+        .await
+        .unwrap();
         sqlx::query("UPDATE supervisor_goals SET run_state = 'cancelled' WHERE goal_id = ?")
             .bind(&other.goal_id)
             .execute(&pool)
