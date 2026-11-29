@@ -5,11 +5,7 @@
 
 use rusqlite::{params, OptionalExtension};
 
-use crate::store::{
-    next_version, now,
-    types::{ItemId, Version},
-    Store, StoreError,
-};
+use crate::store::{next_version, now, types::ItemId, Store, StoreError};
 
 /// Wire record carrying an item id, version and encrypted blob.
 #[derive(Clone, Debug, Eq, PartialEq)]

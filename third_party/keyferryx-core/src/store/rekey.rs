@@ -1,5 +1,5 @@
 //! Recipient rotation: every live blob is decrypted and re-sealed atomically.
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, TransactionBehavior};
 
 use crate::store::{
     codec, now,

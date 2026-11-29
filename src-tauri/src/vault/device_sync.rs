@@ -136,7 +136,9 @@ pub struct SyncContext<'a> {
 }
 
 fn decode_b64(value: &str) -> Result<Vec<u8>, DeviceSyncError> {
-    BASE64.decode(value).map_err(|_| DeviceSyncError::InvalidRecord)
+    BASE64
+        .decode(value)
+        .map_err(|_| DeviceSyncError::InvalidRecord)
 }
 
 fn parse_device_id(value: &str) -> Result<DeviceId, DeviceSyncError> {
@@ -184,9 +186,11 @@ pub fn request_device_join(
     let join_ed = decode_b64(&join.ed25519_pub_b64)?;
     let nonce = decode_b64(&join.session_nonce_b64)?;
     let sas_code = compute_sas_code((&join_x, &join_ed), existing_pubkeys, &nonce);
-    let pending = PendingDeviceJoin { join, sas_code: sas_code.clone() };
-    let bytes =
-        serde_json::to_vec(&pending).map_err(|_| DeviceSyncError::InvalidRecord)?;
+    let pending = PendingDeviceJoin {
+        join,
+        sas_code: sas_code.clone(),
+    };
+    let bytes = serde_json::to_vec(&pending).map_err(|_| DeviceSyncError::InvalidRecord)?;
     store
         .set_meta(PENDING_JOIN_KEY, &bytes)
         .map_err(|_| DeviceSyncError::Store)?;
@@ -308,7 +312,9 @@ pub fn approve_device_join(
         .map(|device| device.x25519_recipient)
         .collect::<Vec<_>>();
     recipients.push(recipient);
-    store.rekey(&recipients).map_err(|_| DeviceSyncError::Store)?;
+    store
+        .rekey(&recipients)
+        .map_err(|_| DeviceSyncError::Store)?;
     audit
         .append(
             guard,
@@ -323,7 +329,10 @@ pub fn approve_device_join(
         )
         .map_err(|_| DeviceSyncError::Audit)?;
     let batches = build_sync_batches(store, &pending.join.device_id)?;
-    Ok(EnrollmentResult { sas_code: pending.sas_code, batches })
+    Ok(EnrollmentResult {
+        sas_code: pending.sas_code,
+        batches,
+    })
 }
 
 /// Builds a stable, size-bounded snapshot of all live items for one recipient.
@@ -468,9 +477,7 @@ pub fn apply_sync_batch(
     let mut written = 0;
     for record in winners.values() {
         let id = parse_item_id(&record.id)?;
-        let current = store
-            .sync_blob(&id)
-            .map_err(|_| DeviceSyncError::Store)?;
+        let current = store.sync_blob(&id).map_err(|_| DeviceSyncError::Store)?;
         if let Some((version, _, _, writer, _)) = current {
             let stored = SyncItemRecord {
                 id: record.id.clone(),
@@ -533,14 +540,17 @@ pub fn remove_device(
         .into_iter()
         .map(|summary| (summary.id.to_string(), summary.title))
         .collect();
-    let mut leases = open_anchored(context.home, context.identity, store)
-        .map_err(|_| DeviceSyncError::Store)?;
+    let mut leases =
+        open_anchored(context.home, context.identity, store).map_err(|_| DeviceSyncError::Store)?;
     revoke_principal(&mut leases, &format!("device:{device_id}"))
         .map_err(|_| DeviceSyncError::Store)?;
     drop(leases);
     let now = now_seconds();
     store
-        .update_device(&Device { revoked_at: Some(now), ..device })
+        .update_device(&Device {
+            revoked_at: Some(now),
+            ..device
+        })
         .map_err(|_| DeviceSyncError::Store)?;
     let recipients = store
         .list_devices()
@@ -549,7 +559,9 @@ pub fn remove_device(
         .filter(|entry| entry.revoked_at.is_none())
         .map(|entry| entry.x25519_recipient)
         .collect::<Vec<_>>();
-    store.rekey(&recipients).map_err(|_| DeviceSyncError::Store)?;
+    store
+        .rekey(&recipients)
+        .map_err(|_| DeviceSyncError::Store)?;
     audit
         .append(
             guard,
@@ -587,9 +599,7 @@ mod tests {
     use std::num::NonZeroU64;
 
     use keyferryx_core::audit::{Audit, WriterLock};
-    use keyferryx_core::identity::{
-        load_for_broker, DeviceId, FileStore, Identity, MemoryStore,
-    };
+    use keyferryx_core::identity::{load_for_broker, DeviceId, FileStore, Identity, MemoryStore};
     use keyferryx_core::presence::{PresenceMethod, ScriptedPresence};
     use keyferryx_core::store::{Item, ItemId, ItemKind, SecretString};
     use tempfile::TempDir;
@@ -617,7 +627,12 @@ mod tests {
         let identity = load_for_broker(&store, device).unwrap();
         let recipient = identity.recipient().to_string();
         let public = identity.verifying_key().to_bytes();
-        Fixture { root, identity, recipient, public }
+        Fixture {
+            root,
+            identity,
+            recipient,
+            public,
+        }
     }
 
     fn join_for(fixture: &Fixture, nonce: &[u8; 32]) -> VaultDeviceJoinV1 {
@@ -687,10 +702,9 @@ mod tests {
             presence: &approved_script(),
             presence_timeout: TIMEOUT,
         };
-        let error = approve_device_join(
-            &mut store, &audit, &guard, &context, &join.device_id, false,
-        )
-        .unwrap_err();
+        let error =
+            approve_device_join(&mut store, &audit, &guard, &context, &join.device_id, false)
+                .unwrap_err();
         assert_eq!(error, DeviceSyncError::SasNotConfirmed);
         assert_eq!(error.code(), "SAS_NOT_CONFIRMED");
         assert!(store.list_devices().unwrap().is_empty());
@@ -714,7 +728,10 @@ mod tests {
         .unwrap();
         reject_device_join(&mut store, &audit, &guard).unwrap();
         assert!(store.list_devices().unwrap().is_empty());
-        assert!(store.get_meta(PENDING_JOIN_KEY).unwrap().is_some_and(|bytes| bytes.is_empty()));
+        assert!(store
+            .get_meta(PENDING_JOIN_KEY)
+            .unwrap()
+            .is_some_and(|bytes| bytes.is_empty()));
         let tail = audit_tail(&home);
         assert!(tail.iter().any(|line| line.contains("Rejected")));
     }
@@ -734,8 +751,12 @@ mod tests {
         let home_a = device_a.root.path().join("home");
         let home_b = device_b.root.path().join("home");
         let (audit, guard) = audit_and_guard(&home_a, &device_a.identity);
-        let mut store_a =
-            Store::open(&home_a, &device_a.identity, &[device_a.identity.recipient()]).unwrap();
+        let mut store_a = Store::open(
+            &home_a,
+            &device_a.identity,
+            &[device_a.identity.recipient()],
+        )
+        .unwrap();
         let item = new_item("api", "canary-secret-value");
         let item_id = item.id.clone();
         store_a.add(&item).unwrap();
@@ -743,14 +764,23 @@ mod tests {
         let nonce = [11_u8; 32];
         let join = join_for(&device_b, &nonce);
         let expected_sas = compute_sas_code(
-            (&BASE64.decode(&join.x25519_recipient).unwrap(), &BASE64.decode(&join.ed25519_pub_b64).unwrap()),
-            (&device_a.public, &device_a.identity.verifying_key().to_bytes()),
+            (
+                &BASE64.decode(&join.x25519_recipient).unwrap(),
+                &BASE64.decode(&join.ed25519_pub_b64).unwrap(),
+            ),
+            (
+                &device_a.public,
+                &device_a.identity.verifying_key().to_bytes(),
+            ),
             &nonce,
         );
         let observed = request_device_join(
             &mut store_a,
             join.clone(),
-            (&device_a.public, &device_a.identity.verifying_key().to_bytes()),
+            (
+                &device_a.public,
+                &device_a.identity.verifying_key().to_bytes(),
+            ),
         )
         .unwrap();
         assert_eq!(observed, expected_sas);
@@ -761,14 +791,23 @@ mod tests {
             presence_timeout: TIMEOUT,
         };
         let enrolled = approve_device_join(
-            &mut store_a, &audit, &guard, &context, &join.device_id, true,
+            &mut store_a,
+            &audit,
+            &guard,
+            &context,
+            &join.device_id,
+            true,
         )
         .unwrap();
         assert_eq!(enrolled.sas_code, expected_sas);
         assert_eq!(store_a.list_devices().unwrap().len(), 2);
 
-        let mut store_b =
-            Store::open(&home_b, &device_b.identity, &[device_b.identity.recipient()]).unwrap();
+        let mut store_b = Store::open(
+            &home_b,
+            &device_b.identity,
+            &[device_b.identity.recipient()],
+        )
+        .unwrap();
         store_b
             .add_device(&Device {
                 device_id: device_a.identity.device_id(),
@@ -790,7 +829,10 @@ mod tests {
             })
             .unwrap();
         for batch in &enrolled.batches {
-            assert_eq!(batch.sender_device_id, device_a.identity.device_id().to_string());
+            assert_eq!(
+                batch.sender_device_id,
+                device_a.identity.device_id().to_string()
+            );
             assert!(serde_json::to_vec(batch).unwrap().len() <= MAX_SYNC_BATCH_BYTES);
             apply_sync_batch(&mut store_b, batch).unwrap();
         }
@@ -805,10 +847,18 @@ mod tests {
         let device_b = fixture("merge-b");
         let home_a = device_a.root.path().join("home");
         let home_b = device_b.root.path().join("home");
-        let mut store_a =
-            Store::open(&home_a, &device_a.identity, &[device_a.identity.recipient()]).unwrap();
-        let mut store_b =
-            Store::open(&home_b, &device_b.identity, &[device_b.identity.recipient()]).unwrap();
+        let mut store_a = Store::open(
+            &home_a,
+            &device_a.identity,
+            &[device_a.identity.recipient()],
+        )
+        .unwrap();
+        let mut store_b = Store::open(
+            &home_b,
+            &device_b.identity,
+            &[device_b.identity.recipient()],
+        )
+        .unwrap();
         let author_a = device_a.identity.device_id().to_string();
         let author_b = device_b.identity.device_id().to_string();
         for store in [&mut store_a, &mut store_b] {
@@ -821,7 +871,11 @@ mod tests {
                         } else {
                             device_b.identity.recipient()
                         },
-                        ed25519_pub: if *id == author_a { device_a.public } else { device_b.public },
+                        ed25519_pub: if *id == author_a {
+                            device_a.public
+                        } else {
+                            device_b.public
+                        },
                         name: "peer".to_owned(),
                         added_at: now_seconds(),
                         revoked_at: None,
@@ -872,8 +926,7 @@ mod tests {
         let owner = fixture("unapproved-owner");
         let stranger = fixture("unapproved-stranger");
         let home = owner.root.path().join("home");
-        let mut store =
-            Store::open(&home, &owner.identity, &[owner.identity.recipient()]).unwrap();
+        let mut store = Store::open(&home, &owner.identity, &[owner.identity.recipient()]).unwrap();
         let item_id = ItemId::new();
         let batch = VaultSyncV1 {
             sender_device_id: stranger.identity.device_id().to_string(),
@@ -898,8 +951,7 @@ mod tests {
     fn batch_larger_than_one_mib_is_refused() {
         let owner = fixture("oversize");
         let home = owner.root.path().join("home");
-        let mut store =
-            Store::open(&home, &owner.identity, &[owner.identity.recipient()]).unwrap();
+        let mut store = Store::open(&home, &owner.identity, &[owner.identity.recipient()]).unwrap();
         store
             .add_device(&Device {
                 device_id: owner.identity.device_id(),
@@ -940,8 +992,7 @@ mod tests {
         let joiner = fixture("device-limit-joiner");
         let home = owner.root.path().join("home");
         let (audit, guard) = audit_and_guard(&home, &owner.identity);
-        let mut store =
-            Store::open(&home, &owner.identity, &[owner.identity.recipient()]).unwrap();
+        let mut store = Store::open(&home, &owner.identity, &[owner.identity.recipient()]).unwrap();
         for _ in 0..MAX_DEVICES {
             let id = DeviceId::new();
             store
@@ -968,10 +1019,9 @@ mod tests {
             presence: &approved_script(),
             presence_timeout: TIMEOUT,
         };
-        let error = approve_device_join(
-            &mut store, &audit, &guard, &context, &join.device_id, true,
-        )
-        .unwrap_err();
+        let error =
+            approve_device_join(&mut store, &audit, &guard, &context, &join.device_id, true)
+                .unwrap_err();
         assert_eq!(error, DeviceSyncError::DeviceLimitReached);
         assert_eq!(store.list_devices().unwrap().len(), MAX_DEVICES);
     }
@@ -983,8 +1033,12 @@ mod tests {
         let home_a = device_a.root.path().join("home");
         let home_b = device_b.root.path().join("home");
         let (audit, guard) = audit_and_guard(&home_a, &device_a.identity);
-        let mut store_a =
-            Store::open(&home_a, &device_a.identity, &[device_a.identity.recipient()]).unwrap();
+        let mut store_a = Store::open(
+            &home_a,
+            &device_a.identity,
+            &[device_a.identity.recipient()],
+        )
+        .unwrap();
         let old_item = new_item("old", "old-secret");
         let old_id = old_item.id.clone();
         store_a.add(&old_item).unwrap();
@@ -992,7 +1046,10 @@ mod tests {
         request_device_join(
             &mut store_a,
             join.clone(),
-            (&device_a.public, &device_a.identity.verifying_key().to_bytes()),
+            (
+                &device_a.public,
+                &device_a.identity.verifying_key().to_bytes(),
+            ),
         )
         .unwrap();
         let context = SyncContext {
@@ -1002,11 +1059,20 @@ mod tests {
             presence_timeout: TIMEOUT,
         };
         let enrolled = approve_device_join(
-            &mut store_a, &audit, &guard, &context, &join.device_id, true,
+            &mut store_a,
+            &audit,
+            &guard,
+            &context,
+            &join.device_id,
+            true,
         )
         .unwrap();
-        let mut store_b =
-            Store::open(&home_b, &device_b.identity, &[device_b.identity.recipient()]).unwrap();
+        let mut store_b = Store::open(
+            &home_b,
+            &device_b.identity,
+            &[device_b.identity.recipient()],
+        )
+        .unwrap();
         store_b
             .add_device(&Device {
                 device_id: device_a.identity.device_id(),
@@ -1030,7 +1096,10 @@ mod tests {
         for batch in &enrolled.batches {
             apply_sync_batch(&mut store_b, batch).unwrap();
         }
-        assert_eq!(store_b.get(&old_id).unwrap().item.secret.expose_secret(), "old-secret");
+        assert_eq!(
+            store_b.get(&old_id).unwrap().item.secret.expose_secret(),
+            "old-secret"
+        );
 
         let removal_context = SyncContext {
             home: &home_a,
@@ -1039,11 +1108,23 @@ mod tests {
             presence_timeout: TIMEOUT,
         };
         let removed = remove_device(
-            &mut store_a, &audit, &guard, &removal_context, &join.device_id,
+            &mut store_a,
+            &audit,
+            &guard,
+            &removal_context,
+            &join.device_id,
         )
         .unwrap();
-        assert_eq!(removed.rotated_items, vec![(old_id.to_string(), "old".to_owned())]);
-        assert!(store_a.get_device(parse_device_id(&join.device_id).unwrap()).unwrap().unwrap().revoked_at.is_some());
+        assert_eq!(
+            removed.rotated_items,
+            vec![(old_id.to_string(), "old".to_owned())]
+        );
+        assert!(store_a
+            .get_device(parse_device_id(&join.device_id).unwrap())
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_some());
 
         let new_item = new_item("after-removal", "new-secret");
         let new_id = new_item.id.clone();
