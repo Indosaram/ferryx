@@ -717,12 +717,12 @@ mod tests {
             .unwrap();
         assert_eq!(report.lost, 1);
         assert_eq!(status(&pool, "w-lost").await, "failed");
-        let events = events(&pool, "w-lost").await;
-        assert_eq!(events.len(), 1, "one lost event");
-        assert_eq!(events[0].0, LOST_KIND);
-        assert!(events[0].1.contains("session s-gone is no longer alive"));
-        assert!(events[0].1.contains("line-7"), "tail keeps the newest line");
-        assert!(!events[0].1.contains("line-1"), "tail keeps only five lines");
+        let evs = events(&pool, "w-lost").await;
+        assert_eq!(evs.len(), 1, "one lost event");
+        assert_eq!(evs[0].0, LOST_KIND);
+        assert!(evs[0].1.contains("session s-gone is no longer alive"));
+        assert!(evs[0].1.contains("line-7"), "tail keeps the newest line");
+        assert!(!evs[0].1.contains("line-1"), "tail keeps only five lines");
         assert!(dir.join("work.txt").exists(), "the worktree is left intact");
         let again = reconcile_open_lanes(&pool, &FakeProbe::default(), None)
             .await
@@ -742,10 +742,10 @@ mod tests {
         assert_eq!(report.failed, 1);
         assert_eq!(report.lost, 0);
         assert_eq!(status(&pool, "w-q").await, "failed");
-        let events = events(&pool, "w-q").await;
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].0, UNCONFIRMED_KIND);
-        assert!(events[0].1.contains("No automatic retry"));
+        let evs = events(&pool, "w-q").await;
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].0, UNCONFIRMED_KIND);
+        assert!(evs[0].1.contains("No automatic retry"));
         let again = reconcile_open_lanes(&pool, &FakeProbe::failing(), None)
             .await
             .unwrap();
