@@ -149,6 +149,27 @@ pub const CLIENT_CAPABILITIES_ENV: [&str; 3] = [
     "SENPI_RPC_CLIENT_CAPABILITIES",
     "PI_RPC_CLIENT_CAPABILITIES",
 ];
+/// Environment variables the engine's stdio host reads its own lifetime timers from (mhc
+/// `maho-rpc` `host_lifecycle.rs` `DEFAULT_HOST_IDLE_EXIT_MS`, `multi_session_host.rs`
+/// `DEFAULT_SESSION_IDLE_EVICTION_MS`, each over the brand prefixes MAHO, SENPI and PI like
+/// [`CLIENT_CAPABILITIES_ENV`]). The hub owns when the engine ends: it ends the engine itself
+/// (an idle sleep, a hub stop) and the engine must never end a turn on its own timer. Without
+/// these the engine evicted its last idle session after 30 minutes and exited 15 minutes later
+/// with no session, which the hub read as an engine exit and lost the turn with.
+pub const HOST_LIFECYCLE_ENV: [&str; 6] = [
+    "MAHO_RPC_HOST_EMPTY_EXIT_MS",
+    "SENPI_RPC_HOST_EMPTY_EXIT_MS",
+    "PI_RPC_HOST_EMPTY_EXIT_MS",
+    "MAHO_RPC_SESSION_IDLE_EVICTION_MS",
+    "SENPI_RPC_SESSION_IDLE_EVICTION_MS",
+    "PI_RPC_SESSION_IDLE_EVICTION_MS",
+];
+/// Value of [`HOST_LIFECYCLE_ENV`] in milliseconds: one day, so neither timer can fire inside a
+/// hub generation's life. Every prefix is set, so an inherited value under any of them cannot
+/// shadow the hub's.
+pub const HUB_OWNED_EXIT_MS: u64 = 86_400_000;
+/// How long the lead engine may be idle before the hub ends it, keeping only its sessions.
+pub const LEAD_IDLE_SLEEP: Duration = Duration::from_secs(300);
 /// Tools no decision, convergence, conversation or ingest session may register: terminal
 /// commands and file mutation. Memory write tools are withheld by `memory_write = deny`.
 pub const DEFAULT_EFFECT_TOOLS: [&str; 3] = ["bash", "edit", "write"];
@@ -183,6 +204,10 @@ pub struct MhcProfileConfig {
     pub thinking_level: Option<String>,
     /// Tool names withheld from every supervisor session, [`DEFAULT_EFFECT_TOOLS`] included.
     pub effect_tools: Vec<String>,
+    /// How long the lead may be idle (no turn, dialog, waking message, open question or open
+    /// lane) before the hub ends the engine and keeps only its sessions. [`LEAD_IDLE_SLEEP`] in
+    /// production; `None` disables the sleep and arms no timer at all.
+    pub idle_sleep: Option<Duration>,
     pub timeouts: MhcTimeouts,
 }
 
@@ -221,6 +246,7 @@ impl Default for MhcProfileConfig {
                 .iter()
                 .map(|tool| (*tool).to_owned())
                 .collect(),
+            idle_sleep: Some(LEAD_IDLE_SLEEP),
             timeouts: MhcTimeouts::default(),
         }
     }
@@ -529,12 +555,19 @@ impl MhcProfile {
         LAUNCH_ARGS.iter().map(|arg| (*arg).to_owned()).collect()
     }
 
-    /// Environment the engine is launched with on top of the hub child environment.
+    /// Environment the engine is launched with on top of the hub child environment: the client
+    /// capabilities of this transport and the exit timers the hub, not the engine, owns.
     pub fn launch_env(&self) -> Vec<(String, String)> {
-        CLIENT_CAPABILITIES_ENV
+        let mut env: Vec<(String, String)> = CLIENT_CAPABILITIES_ENV
             .iter()
             .map(|name| ((*name).to_owned(), CLIENT_CAPABILITIES.join(",")))
-            .collect()
+            .collect();
+        env.extend(
+            HOST_LIFECYCLE_ENV
+                .iter()
+                .map(|name| ((*name).to_owned(), HUB_OWNED_EXIT_MS.to_string())),
+        );
+        env
     }
 
     /// Required capabilities the engine did not advertise, in [`REQUIRED_CAPABILITIES`] order.

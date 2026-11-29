@@ -3690,6 +3690,9 @@ pub async fn enqueue_wake(
     .await?;
     tx.commit().await?;
     changes::announce(goal_id);
+    // A new waking message keeps the lead awake: tell it to look again, so an idle window it is
+    // inside restarts instead of ending the engine under pending work.
+    crate::meta::mhc_supervisor::poke_installed_lead();
     Ok(wake)
 }
 
@@ -3720,6 +3723,11 @@ pub async fn consume_wake(pool: &SqlitePool, wake_id: i64) -> Result<bool, Super
     .bind(wake_id)
     .execute(pool)
     .await?;
+    if updated.rows_affected() == 1 {
+        // A wake nobody had consumed was one reason the lead stayed awake; tell it to look again
+        // so it can sleep once nothing else is outstanding.
+        crate::meta::mhc_supervisor::poke_installed_lead();
+    }
     Ok(updated.rows_affected() == 1)
 }
 

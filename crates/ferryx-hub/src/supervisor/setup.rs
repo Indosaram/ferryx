@@ -169,7 +169,9 @@ pub struct MemoryImportStatus {
 pub struct SetupStatus {
     pub engine_enabled: bool,
     pub engine_installed: bool,
-    /// `absent`, `starting`, `ready`, `waiting`, `degraded`, `stopped` or `exited`.
+    /// `absent`, `starting`, `ready`, `sleeping`, `waiting`, `degraded`, `stopped` or `exited`.
+    /// `sleeping` is the hub's own idle sleep: the engine ended and its sessions are kept, so the
+    /// next use relaunches it and it is a wait, never a fault.
     pub engine_state: String,
     pub engine_fault: Option<EngineFault>,
     /// False when the engine's own health, or its recorded calls, say it is failing. Unknown
@@ -343,6 +345,9 @@ fn engine_reading(engine: &EngineView) -> (String, Option<EngineFault>, Vec<Stri
         HealthState::Stopped if health.generation == 0 && fault.is_none() => {
             ("starting".into(), None, Vec::new(), EngineStep::Wait)
         }
+        // The hub ended the engine after an idle stretch and kept its sessions: the next use
+        // relaunches it, so this is a normal wait, never a fault to fix.
+        HealthState::Sleeping => ("sleeping".into(), fault, Vec::new(), EngineStep::Wait),
         HealthState::Stopped | HealthState::Waiting | HealthState::Exited => {
             let state = match health.state {
                 HealthState::Stopped => "stopped",

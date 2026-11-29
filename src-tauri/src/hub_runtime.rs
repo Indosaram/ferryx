@@ -5486,6 +5486,12 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
             work_tools = work_tools.with_fallback(std::sync::Arc::new(slack));
         }
         runtime.set_work_handler(std::sync::Arc::new(work_tools));
+        // What keeps the lead awake: an open lane, an open owner question, a waking message
+        // nobody consumed. With nothing outstanding the lead sleeps after five idle minutes and
+        // the next message relaunches it into the same sessions.
+        runtime.set_lead_activity(std::sync::Arc::new(
+            ferryx_hub::meta::mhc_supervisor::SqliteLeadActivity::new(launch.hub.pool.clone()),
+        ));
         tasks.push(tokio::spawn(runtime.clone().supervise()));
         // Automatic cutover and owner memory seeding run as this generation's task: only on
         // the lease holder, and a stand-down ends them with the generation.

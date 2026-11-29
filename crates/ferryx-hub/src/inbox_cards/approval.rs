@@ -327,6 +327,20 @@ pub async fn resolve_at(
     user: &str,
     now: DateTime<Utc>,
 ) -> Result<Resolution> {
+    let resolution = settle_proposal(pool, id, choice, user, now).await?;
+    // An answered approval no longer keeps the lead awake (an aged or stale one expires instead):
+    // either way what is outstanding changed, so the lead looks again.
+    crate::meta::mhc_supervisor::poke_installed_lead();
+    Ok(resolution)
+}
+
+async fn settle_proposal(
+    pool: &SqlitePool,
+    id: i64,
+    choice: Choice,
+    user: &str,
+    now: DateTime<Utc>,
+) -> Result<Resolution> {
     let mut tx = pool.begin_write().await?;
     let row: Option<ProposalRow> = sqlx::query_as(
         "SELECT state, created_at, effect, signature, target, tainted, summary, payload_json
