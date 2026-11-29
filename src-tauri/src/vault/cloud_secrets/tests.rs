@@ -7,7 +7,7 @@ use keyferryx_core::policy::{
 };
 use keyferryx_core::presence::{Presence, PresenceError, PresenceMethod, ScriptedPresence};
 use keyferryx_core::service::Broker;
-use keyferryx_core::store::types::ItemKind;
+use keyferryx_core::store::ItemKind;
 use uuid::Uuid;
 
 use crate::vault::cloud_secrets::{
