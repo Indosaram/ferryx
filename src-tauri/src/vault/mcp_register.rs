@@ -210,6 +210,8 @@ fn inspect_agent_status(agent: McpAgent, config_path: PathBuf) -> AgentRegistrat
     match read_existing_utf8(&config_path) {
         Ok(None) => AgentRegistrationStatus {
             agent,
+            enabled: false,
+            supported: true,
             state: RegistrationState::Disabled,
             config_path,
             config_exists: false,
@@ -226,6 +228,8 @@ fn inspect_agent_status(agent: McpAgent, config_path: PathBuf) -> AgentRegistrat
             }
             Err(detail) => AgentRegistrationStatus {
                 agent,
+                enabled: false,
+                supported: true,
                 state: RegistrationState::Disabled,
                 config_path,
                 config_exists: true,
@@ -235,6 +239,8 @@ fn inspect_agent_status(agent: McpAgent, config_path: PathBuf) -> AgentRegistrat
         },
         Err(error) => AgentRegistrationStatus {
             agent,
+            enabled: false,
+            supported: true,
             state: RegistrationState::Disabled,
             config_path,
             config_exists: true,
@@ -251,6 +257,8 @@ fn status_ok(
 ) -> AgentRegistrationStatus {
     AgentRegistrationStatus {
         agent,
+        enabled: state == RegistrationState::Enabled,
+        supported: true,
         state,
         config_path,
         config_exists: true,

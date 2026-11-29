@@ -119,6 +119,8 @@ pub enum RegistrationState {
 #[serde(rename_all = "camelCase")]
 pub struct AgentRegistrationStatus {
     pub agent: McpAgent,
+    pub enabled: bool,
+    pub supported: bool,
     pub state: RegistrationState,
     pub config_path: PathBuf,
     pub config_exists: bool,

@@ -16,6 +16,7 @@ use crate::vault::mcp_register::{
 pub struct VaultMcpSetResult {
     pub agent: McpAgent,
     pub enabled: bool,
+    pub supported: bool,
     pub state: RegistrationState,
     pub config_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,6 +54,7 @@ pub fn set_agent_registration(
         Ok(VaultMcpSetResult {
             agent: parsed,
             enabled: true,
+            supported: true,
             state: RegistrationState::Enabled,
             config_path: outcome.config_path.to_string_lossy().into_owned(),
             backup_path: outcome.backup_path.map(|path| path.to_string_lossy().into_owned()),
@@ -70,6 +72,7 @@ pub fn set_agent_registration(
         Ok(VaultMcpSetResult {
             agent: parsed,
             enabled: false,
+            supported: true,
             state,
             config_path: outcome.config_path.to_string_lossy().into_owned(),
             backup_path: outcome.backup_path.map(|path| path.to_string_lossy().into_owned()),
@@ -130,6 +133,32 @@ mod tests {
         let json = serde_json::to_value(&err).expect("serialize IpcError");
         assert_eq!(json["code"], "CONFIG_UNPARSABLE");
         assert!(json["details"]["path"].as_str().unwrap().ends_with(".claude.json"));
+    }
+
+    #[test]
+    fn list_and_set_dtos_carry_enabled_and_supported_flags() {
+        let home = TempDir::new().expect("tempdir");
+        std::fs::write(home.path().join(".claude.json"), "{}").expect("write config");
+        let statuses = mcp_register::list_registrations(Some(home.path())).expect("list");
+        let json = serde_json::to_value(&statuses).expect("serialize statuses");
+        let rows = json.as_array().expect("status array");
+        assert_eq!(rows.len(), McpAgent::ALL.len());
+        for row in rows {
+            assert!(row["enabled"].is_boolean(), "{row}");
+            assert_eq!(row["supported"], true, "{row}");
+        }
+
+        let enable = SetMcpRequest { agent: "mhc", enabled: true, home_override: Some(home.path()) };
+        let enabled = set_agent_registration(&enable, &NoCliRunner).expect("enable");
+        let json = serde_json::to_value(&enabled).expect("serialize set result");
+        assert_eq!(json["agent"], "mhc");
+        assert_eq!(json["enabled"], true);
+        assert_eq!(json["supported"], true);
+        assert_eq!(json["state"], "enabled");
+        assert!(json["configPath"].is_string());
+        assert!(json["backupPath"].is_string());
+        assert_eq!(json["method"], "config-file");
+        assert_eq!(json["preservedUserEntry"], false);
     }
 
     #[test]
