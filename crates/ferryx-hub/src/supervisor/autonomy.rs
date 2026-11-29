@@ -23,7 +23,7 @@ use super::answer_history::{
     irreversible_or_external, AnswerContext, AnswerHistory, AnswerRecord,
 };
 use super::answers::PromptSource;
-use crate::lanes::oversight::{AgentEvent, AgentState, Backend, EventSupervision, StateSource};
+use crate::lanes::oversight::{AgentEvent, Backend, EventSupervision, StateSource};
 use super::panel_contract::{
     ActionEntry, ActionKind, ActionLog, AnswerDecision, Escalation, EvidenceRef, FleetSession,
     PendingPrompt, RuleStore, SessionControl, SessionRef, StandingRule, UndoHandle,

@@ -272,7 +272,7 @@ async fn the_wall_ceiling_holds_the_lane() {
 #[test]
 fn a_sequence_gap_marks_supervision_unknown_until_a_snapshot() {
     let mut tracker = SupervisionTracker::new();
-    let PANE: &str = "pane-1";
+    const PANE: &str = "pane-1";
 
     tracker.apply(
         Backend::Claude,
