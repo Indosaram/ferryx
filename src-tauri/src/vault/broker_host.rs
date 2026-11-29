@@ -144,14 +144,24 @@ pub fn vault_home() -> PathBuf {
     base.unwrap_or_else(|| PathBuf::from(".ferryx")).join("vault")
 }
 
+/// Coordinates remembered by a slot so `restart_after_abort` re-acquires the same vault home
+/// and agent rendezvous without consulting process-global env vars.
+#[derive(Clone)]
+struct RestartTarget {
+    home: PathBuf,
+    runtime: PathBuf,
+    presence: Arc<dyn Presence>,
+}
+
 /// One daemon generation's ownership of the broker. Dropping it does not release the writer
-/// lock: only [`VaultBrokerHost::stop`] drains in-flight requests, flushes leases and audit, and
-/// drops the guard, which is what stops a handover from forking the audit chain.
+/// lock: only [`VaultBrokerHost::stop`] / [`VaultBrokerHost::drain_for_handover`] drains
+/// in-flight requests, flushes leases and audit, and drops the guard, which is what stops a
+/// handover from forking the audit chain.
 pub struct VaultBrokerHost {
     broker: Option<Arc<Broker>>,
     tasks: Option<JoinSet<()>>,
     status: VaultBrokerStatus,
-    home: PathBuf,
+    target: RestartTarget,
 }
 
 impl VaultBrokerHost {
@@ -174,6 +184,11 @@ impl VaultBrokerHost {
         presence: Arc<dyn Presence>,
         wait: Duration,
     ) -> Self {
+        let target = RestartTarget {
+            home: home.clone(),
+            runtime: runtime.clone(),
+            presence: Arc::clone(&presence),
+        };
         let deadline = Instant::now() + wait;
         loop {
             let attempt = {
@@ -190,41 +205,44 @@ impl VaultBrokerHost {
                 .await
             };
             let error = match attempt {
-                Ok(broker) => return Self::from_broker(broker, home, runtime).await,
+                Ok(broker) => return Self::from_broker(broker, target).await,
                 Err(error) => error,
             };
             // Only a lock its predecessor is still draining is worth waiting for.
             if error != VaultBrokerError::Busy || Instant::now() >= deadline {
-                return Self::degraded(home, error);
+                return Self::degraded(target, error);
             }
             tokio::time::sleep(BROKER_ACQUIRE_RETRY).await;
         }
     }
 
-    async fn from_broker(broker: Arc<Broker>, home: PathBuf, runtime: PathBuf) -> Self {
+    async fn from_broker(broker: Arc<Broker>, target: RestartTarget) -> Self {
         let status = VaultBrokerStatus {
             ready: true,
             code: None,
             writer_epoch: broker.writer_epoch(),
         };
-        match serve_agent_surface(Arc::clone(&broker), runtime).await {
+        match serve_agent_surface(Arc::clone(&broker), target.runtime.clone()).await {
             Ok(tasks) => Self {
                 broker: Some(broker),
                 tasks: Some(tasks),
                 status,
-                home,
+                target,
             },
             Err(error) => {
-                let _ = blocking_async(move || async move {
+                if let Err(shutdown_error) = blocking_async(move || async move {
                     broker.shutdown().await.map_err(|_| VaultBrokerError::Unavailable)
                 })
-                .await;
-                Self::degraded(home, error)
+                .await
+                {
+                    tracing::warn!(?shutdown_error, "Vault broker shutdown failed after a bind error");
+                }
+                Self::degraded(target, error)
             }
         }
     }
 
-    fn degraded(home: PathBuf, error: VaultBrokerError) -> Self {
+    fn degraded(target: RestartTarget, error: VaultBrokerError) -> Self {
         Self {
             broker: None,
             tasks: None,
@@ -233,7 +251,7 @@ impl VaultBrokerHost {
                 code: Some(error.status_code()),
                 writer_epoch: 0,
             },
-            home,
+            target,
         }
     }
 
@@ -252,27 +270,49 @@ impl VaultBrokerHost {
     /// Broker home used by this generation.
     #[must_use]
     pub fn home(&self) -> &Path {
-        &self.home
+        &self.target.home
+    }
+
+    fn restart_target(&self) -> RestartTarget {
+        self.target.clone()
     }
 
     /// Drain in-flight requests, flush leases and audit, release `broker.lock`. Idempotent.
     pub async fn stop(&mut self) -> Result<(), VaultBrokerError> {
-        let broker = self.broker.take();
+        self.drain_for_handover().await
+    }
+
+    /// Stops accepting new agent requests, drains in-flight requests bounded by
+    /// `keyferryx_core::service::broker::DRAIN_TIMEOUT` (5s), flushes leases and audit, and
+    /// drops `WriterGuard` so a successor can acquire `broker.lock`. Idempotent.
+    pub async fn drain_for_handover(&mut self) -> Result<(), VaultBrokerError> {
         let tasks = self.tasks.take();
+        let broker = self.broker.take();
+        // Mark stopped before draining so callers stop treating this host as ready even if
+        // the flush below fails.
+        self.mark_stopped();
+        // Stop the accept loops first so no new agent connections can be admitted during the
+        // drain. Already-accepted connections run on detached tasks and drain on the shutdown
+        // watch inside `broker.shutdown()`.
+        if let Some(mut tasks) = tasks {
+            tasks.shutdown().await;
+        }
         if let Some(broker) = broker {
-            // The listener tasks only leave their accept loops after the shutdown watch flips,
-            // so signal and drain the broker before joining them.
+            // `Broker::shutdown` flips the watch (closing idle connections), waits up to
+            // `DRAIN_TIMEOUT` (5s) for in-flight requests, records `BrokerStopped`, syncs the
+            // lease epoch anchor, and drops `WriterGuard`. Do not wrap in an outer timeout
+            // that would abort this task before the guard drops.
             blocking_async(move || async move {
                 broker.shutdown().await.map_err(|_| VaultBrokerError::Unavailable)
             })
             .await?;
         }
-        if let Some(tasks) = tasks {
-            keyferryx_core::service::stop_all(tasks).await;
-        }
+        Ok(())
+    }
+
+    fn mark_stopped(&mut self) {
         self.status.ready = false;
         self.status.code = Some(VaultBrokerErrorCode::BrokerUnavailable);
-        Ok(())
     }
 }
 
@@ -332,6 +372,7 @@ async fn serve_agent_surface(
 pub struct VaultBrokerSlot {
     status: std::sync::Mutex<VaultBrokerStatus>,
     host: tokio::sync::Mutex<Option<VaultBrokerHost>>,
+    target: std::sync::Mutex<Option<RestartTarget>>,
 }
 
 impl Default for VaultBrokerSlot {
@@ -346,6 +387,7 @@ impl VaultBrokerSlot {
         Self {
             status: std::sync::Mutex::new(VaultBrokerStatus::unavailable()),
             host: tokio::sync::Mutex::new(None),
+            target: std::sync::Mutex::new(None),
         }
     }
 
@@ -364,6 +406,16 @@ impl VaultBrokerSlot {
         self.status().ready
     }
 
+    /// Whether this slot has ever been started or published with a broker home, so an abort can
+    /// restart it even after `drain_for_handover` / `stop` cleared the live host.
+    #[must_use]
+    pub fn has_restart_target(&self) -> bool {
+        self.target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
     /// Starts the broker in `home` and publishes its state. A failed start is recorded, not
     /// returned: the daemon keeps serving every other surface.
     pub async fn start(&self, home: PathBuf) {
@@ -371,8 +423,9 @@ impl VaultBrokerSlot {
         self.publish(host).await;
     }
 
-    async fn publish(&self, host: VaultBrokerHost) {
+    pub(crate) async fn publish(&self, host: VaultBrokerHost) {
         let status = host.status();
+        let target = host.restart_target();
         if status.ready {
             tracing::info!(
                 writer_epoch = status.writer_epoch,
@@ -384,6 +437,10 @@ impl VaultBrokerSlot {
                 "Vault broker did not start; the daemon keeps running"
             );
         }
+        *self
+            .target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target);
         *self.host.lock().await = status.ready.then_some(host);
         *self
             .status
@@ -393,16 +450,24 @@ impl VaultBrokerSlot {
 
     /// Stops the broker, releasing the writer lock for a successor. Idempotent.
     pub async fn stop(&self) {
-        let host = self.host.lock().await.take();
-        if let Some(mut host) = host {
-            if let Err(error) = host.stop().await {
-                tracing::warn!(?error, "Vault broker did not stop cleanly");
-            }
-        }
+        self.drain_for_handover().await;
+    }
+
+    /// Drains the broker for handover commit or shutdown: clears readiness immediately so
+    /// `vaultBrokerV1` stops advertising, stops accepting new agent requests, drains in-flight
+    /// requests bounded at `DRAIN_TIMEOUT` (5s), flushes leases and audit, and drops
+    /// `WriterGuard`. Idempotent.
+    pub async fn drain_for_handover(&self) {
         *self
             .status
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = VaultBrokerStatus::unavailable();
+        let host = self.host.lock().await.take();
+        if let Some(mut host) = host {
+            if let Err(error) = host.drain_for_handover().await {
+                tracing::warn!(?error, "Vault broker did not drain cleanly");
+            }
+        }
     }
 
     /// Runs one presence-gated owner operation. Refuses with `BROKER_UNAVAILABLE` while no
@@ -421,6 +486,32 @@ impl VaultBrokerSlot {
             async move { super::owner_ipc::dispatch(&broker, id, op).await }
         })
         .await
+    }
+
+    /// Restarts the broker after an aborted handover, re-acquiring `broker.lock`, clearing any
+    /// degraded status, and restoring `is_ready()` / `vaultBrokerV1`. No-op while already ready.
+    pub async fn restart_after_abort(&self) {
+        if self.is_ready() {
+            return;
+        }
+        let target = self
+            .target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let host = match target {
+            Some(target) => {
+                VaultBrokerHost::start_in(
+                    target.home,
+                    target.runtime,
+                    target.presence,
+                    BROKER_ACQUIRE_TIMEOUT,
+                )
+                .await
+            }
+            None => VaultBrokerHost::start(vault_home()).await,
+        };
+        self.publish(host).await;
     }
 }
 
@@ -747,5 +838,305 @@ mod tests {
             serde_json::from_str::<VaultBrokerStatus>(&json).unwrap(),
             status
         );
+    }
+
+    #[tokio::test]
+    async fn drain_for_handover_stops_accepting_agent_requests_flushes_and_releases_lock() {
+        assert!(
+            keyferryx_core::service::broker::DRAIN_TIMEOUT <= Duration::from_secs(5),
+            "broker drain timeout must stay bounded at <= 5s"
+        );
+        let (home, runtime) = isolated("drain-handover");
+        let mut host = start(&home, &runtime).await;
+        assert!(host.status().ready, "{:?}", host.status());
+        let epoch = host.status().writer_epoch;
+
+        #[cfg(unix)]
+        let agent_reader = {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let socket = runtime.join(VAULT_AGENT_SOCKET_FILE);
+            let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            write_half
+                .write_all(b"{\"id\":\"pre-drain\",\"method\":\"status\",\"params\":{}}\n")
+                .await
+                .unwrap();
+            let mut reader = BufReader::new(read_half);
+            let mut reply = String::new();
+            tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(reply.trim()).unwrap();
+            assert_eq!(parsed["id"], "pre-drain");
+            assert!(parsed["error"].is_null(), "unexpected agent error: {parsed}");
+            (reader, write_half, socket)
+        };
+
+        tokio::time::timeout(Duration::from_secs(6), host.drain_for_handover())
+            .await
+            .expect("handover drain must complete within its bound")
+            .expect("handover drain must flush cleanly");
+        assert!(!host.status().ready);
+        assert_eq!(
+            host.status().code,
+            Some(VaultBrokerErrorCode::BrokerUnavailable)
+        );
+
+        #[cfg(unix)]
+        {
+            use tokio::io::AsyncBufReadExt;
+            let (mut reader, write_half, socket) = agent_reader;
+            let mut eof_line = String::new();
+            let bytes = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut eof_line))
+                .await
+                .expect("idle agent connection must close after shutdown")
+                .unwrap();
+            assert_eq!(bytes, 0, "drained broker must close idle agent connections");
+            drop(reader);
+            drop(write_half);
+            assert!(
+                tokio::net::UnixStream::connect(&socket).await.is_err(),
+                "drained broker must refuse new agent connections"
+            );
+        }
+
+        // WriterGuard must already be dropped: a successor with Duration::ZERO wait acquires.
+        let successor = start(&home, &runtime).await;
+        assert!(successor.status().ready, "{:?}", successor.status());
+        assert_eq!(successor.status().writer_epoch, epoch + 1);
+
+        let slot = VaultBrokerSlot::new();
+        slot.publish(successor).await;
+        let audit = slot
+            .owner(
+                "drain-audit-verify".to_owned(),
+                serde_json::json!({ "method": "audit.verify", "params": {} }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            audit["entries"].as_u64().unwrap_or(0) >= 2,
+            "drained broker must flush BrokerStopped into the shared audit chain: {audit}"
+        );
+        slot.stop().await;
+    }
+
+    #[tokio::test]
+    async fn abort_rollback_restarts_broker_clears_degraded_status_and_restores_owner_ops() {
+        let (home, runtime) = isolated("abort-rollback");
+        let slot = VaultBrokerSlot::new();
+        slot.publish(start(&home, &runtime).await).await;
+        assert!(slot.is_ready(), "{:?}", slot.status());
+        let epoch = slot.status().writer_epoch;
+
+        // Simulate a handover drain followed by rollback/abort.
+        slot.drain_for_handover().await;
+        assert!(!slot.is_ready());
+        assert_eq!(
+            slot.status().code,
+            Some(VaultBrokerErrorCode::BrokerUnavailable)
+        );
+        assert_eq!(
+            slot.owner(
+                "while-stopped".to_owned(),
+                serde_json::json!({ "method": "audit.verify", "params": {} }),
+            )
+            .await,
+            Err(VaultBrokerError::Unavailable)
+        );
+
+        slot.restart_after_abort().await;
+        assert!(slot.is_ready(), "{:?}", slot.status());
+        assert_eq!(slot.status().code, None);
+        assert_eq!(slot.status().writer_epoch, epoch + 1);
+
+        let audit = slot
+            .owner(
+                "after-abort-verify".to_owned(),
+                serde_json::json!({ "method": "audit.verify", "params": {} }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            audit["entries"].as_u64().unwrap_or(0) >= 2,
+            "restarted broker must continue the audit chain: {audit}"
+        );
+
+        // Idempotent when already ready.
+        slot.restart_after_abort().await;
+        assert_eq!(slot.status().writer_epoch, epoch + 1);
+
+        // Also recovers a slot stuck in degraded BROKER_BUSY status once the lock is released.
+        let (_, other_runtime) = isolated("abort-degraded-other");
+        let degraded = VaultBrokerSlot::new();
+        degraded.publish(start(&home, &other_runtime).await).await;
+        assert!(!degraded.is_ready());
+        assert_eq!(
+            degraded.status().code,
+            Some(VaultBrokerErrorCode::BrokerBusy)
+        );
+
+        slot.stop().await;
+        degraded.restart_after_abort().await;
+        assert!(degraded.is_ready(), "{:?}", degraded.status());
+        assert_eq!(degraded.status().code, None);
+        assert_eq!(degraded.status().writer_epoch, epoch + 2);
+        degraded.stop().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_handover_commit_and_abort_paths_manage_vault_broker_and_capability() {
+        use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
+        use crate::daemon::server::DaemonServer;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        async fn exchange(server: &Arc<DaemonServer>, request: DaemonRequest) -> DaemonResponse {
+            let (client, server_side) = tokio::io::duplex(64 * 1024);
+            let handler = Arc::clone(server);
+            let serving = tokio::spawn(async move { handler.handle_client(server_side).await });
+            let (read_half, mut write_half) = tokio::io::split(client);
+            let mut frame = serde_json::to_value(&request).unwrap();
+            if let (Some(token), serde_json::Value::Object(map)) =
+                (server.transport_token(), &mut frame)
+            {
+                map.insert("token".into(), token.into());
+            }
+            let mut line = frame.to_string();
+            line.push('\n');
+            write_half.write_all(line.as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                BufReader::new(read_half).read_line(&mut reply),
+            )
+            .await
+            .expect("daemon handover request must answer promptly")
+            .unwrap();
+            drop(write_half);
+            serving.abort();
+            serde_json::from_str(reply.trim()).unwrap()
+        }
+
+        // Path 1: AbortHandover restarts a drained broker and restores vaultBrokerV1 + VaultOwnerV1.
+        let abort_root = tempfile::tempdir().unwrap();
+        let (abort_home, abort_runtime) = isolated("daemon-wire-abort");
+        let abort_server = Arc::new(DaemonServer::new_with_paths(
+            Some(abort_root.path().join("config")),
+            Some(abort_root.path().join("auth")),
+        ));
+        abort_server
+            .vault
+            .publish(start(&abort_home, &abort_runtime).await)
+            .await;
+        let epoch = match exchange(&abort_server, DaemonRequest::VaultStatusV1).await {
+            DaemonResponse::VaultStatusV1Ok { status } => {
+                assert!(status.ready);
+                status.writer_epoch
+            }
+            other => panic!("expected VaultStatusV1Ok, got {other:?}"),
+        };
+        match exchange(&abort_server, DaemonRequest::GetCapabilities).await {
+            DaemonResponse::CapabilitiesOk { capabilities } => {
+                assert!(
+                    capabilities.iter().any(|c| c == VAULT_BROKER_CAPABILITY),
+                    "ready broker must advertise {VAULT_BROKER_CAPABILITY}: {capabilities:?}"
+                );
+            }
+            other => panic!("expected CapabilitiesOk, got {other:?}"),
+        }
+
+        abort_server
+            .handover_manager
+            .force_prepared_for_test(abort_root.path().join("legacy-abort.sock"));
+        abort_server.handover_manager.set_retirement_action(|| {});
+        abort_server.vault.drain_for_handover().await;
+
+        match exchange(&abort_server, DaemonRequest::GetCapabilities).await {
+            DaemonResponse::CapabilitiesOk { capabilities } => {
+                assert!(
+                    !capabilities.iter().any(|c| c == VAULT_BROKER_CAPABILITY),
+                    "drained broker must not advertise {VAULT_BROKER_CAPABILITY}: {capabilities:?}"
+                );
+            }
+            other => panic!("expected CapabilitiesOk, got {other:?}"),
+        }
+
+        assert!(matches!(
+            exchange(&abort_server, DaemonRequest::AbortHandover).await,
+            DaemonResponse::AbortHandoverOk
+        ));
+        match exchange(&abort_server, DaemonRequest::VaultStatusV1).await {
+            DaemonResponse::VaultStatusV1Ok { status } => {
+                assert!(status.ready, "AbortHandover must restart the vault broker: {status:?}");
+                assert_eq!(status.code, None);
+                assert_eq!(status.writer_epoch, epoch + 1);
+            }
+            other => panic!("expected VaultStatusV1Ok, got {other:?}"),
+        }
+        match exchange(&abort_server, DaemonRequest::GetCapabilities).await {
+            DaemonResponse::CapabilitiesOk { capabilities } => {
+                assert!(
+                    capabilities.iter().any(|c| c == VAULT_BROKER_CAPABILITY),
+                    "AbortHandover must restore {VAULT_BROKER_CAPABILITY}: {capabilities:?}"
+                );
+            }
+            other => panic!("expected CapabilitiesOk, got {other:?}"),
+        }
+        match exchange(
+            &abort_server,
+            DaemonRequest::VaultOwnerV1 {
+                op: serde_json::json!({ "method": "audit.verify", "params": {} }),
+            },
+        )
+        .await
+        {
+            DaemonResponse::VaultOwnerV1Ok { result } => {
+                assert!(
+                    result["entries"].as_u64().unwrap_or(0) >= 2,
+                    "VaultOwnerV1 must work after AbortHandover: {result}"
+                );
+            }
+            other => panic!("expected VaultOwnerV1Ok, got {other:?}"),
+        }
+        abort_server.vault.stop().await;
+
+        // Path 2: CommitHandover drains the broker and releases broker.lock for the successor.
+        let commit_root = tempfile::tempdir().unwrap();
+        let (commit_home, commit_runtime) = isolated("daemon-wire-commit");
+        let commit_server = Arc::new(DaemonServer::new_with_paths(
+            Some(commit_root.path().join("config")),
+            Some(commit_root.path().join("auth")),
+        ));
+        commit_server
+            .vault
+            .publish(start(&commit_home, &commit_runtime).await)
+            .await;
+        let commit_epoch = commit_server.vault.status().writer_epoch;
+        commit_server
+            .handover_manager
+            .force_prepared_for_test(commit_root.path().join("legacy-commit.sock"));
+        commit_server.handover_manager.set_retirement_action(|| {});
+
+        assert!(matches!(
+            exchange(
+                &commit_server,
+                DaemonRequest::CommitHandover {
+                    legacy_socket_path: None,
+                },
+            )
+            .await,
+            DaemonResponse::CommitHandoverOk
+        ));
+        assert!(!commit_server.vault.is_ready());
+        assert_eq!(
+            commit_server.vault.status().code,
+            Some(VaultBrokerErrorCode::BrokerUnavailable)
+        );
+        let mut successor = start(&commit_home, &commit_runtime).await;
+        assert!(successor.status().ready, "{:?}", successor.status());
+        assert_eq!(successor.status().writer_epoch, commit_epoch + 1);
+        successor.stop().await.unwrap();
     }
 }

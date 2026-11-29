@@ -9890,7 +9890,7 @@ impl DaemonServer {
                             // The decision already transferred ownership: the vault is the
                             // successor's, so this generation must let go of the writer lock
                             // before it stops answering.
-                            self.vault.stop().await;
+                            self.vault.drain_for_handover().await;
                             break;
                         }
                         Ok(()) => {
@@ -9898,7 +9898,7 @@ impl DaemonServer {
                             // Drain and release `broker.lock` before the successor is told the
                             // commit landed: it retries the lock for up to ten seconds, and no
                             // two generations may ever write `vault.db` or the audit chain.
-                            self.vault.stop().await;
+                            self.vault.drain_for_handover().await;
                             #[cfg(all(unix, feature = "local-split-qa", feature = "native-terminal"))]
                             crate::daemon::qa_producers::note_authority_stage("predecessor-committed", &self.handover_manager).await;
                             DaemonResponse::CommitHandoverOk
@@ -9916,6 +9916,16 @@ impl DaemonServer {
                     }).await {
                         Ok(()) => {
                             self.handover_manager.clear_transferred_locals();
+                            // An aborted handover returns ownership to this daemon. If the vault
+                            // broker was drained or is degraded while this process owns the
+                            // broker, re-acquire `broker.lock` and restore `vaultBrokerV1` before
+                            // answering `AbortHandoverOk`.
+                            if !self.vault.is_ready()
+                                && (self.vault.has_restart_target()
+                                    || crate::vault::broker_starts_in_this_process())
+                            {
+                                self.vault.restart_after_abort().await;
+                            }
                             #[cfg(all(unix, feature = "local-split-qa", feature = "native-terminal"))]
                             crate::daemon::qa_producers::note_authority_stage("predecessor-aborted", &self.handover_manager).await;
                             let resumed = self
