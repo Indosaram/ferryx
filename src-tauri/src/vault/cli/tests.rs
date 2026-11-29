@@ -87,11 +87,10 @@ impl LiveBrokerFixture {
         Self { _root: root, broker, agent_socket, tasks }
     }
 
-    fn seed_canary_item(&self, id: &str, title: &str) {
-        let item_id = ItemId::try_from(id.to_owned()).expect("item id");
+    fn seed_canary_item(&self, title: &str) -> ItemId {
         self.broker
             .owner_item_add(&ItemInput {
-                id: Some(item_id),
+                id: None,
                 kind: ItemKind::ApiKey,
                 title: title.to_owned(),
                 username: None,
@@ -99,7 +98,7 @@ impl LiveBrokerFixture {
                 origin: Some("https://api.example.test".to_owned()),
                 tags: vec!["ci".to_owned()],
             })
-            .expect("seed canary item");
+            .expect("seed canary item")
     }
 
     fn endpoints(&self, capability: Option<String>) -> VaultEndpoints {
@@ -185,7 +184,7 @@ fn vault_mcp_list_install_and_uninstall_all_operate_inside_tempdir() {
 #[tokio::test]
 async fn vault_list_against_live_broker_returns_metadata_without_canary() {
     let fixture = LiveBrokerFixture::start(vec![Ok(PresenceMethod::Scripted); 4]).await;
-    fixture.seed_canary_item("api-prod", "prod-api-key");
+    let item_id = fixture.seed_canary_item("prod-api-key");
     let cap = fixture.broker.owner_mint_session_capability("ferryx:ws:cli-test").expect("mint");
     let transport = FerryxVaultTransport::new(fixture.endpoints(Some(cap)));
 
@@ -194,7 +193,8 @@ async fn vault_list_against_live_broker_returns_metadata_without_canary() {
 
     let items = transport.call(Surface::Agent, "list_items", json!({})).await.expect("list_items");
     let serialized = serde_json::to_string(&items).expect("serialize items");
-    assert!(serialized.contains("prod-api-key") && serialized.contains("api-prod"), "{serialized}");
+    let item_id_str = String::from(item_id);
+    assert!(serialized.contains("prod-api-key") && serialized.contains(&item_id_str), "{serialized}");
     assert_no_canary(&serialized);
 
     let whoami = transport.call(Surface::Agent, "hello", json!({})).await.expect("hello");
@@ -211,7 +211,7 @@ async fn vault_list_against_live_broker_returns_metadata_without_canary() {
 #[tokio::test]
 async fn vault_mcp_over_duplex_answers_initialize_and_tools_list_with_pure_json() {
     let fixture = LiveBrokerFixture::start(vec![Ok(PresenceMethod::Scripted); 4]).await;
-    fixture.seed_canary_item("mcp-item", "mcp-visible-title");
+    let _item_id = fixture.seed_canary_item("mcp-visible-title");
     let cap = fixture.broker.owner_mint_session_capability("ferryx:ws:mcp-test").expect("mint");
     let client = Arc::new(FerryxAgentClient::new(fixture.endpoints(Some(cap))));
 
@@ -277,12 +277,12 @@ async fn owner_presence_denied_maps_to_cli_denied_exit_3() {
     let fixture =
         LiveBrokerFixture::start(vec![Ok(PresenceMethod::Scripted), Err(PresenceError::Denied)])
             .await;
-    fixture.seed_canary_item("secret-1", "secret-title");
+    let item_id = String::from(fixture.seed_canary_item("secret-title"));
 
     let err = owner_ipc::dispatch(
         &fixture.broker,
         "req-1".to_owned(),
-        json!({ "method": "reveal", "params": { "id": "secret-1" } }),
+        json!({ "method": "reveal", "params": { "id": item_id } }),
     )
     .await
     .expect_err("presence denial must refuse reveal");
