@@ -414,6 +414,74 @@ mod local {
     const STATE_TIMEOUT: Duration = Duration::from_secs(4);
     const MESSAGES_TIMEOUT: Duration = Duration::from_secs(8);
     const PARALLEL_READS: usize = 16;
+    /// Longer than mhc's `DEFAULT_HOST_IDLE_EXIT_MS` (15 min) so an empty or
+    /// reflection-only `p-*.sock` host gets an uninterrupted idle window to exit.
+    const IDLE_HOST_COOLDOWN: Duration = Duration::from_secs(20 * 60);
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) struct SocketIdentity {
+        modified: Option<std::time::SystemTime>,
+        ino: Option<u64>,
+    }
+
+    async fn socket_identity(path: &Path) -> Option<SocketIdentity> {
+        let meta = tokio::fs::metadata(path).await.ok()?;
+        let modified = meta.modified().ok();
+        #[cfg(unix)]
+        let ino = {
+            use std::os::unix::fs::MetadataExt;
+            Some(meta.ino())
+        };
+        #[cfg(not(unix))]
+        let ino = None;
+        Some(SocketIdentity { modified, ino })
+    }
+
+    pub(super) fn is_internal_reflection_cwd(cwd: &str) -> bool {
+        let norm = cwd.replace('\\', "/").to_ascii_lowercase();
+        (norm.contains("/.omo/memory/agents/") && norm.contains("/runtime/worktrees/"))
+            || norm.contains("-reflection-run-")
+    }
+
+    fn is_ephemeral_project_host(path: &Path) -> bool {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("p-"))
+    }
+
+    #[derive(Default)]
+    pub(super) struct IdleHostBackoff {
+        entries: std::sync::Mutex<std::collections::HashMap<PathBuf, (SocketIdentity, std::time::SystemTime)>>,
+    }
+
+    impl IdleHostBackoff {
+        fn should_skip(&self, path: &Path, identity: &SocketIdentity, now: std::time::SystemTime) -> bool {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.get(path) {
+                Some((recorded, until)) if recorded == identity && now < *until => true,
+                Some(_) => {
+                    guard.remove(path);
+                    false
+                }
+                None => false,
+            }
+        }
+
+        fn note_idle(&self, path: &Path, identity: SocketIdentity, until: std::time::SystemTime) {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(path.to_path_buf(), (identity, until));
+        }
+
+        fn clear(&self, path: &Path) {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(path);
+        }
+    }
+
+    fn global_idle_backoff() -> &'static IdleHostBackoff {
+        static BACKOFF: std::sync::OnceLock<IdleHostBackoff> = std::sync::OnceLock::new();
+        BACKOFF.get_or_init(IdleHostBackoff::default)
+    }
 
     pub(super) fn tail(text: &str, limit: usize) -> String {
         let count = text.chars().count();
@@ -587,31 +655,55 @@ mod local {
         sockets
     }
 
+    enum ListedHost {
+        Dead,
+        EmptyOrInternal,
+        Sessions(Vec<String>),
+    }
+
     /// Session ids an RPC host lists. A host that does not answer contributes none.
-    async fn listed_ids(host: &Path) -> Vec<String> {
+    /// Sessions whose `cwd` belongs to an internal memory reflection worktree are skipped so
+    /// polling never keeps short-lived reflection RPC hosts alive past their idle exit window.
+    async fn listed_ids(host: &Path) -> ListedHost {
         let listed = match rpc(host, json!({"type": "list_sessions"}), STATE_TIMEOUT, false)
             .await
             .and_then(data_of)
         {
             Ok(listed) => listed,
-            Err(RpcError::Dead) => return Vec::new(),
+            Err(RpcError::Dead) => return ListedHost::Dead,
             Err(RpcError::Failed(error)) => {
                 tracing::debug!(socket = %host.display(), %error, "omo rpc host did not list sessions");
-                return Vec::new();
+                return ListedHost::Dead;
             }
         };
-        listed
+        let ids: Vec<String> = listed
             .get("sessions")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
+            .filter(|session| {
+                !session
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_internal_reflection_cwd)
+            })
             .filter_map(|session| session.get("sessionId").and_then(Value::as_str))
             .filter(|id| !id.is_empty())
             .map(str::to_owned)
-            .collect()
+            .collect();
+        if ids.is_empty() {
+            ListedHost::EmptyOrInternal
+        } else {
+            ListedHost::Sessions(ids)
+        }
     }
 
-    async fn endpoints(rpc_dir: &Path) -> Vec<(PathBuf, Kind, Option<String>)> {
+    async fn endpoints_with_backoff(
+        rpc_dir: &Path,
+        backoff: &IdleHostBackoff,
+        now: std::time::SystemTime,
+        cooldown: Duration,
+    ) -> Vec<(PathBuf, Kind, Option<String>)> {
         let mut found: Vec<(PathBuf, Kind, Option<String>)> =
             sorted_sockets(&rpc_dir.join("tui"), "")
                 .await
@@ -623,11 +715,22 @@ mod local {
         let permits = Arc::new(tokio::sync::Semaphore::new(PARALLEL_READS));
         let mut set = tokio::task::JoinSet::new();
         for (index, host) in hosts.into_iter().enumerate() {
+            let ephemeral = is_ephemeral_project_host(&host);
+            let identity = if ephemeral {
+                socket_identity(&host).await
+            } else {
+                None
+            };
+            if let Some(ref id) = identity {
+                if backoff.should_skip(&host, id, now) {
+                    continue;
+                }
+            }
             let permits = Arc::clone(&permits);
             set.spawn(async move {
                 let _permit = permits.acquire_owned().await;
-                let ids = listed_ids(&host).await;
-                (index, host, ids)
+                let listed = listed_ids(&host).await;
+                (index, host, ephemeral, identity, listed)
             });
         }
         let mut listed = Vec::new();
@@ -636,9 +739,28 @@ mod local {
                 listed.push(entry);
             }
         }
-        listed.sort_by_key(|(index, _, _)| *index);
-        for (_, host, ids) in listed {
-            found.extend(ids.into_iter().map(|id| (host.clone(), Kind::RpcHost, Some(id))));
+        listed.sort_by_key(|(index, _, _, _, _)| *index);
+        for (_, host, ephemeral, identity, outcome) in listed {
+            match outcome {
+                ListedHost::Sessions(ids) => {
+                    if ephemeral {
+                        backoff.clear(&host);
+                    }
+                    found.extend(ids.into_iter().map(|id| (host.clone(), Kind::RpcHost, Some(id))));
+                }
+                ListedHost::EmptyOrInternal => {
+                    if ephemeral {
+                        if let Some(id) = identity {
+                            backoff.note_idle(&host, id, now + cooldown);
+                        }
+                    }
+                }
+                ListedHost::Dead => {
+                    if ephemeral {
+                        backoff.clear(&host);
+                    }
+                }
+            }
         }
         found
     }
@@ -676,6 +798,13 @@ mod local {
         }
         let state = data_of(rpc(socket, request, STATE_TIMEOUT, secret).await?)?;
         let str_of = |key: &str| state.get(key).and_then(Value::as_str).map(str::to_owned);
+        if kind == Kind::RpcHost
+            && str_of("cwd")
+                .as_deref()
+                .is_some_and(is_internal_reflection_cwd)
+        {
+            return Err(RpcError::Dead);
+        }
         let flag = |key: &str| state.get(key).and_then(Value::as_bool).unwrap_or(false);
         let session_id = str_of("sessionId")
             .filter(|id| !id.is_empty())
@@ -747,7 +876,24 @@ mod local {
     /// Every live session served under `rpc_dir`. A session served twice (a TUI also hosted
     /// by an RPC host) is reported once.
     pub async fn snapshot_local(rpc_dir: &Path, text_limit: usize) -> MachineSnapshot {
-        let jobs = endpoints(rpc_dir).await;
+        snapshot_local_with_backoff(
+            rpc_dir,
+            text_limit,
+            global_idle_backoff(),
+            std::time::SystemTime::now(),
+            IDLE_HOST_COOLDOWN,
+        )
+        .await
+    }
+
+    pub(super) async fn snapshot_local_with_backoff(
+        rpc_dir: &Path,
+        text_limit: usize,
+        backoff: &IdleHostBackoff,
+        now: std::time::SystemTime,
+        cooldown: Duration,
+    ) -> MachineSnapshot {
+        let jobs = endpoints_with_backoff(rpc_dir, backoff, now, cooldown).await;
         let permits = Arc::new(tokio::sync::Semaphore::new(PARALLEL_READS));
         let mut set = tokio::task::JoinSet::new();
         for (index, (socket, kind, routing)) in jobs.into_iter().enumerate() {
@@ -766,9 +912,12 @@ mod local {
         }
         views.sort_by_key(|(index, _, _)| *index);
         let mut snapshot = MachineSnapshot::default();
+        let mut active_hosts = std::collections::HashSet::new();
+        let mut skipped_hosts = Vec::new();
         for (_, socket, view) in views {
             match view {
                 Ok(session) => {
+                    active_hosts.insert(socket);
                     if !snapshot
                         .sessions
                         .iter()
@@ -777,11 +926,25 @@ mod local {
                         snapshot.sessions.push(session);
                     }
                 }
-                Err(RpcError::Dead) => {}
-                Err(RpcError::Failed(error)) => snapshot.errors.push(SnapshotError {
-                    endpoint: socket.display().to_string(),
-                    error: compact(&error, 200),
-                }),
+                Err(RpcError::Dead) => {
+                    if is_ephemeral_project_host(&socket) {
+                        skipped_hosts.push(socket);
+                    }
+                }
+                Err(RpcError::Failed(error)) => {
+                    active_hosts.insert(socket.clone());
+                    snapshot.errors.push(SnapshotError {
+                        endpoint: socket.display().to_string(),
+                        error: compact(&error, 200),
+                    });
+                }
+            }
+        }
+        for socket in skipped_hosts {
+            if !active_hosts.contains(&socket) {
+                if let Some(id) = socket_identity(&socket).await {
+                    backoff.note_idle(&socket, id, now + cooldown);
+                }
             }
         }
         snapshot
@@ -1111,6 +1274,123 @@ mod tests {
             let dir = scratch();
             let snapshot = snapshot_local(&dir.0.join("absent"), 10).await;
             assert_eq!(snapshot, MachineSnapshot::default());
+        }
+
+        #[test]
+        fn internal_reflection_cwd_matches_unix_and_windows_paths() {
+            assert!(local::is_internal_reflection_cwd(
+                "/Users/indo/.omo/memory/agents/bot-123/runtime/worktrees/1795-reflection-run-164"
+            ));
+            assert!(local::is_internal_reflection_cwd(
+                r"C:\Users\sook\.omo\memory\agents\bot-123\runtime\worktrees\run-1"
+            ));
+            assert!(!local::is_internal_reflection_cwd("/Volumes/T9-Mac/project/ferryx"));
+        }
+
+        #[tokio::test]
+        async fn empty_and_reflection_rpc_hosts_cool_down_instead_of_resetting_idle_clock() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Arc;
+            let dir = scratch();
+            let root = dir.0.clone();
+            let empty_hits = Arc::new(AtomicUsize::new(0));
+            let empty_hits_c = Arc::clone(&empty_hits);
+            let _empty = serve(&root.join("p-empty01.sock"), None, move |_| {
+                empty_hits_c.fetch_add(1, Ordering::SeqCst);
+                ok(json!({"sessions": []}))
+            });
+
+            let refl_hits = Arc::new(AtomicUsize::new(0));
+            let refl_hits_c = Arc::clone(&refl_hits);
+            let _refl = serve(&root.join("p-refl01.sock"), None, move |req| {
+                refl_hits_c.fetch_add(1, Ordering::SeqCst);
+                match req["type"].as_str().unwrap() {
+                    "list_sessions" => ok(json!({"sessions": [{
+                        "sessionId": "refl-1",
+                        "cwd": "/Users/indo/.omo/memory/agents/bot-1/runtime/worktrees/1795-reflection-run-164"
+                    }]})),
+                    other => panic!("reflection session should not be probed with {other}"),
+                }
+            });
+
+            let backoff = local::IdleHostBackoff::default();
+            let t0 = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+            let cooldown = Duration::from_secs(20 * 60);
+
+            // First poll discovers both hosts are empty/reflection-only.
+            let snap1 = local::snapshot_local_with_backoff(&root, 10, &backoff, t0, cooldown).await;
+            assert!(snap1.sessions.is_empty());
+            assert_eq!(empty_hits.load(Ordering::SeqCst), 1);
+            assert_eq!(refl_hits.load(Ordering::SeqCst), 1);
+
+            // Poll 60s later: neither socket is connected at all during cooldown.
+            let snap2 = local::snapshot_local_with_backoff(
+                &root,
+                10,
+                &backoff,
+                t0 + Duration::from_secs(60),
+                cooldown,
+            )
+            .await;
+            assert!(snap2.sessions.is_empty());
+            assert_eq!(empty_hits.load(Ordering::SeqCst), 1);
+            assert_eq!(refl_hits.load(Ordering::SeqCst), 1);
+
+            // After cooldown expires (20 min), polling resumes once.
+            let snap3 = local::snapshot_local_with_backoff(
+                &root,
+                10,
+                &backoff,
+                t0 + cooldown,
+                cooldown,
+            )
+            .await;
+            assert!(snap3.sessions.is_empty());
+            assert_eq!(empty_hits.load(Ordering::SeqCst), 2);
+            assert_eq!(refl_hits.load(Ordering::SeqCst), 2);
+        }
+
+        #[tokio::test]
+        async fn reflection_cwd_discovered_in_get_state_also_cools_down_host() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Arc;
+            let dir = scratch();
+            let root = dir.0.clone();
+            let list_hits = Arc::new(AtomicUsize::new(0));
+            let list_hits_c = Arc::clone(&list_hits);
+            let _refl = serve(&root.join("p-refl02.sock"), None, move |req| {
+                match req["type"].as_str().unwrap() {
+                    "list_sessions" => {
+                        list_hits_c.fetch_add(1, Ordering::SeqCst);
+                        ok(json!({"sessions": [{"sessionId": "refl-2"}]}))
+                    }
+                    "get_protocol_info" => ok(json!({"capabilities": []})),
+                    "get_state" => ok(json!({
+                        "sessionId": "refl-2",
+                        "cwd": "/tmp/foo/.omo/memory/agents/a1/runtime/worktrees/x-reflection-run-9"
+                    })),
+                    other => panic!("unexpected {other}"),
+                }
+            });
+
+            let backoff = local::IdleHostBackoff::default();
+            let t0 = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+            let cooldown = Duration::from_secs(20 * 60);
+
+            let snap1 = local::snapshot_local_with_backoff(&root, 10, &backoff, t0, cooldown).await;
+            assert!(snap1.sessions.is_empty());
+            assert_eq!(list_hits.load(Ordering::SeqCst), 1);
+
+            let snap2 = local::snapshot_local_with_backoff(
+                &root,
+                10,
+                &backoff,
+                t0 + Duration::from_secs(60),
+                cooldown,
+            )
+            .await;
+            assert!(snap2.sessions.is_empty());
+            assert_eq!(list_hits.load(Ordering::SeqCst), 1);
         }
     }
 }
