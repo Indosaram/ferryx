@@ -2646,6 +2646,9 @@ pub struct DaemonServer {
     pub(crate) test_pane_pids: Mutex<std::collections::HashSet<u32>>,
     /// Which foreground process group reported each session's transient OSC 7501 records.
     protocol_reporters: Arc<crate::terminal::foreground::ProtocolReporters>,
+    /// In-process keyferryx broker. The daemon owns its writer lock for its whole lifetime, and
+    /// releases it at handover so exactly one generation ever writes the vault.
+    pub(crate) vault: Arc<crate::vault::VaultBrokerSlot>,
 }
 
 #[cfg(test)]
@@ -4768,6 +4771,7 @@ impl DaemonServer {
             #[cfg(test)]
             test_pane_pids: Mutex::new(std::collections::HashSet::new()),
             protocol_reporters,
+            vault: Arc::new(crate::vault::VaultBrokerSlot::new()),
         }
     }
 
@@ -6119,6 +6123,9 @@ impl DaemonServer {
     /// 2026-10-07 incident had to be reconstructed from, and it could not be.
     pub async fn shutdown_gracefully(&self, reason: &str) {
         tracing::warn!(reason, "Daemon shutting down");
+        // The broker drains in-flight requests and flushes leases and audit before its writer
+        // lock is dropped, so the next daemon generation starts on a settled vault.
+        self.vault.stop().await;
         if let Err(message) = self
             .persist_remote_sessions_at(self.remote_sessions_path.clone())
             .await
@@ -7227,6 +7234,19 @@ impl DaemonServer {
             {
                 tracing::warn!(%error, "Could not read the supervisor lease handed over at commit");
             }
+        }
+
+        // The vault broker starts before readiness: `getCapabilities` advertises
+        // `vaultBrokerV1` only while this generation holds the writer lock, so a client released
+        // by the readiness signal must already see the final capability set. A successor here
+        // retries the predecessor's still-held `broker.lock` for up to ten seconds. A broker that
+        // cannot start (no keychain, a foreign owner) is recorded and the daemon serves on.
+        //
+        // Tests that pin the capability list never start it unless they isolate a home: the
+        // broker's writer lock is per home, not per runtime dir, so an unisolated test would take
+        // the developer's real vault.
+        if crate::vault::broker_starts_in_this_process() {
+            self.vault.start(crate::vault::vault_home()).await;
         }
 
         // Both platform listeners share this call site: unix binds the socket path, every other
@@ -9097,6 +9117,11 @@ impl DaemonServer {
                     capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1.into());
                     #[cfg(feature = "remote-desktop")]
                     capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY.into());
+                    // Advertised only while this generation holds the broker's writer lock, so a
+                    // client that sees it can act on the vault instead of retrying.
+                    if self.vault.is_ready() {
+                        capabilities.push(crate::daemon::protocol::VAULT_BROKER_CAPABILITY.into());
+                    }
                     DaemonResponse::CapabilitiesOk { capabilities }
                 },
                 Ok(request @ (DaemonRequest::RemoteDesktopHostGet
@@ -9862,10 +9887,18 @@ impl DaemonServer {
                         Ok(()) if fault == Some(super::handover::CommitFault::DropReplyAfterRecord) => {
                             tracing::warn!("Injected fault: CommitHandoverOk dropped after the decision");
                             self.release_transferred_locals().await;
+                            // The decision already transferred ownership: the vault is the
+                            // successor's, so this generation must let go of the writer lock
+                            // before it stops answering.
+                            self.vault.stop().await;
                             break;
                         }
                         Ok(()) => {
                             self.release_transferred_locals().await;
+                            // Drain and release `broker.lock` before the successor is told the
+                            // commit landed: it retries the lock for up to ten seconds, and no
+                            // two generations may ever write `vault.db` or the audit chain.
+                            self.vault.stop().await;
                             #[cfg(all(unix, feature = "local-split-qa", feature = "native-terminal"))]
                             crate::daemon::qa_producers::note_authority_stage("predecessor-committed", &self.handover_manager).await;
                             DaemonResponse::CommitHandoverOk
@@ -9930,6 +9963,21 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::UnsubscribeDag { .. }) => {
                     DaemonResponse::UnsubscribeDagOk
+                }
+                Ok(DaemonRequest::VaultStatusV1) => DaemonResponse::VaultStatusV1Ok {
+                    status: self.vault.status(),
+                },
+                Ok(DaemonRequest::VaultOwnerV1 { op }) => {
+                    match self.vault.owner(uuid::Uuid::new_v4().to_string(), op).await {
+                        Ok(result) => DaemonResponse::VaultOwnerV1Ok { result },
+                        Err(error) => DaemonResponse::Error {
+                            message: "The vault broker is not serving this request".to_string(),
+                            code: Some(error.code().to_string()),
+                            // A successor is acquiring the writer lock; a client retries shortly
+                            // instead of dropping the owner's operation.
+                            details: Some(serde_json::json!({ "retry": true })),
+                        },
+                    }
                 }
                 Ok(DaemonRequest::Shutdown) => {
                     tracing::info!("Daemon shutdown requested over the control socket");
