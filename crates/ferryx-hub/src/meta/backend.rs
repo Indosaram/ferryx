@@ -107,9 +107,29 @@ impl crate::lanes::kibitzer::ModelTurn for RpcModel {
                 pin_model: true,
                 followups: None,
             };
-            super::omo_client::run_turn(&config, &request, None)
-                .await
-                .map(|outcome| outcome.text)
+            let mut result = super::omo_client::run_turn(&config, &request, None).await;
+            let primary = request.model.as_deref().unwrap_or("");
+            for fallback in super::omo_client::fallback_models(primary) {
+                let Some(retry_kind) = super::omo_client::fallback_retry(&result) else {
+                    break;
+                };
+                tracing::warn!(
+                    model = %fallback,
+                    error = ?result.as_ref().err().map(ToString::to_string),
+                    "retrying background rpc turn failure with fallback model"
+                );
+                let retry = super::omo_client::TurnRequest {
+                    thread_id: match (&result, retry_kind) {
+                        (Ok(outcome), _) => Some(outcome.thread_id.clone()),
+                        (Err(_), super::omo_client::FallbackRetry::Resend) => None,
+                        (Err(_), super::omo_client::FallbackRetry::Continue) => None,
+                    },
+                    model: Some(fallback),
+                    ..request.clone()
+                };
+                result = super::omo_client::run_turn(&config, &retry, None).await;
+            }
+            result.map(|outcome| outcome.text)
         }
         #[cfg(not(feature = "hub-slack"))]
         {

@@ -1173,40 +1173,43 @@ pub async fn run_session_turn(
         let mut result =
             omo_client::run_turn_recovering(&omo, &request, Some(progress.clone())).await;
         // omo-gateway retries a quota/overload failure on the fallback models, in order.
-        if let Some(primary) = request.model.clone() {
-            for fallback in omo_client::fallback_models(&primary) {
-                let Some(retry_kind) = omo_client::fallback_retry(&result) else {
-                    break;
-                };
-                tracing::warn!(session = %storage_key, model = %fallback, error = ?result.as_ref().err().map(ToString::to_string), "retrying turn failure with fallback model");
-                // A resend runs the request again where it started; a continue resumes the
-                // session the failed run worked in.
-                let thread_id = match (&result, retry_kind) {
-                    (Ok(outcome), _) => Some(outcome.thread_id.clone()),
-                    (Err(_), omo_client::FallbackRetry::Resend) => request.thread_id.clone(),
-                    (Err(_), omo_client::FallbackRetry::Continue) => super::turns::ids(&storage_key)
-                        .map(|(thread, _)| thread)
-                        .or_else(|| request.thread_id.clone()),
-                };
-                let retry = omo_client::TurnRequest {
-                    thread_id,
-                    model: Some(fallback),
-                    text: match retry_kind {
-                        omo_client::FallbackRetry::Resend => request.text.clone(),
-                        omo_client::FallbackRetry::Continue => omo_client::CONTINUE_PROMPT.to_owned(),
-                    },
-                    ..request.clone()
-                };
-                result = omo_client::run_turn(&omo, &retry, Some(progress.clone())).await;
-            }
+        let primary = request.model.as_deref().unwrap_or("");
+        for fallback in omo_client::fallback_models(primary) {
+            let Some(retry_kind) = omo_client::fallback_retry(&result) else {
+                break;
+            };
+            tracing::warn!(session = %storage_key, model = %fallback, error = ?result.as_ref().err().map(ToString::to_string), "retrying turn failure with fallback model");
+            // A resend runs the request again where it started; a continue resumes the
+            // session the failed run worked in.
+            let thread_id = match (&result, retry_kind) {
+                (Ok(outcome), _) => Some(outcome.thread_id.clone()),
+                (Err(_), omo_client::FallbackRetry::Resend) => request.thread_id.clone(),
+                (Err(_), omo_client::FallbackRetry::Continue) => super::turns::ids(&storage_key)
+                    .map(|(thread, _)| thread)
+                    .or_else(|| request.thread_id.clone()),
+            };
+            let retry = omo_client::TurnRequest {
+                thread_id,
+                model: Some(fallback),
+                text: match retry_kind {
+                    omo_client::FallbackRetry::Resend => request.text.clone(),
+                    omo_client::FallbackRetry::Continue => omo_client::CONTINUE_PROMPT.to_owned(),
+                },
+                ..request.clone()
+            };
+            result = omo_client::run_turn(&omo, &retry, Some(progress.clone())).await;
         }
         // Any other failed attempt (or one the fallback chain did not recover) is retried once
-        // by the hub itself, resuming the attempt on the background model (or the turn's own
-        // model), so the owner never has to resend.
+        // by the hub itself, resuming the attempt on a distinct fallback/background model (or the
+        // turn's own model), so the owner never has to resend.
         let Some(error) = omo_client::attempt_failure(&result).filter(|_| omo_client::retry_eligible(&result)) else {
             return result;
         };
-        let retry = omo_client::retry_request(&request, &result, omo_client::fallback_model());
+        let retry = omo_client::retry_request(
+            &request,
+            &result,
+            omo_client::fallback_model_for(request.model.as_deref()),
+        );
         tracing::warn!(session = %storage_key, model = ?retry.model, %error, "retrying the failed turn once");
         omo_client::run_turn(&omo, &retry, Some(progress)).await
     });

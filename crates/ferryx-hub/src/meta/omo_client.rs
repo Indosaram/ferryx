@@ -31,8 +31,14 @@ const COMPACTION_RESUBMIT_AFTER: Duration = Duration::from_secs(15);
 pub const CONTINUE_PROMPT: &str = ".";
 /// Continue prompts the hub sends when an aborted run was not continued by the engine, per turn.
 const MAX_CONTINUES: u32 = 2;
+/// Default quota/overload fallback model when a turn's primary/background model is exhausted.
+pub const DEFAULT_QUOTA_FALLBACK_MODEL: &str = "mahoquot/gemini-4-neon-xhigh";
 /// The models an opus 5.5 turn falls back to, in order.
-pub const OPUS_FALLBACK_MODELS: &[&str] = &["mahoquot/gpt-6-astra", "mahoquot/gemini-4-argon-high"];
+pub const OPUS_FALLBACK_MODELS: &[&str] = &[
+    "mahoquot/gpt-6-astra",
+    DEFAULT_QUOTA_FALLBACK_MODEL,
+    "mahoquot/gemini-4-argon-high",
+];
 /// How long a successful turn's engine gets to exit on its own after stdin closes. A SIGKILL
 /// right after a good turn makes mhc record the session as interrupted on the next resume.
 const GRACEFUL_EXIT_WINDOW: Duration = Duration::from_secs(5);
@@ -313,18 +319,68 @@ pub fn is_model_switch_rejection(result: &Result<TurnOutcome>) -> bool {
     })
 }
 
-/// The models a failed turn on `primary` is retried on, in order: astra then argon for opus
-/// 5.5, the hub's background model for every other model. Never `primary` itself.
-pub fn fallback_models(primary: &str) -> Vec<String> {
-    let chain: Vec<String> = if primary.rsplit('/').next() == Some("claude-opus-5-5") {
-        OPUS_FALLBACK_MODELS
-            .iter()
-            .map(|model| (*model).to_owned())
-            .collect()
-    } else {
-        crate::model_policy::background_model().into_iter().collect()
+fn configured_fallback_models() -> Vec<String> {
+    crate::hub_env::var("OMON_OMO_FALLBACK_MODEL")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn build_fallback_models(
+    primary: &str,
+    background: Option<String>,
+    configured: Vec<String>,
+) -> Vec<String> {
+    let mut chain: Vec<String> = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if !candidate.is_empty() && candidate != primary && !chain.iter().any(|m| m == &candidate) {
+            chain.push(candidate);
+        }
     };
-    chain.into_iter().filter(|model| model != primary).collect()
+    if primary.rsplit('/').next() == Some("claude-opus-5-5") {
+        for model in OPUS_FALLBACK_MODELS {
+            push_unique((*model).to_owned());
+        }
+        for model in configured {
+            push_unique(model);
+        }
+    } else {
+        if let Some(bg) = background {
+            push_unique(bg);
+        }
+        for model in configured {
+            push_unique(model);
+        }
+        push_unique(DEFAULT_QUOTA_FALLBACK_MODEL.to_owned());
+    }
+    chain
+}
+
+/// The models a failed turn on `primary` is retried on, in order: astra, gemini-4-neon-xhigh, then
+/// argon for opus 5.5; the hub's background/configured fallback models and then
+/// [`DEFAULT_QUOTA_FALLBACK_MODEL`] (`mahoquot/gemini-4-neon-xhigh`) for every other model.
+/// Never includes `primary` itself.
+pub fn fallback_models(primary: &str) -> Vec<String> {
+    build_fallback_models(
+        primary,
+        crate::model_policy::background_model(),
+        configured_fallback_models(),
+    )
+}
+
+/// Preferred single fallback model for retrying a failed turn on `primary`, avoiding repeating
+/// `primary` when it matches the background model.
+pub fn fallback_model_for(primary: Option<&str>) -> Option<String> {
+    fallback_models(primary.unwrap_or(""))
+        .into_iter()
+        .next()
+        .or_else(fallback_model)
 }
 
 /// How a failed turn is retried on a fallback model.
@@ -2481,18 +2537,34 @@ for line in sys.stdin:
         assert_eq!(fallback_retry(&result), Some(FallbackRetry::Resend));
     }
     #[test]
-    fn opus_falls_back_to_astra_then_argon() {
+    fn opus_and_background_models_fall_back_to_gemini_4_neon_xhigh() {
         assert_eq!(
-            fallback_models("mahoquot/claude-opus-5-5"),
-            vec!["mahoquot/gpt-6-astra", "mahoquot/gemini-4-argon-high"]
+            build_fallback_models("mahoquot/claude-opus-5-5", Some("mahoquot/gpt-6-luna".into()), vec![]),
+            vec![
+                "mahoquot/gpt-6-astra",
+                "mahoquot/gemini-4-neon-xhigh",
+                "mahoquot/gemini-4-argon-high",
+            ]
+        );
+        // When gpt-6-luna is both primary and background/configured fallback, it must still fall
+        // back to mahoquot/gemini-4-neon-xhigh instead of returning an empty chain.
+        assert_eq!(
+            build_fallback_models(
+                "mahoquot/gpt-6-luna",
+                Some("mahoquot/gpt-6-luna".into()),
+                vec!["mahoquot/gpt-6-luna".into()],
+            ),
+            vec!["mahoquot/gemini-4-neon-xhigh"]
         );
         assert_eq!(
-            fallback_models("mahoquot/gpt-6-astra"),
-            crate::model_policy::background_model().into_iter().collect::<Vec<_>>()
+            build_fallback_models("mahoquot/gpt-6-astra", Some("mahoquot/gpt-6-luna".into()), vec![]),
+            vec!["mahoquot/gpt-6-luna", "mahoquot/gemini-4-neon-xhigh"]
         );
-        if let Some(background) = crate::model_policy::background_model() {
-            assert!(fallback_models(&background).is_empty());
-        }
+        assert_eq!(
+            build_fallback_models("mahoquot/gemini-4-neon-xhigh", Some("mahoquot/gpt-6-luna".into()), vec![]),
+            vec!["mahoquot/gpt-6-luna"]
+        );
+        assert!(build_fallback_models("mahoquot/gemini-4-neon-xhigh", None, vec![]).is_empty());
     }
     #[tokio::test]
     async fn buffered_success_survives_immediate_process_exit() {
