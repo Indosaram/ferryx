@@ -5,7 +5,7 @@
 
 use rusqlite::{params, OptionalExtension};
 
-use crate::store::{next_version, now, types::ItemId, Store, StoreError};
+use crate::store::{types::ItemId, Store, StoreError};
 
 /// Wire record carrying an item id, version and encrypted blob.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -55,28 +55,22 @@ impl Store<'_> {
     /// Applies one encrypted blob from an approved peer without decrypting it.
     ///
     /// Lamport versions never decrease; a lower version is a no-op. Conflict resolution is the
-    /// caller's responsibility, so this method only enforces monotonicity at the storage seam.
+    /// caller's responsibility, so this method preserves the winning record's exact version.
     ///
     /// # Errors
     /// Returns [`StoreError::Integrity`] for a malformed id and SQLite errors on write.
-    pub fn apply_sync_blob(
-        &mut self,
-        id: &ItemId,
-        record: &SyncRecord,
-    ) -> Result<(), StoreError> {
+    pub fn apply_sync_blob(&mut self, id: &ItemId, record: &SyncRecord) -> Result<(), StoreError> {
         if let Some((current, _, _, _, _)) = self.sync_blob(id)? {
             if current > record.version {
                 return Ok(());
             }
         }
         if record.deleted {
-            if self
-                .connection
-                .execute(
-                    "UPDATE items SET version = ?2, updated_at = ?3, deleted = 1, blob = NULL \
-                     WHERE id = ?1",
-                    params![id.to_string(), record.version, record.updated_at],
-                )? == 0
+            if self.connection.execute(
+                "UPDATE items SET version = ?2, updated_at = ?3, deleted = 1, blob = NULL \
+                 WHERE id = ?1",
+                params![id.to_string(), record.version, record.updated_at],
+            )? == 0
             {
                 self.connection.execute(
                     "INSERT INTO items (id, version, updated_at, deleted, blob) \
@@ -85,7 +79,6 @@ impl Store<'_> {
                 )?;
             }
         } else {
-            let next = next_version(&self.connection)?.max(record.version);
             self.connection.execute(
                 "INSERT INTO items (id, version, updated_at, deleted, blob) \
                  VALUES (?1, ?2, ?3, 0, ?4) \
@@ -93,8 +86,8 @@ impl Store<'_> {
                  updated_at = excluded.updated_at, deleted = 0, blob = excluded.blob",
                 params![
                     id.to_string(),
-                    next,
-                    record.updated_at.max(now().value()),
+                    record.version,
+                    record.updated_at,
                     record.blob
                 ],
             )?;

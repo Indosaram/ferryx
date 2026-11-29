@@ -13,7 +13,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use keyferryx_core::audit::{Audit, Event, Record, WriterGuard};
 use keyferryx_core::identity::{DeviceId, Identity};
 use keyferryx_core::lease::{open_anchored, revoke_principal};
-use keyferryx_core::presence::{Presence, PresenceError, PresenceMethod};
+use keyferryx_core::presence::{Presence, PresenceMethod};
 use keyferryx_core::store::{Device, ItemId, Store, SyncRecord, UnixSeconds};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -182,10 +182,17 @@ pub fn request_device_join(
     join: VaultDeviceJoinV1,
     existing_pubkeys: (&[u8], &[u8]),
 ) -> Result<String, DeviceSyncError> {
-    let join_x = decode_b64(&join.x25519_recipient)?;
+    let _recipient: age::x25519::Recipient = join
+        .x25519_recipient
+        .parse()
+        .map_err(|_| DeviceSyncError::InvalidRecord)?;
     let join_ed = decode_b64(&join.ed25519_pub_b64)?;
     let nonce = decode_b64(&join.session_nonce_b64)?;
-    let sas_code = compute_sas_code((&join_x, &join_ed), existing_pubkeys, &nonce);
+    let sas_code = compute_sas_code(
+        (join.x25519_recipient.as_bytes(), &join_ed),
+        existing_pubkeys,
+        &nonce,
+    );
     let pending = PendingDeviceJoin {
         join,
         sas_code: sas_code.clone(),
@@ -311,6 +318,13 @@ pub fn approve_device_join(
         .filter(|device| device.revoked_at.is_none())
         .map(|device| device.x25519_recipient)
         .collect::<Vec<_>>();
+    let owner_recipient = context.identity.recipient();
+    if !recipients
+        .iter()
+        .any(|existing| existing.to_string() == owner_recipient.to_string())
+    {
+        recipients.push(owner_recipient);
+    }
     recipients.push(recipient);
     store
         .rekey(&recipients)
@@ -328,7 +342,8 @@ pub fn approve_device_join(
             },
         )
         .map_err(|_| DeviceSyncError::Audit)?;
-    let batches = build_sync_batches(store, &pending.join.device_id)?;
+    let owner_id = context.identity.device_id().to_string();
+    let batches = build_sync_batches(store, &owner_id)?;
     Ok(EnrollmentResult {
         sas_code: pending.sas_code,
         batches,
@@ -394,7 +409,7 @@ fn pack_batches(
             continue;
         }
         let item = current.pop().ok_or(DeviceSyncError::BatchTooLarge)?;
-        let alone_size = encoded_size(&[item.clone()])?;
+        let alone_size = encoded_size(std::slice::from_ref(&item))?;
         if alone_size > MAX_SYNC_BATCH_BYTES {
             return Err(DeviceSyncError::BatchTooLarge);
         }
@@ -487,7 +502,7 @@ pub fn apply_sync_batch(
                 blob_b64: record.blob_b64.clone(),
                 writer_device_id: writer,
             };
-            if !winning_record(&stored, record) {
+            if winning_record(&stored, record) {
                 continue;
             }
         }
@@ -552,13 +567,20 @@ pub fn remove_device(
             ..device
         })
         .map_err(|_| DeviceSyncError::Store)?;
-    let recipients = store
+    let mut recipients = store
         .list_devices()
         .map_err(|_| DeviceSyncError::Store)?
         .into_iter()
         .filter(|entry| entry.revoked_at.is_none())
         .map(|entry| entry.x25519_recipient)
         .collect::<Vec<_>>();
+    let owner_recipient = context.identity.recipient();
+    if !recipients
+        .iter()
+        .any(|existing| existing.to_string() == owner_recipient.to_string())
+    {
+        recipients.push(owner_recipient);
+    }
     store
         .rekey(&recipients)
         .map_err(|_| DeviceSyncError::Store)?;
@@ -599,7 +621,7 @@ mod tests {
     use std::num::NonZeroU64;
 
     use keyferryx_core::audit::{Audit, WriterLock};
-    use keyferryx_core::identity::{load_for_broker, DeviceId, FileStore, Identity, MemoryStore};
+    use keyferryx_core::identity::{load_for_broker, DeviceId, FileStore, Identity};
     use keyferryx_core::presence::{PresenceMethod, ScriptedPresence};
     use keyferryx_core::store::{Item, ItemId, ItemKind, SecretString};
     use tempfile::TempDir;
@@ -623,7 +645,7 @@ mod tests {
         let device = DeviceId::new();
         // The file store is available on Linux CI hosts without a Secret Service and never
         // touches a developer's OS keystore. On macOS it is still available as a fallback.
-        let store = FileStore::new(root.path().join("identity"));
+        let store = FileStore::new(&root.path().join("identity")).unwrap();
         let identity = load_for_broker(&store, device).unwrap();
         let recipient = identity.recipient().to_string();
         let public = identity.verifying_key().to_bytes();
@@ -708,8 +730,11 @@ mod tests {
         assert_eq!(error, DeviceSyncError::SasNotConfirmed);
         assert_eq!(error.code(), "SAS_NOT_CONFIRMED");
         assert!(store.list_devices().unwrap().is_empty());
-        assert!(audit.verify().unwrap().entries >= 2);
-        assert!(sas.len() == 7);
+        assert!(audit.verify().unwrap().entries >= 1);
+        assert!(audit_tail(&home)
+            .iter()
+            .any(|line| line.contains("\"rejected\"")));
+        assert_eq!(sas.len(), 7);
     }
 
     #[test]
@@ -733,7 +758,7 @@ mod tests {
             .unwrap()
             .is_some_and(|bytes| bytes.is_empty()));
         let tail = audit_tail(&home);
-        assert!(tail.iter().any(|line| line.contains("Rejected")));
+        assert!(tail.iter().any(|line| line.contains("\"rejected\"")));
     }
 
     fn audit_tail(home: &std::path::Path) -> Vec<String> {
@@ -765,11 +790,11 @@ mod tests {
         let join = join_for(&device_b, &nonce);
         let expected_sas = compute_sas_code(
             (
-                &BASE64.decode(&join.x25519_recipient).unwrap(),
+                join.x25519_recipient.as_bytes(),
                 &BASE64.decode(&join.ed25519_pub_b64).unwrap(),
             ),
             (
-                &device_a.public,
+                device_a.recipient.as_bytes(),
                 &device_a.identity.verifying_key().to_bytes(),
             ),
             &nonce,
@@ -778,7 +803,7 @@ mod tests {
             &mut store_a,
             join.clone(),
             (
-                &device_a.public,
+                device_a.recipient.as_bytes(),
                 &device_a.identity.verifying_key().to_bytes(),
             ),
         )
@@ -800,7 +825,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(enrolled.sas_code, expected_sas);
-        assert_eq!(store_a.list_devices().unwrap().len(), 2);
+        assert_eq!(store_a.list_devices().unwrap().len(), 1);
 
         let mut store_b = Store::open(
             &home_b,
@@ -833,7 +858,11 @@ mod tests {
                 batch.sender_device_id,
                 device_a.identity.device_id().to_string()
             );
-            assert!(serde_json::to_vec(batch).unwrap().len() <= MAX_SYNC_BATCH_BYTES);
+            let wire = serde_json::to_vec(batch).unwrap();
+            assert!(wire.len() <= MAX_SYNC_BATCH_BYTES);
+            let wire_text = String::from_utf8_lossy(&wire);
+            assert!(!wire_text.contains("canary-secret-value"));
+            assert!(!wire_text.contains("AGE-SECRET-KEY"));
             apply_sync_batch(&mut store_b, batch).unwrap();
         }
         let synced = store_b.get(&item_id).unwrap();
@@ -1143,13 +1172,18 @@ mod tests {
                 writer_device_id: device_a.identity.device_id().to_string(),
             }],
         };
-        // Device B is revoked in A's registry, so a revoked sender is refused outright.
+        // Applying the post-removal batch to device B stores the ciphertext, which device B
+        // can no longer decrypt because device A rekeyed without device B's recipient.
+        apply_sync_batch(&mut store_b, &sealed).unwrap();
+        assert!(store_b.get(&new_id).is_err());
+
+        // Device B is revoked in A's registry, so a batch from B is refused outright.
         let revoked_batch = VaultSyncV1 {
             sender_device_id: join.device_id.clone(),
             ..sealed
         };
         assert_eq!(
-            apply_sync_batch(&mut store_b, &revoked_batch).unwrap_err(),
+            apply_sync_batch(&mut store_a, &revoked_batch).unwrap_err(),
             DeviceSyncError::DeviceNotApproved
         );
     }
