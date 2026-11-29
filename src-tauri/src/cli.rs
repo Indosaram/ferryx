@@ -4965,7 +4965,7 @@ pub fn run_rd_bridge_cli() -> i32 {
                 return 1;
             }
         };
-        rt.block_on(async {
+        let exit_code = rt.block_on(async {
             let client = crate::daemon::DaemonClient::new();
             let reply = client
                 .send_request(crate::daemon::protocol::DaemonRequest::RemoteDesktopLocalPair {
@@ -5035,7 +5035,11 @@ pub fn run_rd_bridge_cli() -> i32 {
                     1
                 }
             }
-        })
+        });
+        // Do not wait for any blocking stdio worker once the bridge ends; the caller exits
+        // immediately with `exit_code`.
+        rt.shutdown_background();
+        exit_code
     }
 }
 

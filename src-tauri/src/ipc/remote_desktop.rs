@@ -2494,7 +2494,14 @@ pub mod commands {
                 })
                 .await?;
                 let opened = transport::open_ssh_rd_bridge(&ssh_host, now_unix_ms()).await?;
-                (opened.pairing, transport::BridgeKind::Ssh(opened.stream), "direct")
+                (
+                    opened.pairing,
+                    transport::BridgeKind::Ssh {
+                        first: opened.stream,
+                        host: ssh_host,
+                    },
+                    "direct",
+                )
             }
         } else {
             let host = paired_hosts
@@ -2631,11 +2638,12 @@ pub mod commands {
                     Some(Arc::clone(&shared.telemetry)),
                 ));
             }
-            transport::BridgeKind::Ssh(stream) => {
+            transport::BridgeKind::Ssh { first, host } => {
                 tokio::spawn(transport::start_ssh_stdio_bridge(
                     listener,
                     udp,
-                    stream,
+                    first,
+                    host,
                     bridge_stopped,
                     Some(Arc::clone(&shared.telemetry)),
                 ));
@@ -3547,7 +3555,10 @@ mod transport {
             host_id: String,
             generation: Epoch,
         },
-        Ssh(SshRdStream),
+        Ssh {
+            first: SshRdStream,
+            host: crate::ssh::SshHost,
+        },
     }
 
     pub fn parse_ssh_bridge_header(line: &str, now_unix_ms: u64) -> Result<PairingRecord, IpcError> {
@@ -3702,6 +3713,7 @@ mod transport {
         match read_result {
             Ok(Ok(0)) => {
                 let _ = child.kill().await;
+                crate::ssh::runtime::invalidate(host);
                 return Err(rd_error(
                     RD_HOST_OFFLINE,
                     "SSH host closed before sending remote desktop pairing header",
@@ -3710,6 +3722,7 @@ mod transport {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
                 let _ = child.kill().await;
+                crate::ssh::runtime::invalidate(host);
                 return Err(rd_error(
                     RD_CONNECT_FAILED,
                     format!("Reading SSH bridge header failed: {error}"),
@@ -3717,6 +3730,7 @@ mod transport {
             }
             Err(_) => {
                 let _ = child.kill().await;
+                crate::ssh::runtime::invalidate(host);
                 return Err(rd_error(
                     RD_CONNECT_FAILED,
                     "Timed out waiting for SSH remote desktop bridge",
@@ -3727,6 +3741,9 @@ mod transport {
             Ok(pairing) => pairing,
             Err(error) => {
                 let _ = child.kill().await;
+                if matches!(&error.code, crate::ipc::error::IpcErrorCode::Custom(code) if code == RD_CONNECT_FAILED) {
+                    crate::ssh::runtime::invalidate(host);
+                }
                 return Err(error);
             }
         };
@@ -3741,30 +3758,134 @@ mod transport {
         })
     }
 
-    pub async fn start_ssh_stdio_bridge(
+    fn transport_now_unix_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// Moves framed TCP/UDP bytes between one loopback viewer connection and one SSH stdio
+    /// bridge. Framed reads run in a dedicated task so `tokio::select!` never cancels a
+    /// partial frame read. Returns `true` when `stop` ended the session.
+    async fn pump_ssh_stdio<R, W>(
+        tcp: TcpStream,
+        udp: &UdpSocket,
+        udp_peer: &mut Option<SocketAddr>,
+        mut input: R,
+        mut output: W,
+        stop: &mut watch::Receiver<bool>,
+    ) -> bool
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        use crate::remote::remote_desktop::{read_stdio_frame, write_stdio_frame, StreamChannel};
+        let _ = tcp.set_nodelay(true);
+        let (mut tcp_read, mut tcp_write) = tcp.into_split();
+        let (in_tx, mut in_rx) =
+            tokio::sync::mpsc::channel::<std::io::Result<(StreamChannel, Vec<u8>)>>(64);
+        let reader_task = tokio::spawn(async move {
+            loop {
+                match read_stdio_frame(&mut input).await {
+                    Ok(Some(frame)) => {
+                        if in_tx.send(Ok(frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        let _ = in_tx.send(Err(error)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        let mut tcp_buf = vec![0_u8; wire::MAX_TCP_CHUNK];
+        let mut udp_buf = vec![0_u8; 64 * 1024];
+        let mut ended_by_stop = false;
+        loop {
+            tokio::select! {
+                biased;
+                _ = stopped(stop) => {
+                    ended_by_stop = true;
+                    break;
+                }
+                incoming = in_rx.recv() => match incoming {
+                    Some(Ok((StreamChannel::Tcp, payload))) => {
+                        if tcp_write.write_all(&payload).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok((StreamChannel::Udp, payload))) => {
+                        if let Some(peer) = *udp_peer {
+                            let _ = udp.send_to(&payload, peer).await;
+                        }
+                    }
+                    Some(Err(_)) | None => break,
+                },
+                read = tcp_read.read(&mut tcp_buf) => match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if write_stdio_frame(&mut output, StreamChannel::Tcp, &tcp_buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                },
+                received = udp.recv_from(&mut udp_buf) => match received {
+                    Ok((n, from)) => {
+                        *udp_peer = Some(from);
+                        if write_stdio_frame(&mut output, StreamChannel::Udp, &udp_buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                    Err(_) => break,
+                },
+            }
+        }
+        reader_task.abort();
+        ended_by_stop
+    }
+
+    async fn run_ssh_stdio_bridge_with<R, W, G, Reopen, ReopenFut, Cleanup, CleanupFut>(
         listener: TcpListener,
         udp: UdpSocket,
-        mut stream: SshRdStream,
+        first: (R, W, G),
+        mut reopen: Reopen,
+        mut cleanup: Cleanup,
         mut stop: watch::Receiver<bool>,
         telemetry: Option<Arc<Mutex<RdTelemetry>>>,
-    ) {
-        use crate::remote::remote_desktop::{read_stdio_frame, write_stdio_frame, StreamChannel};
+    ) where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+        W: tokio::io::AsyncWrite + Unpin,
+        Reopen: FnMut() -> ReopenFut,
+        ReopenFut: std::future::Future<Output = Result<(R, W, G), IpcError>>,
+        Cleanup: FnMut(G) -> CleanupFut,
+        CleanupFut: std::future::Future<Output = ()>,
+    {
         if let Some(telemetry) = &telemetry {
             telemetry.lock().set_transport_mode(TRANSPORT_WS_DIRECT);
         }
+        let mut next_stream = Some(first);
         let mut udp_peer: Option<SocketAddr> = None;
         let mut udp_buf = vec![0_u8; 64 * 1024];
-        let tcp = loop {
-            tokio::select! {
+        loop {
+            let tcp = tokio::select! {
                 biased;
                 _ = stopped(&mut stop) => {
-                    let _ = stream.child.kill().await;
+                    if let Some((_, _, guard)) = next_stream.take() {
+                        cleanup(guard).await;
+                    }
                     return;
                 }
                 accepted = listener.accept() => match accepted {
-                    Ok((tcp, _)) => break tcp,
-                    Err(_) => {
-                        let _ = stream.child.kill().await;
+                    Ok((tcp, _)) => tcp,
+                    Err(error) => {
+                        tracing::warn!(%error, "remote desktop SSH loopback listener failed");
+                        if let Some((_, _, guard)) = next_stream.take() {
+                            cleanup(guard).await;
+                        }
                         return;
                     }
                 },
@@ -3772,49 +3893,66 @@ mod transport {
                     if let Ok((_, from)) = received {
                         udp_peer = Some(from);
                     }
+                    continue;
                 }
-            }
-        };
-        let _ = tcp.set_nodelay(true);
-        let (mut tcp_read, mut tcp_write) = tcp.into_split();
-        let mut tcp_buf = vec![0_u8; wire::MAX_TCP_CHUNK];
-        loop {
-            tokio::select! {
-                biased;
-                _ = stopped(&mut stop) => break,
-                incoming = read_stdio_frame(&mut stream.stdout) => match incoming {
-                    Ok(Some((StreamChannel::Tcp, payload))) => {
-                        if tcp_write.write_all(&payload).await.is_err() {
-                            break;
+            };
+            let (input, output, guard) = match next_stream.take() {
+                Some(stream) => stream,
+                None => {
+                    let reopened = tokio::select! {
+                        biased;
+                        _ = stopped(&mut stop) => return,
+                        opened = reopen() => opened,
+                    };
+                    match reopened {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            tracing::debug!(?error, "remote desktop SSH bridge reopen failed");
+                            continue;
                         }
                     }
-                    Ok(Some((StreamChannel::Udp, payload))) => {
-                        if let Some(peer) = udp_peer {
-                            let _ = udp.send_to(&payload, peer).await;
-                        }
-                    }
-                    Ok(None) | Err(_) => break,
-                },
-                read = tcp_read.read(&mut tcp_buf) => match read {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if write_stdio_frame(&mut stream.stdin, StreamChannel::Tcp, &tcp_buf[..n]).await.is_err() {
-                            break;
-                        }
-                    }
-                },
-                received = udp.recv_from(&mut udp_buf) => match received {
-                    Ok((n, from)) => {
-                        udp_peer = Some(from);
-                        if write_stdio_frame(&mut stream.stdin, StreamChannel::Udp, &udp_buf[..n]).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                },
+                }
+            };
+            let ended = pump_ssh_stdio(tcp, &udp, &mut udp_peer, input, output, &mut stop).await;
+            cleanup(guard).await;
+            if ended {
+                return;
             }
         }
-        let _ = stream.child.kill().await;
+    }
+
+    pub async fn start_ssh_stdio_bridge(
+        listener: TcpListener,
+        udp: UdpSocket,
+        first: SshRdStream,
+        host: crate::ssh::SshHost,
+        stop: watch::Receiver<bool>,
+        telemetry: Option<Arc<Mutex<RdTelemetry>>>,
+    ) {
+        let first_parts = (first.stdout, first.stdin, (first.child, first._lease));
+        run_ssh_stdio_bridge_with(
+            listener,
+            udp,
+            first_parts,
+            move || {
+                let host = host.clone();
+                async move {
+                    let opened = open_ssh_rd_bridge(&host, transport_now_unix_ms()).await?;
+                    Ok((
+                        opened.stream.stdout,
+                        opened.stream.stdin,
+                        (opened.stream.child, opened.stream._lease),
+                    ))
+                }
+            },
+            |(mut child, lease)| async move {
+                let _ = child.kill().await;
+                drop(lease);
+            },
+            stop,
+            telemetry,
+        )
+        .await;
     }
 
     pub async fn start_bridge(
@@ -4667,6 +4805,205 @@ mod transport {
             assert!(decoded.contains("ferryx-cli.exe"));
             assert!(decoded.contains("ferryx.exe"));
             assert!(decoded.contains("RD_HOST_OFFLINE"));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn ssh_stdio_pump_preserves_chunked_frames_under_concurrent_client_traffic() {
+            use crate::remote::remote_desktop::{read_stdio_frame, write_stdio_frame, StreamChannel};
+
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind tcp");
+                let tcp_addr = listener.local_addr().expect("tcp addr");
+                let bridge_udp = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind bridge udp");
+                let bridge_udp_addr = bridge_udp.local_addr().expect("bridge udp addr");
+                let client_udp = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind client udp");
+
+                let (mut ssh_stdout_writer, ssh_stdout_reader) = tokio::io::duplex(4096);
+                let (ssh_stdin_writer, mut ssh_stdin_reader) = tokio::io::duplex(64 * 1024);
+                let (stop_tx, mut stop_rx) = watch::channel(false);
+
+                let pump_task = tokio::spawn(async move {
+                    let (tcp, _) = listener.accept().await.expect("accept");
+                    let mut udp_peer = None;
+                    pump_ssh_stdio(
+                        tcp,
+                        &bridge_udp,
+                        &mut udp_peer,
+                        ssh_stdout_reader,
+                        ssh_stdin_writer,
+                        &mut stop_rx,
+                    )
+                    .await
+                });
+
+                let mut client_tcp = TcpStream::connect(tcp_addr).await.expect("connect");
+                client_udp
+                    .send_to(b"hello-udp", bridge_udp_addr)
+                    .await
+                    .expect("client udp probe");
+
+                // Read client TCP/UDP outbound traffic coming out of ssh stdin concurrently.
+                let stdin_collector = tokio::spawn(async move {
+                    let mut client_tcp_bytes = Vec::new();
+                    let mut saw_udp = false;
+                    while let Some((ch, payload)) =
+                        read_stdio_frame(&mut ssh_stdin_reader).await.expect("stdin frame")
+                    {
+                        match ch {
+                            StreamChannel::Tcp => client_tcp_bytes.extend_from_slice(&payload),
+                            StreamChannel::Udp => {
+                                if payload == b"hello-udp" {
+                                    saw_udp = true;
+                                }
+                            }
+                        }
+                        if client_tcp_bytes.len() >= 24 * 32 && saw_udp {
+                            break;
+                        }
+                    }
+                    (client_tcp_bytes, saw_udp, ssh_stdin_reader)
+                });
+
+                let expected_host_len = 24 * 64;
+                let client_tcp_task = tokio::spawn(async move {
+                    let (mut r, mut w) = client_tcp.split();
+                    let writer = async {
+                        for idx in 0_u8..24 {
+                            w.write_all(&[0xC0 + idx; 32]).await.expect("client tcp write");
+                            tokio::task::yield_now().await;
+                        }
+                    };
+                    let mut received = Vec::new();
+                    let mut buf = [0_u8; 256];
+                    let reader = async {
+                        while received.len() < expected_host_len {
+                            let n = r.read(&mut buf).await.expect("client tcp read");
+                            assert!(n > 0, "unexpected client EOF after {} bytes", received.len());
+                            received.extend_from_slice(&buf[..n]);
+                        }
+                    };
+                    tokio::join!(writer, reader);
+                    (received, client_tcp)
+                });
+
+                // Drip host frames 1 byte at a time across yields while client TCP/UDP traffic
+                // wakes tokio::select! mid-frame.
+                let mut expected_host_tcp = Vec::new();
+                for idx in 0_u8..24 {
+                    let payload = vec![idx; 64];
+                    expected_host_tcp.extend_from_slice(&payload);
+                    let mut encoded = Vec::new();
+                    write_stdio_frame(&mut encoded, StreamChannel::Tcp, &payload)
+                        .await
+                        .expect("encode host tcp");
+                    for chunk in encoded.chunks(1) {
+                        ssh_stdout_writer.write_all(chunk).await.expect("drip host tcp");
+                        tokio::task::yield_now().await;
+                    }
+                }
+                write_stdio_frame(&mut ssh_stdout_writer, StreamChannel::Udp, b"frame-1")
+                    .await
+                    .expect("host udp frame");
+
+                let mut ubuf = [0_u8; 64];
+                let (un, _) = client_udp.recv_from(&mut ubuf).await.expect("client udp recv");
+                assert_eq!(&ubuf[..un], b"frame-1");
+
+                // Hold client_tcp open until stop_tx fires so pump_ssh_stdio exits via stop,
+                // not via client TCP EOF.
+                let (received_host_tcp, _keep_client_tcp_open) =
+                    client_tcp_task.await.expect("client tcp join");
+                assert_eq!(received_host_tcp, expected_host_tcp);
+                let (client_tcp_bytes, saw_udp, _keep_stdin_open) =
+                    stdin_collector.await.expect("stdin join");
+                assert_eq!(client_tcp_bytes.len(), 24 * 32);
+                assert!(saw_udp);
+
+                let _ = stop_tx.send(true);
+                assert!(pump_task.await.expect("pump join"));
+            })
+            .await
+            .expect("test bounded");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn ssh_stdio_bridge_reopens_on_reconnect() {
+            use crate::remote::remote_desktop::{read_stdio_frame, write_stdio_frame, StreamChannel};
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind tcp");
+                let tcp_addr = listener.local_addr().expect("tcp addr");
+                let bridge_udp = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind udp");
+                let (stop_tx, stop_rx) = watch::channel(false);
+
+                let (mut first_out_tx, first_out_rx) = tokio::io::duplex(1024);
+                let (first_in_tx, mut first_in_rx) = tokio::io::duplex(1024);
+
+                let (mut second_out_tx, second_out_rx) = tokio::io::duplex(1024);
+                let (second_in_tx, mut second_in_rx) = tokio::io::duplex(1024);
+                let second_pair = Arc::new(Mutex::new(Some((second_out_rx, second_in_tx))));
+                let cleaned = Arc::new(AtomicUsize::new(0));
+                let cleaned_clone = Arc::clone(&cleaned);
+
+                let bridge_task = tokio::spawn(run_ssh_stdio_bridge_with(
+                    listener,
+                    bridge_udp,
+                    (first_out_rx, first_in_tx, 1_usize),
+                    move || {
+                        let pair = second_pair.lock().take();
+                        async move {
+                            pair.map(|(r, w)| (r, w, 2_usize))
+                                .ok_or_else(|| rd_error(RD_HOST_OFFLINE, "no second stream"))
+                        }
+                    },
+                    move |_| {
+                        let cleaned = Arc::clone(&cleaned_clone);
+                        async move {
+                            cleaned.fetch_add(1, Ordering::SeqCst);
+                        }
+                    },
+                    stop_rx,
+                    None,
+                ));
+
+                // First connection works, then SSH stream drops cleanly.
+                let mut c1 = TcpStream::connect(tcp_addr).await.expect("c1 connect");
+                c1.write_all(b"one").await.expect("c1 write");
+                assert_eq!(
+                    read_stdio_frame(&mut first_in_rx).await.expect("first in"),
+                    Some((StreamChannel::Tcp, b"one".to_vec()))
+                );
+                write_stdio_frame(&mut first_out_tx, StreamChannel::Tcp, b"ack1")
+                    .await
+                    .expect("first out");
+                let mut ack1 = [0_u8; 4];
+                c1.read_exact(&mut ack1).await.expect("c1 read");
+                assert_eq!(&ack1, b"ack1");
+                drop(first_out_tx);
+                drop(first_in_rx);
+                drop(c1);
+
+                // Viewer reconnects over the same loopback listener and triggers reopen().
+                let mut c2 = TcpStream::connect(tcp_addr).await.expect("c2 connect");
+                c2.write_all(b"two").await.expect("c2 write");
+                assert_eq!(
+                    read_stdio_frame(&mut second_in_rx).await.expect("second in"),
+                    Some((StreamChannel::Tcp, b"two".to_vec()))
+                );
+                write_stdio_frame(&mut second_out_tx, StreamChannel::Tcp, b"ack2")
+                    .await
+                    .expect("second out");
+                let mut ack2 = [0_u8; 4];
+                c2.read_exact(&mut ack2).await.expect("c2 read");
+                assert_eq!(&ack2, b"ack2");
+
+                let _ = stop_tx.send(true);
+                bridge_task.await.expect("bridge join");
+                assert_eq!(cleaned.load(Ordering::SeqCst), 2);
+            })
+            .await
+            .expect("test bounded");
         }
     }
 }
