@@ -275,6 +275,11 @@ impl Dispatcher {
         if let Some(gate) = &self.fence {
             gate.push_on_start().await;
         }
+        // The hub reconciles while it opens; this loop only retries when that failed. A second
+        // pass after admission opened could fail a lane the owner just submitted.
+        if !crate::lanes::reconcile::startup_ready() {
+            self.reconcile_lanes_at_start().await;
+        }
         self.reconcile_at_start().await;
         self.census_started_runs().await;
         loop {
@@ -290,6 +295,55 @@ impl Dispatcher {
                 () = &mut notified => {}
                 () = tokio::time::sleep(self.rescan) => {}
             }
+        }
+    }
+
+    /// Startup lane reconciliation: finish recorded closes, probe every open lane's session,
+    /// fail what is gone or was never kicked off, and only then open admission. A failure
+    /// leaves admission closed; the next generation (or this loop's later pass) retries.
+    async fn reconcile_lanes_at_start(&self) {
+        let probe = crate::lanes::reconcile::AgentControlProbe(Arc::clone(&self.control));
+        let stopper = crate::lanes::settle_stop::AgentControlStopper(Arc::clone(&self.control));
+        match crate::lanes::reconcile::reconcile_open_lanes(&self.pool, &probe, Some(&stopper))
+            .await
+        {
+            Ok(report) => {
+                tracing::info!(
+                    resumed = report.resumed,
+                    reattached = report.reattached,
+                    lost = report.lost,
+                    failed = report.failed,
+                    parked = report.parked,
+                    left = report.left,
+                    "open lanes were reconciled before the first drain"
+                );
+                match crate::lanes::reconcile::build_lead_recovery_summary(&self.pool).await {
+                    Ok(summary) => {
+                        if let Err(error) =
+                            crate::lanes::reconcile::persist_lead_recovery_summary(
+                                &self.pool,
+                                &summary,
+                            )
+                            .await
+                        {
+                            tracing::warn!(%error, "the lead recovery summary was not persisted");
+                        }
+                        if let Some(supervisor) = crate::meta::mhc_supervisor::installed() {
+                            supervisor.set_lead_recovery_context(summary);
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "the lead recovery summary was not built")
+                    }
+                }
+                if let Some(latch) = crate::lanes::reconcile::startup_latch() {
+                    latch.mark_ready();
+                }
+            }
+            Err(error) => tracing::error!(
+                %error,
+                "open lanes were not reconciled; new work stays blocked"
+            ),
         }
     }
 
@@ -326,6 +380,10 @@ impl Dispatcher {
     /// One pass over the committed ready intents, oldest first. Safe to run concurrently with
     /// another dispatcher: the claim lets exactly one of them transmit.
     pub async fn drain(&self) -> Vec<DispatchResult> {
+        // No new work before startup reconciliation; the hub retries the pass before this loop.
+        if !crate::lanes::reconcile::startup_ready() {
+            return Vec::new();
+        }
         let ready = match ready_dispatches(&self.pool, DRAIN_LIMIT).await {
             Ok(ready) => ready,
             Err(error) => {

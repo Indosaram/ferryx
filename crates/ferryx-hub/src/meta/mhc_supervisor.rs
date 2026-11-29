@@ -1144,6 +1144,8 @@ struct Inner {
     next_token: AtomicU64,
     /// Where every engine call is recorded (`supervisor_model_calls`); set by the hub.
     usage: RwLock<Option<sqlx::SqlitePool>>,
+    /// The bounded recovery summary injected into the lead's conversation context.
+    lead_recovery: RwLock<Option<String>>,
     /// Calls the sink did not take (no pool yet, or a failed write), kept for inspection.
     unrecorded: Mutex<Vec<crate::usage::ModelCall>>,
 }
@@ -1574,9 +1576,57 @@ impl Inner {
             .max(Duration::from_secs(1))
     }
 
+    fn lead_recovery(&self) -> Option<String> {
+        self.lead_recovery
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_lead_recovery(&self, summary: String) {
+        *self
+            .lead_recovery
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(summary);
+    }
+
+    /// Rebuilds the lead's recovery summary after a compaction, so the next session open
+    /// carries the lanes as they are now rather than as they were at startup.
+    async fn refresh_lead_recovery(&self) {
+        let pool = self
+            .usage
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(pool) = pool else {
+            return;
+        };
+        match crate::lanes::reconcile::build_lead_recovery_summary(&pool).await {
+            Ok(summary) => {
+                if let Err(error) =
+                    crate::lanes::reconcile::persist_lead_recovery_summary(&pool, &summary).await
+                {
+                    tracing::warn!(%error, "the lead recovery summary was not persisted after compaction");
+                }
+                self.set_lead_recovery(summary);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the lead recovery summary was not rebuilt after compaction")
+            }
+        }
+    }
+
     /// The routing handle of a role's session: the live one, a resumed persisted one, or a new
     /// one. A resumed session must return the persisted identity or it is closed and refused.
     async fn session(&self, engine: &Engine, spec: &RoleSpec) -> Result<OpenSession, SupervisorFault> {
+        // The lead opens with the recovery summary the hub built, refreshed after compaction.
+        let mut scoped = spec.clone();
+        if scoped.role == "conversation" {
+            if let Some(summary) = self.lead_recovery() {
+                scoped.context.insert("recovery_summary".to_owned(), summary);
+            }
+        }
+        let spec = &scoped;
         // Checked before any command: a role the engine cannot scope opens nothing.
         let missing = self
             .profile
@@ -1854,7 +1904,10 @@ impl Inner {
                     call.usage.input = None;
                     call.usage.output = None;
                     match compaction::wait(&engine, &handle, &mut events, self.profile.config.timeouts.request).await {
-                        Ok(()) => request_fault("prompt", error),
+                        Ok(()) => {
+                            self.refresh_lead_recovery().await;
+                            request_fault("prompt", error)
+                        }
                         Err(fault) => fault,
                     }
                 } else {
@@ -2183,6 +2236,7 @@ impl MhcSupervisor {
                 run_state: AtomicU64::new(0),
                 next_token: AtomicU64::new(1),
                 usage: RwLock::new(None),
+                lead_recovery: RwLock::new(None),
                 unrecorded: Mutex::new(Vec::new()),
             }),
         }
@@ -2256,6 +2310,16 @@ impl MhcSupervisor {
             .map_or(0, |engine| engine.client.malformed_lines())
     }
 
+    /// Replaces the bounded recovery summary the lead's conversation is opened with.
+    pub fn set_lead_recovery_context(&self, summary: impl Into<String>) {
+        self.inner.set_lead_recovery(summary.into());
+    }
+
+    /// The recovery summary currently held for the lead.
+    pub fn lead_recovery_context(&self) -> Option<String> {
+        self.inner.lead_recovery()
+    }
+
     /// Records every engine call in `pool` (`supervisor_model_calls`) from now on. The calls
     /// made before a sink existed are written before this returns.
     pub async fn set_usage_sink(&self, pool: sqlx::SqlitePool) {
@@ -2271,6 +2335,11 @@ impl MhcSupervisor {
             .usage
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Some(pool.clone());
+        match crate::lanes::reconcile::load_lead_recovery_summary(&pool).await {
+            Ok(Some(summary)) => self.inner.set_lead_recovery(summary),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "the lead recovery summary was not loaded"),
+        }
         for call in kept {
             if let Err(error) = crate::usage::record_call(&pool, &call).await {
                 tracing::warn!(%error, "a supervisor engine call was not recorded");

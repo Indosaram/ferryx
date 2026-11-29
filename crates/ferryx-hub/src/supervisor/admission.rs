@@ -392,6 +392,8 @@ pub async fn submit_work(
     actor: &ActorContext,
     work: &SubmitWork,
 ) -> Result<SubmitOutcome, AdmissionError> {
+    // No new work before the generation has reconciled the lanes it inherited.
+    crate::lanes::reconcile::await_startup().await;
     let identity = authenticate(pool, actor).await?;
     if is_ordinary_question(&actor.source_body) {
         return Ok(SubmitOutcome::Conversational {
@@ -431,6 +433,8 @@ pub async fn adopt_work(
     actor: &ActorContext,
     adopt: &AdoptWork,
 ) -> Result<SubmitOutcome, AdmissionError> {
+    // No new work before the generation has reconciled the lanes it inherited.
+    crate::lanes::reconcile::await_startup().await;
     let identity = authenticate(pool, actor).await?;
     let lane_key = adopt.lane_key.as_str();
     if actor.choices.session_id.is_some() {
