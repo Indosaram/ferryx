@@ -4397,8 +4397,20 @@ impl DaemonServer {
                 .map(|dir| dir.join(crate::daemon::agent_extension::AGENT_INTEGRATION_FILE_NAME))
                 .or_else(crate::daemon::agent_extension::agent_integration_path),
         ));
+        let vault = Arc::new(crate::vault::VaultBrokerSlot::new());
         let pty_manager = Arc::new(
-            PtyManager::new().with_agent_integration(Arc::clone(&agent_integration)),
+            PtyManager::new()
+                .with_agent_integration(Arc::clone(&agent_integration))
+                .with_vault_revoker({
+                    let vault = Arc::clone(&vault);
+                    Arc::new(move |principal, session_id, capability| {
+                        let vault = Arc::clone(&vault);
+                        tokio::spawn(async move {
+                            vault.revoke_session_capability(&principal, &capability).await;
+                            tracing::debug!(session_id, "Session vault capability revoked on exit");
+                        });
+                    })
+                }),
         );
         // One hub for every PTY this daemon owns: the sessions share a single retained-scrollback
         // budget, so the per-session ceiling is `SCROLLBACK_BUDGET_BYTES / live sessions` and
@@ -4462,6 +4474,7 @@ impl DaemonServer {
                 .map(std::path::Path::to_path_buf).or_else(crate::remote::auth::canonical_remote_dir),
             workspace_service,
             terminal_service: Arc::clone(&terminal_service),
+            vault: Arc::clone(&vault),
             session_router: Arc::clone(&session_router),
             handover_manager: Arc::downgrade(&handover_manager),
             remote_event_tx: remote_event_tx.clone(),
@@ -4771,7 +4784,7 @@ impl DaemonServer {
             #[cfg(test)]
             test_pane_pids: Mutex::new(std::collections::HashSet::new()),
             protocol_reporters,
-            vault: Arc::new(crate::vault::VaultBrokerSlot::new()),
+            vault,
         }
     }
 

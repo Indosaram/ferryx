@@ -677,6 +677,7 @@ pub struct DaemonSessionService {
     pub(super) machine_identity_dir: Option<PathBuf>,
     pub(crate) workspace_service: Arc<DaemonWorkspaceService>,
     pub(super) terminal_service: Arc<TerminalService>,
+    pub(super) vault: Arc<crate::vault::VaultBrokerSlot>,
     pub(super) session_router: Arc<super::proxy::SessionRouter>,
     pub(super) handover_manager: Weak<super::handover::HandoverManager>,
     pub(super) remote_event_tx: broadcast::Sender<DaemonRemoteEvent>,
@@ -3548,6 +3549,7 @@ impl DaemonSessionService {
         .map_err(|error| SpawnError::InvalidAgentResume(error.to_string()))?;
         let workspace_service = Arc::clone(&self.workspace_service);
         let terminal_service = Arc::clone(&self.terminal_service);
+        let vault = Arc::clone(&self.vault);
         let claims = Arc::clone(&self.provider_session_claims);
         let workspace_id_owned = workspace_id.to_string();
         let spawn_worktree = worktree.clone();
@@ -3571,6 +3573,27 @@ impl DaemonSessionService {
         let test_shell_command = self.test_shell_command.lock().clone();
         let uncommitted = Arc::new(parking_lot::Mutex::new(None::<String>));
         let uncommitted_session = Arc::clone(&uncommitted);
+        // Mint before entering the blocking spawn worker: the broker's owner dispatch is async.
+        // Degraded or unavailable brokers yield no env, never a stale capability.
+        let workspace_id_for_capability = spawn_worktree.as_ref().map(|id| id.ws_id.clone());
+        let spawned_session_id = requested_session_id
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let spawn_session_id = spawned_session_id.clone();
+        let vault_env = if vault.is_ready() {
+            let principal = crate::vault::session_principal(
+                workspace_id_for_capability.as_deref(),
+                &spawned_session_id,
+            );
+            vault
+                .mint_session_capability(&principal)
+                .await
+                .map(|token| crate::terminal::pty::VaultSessionEnv {
+                    socket: crate::vault::session_socket(),
+                    token,
+                })
+        } else {
+            None
+        };
         let spawn_result = crate::ipc::run_blocking(move || {
             // Cancellation cannot release admission before PTY ownership is published.
             let _spawn_guard = _spawn_guard;
@@ -3931,7 +3954,7 @@ impl DaemonSessionService {
                     }
                     machine.target.session_id.clone()
                 } else {
-                    requested_session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+                    spawn_session_id
                 };
                 #[cfg(test)]
                 if machine.is_some() {
@@ -3945,6 +3968,7 @@ impl DaemonSessionService {
                 // `spawn_worktree` already carries the managed workspace id and `default_cwd` is
                 // the canonical worktree path, so the PTY layer must not re-resolve either
                 // through git (that costs two subprocesses per spawn).
+                // `vault_env` was minted before entering this worker; None means no ready broker.
                 let (session_id, mut lifecycle_rx) = terminal_service
                     .spawn_in_worktree_resolved(
                         raw_id,
@@ -3952,7 +3976,8 @@ impl DaemonSessionService {
                         cols,
                         rows,
                         default_cwd.clone(),
-                        spawn_worktree.as_ref().map(|identity| identity.ws_id.clone()),
+                        workspace_id_for_capability,
+                        vault_env,
                     )
                     .map_err(|e| SpawnError::Other(e.to_string()))?;
                 #[cfg(test)]

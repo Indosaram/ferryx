@@ -9,10 +9,21 @@ pub mod broker_host;
 pub mod owner_ipc;
 
 pub use broker_host::{
-    vault_home, VaultBrokerError, VaultBrokerErrorCode, VaultBrokerHost, VaultBrokerSlot,
-    VaultBrokerStatus, BROKER_ACQUIRE_TIMEOUT, VAULT_AGENT_PORT_FILE, VAULT_AGENT_SOCKET_FILE,
-    VAULT_AGENT_TOKEN_FILE, VAULT_BROKER_CAPABILITY,
+    session_socket, vault_home, VaultBrokerError, VaultBrokerErrorCode, VaultBrokerHost,
+    VaultBrokerSlot, VaultBrokerStatus, BROKER_ACQUIRE_TIMEOUT, VAULT_AGENT_PORT_FILE,
+    VAULT_AGENT_SOCKET_FILE, VAULT_AGENT_TOKEN_FILE, VAULT_BROKER_CAPABILITY,
 };
+
+/// Principal bound to one Ferryx pane. A missing or blank workspace id is named `default` so
+/// every capability maps to exactly one session identity.
+#[must_use]
+pub fn session_principal(workspace_id: Option<&str>, session_id: &str) -> String {
+    let workspace = workspace_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("default");
+    format!("ferryx:{workspace}:{session_id}")
+}
 
 /// Whether this process should start the broker at daemon startup.
 ///

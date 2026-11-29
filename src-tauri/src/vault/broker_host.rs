@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use keyferryx_core::presence::{OsPresence, Presence};
+use keyferryx_core::service::protocol::{Envelope, Principal};
 use keyferryx_core::service::{device_id, identity_store, Broker, BrokerConfig};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
@@ -25,6 +26,18 @@ pub const VAULT_AGENT_SOCKET_FILE: &str = "vault-agent.sock";
 pub const VAULT_AGENT_PORT_FILE: &str = "vault-agent.port";
 /// Per-boot credential for the Windows loopback surface; presented in the broker's `hello`.
 pub const VAULT_AGENT_TOKEN_FILE: &str = "vault-agent.token";
+/// Runtime rendezvous exported to a pane when the broker is active.
+#[cfg(unix)]
+pub fn session_socket() -> PathBuf {
+    crate::daemon::server::get_runtime_dir().join(VAULT_AGENT_SOCKET_FILE)
+}
+
+/// Runtime rendezvous exported to a pane when the broker is active.
+#[cfg(not(unix))]
+pub fn session_socket() -> PathBuf {
+    crate::daemon::server::get_runtime_dir().join(VAULT_AGENT_PORT_FILE)
+}
+
 /// How long a successor retries a writer lock its predecessor is still releasing.
 pub const BROKER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 const BROKER_ACQUIRE_RETRY: Duration = Duration::from_millis(100);
@@ -417,6 +430,72 @@ impl VaultBrokerSlot {
         let broker = host.broker().ok_or(VaultBrokerError::Unavailable)?;
         super::owner_ipc::dispatch(broker, id, op).await
     }
+
+    /// Mints a capability bound to one Ferryx session principal.
+    ///
+    /// The broker persists it in its store metadata, so it survives a daemon handover. Returns
+    /// `None` when no broker owns this generation or when the mint failed; a pane then starts
+    /// without vault credentials rather than with an unbound token.
+    pub async fn mint_session_capability(&self, principal: &str) -> Option<String> {
+        let result = self
+            .owner(
+                "session-mint".to_owned(),
+                serde_json::json!({
+                    "method": "session.mint",
+                    "params": { "principal": principal },
+                }),
+            )
+            .await
+            .ok()?;
+        result.get("capability")?.as_str().map(str::to_owned)
+    }
+
+    /// Revokes one session capability and every lease issued to its principal.
+    ///
+    /// `owner_revoke` would prompt for presence on a normal pane exit, so lease revocation goes
+    /// through the agent surface's `revoke_own`: the capability itself authorizes revoking what it
+    /// granted. Capability removal is the broker's non-presence `session.revoke` owner method.
+    pub async fn revoke_session_capability(&self, principal: &str, capability: &str) {
+        let broker = {
+            let guard = self.host.lock().await;
+            let Some(host) = guard.as_ref() else { return };
+            let Some(broker) = host.broker() else { return };
+            Arc::clone(broker)
+        };
+        let owner = principal.to_owned();
+        let token = capability.to_owned();
+        let leases = blocking_async(move || async move {
+            let mut bound = Principal::Agent {
+                name: owner,
+                capability: token,
+            };
+            let request = Envelope {
+                id: "session-revoke-leases".to_owned(),
+                method: "revoke_own".to_owned(),
+                params: serde_json::json!({}),
+            };
+            keyferryx_core::service::agent::dispatch(&broker, &mut bound, &request, None)
+                .await
+                .map(|_| ())
+                .map_err(|_| VaultBrokerError::Unavailable)
+        })
+        .await;
+        if let Err(error) = leases {
+            tracing::warn!(?error, "Session lease revocation failed");
+        }
+        if let Err(error) = self
+            .owner(
+                "session-revoke".to_owned(),
+                serde_json::json!({
+                    "method": "session.revoke",
+                    "params": { "principal": principal },
+                }),
+            )
+            .await
+        {
+            tracing::warn!(?error, "Session capability revocation failed");
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -528,6 +607,102 @@ mod loopback {
 mod tests {
     use super::*;
     use keyferryx_core::presence::ScriptedPresence;
+    use keyferryx_core::service::Reply;
+    use std::time::SystemTime;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    const SOCKET_STEP: Duration = Duration::from_secs(5);
+
+    fn envelope(id: &str, method: &str, params: serde_json::Value) -> String {
+        serde_json::to_string(&Envelope {
+            id: id.to_owned(),
+            method: method.to_owned(),
+            params,
+        })
+        .unwrap()
+    }
+
+    async fn socket_replies(path: &Path, lines: &[String]) -> Vec<Reply> {
+        let stream = tokio::time::timeout(SOCKET_STEP, async {
+            loop {
+                match tokio::net::UnixStream::connect(path).await {
+                    Ok(stream) => return stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(error) => panic!("connect vault agent socket: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("agent socket accepts within bound");
+        let (reader, mut writer) = tokio::io::split(stream);
+        let mut reader = BufReader::new(reader);
+        for line in lines {
+            tokio::time::timeout(SOCKET_STEP, writer.write_all(line.as_bytes()))
+                .await
+                .expect("write within bound")
+                .expect("write request");
+            tokio::time::timeout(SOCKET_STEP, writer.write_all(b"\n"))
+                .await
+                .expect("write newline within bound")
+                .expect("write newline");
+            tokio::time::timeout(SOCKET_STEP, writer.flush())
+                .await
+                .expect("flush within bound")
+                .expect("flush request");
+        }
+        let mut replies = Vec::new();
+        for _ in lines {
+            let mut line = String::new();
+            tokio::time::timeout(SOCKET_STEP, reader.read_line(&mut line))
+                .await
+                .expect("reply within bound")
+                .expect("read reply");
+            replies.push(serde_json::from_str(&line).expect("parse reply"));
+        }
+        replies
+    }
+
+    fn result(reply: &Reply) -> &serde_json::Value {
+        reply.result.as_ref().expect("expected result reply")
+    }
+
+    fn now_secs() -> i64 {
+        i64::try_from(
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap()
+    }
+
+    fn issue_principal_lease(principal: &str, home: &Path) -> uuid::Uuid {
+        let store = identity_store(home).unwrap();
+        let device = device_id(home).unwrap();
+        let identity = keyferryx_core::identity::load_for_broker(store.as_ref(), device).unwrap();
+        let vault = keyferryx_core::store::Store::open(home, &identity, &[identity.recipient()])
+            .unwrap();
+        let mut leases = keyferryx_core::lease::open_anchored(home, &identity, &vault).unwrap();
+        let now = now_secs();
+        let lease = keyferryx_core::lease::Lease::new(keyferryx_core::lease::LeaseInput {
+            lease_id: uuid::Uuid::new_v4(),
+            item_id: uuid::Uuid::new_v4(),
+            principal: principal.to_owned(),
+            machine_id: keyferryx_core::service::broker::machine_id(),
+            purpose: keyferryx_core::lease::Purpose::BrowserFill {
+                origin: "https://example.test".to_owned(),
+            },
+            issued_at: now,
+            expires_at: now + 3600,
+            max_uses: 2,
+            nonce: [7; 16],
+        })
+        .unwrap();
+        keyferryx_core::lease::issue(&identity, &lease, &mut leases).unwrap();
+        lease.lease_id
+    }
 
     /// Each test gets its own home and runtime directory: the writer lock is per home and the
     /// agent socket is per runtime directory, so no test can disturb a live daemon or another
@@ -707,6 +882,96 @@ mod tests {
             result["entries"].as_u64().unwrap_or(0) >= 2,
             "both writers must be in one audit chain: {result}"
         );
+    }
+
+    #[tokio::test]
+    async fn session_capability_from_real_socket_mints_principal_and_rejects_forgery() {
+        let (home, runtime) = isolated("session-capability");
+        allow_file_identity();
+        let host = start(&home, &runtime).await;
+        assert!(host.status().ready);
+        let slot = VaultBrokerSlot::new();
+        slot.publish(host).await;
+        assert!(slot.is_ready());
+        let principal = super::super::session_principal(Some("ws-1"), "session-1");
+        assert_eq!(principal, "ferryx:ws-1:session-1");
+        let capability = slot.mint_session_capability(&principal).await.unwrap();
+        assert!(!capability.is_empty());
+        let replies = socket_replies(
+            &runtime.join(VAULT_AGENT_SOCKET_FILE),
+            &[
+                envelope("minted", "hello", serde_json::json!({ "capability": capability })),
+                envelope("forged", "hello", serde_json::json!({ "capability": "forged-capability" })),
+            ],
+        )
+        .await;
+        assert_eq!(result(&replies[0])["principal"], serde_json::json!(principal));
+        assert_eq!(result(&replies[1])["principal"], serde_json::json!("anonymous"));
+        slot.stop().await;
+    }
+
+    #[tokio::test]
+    async fn session_exit_revokes_the_lease_of_the_minted_principal() {
+        allow_file_identity();
+        let (home, runtime) = isolated("session-exit-revoke");
+        let host = start(&home, &runtime).await;
+        assert!(host.status().ready);
+        let slot = VaultBrokerSlot::new();
+        slot.publish(host).await;
+        assert!(slot.is_ready());
+        let principal = super::super::session_principal(Some("ws-exit"), "session-exit");
+        let capability = slot.mint_session_capability(&principal).await.unwrap();
+        let lease_id = issue_principal_lease(&principal, &home);
+        let socket = runtime.join(VAULT_AGENT_SOCKET_FILE);
+        let before = socket_replies(
+            &socket,
+            &[
+                envelope("hello", "hello", serde_json::json!({ "capability": capability.clone() })),
+                envelope(
+                    "status",
+                    "lease_status",
+                    serde_json::json!({ "lease_id": lease_id.to_string() }),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(result(&before[0])["principal"], serde_json::json!(principal));
+        assert_eq!(result(&before[1])["revoked"], serde_json::json!(false));
+
+        // The same path the daemon's PTY exit callback takes, with no presence prompt.
+        slot.revoke_session_capability(&principal, &capability).await;
+
+        let after_hello = socket_replies(
+            &socket,
+            &[envelope(
+                "after-exit",
+                "hello",
+                serde_json::json!({ "capability": capability }),
+            )],
+        )
+        .await;
+        assert_eq!(
+            result(&after_hello[0])["principal"],
+            serde_json::json!("anonymous")
+        );
+        let after_lease = socket_replies(
+            &socket,
+            &[
+                envelope(
+                    "hello",
+                    "hello",
+                    serde_json::json!({ "capability": "forged-capability" }),
+                ),
+                envelope(
+                    "status",
+                    "lease_status",
+                    serde_json::json!({ "lease_id": lease_id.to_string() }),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(result(&after_lease[1])["revoked"], serde_json::json!(true));
+        slot.stop().await;
     }
 
     #[tokio::test]

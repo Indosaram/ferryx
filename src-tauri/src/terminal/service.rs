@@ -774,6 +774,7 @@ impl TerminalService {
         rows: u16,
         canonical_worktree: PathBuf,
         workspace_id: Option<String>,
+        vault_env: Option<crate::terminal::pty::VaultSessionEnv>,
     ) -> Result<(String, watch::Receiver<()>), PtyError> {
         let (session_id, pty_rx) = self.pty_manager.spawn_in_worktree_resolved(
             session_id,
@@ -782,6 +783,7 @@ impl TerminalService {
             rows,
             canonical_worktree,
             workspace_id,
+            vault_env,
         )?;
         Ok(self.register_output(session_id, pty_rx, cols, rows))
     }

@@ -490,6 +490,10 @@ pub(crate) struct PtySessionConfig {
     /// the PTY session preserves session listing and CWD validation without abusing the
     /// exclusive writer lease used by agent/destructive-operation safety.
     pub worktree_path: Option<PathBuf>,
+    /// Broker identity minted for this pane: principal and capability. Kept in memory only so
+    /// the daemon can revoke it on exit; never serialized into a handover or output record.
+    pub vault_principal: Option<String>,
+    pub vault_capability: Option<String>,
 
 }
 
@@ -576,6 +580,9 @@ pub struct PtySession {
     reader_task: Arc<Mutex<Option<ReaderCompletion>>>,
     output_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     worktree_path: Option<PathBuf>,
+    vault_principal: Option<String>,
+    vault_capability: Option<String>,
+    vault_revoked: AtomicBool,
     reader_finished: Arc<AtomicBool>,
     /// Signalled once right after `reader_finished` is set, so the lifecycle watcher wakes
     /// immediately instead of on its next poll.
@@ -1081,6 +1088,9 @@ impl PtySession {
             reader_task: Arc::new(Mutex::new(Some(reader_task))),
             output_tx,
             worktree_path: config.worktree_path,
+            vault_principal: config.vault_principal,
+            vault_capability: config.vault_capability,
+            vault_revoked: AtomicBool::new(false),
             reader_finished,
             reader_finished_notify,
             reader_stop_requested,
@@ -1502,6 +1512,21 @@ impl PtySession {
 
     pub fn worktree_path(&self) -> Option<PathBuf> {
         self.worktree_path.clone()
+    }
+
+    pub fn vault_principal(&self) -> Option<&str> {
+        self.vault_principal.as_deref()
+    }
+
+    pub fn vault_capability(&self) -> Option<&str> {
+        self.vault_capability.as_deref()
+    }
+
+    /// Claims this session's one revocation. Natural exit and explicit close can race, but only
+    /// the winner may call the daemon's revoker.
+    pub fn claim_vault_revocation(&self) -> bool {
+        self.vault_revoked.swap(true, std::sync::atomic::Ordering::AcqRel)
+            == false
     }
 
     pub const DEFAULT_PTY_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -2589,6 +2614,11 @@ impl PtySession {
             reader_task: Arc::new(Mutex::new(Some(reader_task))),
             output_tx,
             worktree_path: snapshot.worktree_path,
+            // Handover snapshots deliberately carry no capability: the successor inherits the
+            // broker's persisted capability registry, so no token is serialized into a transfer.
+            vault_principal: None,
+            vault_capability: None,
+            vault_revoked: AtomicBool::new(true),
             reader_finished,
             reader_finished_notify,
             reader_stop_requested,
