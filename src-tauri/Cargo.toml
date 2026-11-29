@@ -115,9 +115,12 @@ remote-desktop = [
     "dep:ferryx-rd-render",
     "dep:ferryx-rd-app",
 ]
+# QA-only presence script for the in-process broker. Never enabled in a default build.
+vault-scripted-presence = ["keyferryx-core/scripted-presence"]
 
 [dependencies]
 ferryx-hub = { path = "../crates/ferryx-hub" }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "a93e1e614399011eaceaa9a4f48fcb318a6fa891" }
 ferryx-rd-proto = { path = "../crates/ferryx-rd/ferryx-rd-proto", optional = true }
 ferryx-rd-net = { path = "../crates/ferryx-rd/ferryx-rd-net", optional = true, default-features = false }
 ferryx-rd-host = { path = "../crates/ferryx-rd/ferryx-rd-host", optional = true, default-features = false }
@@ -349,6 +352,8 @@ javascriptcore = { package = "javascriptcore-rs", version = "=1.1.2", default-fe
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 
 [dev-dependencies]
+# Tests need the scripted OS-presence implementation without turning it on in production.
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "a93e1e614399011eaceaa9a4f48fcb318a6fa891", features = ["scripted-presence"] }
 tempfile = "3.17"
 tokio-test = "0.4"
 tokio = { version = "1.53", features = ["test-util"] }

@@ -52,6 +52,7 @@ pub mod ssh;
 pub mod terminal;
 pub mod theme;
 pub mod util;
+pub mod vault;
 #[cfg(feature = "desktop")]
 pub mod window_registry;
 pub mod worktree;
