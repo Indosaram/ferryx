@@ -170,13 +170,10 @@ pub trait WakeJudge: Send + Sync {
 #[async_trait]
 impl WakeJudge for crate::judge::Judge {
     async fn score(&self, state: &str) -> Result<f64, String> {
-        self.noul(
-            crate::judge::Purpose::EventWake,
-            state,
-            "Does this event need the lead agent's judgment now?",
-        )
-        .await
-        .map_err(|error| error.to_string())
+        Ok(match crate::lanes::dispatch::event_wake_class("report", state) {
+            crate::lanes::dispatch::WakeClass::Waking => 1.0,
+            crate::lanes::dispatch::WakeClass::Quiet => 0.0,
+        })
     }
 }
 

@@ -10,14 +10,13 @@ use sqlx::SqlitePool;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{HubError, Result};
+use crate::storage::now_rfc3339;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Purpose {
     DoneDiff,
     OwnerIntent,
-    EventWake,
-    KibitzerWake,
     InboxClass,
     /// omo-gateway cron remediation: the root cause of a failed cron job.
     CronCause,
@@ -29,16 +28,8 @@ pub enum Purpose {
     ConvergenceCheck,
     /// Owner reporting: whether an owner message objects to or restores a kind of report.
     ReportFeedback,
-    /// Owner reporting: whether a borderline report body is internal progress text.
-    ReportLeak,
-    /// Immediate owner action/result versus deferred information.
-    ReportSalience,
-    /// Whether a same-turn report adds meaningful information for the owner.
-    ReportNovelty,
     /// Owner reporting: whether a bot message promises later work.
     Commitment,
-    /// Owner reporting: whether a new owner directive supersedes an older one.
-    DirectiveConflict,
     /// Owner reporting: which owner memory directive, if any, governs delivering one report.
     ReportDirective,
     /// Lesson ledger: rules learned from a closed goal or an objected report.
@@ -55,19 +46,13 @@ impl Purpose {
         match self {
             Self::DoneDiff => "done_diff",
             Self::OwnerIntent => "owner_intent",
-            Self::EventWake => "event_wake",
-            Self::KibitzerWake => "kibitzer_wake",
             Self::InboxClass => "inbox_class",
             Self::CronCause => "cron_cause",
             Self::CronOutcome => "cron_outcome",
             Self::GapAssess => "gap_assess",
             Self::ConvergenceCheck => "convergence_check",
             Self::ReportFeedback => "report_feedback",
-            Self::ReportLeak => "report_leak",
-            Self::ReportSalience => "report_salience",
-            Self::ReportNovelty => "report_novelty",
             Self::Commitment => "commitment",
-            Self::DirectiveConflict => "directive_conflict",
             Self::ReportDirective => "report_directive",
             Self::LessonReflect => "lesson_reflect",
             Self::LessonAuthor => "lesson_author",
@@ -78,15 +63,12 @@ impl Purpose {
     pub fn capped_choice(self) -> &'static str {
         match self {
             Self::CronOutcome => "unverified",
-            Self::ReportNovelty => "new_information",
             Self::InboxClass => "unclassified",
-            Self::EventWake | Self::KibitzerWake | Self::OwnerIntent => "wake",
+            Self::OwnerIntent => "wake",
             Self::CronCause => "unknown",
             Self::DoneDiff => "diff_gate_failed",
             Self::GapAssess | Self::ConvergenceCheck => "judge_unavailable",
-            Self::ReportFeedback | Self::Commitment | Self::DirectiveConflict => "none",
-            Self::ReportLeak => "owner_facing",
-            Self::ReportSalience => "action",
+            Self::ReportFeedback | Self::Commitment => "none",
             // Never an offered option: the outbound gate records "unchecked" rather than guess.
             Self::ReportDirective => "unchecked",
             Self::LessonReflect => "no_lesson",
@@ -98,15 +80,12 @@ impl Purpose {
     pub fn conservative_choice(self) -> &'static str {
         match self {
             Self::CronOutcome => "unverified",
-            Self::ReportNovelty => "new_information",
             Self::InboxClass => "owner_must_act",
-            Self::EventWake | Self::KibitzerWake | Self::OwnerIntent => "wake",
+            Self::OwnerIntent => "wake",
             Self::CronCause => "unknown",
             Self::DoneDiff => "diff_gate_failed",
             Self::GapAssess | Self::ConvergenceCheck => "judge_unavailable",
-            Self::ReportFeedback | Self::Commitment | Self::DirectiveConflict => "none",
-            Self::ReportLeak => "owner_facing",
-            Self::ReportSalience => "action",
+            Self::ReportFeedback | Self::Commitment => "none",
             Self::ReportDirective => "unchecked",
             Self::LessonReflect => "no_lesson",
             Self::LessonAuthor => "no_lesson",
@@ -122,8 +101,8 @@ impl Purpose {
     /// classification (inbox triage, directive checks) cannot starve cron remediation or event wakes.
     pub fn reserved_jev_cap(self) -> usize {
         match self {
-            Self::CronCause | Self::EventWake => 50,
-            Self::CronOutcome | Self::KibitzerWake => 30,
+            Self::CronCause => 50,
+            Self::CronOutcome => 30,
             _ => 0,
         }
     }
@@ -332,6 +311,75 @@ fn elapsed_ms(start: Instant) -> u64 {
     start.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
 }
 
+/// A purpose's calls measured by its failure breaker: the last this many `judge_calls` rows.
+pub const PURPOSE_BREAKER_WINDOW: i64 = 50;
+/// Failed plus capped share of that window that opens the breaker: half of the calls.
+pub const PURPOSE_BREAKER_RATE: f64 = 0.5;
+/// How long an open purpose breaker answers conservatively without calling a model.
+pub const PURPOSE_BREAKER_OPEN: Duration = Duration::from_secs(60 * 60);
+/// `judge_calls.outcome` of a call the breaker held back. Those rows never count toward the
+/// window, so an open breaker cannot re-trip itself.
+pub const BREAKER_OPEN_OUTCOME: &str = "breaker_open";
+
+/// What a broken purpose answers instead of calling a model: its conservative choice, recorded
+/// as [`BREAKER_OPEN_OUTCOME`] so usage stays honest about what happened.
+fn breaker_outcome(purpose: Purpose) -> String {
+    format!("{BREAKER_OPEN_OUTCOME}:{}", purpose.conservative_choice())
+}
+
+/// The owner notice of one breaker change, in the owner's language.
+fn purpose_breaker_notice(purpose: Purpose, tripped: bool) -> String {
+    let hours = PURPOSE_BREAKER_OPEN.as_secs() / 3600;
+    if crate::locale::current().is_korean() {
+        if tripped {
+            format!(
+                "판정기({}) 실패율이 최근 {}회 중 절반 이상이라 {}시간 동안 모델 대신 보수적으로 판단합니다.",
+                purpose.as_str(),
+                PURPOSE_BREAKER_WINDOW,
+                hours
+            )
+        } else {
+            format!("판정기({}) 복구: 다시 모델에 묻습니다.", purpose.as_str())
+        }
+    } else if tripped {
+        format!(
+            "Judge purpose {} paused for {}h: at least half of its last {} calls failed or were capped, so it answers conservatively.",
+            purpose.as_str(),
+            hours,
+            PURPOSE_BREAKER_WINDOW
+        )
+    } else {
+        format!(
+            "Judge purpose {} recovered: it asks the model again.",
+            purpose.as_str()
+        )
+    }
+}
+
+/// One purpose's failure-breaker row (`judge_purpose_breakers`, migration 0071).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct PurposeBreakerState {
+    pub purpose: String,
+    pub opened_at: String,
+    pub open_until: String,
+    /// The failed/capped counts the breaker opened on, as `failed=N capped=M total=T`.
+    pub trip_baseline: String,
+    pub trip_notice_at: Option<String>,
+    pub recovery_notice_at: Option<String>,
+    pub closed_at: Option<String>,
+}
+
+/// All persisted purpose breakers, open and closed, for diagnosis, health and tests.
+pub async fn purpose_breaker_states(pool: &SqlitePool) -> Result<Vec<PurposeBreakerState>> {
+    let states = sqlx::query_as::<_, PurposeBreakerState>(
+        "SELECT purpose, opened_at, open_until, trip_baseline, trip_notice_at, \
+         recovery_notice_at, closed_at FROM judge_purpose_breakers ORDER BY purpose",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(states)
+}
+
 /// The hub's mhc RPC backend. Tests get none, so a failed jev call there
 /// answers conservatively without reaching for a daemon.
 fn default_fallback() -> Option<Arc<dyn crate::lanes::kibitzer::ModelTurn>> {
@@ -446,6 +494,8 @@ pub struct Judge {
     supervisor_budget: Option<usize>,
     /// A judge-local breaker instead of the hub-wide one (tests).
     breaker: Option<Arc<Mutex<Breaker>>>,
+    /// Where purpose-breaker notices go; `None` uses the hub alerter's owner session.
+    notice_owner: Option<String>,
 }
 
 impl Judge {
@@ -466,6 +516,7 @@ impl Judge {
             jev_enabled: jev_enabled_from(crate::hub_env::var("OMON_JEV_ENABLED").ok().as_deref()),
             supervisor_budget: supervisor_budget_from_env(),
             breaker: None,
+            notice_owner: None,
         }
     }
 
@@ -513,6 +564,7 @@ impl Judge {
             jev_enabled: true,
             supervisor_budget: None,
             breaker: None,
+            notice_owner: None,
         }
     }
 
@@ -558,6 +610,14 @@ impl Judge {
     /// A daily budget of supervisor engine turns; `None` is no budget.
     pub fn with_supervisor_budget(mut self, budget: Option<usize>) -> Self {
         self.supervisor_budget = budget;
+        self
+    }
+
+    /// The owner session purpose-breaker notices are queued to, overriding the hub's alerter
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn with_notice_owner(mut self, owner: impl Into<String>) -> Self {
+        self.notice_owner = Some(owner.into());
         self
     }
 
@@ -622,6 +682,11 @@ impl Judge {
         } else {
             "structured"
         };
+        if self.purpose_breaker_open(purpose).await {
+            self.record_kind(purpose, kind, 0, &breaker_outcome(purpose), true)
+                .await;
+            return Err(GoalError::JudgeUnavailable);
+        }
         if engine {
             if let Some(fault) = self.supervisor_budget_fault().await {
                 self.record_kind(purpose, kind, 0, &format!("budget:{}", fault.code()), true)
@@ -683,6 +748,7 @@ impl Judge {
         };
         self.record_kind(purpose, kind, elapsed_ms(start), &outcome, true)
             .await;
+        self.maybe_trip_purpose_breaker(purpose).await;
         result
     }
 
@@ -728,6 +794,25 @@ impl Judge {
         }
         let start = Instant::now();
         let instructions_hash = crate::report_gate::state_hash(instructions);
+        if self.purpose_breaker_open(purpose).await {
+            let conservative = purpose.conservative_choice();
+            self.record_call(
+                purpose,
+                0,
+                &breaker_outcome(purpose),
+                false,
+                &instructions_hash,
+            )
+            .await;
+            return if options.contains(&conservative) {
+                Ok(Choice::capped(conservative))
+            } else {
+                Err(HubError::message(format!(
+                    "judge purpose breaker open for {}",
+                    purpose.as_str()
+                )))
+            };
+        }
         let open = self.breaker_state().open_until(Instant::now());
         let error = if !self.jev_enabled {
             HubError::message("typesafe-judge is disabled (OMON_JEV_ENABLED)")
@@ -747,6 +832,7 @@ impl Judge {
                     &instructions_hash,
                 )
                 .await;
+                self.maybe_trip_purpose_breaker(purpose).await;
                 return Ok(Choice::capped(capped));
             }
             let result = self.run_typesafe_for(purpose, state, instructions, options).await;
@@ -761,6 +847,7 @@ impl Judge {
                         &instructions_hash,
                     )
                     .await;
+                    self.maybe_trip_purpose_breaker(purpose).await;
                     return Ok(choice);
                 }
                 Err(error) => {
@@ -804,6 +891,7 @@ impl Judge {
             Some(&instructions_hash),
         )
         .await;
+        self.maybe_trip_purpose_breaker(purpose).await;
         if options.contains(&choice.selected.as_str()) {
             Ok(choice)
         } else {
@@ -999,8 +1087,8 @@ impl Judge {
     }
 
     /// True when the daily jev cap has been reached for `purpose`. High-volume background
-    /// purposes stop at `self.jev_cap`, while operational purposes (`CronCause`, `CronOutcome`,
-    /// `EventWake`, `KibitzerWake`) keep their own reserved slice (`min(reserved, self.jev_cap)`).
+    /// purposes stop at `self.jev_cap`, while operational purposes (`CronCause`, `CronOutcome`)
+    /// keep their own reserved slice (`min(reserved, self.jev_cap)`).
     async fn jev_cap_reached(&self, purpose: Purpose) -> bool {
         let (jev_today, _) = self.counts_today().await;
         if jev_today < self.jev_cap {
@@ -1142,6 +1230,168 @@ impl Judge {
         .await;
         if let Err(error) = inserted {
             tracing::warn!(%error, "judge call was not recorded");
+        }
+    }
+
+    /// True when `purpose`'s failure breaker holds calls back. An expired breaker is closed
+    /// here, once, with its single recovery notice: the next call asks a model again.
+    async fn purpose_breaker_open(&self, purpose: Purpose) -> bool {
+        let Some(pool) = &self.pool else {
+            return false;
+        };
+        let row: std::result::Result<Option<(String, Option<String>)>, _> = sqlx::query_as(
+            "SELECT open_until, closed_at FROM judge_purpose_breakers WHERE purpose = ?",
+        )
+        .bind(purpose.as_str())
+        .fetch_optional(pool)
+        .await;
+        let Ok(Some((open_until, closed_at))) = row else {
+            return false;
+        };
+        if closed_at.is_some() {
+            return false;
+        }
+        let until = DateTime::parse_from_rfc3339(&open_until)
+            .map(|at| at.with_timezone(&Utc))
+            .ok();
+        if until.is_some_and(|until| Utc::now() < until) {
+            return true;
+        }
+        self.close_purpose_breaker(purpose).await;
+        false
+    }
+
+    /// Closes an expired breaker for `purpose` and announces the recovery once. The notice
+    /// timestamp is claimed in the same statement, so a racing second caller stays silent.
+    async fn close_purpose_breaker(&self, purpose: Purpose) {
+        let Some(pool) = &self.pool else {
+            return;
+        };
+        let now = now_rfc3339();
+        let closed = sqlx::query(
+            "UPDATE judge_purpose_breakers SET closed_at = ?, recovery_notice_at = ?
+             WHERE purpose = ? AND closed_at IS NULL AND recovery_notice_at IS NULL",
+        )
+        .bind(&now)
+        .bind(&now)
+        .bind(purpose.as_str())
+        .execute(pool)
+        .await;
+        match closed {
+            Ok(done) if done.rows_affected() == 1 => {
+                self.notice_purpose_breaker(purpose, false).await;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, purpose = purpose.as_str(), "judge purpose breaker was not closed");
+            }
+        }
+    }
+
+    /// Opens `purpose`'s breaker when failed, capped or timed-out calls are at least
+    /// [`PURPOSE_BREAKER_RATE`] of its last [`PURPOSE_BREAKER_WINDOW`] calls, and announces it
+    /// once. Breaker-held calls are not part of the window: an open breaker cannot re-trip
+    /// itself, and a closed one is measured on real calls again.
+    async fn maybe_trip_purpose_breaker(&self, purpose: Purpose) {
+        let Some(pool) = &self.pool else {
+            return;
+        };
+        let open: std::result::Result<Option<String>, _> = sqlx::query_scalar(
+            "SELECT purpose FROM judge_purpose_breakers WHERE purpose = ? AND closed_at IS NULL",
+        )
+        .bind(purpose.as_str())
+        .fetch_optional(pool)
+        .await;
+        match open {
+            Ok(None) => {}
+            Ok(Some(_)) => return,
+            Err(error) => {
+                tracing::warn!(%error, purpose = purpose.as_str(), "judge purpose breaker state was not read");
+                return;
+            }
+        }
+        // A recovered purpose is measured on the calls made since the recovery, so the failures
+        // that opened the breaker cannot re-trip it before fresh calls accumulate.
+        let since: Option<String> = sqlx::query_scalar(
+            "SELECT MAX(closed_at) FROM judge_purpose_breakers WHERE purpose = ?",
+        )
+        .bind(purpose.as_str())
+        .fetch_one(pool)
+        .await
+        .unwrap_or(None);
+        let window: std::result::Result<(i64, i64), _> = sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN outcome = 'failed' OR outcome = 'timeout'
+                OR outcome LIKE 'fault:%' OR outcome LIKE 'capped%' OR outcome LIKE 'budget%'
+                THEN 1 ELSE 0 END), 0)
+             FROM (SELECT outcome FROM judge_calls
+                   WHERE purpose = ? AND outcome NOT LIKE 'breaker_open%'
+                     AND (? IS NULL OR created_at > ?)
+                   ORDER BY rowid DESC LIMIT ?)",
+        )
+        .bind(purpose.as_str())
+        .bind(&since)
+        .bind(&since)
+        .bind(PURPOSE_BREAKER_WINDOW)
+        .fetch_one(pool)
+        .await;
+        let (total, broken) = match window {
+            Ok(counts) => counts,
+            Err(error) => {
+                tracing::warn!(%error, purpose = purpose.as_str(), "judge purpose breaker window was not read");
+                return;
+            }
+        };
+        if total < PURPOSE_BREAKER_WINDOW || (broken as f64) < PURPOSE_BREAKER_RATE * (total as f64) {
+            return;
+        }
+        let now = Utc::now();
+        let until = now + chrono::Duration::from_std(PURPOSE_BREAKER_OPEN).unwrap_or_else(|_| chrono::Duration::hours(1));
+        let tripped = sqlx::query(
+            "INSERT INTO judge_purpose_breakers(purpose, opened_at, open_until, trip_baseline, trip_notice_at)
+             VALUES(?, ?, ?, ?, ?)
+             ON CONFLICT(purpose) DO UPDATE SET opened_at = excluded.opened_at,
+               open_until = excluded.open_until, trip_baseline = excluded.trip_baseline,
+               trip_notice_at = excluded.trip_notice_at, recovery_notice_at = NULL, closed_at = NULL",
+        )
+        .bind(purpose.as_str())
+        .bind(now.to_rfc3339())
+        .bind(until.to_rfc3339())
+        .bind(format!("broken={broken} calls={total} window={PURPOSE_BREAKER_WINDOW}"))
+        .bind(now.to_rfc3339())
+        .execute(pool)
+        .await;
+        match tripped {
+            Ok(_) => self.notice_purpose_breaker(purpose, true).await,
+            Err(error) => {
+                tracing::warn!(%error, purpose = purpose.as_str(), "judge purpose breaker was not opened");
+            }
+        }
+    }
+
+    /// The owner notice of one breaker change: at most one on trip and one on recovery, queued
+    /// through the outbox instead of entering delivery from inside judgment.
+    async fn notice_purpose_breaker(&self, purpose: Purpose, tripped: bool) {
+        let message = purpose_breaker_notice(purpose, tripped);
+        tracing::warn!(purpose = purpose.as_str(), tripped, alert = %message, "judge purpose breaker changed");
+        let Some(pool) = &self.pool else {
+            return;
+        };
+        let owner = self
+            .notice_owner
+            .clone()
+            .or_else(|| ALERTS.get().map(|(_, owner)| owner.clone()));
+        let Some(owner) = owner else {
+            return;
+        };
+        let report = crate::report_gate::Report::new(
+            uuid::Uuid::new_v4().to_string(),
+            "hub",
+            format!("hub:{}", crate::report_gate::state_hash(&format!("breaker:{}:{message}", purpose.as_str()))),
+            crate::report_gate::Salience::Action,
+            &message,
+        );
+        if let Err(error) = crate::report_gate::queue(pool, &owner, &report, false).await {
+            tracing::warn!(%error, "judge purpose breaker notice was not queued");
         }
     }
 
@@ -1437,20 +1687,20 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
             .with_bin(script("echo hold"))
             .with_caps(1, 50);
         let first = judge
-            .choice(Purpose::KibitzerWake, "s", "i", &["wake", "hold"])
+            .choice(Purpose::OwnerIntent, "s", "i", &["wake", "hold"])
             .await
             .unwrap();
         assert_eq!(first, Choice::new("hold"));
         let second = judge
-            .choice(Purpose::KibitzerWake, "s", "i", &["wake", "hold"])
+            .choice(Purpose::OwnerIntent, "s", "i", &["wake", "hold"])
             .await
             .unwrap();
         assert_eq!(second, Choice::capped("wake"));
         assert_eq!(
             calls(&pool).await,
             [
-                ("kibitzer_wake".into(), "hold".into(), 0),
-                ("kibitzer_wake".into(), "capped:wake".into(), 0),
+                ("owner_intent".into(), "hold".into(), 0),
+                ("owner_intent".into(), "capped:wake".into(), 0),
             ]
         );
     }
@@ -1540,7 +1790,7 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
                 Default::default(),
             )));
         let choice = judge
-            .choice(Purpose::KibitzerWake, "s", "i", &["wake", "hold"])
+            .choice(Purpose::OwnerIntent, "s", "i", &["wake", "hold"])
             .await
             .unwrap();
         assert_eq!(choice, Choice::fallback("wake"));
@@ -1560,7 +1810,7 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         assert!(failed.is_err());
         assert_eq!(
             calls(&pool).await,
-            [("kibitzer_wake".into(), "wake".into(), 1)]
+            [("owner_intent".into(), "wake".into(), 1)]
         );
         assert!(!jev_enabled_from(Some("false")) && !jev_enabled_from(Some("0")));
         assert!(jev_enabled_from(None) && jev_enabled_from(Some("1")));
@@ -1754,5 +2004,156 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         }
         // Once cron_cause uses its own slice, it caps as well.
         assert!(judge.jev_cap_reached(Purpose::CronCause).await);
+    }
+
+    /// Seeds `judge_calls` rows for `purpose` in the order they were made: `failed`, then `ok`.
+    async fn seed_calls(pool: &SqlitePool, purpose: &str, failed: usize, ok: usize) {
+        let outcomes = std::iter::repeat("failed")
+            .take(failed)
+            .chain(std::iter::repeat("ok").take(ok));
+        for outcome in outcomes {
+            sqlx::query(
+                "INSERT INTO judge_calls(id, purpose, kind, ms, outcome, used_fallback, created_at) VALUES(?, ?, 'choice', 1, ?, 0, ?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(purpose)
+            .bind(outcome)
+            .bind(Utc::now().to_rfc3339())
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn notices(pool: &SqlitePool) -> Vec<String> {
+        sqlx::query_scalar("SELECT text FROM chat_outbox ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    /// A judge whose model call appends one line to `ran`, so a test can prove that a held call
+    /// never reached the binary.
+    fn counting_judge(pool: &SqlitePool, ran: &Path) -> Judge {
+        Judge::bare()
+            .with_pool(pool.clone())
+            .with_bin(script(&format!("echo 1 >> {}; echo hold", ran.display())))
+            .with_notice_owner("owner")
+            .with_caps(1000, 1000)
+    }
+
+    #[tokio::test]
+    async fn a_purpose_breaker_trips_at_half_failed_calls_and_skips_the_model() {
+        let pool = crate::storage::memory().await.unwrap();
+        let ran = std::env::temp_dir().join(format!("fx-pb-{}", uuid::Uuid::new_v4()));
+        let judge = counting_judge(&pool, &ran);
+        // 52% of the calls in the window already failed: this call completes the fiftieth, so it
+        // is the one that trips the breaker for the next hour.
+        seed_calls(&pool, "inbox_class", 26, 23).await;
+        let options = ["owner_must_act", "hold"];
+        assert_eq!(
+            judge.choice(Purpose::InboxClass, "s", "i", &options).await.unwrap(),
+            Choice::new("hold")
+        );
+        assert_eq!(std::fs::read_to_string(&ran).unwrap().lines().count(), 1);
+        let states = purpose_breaker_states(&pool).await.unwrap();
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].purpose, "inbox_class");
+        assert!(states[0].closed_at.is_none());
+        assert!(states[0].trip_notice_at.is_some());
+        assert!(states[0].trip_baseline.contains("broken="), "{}", states[0].trip_baseline);
+        let sent = notices(&pool).await;
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("inbox_class"), "{}", sent[0]);
+
+        // While open the purpose answers conservatively and never reaches the binary.
+        assert_eq!(
+            judge.choice(Purpose::InboxClass, "s", "i", &options).await.unwrap(),
+            Choice::capped("owner_must_act")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&ran).unwrap().lines().count(),
+            1,
+            "a held call sends nothing to the model"
+        );
+        let rows = calls(&pool).await;
+        assert!(
+            rows.iter().any(|(_, outcome, _)| outcome == "breaker_open:owner_must_act"),
+            "{rows:?}"
+        );
+        // Another semantic purpose keeps calling its model.
+        assert_eq!(
+            judge.choice(Purpose::Commitment, "s", "i", &["none", "hold"]).await.unwrap(),
+            Choice::new("hold")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_purpose_breaker_below_fifty_calls_never_opens() {
+        let pool = crate::storage::memory().await.unwrap();
+        let ran = std::env::temp_dir().join(format!("fx-pb-{}", uuid::Uuid::new_v4()));
+        let judge = counting_judge(&pool, &ran);
+        seed_calls(&pool, "commitment", 48, 0).await;
+        judge
+            .choice(Purpose::Commitment, "s", "i", &["none", "hold"])
+            .await
+            .unwrap();
+        assert!(purpose_breaker_states(&pool).await.unwrap().is_empty());
+        assert!(notices(&pool).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_expired_purpose_breaker_recovers_once_and_is_measured_on_fresh_calls() {
+        let pool = crate::storage::memory().await.unwrap();
+        let ran = std::env::temp_dir().join(format!("fx-pb-{}", uuid::Uuid::new_v4()));
+        let judge = counting_judge(&pool, &ran);
+        seed_calls(&pool, "commitment", 26, 24).await;
+        let options = ["none", "hold"];
+        judge.choice(Purpose::Commitment, "s", "i", &options).await.unwrap();
+        assert_eq!(purpose_breaker_states(&pool).await.unwrap().len(), 1);
+        assert_eq!(notices(&pool).await.len(), 1);
+
+        // The hour passes: the next call closes the breaker, announces recovery once and asks
+        // the model again, and the pre-trip failures no longer count toward a re-trip.
+        sqlx::query(
+            "UPDATE judge_purpose_breakers SET open_until = '2020-01-01T00:00:00+00:00' WHERE purpose = 'commitment'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            judge.choice(Purpose::Commitment, "s", "i", &options).await.unwrap(),
+            Choice::new("hold")
+        );
+        let states = purpose_breaker_states(&pool).await.unwrap();
+        assert!(states[0].closed_at.is_some(), "{states:?}");
+        assert!(states[0].recovery_notice_at.is_some(), "{states:?}");
+        let sent = notices(&pool).await;
+        assert_eq!(sent.len(), 2, "one trip notice and one recovery notice: {sent:?}");
+
+        // A second call after recovery neither re-announces nor re-trips on the old window.
+        judge.choice(Purpose::Commitment, "s", "i", &options).await.unwrap();
+        assert!(purpose_breaker_states(&pool).await.unwrap()[0].closed_at.is_some());
+        assert_eq!(notices(&pool).await.len(), 2);
+        assert_eq!(std::fs::read_to_string(&ran).unwrap().lines().count(), 3);
+    }
+
+    #[test]
+    fn the_purpose_breaker_notice_follows_the_owner_locale() {
+        let english = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
+            (
+                purpose_breaker_notice(Purpose::InboxClass, true),
+                purpose_breaker_notice(Purpose::InboxClass, false),
+            )
+        });
+        assert!(english.0.starts_with("Judge purpose inbox_class paused for 1h"), "{}", english.0);
+        assert!(english.0.contains("last 50 calls"), "{}", english.0);
+        assert!(english.1.contains("recovered"), "{}", english.1);
+        assert!(!english.0.chars().any(crate::locale::is_hangul), "{}", english.0);
+        let korean = purpose_breaker_notice(Purpose::InboxClass, true);
+        assert!(korean.contains("판정기(inbox_class)"), "{korean}");
+        assert_eq!(PURPOSE_BREAKER_OPEN, Duration::from_secs(3600));
+        assert_eq!(PURPOSE_BREAKER_WINDOW, 50);
+        assert_eq!(PURPOSE_BREAKER_RATE, 0.5);
     }
 }

@@ -810,10 +810,8 @@ async fn emit_result(pool: &SqlitePool, turn: &SessionTurn, text: &str, commitme
                 turn.reply_thread.clone(),
                 "owner",
             );
-            let judge = crate::judge::Judge::from_config(crate::judge::typesafe_from_env())
-                .with_pool(pool.clone());
             if let Err(error) = crate::report_gate::consolidate_turn_report(
-                pool, &judge, &session.storage_key(), &mut report,
+                pool, &session.storage_key(), &mut report,
             ).await {
                 tracing::warn!(%error, "turn report comparison unavailable; preserving new report");
             }
@@ -1448,7 +1446,7 @@ async fn relay_interim(
     let session = gate_session(channel, turn);
     let judged = match delivery_report(pool, turn, &text, false).await {
         Ok(mut report) => {
-            match crate::report_gate::consolidate_turn_report(pool, judge, &session, &mut report).await {
+            match crate::report_gate::consolidate_turn_report(pool, &session, &mut report).await {
                 Ok(()) => Some(report),
                 Err(error) => {
                     tracing::warn!(%error, "interim message was not judged; kept as progress");
@@ -2044,7 +2042,6 @@ fn is_owner_dm(key: &SessionKey, owner: &str) -> bool {
 /// become a system turn in the owner DM (urgent) or the home channel (routine), and owner alerts
 /// queued in `chat_outbox` are posted to their session's channel.
 pub async fn serve_lane_events(config: &'static SlackTurnConfig, pool: SqlitePool, lead: String) {
-    let judge = crate::judge::Judge::from_config(crate::judge::typesafe_from_env());
     let mut ticks = tokio::time::interval(std::time::Duration::from_secs(5));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_sweep: Option<std::time::Instant> = None;
@@ -2057,7 +2054,7 @@ pub async fn serve_lane_events(config: &'static SlackTurnConfig, pool: SqlitePoo
         }
         let turn_pool = pool.clone();
         if let Err(error) =
-            crate::lanes::dispatch::dispatch_tick(&pool, &judge, chrono::Utc::now(), |key, text| {
+            crate::lanes::dispatch::dispatch_tick(&pool, chrono::Utc::now(), |key, text| {
                 system_turn(config, turn_pool.clone(), key, text)
             })
             .await
@@ -2254,7 +2251,7 @@ mod tests {
         let text = "The build failed because the runner was offline.";
         let mut interim = delivery_report(&pool, &turn, &"중간 처리 내용을 확인하고 있습니다. ".repeat(30), false).await.unwrap();
         assert!(!interim.reply_to_owner);
-        crate::report_gate::consolidate_turn_report(&pool, &crate::judge::Judge::forced("internal"), "owner", &mut interim)
+        crate::report_gate::consolidate_turn_report(&pool, "owner", &mut interim)
             .await.unwrap();
         assert_eq!(queue(&pool, "owner", &interim, false).await.unwrap().0, Decision::Internal);
         let report = delivery_report(&pool, &turn, text, true).await.unwrap();
@@ -2276,22 +2273,13 @@ mod tests {
         }
     }
 
-    /// A judge that answers the salience call with `salience` and keeps every same-turn report new.
-    fn salience_judge(salience: &'static str) -> crate::judge::Judge {
-        crate::judge::Judge::scripted(move |purpose, _, _| match purpose {
-            crate::judge::Purpose::ReportSalience => salience.into(),
-            _ => "new_information".into(),
-        })
-    }
-
     #[tokio::test]
     async fn a_final_that_only_opens_a_commitment_is_left_to_the_ledger() {
         use crate::report_gate::Decision;
         let pool = crate::storage::memory().await.unwrap();
         let judge = crate::judge::Judge::scripted(|purpose, _, _| match purpose {
             crate::judge::Purpose::Commitment => "promise".into(),
-            crate::judge::Purpose::ReportSalience => "internal".into(),
-            _ => "new_information".into(),
+            _ => "none".into(),
         });
         let turn = owner_turn();
         let text = "로그를 모으는 중이에요. 결과가 나오면 바로 이어서 원인을 정리할게요.";
@@ -2300,7 +2288,7 @@ mod tests {
         assert!(commitments.opens);
         let mut report = delivery_report(&pool, &turn, text, true).await.unwrap();
         apply_commitments(&mut report, commitments);
-        crate::report_gate::consolidate_turn_report(&pool, &judge, "owner", &mut report).await.unwrap();
+        crate::report_gate::consolidate_turn_report(&pool, "owner", &mut report).await.unwrap();
         assert_eq!(crate::report_gate::queue(&pool, "owner", &report, false).await.unwrap().0, Decision::Internal);
         let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM commitments WHERE state='open'")
             .fetch_one(&pool).await.unwrap();
@@ -2310,7 +2298,7 @@ mod tests {
         let mut report = delivery_report(&pool, &turn, "인증서 만료가 원인이었습니다. 재배포 결과도 알려드릴게요.", true)
             .await.unwrap();
         apply_commitments(&mut report, Commitments { fulfils: false, opens: true });
-        crate::report_gate::consolidate_turn_report(&pool, &salience_judge("result"), "owner", &mut report).await.unwrap();
+        crate::report_gate::consolidate_turn_report(&pool, "owner", &mut report).await.unwrap();
         assert_eq!(crate::report_gate::queue(&pool, "owner", &report, false).await.unwrap().0, Decision::Sent);
     }
 
@@ -2350,12 +2338,12 @@ mod tests {
         assert_eq!(crate::report_gate::queue(&pool, "owner", &second, false).await.unwrap().0, Decision::Duplicate);
     }
 
-    /// The report `emit_result` hands to the gate: built, judged, then queued.
-    async fn gated(pool: &SqlitePool, salience: &'static str, text: &str, final_answer: bool) -> (crate::report_gate::Decision, Option<i64>) {
+    /// The report `emit_result` hands to the gate: built, classified by code, then queued.
+    async fn gated(pool: &SqlitePool, expected_salience: &'static str, text: &str, final_answer: bool) -> (crate::report_gate::Decision, Option<i64>) {
         let mut report = delivery_report(pool, &owner_turn(), text, final_answer).await.unwrap();
-        crate::report_gate::consolidate_turn_report(pool, &salience_judge(salience), "owner", &mut report)
+        crate::report_gate::consolidate_turn_report(pool, "owner", &mut report)
             .await.unwrap();
-        assert_eq!(report.salience.as_str(), salience);
+        assert_eq!(report.salience.as_str(), expected_salience);
         crate::report_gate::queue(pool, "owner", &report, false).await.unwrap()
     }
 
@@ -2364,8 +2352,8 @@ mod tests {
         use crate::report_gate::Decision;
         let pool = crate::storage::memory().await.unwrap();
         let progress = "원인 분석을 계속 진행하고 있고, 정리되는 대로 다시 공유드리려고 합니다. 로그와 배포 기록을 차례로 살펴보는 중이며 관련 설정도 함께 비교하고 있습니다.";
-        // An interim message carrying the answer is judged on its content and delivered.
-        let (decision, id) = gated(&pool, "result", "배포는 서명 인증서 만료로 실패했습니다.", false).await;
+        // An interim message carrying a failure/action is delivered immediately.
+        let (decision, id) = gated(&pool, "action", "배포는 서명 인증서 만료로 실패했습니다.", false).await;
         assert_eq!(decision, Decision::Sent);
         // Admitted but not yet posted: the owner has received nothing, so the final reply is sent.
         assert_eq!(gated(&pool, "internal", progress, true).await.0, Decision::Sent);
@@ -2405,37 +2393,23 @@ mod tests {
         use crate::report_gate::{Decision, Salience};
         let pool = crate::storage::memory().await.unwrap();
         let text = "배포는 서명 인증서가 어제 만료되어 실패했습니다.";
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let record = seen.clone();
-        let judge = crate::judge::Judge::scripted(move |_, state, options| {
-            record.lock().unwrap().push((state.to_owned(), options.iter().map(|o| o.to_string()).collect::<Vec<_>>()));
-            "result".into()
-        });
         let mut report = delivery_report(&pool, &owner_turn(), text, true).await.unwrap();
-        crate::report_gate::consolidate_turn_report(&pool, &judge, "owner", &mut report).await.unwrap();
+        crate::report_gate::consolidate_turn_report(&pool, "owner", &mut report).await.unwrap();
         assert_eq!(report.salience, Salience::Result);
         assert_eq!(crate::report_gate::queue(&pool, "owner", &report, false).await.unwrap().0, Decision::Sent);
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        let state: serde_json::Value = serde_json::from_str(&seen[0].0).unwrap();
-        assert_eq!(state["phase"], "final");
-        assert_eq!(state["answers_owner_message"], true);
-        assert_eq!(state["request"], "배포가 왜 실패했는지 알려줘");
-        assert!(!seen[0].1.iter().any(|option| option == "fyi"));
     }
 
     #[tokio::test]
-    async fn an_unavailable_salience_judge_sends_turn_reports() {
+    async fn deterministic_salience_classifies_turn_reports_without_a_judge() {
         use crate::report_gate::{Decision, Salience};
         let pool = crate::storage::memory().await.unwrap();
-        let judge = crate::judge::Judge::forced("unused").with_jev_enabled(false);
-        for (text, final_answer) in [
-            ("배포를 계속하려면 새 인증서를 승인해 주세요.", false),
-            ("배포는 서명 인증서 만료로 실패했습니다.", true),
+        for (text, final_answer, expected) in [
+            ("배포를 계속하려면 새 인증서를 승인해 주세요.", false, Salience::Action),
+            ("배포는 서명 인증서 만료로 실패했습니다.", true, Salience::Result),
         ] {
             let mut report = delivery_report(&pool, &owner_turn(), text, final_answer).await.unwrap();
-            assert!(crate::report_gate::consolidate_turn_report(&pool, &judge, "owner", &mut report).await.is_err());
-            assert_eq!(report.salience, Salience::Result);
+            crate::report_gate::consolidate_turn_report(&pool, "owner", &mut report).await.unwrap();
+            assert_eq!(report.salience, expected);
             assert_eq!(crate::report_gate::queue(&pool, "owner", &report, false).await.unwrap().0, Decision::Sent);
         }
     }

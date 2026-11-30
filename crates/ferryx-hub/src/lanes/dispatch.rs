@@ -239,9 +239,9 @@ struct QueuedEvent {
 /// (the owner DM); routine ones go to the home channel session. A group is admitted when its
 /// oldest event is 30s old (urgent kinds at once), the target had no delivery in the last 30s
 /// and `admit` accepts the turn (false while the session is busy). Events are collapsed per
-/// (lane, kind) to the newest body, non-critical ones pass the wake judgment, and the rest are
-/// receipted. An event whose lead is not a session key (the old `meta` lead) can never be
-/// delivered and is receipted as misrouted.
+/// (lane, kind) to the newest body, quiet ones are receipted as `jev_skip`, and the rest are
+/// receipted after delivery. An event whose lead is not a session key (the old `meta` lead) can
+/// never be delivered and is receipted as misrouted.
 type EventRow = (
     i64,
     Option<String>,
@@ -256,7 +256,6 @@ type EventRow = (
 
 pub async fn dispatch_tick<A, F>(
     pool: &SqlitePool,
-    judge: &crate::judge::Judge,
     now: chrono::DateTime<chrono::Utc>,
     mut admit: A,
 ) -> Result<usize>
@@ -425,31 +424,11 @@ where
                 tracing::info!(event_id = event.id, kind = %event.kind, "lane event already admitted within the repeat window; suppressed");
                 continue;
             }
-            if !critical(&event.kind, &event.body) {
-                let state = format!(
-                    "{} {}: {}",
-                    event.lane_key.as_deref().unwrap_or("-"),
-                    event.kind,
-                    event.body
-                );
-                match judge
-                    .noul(
-                        crate::judge::Purpose::EventWake,
-                        &state,
-                        "Does this event need the lead agent's judgment now?",
-                    )
-                    .await
-                {
-                    Ok(score) if score < 0.5 => {
-                        receipt(pool, &ids, &stamp, "jev_skip").await?;
-                        continue;
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::warn!(%error, event_id = event.id, "event wake judgment unavailable; retaining event");
-                        continue;
-                    }
-                }
+            // Quiet events ride along with the next waking turn (or the owner digest) instead
+            // of starting one; a waking event is never dropped.
+            if event_wake_class(&event.kind, &event.body) == WakeClass::Quiet {
+                receipt(pool, &ids, &stamp, "jev_skip").await?;
+                continue;
             }
             selected.push((event, ids));
         }
@@ -633,7 +612,34 @@ fn owner_dm_worthy(kind: &str, body: &str) -> bool {
     }
 }
 
-/// omo: kinds that must reach the lead without the wake judgment.
+/// What a lane event does on arrival. Todo 9 of the parity plan: owner-relevant changes,
+/// failures and questions wake the lead; FYI and bot-handled progress ride along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeClass {
+    Waking,
+    Quiet,
+}
+
+/// Kinds a producer marks as routine progress. They never start a lead turn on their own: they
+/// are receipted as `jev_skip` and reach the owner through the next waking turn or the digest.
+const QUIET_KINDS: &[&str] = &["progress", "narration", "tool_use", "heartbeat", "status"];
+
+/// The deterministic wake class of one lane event: the critical kinds and everything not listed
+/// as routine progress wake the lead, so no event that could carry a change is dropped. A
+/// progress event that itself reports an owner action is waking too. Zero judge calls.
+pub fn event_wake_class(kind: &str, body: &str) -> WakeClass {
+    if critical(kind, body) || !QUIET_KINDS.contains(&kind) {
+        return WakeClass::Waking;
+    }
+    let body = body.to_lowercase();
+    if body.contains("needs_owner") || body.contains("needs owner") {
+        WakeClass::Waking
+    } else {
+        WakeClass::Quiet
+    }
+}
+
+/// Kinds that must reach the lead at once, whatever the batching window.
 fn critical(kind: &str, body: &str) -> bool {
     match kind {
         "done_claimed" | "dead" | "not_done" | "inbox_urgent" | "owner_reply_failed"
@@ -698,10 +704,9 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let judge = crate::judge::Judge::forced("no");
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
         let record = seen.clone();
-        let admitted = dispatch_tick(&pool, &judge, chrono::Utc::now(), move |key, text| {
+        let admitted = dispatch_tick(&pool, chrono::Utc::now(), move |key, text| {
             record.lock().unwrap().push((key.storage_key(), text));
             async { true }
         })
@@ -739,8 +744,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let judge = crate::judge::Judge::forced("yes");
-        let admitted = dispatch_tick(&pool, &judge, chrono::Utc::now(), |_, _| async { false })
+        let admitted = dispatch_tick(&pool, chrono::Utc::now(), |_, _| async { false })
             .await
             .unwrap();
         assert_eq!(admitted, 0);
@@ -788,15 +792,14 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let judge = crate::judge::Judge::forced_noul(0.9);
-        let admitted = dispatch_tick(&pool, &judge, now, |_, _| async { true })
+        let admitted = dispatch_tick(&pool, now, |_, _| async { true })
             .await
             .unwrap();
         assert_eq!(admitted, 0, "younger than 30s, so the group waits");
         let later = now + chrono::Duration::seconds(31);
         let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let record = seen.clone();
-        let admitted = dispatch_tick(&pool, &judge, later, move |_, text| {
+        let admitted = dispatch_tick(&pool, later, move |_, text| {
             *record.lock().unwrap() = text;
             async { true }
         })
@@ -816,22 +819,16 @@ mod tests {
         assert_eq!(reason, "lead_turn");
 
         let quiet = (later - chrono::Duration::seconds(40)).to_rfc3339();
-        sqlx::query("INSERT INTO lane_events(lane_key, lead_session_key, kind, body, created_at) VALUES('lane-b', ?, 'question', 'routine', ?)")
+        sqlx::query("INSERT INTO lane_events(lane_key, lead_session_key, kind, body, created_at) VALUES('lane-b', ?, 'progress', 'still working on it', ?)")
             .bind(&dm)
             .bind(&quiet)
             .execute(&pool)
             .await
             .unwrap();
-        let low = crate::judge::Judge::forced_noul(0.49);
-        let admitted = dispatch_tick(
-            &pool,
-            &low,
-            later + chrono::Duration::seconds(31),
-            |_, _| async { true },
-        )
-        .await
-        .unwrap();
-        assert_eq!(admitted, 0);
+        let admitted = dispatch_tick(&pool, later + chrono::Duration::seconds(31), |_, _| async { true })
+            .await
+            .unwrap();
+        assert_eq!(admitted, 0, "a quiet event never starts a turn");
         let skip: String =
             sqlx::query_scalar("SELECT delivery_reason FROM lane_events WHERE lane_key = 'lane-b'")
                 .fetch_one(&pool)
@@ -854,10 +851,9 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let judge = crate::judge::Judge::forced_noul(0.0);
         let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let record = seen.clone();
-        let admitted = dispatch_tick(&pool, &judge, chrono::Utc::now(), move |_, text| {
+        let admitted = dispatch_tick(&pool, chrono::Utc::now(), move |_, text| {
             *record.lock().unwrap() = text;
             async { true }
         })
@@ -887,10 +883,9 @@ mod tests {
             .await
             .unwrap();
         // A wake judgment of 0.0 would skip any non-critical event.
-        let judge = crate::judge::Judge::forced_noul(0.0);
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
         let record = seen.clone();
-        let admitted = dispatch_tick(&pool, &judge, now, move |key, text| {
+        let admitted = dispatch_tick(&pool, now, move |key, text| {
             record.lock().unwrap().push((key.storage_key(), text));
             async { true }
         })
@@ -932,11 +927,10 @@ mod tests {
             }
         };
         // inbox_urgent is critical, so the wake judgment never runs.
-        let judge = crate::judge::Judge::forced_noul(0.0);
         let alert = "Tumblbug new login SMS at 03:35";
 
         insert(alert, start - chrono::Duration::minutes(1)).await;
-        let first = dispatch_tick(&pool, &judge, start, |_, _| async { true })
+        let first = dispatch_tick(&pool, start, |_, _| async { true })
             .await
             .unwrap();
         assert_eq!(first, 1);
@@ -947,7 +941,7 @@ mod tests {
             again - chrono::Duration::minutes(1),
         )
         .await;
-        let repeat = dispatch_tick(&pool, &judge, again, |_, _| async { true })
+        let repeat = dispatch_tick(&pool, again, |_, _| async { true })
             .await
             .unwrap();
         assert_eq!(repeat, 1, "events without subject identity are not deduplicated");
@@ -966,7 +960,7 @@ mod tests {
         .await;
         let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let record = seen.clone();
-        let different = dispatch_tick(&pool, &judge, other, move |_, text| {
+        let different = dispatch_tick(&pool, other, move |_, text| {
             *record.lock().unwrap() = text;
             async { true }
         })
@@ -1043,10 +1037,9 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        let judge = crate::judge::Judge::forced("yes");
         let turns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = turns.clone();
-        let admitted_turns = dispatch_tick(&pool, &judge, chrono::Utc::now(), move |_, _| {
+        let admitted_turns = dispatch_tick(&pool, chrono::Utc::now(), move |_, _| {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             async { true }
         })
@@ -1079,7 +1072,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        dispatch_tick(&pool, &judge, chrono::Utc::now(), |_, _| async { true })
+        dispatch_tick(&pool, chrono::Utc::now(), |_, _| async { true })
             .await
             .unwrap();
         assert_eq!(pending_wakes(&pool, due, 10).await.unwrap().len(), 1);
@@ -1098,7 +1091,7 @@ mod tests {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
         let record = seen.clone();
         let later = chrono::Utc::now() + chrono::Duration::minutes(2);
-        let lead_turns = dispatch_tick(&pool, &judge, later, move |key, text| {
+        let lead_turns = dispatch_tick(&pool, later, move |key, text| {
             record.lock().unwrap().push((key.storage_key(), text));
             async { true }
         })
@@ -1152,7 +1145,7 @@ mod tests {
         let urgent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let heard = urgent.clone();
         let much_later = chrono::Utc::now() + chrono::Duration::minutes(10);
-        let lead_turns = dispatch_tick(&pool, &judge, much_later, move |_, text| {
+        let lead_turns = dispatch_tick(&pool, much_later, move |_, text| {
             heard.lock().unwrap().push(text);
             async { true }
         })
@@ -1372,10 +1365,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let judge = crate::judge::Judge::forced("skip");
         let now = chrono::Utc::now() + chrono::Duration::seconds(60);
         let mut admitted_bodies = Vec::new();
-        let count = dispatch_tick(&pool, &judge, now, |_, body| {
+        let count = dispatch_tick(&pool, now, |_, body| {
             admitted_bodies.push(body);
             async { true }
         })

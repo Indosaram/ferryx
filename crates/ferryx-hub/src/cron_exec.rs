@@ -587,9 +587,7 @@ pub fn compose_task(
 /// The current owner-directive projection. A failure is logged and the prompt goes without it,
 /// so a broken memory repo never stops a cron job.
 async fn owner_projection(pool: &sqlx::SqlitePool) -> Option<crate::owner_directives::Projection> {
-    let judge = crate::judge::Judge::from_config(crate::judge::typesafe_from_env())
-        .with_pool(pool.clone());
-    match crate::owner_directives::current(pool, &judge).await {
+    match crate::owner_directives::current(pool).await {
         Ok(projection) => projection,
         Err(error) => {
             tracing::warn!("owner directive projection unavailable for cron prompt: {error}");

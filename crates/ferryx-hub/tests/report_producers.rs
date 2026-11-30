@@ -49,7 +49,7 @@ async fn nudges_for_the_fixture_owner() {
         let model = Scripted {
             text: serde_json::json!({"wake":true,"reason":format!("reason {index}"),"suggested":format!("suggestion {index}"),"target_lane":null}).to_string(),
         };
-        assert!(evaluate_at(&pool, "meta", &Judge::forced("wake"), &model,
+        assert!(evaluate_at(&pool, "meta", &model,
             start + TimeDelta::hours(i64::try_from(index).unwrap())).await.unwrap());
         let event: String = sqlx::query_scalar("SELECT body FROM lane_events WHERE kind = 'kibitzer' ORDER BY id DESC LIMIT 1")
             .fetch_one(&pool).await.unwrap();

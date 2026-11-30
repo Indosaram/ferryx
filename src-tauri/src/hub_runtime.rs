@@ -2287,11 +2287,9 @@ struct DaemonEffects;
 impl GenerationEffects for DaemonEffects {
     async fn refresh_directives(&self, launch: &HubLaunch) {
         // The owner-directive projection is refreshed when this machine opens a holder
-        // generation (it may call the model), never on a standby's daemon start. It runs
-        // before the boot flush so stored replies are checked against the directives.
-        let judge = ferryx_hub::judge::Judge::from_config(ferryx_hub::judge::typesafe_from_env())
-            .with_pool(launch.hub.pool.clone());
-        if let Err(error) = ferryx_hub::owner_directives::current(&launch.hub.pool, &judge).await {
+        // generation, never on a standby's daemon start. It runs before the boot flush so stored
+        // replies are checked against the directives.
+        if let Err(error) = ferryx_hub::owner_directives::current(&launch.hub.pool).await {
             tracing::warn!(%error, "owner directives were not initialized");
         }
     }
@@ -5663,14 +5661,13 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
             if let Err(error) = ferryx_hub::lanes::kibitzer::ensure_lead(&pool, &lead).await {
                 tracing::warn!(%error, %lead, "kibitzer lead was not registered");
             }
-            let judge = ferryx_hub::judge::Judge::from_config(ferryx_hub::judge::typesafe_from_env());
             // With the mhc supervisor configured it is the only model; there is no fallback.
             let model: std::sync::Arc<dyn ferryx_hub::lanes::kibitzer::ModelTurn> = match kibitzer_mhc {
                 Some(runtime) => std::sync::Arc::new(runtime.model()),
                 None => std::sync::Arc::new(ferryx_hub::meta::backend::RpcModel::new(binary)),
             };
             loop {
-                match ferryx_hub::lanes::kibitzer::evaluate(&pool, &lead, &judge, model.as_ref()).await {
+                match ferryx_hub::lanes::kibitzer::evaluate(&pool, &lead, model.as_ref()).await {
                     Ok(true) => tracing::info!(%lead, "kibitzer woke the owner lead"),
                     Ok(false) => {}
                     Err(error) => tracing::warn!(%error, %lead, "kibitzer evaluation failed"),

@@ -2253,11 +2253,7 @@ async fn deliver_run_output(
         && !crate::report_gate::is_empty_body(&report.body)
         && !crate::report_gate::is_leak(&report.body)
     {
-        let judge = crate::judge::Judge::from_config(crate::judge::typesafe_from_env()).with_pool(pool.clone());
-        match crate::report_gate::classify_salience(&judge, &report).await {
-            Ok(salience) => report.salience = salience,
-            Err(error) => tracing::warn!(%error, job_id, "cron salience unavailable; preserving owner report"),
-        }
+        report.salience = crate::report_gate::classify_salience(&report);
     }
     let mut errors = Vec::new();
     let mut delivered = Vec::new();
