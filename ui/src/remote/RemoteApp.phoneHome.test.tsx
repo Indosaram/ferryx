@@ -222,6 +222,7 @@ describe("RemoteApp phone home", () => {
     act(() => fireEvent.click(wtTab));
     const inline = await screen.findByTestId("remote-worktrees-inline");
     const mainRow = await waitFor(() => requireSidebarRow("ws-1", "main", inline), { timeout: 3000 });
+    expect(within(inline).getByRole("button", { name: "New terminal" })).toBeInTheDocument();
     await act(async () => {
       fireEvent.click(mainRow);
     });

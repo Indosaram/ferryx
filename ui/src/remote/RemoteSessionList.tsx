@@ -767,6 +767,14 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
           )
         ) : null}
       </div>
+      {inline && !desktopSidebar && !sidebarEmpty && onCreateTerminal ? (
+        <div className="flex shrink-0 justify-end border-t border-chat-border px-3 py-2">
+          <button type="button" disabled={createDisabled} onClick={onCreateTerminal} className={PHONE_ACTION}>
+            <TerminalIcon className="size-4" aria-hidden="true" />
+            New terminal
+          </button>
+        </div>
+      ) : null}
       {desktopSidebar || inline ? null : (
         <div className="flex shrink-0 items-center justify-end gap-2 border-t border-chat-border px-3 py-2">
           {onOpenHosts && !onSignOut ? (
