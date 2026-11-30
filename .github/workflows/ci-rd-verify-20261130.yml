@@ -1,0 +1,112 @@
+name: ci-rd-verify-20261130
+
+on:
+  push:
+    branches:
+      - ci/rd-verify-20261130
+
+jobs:
+  ui-rd-check:
+    name: UI RD & Transparency Check (Ubuntu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: |
+          bun install --frozen-lockfile || bun install
+          bun install --cwd ui --frozen-lockfile
+
+      - name: Verify policies
+        run: |
+          bun scripts/release-workflow-policy.mjs
+          bun scripts/multi-window-policy.mjs
+
+      - name: Typecheck UI tests
+        run: bun run --cwd ui typecheck:test
+
+      - name: Run RD & Transparency UI suites
+        run: >
+          bun run --cwd ui test
+          src/nativeTerminalPlatformTransparency.test.ts
+          src/nativeTerminalPresentationBacking.test.ts
+          src/components/remoteDesktop/RemoteDesktopActivityMode.test.tsx
+          src/components/RemoteDesktopPane.test.tsx
+
+      - name: Build Frontend UI
+        run: bun run --cwd ui build
+
+  macos-rd-check:
+    name: macOS ARM64 RD Cargo Check & Tests
+    runs-on: macos-15
+    timeout-minutes: 75
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+    steps:
+      - name: Checkout repository (submodules recursive)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Restore Rust cache (read-only)
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          shared-key: macos-15-tests-no-debuginfo-v1
+          save-if: false
+
+      - name: Install JS deps, mhc, and FFmpeg SDK
+        run: |
+          bun install --frozen-lockfile || bun install
+          bun install --cwd ui --frozen-lockfile
+          bun run --cwd ui build
+          bun scripts/fetch-mhc.mjs --target aarch64-apple-darwin --prune
+          bun scripts/fetch-ffmpeg.mjs --target aarch64-apple-darwin
+
+      - name: Test remote::remote_desktop::tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib remote::remote_desktop::tests -- --nocapture
+
+      - name: Test ipc::remote_desktop::transport::tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib ipc::remote_desktop::transport::tests -- --nocapture
+
+      - name: Test ipc::remote_desktop::commands::tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib ipc::remote_desktop::commands::tests -- --nocapture
+
+      - name: Test ipc::display_refresh::tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib ipc::display_refresh::tests -- --nocapture
+
+      - name: Check macOS app binary (aarch64-apple-darwin)
+        run: cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-apple-darwin --bin ferryx
+
+      - name: Check headless ferryx-cli
+        run: cargo check --manifest-path src-tauri/Cargo.toml --no-default-features --bin ferryx-cli
