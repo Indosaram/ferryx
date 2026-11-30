@@ -413,4 +413,20 @@ describe("Remote Desktop Activity mode", () => {
       ),
     );
   });
+
+  it("keeps the canvas background opaque on Computers and transparent when an RD host view is selected", async () => {
+    render(<Harness />);
+    const canvas = await screen.findByTestId("activity-canvas-remote-desktop");
+    expect(canvas).toHaveClass("bg-background");
+    expect(canvas).not.toHaveClass("bg-transparent");
+
+    fireEvent.click(await screen.findByTestId("rd-connect-host-1"));
+    await waitFor(() => expect(remoteDesktopStore.getSession("host-1")?.rdSessionId).toBe("rd-host-1"));
+    expect(canvas).toHaveClass("bg-transparent");
+    expect(canvas).not.toHaveClass("bg-background");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Computers" }));
+    expect(canvas).toHaveClass("bg-background");
+    expect(canvas).not.toHaveClass("bg-transparent");
+  });
 });

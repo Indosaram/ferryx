@@ -466,6 +466,9 @@ html.platform-macos [data-dnd-type="group-body"]:has([data-testid="remote-deskto
 html.platform-macos [data-testid="pane-split"]:has([data-testid="remote-desktop-pane"][data-rd-native="true"]),
 html.platform-macos [data-testid="pane-leaf"]:has([data-testid="remote-desktop-pane"][data-rd-native="true"]),
 html.platform-macos [data-testid="terminal-pane-surface"]:has([data-testid="remote-desktop-pane"][data-rd-native="true"]),
+html.platform-macos [data-testid="activity-canvas-remote-desktop"][data-active="true"]:has([data-testid^="rd-view-"]:not([hidden]) [data-testid="remote-desktop-pane"][data-rd-native="true"]),
+html.platform-macos [data-testid="activity-canvas-remote-desktop"][data-active="true"] > div:has(> [data-testid^="rd-view-"]:not([hidden]) [data-testid="remote-desktop-pane"][data-rd-native="true"]),
+html.platform-macos [data-testid^="rd-view-"]:not([hidden]):has([data-testid="remote-desktop-pane"][data-rd-native="true"]),
 html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"] {
   background-color: transparent !important;
   background: transparent !important;

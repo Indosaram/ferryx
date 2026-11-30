@@ -379,7 +379,8 @@ export function GlobalRemoteDesktopCanvas({ active, activeHostId, onSelectHost }
       aria-label="Remote desktop"
       hidden={!active}
       className={cn(
-        "h-full min-w-0 flex-1 flex-col overflow-hidden bg-background",
+        "h-full min-w-0 flex-1 flex-col overflow-hidden",
+        selectedId === null ? "bg-background" : "bg-transparent",
         active ? "flex" : "hidden",
       )}
     >

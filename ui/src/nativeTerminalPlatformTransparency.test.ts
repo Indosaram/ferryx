@@ -16,5 +16,6 @@ describe("native terminal platform transparency", () => {
     expect(css).not.toMatch(/(?:^|\n)html:has\(\[data-testid="remote-desktop-pane"\]/);
     expect(css).toContain('html.platform-macos:has([data-testid="remote-desktop-pane"][data-rd-native="true"])');
     expect(css).toContain('html.platform-macos [data-testid="tab-group-body"]:has([data-testid="remote-desktop-pane"][data-rd-native="true"])');
+    expect(css).toContain('html.platform-macos [data-testid="activity-canvas-remote-desktop"][data-active="true"]:has([data-testid^="rd-view-"]:not([hidden]) [data-testid="remote-desktop-pane"][data-rd-native="true"])');
   });
 });
