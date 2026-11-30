@@ -1137,4 +1137,87 @@ describe("RemoteDesktopPane toolbar and stats HUD wiring", () => {
       deviceName: "Studio Headphones",
     }));
   });
+
+  it("forwards Unicode/IME input, touch gestures, clipboard images, and file transfers", async () => {
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "cmd_rd_connect") return { rdSessionId: "rd-1" };
+      if (command === "cmd_rd_send_clipboard_image") return 64;
+      if (command === "cmd_rd_copy_clipboard_image") return undefined;
+      if (command === "cmd_rd_upload_file") {
+        return { remotePath: "/tmp/ferryx-paste/notes.txt", byteLength: 5 };
+      }
+      if (command === "cmd_rd_download_file") {
+        return { localPath: "/Users/test/Downloads/report.pdf", remotePath: "~/report.pdf", byteLength: 1024 };
+      }
+      return undefined;
+    });
+
+    await connectPane();
+    const canvas = screen.getByTestId("remote-desktop-canvas") as HTMLCanvasElement;
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(paneRect(400, 200));
+    act(() => channels[0].onmessage(new Uint8Array([0x07, 144, 1, 0, 0, 200, 0, 0, 0]))); // nativePresented 400x200
+
+    // 1. Direct Unicode key & compositionEnd + Keys IME composer
+    fireEvent.keyDown(canvas, { key: "한", code: "KeyG" });
+    fireEvent.compositionEnd(canvas, { data: "안녕" });
+    fireEvent.click(screen.getByTestId("rd-keys-trigger"));
+    fireEvent.change(screen.getByTestId("rd-ime-input"), { target: { value: "테스트" } });
+    fireEvent.click(screen.getByTestId("rd-ime-send"));
+    await waitFor(() => expect(sentInputEvents()).toEqual(expect.arrayContaining([
+      { kind: "unicodeText", text: "한" },
+      { kind: "unicodeText", text: "안녕" },
+      { kind: "unicodeText", text: "테스트" },
+    ])));
+
+    // 2. Touch 1-finger tap + 2-finger scroll (define pointerType/pointerId explicitly for jsdom)
+    const dispatchTouch = (type: string, pointerId: number, clientX: number, clientY: number) => {
+      const ev = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY, button: 0 });
+      Object.defineProperty(ev, "pointerId", { value: pointerId });
+      Object.defineProperty(ev, "pointerType", { value: "touch" });
+      fireEvent(canvas, ev);
+    };
+    dispatchTouch("pointerdown", 11, 100, 100);
+    dispatchTouch("pointerdown", 12, 120, 100);
+    dispatchTouch("pointermove", 11, 100, 80);
+    dispatchTouch("pointerup", 11, 100, 80);
+    dispatchTouch("pointerup", 12, 120, 100);
+    await waitFor(() => expect(sentInputEvents()).toEqual(expect.arrayContaining([
+      { kind: "mouseButton", button: 0, down: true },
+      { kind: "mouseButton", button: 0, down: false },
+      { kind: "wheel", dx: 0, dy: 20 },
+    ])));
+
+    // 3. Bidirectional clipboard image. The runtime's own URL.createObjectURL rejects a Blob
+    // from another realm (Bun's native implementation vs jsdom's Blob), so the object-URL pair
+    // is stubbed here; the pane still has to hand it a real Blob.
+    const createObjectURL = vi.fn((_blob: Blob) => "blob:clipboard-1");
+    const revokeObjectURL = vi.fn();
+    Object.defineProperty(URL, "createObjectURL", { configurable: true, writable: true, value: createObjectURL });
+    Object.defineProperty(URL, "revokeObjectURL", { configurable: true, writable: true, value: revokeObjectURL });
+    act(() => channels[0].onmessage(new Uint8Array([0x08, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])));
+    expect(await screen.findByTestId("rd-clipboard-unread")).toBeInTheDocument();
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+    expect(createObjectURL.mock.calls[0]?.[0]).toBeInstanceOf(Blob);
+    fireEvent.click(screen.getByTestId("rd-clipboard-trigger"));
+    expect(screen.getByTestId("rd-clipboard-remote-image-preview")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("rd-clipboard-copy-remote-image"));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_copy_clipboard_image", {
+      pngBase64: expect.any(String),
+    }));
+    fireEvent.click(screen.getByTestId("rd-clipboard-send-image"));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_send_clipboard_image", {
+      rdSessionId: "rd-1",
+      pngBase64: null,
+    }));
+
+    // 4. File transfer download
+    fireEvent.click(screen.getByTestId("rd-files-trigger"));
+    fireEvent.change(screen.getByTestId("rd-files-download-input"), { target: { value: "~/report.pdf" } });
+    fireEvent.click(screen.getByTestId("rd-files-download-btn"));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_download_file", {
+      rdSessionId: "rd-1",
+      remotePath: "~/report.pdf",
+    }));
+    expect(await screen.findByTestId("rd-files-history")).toHaveTextContent("report.pdf");
+  });
 });

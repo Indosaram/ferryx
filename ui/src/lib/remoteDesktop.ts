@@ -32,6 +32,8 @@ export const RD_FRAME_KIND_CURSOR = 0x06;
  * `parseRdFrameMessage`, and trailing bytes are ignored.
  */
 export const RD_FRAME_KIND_NATIVE_PRESENTED = 0x07;
+/** `0x08` then raw PNG bytes of a received remote clipboard image. */
+export const RD_FRAME_KIND_CLIPBOARD_IMAGE = 0x08;
 /** kind(1) + width(4) + height(4) + frameId(8). */
 export const RD_VIDEO_HEADER_BYTES = 17;
 /** kind(1) + sampleRate(4) + channels(2). */
@@ -167,6 +169,11 @@ export type RdClipboardFrame = {
   text: string;
 };
 
+export type RdClipboardImageFrame = {
+  kind: "clipboardImage";
+  png: Uint8Array;
+};
+
 export type RdFrameMessage =
   | RdVideoFrame
   | RdStatusFrame
@@ -174,7 +181,8 @@ export type RdFrameMessage =
   | RdNativePresentedFrame
   | RdMetaFrame
   | RdAudioFrame
-  | RdClipboardFrame;
+  | RdClipboardFrame
+  | RdClipboardImageFrame;
 
 export type RdPlayoutMode = "immediate" | "latest_wins" | "adaptive";
 export type RdScaleMode = "fit" | "native100" | "scale75" | "scale50";
@@ -235,7 +243,19 @@ export type RdInputEvent =
   | { kind: "relativeMove"; dx: number; dy: number }
   | { kind: "mouseButton"; button: 0 | 1 | 2; down: boolean }
   | { kind: "wheel"; dx: number; dy: number }
-  | { kind: "key"; code: string; down: boolean };
+  | { kind: "key"; code: string; down: boolean }
+  | { kind: "unicodeText"; text: string };
+
+export type RdUploadedFile = {
+  remotePath: string;
+  byteLength: number;
+};
+
+export type RdDownloadedFile = {
+  localPath: string;
+  remotePath: string;
+  byteLength: number;
+};
 
 export type RdHostSession = { sessionId: string; clientName: string };
 export type RdHostPending = { requestId: string; clientName: string };
@@ -387,6 +407,10 @@ export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]):
     const record = parsed as { text?: unknown };
     if (typeof record.text !== "string") throw new Error("remote desktop clipboard frame missing text");
     return { kind: "clipboard", text: record.text };
+  }
+  if (kind === RD_FRAME_KIND_CLIPBOARD_IMAGE) {
+    if (bytes.byteLength <= 1) throw new Error("remote desktop clipboard image frame is empty");
+    return { kind: "clipboardImage", png: bytes.subarray(1) };
   }
   throw new Error(`unknown remote desktop frame kind: ${String(kind)}`);
 }
@@ -549,6 +573,39 @@ export function rdSetStreamOptions(rdSessionId: string, options: RdStreamOptions
 
 export function rdSendClipboard(rdSessionId: string, text: string): Promise<void> {
   return rdInvoke<void>("cmd_rd_send_clipboard", { rdSessionId, text });
+}
+
+export function rdSendClipboardImage(rdSessionId: string, pngBase64?: string | null): Promise<number> {
+  return rdInvoke<number>("cmd_rd_send_clipboard_image", {
+    rdSessionId,
+    pngBase64: pngBase64 ?? null,
+  });
+}
+
+export function rdCopyClipboardImage(pngBase64: string): Promise<void> {
+  return rdInvoke<void>("cmd_rd_copy_clipboard_image", { pngBase64 });
+}
+
+export function rdUploadFile(
+  rdSessionId: string,
+  fileName: string,
+  dataBase64: string,
+): Promise<RdUploadedFile> {
+  return rdInvoke<RdUploadedFile>("cmd_rd_upload_file", {
+    rdSessionId,
+    fileName,
+    dataBase64,
+  });
+}
+
+export function rdDownloadFile(
+  rdSessionId: string,
+  remotePath: string,
+): Promise<RdDownloadedFile> {
+  return rdInvoke<RdDownloadedFile>("cmd_rd_download_file", {
+    rdSessionId,
+    remotePath,
+  });
 }
 
 export function rdSetAudioMuted(rdSessionId: string, muted: boolean): Promise<boolean> {

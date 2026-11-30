@@ -7,10 +7,10 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { ChevronRight, Monitor, ScreenShare } from "lucide-react";
+import { ChevronRight, LayoutGrid, Monitor, Moon, ScreenShare, Server, Terminal, Wifi, WifiOff } from "lucide-react";
 
 import { cn } from "../../lib/cn";
-import { rdErrorMessage } from "../../lib/remoteDesktop";
+import { onRdHostConsent, rdErrorMessage, rdHostState, useRemoteDesktopSupported, type RdHostState } from "../../lib/remoteDesktop";
 import { useSshHosts, type SshHost } from "../../lib/sshHosts";
 import {
   clampSidebarWidth,
@@ -31,6 +31,51 @@ const SESSION_LABEL: Record<RemoteDesktopStatus, string> = {
   connected: "Connected",
   error: "Failed",
 };
+
+/** Human-friendly transport label so raw enum keys like `sshTunnel` never appear in UI copy. */
+export function formatTransportLabel(transport: string | null | undefined): string {
+  if (!transport) return "";
+  switch (transport) {
+    case "tailscale":
+      return "Tailscale";
+    case "relay":
+    case "ws_relay":
+      return "Relay";
+    case "sshTunnel":
+      return "SSH";
+    case "direct":
+    case "lan":
+    case "ws_direct":
+    case "quic_datagram":
+    case "directUdp":
+      return "Direct";
+    default:
+      return "Network";
+  }
+}
+
+/** Concise relative timestamp for offline machine cards. */
+export function formatLastSeen(value: number | string | null | undefined): string {
+  if (value == null) return "Never connected";
+  const ts = typeof value === "number" ? value : Date.parse(value);
+  if (!Number.isFinite(ts) || ts <= 0) return "Never connected";
+  const diffMs = Math.max(0, Date.now() - ts);
+  const mins = Math.floor(diffMs / 60_000);
+  if (mins < 1) return "Just now";
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 14) return `${days}d ago`;
+  return new Date(ts).toLocaleDateString();
+}
+
+function statusDotClass(online: boolean, status: RemoteDesktopStatus): string {
+  if (status === "connected") return "bg-status-success";
+  if (status === "connecting") return "bg-status-warning";
+  if (status === "error") return "bg-destructive";
+  return online ? "bg-status-success" : "bg-status-idle";
+}
 
 export type RemoteDesktopConnectBlock = {
   /** Structured code for the refusal, from the host's own fields - never from error text. */
@@ -113,13 +158,40 @@ export function mergeSshHostsForRemoteDesktop(
 
 export function RemoteDesktopActivitySidebar({ activeHostId, onSelectHost }: RemoteDesktopActivitySidebarProps) {
   const remoteState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
+  const rdState = useSyncExternalStore(remoteDesktopStore.subscribe, remoteDesktopStore.getState, remoteDesktopStore.getState);
   const { hosts: sshHosts } = useSshHosts();
   const hosts = mergeSshHostsForRemoteDesktop(selectHostList(remoteState), sshHosts);
   const [width, setWidth] = useState(() => loadSidebarWidthForMode("remoteDesktop"));
   const [sharingOpen, setSharingOpen] = useState(false);
+  const [localHostState, setLocalHostState] = useState<RdHostState | null>(null);
+  const rdSupported = useRemoteDesktopSupported();
   const widthRef = useRef(width);
   const dragRef = useRef<{ startX: number; startWidth: number } | null>(null);
   widthRef.current = width;
+
+  useEffect(() => {
+    if (!rdSupported) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    const loadState = () => {
+      rdHostState().then((st) => {
+        if (active) setLocalHostState(st);
+      }, () => undefined);
+    };
+    loadState();
+    void onRdHostConsent(() => loadState()).then((dispose) => {
+      if (!active) dispose();
+      else unlisten = dispose;
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [rdSupported]);
+
+  const liveCount = Object.values(rdState.sessions).filter(
+    (s) => s.status === "connected" || s.status === "connecting",
+  ).length;
 
   const endResize = useCallback(() => {
     if (!dragRef.current) return;
@@ -175,64 +247,109 @@ export function RemoteDesktopActivitySidebar({ activeHostId, onSelectHost }: Rem
   return (
     <aside
       data-testid="activity-drawer-remote-desktop"
-      className="relative flex h-full shrink-0 flex-col overflow-hidden border-r border-border bg-worktree-sidebar text-worktree-sidebar-foreground"
+      className="relative flex h-full shrink-0 flex-col overflow-hidden border-r border-border bg-worktree-sidebar text-worktree-sidebar-foreground select-none"
       style={{ width: `${width}px`, minWidth: `${RANGE.min}px`, maxWidth: `${RANGE.max}px` }}
     >
-      <div data-tauri-drag-region className="h-titlebar shrink-0" />
-      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-3 py-2">
-        <header className="border-b border-border pb-2">
-          <h2 className="text-[13px] font-semibold text-foreground">Remote desktop</h2>
-          <p className="text-[11px] text-muted-foreground">
-            {hosts.length === 0
-              ? "No paired machines yet."
-              : `${hosts.length} paired ${hosts.length === 1 ? "machine" : "machines"}`}
-          </p>
-        </header>
-        <Button type="button" variant={activeHostId === null ? "secondary" : "ghost"} size="sm" className="justify-start gap-2" onClick={() => onSelectHost(null)}>
-          <Monitor aria-hidden="true" className="size-4" />
-          Computers
-        </Button>
-        {hosts.length === 0 ? (
-          <p data-testid="rd-no-machines" className="text-[11px] text-muted-foreground">
-            Pair a machine from Settings &gt; Remote to control it here.
-          </p>
-        ) : (
-          <ul aria-label="Paired machines" className="space-y-1.5">
-            {hosts.map((host) => (
-              <PairedMachineRow
-                key={host.hostId}
-                host={host}
-                active={activeHostId === host.hostId}
-                onConnect={connect}
-                onSelect={onSelectHost}
-              />
-            ))}
-          </ul>
-        )}
-        <section className="mt-auto border-t border-border pt-2" data-testid="rd-host-sharing">
-          <button
-            type="button"
-            aria-expanded={sharingOpen}
-            aria-controls="rd-host-sharing-panel"
-            data-testid="rd-host-sharing-toggle"
-            onClick={() => setSharingOpen((open) => !open)}
-            className="flex w-full items-center gap-1 rounded-md px-1 py-1 text-left text-[12px] font-medium text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            <ChevronRight
-              aria-hidden="true"
-              className={cn("size-3 transition-transform", sharingOpen && "rotate-90")}
-            />
-            <ScreenShare aria-hidden="true" className="size-4" />
-            This Computer (Host)
-          </button>
-          {sharingOpen ? (
-            <div id="rd-host-sharing-panel" data-testid="rd-host-sharing-panel" className="px-1 pt-2">
-              <p className="mb-2 text-[12px] text-muted-foreground">Manage screen sharing, input access and connected viewers from Computers.</p>
-              <Button type="button" size="sm" variant="outline" onClick={() => onSelectHost(null)}>View hosting controls</Button>
-            </div>
+      <header
+        data-tauri-drag-region
+        className="flex h-titlebar shrink-0 items-center justify-between gap-2 border-b border-border px-3"
+      >
+        <h2 className="truncate text-[13px] font-semibold text-foreground">Remote Desktop</h2>
+        <span className="shrink-0 rounded-full bg-muted/70 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-muted-foreground">
+          {hosts.length}
+        </span>
+      </header>
+
+      <div className="shrink-0 border-b border-border/60 p-2">
+        <button
+          type="button"
+          onClick={() => onSelectHost(null)}
+          className={cn(
+            "flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-[12px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            activeHostId === null
+              ? "bg-worktree-sidebar-accent text-foreground"
+              : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+          )}
+        >
+          <LayoutGrid aria-hidden="true" className="size-3.5 shrink-0" />
+          <span className="truncate">Computers</span>
+          {liveCount > 0 ? (
+            <span className="ml-auto rounded-full bg-status-success-container px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-status-success-on">
+              {liveCount} live
+            </span>
           ) : null}
-        </section>
+        </button>
       </div>
+
+      <div
+        data-testid="remote-desktop-sidebar-scroll"
+        className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-2 py-2"
+      >
+        {hosts.length === 0 ? (
+          <div data-testid="rd-no-machines" className="space-y-1 rounded-lg border border-dashed border-border px-3 py-5 text-center">
+            <Monitor aria-hidden="true" className="mx-auto size-4 text-muted-foreground" />
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              Pair a machine from Settings &gt; Remote to control it here.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-1">
+            <p className="px-2 py-0.5 text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+              Machines
+            </p>
+            <ul aria-label="Paired machines" className="space-y-0.5">
+              {hosts.map((host) => (
+                <PairedMachineRow
+                  key={host.hostId}
+                  host={host}
+                  active={activeHostId === host.hostId}
+                  onConnect={connect}
+                  onSelect={onSelectHost}
+                />
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+
+      <section className="shrink-0 border-t border-border bg-card/30 px-2 py-2" data-testid="rd-host-sharing">
+        <button
+          type="button"
+          aria-expanded={sharingOpen}
+          aria-controls="rd-host-sharing-panel"
+          data-testid="rd-host-sharing-toggle"
+          onClick={() => setSharingOpen((open) => !open)}
+          className="flex h-8 w-full items-center gap-1.5 rounded-md px-2 text-left text-[12px] font-medium text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          <ChevronRight
+            aria-hidden="true"
+            className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none", sharingOpen && "rotate-90")}
+          />
+          <ScreenShare aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+          <span className="truncate">This Computer (Host)</span>
+          {localHostState ? (
+            <span
+              data-testid="rd-host-sharing-indicator"
+              aria-label={localHostState.running ? "Hosting active" : "Hosting off"}
+              className={cn(
+                "ml-auto size-2 shrink-0 rounded-full",
+                localHostState.running ? "bg-status-success" : "bg-status-idle",
+              )}
+            />
+          ) : null}
+        </button>
+        {sharingOpen ? (
+          <div id="rd-host-sharing-panel" data-testid="rd-host-sharing-panel" className="mt-1.5 space-y-2 rounded-lg bg-background/60 p-2.5">
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              Manage screen sharing, input access and connected viewers from Computers.
+            </p>
+            <Button type="button" size="sm" variant="outline" className="h-7 w-full text-[11px]" onClick={() => onSelectHost(null)}>
+              View hosting controls
+            </Button>
+          </div>
+        ) : null}
+      </section>
+
       <div
         role="separator"
         aria-label="Resize remote desktop machines"
@@ -245,7 +362,7 @@ export function RemoteDesktopActivitySidebar({ activeHostId, onSelectHost }: Rem
         onLostPointerCapture={endResize}
         onKeyDown={resizeWithKeyboard}
         data-testid="rd-drawer-resize"
-        className="no-drag absolute inset-y-0 right-0 z-30 w-1.5 cursor-col-resize touch-none"
+        className="no-drag absolute inset-y-0 right-0 z-30 w-1.5 cursor-col-resize touch-none focus-visible:bg-ring/50 focus-visible:outline-none"
       />
     </aside>
   );
@@ -267,114 +384,330 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, li
   const granted = host.authStatus === "paired" && host.grantScope === "machine";
   const status: RemoteDesktopStatus = session?.status ?? "idle";
   const live = status === "connected" || status === "connecting";
+  const isSsh = host.transport === "sshTunnel";
+  const transportLabel = formatTransportLabel(host.transport);
+  const dotClass = statusDotClass(host.online, status);
 
+  // Compact Ferryx-native sidebar row
+  if (!library) {
+    return (
+      <li
+        role="listitem"
+        data-testid={`rd-host-${id}`}
+        data-active={active ? "true" : "false"}
+        data-session={status}
+        className={cn(
+          "flex min-w-0 flex-col gap-1 rounded-lg px-2 py-1.5 transition-colors",
+          active
+            ? "bg-worktree-sidebar-accent text-foreground"
+            : "hover:bg-surface-hover/80",
+        )}
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={() => (live ? onSelect(host.hostId) : onConnect(host))}
+            disabled={!live && block !== null}
+            aria-pressed={active}
+            aria-label={`Show ${name}`}
+            data-testid={`rd-host-select-${id}`}
+            className="flex min-w-0 flex-1 items-center gap-2 rounded text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default"
+          >
+            <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", dotClass)} />
+            <span className="min-w-0 flex-1">
+              <span className="flex items-center gap-1.5">
+                <span className="truncate text-[12.5px] font-medium text-foreground">{name}</span>
+                {live ? (
+                  <span
+                    data-testid={`rd-host-badge-${id}`}
+                    className={cn(
+                      "shrink-0 rounded-full px-1.5 py-px text-[11px] font-medium",
+                      status === "connected"
+                        ? "bg-status-success-container text-status-success-on"
+                        : "bg-status-warning-container text-status-warning-on",
+                    )}
+                  >
+                    {SESSION_LABEL[status]}
+                  </span>
+                ) : isSsh ? (
+                  <span className="shrink-0 rounded bg-muted px-1 py-px text-[11px] font-medium text-muted-foreground">
+                    SSH
+                  </span>
+                ) : null}
+              </span>
+              <span
+                className={cn(
+                  "mt-0.5 flex flex-wrap items-center gap-x-1 text-[11px]",
+                  active ? "text-foreground/85" : "text-muted-foreground",
+                )}
+              >
+                <span data-testid={`rd-host-status-${id}`} data-online={host.online ? "true" : "false"}>
+                  {host.online ? "Online" : "Offline"}
+                </span>
+                <span
+                  data-testid={`rd-host-grant-${id}`}
+                  data-granted={granted ? "true" : "false"}
+                  className={granted ? undefined : "text-status-warning"}
+                >
+                  {granted ? (transportLabel ? `· ${transportLabel}` : "") : "· No access"}
+                </span>
+                {host.online && host.latencyMs != null ? (
+                  <span className="tabular-nums">· {Math.round(host.latencyMs)} ms</span>
+                ) : null}
+              </span>
+            </span>
+          </button>
+
+          <div className="flex shrink-0 items-center gap-1">
+            {live ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className={cn(
+                  "h-6 px-2 text-[11px] hover:bg-destructive/10 hover:text-destructive",
+                  active ? "text-foreground/85" : "text-muted-foreground",
+                )}
+                aria-label={`${status === "connecting" ? "Cancel connection to" : "Disconnect"} ${name}`}
+                data-testid={`rd-disconnect-${id}`}
+                onClick={() => void remoteDesktopStore.disconnect(host.hostId)}
+              >
+                {status === "connecting" ? "Cancel" : "End"}
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                size="sm"
+                variant={block ? "ghost" : "outline"}
+                className="h-6 px-2 text-[11px]"
+                aria-label={`${status === "error" ? "Reconnect" : "Connect"} ${name}`}
+                data-testid={`rd-connect-${id}`}
+                disabled={block !== null}
+                aria-describedby={block ? reasonId : undefined}
+                onClick={() => onConnect(host)}
+              >
+                {status === "error" ? "Reconnect" : "Connect"}
+              </Button>
+            )}
+          </div>
+        </div>
+
+        {session?.error ? (
+          <p
+            role="alert"
+            data-testid={`rd-session-error-${id}`}
+            data-error-code={session.error.code}
+            className={cn(
+              "break-words text-[12px] leading-snug text-destructive",
+              active ? "mt-1 rounded-md bg-background/85 px-2 py-1" : "pl-4",
+            )}
+          >
+            {rdErrorMessage(session.error)}
+          </p>
+        ) : null}
+
+        {block && !live ? (
+          <p
+            id={reasonId}
+            data-testid={`rd-connect-reason-${id}`}
+            data-reason-code={block.code}
+            className="pl-4 text-[12px] leading-snug text-muted-foreground"
+          >
+            {block.reason}
+          </p>
+        ) : null}
+      </li>
+    );
+  }
+
+  // Elevated Computers library card (aligned with DESIGN.md §15 Machine Cards)
   return (
     <li
       role="listitem"
-      data-testid={`${library ? "rd-library-host" : "rd-host"}-${id}`}
+      data-testid={`rd-library-host-${id}`}
       data-active={active ? "true" : "false"}
       data-session={status}
       className={cn(
-        "flex min-w-0 flex-col gap-2 rounded-xl border p-3",
-        library && "bg-card p-4",
-        active ? "border-primary/60 bg-accent/40" : "border-border bg-card/40",
+        "flex min-w-0 flex-col justify-between gap-3 rounded-xl border border-border bg-panel p-4 shadow-elevation-1 transition-colors",
+        active ? "border-foreground/30" : "hover:border-border/80",
       )}
     >
-      <div className="flex min-w-0 items-center gap-2">
-        <Monitor aria-hidden="true" className="size-5 shrink-0 text-muted-foreground" />
-        <button
-          type="button"
-          onClick={() => onSelect(host.hostId)}
-          disabled={!live}
-          aria-pressed={active}
-          aria-label={`Show ${name}`}
-          data-testid={`rd-host-select-${id}`}
-          className="min-w-0 flex-1 truncate rounded text-left text-[13px] font-medium text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default"
-        >
-          {name}
-        </button>
-        {live ? (
+      <div className="flex min-w-0 items-start gap-3">
+        <span className="relative flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/60 bg-background/70 text-foreground">
+          {isSsh ? (
+            <Terminal aria-hidden="true" className="size-4 text-muted-foreground" />
+          ) : host.online ? (
+            <Monitor aria-hidden="true" className="size-4 text-foreground" />
+          ) : (
+            <Server aria-hidden="true" className="size-4 text-muted-foreground" />
+          )}
           <span
-            data-testid={`rd-host-badge-${id}`}
-            className="shrink-0 rounded border border-border/70 bg-muted/50 px-1.5 text-[10px] font-medium text-foreground"
-          >
-            {SESSION_LABEL[status]}
-          </span>
-        ) : null}
+            aria-hidden="true"
+            className={cn(
+              "absolute -bottom-0.5 -right-0.5 size-2.5 rounded-full border-2 border-panel",
+              dotClass,
+            )}
+          />
+        </span>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => (live ? onSelect(host.hostId) : onConnect(host))}
+              disabled={!live && block !== null}
+              aria-pressed={active}
+              aria-label={`Show ${name}`}
+              data-testid={`rd-host-select-${id}`}
+              className="inline-flex min-h-6 min-w-0 flex-1 items-center truncate rounded py-0.5 text-left text-[14px] font-semibold leading-tight text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default"
+            >
+              {name}
+            </button>
+            {live ? (
+              <span
+                data-testid={`rd-host-badge-${id}`}
+                className={cn(
+                  "shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium",
+                  status === "connected"
+                    ? "border-status-success-border/40 bg-status-success-container text-status-success-on"
+                    : "border-status-warning-border/40 bg-status-warning-container text-status-warning-on",
+                )}
+              >
+                {SESSION_LABEL[status]}
+              </span>
+            ) : null}
+          </div>
+          <p className="mt-1 truncate select-text font-mono text-[12px] text-muted-foreground" title={host.address}>
+            {host.address}
+          </p>
+        </div>
       </div>
-      <p className="truncate select-text font-mono text-[11px] text-muted-foreground" title={host.address}>{host.address}</p>
-      <p className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+
+      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
         <span
-          aria-hidden="true"
-          className={cn("size-1.5 shrink-0 rounded-full", host.online ? "bg-status-success" : "bg-muted-foreground/50")}
-        />
-        <span data-testid={`rd-host-status-${id}`} data-online={host.online ? "true" : "false"}>
+          data-testid={`rd-host-status-${id}`}
+          data-online={host.online ? "true" : "false"}
+          className={cn(
+            "inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium",
+            host.online ? "bg-background/70 text-foreground" : "bg-background/50 text-muted-foreground",
+          )}
+        >
+          {host.online ? (
+            <Wifi aria-hidden="true" className="size-3 text-status-success" />
+          ) : (
+            <WifiOff aria-hidden="true" className="size-3 text-status-idle" />
+          )}
           {host.online ? "Online" : "Offline"}
         </span>
-        <span aria-hidden="true">-</span>
-        <span data-testid={`rd-host-grant-${id}`} data-granted={granted ? "true" : "false"}>
-          {granted ? "Remote desktop granted" : "Remote desktop not granted"}
+
+        {transportLabel ? (
+          <span className="rounded-md bg-background/60 px-1.5 py-0.5 text-muted-foreground">
+            {transportLabel}
+          </span>
+        ) : null}
+
+        {host.online && host.latencyMs != null ? (
+          <span className="rounded-md bg-background/60 px-1.5 py-0.5 font-mono tabular-nums text-muted-foreground">
+            {`${Math.round(host.latencyMs)} ms`}
+          </span>
+        ) : null}
+
+        <span
+          data-testid={`rd-host-grant-${id}`}
+          data-granted={granted ? "true" : "false"}
+          className={cn(
+            "rounded-md px-1.5 py-0.5",
+            granted ? "sr-only" : "bg-status-warning-container text-status-warning-on font-medium",
+          )}
+        >
+          {granted ? "Access granted" : "No RD access"}
         </span>
-      </p>
-      {host.online && host.latencyMs != null ? (
-        <p className="text-[11px] text-muted-foreground">{Math.round(host.latencyMs)} ms · {host.transport}</p>
-      ) : null}
-      {!host.online ? (
-        <p className="text-[11px] text-muted-foreground">Last seen: {host.lastSeenAt ? new Date(host.lastSeenAt).toLocaleString() : "Not observed on this client"}</p>
-      ) : null}
+      </div>
+
       {session?.error ? (
         <p
           role="alert"
           data-testid={`rd-session-error-${id}`}
           data-error-code={session.error.code}
-          className="break-words text-[11px] text-destructive"
+          className="break-words rounded-md bg-destructive/10 px-2.5 py-1.5 text-[12px] text-destructive"
         >
           {rdErrorMessage(session.error)}
         </p>
       ) : null}
+
       {block && !live ? (
-        <p id={reasonId} data-testid={`rd-connect-reason-${id}`} data-reason-code={block.code} className="text-[11px] text-muted-foreground">
+        <p
+          id={reasonId}
+          data-testid={`rd-connect-reason-${id}`}
+          data-reason-code={block.code}
+          className="text-[12px] leading-snug text-muted-foreground"
+        >
           {block.reason}
         </p>
       ) : null}
-      <div className="mt-auto flex gap-1.5 border-t border-border pt-2">
-        {live ? (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            aria-label={`${status === "connecting" ? "Cancel connection to" : "Disconnect"} ${name}`}
-            data-testid={`rd-disconnect-${id}`}
-            onClick={() => void remoteDesktopStore.disconnect(host.hostId)}
-          >
-            {status === "connecting" ? "Cancel" : "Disconnect"}
-          </Button>
-        ) : (
-          <Button
-            type="button"
-            size="sm"
-            variant={block ? "outline" : "default"}
-            aria-label={`${status === "error" ? "Reconnect" : "Connect"} ${name}`}
-            data-testid={`rd-connect-${id}`}
-            disabled={block !== null}
-            aria-describedby={block ? reasonId : undefined}
-            onClick={() => onConnect(host)}
-          >
-            {status === "error" ? "Reconnect" : "Connect"}
-          </Button>
-        )}
-        {!host.online && !live && onWake ? (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            aria-label={`Wake ${name}`}
-            data-testid={`rd-wake-${id}`}
-            onClick={() => onWake(host)}
-          >
-            Wake
-          </Button>
-        ) : null}
+
+      <div className="mt-auto flex items-center justify-between gap-2 border-t border-border/50 pt-2.5">
+        <span className="truncate text-[11px] text-muted-foreground">
+          {host.online
+            ? (live ? "Session active" : "Ready")
+            : `Last seen: ${formatLastSeen(host.lastSeenAt)}`}
+        </span>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {live ? (
+            <>
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                className="h-7 px-2.5 text-[11px]"
+                onClick={() => onSelect(host.hostId)}
+              >
+                Open
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-[11px] text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                aria-label={`${status === "connecting" ? "Cancel connection to" : "Disconnect"} ${name}`}
+                data-testid={`rd-disconnect-${id}`}
+                onClick={() => void remoteDesktopStore.disconnect(host.hostId)}
+              >
+                {status === "connecting" ? "Cancel" : "Disconnect"}
+              </Button>
+            </>
+          ) : (
+            <>
+              {!host.online && onWake ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 gap-1 px-2.5 text-[11px]"
+                  aria-label={`Wake ${name}`}
+                  data-testid={`rd-wake-${id}`}
+                  onClick={() => onWake(host)}
+                >
+                  <Moon aria-hidden="true" className="size-3" />
+                  Wake
+                </Button>
+              ) : null}
+              <Button
+                type="button"
+                size="sm"
+                variant={block ? "outline" : "default"}
+                className="h-7 px-3 text-[11px]"
+                aria-label={`${status === "error" ? "Reconnect" : "Connect"} ${name}`}
+                data-testid={`rd-connect-${id}`}
+                disabled={block !== null}
+                aria-describedby={block ? reasonId : undefined}
+                onClick={() => onConnect(host)}
+              >
+                {status === "error" ? "Reconnect" : "Connect"}
+              </Button>
+            </>
+          )}
+        </div>
       </div>
     </li>
   );

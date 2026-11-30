@@ -15,7 +15,12 @@ const TRANSPORT_LABELS: Record<string, string> = {
   quic_datagram: "QUIC datagram",
   ws_direct: "Direct WS",
   ws_relay: "Relay WS",
+  directUdp: "Direct UDP",
 };
+
+function formatTransportMode(mode: string): string {
+  return TRANSPORT_LABELS[mode] ?? "Network";
+}
 
 /** A reading only counts while it belongs to the session currently on screen. */
 type OverlayReading =
@@ -136,43 +141,50 @@ export function RemoteDesktopStatsOverlay({ rdSessionId, open, visible, classNam
       data-testid="remote-desktop-stats-overlay"
       data-native-terminal-yield="off"
       className={cn(
-        "pointer-events-none absolute right-2 top-2 z-20 select-none rounded-md border border-border bg-background/85 px-2.5 py-2 font-mono text-[10px] leading-tight text-foreground shadow-elevation-2 backdrop-blur-sm",
+        "pointer-events-none absolute bottom-3 right-3 z-20 min-w-[232px] select-none rounded-lg border border-border bg-background/85 px-3 py-2.5 font-mono text-[10px] leading-snug text-foreground shadow-elevation-3 backdrop-blur-sm",
         className,
       )}
     >
       {stats ? (
         <>
-          <div className={cn("text-[11px] font-semibold tabular-nums", fpsTone(stats))}>
-            {`${stats.presentFps.toFixed(1)} / ${stats.targetFps} Hz`}
+          <div className="flex items-center justify-between gap-3">
+            <span className={cn("text-[12px] font-semibold tabular-nums", fpsTone(stats))}>
+              {`${stats.presentFps.toFixed(1)} / ${stats.targetFps} Hz`}
+            </span>
+            <span className="rounded bg-muted/60 px-1.5 py-0.5 text-[9.5px] text-muted-foreground">
+              {formatTransportMode(stats.transportMode)}
+            </span>
           </div>
-          <div className="mt-0.5 text-muted-foreground">
+          <div className="mt-1 text-[10px] text-muted-foreground">
             {`${stats.presentBackend} · ${stats.hwAccel} · ${stats.codec}`}
           </div>
 
-          <div className="mt-1 flex flex-col gap-0.5">
-            <Metric label="Transport">{TRANSPORT_LABELS[stats.transportMode] ?? stats.transportMode}</Metric>
+          <div className="mt-2 flex flex-col gap-1 border-t border-border/60 pt-2">
+            <Metric label="Transport">{formatTransportMode(stats.transportMode)}</Metric>
             <Metric label="Resolution">
               {`${stats.frameWidth}×${stats.frameHeight} (${formatScale(stats.scalePermille)})`}
             </Metric>
             <Metric label="Bitrate">{`${formatBitrate(stats)} · ${formatLoss(stats.packetLossRatio)}`}</Metric>
           </div>
 
-          <div className="my-1 border-t border-border/60" />
-
-          <div className="text-muted-foreground">p50 / p95 / p99 ms</div>
-          <div className="mt-0.5 flex flex-col gap-0.5">
-            <Metric label="Decode">{formatLatency(stats.decodeUs)}</Metric>
-            <Metric label="Present">{formatLatency(stats.presentUs)}</Metric>
-            <Metric label="Network">{formatLatency(stats.networkUs)}</Metric>
-            <Metric label="Capture→Present">{formatLatency(stats.captureToPresentUs)}</Metric>
+          <div className="mt-2 border-t border-border/60 pt-2">
+            <div className="mb-1 text-[9.5px] uppercase tracking-wider text-muted-foreground">
+              p50 / p95 / p99 ms
+            </div>
+            <div className="flex flex-col gap-0.5">
+              <Metric label="Decode">{formatLatency(stats.decodeUs)}</Metric>
+              <Metric label="Present">{formatLatency(stats.presentUs)}</Metric>
+              <Metric label="Network">{formatLatency(stats.networkUs)}</Metric>
+              <Metric label="Capture→Present">{formatLatency(stats.captureToPresentUs)}</Metric>
+            </div>
           </div>
 
-          <div className="my-1 border-t border-border/60" />
-
-          <Metric label="Dropped frames">{stats.droppedFrames}</Metric>
-          <Metric label="Audio">
-            {`${stats.audioActive ? "On" : "Off"} · ${stats.audioUnderruns} underruns · ${stats.audioDrops} drops`}
-          </Metric>
+          <div className="mt-2 flex flex-col gap-0.5 border-t border-border/60 pt-2">
+            <Metric label="Dropped frames">{stats.droppedFrames}</Metric>
+            <Metric label="Audio">
+              {`${stats.audioActive ? "On" : "Off"} · ${stats.audioUnderruns} underruns · ${stats.audioDrops} drops`}
+            </Metric>
+          </div>
         </>
       ) : (
         <span className="text-muted-foreground">

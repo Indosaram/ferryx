@@ -3,6 +3,7 @@ import React, { useState } from "react";
 import ReactDOM from "react-dom/client";
 
 import "../index.css";
+import "../settings-runtime.css";
 import { applyAppearanceSettings, loadAppearanceSettings } from "../lib/appearanceSettings";
 import { APPEARANCE_SETTINGS_STORAGE_KEY } from "../lib/storageKeys";
 import { GlobalRemoteDesktopCanvas } from "../components/remoteDesktop/GlobalRemoteDesktopCanvas";
@@ -12,6 +13,7 @@ import { remoteHostStore } from "../state/remoteHostStore";
 
 const params = new URLSearchParams(window.location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
+const stateParam = params.get("state");
 document.documentElement.dataset.theme = theme;
 window.localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, JSON.stringify({ theme }));
 applyAppearanceSettings(loadAppearanceSettings());
@@ -31,7 +33,11 @@ mockIPC((command) => {
       error: null,
     };
   }
-  if (command === "cmd_remote_devices") return [];
+  if (command === "cmd_remote_devices") {
+    return [
+      { id: "dev-1", name: "MacBook Pro (Work)" },
+    ];
+  }
   if (command === "cmd_ssh_list_hosts") {
     return [
       {
@@ -44,8 +50,42 @@ mockIPC((command) => {
       },
     ];
   }
-  if (command === "cmd_rd_list_audio_devices") return [];
-  if (command === "cmd_rd_connect") return { rdSessionId: "rd-qa-1", supportsStreamOptions: true };
+  if (command === "cmd_rd_list_audio_devices") {
+    return [
+      { name: "MacBook Pro Speakers", isDefault: true },
+      { name: "Studio Display Audio", isDefault: false },
+    ];
+  }
+  if (command === "cmd_rd_stats") {
+    return {
+      rdSessionId: "rd-qa-1",
+      presentBackend: "wgpu",
+      hwAccel: "VideoToolbox",
+      codec: "H.264",
+      transportMode: "quic_datagram",
+      frameWidth: 2560,
+      frameHeight: 1440,
+      scalePermille: 1000,
+      targetFps: 60,
+      presentFps: 59.8,
+      bitrateBps: 18_400_000,
+      packetLossRatio: 0,
+      droppedFrames: 0,
+      audioActive: true,
+      audioUnderruns: 0,
+      audioDrops: 0,
+      decodeUs: { p50: 1400, p95: 2100, p99: 2900 },
+      presentUs: { p50: 400, p95: 700, p99: 1100 },
+      networkUs: { p50: 4200, p95: 5800, p99: 7100 },
+      captureToPresentUs: { p50: 9800, p95: 12400, p99: 14900 },
+    };
+  }
+  if (command === "cmd_rd_connect") {
+    if (stateParam === "error") {
+      return Promise.reject({ code: "RD_HOST_OFFLINE", message: "The remote machine is offline or unreachable." });
+    }
+    return { rdSessionId: "rd-qa-1", supportsStreamOptions: true };
+  }
   return null;
 });
 
@@ -87,21 +127,24 @@ remoteHostStore.setHosts([
     online: false,
     grantScope: "machine",
     generation: "1",
+    lastSeenAt: Date.now() - 2 * 60 * 60 * 1000,
   },
 ]);
 
-if (params.get("state") === "session") {
+if (stateParam === "session" || stateParam === "connecting" || stateParam === "error") {
   void remoteDesktopStore.connect("studio-mac", "Studio Mac");
 }
 
 function Harness() {
   const [activeHostId, setActiveHostId] = useState<string | null>(
-    params.get("state") === "session" ? "studio-mac" : null,
+    stateParam === "session" || stateParam === "connecting" || stateParam === "error" ? "studio-mac" : null,
   );
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
-      <div className="w-12 shrink-0 border-r border-border bg-sidebar" data-testid="harness-activity-rail" />
-      <RemoteDesktopActivitySidebar activeHostId={activeHostId} onSelectHost={(id) => setActiveHostId(id ?? null)} />
+      <div className="hidden w-12 shrink-0 border-r border-border bg-sidebar md:block" data-testid="harness-activity-rail" />
+      <div className="hidden h-full md:flex">
+        <RemoteDesktopActivitySidebar activeHostId={activeHostId} onSelectHost={(id) => setActiveHostId(id ?? null)} />
+      </div>
       <GlobalRemoteDesktopCanvas
         active
         activeHostId={activeHostId}

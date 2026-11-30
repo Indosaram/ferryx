@@ -35,6 +35,8 @@ pub mod wire {
     /// `0x07` then `u32 width, u32 height` (little endian): the native surface presented a
     /// frame of a new size, so the renderer drops its canvas and maps input to that size.
     pub const FRAME_KIND_NATIVE_PRESENTED: u8 = 0x07;
+    /// `0x08` then raw PNG bytes of a remote clipboard image.
+    pub const FRAME_KIND_CLIPBOARD_IMAGE: u8 = 0x08;
     /// Stream bridge channels (byte 0) and the TCP chunk cap of the gateway contract.
     pub const BRIDGE_TCP: u8 = 0x01;
     pub const BRIDGE_UDP: u8 = 0x02;
@@ -205,6 +207,14 @@ pub mod wire {
         message
     }
 
+    /// `0x08` then raw PNG bytes of a received remote clipboard image.
+    pub fn encode_clipboard_image_message(png: &[u8]) -> Vec<u8> {
+        let mut message = Vec::with_capacity(1 + png.len());
+        message.push(FRAME_KIND_CLIPBOARD_IMAGE);
+        message.extend_from_slice(png);
+        message
+    }
+
     pub fn encode_bridge_frame(channel: u8, payload: &[u8]) -> Vec<u8> {
         let mut frame = Vec::with_capacity(payload.len() + 1);
         frame.push(channel);
@@ -231,7 +241,12 @@ pub mod wire {
         Key { code: String, down: bool },
         /// Pointer-locked motion: raw pixel deltas, no absolute position.
         RelativeMove { dx: f64, dy: f64 },
+        /// Committed IME / Unicode text expanded into `UnicodeChar` UTF-16 code units.
+        UnicodeText { text: String },
     }
+
+    /// Maximum UTF-16 code units expanded from one `UnicodeText` event.
+    pub const MAX_UNICODE_TEXT_UNITS: usize = 64;
 
     /// DOM `KeyboardEvent.code` to the macOS virtual key code the protocol carries.
     pub fn dom_code_to_key(code: &str) -> Option<u16> {
@@ -495,6 +510,23 @@ pub mod wire {
                     };
                     Some(self.event(event_type, key, 0.0, 0.0))
                 }
+                RdInputEvent::UnicodeText { text } => text
+                    .encode_utf16()
+                    .next()
+                    .map(|unit| InputEvent::unicode_char(unit, self.x, self.y)),
+            }
+        }
+
+        /// Maps one renderer event into zero or more protocol events. `UnicodeText` expands to
+        /// one `UnicodeChar` event per UTF-16 code unit (capped at [`MAX_UNICODE_TEXT_UNITS`]).
+        pub fn map_events(&mut self, input: &RdInputEvent) -> Vec<InputEvent> {
+            match input {
+                RdInputEvent::UnicodeText { text } => text
+                    .encode_utf16()
+                    .take(MAX_UNICODE_TEXT_UNITS)
+                    .map(|unit| InputEvent::unicode_char(unit, self.x, self.y))
+                    .collect(),
+                other => self.map(other).into_iter().collect(),
             }
         }
     }
@@ -502,6 +534,44 @@ pub mod wire {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn unicode_text_expands_hangul_and_surrogate_pairs_and_respects_cap() {
+            let mut mapper = InputMapper::default();
+            let _ = mapper.map(&RdInputEvent::MouseMove { x: 0.25, y: 0.75 });
+            let hangul = mapper.map_events(&RdInputEvent::UnicodeText {
+                text: "한글".to_owned(),
+            });
+            assert_eq!(hangul.len(), 2);
+            assert_eq!(hangul[0].event_type, InputEventType::UnicodeChar);
+            assert_eq!(hangul[0].key_code, '한' as u16);
+            assert_eq!(hangul[1].key_code, '글' as u16);
+            assert!((hangul[0].x - 0.25).abs() < 1e-6);
+            assert!((hangul[0].y - 0.25).abs() < 1e-6);
+
+            let emoji = mapper.map_events(&RdInputEvent::UnicodeText {
+                text: "🚀".to_owned(),
+            });
+            assert_eq!(emoji.len(), 2);
+            assert_eq!(emoji[0].event_type, InputEventType::UnicodeChar);
+            assert_eq!(emoji[1].event_type, InputEventType::UnicodeChar);
+
+            let huge = "a".repeat(MAX_UNICODE_TEXT_UNITS + 20);
+            assert_eq!(
+                mapper
+                    .map_events(&RdInputEvent::UnicodeText { text: huge })
+                    .len(),
+                MAX_UNICODE_TEXT_UNITS
+            );
+        }
+
+        #[test]
+        fn clipboard_image_message_prefixes_kind_byte_before_png() {
+            let png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2];
+            let encoded = encode_clipboard_image_message(&png);
+            assert_eq!(encoded[0], FRAME_KIND_CLIPBOARD_IMAGE);
+            assert_eq!(&encoded[1..], &png);
+        }
 
         #[test]
         fn video_message_is_little_endian_header_then_jpeg() {
@@ -1650,6 +1720,19 @@ pub mod viewer {
                     Err(error) => ended = Some(format!("Remote desktop connection lost: {error}")),
                 }
             }
+            if let Ok(Some(png)) = session.take_clipboard_image() {
+                if session.clipboard_allowed().unwrap_or(false) {
+                    if let Err(err) = crate::clipboard_image::write_clipboard_image_png(&png) {
+                        tracing::debug!(%err, "remote desktop local clipboard image write skipped");
+                    }
+                    if frames
+                        .send(Response::new(wire::encode_clipboard_image_message(&png)))
+                        .is_err()
+                    {
+                        ended = Some("The viewer closed".to_owned());
+                    }
+                }
+            }
             let now_reconnecting = matches!(
                 session.session_info().map(|info| info.reconnect),
                 Ok(ReconnectState::Reconnecting { .. })
@@ -2217,6 +2300,7 @@ pub mod commands {
     use crate::paired_host::client::MachineClient;
     use crate::paired_host::inventory::{AuthStatus, GrantScope};
     use crate::paired_host::service::PairedHostService;
+    use crate::scoped_contracts::Epoch;
 
     const PAIRING_FILE: &str = "remote-desktop-pairings.json";
     const MAX_EVENTS_PER_CALL: usize = 512;
@@ -2297,8 +2381,30 @@ pub mod commands {
             .ok_or_else(|| rd_error(RD_NOT_FOUND, "That remote desktop session has ended"))
     }
 
+    #[derive(Debug, Clone)]
+    enum RdTransferTarget {
+        Paired { host_id: String, generation: Epoch },
+        Ssh(crate::ssh::SshHost),
+    }
+
+    #[derive(Debug, Clone, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct RdUploadedFile {
+        pub remote_path: String,
+        pub byte_length: usize,
+    }
+
+    #[derive(Debug, Clone, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct RdDownloadedFile {
+        pub local_path: String,
+        pub remote_path: String,
+        pub byte_length: usize,
+    }
+
     struct RdSession {
         session: ClientSession,
+        target: RdTransferTarget,
         mapper: Mutex<InputMapper>,
         runtime: Arc<ViewerRuntime>,
         stop: Arc<AtomicBool>,
@@ -2596,8 +2702,20 @@ pub mod commands {
         }
         spawn_refresh_watcher(window.label().to_owned(), shared.clone(), bridge_stop.subscribe());
         let runtime = Arc::new(ViewerRuntime::new(initial_route, frames, shared.clone()));
+        let transfer_target = match &bridge_kind {
+            transport::BridgeKind::Paired {
+                host_id,
+                generation,
+                ..
+            } => RdTransferTarget::Paired {
+                host_id: host_id.clone(),
+                generation: *generation,
+            },
+            transport::BridgeKind::Ssh { host, .. } => RdTransferTarget::Ssh(host.clone()),
+        };
         let entry = Arc::new(RdSession {
             session: session.clone(),
+            target: transfer_target,
             mapper: Mutex::new(InputMapper::default()),
             runtime: Arc::clone(&runtime),
             stop: Arc::clone(&stop),
@@ -2698,7 +2816,7 @@ pub mod commands {
             events
                 .iter()
                 .take(MAX_EVENTS_PER_CALL)
-                .filter_map(|event| mapper.map(event))
+                .flat_map(|event| mapper.map_events(event))
                 .collect()
         };
         if mapped.is_empty() {
@@ -3169,6 +3287,262 @@ pub mod commands {
         .await
     }
 
+    /// Sanitizes an uploaded filename into a single ASCII-safe basename so POSIX and Windows
+    /// remote paste upload paths reject traversal and shell metacharacters.
+    fn sanitize_rd_file_name(raw: &str) -> String {
+        let base = raw
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches('.');
+        let mut cleaned: String = base
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        while cleaned.contains("..") {
+            cleaned = cleaned.replace("..", ".");
+        }
+        cleaned = cleaned.trim_matches('.').to_owned();
+        if cleaned.is_empty() {
+            return format!("upload-{}.bin", &uuid::Uuid::new_v4().to_string()[..8]);
+        }
+        if cleaned.len() > 110 {
+            cleaned.truncate(110);
+        }
+        cleaned
+    }
+
+    fn unique_rd_download_path(dir: &std::path::Path, remote_path: &str) -> PathBuf {
+        let raw_name = remote_path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("remote-file")
+            .trim();
+        let safe_name: String = raw_name
+            .chars()
+            .map(|c| {
+                if c == '/' || c == '\\' || c == '\0' || c.is_control() {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let safe_name = safe_name.trim_start_matches('.');
+        let safe_name = if safe_name.is_empty() {
+            "remote-file"
+        } else {
+            safe_name
+        };
+        let initial = dir.join(safe_name);
+        if !initial.exists() {
+            return initial;
+        }
+        let stem = std::path::Path::new(safe_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("remote-file");
+        let ext = std::path::Path::new(safe_name)
+            .extension()
+            .and_then(|e| e.to_str());
+        for idx in 1..=999 {
+            let candidate = match ext {
+                Some(e) => dir.join(format!("{stem}-{idx}.{e}")),
+                None => dir.join(format!("{stem}-{idx}")),
+            };
+            if !candidate.exists() {
+                return candidate;
+            }
+        }
+        dir.join(format!("{stem}-{}", &uuid::Uuid::new_v4().to_string()[..8]))
+    }
+
+    #[tauri::command]
+    pub async fn cmd_rd_send_clipboard_image<R: tauri::Runtime>(
+        app: tauri::AppHandle<R>,
+        rd_session_id: String,
+        png_base64: Option<String>,
+    ) -> Result<usize, IpcError> {
+        use base64::Engine as _;
+
+        let entry = session_or_not_found(&rd_session_id)?;
+        let raw_bytes = match png_base64 {
+            Some(b64) if !b64.trim().is_empty() => base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .map_err(|_| rd_error(RD_INVALID_OPTIONS, "Clipboard image payload is not valid base64"))?,
+            _ => match crate::clipboard_image::read_clipboard_image_for_app(&app).await? {
+                Some(image) => image.bytes,
+                None => {
+                    return Err(rd_error(
+                        RD_INVALID_OPTIONS,
+                        "No image found in the local clipboard",
+                    ))
+                }
+            },
+        };
+        let png = crate::ipc::run_blocking(move || {
+            crate::clipboard_image::ensure_png_bytes(&raw_bytes)
+                .map_err(|msg| rd_error(RD_INVALID_OPTIONS, msg))
+        })
+        .await?;
+        let byte_length = png.len();
+        if byte_length > ferryx_rd_proto::MAX_CLIPBOARD_IMAGE_BYTES as usize {
+            return Err(rd_error(
+                RD_INVALID_OPTIONS,
+                "The clipboard image exceeds the 8 MiB remote desktop limit",
+            ));
+        }
+        crate::ipc::run_blocking(move || {
+            entry.session.send_clipboard_image(&png).map_err(|error| match error {
+                ferryx_rd_app::SessionError::Unsupported => rd_error(
+                    RD_UNSUPPORTED,
+                    "The remote host does not support clipboard images",
+                ),
+                ferryx_rd_app::SessionError::PermissionDenied => rd_error(
+                    transport::RD_PERMISSION_REQUIRED,
+                    "The host does not allow clipboard sharing",
+                ),
+                ferryx_rd_app::SessionError::InvalidClipboardImage => rd_error(
+                    RD_INVALID_OPTIONS,
+                    "The clipboard image is invalid or exceeds the 8 MiB limit",
+                ),
+                other => rd_error(RD_CONNECT_FAILED, other.to_string()),
+            })
+        })
+        .await?;
+        Ok(byte_length)
+    }
+
+    #[tauri::command]
+    pub async fn cmd_rd_copy_clipboard_image<R: tauri::Runtime>(
+        app: tauri::AppHandle<R>,
+        png_base64: String,
+    ) -> Result<(), IpcError> {
+        use base64::Engine as _;
+
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(png_base64.trim())
+            .map_err(|_| rd_error(RD_INVALID_OPTIONS, "Clipboard image payload is not valid base64"))?;
+        let png = crate::ipc::run_blocking(move || {
+            crate::clipboard_image::ensure_png_bytes(&bytes)
+                .map_err(|msg| rd_error(RD_INVALID_OPTIONS, msg))
+        })
+        .await?;
+        crate::clipboard_image::write_clipboard_image_png_for_app(&app, png).await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_rd_upload_file(
+        daemon: tauri::State<'_, Arc<crate::daemon::client::DaemonClient>>,
+        rd_session_id: String,
+        file_name: String,
+        data_base64: String,
+    ) -> Result<RdUploadedFile, IpcError> {
+        use base64::Engine as _;
+
+        let entry = session_or_not_found(&rd_session_id)?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data_base64.trim())
+            .map_err(|_| rd_error(RD_INVALID_OPTIONS, "Uploaded file data is not valid base64"))?;
+        if bytes.is_empty() {
+            return Err(rd_error(RD_INVALID_OPTIONS, "Cannot upload an empty file"));
+        }
+        if bytes.len() > crate::clipboard_image::MAX_REMOTE_DROP_FILE_BYTES {
+            return Err(rd_error(
+                RD_INVALID_OPTIONS,
+                format!(
+                    "File exceeds the {} MiB remote desktop upload limit",
+                    crate::clipboard_image::MAX_REMOTE_DROP_FILE_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
+        let safe_name = sanitize_rd_file_name(&file_name);
+        let byte_length = bytes.len();
+        let remote_path = match &entry.target {
+            RdTransferTarget::Ssh(host) => {
+                crate::ssh::direct::upload_temp_file(host, &safe_name, bytes).await?
+            }
+            RdTransferTarget::Paired { host_id, .. } => {
+                let host =
+                    crate::paired_host::upload::resolve_paired_host_by_id(&daemon, host_id).await?;
+                crate::paired_host::upload::upload_temp_bytes_to_host(
+                    &daemon,
+                    &host,
+                    &safe_name,
+                    bytes,
+                    |_| {},
+                )
+                .await?
+            }
+        };
+        Ok(RdUploadedFile {
+            remote_path,
+            byte_length,
+        })
+    }
+
+    #[tauri::command]
+    pub async fn cmd_rd_download_file<R: tauri::Runtime>(
+        app: tauri::AppHandle<R>,
+        daemon: tauri::State<'_, Arc<crate::daemon::client::DaemonClient>>,
+        rd_session_id: String,
+        remote_path: String,
+    ) -> Result<RdDownloadedFile, IpcError> {
+        use tauri::Manager;
+
+        let entry = session_or_not_found(&rd_session_id)?;
+        let max_bytes = crate::ipc::remote_file::REMOTE_FILE_MAX_BYTES;
+        let (resolved_remote_path, bytes) = match &entry.target {
+            RdTransferTarget::Ssh(host) => {
+                crate::ipc::remote_file::fetch_ssh_file_bytes(host, &remote_path, max_bytes).await?
+            }
+            RdTransferTarget::Paired {
+                host_id,
+                generation,
+            } => {
+                crate::paired_host::file_read::read_paired_file_bytes_by_host(
+                    &daemon,
+                    host_id,
+                    *generation,
+                    &remote_path,
+                    max_bytes,
+                )
+                .await?
+            }
+        };
+        let download_dir = app
+            .path()
+            .download_dir()
+            .or_else(|_| app.path().app_cache_dir())
+            .map_err(|err| rd_error(RD_CONNECT_FAILED, format!("Could not resolve Downloads directory: {err}")))?;
+        let byte_length = bytes.len();
+        let remote_for_name = resolved_remote_path.clone();
+        let local_path = crate::ipc::run_blocking(move || {
+            std::fs::create_dir_all(&download_dir).map_err(|err| {
+                rd_error(RD_CONNECT_FAILED, format!("Could not prepare Downloads directory: {err}"))
+            })?;
+            let target = unique_rd_download_path(&download_dir, &remote_for_name);
+            std::fs::write(&target, &bytes).map_err(|err| {
+                rd_error(RD_CONNECT_FAILED, format!("Could not save downloaded file: {err}"))
+            })?;
+            crate::ipc::remote_file::mark_downloaded(&target);
+            Ok(target)
+        })
+        .await?;
+        Ok(RdDownloadedFile {
+            local_path: local_path.to_string_lossy().into_owned(),
+            remote_path: resolved_remote_path,
+            byte_length,
+        })
+    }
+
     #[tauri::command]
     pub async fn cmd_rd_disconnect(rd_session_id: String) -> Result<(), IpcError> {
         let entry = remove_session(&rd_session_id)
@@ -3203,6 +3577,14 @@ pub mod commands {
             assert_eq!(parse_codec("h264").unwrap(), StreamCodecPreference::H264);
             assert_eq!(parse_codec("invalid").unwrap_err().code,
                 crate::ipc::error::IpcErrorCode::Custom(RD_INVALID_OPTIONS.into()));
+        }
+
+        #[test]
+        fn sanitize_rd_file_name_strips_paths_and_unsafe_chars() {
+            assert_eq!(sanitize_rd_file_name("../../etc/passwd"), "passwd");
+            assert_eq!(sanitize_rd_file_name("C:\\Users\\a\\my report (1).pdf"), "my_report__1_.pdf");
+            assert!(sanitize_rd_file_name("...").starts_with("upload-"));
+            assert!(!sanitize_rd_file_name(".hidden.txt").starts_with('.'));
         }
 
         #[test]

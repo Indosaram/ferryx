@@ -2491,6 +2491,10 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                 | "cmd_rd_special_key"
                 | "cmd_rd_set_stream_options"
                 | "cmd_rd_send_clipboard"
+                | "cmd_rd_send_clipboard_image"
+                | "cmd_rd_copy_clipboard_image"
+                | "cmd_rd_upload_file"
+                | "cmd_rd_download_file"
                 | "cmd_rd_set_audio_muted"
                 | "cmd_rd_request_keyframe"
                 | "cmd_rd_disconnect"
@@ -2515,6 +2519,10 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                 crate::ipc::remote_desktop::commands::cmd_rd_special_key,
                 crate::ipc::remote_desktop::commands::cmd_rd_set_stream_options,
                 crate::ipc::remote_desktop::commands::cmd_rd_send_clipboard,
+                crate::ipc::remote_desktop::commands::cmd_rd_send_clipboard_image,
+                crate::ipc::remote_desktop::commands::cmd_rd_copy_clipboard_image,
+                crate::ipc::remote_desktop::commands::cmd_rd_upload_file,
+                crate::ipc::remote_desktop::commands::cmd_rd_download_file,
                 crate::ipc::remote_desktop::commands::cmd_rd_set_audio_muted,
                 crate::ipc::remote_desktop::commands::cmd_rd_request_keyframe,
                 crate::ipc::remote_desktop::commands::cmd_rd_disconnect,

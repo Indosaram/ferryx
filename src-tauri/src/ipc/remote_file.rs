@@ -586,6 +586,69 @@ pub struct RemoteFileFetched {
     pub byte_length: u64,
 }
 
+/// Reads a regular file directly from an SSH host (POSIX or Windows) without requiring a workspace
+/// record (used by Remote Desktop file download).
+pub(crate) async fn fetch_ssh_file_bytes(
+    host: &crate::ssh::SshHost,
+    path: &str,
+    max_bytes: usize,
+) -> Result<(String, Vec<u8>), IpcError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(invalid_remote_path(
+            "Enter an absolute or home-relative (~/) remote file path",
+        ));
+    }
+    let env = crate::ssh::runtime::detect(host).await?;
+    let windows = env.platform == crate::ssh::runtime::RemotePlatform::Windows;
+    let base = remote_fetch_base(trimmed, None, windows)?;
+
+    let (remote_path, command, max_wire_bytes) = if windows {
+        let remote_path = windows_remote_target_path(trimmed, base)?;
+        let command = crate::ssh::runtime::RemoteExecutor::Powershell
+            .command(&windows_remote_read_script(&remote_path));
+        (remote_path, command, windows_remote_wire_limit())
+    } else {
+        let remote_path = remote_target_path(trimmed, base)?;
+        let command = remote_read_command(&remote_path);
+        (
+            remote_path,
+            command,
+            max_bytes + 1 + REMOTE_READ_MARKER.len() + REMOTE_READ_NOISE_ALLOWANCE,
+        )
+    };
+    let plan = crate::ssh::direct::ssh_plan(host, command, false)?;
+    let bytes_res =
+        crate::ssh::direct::bounded_output_with_limit(&plan, REMOTE_FETCH_DEADLINE, max_wire_bytes)
+            .await;
+    let bytes = match bytes_res {
+        Ok(b) => b,
+        Err(err) => {
+            let is_missing = err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("exitCode"))
+                .and_then(|c| c.as_i64())
+                == Some(3);
+            if is_missing {
+                return Err(IpcError::new(
+                    IpcErrorCode::NotFound,
+                    format!("Remote file not found or not a regular file: {remote_path}"),
+                )
+                .with_details(serde_json::json!({ "reason": "remoteFileMissing" })));
+            }
+            return Err(err);
+        }
+    };
+    let bytes = if windows {
+        decode_windows_payload(&bytes)?
+    } else {
+        strip_read_marker(&bytes)?
+    };
+    ensure_within_limit(bytes.len(), max_bytes)?;
+    Ok((remote_path, bytes))
+}
+
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cmd_remote_file_fetch<R: Runtime>(

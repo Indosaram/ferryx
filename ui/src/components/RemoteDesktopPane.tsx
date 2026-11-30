@@ -1,8 +1,23 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ClipboardEvent,
+  type CompositionEvent,
+  type DragEvent,
+  type KeyboardEvent,
+  type PointerEvent,
+} from "react";
+import {
+  AlertCircle,
   Check,
   Clipboard,
   ChevronDown,
+  Download,
+  FolderUp,
+  Image as ImageIcon,
   Keyboard,
   LoaderCircle,
   Maximize2,
@@ -11,6 +26,7 @@ import {
   Power,
   RefreshCw,
   SlidersHorizontal,
+  Upload,
   Volume2,
   VolumeX,
 } from "lucide-react";
@@ -22,12 +38,16 @@ import {
   onRdDisplayRefreshChanged,
   RD_QUALITY_PRESETS,
   RdAudioPlayer,
+  rdCopyClipboardImage,
   rdDisplayRefresh,
+  rdDownloadFile,
   rdErrorMessage,
+  rdInput,
   rdMouseButton,
   rdRequestKeyframe,
   rdListAudioDevices,
   rdSendClipboard,
+  rdSendClipboardImage,
   rdSetAudio,
   rdSetAudioDevice,
   rdSetAudioMuted,
@@ -37,6 +57,7 @@ import {
   rdSurfaceAttach,
   rdSurfaceDetach,
   rdSurfaceUpdateBounds,
+  rdUploadFile,
   registerRemoteDesktopShortcutCapture,
   wheelDeltaPixels,
   type RdConnectionState,
@@ -76,9 +97,59 @@ export type RemoteDesktopPaneProps = {
   occluded?: boolean;
 };
 
-type OpenMenu = "display" | "keys" | "quality" | "clipboard" | null;
+type OpenMenu = "display" | "keys" | "quality" | "clipboard" | "files" | null;
 
 type ToolbarNotice = { tone: "info" | "error"; text: string };
+
+type RemoteClipboardImageState = {
+  url: string;
+  base64: string;
+  bytes: number;
+};
+
+type RdFileTransferRecord = {
+  id: string;
+  direction: "upload" | "download";
+  name: string;
+  path: string;
+  bytes: number;
+};
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const slice = bytes.subarray(offset, offset + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function hasNonAsciiPrintable(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    if (value.charCodeAt(i) > 0x7f) return true;
+  }
+  return false;
+}
+
+function readFileAsBase64(file: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("Could not read local file."));
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const comma = result.indexOf(",");
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.readAsDataURL(file);
+  });
+}
 
 const lastMetaBySessionId = new Map<string, RdSessionMeta>();
 
@@ -324,10 +395,28 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [nativeFullscreen, setNativeFullscreen] = useState(false);
   const [remoteClipboard, setRemoteClipboard] = useState<string | null>(null);
+  const [remoteClipboardImage, setRemoteClipboardImage] = useState<RemoteClipboardImageState | null>(null);
   const [hasUnreadClipboard, setHasUnreadClipboard] = useState(false);
   const [clipboardDraft, setClipboardDraft] = useState("");
+  const [imeDraft, setImeDraft] = useState("");
+  const [downloadPathDraft, setDownloadPathDraft] = useState("");
+  const [transferBusy, setTransferBusy] = useState(false);
+  const [fileTransfers, setFileTransfers] = useState<RdFileTransferRecord[]>([]);
+  const [fileDragActive, setFileDragActive] = useState(false);
   const [notice, setNotice] = useState<ToolbarNotice | null>(null);
   const connectOptionsRef = useRef({ playoutMode, scaleMode, audioMuted, audioVolume });
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const remoteImageUrlRef = useRef<string | null>(null);
+  const dragDepthRef = useRef(0);
+  const activeTouchesRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const twoFingerTouchRef = useRef(false);
+
+  useEffect(() => () => {
+    if (remoteImageUrlRef.current) {
+      URL.revokeObjectURL(remoteImageUrlRef.current);
+      remoteImageUrlRef.current = null;
+    }
+  }, []);
 
   const showNotice = useCallback((tone: ToolbarNotice["tone"], text: string) => {
     if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
@@ -613,6 +702,23 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     }
     if (message.kind === "clipboard") {
       setRemoteClipboard(message.text);
+      setHasUnreadClipboard(true);
+      return;
+    }
+    if (message.kind === "clipboardImage") {
+      const copy = new Uint8Array(message.png.byteLength);
+      copy.set(message.png);
+      const blob = new Blob([copy], { type: "image/png" });
+      const nextUrl = typeof URL.createObjectURL === "function" ? URL.createObjectURL(blob) : "";
+      if (remoteImageUrlRef.current && typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(remoteImageUrlRef.current);
+      }
+      remoteImageUrlRef.current = nextUrl || null;
+      setRemoteClipboardImage({
+        url: nextUrl,
+        base64: bytesToBase64(copy),
+        bytes: copy.byteLength,
+      });
       setHasUnreadClipboard(true);
       return;
     }
@@ -939,6 +1045,23 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     audioRef.current?.resume();
     if (openMenu) setOpenMenu(null);
     if (!inputEnabled) return;
+    if (event.pointerType === "touch") {
+      event.preventDefault();
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+      capturedPointersRef.current.add(event.pointerId);
+      activeTouchesRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      if (activeTouchesRef.current.size >= 2) {
+        if (!twoFingerTouchRef.current) {
+          twoFingerTouchRef.current = true;
+          // Release primary click when transitioning into a two-finger scroll gesture.
+          send({ kind: "mouseButton", button: 0, down: false });
+        }
+        return;
+      }
+      if (!sendPointerPosition(event.clientX, event.clientY)) return;
+      send({ kind: "mouseButton", button: 0, down: true });
+      return;
+    }
     const button = rdMouseButton(event.button);
     if (button === null) return;
     if (pointerLocked) {
@@ -956,6 +1079,19 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
 
   const handlePointerUp = (event: PointerEvent<HTMLCanvasElement>) => {
     if (!inputEnabled) return;
+    if (event.pointerType === "touch") {
+      event.currentTarget.releasePointerCapture?.(event.pointerId);
+      capturedPointersRef.current.delete(event.pointerId);
+      activeTouchesRef.current.delete(event.pointerId);
+      if (activeTouchesRef.current.size === 0) {
+        if (!twoFingerTouchRef.current) {
+          sendPointerPosition(event.clientX, event.clientY);
+          send({ kind: "mouseButton", button: 0, down: false });
+        }
+        twoFingerTouchRef.current = false;
+      }
+      return;
+    }
     const button = rdMouseButton(event.button);
     if (button === null) return;
     if (pointerLocked) {
@@ -970,6 +1106,25 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
 
   const handlePointerMove = (event: PointerEvent<HTMLCanvasElement>) => {
     if (!inputEnabled) return;
+    if (event.pointerType === "touch") {
+      const prev = activeTouchesRef.current.get(event.pointerId);
+      if (!prev) return;
+      const dx = event.clientX - prev.x;
+      const dy = event.clientY - prev.y;
+      activeTouchesRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      if (twoFingerTouchRef.current) {
+        if (dx !== 0 || dy !== 0) {
+          send({
+            kind: "wheel",
+            dx: dx === 0 ? 0 : -dx * scrollSensitivity,
+            dy: dy === 0 ? 0 : -dy * scrollSensitivity,
+          });
+        }
+        return;
+      }
+      sendPointerPosition(event.clientX, event.clientY);
+      return;
+    }
     if (pointerLocked) {
       const dx = event.movementX;
       const dy = event.movementY;
@@ -999,7 +1154,21 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       }
       return;
     }
-    if (!inputEnabled || !event.nativeEvent.code || event.nativeEvent.isComposing) return;
+    if (!inputEnabled || event.nativeEvent.isComposing || event.key === "Process") return;
+    if (
+      down
+      && !event.ctrlKey
+      && !event.metaKey
+      && !event.altKey
+      && event.key.length > 0
+      && hasNonAsciiPrintable(event.key)
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      send({ kind: "unicodeText", text: event.key });
+      return;
+    }
+    if (!event.nativeEvent.code) return;
     event.preventDefault();
     event.stopPropagation();
     const code = event.nativeEvent.code;
@@ -1021,6 +1190,25 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       pressedKeysRef.current.delete(code);
     }
     send({ kind: "key", code, down });
+  };
+
+  const handleCompositionEnd = (event: CompositionEvent<HTMLCanvasElement>) => {
+    if (!inputEnabled || !event.data) return;
+    send({ kind: "unicodeText", text: event.data });
+  };
+
+  const handleSendUnicodeText = (text: string) => {
+    const sid = sessionIdRef.current;
+    if (!sid || !text) return;
+    setOpenMenu(null);
+    void rdInput(sid, [{ kind: "unicodeText", text }]).then(
+      () => {
+        setImeDraft("");
+        showNotice("info", "Sent text input");
+        canvasRef.current?.focus({ preventScroll: true });
+      },
+      (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
+    );
   };
 
   const handleSendSpecialKey = (action: RdSpecialKeyAction, actionLabel: string) => {
@@ -1131,6 +1319,144 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       },
       () => showNotice("error", "Could not write to local clipboard."),
     );
+  };
+
+  const handleSendLocalClipboardImage = (pngBase64?: string) => {
+    const sid = sessionIdRef.current;
+    if (!sid) return;
+    void rdSendClipboardImage(sid, pngBase64).then(
+      (bytes) => {
+        showNotice("info", `Sent clipboard image (${formatByteSize(bytes)})`);
+      },
+      (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
+    );
+  };
+
+  const handleCopyRemoteClipboardImage = () => {
+    if (!remoteClipboardImage) return;
+    void rdCopyClipboardImage(remoteClipboardImage.base64).then(
+      () => {
+        setHasUnreadClipboard(false);
+        showNotice("info", "Copied remote image to clipboard");
+      },
+      (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
+    );
+  };
+
+  const handleClipboardPaste = (event: ClipboardEvent<HTMLElement>) => {
+    const sid = sessionIdRef.current;
+    if (!sid || !clipboardAllowed) return;
+    const items = event.clipboardData?.items;
+    if (!items) return;
+    for (const item of Array.from(items)) {
+      if (item.type.startsWith("image/")) {
+        const blob = item.getAsFile();
+        if (!blob) continue;
+        event.preventDefault();
+        void readFileAsBase64(blob).then(
+          (base64) => handleSendLocalClipboardImage(base64),
+          () => showNotice("error", "Could not read pasted image."),
+        );
+        return;
+      }
+    }
+  };
+
+  const uploadFilesToRemote = async (files: File[]) => {
+    const sid = sessionIdRef.current;
+    if (!sid || files.length === 0) return;
+    setTransferBusy(true);
+    let uploadedCount = 0;
+    try {
+      for (const file of files) {
+        const base64 = await readFileAsBase64(file);
+        const result = await rdUploadFile(sid, file.name, base64);
+        uploadedCount += 1;
+        setFileTransfers((prev) => [
+          {
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            direction: "upload" as const,
+            name: file.name,
+            path: result.remotePath,
+            bytes: result.byteLength,
+          },
+          ...prev,
+        ].slice(0, 8));
+      }
+      showNotice(
+        "info",
+        uploadedCount === 1
+          ? `Uploaded ${files[0]?.name ?? "file"}`
+          : `Uploaded ${uploadedCount} files`,
+      );
+    } catch (error: unknown) {
+      showNotice("error", rdErrorMessage(toIpcError(error)));
+    } finally {
+      setTransferBusy(false);
+    }
+  };
+
+  const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const list = event.target.files ? Array.from(event.target.files) : [];
+    event.target.value = "";
+    if (list.length > 0) void uploadFilesToRemote(list);
+  };
+
+  const handleDownloadRemoteFile = () => {
+    const sid = sessionIdRef.current;
+    const target = downloadPathDraft.trim();
+    if (!sid || !target) return;
+    setTransferBusy(true);
+    void rdDownloadFile(sid, target).then(
+      (result) => {
+        setDownloadPathDraft("");
+        const fileName = result.remotePath.split(/[\\/]/).pop() || result.remotePath;
+        setFileTransfers((prev) => [
+          {
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            direction: "download" as const,
+            name: fileName,
+            path: result.localPath,
+            bytes: result.byteLength,
+          },
+          ...prev,
+        ].slice(0, 8));
+        showNotice("info", `Saved ${fileName} to Downloads`);
+      },
+      (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
+    ).finally(() => setTransferBusy(false));
+  };
+
+  const hasDraggedFiles = (event: DragEvent<HTMLDivElement>): boolean =>
+    Array.from(event.dataTransfer?.types ?? []).includes("Files");
+
+  const handlePaneDragEnter = (event: DragEvent<HTMLDivElement>) => {
+    if (!isConnected || !hasDraggedFiles(event)) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setFileDragActive(true);
+  };
+
+  const handlePaneDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (!isConnected || !hasDraggedFiles(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+  };
+
+  const handlePaneDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (!fileDragActive) return;
+    event.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setFileDragActive(false);
+  };
+
+  const handlePaneDrop = (event: DragEvent<HTMLDivElement>) => {
+    if (!isConnected || !hasDraggedFiles(event)) return;
+    event.preventDefault();
+    dragDepthRef.current = 0;
+    setFileDragActive(false);
+    const files = Array.from(event.dataTransfer?.files ?? []);
+    if (files.length > 0) void uploadFilesToRemote(files);
   };
 
   const handleToggleAudio = () => {
@@ -1257,11 +1583,14 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   }, [detailsOpen, openMenu, launcherPinned, showOverlay, confirmDisconnect, launcherVisible]);
 
   const toolbarBtn = (active = false) =>
-    `inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45 ${
+    `inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45 ${
       active
         ? "bg-accent text-accent-foreground"
         : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
     }`;
+
+  const detailSelectClass =
+    "h-7 w-full appearance-none rounded-md border border-input bg-background px-2.5 pr-7 text-[11.5px] font-medium text-foreground transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50";
 
   return (
     <div
@@ -1280,481 +1609,852 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       data-rd-surface-visible={surfaceVisible ? "true" : "false"}
       data-rd-pointer-locked={pointerLocked ? "true" : "false"}
       data-rd-cursor={remoteCursor}
+      onDragEnter={handlePaneDragEnter}
+      onDragOver={handlePaneDragOver}
+      onDragLeave={handlePaneDragLeave}
+      onDrop={handlePaneDrop}
+      onPaste={handleClipboardPaste}
     >
       <Dialog open={confirmDisconnect} onOpenChange={setConfirmDisconnect}>
-        <DialogContent>
+        <DialogContent className="max-w-sm border-border bg-popover shadow-elevation-4">
           <DialogTitle>End this session?</DialogTitle>
           <DialogDescription>Disconnect from {label} and return to Computers.</DialogDescription>
-          <div className="flex justify-end gap-2">
-            <Button type="button" variant="outline" onClick={() => setConfirmDisconnect(false)}>Cancel</Button>
-            <Button type="button" variant="destructive" onClick={() => { setConfirmDisconnect(false); handleDisconnect(); }}>End session</Button>
+          <div className="flex justify-end gap-2 pt-1">
+            <Button type="button" variant="outline" size="sm" onClick={() => setConfirmDisconnect(false)}>Cancel</Button>
+            <Button type="button" variant="destructive" size="sm" onClick={() => { setConfirmDisconnect(false); handleDisconnect(); }}>End session</Button>
           </div>
         </DialogContent>
       </Dialog>
-      <div className="pointer-events-none absolute inset-x-3 top-3 z-30 mx-auto max-w-4xl" onMouseEnter={() => { setLauncherPinned(true); setLauncherVisible(true); }} onMouseLeave={() => setLauncherPinned(false)} onFocusCapture={() => setLauncherPinned(true)} onBlurCapture={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setLauncherPinned(false); }}>
-      {!launcherVisible ? <Button type="button" size="sm" variant="secondary" className="pointer-events-auto mx-auto block" onClick={() => setLauncherVisible(true)}>Session controls</Button> : null}
-      <div hidden={!launcherVisible} className="pointer-events-auto overflow-visible rounded-xl border border-border bg-card shadow-elevation-2">
-      <div hidden={!detailsOpen} data-testid="rd-session-details" className="relative z-30 shrink-0 border-b border-border bg-card p-2">
-      <h2 className="mb-2 text-[13px] font-semibold text-foreground">Session details</h2>
-      <RemoteDesktopToolbar
-        rdSessionId={rdSessionId}
-        connected={isConnected}
-        playoutMode={playoutMode}
-        scaleMode={scaleMode}
-        audioMuted={audioMuted}
-        audioVolume={audioVolume}
-        statsOpen={statsOpen}
-        pointerLocked={pointerLocked}
-        refreshHz={refreshHz}
-        onPlayoutModeChange={changePlayoutMode}
-        onScaleModeChange={changeScaleMode}
-        onAudioChange={changeAudio}
-        onToggleStats={toggleStats}
-        onTogglePointerLock={togglePointerLock}
-      />
-      <div className="mt-3 flex flex-wrap gap-3 text-[12px] text-foreground">
-        <label>Cursor <select aria-label="Cursor presentation" value={cursorMode} onChange={(event) => setCursorMode(event.target.value as typeof cursorMode)} className="rounded border border-border bg-background p-1">
-          <option value="local">Local</option><option value="remote">Remote</option><option value="hidden">Hidden</option>
-        </select></label>
-        <label>Scroll <select aria-label="Scroll sensitivity" value={scrollSensitivity} onChange={(event) => setScrollSensitivity(Number(event.target.value))} className="rounded border border-border bg-background p-1">
-          {[0.25, 0.5, 1, 2, 4].map((value) => <option key={value} value={value}>{value}x</option>)}
-        </select></label>
-        <label>Codec <select aria-label="Stream codec" disabled={!isConnected || !meta?.supportsStreamOptions} defaultValue="auto" onChange={(event) => {
-          if (!rdSessionId) return;
-          void rdSetOptions(rdSessionId, { codec: event.target.value as "auto" | "h264" | "hevc" }).catch((error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))));
-        }} className="rounded border border-border bg-background p-1">
-          <option value="auto">Auto</option><option value="h264">H.264</option><option value="hevc">HEVC</option>
-        </select></label>
-        <label className="flex items-center gap-2"><input type="checkbox" aria-label="Share clipboard" checked={clipboardEnabled} disabled={!isConnected} onChange={(event) => {
-          const enabled = event.target.checked;
-          if (!rdSessionId) return;
-          void rdSetOptions(rdSessionId, { clipboardEnabled: enabled }).then(() => setClipboardEnabled(enabled), (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))));
-        }} />Share clipboard</label>
-        <label>Audio output <select aria-label="Audio output device" value={selectedAudioDevice} disabled={!isConnected || audioDevices.length === 0} onChange={(event) => {
-          const nextDevice = event.target.value;
-          if (!rdSessionId) return;
-          void rdSetAudioDevice(rdSessionId, nextDevice || null).then(() => setSelectedAudioDevice(nextDevice), (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))));
-        }} className="rounded border border-border bg-background p-1">
-          <option value="">System default</option>
-          {audioDevices.map((device) => (
-            <option key={device.name} value={device.name}>{device.isDefault ? `${device.name} (Default)` : device.name}</option>
-          ))}
-        </select></label>
-      </div>
-      </div>
+
       <div
-        ref={toolbarRef}
-        data-testid="remote-desktop-stream-toolbar"
-        role="group"
-        aria-label="Session controls"
-        className="relative z-30 flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card px-3 py-2 text-[12px]"
+        className="pointer-events-none absolute inset-x-3 top-3 z-30 mx-auto max-w-4xl"
+        onMouseEnter={() => { setLauncherPinned(true); setLauncherVisible(true); }}
+        onMouseLeave={() => setLauncherPinned(false)}
+        onFocusCapture={() => setLauncherPinned(true)}
+        onBlurCapture={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setLauncherPinned(false); }}
       >
-        <div className="flex min-w-0 items-center gap-2">
-          <span
-            className={`h-2 w-2 shrink-0 rounded-full ${statusDotClass(status, wireState)}`}
-            aria-hidden
-          />
-          <span className="truncate font-medium text-foreground">
-            {meta?.hostName || label}
-          </span>
-          <span data-testid="rd-connection-state" className="shrink-0 text-[11px] text-muted-foreground">
-            {wireState ? STATUS_LABEL[wireState] : status === "error" ? "Failed" : status === "idle" ? "Disconnected" : "Connecting…"}
-          </span>
-          {meta?.route ? (
-            <span
-              data-testid="rd-route-badge"
-              className={`shrink-0 rounded border border-border px-1.5 py-0.5 text-[11px] leading-none ${
-                meta.route === "direct" ? "text-status-success" : "text-status-warning"
-              }`}
-            >
-              {meta.route === "direct" ? "Direct" : "Relay"}
-            </span>
-          ) : null}
-          {isConnected && telemetry ? (
-            <span
-              data-testid="rd-telemetry"
-              className="hidden truncate font-mono text-[11px] text-muted-foreground sm:inline"
-            >
-              {telemetry}
-            </span>
-          ) : null}
-          {notice ? (
-            <span
-              data-testid="rd-toolbar-notice"
-              role={notice.tone === "error" ? "alert" : "status"}
-              className={`truncate text-[11px] ${
-                notice.tone === "error" ? "text-destructive" : "text-muted-foreground"
-              }`}
-            >
-              {notice.text}
-            </span>
-          ) : null}
-        </div>
-
-        <div className="flex shrink-0 items-center gap-0.5">
-          <button type="button" data-testid="rd-session-details-toggle" aria-label="More session controls" aria-expanded={detailsOpen} className={toolbarBtn(detailsOpen)} onClick={() => setDetailsOpen((open) => !open)}>
-            <ChevronDown aria-hidden="true" className={cn("size-4", detailsOpen && "rotate-180")} />
-            <span className="hidden md:inline">Details</span>
+        {!launcherVisible ? (
+          <button
+            type="button"
+            aria-label="Session controls"
+            onClick={() => setLauncherVisible(true)}
+            className="pointer-events-auto mx-auto flex h-8 items-center gap-2 rounded-full border border-border bg-popover/90 px-3 text-[12px] font-medium text-popover-foreground shadow-elevation-3 backdrop-blur-sm transition-colors hover:bg-popover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <span className={`size-2 shrink-0 rounded-full ${statusDotClass(status, wireState)}`} aria-hidden />
+            <span className="max-w-[180px] truncate">{meta?.hostName || label}</span>
+            <ChevronDown aria-hidden="true" className="size-3.5 text-muted-foreground" />
           </button>
-          <div className="relative">
-            <button
-              type="button"
-              data-testid="rd-display-trigger"
-              aria-label="Select display"
-              aria-expanded={openMenu === "display"}
-              disabled={!isConnected}
-              title={
-                displays.length > 1
-                  ? `Switch display (${displays.length} available)`
-                  : "Display info"
-              }
-              className={toolbarBtn(openMenu === "display")}
-              onClick={() => setOpenMenu((cur) => (cur === "display" ? null : "display"))}
-            >
-              <Monitor className="h-3.5 w-3.5" aria-hidden />
-              <span className="hidden md:inline">
-                {displays.length > 1 ? `Display ${(meta?.activeDisplay ?? 0) + 1}` : "Display"}
+        ) : null}
+
+        <div
+          hidden={!launcherVisible}
+          className="pointer-events-auto overflow-visible rounded-xl border border-border bg-popover/95 text-popover-foreground shadow-elevation-4 backdrop-blur-sm"
+        >
+          <div
+            ref={toolbarRef}
+            data-testid="remote-desktop-stream-toolbar"
+            role="group"
+            aria-label="Session controls"
+            className="relative z-30 flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-[12px]"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <span
+                className={`size-2 shrink-0 rounded-full ${statusDotClass(status, wireState)}`}
+                aria-hidden
+              />
+              <span className="truncate font-semibold text-foreground">
+                {meta?.hostName || label}
               </span>
-            </button>
-            {openMenu === "display" ? (
-              <div
-                data-testid="rd-display-menu"
-                className="absolute right-0 top-full z-40 mt-1 w-56 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-elevation-2"
-              >
-                <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
-                  Remote displays
-                </div>
-                {displays.length === 0 ? (
-                  <div className="px-2 py-1.5 text-[11px] text-muted-foreground">
-                    Primary display ({frameSize ? `${frameSize.width}×${frameSize.height}` : "active"})
-                  </div>
-                ) : (
-                  displays.map((d) => {
-                    const active = (meta?.activeDisplay ?? 0) === d.index;
-                    return (
-                      <button
-                        key={d.index}
-                        type="button"
-                        data-testid={`rd-display-option-${d.index}`}
-                        disabled={!meta?.supportsStreamOptions && !active}
-                        className="flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left text-[12px] text-foreground hover:bg-surface-hover disabled:opacity-50"
-                        onClick={() => handleSelectDisplay(d.index)}
-                      >
-                        <span className="truncate">
-                          {d.name || `Display ${d.index + 1}`}
-                          {d.primary ? " (Primary)" : ""}
-                        </span>
-                        <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
-                          {d.width}×{d.height}
-                          {active ? <Check className="h-3.5 w-3.5 text-foreground" aria-hidden /> : null}
-                        </span>
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            ) : null}
-          </div>
-
-          <div className="relative">
-            <button
-              type="button"
-              data-testid="rd-keys-trigger"
-              aria-label="Send special keys"
-              aria-expanded={openMenu === "keys"}
-              disabled={!isConnected}
-              title="Special keys & shortcut capture"
-              className={toolbarBtn(openMenu === "keys")}
-              onClick={() => setOpenMenu((cur) => (cur === "keys" ? null : "keys"))}
-            >
-              <Keyboard className="h-3.5 w-3.5" aria-hidden />
-              <span className="hidden md:inline">Keys</span>
-            </button>
-            {openMenu === "keys" ? (
-              <div
-                data-testid="rd-keys-menu"
-                className="absolute right-0 top-full z-40 mt-1 w-52 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-elevation-2"
-              >
-                <button
-                  type="button"
-                  data-testid="rd-capture-shortcuts-toggle"
-                  className="flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left text-[12px] text-foreground hover:bg-surface-hover"
-                  onClick={() => setCaptureShortcuts((cur) => !cur)}
-                >
-                  <span>Capture app shortcuts</span>
-                  {captureShortcuts ? <Check className="h-3.5 w-3.5 text-status-success" aria-hidden /> : null}
-                </button>
-                <div className="my-1 h-px bg-border" />
-                {SPECIAL_KEY_ITEMS.map((item) => (
-                  <button
-                    key={item.action}
-                    type="button"
-                    data-testid={`rd-key-${item.action}`}
-                    className="flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left text-[12px] text-foreground hover:bg-surface-hover"
-                    onClick={() => handleSendSpecialKey(item.action, item.label)}
-                  >
-                    <span>{item.label}</span>
-                    {item.hint ? (
-                      <span className="font-mono text-[11px] text-muted-foreground">{item.hint}</span>
-                    ) : null}
-                  </button>
-                ))}
-              </div>
-            ) : null}
-          </div>
-
-          <div className="relative">
-            <button
-              type="button"
-              data-testid="rd-quality-trigger"
-              aria-label="View and quality settings"
-              aria-expanded={openMenu === "quality"}
-              disabled={!isConnected}
-              title="Scale & stream quality"
-              className={toolbarBtn(openMenu === "quality")}
-              onClick={() => setOpenMenu((cur) => (cur === "quality" ? null : "quality"))}
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden />
-              <span className="hidden lg:inline">{fitMode === "fit" ? "Fit" : "1:1"}</span>
-            </button>
-            {openMenu === "quality" ? (
-              <div
-                data-testid="rd-quality-menu"
-                className="absolute right-0 top-full z-40 mt-1 w-56 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-elevation-2"
-              >
-                <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">View scale</div>
-                <button
-                  type="button"
-                  data-testid="rd-scale-fit"
-                  className="flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-[12px] text-foreground hover:bg-surface-hover"
-                  onClick={() => {
-                    changePresentation("fit");
-                  }}
-                >
-                  <span>Fit to pane</span>
-                  {fitMode === "fit" ? <Check className="h-3.5 w-3.5" aria-hidden /> : null}
-                </button>
-                <button
-                  type="button"
-                  data-testid="rd-scale-actual"
-                  className="flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-[12px] text-foreground hover:bg-surface-hover"
-                  onClick={() => {
-                    changePresentation("actual");
-                  }}
-                >
-                  <span>1:1 Actual size</span>
-                  {fitMode === "actual" ? <Check className="h-3.5 w-3.5" aria-hidden /> : null}
-                </button>
-                <button type="button" data-testid="rd-scale-stretch" className="flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-[12px] text-foreground hover:bg-surface-hover" onClick={() => changePresentation("stretch")}>Stretch {fitMode === "stretch" ? <Check aria-hidden="true" className="size-3" /> : null}</button>
-                <div className="my-1 h-px bg-border" />
-                <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">Stream quality</div>
-                {RD_QUALITY_PRESETS.map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    data-testid={`rd-quality-${preset.id}`}
-                    disabled={!meta?.supportsStreamOptions}
-                    title={!meta?.supportsStreamOptions ? "This host does not support stream quality changes" : undefined}
-                    className="flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left text-[12px] text-foreground hover:bg-surface-hover disabled:opacity-50"
-                    onClick={() => {
-                      handleSelectQuality(preset.id);
-                      setOpenMenu(null);
-                    }}
-                  >
-                    <span className="flex flex-col">
-                      <span>{preset.label}</span>
-                      <span className="text-[11px] text-muted-foreground">{preset.description}</span>
-                    </span>
-                    {qualityPreset === preset.id ? <Check className="h-3.5 w-3.5 shrink-0" aria-hidden /> : null}
-                  </button>
-                ))}
-                <div className="my-1 h-px bg-border" />
-                <fieldset disabled={!meta?.supportsStreamOptions} className="space-y-2 px-2 py-1 text-[12px] disabled:opacity-50">
-                  <legend className="text-[11px] font-medium text-muted-foreground">Stream settings</legend>
-                  <label className="flex items-center justify-between gap-2">Frame rate
-                    <select aria-label="Stream frame rate" className="rounded border border-border bg-background p-1 text-foreground" value={meta?.targetFps ?? 60} onChange={(event) => changeStreamSetting({ fps: Number(event.target.value) })}>
-                      {[30, 60, 120].map((fps) => <option key={fps} value={fps}>{fps} fps</option>)}
-                      {meta?.targetFps && ![30, 60, 120].includes(meta.targetFps) ? <option value={meta.targetFps}>{meta.targetFps} fps</option> : null}
-                    </select>
-                  </label>
-                  <div role="group" aria-label="Bitrate ceiling" className="space-y-1">
-                    <p className="text-muted-foreground">Bitrate ceiling</p>
-                    <div className="flex flex-wrap gap-1">{[8, 25, 50, 100].map((mbps) => <Button key={mbps} type="button" size="sm" variant="outline" onClick={() => changeStreamSetting({ bitrate: mbps * 1_000_000 })}>{mbps} Mbps</Button>)}</div>
-                  </div>
-                </fieldset>
-                <div className="my-1 h-px bg-border" />
-                <button
-                  type="button"
-                  data-testid="rd-request-keyframe"
-                  className="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12px] text-foreground hover:bg-surface-hover"
-                  onClick={handleRefreshFrame}
-                >
-                  <RefreshCw className="h-3.5 w-3.5" aria-hidden />
-                  <span>Refresh keyframe</span>
-                </button>
-              </div>
-            ) : null}
-          </div>
-
-          <div className="relative">
-            <button
-              type="button"
-              data-testid="rd-clipboard-trigger"
-              aria-label="Clipboard sync"
-              aria-expanded={openMenu === "clipboard"}
-              disabled={!isConnected}
-              title={clipboardAllowed ? "Clipboard sync" : "Clipboard disabled by host"}
-              className={toolbarBtn(openMenu === "clipboard")}
-              onClick={() => {
-                setHasUnreadClipboard(false);
-                setOpenMenu((cur) => (cur === "clipboard" ? null : "clipboard"));
-              }}
-            >
-              <span className="relative inline-flex">
-                <Clipboard className="h-3.5 w-3.5" aria-hidden />
-                {hasUnreadClipboard ? (
-                  <span
-                    data-testid="rd-clipboard-unread"
-                    className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-status-success"
-                  />
-                ) : null}
+              <span data-testid="rd-connection-state" className="shrink-0 text-[11px] text-muted-foreground">
+                {wireState ? STATUS_LABEL[wireState] : status === "error" ? "Failed" : status === "idle" ? "Disconnected" : "Connecting…"}
               </span>
-            </button>
-            {openMenu === "clipboard" ? (
-              <div
-                data-testid="rd-clipboard-menu"
-                className="absolute right-0 top-full z-40 mt-1 w-72 rounded-md border border-border bg-popover p-2.5 text-popover-foreground shadow-elevation-2"
+              {meta?.route ? (
+                <span
+                  data-testid="rd-route-badge"
+                  className={cn(
+                    "shrink-0 rounded-full border px-2 py-0.5 text-[10.5px] font-medium leading-none",
+                    meta.route === "direct"
+                      ? "border-status-success-border/40 bg-status-success-container text-status-success-on"
+                      : "border-status-warning-border/40 bg-status-warning-container text-status-warning-on",
+                  )}
+                >
+                  {meta.route === "direct" ? "Direct" : "Relay"}
+                </span>
+              ) : null}
+              {isConnected && telemetry ? (
+                <span
+                  data-testid="rd-telemetry"
+                  className="hidden truncate font-mono text-[11px] tabular-nums text-muted-foreground sm:inline"
+                >
+                  {telemetry}
+                </span>
+              ) : null}
+              {notice ? (
+                <span
+                  data-testid="rd-toolbar-notice"
+                  role={notice.tone === "error" ? "alert" : "status"}
+                  className={`truncate text-[11px] ${
+                    notice.tone === "error" ? "text-destructive" : "text-muted-foreground"
+                  }`}
+                >
+                  {notice.text}
+                </span>
+              ) : null}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-0.5">
+              <button
+                type="button"
+                data-testid="rd-session-details-toggle"
+                aria-label="More session controls"
+                aria-expanded={detailsOpen}
+                className={toolbarBtn(detailsOpen)}
+                onClick={() => setDetailsOpen((open) => !open)}
               >
-                <div className="mb-2 flex items-center justify-between">
-                  <span className="text-[12px] font-medium text-foreground">Clipboard</span>
-                  {!clipboardAllowed ? (
-                    <span className="text-[11px] text-muted-foreground">Disabled on host</span>
-                  ) : null}
-                </div>
-                <div className="flex flex-col gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    data-testid="rd-clipboard-send-local"
-                    disabled={!clipboardAllowed}
-                    className="w-full justify-center"
-                    onClick={handleSendLocalClipboard}
+                <ChevronDown
+                  aria-hidden="true"
+                  className={cn("size-3.5 transition-transform duration-150 motion-reduce:transition-none", detailsOpen && "rotate-180")}
+                />
+                <span className="hidden md:inline">Details</span>
+              </button>
+
+              <div className="relative">
+                <button
+                  type="button"
+                  data-testid="rd-display-trigger"
+                  aria-label="Select display"
+                  aria-expanded={openMenu === "display"}
+                  disabled={!isConnected}
+                  title={
+                    displays.length > 1
+                      ? `Switch display (${displays.length} available)`
+                      : "Display info"
+                  }
+                  className={toolbarBtn(openMenu === "display")}
+                  onClick={() => setOpenMenu((cur) => (cur === "display" ? null : "display"))}
+                >
+                  <Monitor className="size-3.5" aria-hidden />
+                  <span className="hidden md:inline">
+                    {displays.length > 1 ? `Display ${(meta?.activeDisplay ?? 0) + 1}` : "Display"}
+                  </span>
+                </button>
+                {openMenu === "display" ? (
+                  <div
+                    data-testid="rd-display-menu"
+                    className="absolute right-0 top-full z-40 mt-1.5 w-60 rounded-lg border border-border bg-popover p-1.5 text-popover-foreground shadow-elevation-4 animate-enter motion-reduce:animate-none"
                   >
-                    Send local clipboard
-                  </Button>
-                  <div className="flex items-center gap-1.5">
-                    <Input
-                      type="text"
-                      data-testid="rd-clipboard-input"
-                      aria-label="Text to send to remote clipboard"
-                      placeholder="Paste or type text…"
-                      disabled={!clipboardAllowed}
-                      value={clipboardDraft}
-                      onChange={(event) => setClipboardDraft(event.target.value)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" && clipboardDraft.trim()) {
-                          event.preventDefault();
-                          handleSendClipboardText(clipboardDraft);
-                        }
-                      }}
-                      className="h-7 text-[12px]"
-                    />
-                    <Button
-                      type="button"
-                      size="sm"
-                      data-testid="rd-clipboard-send-text"
-                      disabled={!clipboardAllowed || !clipboardDraft}
-                      onClick={() => handleSendClipboardText(clipboardDraft)}
-                    >
-                      Send
-                    </Button>
-                  </div>
-                  {remoteClipboard !== null ? (
-                    <div className="rounded border border-border bg-background p-2">
-                      <div className="mb-1 flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-medium text-muted-foreground">From remote</span>
-                        <button
-                          type="button"
-                          data-testid="rd-clipboard-copy-remote"
-                          className="text-[11px] font-medium text-foreground underline-offset-2 hover:underline"
-                          onClick={handleCopyRemoteClipboard}
-                        >
-                          Copy
-                        </button>
-                      </div>
-                      <p
-                        data-testid="rd-clipboard-remote-preview"
-                        className="max-h-20 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] text-foreground"
-                      >
-                        {remoteClipboard}
-                      </p>
+                    <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-muted-foreground/80">
+                      Remote displays
                     </div>
-                  ) : null}
-                </div>
+                    {displays.length === 0 ? (
+                      <div className="px-2 py-1.5 text-[11px] text-muted-foreground">
+                        Primary display ({frameSize ? `${frameSize.width}×${frameSize.height}` : "active"})
+                      </div>
+                    ) : (
+                      displays.map((d) => {
+                        const active = (meta?.activeDisplay ?? 0) === d.index;
+                        return (
+                          <button
+                            key={d.index}
+                            type="button"
+                            data-testid={`rd-display-option-${d.index}`}
+                            disabled={!meta?.supportsStreamOptions && !active}
+                            className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                            onClick={() => handleSelectDisplay(d.index)}
+                          >
+                            <span className="truncate">
+                              {d.name || `Display ${d.index + 1}`}
+                              {d.primary ? " (Primary)" : ""}
+                            </span>
+                            <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+                              {d.width}×{d.height}
+                              {active ? <Check className="size-3.5 text-foreground" aria-hidden /> : null}
+                            </span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                ) : null}
               </div>
-            ) : null}
+
+              <div className="relative">
+                <button
+                  type="button"
+                  data-testid="rd-keys-trigger"
+                  aria-label="Send special keys"
+                  aria-expanded={openMenu === "keys"}
+                  disabled={!isConnected}
+                  title="Special keys & shortcut capture"
+                  className={toolbarBtn(openMenu === "keys")}
+                  onClick={() => setOpenMenu((cur) => (cur === "keys" ? null : "keys"))}
+                >
+                  <Keyboard className="size-3.5" aria-hidden />
+                  <span className="hidden md:inline">Keys</span>
+                </button>
+                {openMenu === "keys" ? (
+                  <div
+                    data-testid="rd-keys-menu"
+                    className="absolute right-0 top-full z-40 mt-1.5 w-56 rounded-lg border border-border bg-popover p-1.5 text-popover-foreground shadow-elevation-4 animate-enter motion-reduce:animate-none"
+                  >
+                    <button
+                      type="button"
+                      data-testid="rd-capture-shortcuts-toggle"
+                      className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      onClick={() => setCaptureShortcuts((cur) => !cur)}
+                    >
+                      <span>Capture app shortcuts</span>
+                      {captureShortcuts ? <Check className="size-3.5 text-status-success" aria-hidden /> : null}
+                    </button>
+                    <div className="my-1.5 h-px bg-border/60" />
+                    <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.06em] text-muted-foreground/80">
+                      Send key chord
+                    </div>
+                    {SPECIAL_KEY_ITEMS.map((item) => (
+                      <button
+                        key={item.action}
+                        type="button"
+                        data-testid={`rd-key-${item.action}`}
+                        className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                        onClick={() => handleSendSpecialKey(item.action, item.label)}
+                      >
+                        <span>{item.label}</span>
+                        {item.hint ? (
+                          <span className="font-mono text-[10.5px] text-muted-foreground">{item.hint}</span>
+                        ) : null}
+                      </button>
+                    ))}
+                    <div className="my-1.5 h-px bg-border/60" />
+                    <div className="space-y-1.5 px-1.5 pb-1">
+                      <span className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+                        Unicode / IME input
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <Input
+                          type="text"
+                          data-testid="rd-ime-input"
+                          aria-label="Type Unicode or IME text"
+                          placeholder="한글 / Unicode…"
+                          value={imeDraft}
+                          onChange={(event) => setImeDraft(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" && !event.nativeEvent.isComposing && imeDraft) {
+                              event.preventDefault();
+                              handleSendUnicodeText(imeDraft);
+                            }
+                          }}
+                          className="h-7 text-[12px]"
+                        />
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="h-7 px-2 text-[11px]"
+                          data-testid="rd-ime-send"
+                          disabled={!imeDraft}
+                          onClick={() => handleSendUnicodeText(imeDraft)}
+                        >
+                          Send
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="relative">
+                <button
+                  type="button"
+                  data-testid="rd-quality-trigger"
+                  aria-label="View and quality settings"
+                  aria-expanded={openMenu === "quality"}
+                  disabled={!isConnected}
+                  title="Scale & stream quality"
+                  className={toolbarBtn(openMenu === "quality")}
+                  onClick={() => setOpenMenu((cur) => (cur === "quality" ? null : "quality"))}
+                >
+                  <SlidersHorizontal className="size-3.5" aria-hidden />
+                  <span className="hidden lg:inline">{fitMode === "fit" ? "Fit" : fitMode === "stretch" ? "Stretch" : "1:1"}</span>
+                </button>
+                {openMenu === "quality" ? (
+                  <div
+                    data-testid="rd-quality-menu"
+                    className="absolute right-0 top-full z-40 mt-1.5 w-64 rounded-lg border border-border bg-popover p-1.5 text-popover-foreground shadow-elevation-4 animate-enter motion-reduce:animate-none"
+                  >
+                    <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-muted-foreground/80">
+                      View scale
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="rd-scale-fit"
+                      className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      onClick={() => changePresentation("fit")}
+                    >
+                      <span>Fit to pane</span>
+                      {fitMode === "fit" ? <Check className="size-3.5" aria-hidden /> : null}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="rd-scale-actual"
+                      className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      onClick={() => changePresentation("actual")}
+                    >
+                      <span>1:1 Actual size</span>
+                      {fitMode === "actual" ? <Check className="size-3.5" aria-hidden /> : null}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="rd-scale-stretch"
+                      className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      onClick={() => changePresentation("stretch")}
+                    >
+                      <span>Stretch</span>
+                      {fitMode === "stretch" ? <Check aria-hidden="true" className="size-3.5" /> : null}
+                    </button>
+
+                    <div className="my-1.5 h-px bg-border/60" />
+                    <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-muted-foreground/80">
+                      Stream quality
+                    </div>
+                    {RD_QUALITY_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        data-testid={`rd-quality-${preset.id}`}
+                        disabled={!meta?.supportsStreamOptions}
+                        title={!meta?.supportsStreamOptions ? "This host does not support stream quality changes" : undefined}
+                        className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                        onClick={() => {
+                          handleSelectQuality(preset.id);
+                          setOpenMenu(null);
+                        }}
+                      >
+                        <span className="flex flex-col">
+                          <span>{preset.label}</span>
+                          <span className="text-[11px] text-muted-foreground">{preset.description}</span>
+                        </span>
+                        {qualityPreset === preset.id ? <Check className="size-3.5 shrink-0" aria-hidden /> : null}
+                      </button>
+                    ))}
+
+                    <div className="my-1.5 h-px bg-border/60" />
+                    <fieldset disabled={!meta?.supportsStreamOptions} className="space-y-2.5 px-2 py-1.5 text-[12px] disabled:opacity-50">
+                      <legend className="text-[10px] font-semibold uppercase tracking-[0.06em] text-muted-foreground/80">
+                        Stream settings
+                      </legend>
+                      <label className="flex items-center justify-between gap-2 text-[11.5px] text-foreground">
+                        <span>Frame rate</span>
+                        <span className="relative">
+                          <select
+                            aria-label="Stream frame rate"
+                            className="h-7 appearance-none rounded-md border border-input bg-background px-2 pr-6 text-[11px] font-medium tabular-nums text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                            value={meta?.targetFps ?? 60}
+                            onChange={(event) => changeStreamSetting({ fps: Number(event.target.value) })}
+                          >
+                            {[30, 60, 120].map((fps) => <option key={fps} value={fps}>{fps} fps</option>)}
+                            {meta?.targetFps && ![30, 60, 120].includes(meta.targetFps) ? <option value={meta.targetFps}>{meta.targetFps} fps</option> : null}
+                          </select>
+                          <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-1.5 top-1/2 size-3 -translate-y-1/2 text-muted-foreground" />
+                        </span>
+                      </label>
+                      <div role="group" aria-label="Bitrate ceiling" className="space-y-1.5">
+                        <p className="text-[11.5px] text-muted-foreground">Bitrate ceiling</p>
+                        <div className="grid grid-cols-2 gap-1">
+                          {[8, 25, 50, 100].map((mbps) => (
+                            <Button
+                              key={mbps}
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-7 px-2 text-[11px] tabular-nums"
+                              onClick={() => changeStreamSetting({ bitrate: mbps * 1_000_000 })}
+                            >
+                              {mbps} Mbps
+                            </Button>
+                          ))}
+                        </div>
+                      </div>
+                    </fieldset>
+
+                    <div className="my-1.5 h-px bg-border/60" />
+                    <button
+                      type="button"
+                      data-testid="rd-request-keyframe"
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      onClick={handleRefreshFrame}
+                    >
+                      <RefreshCw className="size-3.5" aria-hidden />
+                      <span>Refresh keyframe</span>
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="relative">
+                <button
+                  type="button"
+                  data-testid="rd-clipboard-trigger"
+                  aria-label="Clipboard sync"
+                  aria-expanded={openMenu === "clipboard"}
+                  disabled={!isConnected}
+                  title={clipboardAllowed ? "Clipboard sync" : "Clipboard disabled by host"}
+                  className={toolbarBtn(openMenu === "clipboard")}
+                  onClick={() => {
+                    setHasUnreadClipboard(false);
+                    setOpenMenu((cur) => (cur === "clipboard" ? null : "clipboard"));
+                  }}
+                >
+                  <span className="relative inline-flex">
+                    <Clipboard className="size-3.5" aria-hidden />
+                    {hasUnreadClipboard ? (
+                      <span
+                        data-testid="rd-clipboard-unread"
+                        className="absolute -right-0.5 -top-0.5 size-1.5 rounded-full bg-status-success"
+                      />
+                    ) : null}
+                  </span>
+                </button>
+                {openMenu === "clipboard" ? (
+                  <div
+                    data-testid="rd-clipboard-menu"
+                    className="absolute right-0 top-full z-40 mt-1.5 w-72 rounded-lg border border-border bg-popover p-3 text-popover-foreground shadow-elevation-4 animate-enter motion-reduce:animate-none"
+                  >
+                    <div className="mb-2.5 flex items-center justify-between">
+                      <span className="text-[12px] font-semibold text-foreground">Clipboard</span>
+                      {!clipboardAllowed ? (
+                        <span className="text-[11px] text-muted-foreground">Disabled on host</span>
+                      ) : null}
+                    </div>
+                    <div className="flex flex-col gap-2">
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          data-testid="rd-clipboard-send-local"
+                          disabled={!clipboardAllowed}
+                          className="h-7 justify-center px-2 text-[11px]"
+                          onClick={handleSendLocalClipboard}
+                        >
+                          Send text
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          data-testid="rd-clipboard-send-image"
+                          disabled={!clipboardAllowed}
+                          className="h-7 justify-center gap-1 px-2 text-[11px]"
+                          onClick={() => handleSendLocalClipboardImage()}
+                        >
+                          <ImageIcon className="size-3" aria-hidden="true" />
+                          Send image
+                        </Button>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <Input
+                          type="text"
+                          data-testid="rd-clipboard-input"
+                          aria-label="Text to send to remote clipboard"
+                          placeholder="Paste text/image or type…"
+                          disabled={!clipboardAllowed}
+                          value={clipboardDraft}
+                          onChange={(event) => setClipboardDraft(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" && clipboardDraft.trim()) {
+                              event.preventDefault();
+                              handleSendClipboardText(clipboardDraft);
+                            }
+                          }}
+                          className="h-7 text-[12px]"
+                        />
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="h-7 px-2.5 text-[11.5px]"
+                          data-testid="rd-clipboard-send-text"
+                          disabled={!clipboardAllowed || !clipboardDraft}
+                          onClick={() => handleSendClipboardText(clipboardDraft)}
+                        >
+                          Send
+                        </Button>
+                      </div>
+                      {remoteClipboardImage !== null ? (
+                        <div className="rounded-md border border-border bg-background/80 p-2">
+                          <div className="mb-1.5 flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-medium text-muted-foreground">
+                              Remote image ({formatByteSize(remoteClipboardImage.bytes)})
+                            </span>
+                            <button
+                              type="button"
+                              data-testid="rd-clipboard-copy-remote-image"
+                              className="text-[11px] font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                              onClick={handleCopyRemoteClipboardImage}
+                            >
+                              Copy image
+                            </button>
+                          </div>
+                          {remoteClipboardImage.url ? (
+                            <img
+                              src={remoteClipboardImage.url}
+                              alt="Remote clipboard preview"
+                              data-testid="rd-clipboard-remote-image-preview"
+                              className="max-h-28 w-full rounded border border-border/60 object-contain"
+                            />
+                          ) : (
+                            <p
+                              data-testid="rd-clipboard-remote-image-preview"
+                              className="text-[11px] text-muted-foreground"
+                            >
+                              PNG image ready ({formatByteSize(remoteClipboardImage.bytes)})
+                            </p>
+                          )}
+                        </div>
+                      ) : null}
+                      {remoteClipboard !== null ? (
+                        <div className="rounded-md border border-border bg-background/80 p-2">
+                          <div className="mb-1 flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-medium text-muted-foreground">From remote</span>
+                            <button
+                              type="button"
+                              data-testid="rd-clipboard-copy-remote"
+                              className="text-[11px] font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                              onClick={handleCopyRemoteClipboard}
+                            >
+                              Copy
+                            </button>
+                          </div>
+                          <p
+                            data-testid="rd-clipboard-remote-preview"
+                            className="max-h-20 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] text-foreground"
+                          >
+                            {remoteClipboard}
+                          </p>
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="relative">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  data-testid="rd-files-input"
+                  aria-label="Choose files to upload"
+                  className="hidden"
+                  onChange={handleFileInputChange}
+                />
+                <button
+                  type="button"
+                  data-testid="rd-files-trigger"
+                  aria-label="File transfer"
+                  aria-expanded={openMenu === "files"}
+                  disabled={!isConnected}
+                  title="Upload or download files"
+                  className={toolbarBtn(openMenu === "files")}
+                  onClick={() => setOpenMenu((cur) => (cur === "files" ? null : "files"))}
+                >
+                  <FolderUp className="size-3.5" aria-hidden />
+                  <span className="hidden lg:inline">Files</span>
+                </button>
+                {openMenu === "files" ? (
+                  <div
+                    data-testid="rd-files-menu"
+                    className="absolute right-0 top-full z-40 mt-1.5 w-80 rounded-lg border border-border bg-popover p-3 text-popover-foreground shadow-elevation-4 animate-enter motion-reduce:animate-none"
+                  >
+                    <div className="mb-2.5 flex items-center justify-between gap-2">
+                      <span className="text-[12px] font-semibold text-foreground">File transfer</span>
+                      {transferBusy ? (
+                        <span className="text-[11px] text-muted-foreground">Transferring…</span>
+                      ) : null}
+                    </div>
+                    <div className="space-y-3">
+                      <div className="space-y-1.5">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          data-testid="rd-files-upload-btn"
+                          disabled={transferBusy}
+                          className="h-7 w-full justify-center gap-1.5 text-[11.5px]"
+                          onClick={() => fileInputRef.current?.click()}
+                        >
+                          <Upload className="size-3.5" aria-hidden="true" />
+                          Choose files to upload
+                        </Button>
+                        <p className="text-[11px] text-muted-foreground">
+                          Or drag and drop files anywhere onto the remote desktop.
+                        </p>
+                      </div>
+
+                      <div className="h-px bg-border/60" />
+
+                      <div className="space-y-1.5">
+                        <span className="block text-[11px] font-medium text-muted-foreground">
+                          Download from remote
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <Input
+                            type="text"
+                            data-testid="rd-files-download-input"
+                            aria-label="Remote file path to download"
+                            placeholder="~/Downloads/file.txt"
+                            disabled={transferBusy}
+                            value={downloadPathDraft}
+                            onChange={(event) => setDownloadPathDraft(event.target.value)}
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter" && downloadPathDraft.trim()) {
+                                event.preventDefault();
+                                handleDownloadRemoteFile();
+                              }
+                            }}
+                            className="h-7 font-mono text-[11.5px]"
+                          />
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="h-7 gap-1 px-2.5 text-[11.5px]"
+                            data-testid="rd-files-download-btn"
+                            disabled={transferBusy || !downloadPathDraft.trim()}
+                            onClick={handleDownloadRemoteFile}
+                          >
+                            <Download className="size-3" aria-hidden="true" />
+                            Get
+                          </Button>
+                        </div>
+                      </div>
+
+                      {fileTransfers.length > 0 ? (
+                        <>
+                          <div className="h-px bg-border/60" />
+                          <ul
+                            data-testid="rd-files-history"
+                            aria-label="Recent file transfers"
+                            className="max-h-36 space-y-1.5 overflow-y-auto"
+                          >
+                            {fileTransfers.map((item) => (
+                              <li
+                                key={item.id}
+                                className="rounded-md border border-border/70 bg-background/70 px-2 py-1.5 text-[11px]"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="truncate font-medium text-foreground">
+                                    {item.direction === "upload" ? "↑ " : "↓ "}
+                                    {item.name}
+                                  </span>
+                                  <span className="shrink-0 font-mono tabular-nums text-muted-foreground">
+                                    {formatByteSize(item.bytes)}
+                                  </span>
+                                </div>
+                                <div className="mt-0.5 flex items-center justify-between gap-2">
+                                  <span className="truncate font-mono text-muted-foreground" title={item.path}>
+                                    {item.path}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="shrink-0 font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                                    onClick={() => {
+                                      void navigator.clipboard?.writeText(item.path).then(
+                                        () => showNotice("info", "Copied file path"),
+                                        () => undefined,
+                                      );
+                                    }}
+                                  >
+                                    Copy path
+                                  </button>
+                                </div>
+                              </li>
+                            ))}
+                          </ul>
+                        </>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+
+              <button
+                type="button"
+                data-testid="rd-audio-toggle"
+                aria-label={audioMuted ? "Unmute remote audio" : "Mute remote audio"}
+                aria-pressed={audioMuted}
+                disabled={!isConnected}
+                title={audioMuted ? "Unmute remote audio" : "Mute remote audio"}
+                className={toolbarBtn(audioMuted)}
+                onClick={handleToggleAudio}
+              >
+                {audioMuted ? <VolumeX className="size-3.5" aria-hidden /> : <Volume2 className="size-3.5" aria-hidden />}
+              </button>
+
+              <button
+                type="button"
+                data-testid="rd-fullscreen-toggle"
+                aria-label={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
+                aria-pressed={isFullscreen}
+                title={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
+                className={toolbarBtn(isFullscreen)}
+                onClick={handleToggleFullscreen}
+              >
+                {isFullscreen ? <Minimize2 className="size-3.5" aria-hidden /> : <Maximize2 className="size-3.5" aria-hidden />}
+              </button>
+
+              <span className="mx-1 h-4 w-px bg-border" aria-hidden />
+
+              <button
+                type="button"
+                data-testid="rd-reconnect-btn"
+                aria-label="Reconnect remote desktop"
+                title="Reconnect"
+                className={toolbarBtn(false)}
+                onClick={handleReconnect}
+              >
+                <RefreshCw className="size-3.5" aria-hidden />
+              </button>
+
+              {!canRetry ? (
+                <button
+                  type="button"
+                  data-testid="rd-disconnect-btn"
+                  aria-label="Disconnect remote desktop"
+                  title="Disconnect"
+                  className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  onClick={() => {
+                    if (isConnected) { releasePressedKeys(); exitPointerLock(); setConfirmDisconnect(true); }
+                    else handleDisconnect();
+                  }}
+                >
+                  <Power className="size-3.5" aria-hidden />
+                  <span className="hidden sm:inline">Disconnect</span>
+                </button>
+              ) : null}
+            </div>
           </div>
 
-          <button
-            type="button"
-            data-testid="rd-audio-toggle"
-            aria-label={audioMuted ? "Unmute remote audio" : "Mute remote audio"}
-            aria-pressed={audioMuted}
-            disabled={!isConnected}
-            title={audioMuted ? "Unmute remote audio" : "Mute remote audio"}
-            className={toolbarBtn(audioMuted)}
-            onClick={handleToggleAudio}
+          <div
+            hidden={!detailsOpen}
+            data-testid="rd-session-details"
+            className="relative z-20 shrink-0 rounded-b-xl border-t border-border/70 px-3 py-2.5"
           >
-            {audioMuted ? <VolumeX className="h-3.5 w-3.5" aria-hidden /> : <Volume2 className="h-3.5 w-3.5" aria-hidden />}
-          </button>
+            <h2 className="mb-2 text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+              Session details
+            </h2>
+            <RemoteDesktopToolbar
+              rdSessionId={rdSessionId}
+              connected={isConnected}
+              playoutMode={playoutMode}
+              scaleMode={scaleMode}
+              audioMuted={audioMuted}
+              audioVolume={audioVolume}
+              statsOpen={statsOpen}
+              pointerLocked={pointerLocked}
+              refreshHz={refreshHz}
+              onPlayoutModeChange={changePlayoutMode}
+              onScaleModeChange={changeScaleMode}
+              onAudioChange={changeAudio}
+              onToggleStats={toggleStats}
+              onTogglePointerLock={togglePointerLock}
+            />
+            <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
+              <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground">
+                <span>Cursor</span>
+                <span className="relative">
+                  <select
+                    aria-label="Cursor presentation"
+                    value={cursorMode}
+                    onChange={(event) => setCursorMode(event.target.value as typeof cursorMode)}
+                    className={detailSelectClass}
+                  >
+                    <option value="local">Local</option>
+                    <option value="remote">Remote</option>
+                    <option value="hidden">Hidden</option>
+                  </select>
+                  <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                </span>
+              </label>
 
-          <button
-            type="button"
-            data-testid="rd-fullscreen-toggle"
-            aria-label={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
-            aria-pressed={isFullscreen}
-            title={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
-            className={toolbarBtn(isFullscreen)}
-            onClick={handleToggleFullscreen}
-          >
-            {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" aria-hidden /> : <Maximize2 className="h-3.5 w-3.5" aria-hidden />}
-          </button>
+              <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground">
+                <span>Scroll</span>
+                <span className="relative">
+                  <select
+                    aria-label="Scroll sensitivity"
+                    value={scrollSensitivity}
+                    onChange={(event) => setScrollSensitivity(Number(event.target.value))}
+                    className={detailSelectClass}
+                  >
+                    {[0.25, 0.5, 1, 2, 4].map((value) => <option key={value} value={value}>{value}x</option>)}
+                  </select>
+                  <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                </span>
+              </label>
 
-          <span className="mx-1 h-3.5 w-px bg-border" aria-hidden />
+              <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground">
+                <span>Codec</span>
+                <span className="relative">
+                  <select
+                    aria-label="Stream codec"
+                    disabled={!isConnected || !meta?.supportsStreamOptions}
+                    defaultValue="auto"
+                    onChange={(event) => {
+                      if (!rdSessionId) return;
+                      void rdSetOptions(rdSessionId, { codec: event.target.value as "auto" | "h264" | "hevc" }).catch((error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))));
+                    }}
+                    className={detailSelectClass}
+                  >
+                    <option value="auto">Auto</option>
+                    <option value="h264">H.264</option>
+                    <option value="hevc">HEVC</option>
+                  </select>
+                  <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                </span>
+              </label>
 
-          <button
-            type="button"
-            data-testid="rd-reconnect-btn"
-            aria-label="Reconnect remote desktop"
-            title="Reconnect"
-            className={toolbarBtn(false)}
-            onClick={handleReconnect}
-          >
-            <RefreshCw className="h-3.5 w-3.5" aria-hidden />
-          </button>
+              <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground">
+                <span>Audio output</span>
+                <span className="relative">
+                  <select
+                    aria-label="Audio output device"
+                    value={selectedAudioDevice}
+                    disabled={!isConnected || audioDevices.length === 0}
+                    onChange={(event) => {
+                      const nextDevice = event.target.value;
+                      if (!rdSessionId) return;
+                      void rdSetAudioDevice(rdSessionId, nextDevice || null).then(() => setSelectedAudioDevice(nextDevice), (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))));
+                    }}
+                    className={detailSelectClass}
+                  >
+                    <option value="">System default</option>
+                    {audioDevices.map((device) => (
+                      <option key={device.name} value={device.name}>{device.isDefault ? `${device.name} (Default)` : device.name}</option>
+                    ))}
+                  </select>
+                  <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                </span>
+              </label>
 
-          {!canRetry ? (
-            <button
-              type="button"
-              data-testid="rd-disconnect-btn"
-              aria-label="Disconnect remote desktop"
-              title="Disconnect"
-              className="inline-flex h-6 items-center rounded px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              onClick={() => {
-                if (isConnected) { releasePressedKeys(); exitPointerLock(); setConfirmDisconnect(true); }
-                else handleDisconnect();
-              }}
-            >
-              <Power className="h-3.5 w-3.5" aria-hidden />
-              <span className="ml-1">Disconnect</span>
-            </button>
-          ) : null}
+              <div className="flex flex-col justify-end">
+                <label className="flex h-7 cursor-pointer items-center gap-2 rounded-md border border-input bg-background px-2.5 text-[11.5px] font-medium text-foreground transition-colors hover:bg-surface-hover">
+                  <input
+                    type="checkbox"
+                    aria-label="Share clipboard"
+                    checked={clipboardEnabled}
+                    disabled={!isConnected}
+                    onChange={(event) => {
+                      const enabled = event.target.checked;
+                      if (!rdSessionId) return;
+                      void rdSetOptions(rdSessionId, { clipboardEnabled: enabled }).then(() => setClipboardEnabled(enabled), (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))));
+                    }}
+                    className="size-3.5 rounded border-border accent-primary"
+                  />
+                  <span className="truncate">Share clipboard</span>
+                </label>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 
-      </div>
-      </div>
       <div
         ref={containerRef}
         className={
@@ -1773,8 +2473,8 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
           data-rd-fit-mode={fitMode}
           className={
             fitMode === "actual"
-              ? "shrink-0 outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
-              : cn("h-full w-full outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring", fitMode === "stretch" ? "object-fill" : "object-contain")
+              ? "shrink-0 touch-none outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+              : cn("h-full w-full touch-none outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring", fitMode === "stretch" ? "object-fill" : "object-contain")
           }
           style={{
             pointerEvents: occluded || !visible ? "none" : undefined,
@@ -1786,56 +2486,123 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
           }}
           onPointerDown={handlePointerDown}
           onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
           onPointerMove={handlePointerMove}
           onContextMenu={(event) => event.preventDefault()}
           onKeyDown={(event) => handleKey(event, true)}
           onKeyUp={(event) => handleKey(event, false)}
+          onCompositionEnd={handleCompositionEnd}
           onBlur={releasePressedKeys}
         />
+        {fileDragActive ? (
+          <div
+            data-testid="rd-file-drop-overlay"
+            className="pointer-events-none absolute inset-4 z-30 flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-border bg-popover/90 p-6 text-center shadow-elevation-4 backdrop-blur-sm"
+          >
+            <Upload aria-hidden="true" className="size-7 text-foreground" />
+            <p className="text-[14px] font-semibold text-foreground">
+              Drop files to upload to {label}
+            </p>
+            <p className="text-[12px] text-muted-foreground">
+              Files are uploaded securely to the remote host&apos;s temporary paste folder.
+            </p>
+          </div>
+        ) : null}
         <RemoteDesktopStatsOverlay rdSessionId={rdSessionId} open={statsOpen} visible={surfaceVisible} />
-        {renderError ? <div role="alert" className="absolute bottom-4 left-4 z-20 rounded-lg border border-border bg-background p-3 text-[13px] text-destructive">
-          <p>{renderError}</p>
-          <Button type="button" size="sm" variant="outline" onClick={() => { setRenderError(null); handleRefreshFrame(); }}>Retry video</Button>
-        </div> : null}
+        {renderError ? (
+          <div role="alert" className="absolute bottom-4 left-4 z-20 flex items-center gap-3 rounded-lg border border-border bg-popover px-3.5 py-2.5 text-[12.5px] text-destructive shadow-elevation-3">
+            <p>{renderError}</p>
+            <Button type="button" size="sm" variant="outline" className="h-7 shrink-0 text-[11px]" onClick={() => { setRenderError(null); handleRefreshFrame(); }}>
+              Retry video
+            </Button>
+          </div>
+        ) : null}
         {showOverlay ? (
           <div
             data-testid="remote-desktop-overlay"
             data-scrim={scrim ? "true" : "false"}
             className={cn(
-              "absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 p-6 text-center bg-background/95",
+              "absolute inset-0 z-20 flex flex-col items-center justify-center p-6 text-center bg-background/95",
               scrim && "bg-background/95 backdrop-blur-sm",
             )}
           >
-            {canRetry ? <Monitor aria-hidden="true" className="size-8 text-muted-foreground" /> : <LoaderCircle aria-hidden="true" className="size-8 animate-spin text-primary motion-reduce:animate-none" />}
-            <p className="text-[13px] font-medium text-foreground">{label}</p>
-            <p
-              role={status === "error" ? "alert" : "status"}
-              data-testid="remote-desktop-status"
-              className={cn("max-w-sm text-[15px] font-semibold", statusColor)}
-            >
-              {statusText}
-            </p>
-            {!canRetry ? (
-              <>
-                <p className="text-[13px] text-muted-foreground">{waitingForVideo ? "Connected. Waiting for the first frame." : "Establishing a secure session"}</p>
-                <ol aria-label="Connection progress" className="flex gap-2 text-[12px] text-muted-foreground">
-                  <li aria-current={!waitingForVideo ? "step" : undefined} className={cn("rounded-full border border-border px-3 py-1", waitingForVideo && "text-status-success")}>{waitingForVideo ? <Check aria-hidden="true" className="mr-1 inline size-3" /> : null}Connect</li>
-                  <li aria-current={waitingForVideo ? "step" : undefined} className="rounded-full border border-border px-3 py-1">First frame</li>
-                </ol>
-                <Button type="button" size="sm" variant="outline" data-testid="rd-cancel-connect" onClick={handleDisconnect}>Cancel</Button>
-              </>
-            ) : null}
-            {canRetry ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="pointer-events-auto"
-                onClick={handleReconnect}
-              >
-                Reconnect
-              </Button>
-            ) : null}
+            <div className="flex w-full max-w-sm flex-col items-center gap-3.5 rounded-2xl border border-border bg-panel/95 p-6 shadow-elevation-3">
+              <span className="flex size-12 items-center justify-center rounded-xl border border-border/60 bg-background/80">
+                {status === "error" ? (
+                  <AlertCircle aria-hidden="true" className="size-6 text-destructive" />
+                ) : canRetry ? (
+                  <Monitor aria-hidden="true" className="size-6 text-muted-foreground" />
+                ) : (
+                  <LoaderCircle aria-hidden="true" className="size-6 animate-spin text-primary motion-reduce:animate-none" />
+                )}
+              </span>
+
+              <div className="space-y-1">
+                <p className="text-[12px] font-medium text-muted-foreground">{label}</p>
+                <p
+                  role={status === "error" ? "alert" : "status"}
+                  data-testid="remote-desktop-status"
+                  className={cn("max-w-xs text-[15px] font-semibold leading-snug", statusColor)}
+                >
+                  {statusText}
+                </p>
+              </div>
+
+              {!canRetry ? (
+                <>
+                  <p className="text-[12.5px] text-muted-foreground">
+                    {waitingForVideo ? "Connected. Waiting for the first frame." : "Establishing a secure session"}
+                  </p>
+                  <ol aria-label="Connection progress" className="flex items-center gap-2 text-[11.5px]">
+                    <li
+                      aria-current={!waitingForVideo ? "step" : undefined}
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-full border px-3 py-1 font-medium",
+                        waitingForVideo
+                          ? "border-status-success-border/40 bg-status-success-container text-status-success-on"
+                          : "border-border bg-accent text-foreground",
+                      )}
+                    >
+                      {waitingForVideo ? <Check aria-hidden="true" className="size-3" /> : null}
+                      Connect
+                    </li>
+                    <li
+                      aria-current={waitingForVideo ? "step" : undefined}
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-full border px-3 py-1 font-medium",
+                        waitingForVideo
+                          ? "border-border bg-accent text-foreground"
+                          : "border-border/60 bg-background/50 text-muted-foreground",
+                      )}
+                    >
+                      First frame
+                    </li>
+                  </ol>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="mt-1 h-8 px-4 text-[12px]"
+                    data-testid="rd-cancel-connect"
+                    onClick={handleDisconnect}
+                  >
+                    Cancel
+                  </Button>
+                </>
+              ) : null}
+
+              {canRetry ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="default"
+                  className="pointer-events-auto mt-1 h-8 px-4 text-[12px]"
+                  onClick={handleReconnect}
+                >
+                  Reconnect
+                </Button>
+              ) : null}
+            </div>
           </div>
         ) : null}
       </div>

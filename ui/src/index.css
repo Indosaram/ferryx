@@ -278,6 +278,17 @@ body {
   -webkit-user-select: none;
 }
 
+::selection {
+  background: rgb(var(--primary-rgb) / 0.24);
+  color: var(--foreground);
+}
+
+input,
+textarea,
+[contenteditable="true"] {
+  caret-color: var(--foreground);
+}
+
 /* Native touch feel: no page rubber-band or pull-to-reload, no grey tap flash, no
    double-tap-zoom wait or long-press callout on controls. Text selection is untouched.
    `:where` keeps these at zero specificity so utilities such as `touch-none` still win. */
