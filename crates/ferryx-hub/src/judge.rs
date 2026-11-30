@@ -2008,9 +2008,8 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
 
     /// Seeds `judge_calls` rows for `purpose` in the order they were made: `failed`, then `ok`.
     async fn seed_calls(pool: &SqlitePool, purpose: &str, failed: usize, ok: usize) {
-        let outcomes = std::iter::repeat("failed")
-            .take(failed)
-            .chain(std::iter::repeat("ok").take(ok));
+        let outcomes = std::iter::repeat_n("failed", failed)
+            .chain(std::iter::repeat_n("ok", ok));
         for outcome in outcomes {
             sqlx::query(
                 "INSERT INTO judge_calls(id, purpose, kind, ms, outcome, used_fallback, created_at) VALUES(?, ?, 'choice', 1, ?, 0, ?)",

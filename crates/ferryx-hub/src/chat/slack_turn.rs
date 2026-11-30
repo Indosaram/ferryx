@@ -873,7 +873,9 @@ pub fn turn_report(turn: &SessionTurn, text: &str) -> crate::report_gate::Report
         text,
     );
     if !turn.text.starts_with("[LANE_EVENT]") {
-        report.reply_to_owner = turn.status_ts.is_some();
+        // Any turn that is not a hub-started lane event is the owner's own message (Slack or the
+        // dashboard), so its answer is a reply the owner is waiting for.
+        report.reply_to_owner = true;
         return report;
     }
     // Event identity, not model phrasing, shares a topic with the original inbox alert.

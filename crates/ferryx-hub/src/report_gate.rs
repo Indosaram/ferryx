@@ -250,7 +250,7 @@ fn progress_only(body: &str) -> bool {
     let korean = KOREAN_RE.get_or_init(|| Regex::new(KOREAN_NARRATION.narration).expect("static regex"));
     let english = ENGLISH_RE.get_or_init(|| Regex::new(ENGLISH_NARRATION.narration).expect("static regex"));
     let mut sentences = 0;
-    for raw in body.split_inclusive(|ch: char| matches!(ch, '.' | '!' | '?' | '\n' | '。' | '！' | '？')) {
+    for raw in body.split_inclusive(|ch: char| ['.', '!', '?', '\n', '。', '！', '？'].contains(&ch)) {
         let sentence = raw.trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '.' | '!' | '?' | '。' | '！' | '？'));
         if sentence.is_empty() {
             continue;
