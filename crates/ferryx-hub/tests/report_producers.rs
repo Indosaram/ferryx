@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
-use ferryx_hub::{judge::Judge, lanes::kibitzer::{ensure_schema, ensure_lead, evaluate_at, ModelTurn}};
+use ferryx_hub::lanes::kibitzer::{ensure_schema, ensure_lead, evaluate_at, ModelTurn};
 
 struct Scripted { text: String }
 

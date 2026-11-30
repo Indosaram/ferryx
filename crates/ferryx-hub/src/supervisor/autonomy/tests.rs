@@ -4,6 +4,7 @@
 use std::sync::Mutex;
 
 use super::*;
+use crate::lanes::oversight::AgentState;
 use crate::meta::mhc_supervisor::{
     parse_work_call, FleetSource, SessionTools, WorkToolCall,
 };

@@ -1141,8 +1141,6 @@ pub async fn run_session_turn(
     let held: Arc<Mutex<Option<String>>> = Arc::default();
     let relay_held = held.clone();
     let relay = super::slack::spawn_carrying_test_api(async move {
-        let judge = crate::judge::Judge::from_config(crate::judge::typesafe_from_env())
-            .with_pool(relay_pool.clone());
         while let Some(text) = interim.recv().await {
             let (text, claims) = if super::report_claims::enabled() {
                 super::report_claims::strip_interim(&text)
@@ -1150,7 +1148,7 @@ pub async fn run_session_turn(
                 (text, Vec::new())
             };
             if !text.trim().is_empty() {
-                relay_interim(&relay_pool, &judge, &relay_turn, relay_status.as_ref(), &relay_held, &text)
+                relay_interim(&relay_pool, &relay_turn, relay_status.as_ref(), &relay_held, &text)
                     .await;
             }
             if let Some(target) = &relay_target {
@@ -1421,7 +1419,6 @@ fn gate_session(channel: &str, turn: &SessionTurn) -> String {
 /// dashboard session keeps every interim message in its transcript.
 async fn relay_interim(
     pool: &SqlitePool,
-    judge: &crate::judge::Judge,
     turn: &SessionTurn,
     status: Option<&StatusDriver>,
     held: &Mutex<Option<String>>,
