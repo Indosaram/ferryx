@@ -739,6 +739,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
         <RemoteSidebar
           sections={sidebarSections}
           density={desktopSidebar ? "compact" : "touch"}
+          groupedTouch={inline && !desktopSidebar}
           pending={pending ? { machineId: pending.machineId ?? null, workspaceId: pending.workspaceId, worktreeSlug: pending.worktreeSlug } : null}
           onSelect={(target) => {
             onSelectorOpenChange(false);

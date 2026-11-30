@@ -72,6 +72,7 @@ export type RemoteSidebarPending = {
 export type RemoteSidebarProps = {
   readonly sections: readonly RemoteSidebarSection[];
   readonly density: SidebarDensity;
+  readonly groupedTouch?: boolean;
   readonly pending: RemoteSidebarPending | null;
   readonly onSelect: (target: RemoteSidebarTarget) => void;
   readonly onRetrySection?: (machineId: string) => void;
@@ -441,6 +442,7 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
   const allSections = sidebar.view === "worktrees" ? sidebar.sections : sidebar.sections.slice(0, 1);
   if (allSections.length === 0) return <>{sidebar.status}</>;
   const touch = sidebar.density === "touch";
+  const groupedTouch = touch && sidebar.groupedTouch === true;
   const showHostChips = touch && sidebar.view === "worktrees" && allSections.length > 1;
   const activeMachineFilter =
     showHostChips && selectedMachineId !== "all" && allSections.some((s) => s.machineId === selectedMachineId)
@@ -452,7 +454,7 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
       : allSections.filter((s) => s.machineId === activeMachineFilter);
   const heading = visibleSections.length > 1 || (showHostChips && activeMachineFilter !== "all");
   const list = visibleSections.map((section, index) =>
-    touch ? (
+    groupedTouch ? (
       <TouchWorktreeSection
         key={section.machineId}
         section={section}
@@ -468,6 +470,7 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
         sidebar={sidebar}
         first={index === 0}
         heading={heading}
+        {...(touch ? { sharedQuery: query } : {})}
       />
     ),
   );
