@@ -177,6 +177,17 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     expect(p.actions.turnOn).toHaveBeenCalled();
   });
 
+  it("suppresses the setup card and zero-session subtitle when standby already accounts for the offline holder", () => {
+    renderHome({
+      state: { kind: "ready", snapshot: { ...panelSnapshotFixture, setupRequired: true } },
+      lease: <div data-testid="standby-lease-stub">Standby</div>,
+      suppressSetupCard: true,
+    });
+    expect(screen.getByTestId("standby-lease-stub")).toBeInTheDocument();
+    expect(screen.queryByTestId("setup-card")).toBeNull();
+    expect(screen.queryByText(/Watching 0 sessions/)).toBeNull();
+  });
+
   it("shows the loading and error states with the pull hint", () => {
     const { unmount } = renderHome({ state: { kind: "loading" } });
     expect(screen.getByTestId("phone-panel-loading")).toBeInTheDocument();

@@ -1825,6 +1825,7 @@ fn machines_without_lease(
     let mut names: Vec<String> = hosts
         .iter()
         .filter(|host| host.grant_scope == GrantScope::Machine)
+        .filter(|host| host.online)
         .filter(|host| !peers.capable.contains(&host.machine_id))
         .filter(|host| seen.insert(host.machine_id.clone()))
         .map(|host| if host.display_label.is_empty() { host.machine_id.clone() } else { host.display_label.clone() })
@@ -2074,11 +2075,15 @@ fn drop_observation_on_standby(what: &str, observation: impl FnOnce() -> Value) 
     };
     let holder = holder_link::Holder { machine_id: holder_machine_id, label: holder_label };
     if holder.machine_id.is_none() && holder.label.is_none() {
-        note_dropped(what, &holder);
+        if holder_paired() {
+            note_dropped(what, &holder);
+        }
         return true;
     }
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        note_dropped(what, &holder);
+        if holder_paired() {
+            note_dropped(what, &holder);
+        }
         return true;
     };
     let observation = observation();
@@ -2088,9 +2093,14 @@ fn drop_observation_on_standby(what: &str, observation: impl FnOnce() -> Value) 
         let sent = holder_link::LINK
             .forward(&holder, &hosts, &holder_link::AccountService, holder_observe(observation))
             .await;
-        if let Err(failure) = sent {
-            tracing::debug!(code = %failure.code, "observation not forwarded");
-            note_dropped(&what, &holder);
+        match sent {
+            Ok(_) => OBSERVE_DROPPED.store(0, std::sync::atomic::Ordering::Relaxed),
+            Err(failure) => {
+                tracing::debug!(code = %failure.code, "observation not forwarded");
+                if holder_paired() {
+                    note_dropped(&what, &holder);
+                }
+            }
         }
     });
     true
@@ -6948,7 +6958,7 @@ mod tests {
         use crate::daemon::supervisor_lease_client::LeasePeers;
         let mut desk = paired_host("mach-c");
         desk.display_label = "Desk".into();
-        let hosts = [paired_host("mach-a"), desk];
+        let hosts = [paired_host("mach-a"), desk.clone()];
         let peers = |capable: &[&str], count| LeasePeers {
             capable: capable.iter().map(|id| (*id).to_owned()).collect(),
             account_machine_count: Some(count),
@@ -6962,6 +6972,15 @@ mod tests {
             ["Laptop A", "Desk", "1 unpaired machine"]
         );
         assert_eq!(machines_without_lease(Some(&peers(&["me"], 3)), &[]), ["2 unpaired machines"]);
+
+        let mut offline_desk = paired_host("mach-off");
+        offline_desk.display_label = "Offline Desk".into();
+        offline_desk.online = false;
+        assert!(
+            !machines_without_lease(Some(&peers(&["me", "mach-a", "mach-c"], 4)), &[paired_host("mach-a"), desk, offline_desk])
+                .contains(&"Offline Desk".to_owned()),
+            "offline paired hosts are not running a competing supervisor"
+        );
     }
 
     /// A forwarding standby is the holder's paired host `<origin>/host/<machine>`, the key the

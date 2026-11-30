@@ -171,6 +171,8 @@ export type SupervisorHubState = {
   observeDropped?: number;
   /** Why this standby would not take over now. Absent: nothing blocks a promotion. */
   promotionBlockReason?: string;
+  /** Machine-readable block code paired with `promotionBlockReason` when present. */
+  promotionBlockCode?: string;
   /** Machines the holder could not push its fence to; their sessions wait. */
   unreachableHosts?: string[];
   /** Account machines whose daemon does not speak the supervisor lease (each would run its own supervisor). */
@@ -178,6 +180,7 @@ export type SupervisorHubState = {
 };
 
 const LEASE_ROLES: ReadonlySet<string> = new Set(["holder", "provisional", "standby", "unleased"]);
+const HUB_STOPPED_MESSAGE = "the hub is stopped on this machine, so it does not take over";
 
 /** Standby or unleased: another computer runs the account supervisor; this one must not. */
 export function isStandbyRole(role: SupervisorLeaseRole | null | undefined): boolean {
@@ -198,13 +201,17 @@ export function leaseNotices(hub: SupervisorHubState, here: string): LeaseNotice
     notices.push({ kind: "unreachable-hosts", text: `The supervisor cannot reach ${unreachable.join(", ")}. Sessions there wait until it is reachable again.` });
   }
   const dropped = hub.observeDropped ?? 0;
-  if (dropped > 0) {
+  if (dropped > 0 && hub.holderPaired !== false) {
     notices.push({ kind: "observe-dropped", text: `${here} dropped ${dropped} pane update${dropped === 1 ? "" : "s"} because no paired supervisor took ${dropped === 1 ? "it" : "them"}.` });
   }
-  if (hub.promotionBlockReason) {
+  const intentionallyStopped =
+    hub.promotionBlockCode === "HUB_STOPPED" || hub.promotionBlockReason === HUB_STOPPED_MESSAGE;
+  if (hub.promotionBlockReason && !intentionallyStopped) {
     notices.push({ kind: "promotion-blocked", text: `${here} will not take over the supervisor: ${hub.promotionBlockReason}` });
   }
-  const withoutLease = hub.machinesWithoutLease ?? [];
+  // Generic "N unpaired machine(s)" comes from subtracting online lease contacts from every
+  // historically enrolled account machine; offline/retired VMs should not warn on every open.
+  const withoutLease = (hub.machinesWithoutLease ?? []).filter((name) => !/^\d+\s+unpaired machines?$/i.test(name));
   if (withoutLease.length > 0) {
     notices.push({ kind: "machines-without-lease", text: `Machines without lease support: ${withoutLease.join(", ")}. Update them so only one supervisor runs.` });
   }
@@ -225,6 +232,11 @@ function blockReason(value: unknown): string | undefined {
   if (text) return text;
   const raw = value && typeof value === "object" ? (value as Record<string, unknown>) : null;
   return optionalText(raw?.message) ?? optionalText(raw?.reason) ?? optionalText(raw?.code) ?? undefined;
+}
+
+function blockCode(value: unknown): string | undefined {
+  const raw = value && typeof value === "object" ? (value as Record<string, unknown>) : null;
+  return optionalText(raw?.code) ?? undefined;
 }
 
 /**
@@ -261,6 +273,8 @@ function leaseStatus(raw: Record<string, unknown>): Partial<SupervisorHubState> 
   if (observeDropped !== undefined) status.observeDropped = observeDropped;
   const promotionBlockReason = blockReason(raw.promotionBlockReason);
   if (promotionBlockReason) status.promotionBlockReason = promotionBlockReason;
+  const promotionBlockCode = blockCode(raw.promotionBlockReason);
+  if (promotionBlockCode) status.promotionBlockCode = promotionBlockCode;
   const unreachableHosts = hostList(raw.unreachableHosts);
   if (unreachableHosts) status.unreachableHosts = unreachableHosts;
   const machinesWithoutLease = Array.isArray(raw.machinesWithoutLease)

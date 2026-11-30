@@ -1975,6 +1975,7 @@ export const RemoteHostConnection: React.FC<{
     daemonEpoch?: string | null;
     /** Ephemeral like sessionId: a published Inbox row opens only what already runs. */
     attachOnly?: boolean;
+    createTerminal?: boolean;
     continuitySource?: "explicit" | "restore" | "follow";
     continuityPublication?: PhoneContinuityPublication | null;
   } | null>(null);
@@ -3565,7 +3566,7 @@ export const RemoteHostConnection: React.FC<{
       ...(target.sessionId ? { sessionId: target.sessionId } : {}),
       ...(target.daemonEpoch ? { daemonEpoch: target.daemonEpoch } : {}),
       ...(target.attachOnly ? { attachOnly: true } : {}),
-    }, false, target.continuitySource ?? "explicit", target.continuityPublication).then((confirmed) => {
+    }, Boolean(target.createTerminal), target.continuitySource ?? "explicit", target.continuityPublication).then((confirmed) => {
       if (target.continuitySource !== "restore" || generation !== accountSelectionGenerationRef.current ||
         account !== accountSessionTokenRef.current) return;
       restoreAttemptInFlightRef.current = false;
@@ -6348,16 +6349,28 @@ export const RemoteHostConnection: React.FC<{
   const [newWorktreeName, setNewWorktreeName] = useState("");
   const [newWorktreeError, setNewWorktreeError] = useState<string | null>(null);
   const [newWorktreeBusy, setNewWorktreeBusy] = useState(false);
+  const [worktreeFilterMachineId, setWorktreeFilterMachineId] = useState<string | "all">("all");
+  const [newWorktreeTarget, setNewWorktreeTarget] = useState<{
+    machineId: string | null;
+    workspaceId: string;
+    machineDisplayName?: string;
+  } | null>(null);
   const newWorktreeSlug = worktreeSlugFrom(newWorktreeName);
-  const createWorktree = useCallback(() => {
-    if (!model.context.workspaceId || !token) return;
+  const openWorktreeDialogFor = useCallback((target: { machineId: string | null; workspaceId: string; machineDisplayName?: string } | null) => {
+    if (!target?.workspaceId || target.workspaceId.startsWith("ssh:")) return;
+    setNewWorktreeTarget(target);
     setNewWorktreeName("");
     setNewWorktreeError(null);
     setNewWorktreeOpen(true);
-  }, [model.context.workspaceId, token]);
+  }, []);
+  const createWorktree = useCallback(() => {
+    if (!model.context.workspaceId || !token) return;
+    openWorktreeDialogFor({ machineId: activeMachineId, workspaceId: model.context.workspaceId });
+  }, [activeMachineId, model.context.workspaceId, openWorktreeDialogFor, token]);
   const submitNewWorktree = useCallback(async () => {
-    const workspaceId = model.context.workspaceId;
-    if (!workspaceId || !token || newWorktreeBusy) return;
+    const target = newWorktreeTarget ?? (model.context.workspaceId ? { machineId: activeMachineId, workspaceId: model.context.workspaceId } : null);
+    const workspaceId = target?.workspaceId ?? null;
+    if (!workspaceId || newWorktreeBusy) return;
     const slug = worktreeSlugFrom(newWorktreeName);
     if (!slug) {
       setNewWorktreeError("Use letters, numbers or dashes.");
@@ -6366,34 +6379,79 @@ export const RemoteHostConnection: React.FC<{
     setNewWorktreeError(null);
     setCreationError(null);
     setNewWorktreeBusy(true);
+    let acquiredConn: Awaited<ReturnType<typeof accountDiscovery.acquireConnection>> = null;
     try {
-      const response = await remoteFetch(transportBaseUrl, "/api/v1/workspace/worktrees", {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          requestId: crypto.randomUUID(),
-          workspaceId,
-          worktree: { wsId: workspaceId, slug },
-        }),
+      const targetMachineId = target?.machineId ?? null;
+      const useActive = Boolean(token) && (!isAccountMode || !targetMachineId || targetMachineId === activeMachineId);
+      const payloadBody = JSON.stringify({
+        requestId: crypto.randomUUID(),
+        workspaceId,
+        worktree: { wsId: workspaceId, slug },
       });
-      if (!response.ok) {
-        console.warn("Worktree creation refused", response.status);
+      let resStatus = 0;
+      let resOk = false;
+      if (useActive && token) {
+        const response = await remoteFetch(transportBaseUrl, "/api/v1/workspace/worktrees", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: payloadBody,
+        });
+        resStatus = response.status;
+        resOk = response.ok;
+      } else if (isAccountMode && targetMachineId) {
+        acquiredConn = await accountDiscovery.acquireConnection(targetMachineId);
+        if (!acquiredConn) {
+          setNewWorktreeError("Couldn't reach that computer. Check that Ferryx is running on it.");
+          return;
+        }
+        const response = await acquiredConn.transport.fetchLike("/api/v1/workspace/worktrees", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${acquiredConn.deviceToken}`, "Content-Type": "application/json" },
+          body: payloadBody,
+        });
+        resStatus = response.status;
+        resOk = response.status >= 200 && response.status < 300;
+      } else {
+        return;
+      }
+      if (!resOk) {
+        console.warn("Worktree creation refused", resStatus);
         setNewWorktreeError(
-          response.status === 409
+          resStatus === 409
             ? "A worktree with that name already exists."
-            : userFacingError({ status: response.status }, { action: "create the worktree" }),
+            : userFacingError({ status: resStatus }, { action: "create the worktree" }),
         );
         return;
       }
       setNewWorktreeOpen(false);
-      await selectContext({ workspaceId, worktreeSlug: slug, worktreeLabel: null });
+      if (!useActive && targetMachineId) {
+        try { acquiredConn?.close(); } catch {}
+        acquiredConn = null;
+        const machineMeta = accountDiscovery.machines.find((m) => m.machineId === targetMachineId);
+        openPhoneSessionRef.current({
+          machineId: targetMachineId,
+          machineDisplayName: target?.machineDisplayName ?? machineMeta?.displayName ?? "",
+          machinePlatform: machineMeta?.platform ?? "",
+          machineOnline: machineMeta?.online ?? true,
+          workspaceId,
+          worktreeSlug: slug,
+          worktreeLabel: slug,
+          sessionId: null,
+        });
+      } else {
+        await selectContext({ workspaceId, worktreeSlug: slug, worktreeLabel: null });
+        if (phoneHome) phoneNav.openSession();
+      }
     } catch (error) {
       console.warn("Worktree creation failed", error);
       setNewWorktreeError(userFacingError(error, { action: "create the worktree" }));
     } finally {
+      if (acquiredConn) {
+        try { acquiredConn.close(); } catch {}
+      }
       setNewWorktreeBusy(false);
     }
-  }, [model.context.workspaceId, newWorktreeBusy, newWorktreeName, token, transportBaseUrl, selectContext]);
+  }, [accountDiscovery, activeMachineId, isAccountMode, model.context.workspaceId, newWorktreeBusy, newWorktreeName, newWorktreeTarget, phoneHome, phoneNav, selectContext, token, transportBaseUrl]);
 
   /* Phone alerts speak to the paired gateway with this device's bearer. */
   const phonePushRequest = useCallback<PushRequest>((path, init = {}) => {
@@ -6600,7 +6658,7 @@ export const RemoteHostConnection: React.FC<{
     </div>
   ) : null;
 
-  const selectAccountOption = async (accountOpt: AccountWorktreeOption, source: "explicit" | "restore" = "explicit"): Promise<boolean> => {
+  const selectAccountOption = async (accountOpt: AccountWorktreeOption, source: "explicit" | "restore" = "explicit", createTerminal = false): Promise<boolean> => {
     if (accountAcquireInFlightRef.current || pendingSelectionRef.current) return false;
     if (planLimitSuspendedRef.current) return false;
     const continuityPublication = source === "explicit" ? beginContinuityPublication() : null;
@@ -6636,6 +6694,7 @@ export const RemoteHostConnection: React.FC<{
       sessionId: accountOpt.sessionId ?? null,
       daemonEpoch: (accountOpt as { daemonEpoch?: string | null }).daemonEpoch ?? inventoryEpoch,
       ...(accountOpt.attachOnly ? { attachOnly: true } : {}),
+      ...(createTerminal ? { createTerminal: true } : {}),
     };
     setCreationError(null);
 
@@ -6779,12 +6838,12 @@ export const RemoteHostConnection: React.FC<{
      the worktree picker uses, then pushes the Session screen once the selection is under way. */
   const showPhoneHome = phoneHome
     && (phoneNav.screen.kind === "home" || (!token && !initialAccountTarget && phoneOpening === null));
-  const openPhoneSession = (option: AccountWorktreeOption) => {
+  const openPhoneSession = (option: AccountWorktreeOption, createTerminal = false) => {
     if (phoneOpening !== null) return;
     setPhoneOpening(option.worktreeLabel ?? option.worktreeSlug ?? option.machineDisplayName ?? "your worktree");
     phoneNav.openSession();
     const generationBefore = accountSelectionGenerationRef.current;
-    const attempt = selectAccountOption(option);
+    const attempt = selectAccountOption(option, "explicit", createTerminal);
     const generation = accountSelectionGenerationRef.current;
     void attempt.then((ok) => {
       setPhoneOpening(null);
@@ -6862,24 +6921,80 @@ export const RemoteHostConnection: React.FC<{
             },
           }
         : null;
+  const phoneWorktreeTarget = (() => {
+    const isEligible = (wsId: string | null | undefined): wsId is string => Boolean(wsId && !wsId.startsWith("ssh:"));
+    const findInMachine = (machineId: string | null) => {
+      if (machineId && activeMachineId === machineId && isEligible(model.context.workspaceId)) {
+        return {
+          machineId,
+          machineDisplayName: activeTunnelConnection?.machine.displayName ?? "",
+          workspaceId: model.context.workspaceId,
+          worktreeSlug: model.context.worktreeSlug,
+          worktreeLabel: model.context.worktreeLabel,
+        };
+      }
+      const candidateSections = machineId
+        ? sidebarSections.filter((s) => s.machineId === machineId)
+        : sidebarSections;
+      for (const sec of candidateSections) {
+        if (sec.state === "offline" || sec.state === "error" || !sec.model) continue;
+        for (const project of sec.model.projects) {
+          for (const node of project.worktrees) {
+            if (!node.stale && isEligible(node.workspaceId)) {
+              return {
+                machineId: sec.machineId,
+                machineDisplayName: sec.label,
+                workspaceId: node.workspaceId,
+                worktreeSlug: node.worktreeSlug,
+                worktreeLabel: node.worktreeSlug ?? node.label,
+              };
+            }
+          }
+        }
+      }
+      const opt = accountDiscovery.accountOptions.find(
+        (row) => (!machineId || row.machineId === machineId) && !row.unavailable && isEligible(row.workspaceId),
+      );
+      if (opt) {
+        return {
+          machineId: opt.machineId,
+          machineDisplayName: opt.machineDisplayName,
+          workspaceId: opt.workspaceId,
+          worktreeSlug: opt.worktreeSlug,
+          worktreeLabel: opt.worktreeLabel,
+        };
+      }
+      return null;
+    };
+    if (worktreeFilterMachineId !== "all") return findInMachine(worktreeFilterMachineId);
+    if (isEligible(model.context.workspaceId)) {
+      return {
+        machineId: activeMachineId,
+        machineDisplayName: activeTunnelConnection?.machine.displayName ?? "",
+        workspaceId: model.context.workspaceId,
+        worktreeSlug: model.context.worktreeSlug,
+        worktreeLabel: model.context.worktreeLabel,
+      };
+    }
+    return findInMachine(null);
+  })();
+
   const phoneWorktrees = (
     <WorktreesHome
       headerAction={
         <div className="flex items-center gap-0.5">
-          {createWorktree ? (
-            <button
-              type="button"
-              aria-label="New worktree"
-              title="New worktree"
-              disabled={pending !== null || !model.context.workspaceId}
-              onClick={createWorktree}
-              className="grid size-11 shrink-0 place-items-center rounded-full text-chat-link transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
-            >
-              <span className="grid size-[34px] place-items-center rounded-full bg-chat-surface-raised">
-                <Plus aria-hidden="true" className="size-[18px]" />
-              </span>
-            </button>
-          ) : null}
+          <button
+            type="button"
+            aria-label="New worktree"
+            title="New worktree"
+            disabled={pending !== null || !phoneWorktreeTarget}
+            onClick={() => openWorktreeDialogFor(phoneWorktreeTarget)}
+            className="grid size-11 shrink-0 place-items-center rounded-full text-chat-link transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
+          >
+            <span className="grid size-[34px] place-items-center rounded-full bg-chat-surface-raised">
+              <Plus aria-hidden="true" className="size-[18px]" />
+            </span>
+          </button>
           <AccountButton onOpen={() => setAccountSheetOpen(true)} />
         </div>
       }
@@ -6894,6 +7009,8 @@ export const RemoteHostConnection: React.FC<{
         activeMachineId={activeMachineId}
         sidebarSections={sidebarSections}
         onRetrySection={isAccountMode ? (id) => void accountDiscovery.retryMachine(id) : undefined}
+        onSelectedMachineChange={setWorktreeFilterMachineId}
+        canCreateTerminal={Boolean(phoneWorktreeTarget)}
         pickerStatus={accountPickerStatus}
         onSelect={(option) => {
           const accountOpt = (option as Partial<AccountWorktreeOption>).machineId
@@ -6908,12 +7025,26 @@ export const RemoteHostConnection: React.FC<{
           });
         }}
         onCreateTerminal={() => {
-          if (!model.context.workspaceId) return;
-          void selectContext({ workspaceId: model.context.workspaceId, worktreeSlug: model.context.worktreeSlug, worktreeLabel: model.context.worktreeLabel }, true).then((ok) => {
+          if (!phoneWorktreeTarget) return;
+          if (isAccountMode && phoneWorktreeTarget.machineId && (!token || activeMachineId !== phoneWorktreeTarget.machineId)) {
+            const machineMeta = accountDiscovery.machines.find((m) => m.machineId === phoneWorktreeTarget.machineId);
+            openPhoneSession({
+              machineId: phoneWorktreeTarget.machineId,
+              machineDisplayName: phoneWorktreeTarget.machineDisplayName ?? machineMeta?.displayName ?? "",
+              machinePlatform: machineMeta?.platform ?? "",
+              machineOnline: machineMeta?.online ?? true,
+              workspaceId: phoneWorktreeTarget.workspaceId,
+              worktreeSlug: phoneWorktreeTarget.worktreeSlug,
+              worktreeLabel: phoneWorktreeTarget.worktreeLabel,
+              sessionId: null,
+            }, true);
+            return;
+          }
+          void selectContext({ workspaceId: phoneWorktreeTarget.workspaceId, worktreeSlug: phoneWorktreeTarget.worktreeSlug, worktreeLabel: phoneWorktreeTarget.worktreeLabel }, true).then((ok) => {
             if (ok) phoneNav.openSession();
           });
         }}
-        onCreateWorktree={createWorktree}
+        onCreateWorktree={() => openWorktreeDialogFor(phoneWorktreeTarget)}
         creationError={creationError}
       />
     </WorktreesHome>
@@ -6943,6 +7074,7 @@ export const RemoteHostConnection: React.FC<{
             onOpenAppearance: () => setAppearanceOpen(true),
             resume: phoneResume,
             lease: panelLease,
+            suppressSetupCard: panelHostId === null && setupHost.kind === "none" && panelLease !== null,
             voice: phoneCall,
           }}
           destination={phoneNav.destination}

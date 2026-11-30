@@ -187,6 +187,19 @@ describe("supervisor lease cards", () => {
     expect(notices[1]).toHaveTextContent("this machine has no checkpoint; the lease records cp-9");
   });
 
+  it("suppresses HUB_STOPPED, unpaired observe-dropped, and unnamed account machine count noise", () => {
+    const snap = standbyHub({
+      holderPaired: false,
+      observeDropped: 66,
+      promotionBlockCode: "HUB_STOPPED",
+      promotionBlockReason: "the hub is stopped on this machine, so it does not take over",
+      machinesWithoutLease: ["7 unpaired machines"],
+    });
+    renderLease([machine({ machineId: "laptop", label: "Laptop", snapshot: snap })]);
+    expect(screen.queryByTestId("supervisor-lease-notice")).toBeNull();
+    expect(screen.getByTestId("supervisor-standby-unpaired")).toBeInTheDocument();
+  });
+
   it("warns on the holder about hosts its fence cannot reach and offers no move there", () => {
     const snap = snapshot({ hub: { available: true, running: true, role: "holder", unreachableHosts: ["Laptop"], observeDropped: 0 } });
     renderLease([machine({ machineId: "studio", label: "Studio", snapshot: snap })]);
