@@ -258,6 +258,9 @@ async fn apply_transition(
             .await
             .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
     }
+    // A lane that ended (or reopened) changes what keeps the lead awake: tell it to look again,
+    // so it sleeps as soon as nothing is outstanding instead of waiting out another window.
+    crate::meta::mhc_supervisor::poke_installed_lead();
     sqlx::query(
         "INSERT INTO lane_history(lane_key, at, from_status, to_status, reason) VALUES(?,?,?,?,?)",
     )
@@ -428,6 +431,9 @@ pub async fn insert_lane(
     .execute(pool)
     .await
     .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
+    // A new open lane keeps the lead awake: tell it to look again, so the idle window it may be
+    // inside restarts instead of ending the engine under new work.
+    crate::meta::mhc_supervisor::poke_installed_lead();
     Ok(())
 }
 

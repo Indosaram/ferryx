@@ -488,6 +488,8 @@ fn config() -> MhcProfileConfig {
             drain: Duration::from_secs(5),
             max_line_bytes: 4096,
         },
+        // No test but the lead-sleep ones may end the engine on its idle clock.
+        idle_sleep: None,
         ..MhcProfileConfig::default()
     }
 }
@@ -3006,4 +3008,467 @@ fn a_submit_with_project_and_cwd_hints_is_parsed() {
     }))
     .unwrap_err();
     assert_eq!(rejection.code, "SUPERVISOR_WORK_INVALID");
+}
+
+/// Lead idle sleep (plan T6): the hub, not the engine, ends the lead after an idle stretch and the
+/// next use resumes the same sessions.
+///
+/// Every test here runs on a paused clock, so the only time that passes is the time a test
+/// advances. Waits poll a state or a frame and yield to the runtime between polls: yielding never
+/// parks the test task, so the paused runtime has no idle moment in which to advance the clock by
+/// itself. A wait is bounded, so a wrong outcome fails here rather than hanging.
+mod lead_sleep {
+    use super::*;
+    use crate::error::HubError;
+    use crate::meta::mhc_profile::{HOST_LIFECYCLE_ENV, HUB_OWNED_EXIT_MS, LEAD_IDLE_SLEEP};
+
+    /// Idle windows a check passes before concluding the lead did or did not sleep.
+    const WINDOWS: usize = 3;
+    /// Scheduler turns a poll may take. This bounds a hang; it never moves the clock.
+    const POLLS: usize = 1024;
+    /// Scheduler turns spent letting ready tasks reach their next wait before the clock moves.
+    const SETTLE: usize = 32;
+
+    /// A lead activity source the test drives: `None` is nothing outstanding.
+    struct ScriptedActivity {
+        outstanding: Mutex<Option<&'static str>>,
+    }
+
+    impl ScriptedActivity {
+        fn new(outstanding: Option<&'static str>) -> Arc<Self> {
+            Arc::new(Self {
+                outstanding: Mutex::new(outstanding),
+            })
+        }
+
+        fn set(&self, outstanding: Option<&'static str>) {
+            *self.outstanding.lock().unwrap() = outstanding;
+        }
+    }
+
+    #[async_trait]
+    impl LeadActivity for ScriptedActivity {
+        async fn outstanding(&self) -> Result<Option<&'static str>, HubError> {
+            Ok(*self.outstanding.lock().unwrap())
+        }
+    }
+
+    fn sleeping_config() -> MhcProfileConfig {
+        MhcProfileConfig {
+            idle_sleep: Some(LEAD_IDLE_SLEEP),
+            ..config()
+        }
+    }
+
+    /// A supervised lead over the scripted peer, with `activity` installed.
+    fn lead(
+        harness: &Harness,
+        activity: Option<Arc<ScriptedActivity>>,
+        config: MhcProfileConfig,
+    ) -> (MhcSupervisor, tokio::task::JoinHandle<()>) {
+        let supervisor =
+            MhcSupervisor::new(harness.profile("/parent", config), harness.launcher.clone());
+        if let Some(activity) = activity {
+            supervisor.set_lead_activity(activity);
+        }
+        let generation = tokio::spawn(supervisor.clone().supervise());
+        (supervisor, generation)
+    }
+
+    /// Polls `done`, yielding to the runtime between polls so its ready tasks run. Never parks, so
+    /// the paused clock cannot advance on its own. Bounded by [`POLLS`].
+    async fn until(done: impl Fn() -> bool) -> bool {
+        for _ in 0..POLLS {
+            if done() {
+                return true;
+            }
+            tokio::task::yield_now().await;
+        }
+        done()
+    }
+
+    /// Lets every ready task run to its next wait, so a lead about to arm its idle timer has armed
+    /// it before the clock moves. Only scheduling: the clock is untouched.
+    async fn settle() {
+        for _ in 0..SETTLE {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// One idle window passes and the lead sleeps: it ends the engine, keeps its sessions and says
+    /// so in health. A window that a turn ended inside restarts once, so a few are allowed.
+    async fn wait_sleeping(supervisor: &MhcSupervisor) {
+        for _ in 0..WINDOWS {
+            settle().await;
+            tokio::time::advance(LEAD_IDLE_SLEEP).await;
+            if until(|| supervisor.health().state == HealthState::Sleeping).await {
+                return;
+            }
+        }
+        panic!(
+            "the idle lead never slept; health is {:?}",
+            supervisor.health()
+        );
+    }
+
+    /// [`WINDOWS`] whole idle windows pass and the lead never sleeps.
+    async fn stays_ready(supervisor: &MhcSupervisor) {
+        for window in 1..=WINDOWS {
+            settle().await;
+            tokio::time::advance(LEAD_IDLE_SLEEP).await;
+            let slept = until(|| supervisor.health().state == HealthState::Sleeping).await;
+            assert!(
+                !slept,
+                "the lead slept after idle window {window}; health is {:?}",
+                supervisor.health()
+            );
+            assert_eq!(
+                supervisor.health().state,
+                HealthState::Ready,
+                "health after idle window {window}"
+            );
+        }
+    }
+
+    /// When the next relaunch is allowed, if one is scheduled.
+    async fn retry_in_opt(supervisor: &MhcSupervisor) -> Option<Duration> {
+        supervisor
+            .inner
+            .engine
+            .lock()
+            .await
+            .retry_at
+            .map(|at| at.saturating_duration_since(tokio::time::Instant::now()))
+    }
+
+    #[test]
+    fn the_default_idle_sleep_is_five_minutes() {
+        assert_eq!(LEAD_IDLE_SLEEP, Duration::from_secs(300));
+        assert_eq!(
+            MhcProfileConfig::default().idle_sleep,
+            Some(LEAD_IDLE_SLEEP),
+            "a production hub sleeps the lead after five idle minutes"
+        );
+    }
+
+    #[test]
+    fn every_launch_disables_the_engines_own_exit_timers() {
+        let dir = TempDir::new("lifecycle-env");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("mhc.EXE"), "").unwrap();
+        let launcher = ProcessLauncher::with_search_path(bin.into_os_string(), Some(".EXE".into()));
+        let profile = MhcProfile::resolve(&dir.path().join("data"), Path::new("/p"), config());
+        let spec = launcher.spec(&profile).unwrap();
+        let wanted = HUB_OWNED_EXIT_MS.to_string();
+        for name in HOST_LIFECYCLE_ENV {
+            assert!(
+                spec.env.iter().any(|(key, value)| key == name && value == &wanted),
+                "{name}={wanted} is not in {:?}",
+                spec.env
+            );
+        }
+        for name in [
+            "SENPI_RPC_HOST_EMPTY_EXIT_MS",
+            "SENPI_RPC_SESSION_IDLE_EVICTION_MS",
+        ] {
+            assert!(
+                spec.env.iter().any(|(key, _)| key == name),
+                "{name} is set explicitly, so the engine's exit is the hub's choice"
+            );
+        }
+        assert_eq!(
+            HOST_LIFECYCLE_ENV.len(),
+            6,
+            "both timers under all three brand prefixes"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_lead_sleeps_after_five_idle_minutes_and_wakes_into_the_same_session() {
+        let harness = Harness::new("sleep-idle", all_capabilities());
+        let (supervisor, generation) =
+            lead(&harness, Some(ScriptedActivity::new(None)), sleeping_config());
+        assert_eq!(supervisor.decide("first").await.unwrap(), "answer:first");
+        assert_eq!(supervisor.health().state, HealthState::Ready);
+
+        wait_sleeping(&supervisor).await;
+        let slept = supervisor.health();
+        assert_eq!(slept.fault, None, "a hub-chosen sleep is not an engine fault");
+        assert_eq!(slept.pid, None);
+        assert!(slept.detail.is_some(), "the sleep is named in health");
+        assert!(slept.state.takes_new_work());
+        assert!(
+            until(|| harness.peer.ended.load(Ordering::SeqCst) >= 1).await,
+            "the slept engine's stdin was closed"
+        );
+        assert_eq!(harness.launcher.launches.load(Ordering::SeqCst), 1);
+        assert!(
+            retry_in_opt(&supervisor).await.is_none(),
+            "a sleep schedules no relaunch backoff"
+        );
+
+        // The next owner message relaunches the engine and resumes the same durable session.
+        assert_eq!(supervisor.decide("second").await.unwrap(), "answer:second");
+        assert_eq!(supervisor.health().state, HealthState::Ready);
+        assert_eq!(harness.launcher.launches.load(Ordering::SeqCst), 2);
+        let opens = harness.peer.of_type("open_session");
+        assert_eq!(opens.len(), 2, "{opens:?}");
+        assert_eq!(opens[1]["durableSessionId"], opens[0]["durableSessionId"]);
+        assert!(
+            opens[1].get("sessionPath").is_some(),
+            "the same session file is resumed"
+        );
+        generation.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_open_lane_an_open_question_or_a_pending_wake_keeps_the_lead_awake() {
+        for reason in [
+            "open lane",
+            "open owner question",
+            "pending approval",
+            "pending waking message",
+        ] {
+            let harness = Harness::new("sleep-blocked", all_capabilities());
+            let activity = ScriptedActivity::new(Some(reason));
+            let (supervisor, generation) =
+                lead(&harness, Some(activity.clone()), sleeping_config());
+            assert_eq!(supervisor.decide("first").await.unwrap(), "answer:first");
+            assert_eq!(supervisor.lead_outstanding().await.unwrap(), Some(reason));
+
+            // Windows pass with that work outstanding: the lead stays awake and ends nothing.
+            stays_ready(&supervisor).await;
+            assert!(harness.peer.of_type("close_session").is_empty());
+            assert_eq!(harness.launcher.launches.load(Ordering::SeqCst), 1);
+
+            // The hub settles the work and pokes the lead. That it then sleeps within one window
+            // also shows the sleeper was armed while the work was outstanding.
+            activity.set(None);
+            supervisor.poke_lead();
+            wait_sleeping(&supervisor).await;
+            generation.abort();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_in_flight_turn_keeps_the_lead_awake_and_is_never_dropped() {
+        let harness = Harness::new("sleep-turn", all_capabilities());
+        // The turn outlasts every window this test passes, so only its end may end the engine.
+        let config = MhcProfileConfig {
+            timeouts: MhcTimeouts {
+                turn: Duration::from_secs(2 * 60 * 60),
+                ..config().timeouts
+            },
+            ..sleeping_config()
+        };
+        assert!(
+            config.timeouts.turn > LEAD_IDLE_SLEEP * 4,
+            "the turn outlasts the windows"
+        );
+        let (supervisor, generation) = lead(&harness, Some(ScriptedActivity::new(None)), config);
+
+        let running = supervisor.clone();
+        let turn = tokio::spawn(async move { running.decide("HANG long").await });
+        assert!(
+            until(|| count(&harness.peer.frames(), "prompt", "HANG") == 1).await,
+            "the turn reached the engine"
+        );
+
+        // Far past the window while the turn (and its dialog inside it) runs: the engine stays,
+        // and no window is even evaluated, since a turn in flight arms no timer.
+        stays_ready(&supervisor).await;
+        assert_eq!(count(&harness.peer.frames(), "prompt", "HANG"), 1);
+        assert_eq!(harness.launcher.launches.load(Ordering::SeqCst), 1);
+
+        // The turn settles and is delivered whole; only then does the idle clock run out.
+        harness.peer.settle_hung("the long answer");
+        assert_eq!(turn.await.unwrap().unwrap(), "the long answer");
+        assert_eq!(supervisor.health().state, HealthState::Ready);
+        wait_sleeping(&supervisor).await;
+        generation.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hub_chosen_sleep_is_not_recorded_as_an_engine_fault() {
+        let harness = Harness::new("sleep-not-fault", all_capabilities());
+        let (supervisor, generation) =
+            lead(&harness, Some(ScriptedActivity::new(None)), sleeping_config());
+        assert_eq!(supervisor.decide("first").await.unwrap(), "answer:first");
+
+        wait_sleeping(&supervisor).await;
+        let slept = supervisor.health();
+        assert_eq!(slept.fault, None, "the hub's sleep is not the engine's fault");
+        assert_eq!(slept.state, HealthState::Sleeping);
+        assert!(retry_in_opt(&supervisor).await.is_none());
+
+        // The relaunch after a sleep is a fresh ready generation with no fault and no backoff.
+        assert_eq!(supervisor.decide("second").await.unwrap(), "answer:second");
+        let ready = supervisor.health();
+        assert_eq!(ready.state, HealthState::Ready);
+        assert_eq!(ready.fault, None);
+        assert_eq!(ready.generation, 2);
+        generation.abort();
+    }
+
+    #[tokio::test]
+    async fn the_open_work_source_reads_lanes_questions_and_pending_wakes() {
+        use crate::lanes::state::{insert_lane, transition, LaneStatus};
+        let pool = crate::storage::memory().await.unwrap();
+        let source = SqliteLeadActivity::new(pool.clone());
+        assert_eq!(source.outstanding().await.unwrap(), None);
+
+        insert_lane(&pool, "nightly", "Nightly", "lead", "/repo", "file marker")
+            .await
+            .unwrap();
+        assert_eq!(source.outstanding().await.unwrap(), Some("open lane"));
+        transition(&pool, "nightly", LaneStatus::Working, None).await.unwrap();
+        transition(&pool, "nightly", LaneStatus::DoneClaimed, None).await.unwrap();
+        transition(&pool, "nightly", LaneStatus::VerifiedDone, None).await.unwrap();
+        assert_eq!(
+            source.outstanding().await.unwrap(),
+            None,
+            "an ended lane does not block"
+        );
+
+        let identity = crate::supervisor::provision_identity(&pool, "local:owner")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO supervisor_questions(question_id, supervisor_id, owner_principal, adapter,
+             conversation_id, missing, options_json, draft_json, status, created_at)
+             VALUES(?, ?, ?, 'desktop', 'app:owner', 'project', '[]', '{}', 'open', ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&identity.supervisor_id)
+        .bind(&identity.owner_principal)
+        .bind(crate::storage::now_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            source.outstanding().await.unwrap(),
+            Some("open owner question")
+        );
+        sqlx::query("UPDATE supervisor_questions SET status = 'answered'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            source.outstanding().await.unwrap(),
+            None,
+            "an answered question does not block"
+        );
+
+        // An approval the owner has not answered is the same wait: the lead is not idle.
+        sqlx::query(
+            "INSERT INTO action_proposals(origin, session_key, signature, effect, summary,
+             payload_json, tainted, state, created_at)
+             VALUES('inbox', 'C1', 'sig-1', 'send', 'draft the reply', '{}', 1, 'pending', ?)",
+        )
+        .bind(crate::storage::now_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(source.outstanding().await.unwrap(), Some("pending approval"));
+        sqlx::query("UPDATE action_proposals SET state = 'approved', decided_at = ?")
+            .bind(crate::storage::now_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            source.outstanding().await.unwrap(),
+            None,
+            "a decided approval does not block"
+        );
+
+        // A real admitted goal: its lane is open, and the wake it reports is a waking message
+        // nobody consumed yet. Both keep the lead awake until the hub settles them.
+        let admission = admitted_goal(&pool, &identity).await;
+        let wake = crate::supervisor::wakes::report(
+            &pool,
+            &admission.goal_id,
+            "evt-1",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(source.outstanding().await.unwrap(), Some("open lane"));
+
+        transition(&pool, &admission.lane_key, LaneStatus::Working, None).await.unwrap();
+        transition(&pool, &admission.lane_key, LaneStatus::DoneClaimed, None).await.unwrap();
+        transition(&pool, &admission.lane_key, LaneStatus::VerifiedDone, None).await.unwrap();
+        assert_eq!(
+            source.outstanding().await.unwrap(),
+            Some("pending waking message")
+        );
+
+        assert!(crate::supervisor::consume_wake(&pool, wake.id).await.unwrap());
+        assert_eq!(
+            source.outstanding().await.unwrap(),
+            None,
+            "nothing outstanding after the lane ended and the wake was consumed"
+        );
+    }
+
+    /// One admitted goal for `identity`'s owner, with its lane and execution binding, so a wake can
+    /// be enqueued for it the way the hub does.
+    async fn admitted_goal(
+        pool: &sqlx::SqlitePool,
+        identity: &crate::supervisor::SupervisorIdentity,
+    ) -> crate::supervisor::AdmissionReceipt {
+        use crate::goals::contract::RequirementSpec;
+        use crate::goals::types::GoalMode;
+        use crate::supervisor::{
+            admit_request, bind_project_host, create_project, AdmitRequest, ChannelProvider,
+            ExecutionKind, ExecutionTarget, DEFAULT_TURN_LIMIT,
+        };
+        let project = create_project(
+            pool,
+            &identity.supervisor_id,
+            "ferryx",
+            "github.com/example/ferryx",
+        )
+        .await
+        .unwrap();
+        bind_project_host(pool, &project.project_id, "host-a", "/repo/.git")
+            .await
+            .unwrap();
+        let request = AdmitRequest {
+            supervisor_id: identity.supervisor_id.clone(),
+            owner_principal: identity.owner_principal.clone(),
+            source_adapter: ChannelProvider::Desktop,
+            source_message_id: "msg-wake".into(),
+            body: "Do the nightly.".into(),
+            project_id: project.project_id.clone(),
+            channel_binding_id: None,
+            target: ExecutionTarget {
+                kind: ExecutionKind::Pty,
+                host_id: "host-a".into(),
+            },
+            title: "Nightly".into(),
+            cwd: "/repo".into(),
+            instruction: "Do the nightly.".into(),
+            requirements: vec![RequirementSpec {
+                id: "r1".into(),
+                text: "the nightly is done".into(),
+                verifier: "verify.sh exits 0".into(),
+            }],
+            mode: GoalMode::Full,
+            turn_limit: DEFAULT_TURN_LIMIT,
+            operation_grant: Vec::new(),
+        };
+        admit_request(pool, &request).await.unwrap().receipt
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_disabled_sleep_never_ends_the_engine() {
+        let harness = Harness::new("sleep-disabled", all_capabilities());
+        let (supervisor, generation) = lead(&harness, Some(ScriptedActivity::new(None)), config());
+        assert_eq!(supervisor.decide("first").await.unwrap(), "answer:first");
+        tokio::time::advance(Duration::from_secs(24 * 60 * 60)).await;
+        assert_eq!(supervisor.health().state, HealthState::Ready);
+        assert_eq!(harness.launcher.launches.load(Ordering::SeqCst), 1);
+        generation.abort();
+    }
 }

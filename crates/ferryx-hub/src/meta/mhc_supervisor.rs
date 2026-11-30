@@ -12,6 +12,14 @@
 //! - Durable session identities are persisted and verified on resume; a resumed session that
 //!   returns another identity is refused. A session the engine closed (for any reason, known or
 //!   not, e.g. `idle_evicted` or `host_shutdown`) is resumed on its next use.
+//! - The engine's own exit timers are disabled at launch
+//!   ([`super::mhc_profile::HOST_LIFECYCLE_ENV`], one day), so the hub decides when the engine
+//!   ends. The lead engine sleeps after
+//!   [`MhcProfileConfig::idle_sleep`] of continuous idleness with nothing outstanding (no turn,
+//!   dialog, waking message, open question or open lane): its stdin is closed, the process ends
+//!   and its sessions are kept. A hub-chosen sleep is not an engine fault and schedules no
+//!   backoff; the next owner message or waking event relaunches the engine and resumes the same
+//!   durable sessions.
 //! - Faults are typed and secret-redacted. There is no model fallback: a provider failure is
 //!   reported, never answered by another model, and an engine-side model fallback is refused.
 //! - Only owner turns whose prompt bytes were never written can survive an engine relaunch.
@@ -71,6 +79,8 @@ pub const STABLE_UPTIME: Duration = Duration::from_secs(60);
 const PROFILE_LOCK_POLL: Duration = Duration::from_millis(250);
 /// Work-tool requests answered at once; further requests wait in the bounded work queue.
 const MAX_WORK_IN_FLIGHT: usize = 8;
+/// [`SupervisorHealth::detail`] of a lead that slept after an idle stretch.
+const SLEEP_DETAIL: &str = "slept after an idle stretch; its sessions are kept";
 /// [`Inner::run_state`] once the engine is stopped with the hub. `0` is unsupervised use
 /// (tests, a direct start); any other value is the token of the supervising generation.
 const STOPPED: u64 = u64::MAX;
@@ -329,10 +339,21 @@ pub enum HealthState {
     /// Another supervisor still owns the profile lock; the launch waits for it to end.
     Waiting,
     Ready,
+    /// The hub ended the engine after an idle stretch and kept its sessions. Not a fault and
+    /// not a backoff: the next owner message or waking event relaunches it.
+    Sleeping,
     /// The last launch failed; [`SupervisorHealth::fault`] names why. No automatic action runs.
     Degraded,
     /// The engine exited; the next use relaunches it.
     Exited,
+}
+
+impl HealthState {
+    /// The state may take new work: a ready engine serves it now, and a sleeping or cleanly
+    /// exited one relaunches on the next use (a hub-chosen sleep or exit is not a fault).
+    pub fn takes_new_work(self) -> bool {
+        matches!(self, Self::Ready | Self::Sleeping | Self::Exited)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1139,6 +1160,113 @@ fn escape_command(message: &str) -> Cow<'_, str> {
     }
 }
 
+/// Work the hub must keep the lead awake for. The lead engine may sleep only when none of it
+/// exists: an open lane, an open owner question or a waking message nobody consumed yet. A
+/// dialog or approval the engine is waiting on is part of the turn that asked for it, so the
+/// turn in flight ([`Awake`]) already covers it.
+#[async_trait]
+pub trait LeadActivity: Send + Sync {
+    /// Why the lead must stay awake, or `None` when nothing is outstanding. An unreadable state
+    /// is an error: the lead never sleeps on a state the hub could not read.
+    async fn outstanding(&self) -> Result<Option<&'static str>, HubError>;
+}
+
+/// [`LeadActivity`] over the hub's SQLite pool: open lanes, open owner questions, pending
+/// approvals and pending wakes. The queries read only; nothing is written by a sleep check. An
+/// engine dialog is not read here: it is asked and answered inside the turn that opened it, so
+/// the turn in flight ([`Awake`]) already keeps the lead awake.
+#[derive(Clone)]
+pub struct SqliteLeadActivity {
+    pool: sqlx::SqlitePool,
+}
+
+impl SqliteLeadActivity {
+    pub fn new(pool: sqlx::SqlitePool) -> Self {
+        Self { pool }
+    }
+
+    async fn exists(&self, query: &str) -> Result<bool, HubError> {
+        let found: i64 = sqlx::query_scalar(query).fetch_one(&self.pool).await?;
+        Ok(found != 0)
+    }
+}
+
+#[async_trait]
+impl LeadActivity for SqliteLeadActivity {
+    async fn outstanding(&self) -> Result<Option<&'static str>, HubError> {
+        if self
+            .exists(
+                "SELECT EXISTS(SELECT 1 FROM lanes WHERE status NOT IN ('verified_done','closed','failed'))",
+            )
+            .await?
+        {
+            return Ok(Some("open lane"));
+        }
+        if self
+            .exists("SELECT EXISTS(SELECT 1 FROM supervisor_questions WHERE status = 'open')")
+            .await?
+        {
+            return Ok(Some("open owner question"));
+        }
+        // An approval the owner has not answered yet: the lead is waiting on the owner, not idle.
+        // Scoped to the owner-facing origins, so a stale legacy proposal (a loop or github row no
+        // lead ever sees) can never hold the engine awake forever.
+        if self
+            .exists(
+                "SELECT EXISTS(SELECT 1 FROM action_proposals
+                 WHERE state = 'pending'
+                   AND origin IN ('inbox','engine_approval','tool_approval'))",
+            )
+            .await?
+        {
+            return Ok(Some("pending approval"));
+        }
+        if self
+            .exists("SELECT EXISTS(SELECT 1 FROM supervisor_pending_wakes WHERE consumed_at IS NULL)")
+            .await?
+        {
+            return Ok(Some("pending waking message"));
+        }
+        if self
+            .exists("SELECT EXISTS(SELECT 1 FROM supervisor_wake_turns WHERE state = 'pending')")
+            .await?
+        {
+            return Ok(Some("pending waking message"));
+        }
+        Ok(None)
+    }
+}
+
+/// One turn (and any dialog inside it) in flight: the lead never sleeps while one is, and its
+/// idle clock restarts when the turn ends.
+struct Awake {
+    inner: Arc<Inner>,
+}
+
+impl Awake {
+    fn enter(inner: Arc<Inner>) -> Self {
+        inner.in_flight.fetch_add(1, Ordering::SeqCst);
+        inner.note_activity();
+        Self { inner }
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        self.inner.in_flight.fetch_sub(1, Ordering::SeqCst);
+        self.inner.note_activity();
+    }
+}
+
+/// How one engine's watch ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeadWatch {
+    /// The hub ended it after an idle stretch; its sessions are kept.
+    Slept,
+    /// Its transport ended on its own, or the runtime stopped.
+    Ended,
+}
+
 struct Inner {
     profile: MhcProfile,
     launcher: Arc<dyn EngineLauncher>,
@@ -1171,6 +1299,14 @@ struct Inner {
     /// The spend guard shares the usage sink's pool: offers, fences and quota blocks are
     /// persisted beside the call log. `None` (tests, direct use) refuses no turn.
     spend: RwLock<Option<sqlx::SqlitePool>>,
+    /// Turns in flight; the lead never sleeps while one is.
+    in_flight: AtomicUsize,
+    /// Bumped by every turn start and end and by every [`MhcSupervisor::poke_lead`]: each one
+    /// restarts the lead's idle window. A watcher subscribes before it checks anything, so no
+    /// bump can be lost between a check and a wait.
+    activity: watch::Sender<u64>,
+    /// What the hub knows must keep the lead awake; `None` is nothing outstanding.
+    lead_activity: RwLock<Option<Arc<dyn LeadActivity>>>,
 }
 
 /// One conversation's scope and the lock serialising its turns.
@@ -1356,6 +1492,185 @@ impl Inner {
 
     fn is_stopped(&self) -> bool {
         self.run_state.load(Ordering::SeqCst) == STOPPED
+    }
+
+    /// Restarts the lead's idle window: every turn start and end is activity.
+    fn note_activity(&self) {
+        self.activity
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    }
+
+    /// Tells a lead kept awake by outstanding work to look again, after the hub settled that work
+    /// (a lane ended, a question was answered). Its idle window then starts afresh, so the lead
+    /// sleeps once the new window ends with nothing outstanding.
+    fn poke(&self) {
+        self.note_activity();
+    }
+
+    fn lead_activity(&self) -> Option<Arc<dyn LeadActivity>> {
+        self.lead_activity
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Why the lead must stay awake, or `None` when nothing is outstanding. Without an installed
+    /// source nothing is known to be outstanding (tests and unsupervised use).
+    async fn outstanding(&self) -> Result<Option<&'static str>, HubError> {
+        match self.lead_activity() {
+            Some(activity) => activity.outstanding().await,
+            None => Ok(None),
+        }
+    }
+
+    /// Resolves once the lead has been idle for `window` with nothing outstanding, so it may
+    /// sleep. Every turn start and end, and every [`MhcSupervisor::poke_lead`], restarts the
+    /// window. While a turn runs, or while work is outstanding, no timer is armed at all: the
+    /// check waits for the next activity instead. A busy lead therefore never polls its database,
+    /// and a paused tokio clock never spins on a timer that re-arms itself.
+    async fn idle_window_elapsed(&self, window: Duration) -> bool {
+        // Subscribed before anything is checked: a bump that arrives between a check and a wait is
+        // still seen by the next `changed()`.
+        let mut activity = self.activity.subscribe();
+        loop {
+            let seen = *activity.borrow_and_update();
+            if self.is_stopped() {
+                return false;
+            }
+            if self.in_flight.load(Ordering::SeqCst) > 0 {
+                // A turn (and any dialog inside it) runs: its end restarts the window.
+                if activity.changed().await.is_err() {
+                    return false;
+                }
+                continue;
+            }
+            let deadline = tokio::time::Instant::now() + window;
+            let elapsed = tokio::select! {
+                biased;
+                changed = activity.changed() => {
+                    if changed.is_err() {
+                        return false;
+                    }
+                    false
+                }
+                () = tokio::time::sleep_until(deadline) => true,
+            };
+            if !elapsed {
+                continue;
+            }
+            if self.is_stopped() {
+                return false;
+            }
+            if self.in_flight.load(Ordering::SeqCst) > 0 {
+                continue;
+            }
+            if *activity.borrow() != seen {
+                // A turn started or ended inside this window: it restarts.
+                continue;
+            }
+            match self.outstanding().await {
+                Ok(None) => return true,
+                Ok(Some(reason)) => {
+                    tracing::debug!(reason, "the lead stays awake: work is outstanding");
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "the lead stays awake: its outstanding work could not be read"
+                    );
+                }
+            }
+            // Work is outstanding: no timer is armed until something changes, so a busy lead
+            // never polls its database and a paused clock never spins on a re-armed timer.
+            if activity.changed().await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    /// Ends the lead engine after an idle stretch, keeping every session: the process is gone
+    /// (no resident cost) and the next use relaunches it and resumes the same durable sessions.
+    /// A hub-chosen sleep is not an engine fault and schedules no relaunch backoff.
+    async fn sleep_if_idle(&self, engine: &Arc<Engine>) -> bool {
+        let mut state = self.engine.lock().await;
+        // Checked under the engine lock: a turn bumps `in_flight` before it asks for the engine,
+        // so a turn that started while the window ran is seen here, and an engine that ended on
+        // its own is left to the exit path that records it.
+        if self.in_flight.load(Ordering::SeqCst) > 0
+            || self.is_stopped()
+            || engine.client.is_gone()
+        {
+            return false;
+        }
+        let current = state.current.clone();
+        if !current
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, engine))
+        {
+            return false;
+        }
+        state.current = None;
+        engine.terminate(SHUTDOWN_GRACE).await;
+        if let Some(pid) = engine.pid {
+            self.profile.forget_pid(pid);
+        }
+        // No backoff and no fault: this exit is the hub's, not the engine's.
+        state.retry_at = None;
+        state.last_fault = None;
+        state.backoff = MIN_BACKOFF;
+        self.health.send_modify(|health| {
+            if health.generation != engine.generation {
+                return;
+            }
+            health.state = HealthState::Sleeping;
+            health.pid = None;
+            health.fault = None;
+            health.detail = Some(SLEEP_DETAIL.to_owned());
+        });
+        drop(state);
+        tracing::info!(
+            generation = engine.generation,
+            idle_secs = self
+                .profile
+                .config
+                .idle_sleep
+                .map_or(0, |window| window.as_secs()),
+            "mhc supervisor engine slept after an idle stretch; its sessions are kept"
+        );
+        true
+    }
+
+    /// Watches one engine until the hub ends it (`Slept`) or it ends on its own (`Ended`). The
+    /// two are one race: an engine that closes its transport is never slept, and an engine the
+    /// hub slept is never recorded as an exit.
+    async fn watch_lead(self: Arc<Self>, engine: Arc<Engine>) -> LeadWatch {
+        let Some(window) = self.profile.config.idle_sleep else {
+            engine.client.closed().await;
+            return LeadWatch::Ended;
+        };
+        loop {
+            let elapsed = tokio::select! {
+                biased;
+                () = engine.client.closed() => return LeadWatch::Ended,
+                elapsed = self.idle_window_elapsed(window) => elapsed,
+            };
+            if !elapsed {
+                return LeadWatch::Ended;
+            }
+            if self.sleep_if_idle(&engine).await {
+                return LeadWatch::Slept;
+            }
+            if engine.client.is_gone() || self.is_stopped() {
+                return LeadWatch::Ended;
+            }
+            let current = self.engine.lock().await.current.clone();
+            if !current
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &engine))
+            {
+                return LeadWatch::Ended;
+            }
+        }
     }
 
     /// Ends the current engine if the runtime is still stopped once the engine lock is held
@@ -1812,6 +2127,10 @@ impl Inner {
         cancel: watch::Receiver<u64>,
         epoch: u64,
     ) -> TurnResult {
+        // The lead never sleeps while a turn (or a dialog inside one) runs, and the idle clock
+        // restarts when it ends. The guard lives in the turn's task, so it covers the abort
+        // drain too: the engine's stdin is never closed under a turn being drained.
+        let awake = Awake::enter(self.clone());
         let spec = self.profile.role_spec(&role);
         let pending = match &role {
             SessionRole::Conversation(scope) => match pending::PendingTurn::create(self.profile.state_dir(), scope, &message).await {
@@ -1884,11 +2203,15 @@ impl Inner {
             match after {
                 None => {
                     drop(lease);
+                    // Released before the caller resumes, so the idle clock restarts in order:
+                    // a caller that then waits out the window is not racing this drop.
+                    drop(awake);
                     let _ = sender.send(outcome);
                 }
                 Some(after) => {
                     let _ = sender.send(outcome);
                     self.finish(&spec, after).await;
+                    drop(awake);
                     drop(lease);
                 }
             }
@@ -2370,6 +2693,9 @@ impl MhcSupervisor {
                 lead_recovery: RwLock::new(None),
                 unrecorded: Mutex::new(Vec::new()),
                 spend: RwLock::new(None),
+                in_flight: AtomicUsize::new(0),
+                activity: watch::channel(0u64).0,
+                lead_activity: RwLock::new(None),
             }),
         }
     }
@@ -2500,6 +2826,30 @@ impl MhcSupervisor {
             .work
             .write()
             .unwrap_or_else(PoisonError::into_inner) = handler;
+    }
+
+    /// Installs the source of what must keep the lead awake (open lanes, open owner questions,
+    /// pending waking messages). Without one the lead sleeps after an idle stretch with nothing
+    /// outstanding; the hub installs [`SqliteLeadActivity`] over its pool.
+    pub fn set_lead_activity(&self, activity: Arc<dyn LeadActivity>) {
+        *self
+            .inner
+            .lead_activity
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(activity);
+    }
+
+    /// Why the lead must stay awake now, or `None` when nothing is outstanding. Reads only.
+    pub async fn lead_outstanding(&self) -> Result<Option<&'static str>, HubError> {
+        self.inner.outstanding().await
+    }
+
+    /// Tells a lead kept awake by outstanding work to look again: the hub calls it when it
+    /// settles the work that was holding the lead awake (a lane ended, a question was answered).
+    /// The idle window then starts afresh, so the lead sleeps once a whole idle window passes
+    /// with nothing outstanding.
+    pub fn poke_lead(&self) {
+        self.inner.poke();
     }
 
     /// Launches and checks the engine now instead of on first use.
@@ -2695,6 +3045,8 @@ impl MhcSupervisor {
         let inner = &self.inner;
         let _order = inner.ingest_order.lock().await;
         let _session = inner.ingest_session.clone().lock_owned().await;
+        // A memory request is a use of the engine: the lead never sleeps under it.
+        let _awake = Awake::enter(inner.clone());
         let engine = inner.engine().await.map_err(MemoryRequestError::Fault)?;
         let spec = inner.profile.role_spec(&SessionRole::OwnerIngest);
         let open = inner
@@ -2793,21 +3145,43 @@ impl MhcSupervisor {
             loop {
                 match self.inner.engine().await {
                     Ok(engine) => {
-                        engine.client.closed().await;
-                        let generation = engine.generation;
-                        self.inner.engine_gone(&engine).await;
-                        drop(engine);
-                        // An early exit leaves its fault in health: the loop then relaunches
-                        // once the backoff ends, since health alone keeps Slack turns off it.
-                        let changed = health
-                            .wait_for(|current| {
-                                current.generation != generation
-                                    || current.state == HealthState::Degraded
-                                    || current.fault.is_some()
-                            })
-                            .await;
-                        if changed.is_err() {
-                            return;
+                        // Whichever comes first ends this engine's watch: its transport going
+                        // away, or the hub's own idle sleep. A sleep is not a fault and
+                        // schedules no backoff, so the next use relaunches at once.
+                        match self.inner.clone().watch_lead(engine.clone()).await {
+                            LeadWatch::Slept => {
+                                // Health says Sleeping: nothing relaunches until a turn or a
+                                // waking event asks for the engine again.
+                                if health
+                                    .wait_for(|current| current.state != HealthState::Sleeping)
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            LeadWatch::Ended => {
+                                // A hub stop owns the engine: it takes and ends it itself.
+                                if self.inner.is_stopped() {
+                                    return;
+                                }
+                                let generation = engine.generation;
+                                self.inner.engine_gone(&engine).await;
+                                drop(engine);
+                                // An early exit leaves its fault in health: the loop then
+                                // relaunches once the backoff ends, since health alone keeps
+                                // Slack turns off it.
+                                let changed = health
+                                    .wait_for(|current| {
+                                        current.generation != generation
+                                            || current.state == HealthState::Degraded
+                                            || current.fault.is_some()
+                                    })
+                                    .await;
+                                if changed.is_err() {
+                                    return;
+                                }
+                            }
                         }
                     }
                     Err(_) => {
@@ -2930,6 +3304,15 @@ pub fn install_with(make: impl FnOnce() -> MhcSupervisor) -> MhcSupervisor {
 
 pub fn installed() -> Option<MhcSupervisor> {
     INSTALLED.get().cloned()
+}
+
+/// Tells the installed supervisor's lead to look at its outstanding work again, after the hub
+/// settled work that was keeping it awake (a lane ended, a question was answered). A no-op in a
+/// process that owns no engine; cheap enough for a lane status change.
+pub fn poke_installed_lead() {
+    if let Some(supervisor) = INSTALLED.get() {
+        supervisor.poke_lead();
+    }
 }
 
 /// The installed supervisor as the request service's native owner memory.

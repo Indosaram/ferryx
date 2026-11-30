@@ -101,17 +101,21 @@ pub enum EngineGap {
 }
 
 /// The engine may take new work: ready, with every required capability
-/// ([`crate::supervisor::cutover::require_engine`]), or exited without a fault, since the
-/// next use relaunches it and a Slack turn is such a use. An engine that exited early keeps
-/// its fault in health until its backoff ends and a launch succeeds, so it is not ready.
+/// ([`crate::supervisor::cutover::require_engine`]), or exited or sleeping without a fault,
+/// since the next use relaunches it and a Slack turn is such a use. An engine that exited early
+/// keeps its fault in health until its backoff ends and a launch succeeds, so it is not ready.
 fn engine_ready(health: Option<&crate::meta::mhc_supervisor::SupervisorHealth>) -> bool {
     use crate::meta::mhc_supervisor::HealthState;
-    if health.is_some_and(|health| health.state == HealthState::Exited && health.fault.is_none()) {
-        return true;
+    let Some(health) = health else {
+        return false;
+    };
+    match health.state {
+        // A sleeping or cleanly exited engine relaunches on this turn, so it takes new work; one
+        // that exited early keeps its fault until its backoff ends and a launch succeeds.
+        HealthState::Sleeping | HealthState::Exited => health.fault.is_none(),
+        _ => crate::supervisor::cutover::require_engine(Some(health)).is_ok(),
     }
-    crate::supervisor::cutover::require_engine(health).is_ok()
 }
-
 /// The installed supervisor conversation when this process owns an mhc engine that is ready
 /// for new work; otherwise why not. An installed engine that is still starting, degraded or
 /// capability-short never gets the owner's turn.
@@ -2675,12 +2679,15 @@ mod tests {
 
     /// An engine that exited without a fault relaunches on its next use, so the owner's Slack
     /// turn must still reach it; an exit with a fault does not, including an early exit that
-    /// waits out its backoff (the legacy turn answers before cutover).
+    /// waits out its backoff (the legacy turn answers before cutover). A lead the hub slept for
+    /// idleness is the same kind of use.
     #[test]
     fn an_exited_engine_without_a_fault_still_takes_slack_turns() {
         use crate::meta::mhc_supervisor::HealthState;
         let exited = engine_health(HealthState::Exited, None);
         assert!(engine_ready(Some(&exited)));
+        let sleeping = engine_health(HealthState::Sleeping, None);
+        assert!(engine_ready(Some(&sleeping)), "a slept lead wakes on this turn");
         let early = crate::meta::mhc_supervisor::SupervisorHealth {
             fault: Some(crate::meta::mhc_fault::SupervisorFault::engine_exited("exited 2s after its launch")),
             ..exited.clone()

@@ -362,6 +362,9 @@ async fn settle(pool: &SqlitePool, id: i64, state: &str, precedent: Option<i64>)
     .bind(id)
     .execute(pool)
     .await?;
+    // A decided approval no longer keeps the lead awake, and a new pending one keeps it awake:
+    // either way the lead looks at its outstanding work again.
+    crate::meta::mhc_supervisor::poke_installed_lead();
     Ok(())
 }
 

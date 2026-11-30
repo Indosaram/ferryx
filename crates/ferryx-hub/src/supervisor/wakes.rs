@@ -807,6 +807,9 @@ async fn settle_wakes(
             }
         }
     }
+    // Consumed wakes were one reason the lead stayed awake: tell it to look again, so it sleeps
+    // once nothing else is outstanding instead of waiting out another whole window.
+    crate::meta::mhc_supervisor::poke_installed_lead();
     Ok(())
 }
 
@@ -1563,6 +1566,9 @@ impl WakeScheduler {
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
+        // A pending wake turn is a waking message nobody handled yet: the lead must not sleep
+        // under it, so it is told to look at its outstanding work again.
+        crate::meta::mhc_supervisor::poke_installed_lead();
         Ok(row)
     }
 }

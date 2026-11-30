@@ -54,6 +54,8 @@ pub async fn ask(
     .bind(created_at)
     .execute(pool)
     .await?;
+    // A new open question keeps the lead awake.
+    crate::meta::mhc_supervisor::poke_installed_lead();
     let message = format!(
         "Question {question_id}: choose the {}:\n{}",
         draft.missing,
@@ -130,5 +132,7 @@ pub async fn answer_question(
         return Ok(None);
     }
     tx.commit().await?;
+    // An answered question no longer keeps the lead awake.
+    crate::meta::mhc_supervisor::poke_installed_lead();
     Ok(Some((draft, selected_id)))
 }

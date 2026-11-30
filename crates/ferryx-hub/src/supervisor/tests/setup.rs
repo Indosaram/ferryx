@@ -290,6 +290,16 @@ mod status {
         let mut waiting = ready();
         waiting.health = Some(health(HealthState::Waiting, None));
         assert_eq!(next(&pool, waiting).await, NextAction::WaitEngine);
+        // A lead the hub slept after an idle stretch is a wait, never a fault to fix.
+        let mut sleeping = ready();
+        sleeping.health = Some(health(HealthState::Sleeping, None));
+        let asleep = setup_status(&pool, sleeping).await.unwrap();
+        assert_eq!(
+            (asleep.engine_state.as_str(), asleep.next_action),
+            ("sleeping", NextAction::WaitEngine)
+        );
+        assert!(asleep.engine_fault.is_none(), "a hub-chosen sleep is not a fault");
+        assert!(asleep.supervisor_healthy);
         let mut never_started = ready();
         never_started.health = Some(SupervisorHealth { generation: 0, ..health(HealthState::Stopped, None) });
         let starting = setup_status(&pool, never_started).await.unwrap();
