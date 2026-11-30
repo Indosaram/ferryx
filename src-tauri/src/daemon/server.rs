@@ -10140,7 +10140,18 @@ impl DaemonServer {
         let mut stream = match stream {
             Ok(stream) => stream,
             Err(error) => {
-                tracing::warn!(code = %error.code, workspace_id = %workspace_id, "Paired DAG attach refused");
+                // The code alone left an unreadable trail: `HOST_UNAVAILABLE` is produced by
+                // both a relay 409 and a transport failure, so without the host and the
+                // underlying message there was no way to tell which machine broke or why.
+                tracing::warn!(
+                    code = %error.code,
+                    workspace_id = %workspace_id,
+                    host_id = %binding.host_id,
+                    generation = binding.generation.0,
+                    http_status = error.machine_error.as_deref().and_then(|e| e.details.get("httpStatus")).and_then(serde_json::Value::as_u64).map(|v| v.to_string()).unwrap_or_else(|| "-".to_owned()),
+                    machine_error = error.machine_error.as_deref().map(|e| e.message.as_str()).unwrap_or("-"),
+                    "Paired DAG attach refused"
+                );
                 let message = DaemonResponse::Error {
                     message: error.code.clone(),
                     code: Some(error.code),

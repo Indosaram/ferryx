@@ -123,4 +123,21 @@ describe("remote sidebar on a phone", () => {
     fireEvent.click(screen.getByRole("tab", { name: "All · 2" }));
     expect(screen.getAllByTestId("remote-sidebar-section")).toHaveLength(2);
   });
+
+  it("folds project groups and exposes clickable PR links in grouped touch mode", () => {
+    const machine = section("this-mac", "ok", true);
+    const row = machine.model?.projects[0]?.worktrees[0];
+    if (!row) throw new Error("expected worktree fixture");
+    row.pullRequest = { prNumber: 42, state: "open", url: "https://github.com/Indosaram/ferryx/pull/42" };
+    render(<RemoteSidebar sections={[machine]} density="touch" groupedTouch pending={null} onSelect={() => undefined} view="worktrees" />);
+
+    const link = screen.getByRole("link", { name: "#42" });
+    expect(link).toHaveAttribute("href", "https://github.com/Indosaram/ferryx/pull/42");
+
+    const toggle = screen.getByTestId("remote-sidebar-group-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("button", { name: /main/ })).toBeNull();
+  });
 });

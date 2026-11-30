@@ -62,10 +62,14 @@ function fakeSocket(): TunnelWebSocket {
 }
 
 let supervisorCalls: string[] = [];
+let sessionCreateBodies: Array<Record<string, unknown>> = [];
+let worktreeCreateCalls: Array<Record<string, unknown>> = [];
 let hubRunning = true;
 
 beforeEach(() => {
   supervisorCalls = [];
+  sessionCreateBodies = [];
+  worktreeCreateCalls = [];
   hubRunning = true;
   clearStoredAccountSessionToken();
   clearStoredAccountOrigin();
@@ -159,8 +163,17 @@ beforeEach(() => {
           ],
         });
       }
+      if (path === "/api/v1/workspace/worktrees" && (init?.method ?? "GET").toUpperCase() === "POST") {
+        const parsed = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+        worktreeCreateCalls.push(parsed);
+        return json({ ok: true });
+      }
       if (path.startsWith("/api/v1/sessions")) {
-        if ((init?.method ?? "GET").toUpperCase() === "POST") return json({ revision: "1", session: SESSION });
+        if ((init?.method ?? "GET").toUpperCase() === "POST") {
+          const parsed = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+          sessionCreateBodies.push(parsed);
+          return json({ ...SESSION, workspaceId: parsed.workspaceId ?? "ws-1", worktree: parsed.worktree ?? SESSION.worktree });
+        }
         return json({ revision: "1", completeness: "complete", sessions: [SESSION] });
       }
       if (path.startsWith("/api/v1/workspace/select")) return json({ ok: true });
@@ -173,8 +186,23 @@ beforeEach(() => {
   vi.spyOn(accountAttachModule, "getOrCreateAttachKey").mockResolvedValue({ publicKey: "p", privateKey: "k" });
 });
 
-afterEach(() => {
+afterEach(async () => {
+  const hadOverlay = Boolean((window.history.state as Record<string, unknown> | null)?.ferryxOverlay);
+  const popped = hadOverlay
+    ? new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 200);
+        window.addEventListener(
+          "popstate",
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true },
+        );
+      })
+    : null;
   cleanup();
+  if (popped) await popped;
   vi.unstubAllGlobals();
   clearStoredAccountSessionToken();
   clearStoredAccountOrigin();
@@ -245,5 +273,132 @@ describe("RemoteApp phone home", () => {
     act(() => fireEvent.click(screen.getByTestId("phone-supervisor-more")));
     act(() => fireEvent.click(screen.getByTestId("account-open")));
     expect(await screen.findByTestId("account-delete-open")).toBeInTheDocument();
+  });
+
+  it("enables New terminal and New worktree on Worktrees home before opening a session", async () => {
+    render(<RemoteApp />);
+    const wtTab = await screen.findByTestId("phone-panel-start-session");
+    act(() => fireEvent.click(wtTab));
+    const inline = await screen.findByTestId("remote-worktrees-inline");
+    await waitFor(() => requireSidebarRow("ws-1", "main", inline), { timeout: 3000 });
+
+    const newWorktreeBtn = screen.getByRole("button", { name: "New worktree" });
+    const newTerminalBtn = within(inline).getByRole("button", { name: "New terminal" });
+    expect(newWorktreeBtn).not.toBeDisabled();
+    expect(newTerminalBtn).not.toBeDisabled();
+
+    await act(async () => {
+      fireEvent.click(newWorktreeBtn);
+    });
+    const sheet = await screen.findByTestId("new-worktree-sheet");
+    fireEvent.change(within(sheet).getByLabelText("Worktree name"), { target: { value: "feat-remote" } });
+    await act(async () => {
+      fireEvent.click(within(sheet).getByRole("button", { name: "Create worktree" }));
+    });
+    await waitFor(() => expect(worktreeCreateCalls).toHaveLength(1));
+    expect(worktreeCreateCalls[0]).toMatchObject({ workspaceId: "ws-1", worktree: { wsId: "ws-1", slug: "feat-remote" } });
+
+    const backBtn = await screen.findByTestId("mobile-session-back");
+    act(() => fireEvent.click(backBtn));
+    const returnedInline = await screen.findByTestId("remote-worktrees-inline");
+    await act(async () => {
+      fireEvent.click(within(returnedInline).getByRole("button", { name: "New terminal" }));
+    });
+    await waitFor(() => expect(sessionCreateBodies.some((b) => b.workspaceId === "ws-1")).toBe(true));
+  });
+
+  it("targets the filtered second computer when creating a worktree or terminal", async () => {
+    const origin = window.location.origin;
+    const mach2Worktrees: Array<Record<string, unknown>> = [];
+    const mach2Sessions: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/api/account/v1/machines")) {
+          return new Response(
+            JSON.stringify([
+              { machineRecordId: "rec-1", machineId: "mach-1", displayName: "Studio", publicKey: "pub1", attachPublicKey: "ap1", relayOrigin: origin, platform: "darwin", online: true, enrollmentEpoch: "1", lastSeenAt: Date.now() },
+              { machineRecordId: "rec-2", machineId: "mach-2", displayName: "Linux Box", publicKey: "pub2", attachPublicKey: "ap2", relayOrigin: origin, platform: "linux", online: true, enrollmentEpoch: "1", lastSeenAt: Date.now() },
+            ]),
+            { status: 200 },
+          );
+        }
+        if (url.includes("/grants")) {
+          const machineId = url.includes("mach-2") ? "mach-2" : "mach-1";
+          return new Response(
+            JSON.stringify({ grantId: `grant-${machineId}`, machineId, relayOrigin: origin, pairingToken: `pair-${machineId}`, machineAttachPublicKey: "ap", grantScope: "machine", expiresAt: Date.now() + 600_000 }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/api/v1/attach/session")) return new Response(JSON.stringify({ sessionId: "alloc-2" }), { status: 200 });
+        return new Response("Not Found", { status: 404 });
+      }),
+    );
+
+    const makeTransport = (machineId: string, wsId: string, label: string): TunnelTransport => ({
+      fetchLike: vi.fn(async (path: string, init?: FetchLikeInit): Promise<TunnelResponse> => {
+        if (path.startsWith("/api/v1/pair/exchange")) return json({ token: `dev-${machineId}`, device: { id: "dev-1", name: "Phone" }, machineId, displayName: label });
+        if (path.startsWith("/api/v1/supervisor")) return json({ ...SUPERVISOR, hub: { available: true, running: machineId === "mach-1" } });
+        if (path.startsWith("/api/v1/workspace/projects")) {
+          return json({ revision: 1, completeness: "complete", projects: [{ workspaceId: wsId, repoRoot: `/Users/dev/${wsId}`, availability: "ready", revision: 1 }], unavailableWorkspaceIds: [] });
+        }
+        if (path.startsWith("/api/v1/workspace/worktrees?workspaceId=")) {
+          return json({ revision: 1, worktrees: [{ workspaceId: wsId, identity: { wsId, slug: "main" }, path: `/Users/dev/${wsId}`, head: "h1", branch: "refs/heads/main", bare: false, detached: false, locked: null, prunable: null, managed: false }] });
+        }
+        if (path === "/api/v1/workspace/worktrees" && (init?.method ?? "GET").toUpperCase() === "POST") {
+          const parsed = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+          if (machineId === "mach-2") mach2Worktrees.push(parsed);
+          return json({ ok: true });
+        }
+        if (path.startsWith("/api/v1/workspace/state")) return json({ projects: [{ workspaceId: wsId, repoRoot: `/Users/dev/${wsId}`, worktrees: [{ slug: "main", label: "main" }] }], activeContext: { workspaceId: wsId, worktreeSlug: "main", worktreeLabel: "main", sessionId: `term-${machineId}`, activeTerminal: { sessionId: `term-${machineId}`, title: "claude", running: true } }, sessions: [{ ...SESSION, sessionId: `term-${machineId}`, workspaceId: wsId, target: { machineId, sessionId: `term-${machineId}`, daemonEpoch: "1" } }] });
+        if (path.startsWith("/api/v1/sessions")) {
+          if ((init?.method ?? "GET").toUpperCase() === "POST") {
+            const parsed = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+            if (machineId === "mach-2") mach2Sessions.push(parsed);
+            return json({ ...SESSION, sessionId: `new-${machineId}`, workspaceId: parsed.workspaceId ?? wsId, worktree: parsed.worktree ?? { wsId, slug: "main" }, target: { machineId, sessionId: `new-${machineId}`, daemonEpoch: "1" } });
+          }
+          return json({ revision: "1", completeness: "complete", sessions: [{ ...SESSION, sessionId: `term-${machineId}`, workspaceId: wsId, target: { machineId, sessionId: `term-${machineId}`, daemonEpoch: "1" } }] });
+        }
+        return { status: 404, headers: {}, body: new Uint8Array(0) };
+      }),
+      openWebSocket: vi.fn(async () => fakeSocket()),
+      close: vi.fn(),
+    });
+
+    vi.spyOn(attachTunnelModule, "openAccountTunnel").mockImplementation(async (opts) => {
+      const isMach2 = opts.machineId === "mach-2";
+      return { transport: makeTransport(opts.machineId, isMach2 ? "ws-2" : "ws-1", isMach2 ? "Linux Box" : "Studio"), close: vi.fn() };
+    });
+
+    render(<RemoteApp />);
+    const wtTab = await screen.findByTestId("phone-panel-start-session");
+    act(() => fireEvent.click(wtTab));
+    const inline = await screen.findByTestId("remote-worktrees-inline");
+    await waitFor(() => requireSidebarRow("ws-2", "main", inline), { timeout: 3000 });
+
+    const linuxChip = await within(inline).findByRole("tab", { name: /Linux Box/ });
+    act(() => fireEvent.click(linuxChip));
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "New worktree" }));
+    });
+    const sheet = await screen.findByTestId("new-worktree-sheet");
+    fireEvent.change(within(sheet).getByLabelText("Worktree name"), { target: { value: "feat-linux" } });
+    await act(async () => {
+      fireEvent.click(within(sheet).getByRole("button", { name: "Create worktree" }));
+    });
+    await waitFor(() => expect(mach2Worktrees).toHaveLength(1));
+    expect(mach2Worktrees[0]).toMatchObject({ workspaceId: "ws-2", worktree: { wsId: "ws-2", slug: "feat-linux" } });
+
+    const backBtn = await screen.findByTestId("mobile-session-back");
+    act(() => fireEvent.click(backBtn));
+    const returnedInline = await screen.findByTestId("remote-worktrees-inline");
+    const linuxChip2 = await within(returnedInline).findByRole("tab", { name: /Linux Box/ });
+    act(() => fireEvent.click(linuxChip2));
+    await act(async () => {
+      fireEvent.click(within(returnedInline).getByRole("button", { name: "New terminal" }));
+    });
+    await waitFor(() => expect(mach2Sessions.some((b) => b.workspaceId === "ws-2")).toBe(true));
   });
 });

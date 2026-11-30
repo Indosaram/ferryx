@@ -1,8 +1,9 @@
 // The remote's sidebar: each machine's section drawn by the desktop's own SidebarView from the
 // model that machine's desktop published. The remote adds only what the desktop cannot know:
 // which groups this browser folded and which row is being attached right now.
-import { ChevronRight, Eye, GitBranch, LoaderCircle } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { isTauri } from "@tauri-apps/api/core";
+import { ChevronDown, ChevronRight, Eye, GitBranch, LoaderCircle } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import { SIDEBAR_EMPTY_TEXT } from "../components/sidebar/sidebarLabels";
 import { filterSidebarModel, sidebarLiveState } from "../components/sidebar/sidebarModel";
@@ -12,6 +13,7 @@ import { SidebarView } from "../components/sidebar/SidebarView";
 import type { SidebarViewId } from "../components/sidebar/SidebarViewTabs";
 import { SidebarWorktreeRow, type SidebarDensity } from "../components/sidebar/SidebarWorktreeRow";
 import { cn } from "../lib/cn";
+import { openExternalUrl } from "../lib/browserTauri";
 import { userFacingError } from "./userFacingError";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
 
@@ -76,6 +78,7 @@ export type RemoteSidebarProps = {
   readonly pending: RemoteSidebarPending | null;
   readonly onSelect: (target: RemoteSidebarTarget) => void;
   readonly onRetrySection?: (machineId: string) => void;
+  readonly onSelectedMachineChange?: (machineId: string | "all") => void;
   readonly view: SidebarViewId;
   readonly onViewChange?: (view: SidebarViewId) => void;
   readonly supervisor?: { readonly content: ReactNode };
@@ -175,8 +178,19 @@ function TouchWorktreeSection({
   const model = section.model;
   const locked = sidebar.pending !== null;
   const notSynced = sidebarNotSynced(model);
-  const live = model && section.signals ? sidebarLiveState(model, section.signals, query) : null;
-  const entries = model ? filterSidebarModel(model, query) : [];
+  const [collapsed, setCollapsed] = useState<string[] | null>(() => readCollapsed(section.machineId));
+  const effectiveModel: SidebarModel | null = model
+    ? { ...model, collapsedGroupIds: collapsed ?? model.collapsedGroupIds }
+    : null;
+  const collapsedSet = new Set(effectiveModel?.collapsedGroupIds ?? []);
+  const toggleGroup = (groupId: string) => {
+    const current = effectiveModel?.collapsedGroupIds ?? [];
+    const next = current.includes(groupId) ? current.filter((id) => id !== groupId) : [...current, groupId];
+    setCollapsed(next);
+    writeCollapsed(section.machineId, next);
+  };
+  const live = effectiveModel && section.signals ? sidebarLiveState(effectiveModel, section.signals, query) : null;
+  const entries = effectiveModel ? filterSidebarModel(effectiveModel, query) : [];
 
   const select = (project: SidebarProjectNode, node: SidebarWorktreeNode) => {
     if (!locked) sidebar.onSelect({ machineId: section.machineId, project, node });
@@ -202,18 +216,31 @@ function TouchWorktreeSection({
           <div className="flex flex-col gap-4 px-4 pb-3 pt-1">
             {entries.map(({ group: project, rows }, groupIdx) => {
               const headerText = showMachineName ? `${project.label} · ${section.label}` : project.label;
+              const isCollapsed = query.trim().length === 0 && collapsedSet.has(project.groupId);
               return (
                 <div key={project.groupId} className="flex flex-col gap-1.5">
                   <div className="flex items-center justify-between gap-2 px-3.5">
-                    <h2 className="min-w-0 truncate text-[12.5px] font-medium uppercase tracking-[0.02em] text-chat-foreground-secondary">
-                      {headerText}
-                    </h2>
+                    <button
+                      type="button"
+                      aria-expanded={!isCollapsed}
+                      data-testid="remote-sidebar-group-toggle"
+                      onClick={() => toggleGroup(project.groupId)}
+                      className="flex min-w-0 items-center gap-1 rounded py-0.5 text-left text-[12.5px] font-medium uppercase tracking-[0.02em] text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      {isCollapsed ? (
+                        <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 opacity-70" />
+                      ) : (
+                        <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 opacity-70" />
+                      )}
+                      <span className="truncate">{headerText}</span>
+                    </button>
                     {groupIdx === 0 && notSynced ? (
                       <span data-testid="remote-sidebar-not-synced" className="shrink-0 text-xs text-chat-foreground-tertiary">
                         {NOT_SYNCED_CAPTION}
                       </span>
                     ) : null}
                   </div>
+                  {isCollapsed ? null : (
                   <div
                     role="list"
                     aria-label={`${project.groupId} worktrees`}
@@ -232,7 +259,9 @@ function TouchWorktreeSection({
                         const slot = touchSlotLabel(rowLive.slot);
                         const subtitleParts: string[] = [];
                         if (node.hostLabel) subtitleParts.push(node.hostLabel);
-                        if (node.pullRequest) subtitleParts.push(`#${node.pullRequest.prNumber} ${node.pullRequest.state}`);
+                        if (node.pullRequest && !node.pullRequest.url) {
+                          subtitleParts.push(`#${node.pullRequest.prNumber} ${node.pullRequest.state}`);
+                        }
                         if (rowLive.active && subtitleParts.length === 0) subtitleParts.push("Current");
                         const subtitle = subtitleParts.join(" · ");
 
@@ -247,7 +276,7 @@ function TouchWorktreeSection({
                             data-disabled={disabled ? "true" : undefined}
                             aria-busy={busy || undefined}
                             className={cn(
-                              "relative transition-colors",
+                              "relative flex items-center transition-colors",
                               rowIdx > 0 &&
                                 "before:pointer-events-none before:absolute before:left-[52px] before:right-0 before:top-0 before:h-px before:bg-chat-border/50",
                               disabled && !(busy || statusText) && "opacity-60",
@@ -260,7 +289,7 @@ function TouchWorktreeSection({
                               data-shortcut-worktree-path={node.path}
                               aria-current={rowLive.active ? "true" : undefined}
                               aria-disabled={disabled ? "true" : undefined}
-                              className="flex min-h-[54px] w-full items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-chat-row-hover active:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring aria-disabled:cursor-not-allowed"
+                              className="flex min-h-[54px] min-w-0 flex-1 items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-chat-row-hover active:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring aria-disabled:cursor-not-allowed"
                             >
                               <span className="grid size-6 shrink-0 place-items-center text-chat-foreground-secondary">
                                 <GitBranch aria-hidden="true" className="size-4" />
@@ -318,11 +347,29 @@ function TouchWorktreeSection({
                               ) : null}
                               <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-chat-foreground-tertiary" />
                             </button>
+                            {node.pullRequest?.url ? (
+                              <a
+                                href={node.pullRequest.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  if (isTauri()) {
+                                    event.preventDefault();
+                                    void openExternalUrl(node.pullRequest!.url);
+                                  }
+                                }}
+                                className="mr-3 shrink-0 rounded-md px-2 py-1 text-[12.5px] font-medium text-chat-link hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                              >
+                                #{node.pullRequest.prNumber}
+                              </a>
+                            ) : null}
                           </div>
                         );
                       })
                     )}
                   </div>
+                  )}
                 </div>
               );
             })}
@@ -441,7 +488,6 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
   const [query, setQuery] = useState("");
   const [selectedMachineId, setSelectedMachineId] = useState<string>("all");
   const allSections = sidebar.view === "worktrees" ? sidebar.sections : sidebar.sections.slice(0, 1);
-  if (allSections.length === 0) return <>{sidebar.status}</>;
   const touch = sidebar.density === "touch";
   const groupedTouch = touch && sidebar.groupedTouch === true;
   const showHostChips = touch && sidebar.view === "worktrees" && allSections.length > 1;
@@ -449,6 +495,10 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
     showHostChips && selectedMachineId !== "all" && allSections.some((s) => s.machineId === selectedMachineId)
       ? selectedMachineId
       : "all";
+  useEffect(() => {
+    sidebar.onSelectedMachineChange?.(activeMachineFilter);
+  }, [activeMachineFilter, sidebar.onSelectedMachineChange]);
+  if (allSections.length === 0) return <>{sidebar.status}</>;
   const visibleSections =
     activeMachineFilter === "all"
       ? allSections

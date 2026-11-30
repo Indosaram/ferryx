@@ -519,6 +519,10 @@ type RemoteWorkspaceMirrorProps = {
   requestedView?: { readonly view: SidebarViewId; readonly nonce: number } | null;
   /** Inventory loading/offline/error rows, rendered above the tree. */
   pickerStatus?: ReactNode;
+  /** Override whether New terminal is enabled (e.g. when a filtered account computer is targeted). */
+  canCreateTerminal?: boolean;
+  /** Notified when the user switches the touch Worktrees host filter chip. */
+  onSelectedMachineChange?: (machineId: string | "all") => void;
   /**
    * Phone home only: render the sidebar as a full-width page body instead of a drawer, without
    * the view tabs, terminal tab strip or close control. `children` is ignored.
@@ -597,7 +601,9 @@ export function paneSelectionOption(
  * exists (it carries the account machine), otherwise the row's identity. */
 export function sidebarRowOption(model: RemoteWorkspaceModel, target: RemoteSidebarTarget): RemoteContextOption {
   const { node } = target;
-  const accountMachines = model.options.some((option) => option.machineId !== undefined);
+  const accountMachines =
+    model.options.some((option) => option.machineId !== undefined) ||
+    (target.machineId !== "" && target.machineId !== "direct");
   const known = model.options.find((option) =>
     !option.sessionId &&
     option.workspaceId === node.workspaceId &&
@@ -630,6 +636,8 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
   activeMachineId = null,
   sidebarSections = [],
   onRetrySection,
+  onSelectedMachineChange,
+  canCreateTerminal,
   supervisor,
   onSidebarViewChange,
   requestedView = null,
@@ -724,7 +732,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
 
   const sidebarEmpty = sidebarSections.length === 0;
   const busyTab = pending?.sessionId ? tabs.find((tab) => tab.sessionId === pending.sessionId)?.key ?? null : null;
-  const createDisabled = pending !== null || !model.context.workspaceId;
+  const createDisabled = pending !== null || !(canCreateTerminal ?? Boolean(model.context.workspaceId));
 
   const sidebarBody = (
     <>
@@ -749,6 +757,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
           {...(inline || phoneDrawer ? {} : { onViewChange: changeView })}
           {...(supervisor && !inline && !phoneDrawer ? { supervisor } : {})}
           {...(onRetrySection ? { onRetrySection } : {})}
+          {...(onSelectedMachineChange ? { onSelectedMachineChange } : {})}
           status={pickerStatus}
         />
         {sidebarEmpty && !pickerStatus ? (

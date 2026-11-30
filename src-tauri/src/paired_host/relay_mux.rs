@@ -51,10 +51,14 @@ impl Registry {
     }
 }
 
-static GLOBAL_RELAY_MUXES: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::new()));
+static GLOBAL_RELAY_MUXES: LazyLock<Mutex<Registry>> =
+    LazyLock::new(|| Mutex::new(Registry::new()));
 
 pub fn mux_enabled() -> bool {
-    !matches!(std::env::var("FERRYX_RELAY_MUX").as_deref(), Ok("0" | "false" | "FALSE"))
+    !matches!(
+        std::env::var("FERRYX_RELAY_MUX").as_deref(),
+        Ok("0" | "false" | "FALSE")
+    )
 }
 
 pub fn active_path(host_id: &str) -> Option<AttachPath> {
@@ -91,6 +95,11 @@ pub fn evict_generation(host_id: &str, generation: u64) {
     };
     let removed = {
         let mut reg = GLOBAL_RELAY_MUXES.lock().unwrap_or_else(|p| p.into_inner());
+        // A generation that was pinned to the legacy tunnel because a handshake broke must be
+        // allowed to try the mux again once the caller has decided to discard this generation:
+        // otherwise one transient transport failure keeps the host off the mux until the daemon
+        // restarts or re-pairs.
+        reg.legacy_no_mux.remove(&key);
         reg.live.remove(&key)
     };
     if let Some(entry) = removed {
@@ -113,7 +122,9 @@ pub async fn open_channel_with<F, Fut>(
 ) -> Result<OpenChannelOutcome, ClientError>
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>>,
+    Fut: Future<
+        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
+    >,
 {
     open_channel_in(&GLOBAL_RELAY_MUXES, key, mux_enabled(), dial).await
 }
@@ -132,7 +143,9 @@ async fn open_channel_in<F, Fut>(
 ) -> Result<OpenChannelOutcome, ClientError>
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>>,
+    Fut: Future<
+        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
+    >,
 {
     if !enabled {
         return Ok(OpenChannelOutcome::UseLegacy);
@@ -149,11 +162,15 @@ where
         if reg.legacy_no_mux.contains(&key) {
             OpenAction::Done(OpenChannelOutcome::UseLegacy)
         } else if let Some(stream) = reg.live.get(&key).and_then(|entry| {
-            entry.client.open_stream().ok().map(|stream| OpenChannelOutcome::Stream {
-                stream,
-                path: entry.path,
-                reused: true,
-            })
+            entry
+                .client
+                .open_stream()
+                .ok()
+                .map(|stream| OpenChannelOutcome::Stream {
+                    stream,
+                    path: entry.path,
+                    reused: true,
+                })
         }) {
             OpenAction::Done(stream)
         } else {
@@ -214,7 +231,9 @@ async fn run_dial<F, Fut>(
 ) -> DialOutcome
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>>,
+    Fut: Future<
+        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
+    >,
 {
     let mut cleanup = DialCleanup {
         registry,
@@ -235,13 +254,22 @@ where
             reg.dialing.remove(key);
             DialOutcome::Unsupported
         }
-        Err(Ok(MuxHandshakeError::Transport(_))) => {
-            registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .dialing
-                .remove(key);
-            DialOutcome::Failed(ClientError::local("HOST_UNAVAILABLE"))
+        Err(Ok(MuxHandshakeError::Transport(error))) => {
+            // A transport failure proves nothing about whether the daemon can multiplex: the
+            // stream can break during the handshake on a host that would otherwise serve mux.
+            // The legacy per-stream tunnel is known to work, so serve this request over it
+            // instead of failing, and remember the host for this generation so later requests
+            // skip the doomed dial. `evict_host` and a generation change clear the memory.
+            tracing::warn!(
+                host_id = %key.host_id,
+                generation = key.generation,
+                error = %error,
+                "relay mux handshake failed; falling back to the legacy per-stream tunnel"
+            );
+            let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
+            reg.legacy_no_mux.insert(key.clone());
+            reg.dialing.remove(key);
+            DialOutcome::Unsupported
         }
         Err(Err(client_err)) => {
             registry
@@ -268,7 +296,14 @@ fn finish_dial_outcome(outcome: DialOutcome) -> Result<OpenChannelOutcome, Clien
                 path: entry.path,
                 reused: false,
             })
-            .map_err(|_| ClientError::local("HOST_UNAVAILABLE")),
+            .map_err(|error| {
+                tracing::warn!(
+                    path = ?entry.path,
+                    cause = %error,
+                    "relay mux channel open failed; the caller will fall back to a legacy tunnel"
+                );
+                ClientError::local("HOST_UNAVAILABLE")
+            }),
         DialOutcome::Unsupported => Ok(OpenChannelOutcome::UseLegacy),
         DialOutcome::Failed(err) => Err(err),
     }

@@ -187,7 +187,7 @@ describe("StandbyCard", () => {
   });
 
   it("warns on a standby about dropped observations and why it will not take over", () => {
-    render(<StandbyCard hub={standbyHub({ observeDropped: 1, promotionBlockReason: "the hub is stopped on this machine, so it does not take over" })} here="This computer" />);
+    render(<StandbyCard hub={standbyHub({ observeDropped: 1, promotionBlockReason: "this machine has no checkpoint; the lease records cp-9" })} here="This computer" />);
     const notices = screen.getAllByTestId("supervisor-lease-notice");
     expect(notices.map((notice) => notice.dataset.kind)).toEqual(["observe-dropped", "promotion-blocked"]);
     expect(notices[0]?.textContent).toBe("This computer dropped 1 pane update because no paired supervisor took it.");

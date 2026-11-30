@@ -1,5 +1,5 @@
 use super::*;
-use crate::remote::attach_crypto::AttachInitiator;
+use crate::remote::attach_crypto::{AttachError, AttachInitiator};
 use crate::remote::attach_identity::AttachIdentity;
 use crate::remote::relay_mux::RELAY_MUX_HELLO;
 use crate::remote::session_transport::{establish_session, serve_secure_gateway, SessionTransport};
@@ -54,8 +54,7 @@ async fn make_mux_pair() -> (Arc<RelayMuxClient>, tokio::task::JoinHandle<()>) {
         }
     });
 
-    let initiator =
-        AttachInitiator::new(&dev_priv, &machine.public_key, "m1", "s1", "1").unwrap();
+    let initiator = AttachInitiator::new(&dev_priv, &machine.public_key, "m1", "s1", "1").unwrap();
     let (client_secure, _) = initiator.connect(client_io).await.unwrap();
     let mux = RelayMuxClient::handshake(
         client_secure,
@@ -92,7 +91,10 @@ async fn concurrent_callers_coalesce_into_a_single_dial() {
             })
             .await
             .unwrap();
-            let OpenChannelOutcome::Stream { mut stream, path, .. } = outcome else {
+            let OpenChannelOutcome::Stream {
+                mut stream, path, ..
+            } = outcome
+            else {
                 panic!("expected stream");
             };
             assert_eq!(path, AttachPath::Relay);
@@ -106,6 +108,43 @@ async fn concurrent_callers_coalesce_into_a_single_dial() {
     for task in tasks {
         task.await.unwrap();
     }
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn transport_failure_falls_back_to_legacy_and_caches_it() {
+    // A stream that breaks during the mux handshake says nothing about whether the daemon can
+    // multiplex. Failing the request there would strand a host the legacy tunnel can still serve,
+    // so the dial must report the legacy fallback and remember it for this generation.
+    let registry = Mutex::new(Registry::new());
+    let dials = AtomicUsize::new(0);
+    let key = MuxKey {
+        host_id: "broken-stream-host".into(),
+        generation: 1,
+    };
+
+    let first = open_channel_in(&registry, key.clone(), true, || async {
+        dials.fetch_add(1, Ordering::SeqCst);
+        // The dial reached the daemon but the stream died during the mux hello. `handshake_stream`
+        // reports that as `Transport`, and the registry must treat it as "use the legacy tunnel"
+        // rather than failing the request. The handshake's own error classification is covered by
+        // the handshake tests; what is asserted here is the fallback policy on that outcome.
+        Err(Ok(MuxHandshakeError::Transport(AttachError::StreamClosed)))
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(first, OpenChannelOutcome::UseLegacy),
+        "a transport failure must fall back, not fail the request"
+    );
+
+    let second = open_channel_in(&registry, key, true, || async {
+        dials.fetch_add(1, Ordering::SeqCst);
+        unreachable!("a cached legacy host must bypass the doomed dial")
+    })
+    .await
+    .unwrap();
+    assert!(matches!(second, OpenChannelOutcome::UseLegacy));
     assert_eq!(dials.load(Ordering::SeqCst), 1);
 }
 
@@ -138,7 +177,9 @@ async fn unsupported_host_caches_legacy_fallback_without_redialing() {
                 let _ = srv.send_frame(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             }
         });
-        let init = AttachInitiator::new(&dev_secret.to_bytes(), &machine.public_key, "m1", "s1", "1").unwrap();
+        let init =
+            AttachInitiator::new(&dev_secret.to_bytes(), &machine.public_key, "m1", "s1", "1")
+                .unwrap();
         let (client_secure, _) = init.connect(client_io).await.unwrap();
         match handshake_stream(client_secure).await {
             Ok(mux) => Ok((mux, AttachPath::Relay)),

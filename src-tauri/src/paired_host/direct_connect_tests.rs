@@ -68,6 +68,22 @@ async fn forbidden_offer_stays_on_relay() {
 }
 
 #[tokio::test]
+async fn unpaid_relay_offer_means_unsupported_not_transport() {
+    // The relay answers 402 when this account has no direct entitlement. It is answering, so the
+    // host is not unreachable — classifying this as a transport failure made every retry log a
+    // network fault and hid the real cause. It must stay on relay like any other "no direct".
+    let router = Router::new().route(
+        "/host/abc/api/v1/direct/offer",
+        post(|| async { StatusCode::PAYMENT_REQUIRED }),
+    );
+    let base = serve(router).await;
+    let err = post_offer(&reqwest::Client::new(), &attempt(base), &envelope())
+        .await
+        .unwrap_err();
+    assert_eq!(err, DirectConnectError::Unsupported);
+}
+
+#[tokio::test]
 async fn garbage_answer_is_untrusted() {
     let router = Router::new().route(
         "/host/abc/api/v1/direct/offer",

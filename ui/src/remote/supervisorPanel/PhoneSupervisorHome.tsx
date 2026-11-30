@@ -46,6 +46,7 @@ export type PhoneSupervisorHomeProps = {
   readonly onOpenAppearance?: () => void;
   readonly resume?: { readonly title: string; readonly subtitle: string; readonly onOpen: () => void } | null;
   readonly lease?: ReactNode;
+  readonly suppressSetupCard?: boolean;
   readonly prLane?: PrLane | null;
   readonly voice?: {
     readonly port: VoiceCallPort;
@@ -136,7 +137,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   const rulesOnCount = snapshot ? activeRuleCount(snapshot.rules) : 0;
 
   const subtitle = (() => {
-    if (!view) return "";
+    if (!view || view.setupRequired || props.suppressSetupCard) return "";
     if (view.paused) return `Paused · watching ${allSessions.length} sessions`;
     const needsTotal = view.decisions.length + view.waitingCount;
     if (needsTotal > 0) {
@@ -308,13 +309,15 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                   </p>
                 ) : snapshot && view ? (
                   view.setupRequired ? (
-                    <SetupCard
-                      touch
-                      computer={props.computerLabel ?? "this computer"}
-                      onTurnOn={() => void turnOn()}
-                      pending={setupPending}
-                      error={setupError}
-                    />
+                    props.suppressSetupCard ? null : (
+                      <SetupCard
+                        touch
+                        computer={props.computerLabel ?? "this computer"}
+                        onTurnOn={() => void turnOn()}
+                        pending={setupPending}
+                        error={setupError}
+                      />
+                    )
                   ) : (
                     <>
                       {view.paused ? (
