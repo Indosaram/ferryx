@@ -235,6 +235,7 @@ function QaMobileApp({ initialTab }: { readonly initialTab: PhoneDestination }) 
               <RemoteSidebar
                 sections={qaSections}
                 density="touch"
+                groupedTouch
                 pending={null}
                 view="worktrees"
                 onSelect={(target) => actions.openSession(`${target.machineId}:${target.node.worktreeSlug ?? "main"}`)}

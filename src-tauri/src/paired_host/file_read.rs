@@ -5,6 +5,7 @@ use crate::daemon::client::DaemonClient;
 use crate::ipc::{run_blocking, IpcError, IpcErrorCode};
 use crate::paired_host::client::{ClientError, Operation, OperationRequest, OperationResult};
 use crate::remote::machine_protocol as m;
+use crate::scoped_contracts::Epoch;
 use base64::Engine as _;
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
@@ -402,7 +403,59 @@ pub async fn fetch_paired_file(
     Ok((local, remote_path, length))
 }
 
-
+/// Reads a regular file directly from a paired host by `(host_id, generation)` without needing a
+/// workspace record (used by Remote Desktop file download).
+pub async fn read_paired_file_bytes_by_host(
+    daemon: &Arc<DaemonClient>,
+    host_id: &str,
+    generation: Epoch,
+    path: &str,
+    max_bytes: usize,
+) -> Result<(String, Vec<u8>), IpcError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_PATH_CHARS {
+        return Err(IpcError::new(
+            IpcErrorCode::InvalidRequest,
+            "Enter an absolute or home-relative (~/) remote file path",
+        ));
+    }
+    let host_id = host_id.to_owned();
+    let path_owned = trimmed.to_owned();
+    read_all_chunks(
+        move |offset| {
+            let daemon = Arc::clone(daemon);
+            let host_id = host_id.clone();
+            let path = path_owned.clone();
+            let request = m::FileReadRequest {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                session_id: None,
+                cwd: None,
+                path,
+                offset,
+                length: m::FILE_READ_CHUNK_MAX_BYTES,
+                copy: false,
+            };
+            let operation = OperationRequest {
+                host_id,
+                generation,
+                operation: Operation::FileRead { request },
+            };
+            async move {
+                match daemon
+                    .paired_host_operation(operation)
+                    .await
+                    .map_err(client_error)?
+                    .result
+                {
+                    OperationResult::FileRead(page) => Ok(page),
+                    _ => Err(invalid_response("paired host answered a different operation")),
+                }
+            }
+        },
+        max_bytes,
+    )
+    .await
+}
 
 /// Maps the desktop's session id to the host-side session the read anchors on.
 ///

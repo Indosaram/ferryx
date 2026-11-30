@@ -13,6 +13,30 @@ pub const UPLOAD_CHUNK_BYTES: usize = 32 * 1024;
 pub const PAIRED_UPLOAD_PARALLELISM: usize = 4;
 pub const MAX_CHUNK_RETRIES: usize = 3;
 
+pub async fn resolve_paired_host_by_id(
+    daemon: &Arc<DaemonClient>,
+    host_id: &str,
+) -> Result<HostView, IpcError> {
+    let hosts = daemon
+        .paired_host_list()
+        .await
+        .map_err(|error| IpcError::internal(format!("{error:?}")))?;
+    let host = hosts
+        .into_iter()
+        .find(|candidate| candidate.host_id == host_id)
+        .ok_or_else(|| {
+            IpcError::internal(format!("Paired machine '{host_id}' not found in inventory"))
+        })?;
+
+    if host.auth_status != crate::paired_host::inventory::AuthStatus::Paired {
+        return Err(IpcError::internal(
+            "Machine authorization required for paired host",
+        ));
+    }
+
+    Ok(host)
+}
+
 pub async fn resolve_paired_host(
     daemon: &Arc<DaemonClient>,
     data_dir: &Path,
@@ -40,24 +64,7 @@ pub async fn resolve_paired_host(
         }
     };
 
-    let hosts = daemon
-        .paired_host_list()
-        .await
-        .map_err(|error| IpcError::internal(format!("{error:?}")))?;
-    let host = hosts
-        .into_iter()
-        .find(|candidate| candidate.host_id == host_id)
-        .ok_or_else(|| {
-            IpcError::internal(format!("Paired machine '{host_id}' not found in inventory"))
-        })?;
-
-    if host.auth_status != crate::paired_host::inventory::AuthStatus::Paired {
-        return Err(IpcError::internal(
-            "Machine authorization required for paired host",
-        ));
-    }
-
-    Ok(host)
+    resolve_paired_host_by_id(daemon, &host_id).await
 }
 
 pub async fn upload_temp_bytes(
@@ -81,14 +88,26 @@ pub async fn upload_temp_bytes_with_progress<F>(
 where
     F: Fn(u64) + Send + Sync + 'static,
 {
+    let host = resolve_paired_host(daemon, data_dir, workspace_id).await?;
+    upload_temp_bytes_to_host(daemon, &host, file_name, bytes, progress).await
+}
+
+pub async fn upload_temp_bytes_to_host<F>(
+    daemon: &Arc<DaemonClient>,
+    host: &HostView,
+    file_name: &str,
+    bytes: Vec<u8>,
+    progress: F,
+) -> Result<String, IpcError>
+where
+    F: Fn(u64) + Send + Sync + 'static,
+{
     if bytes.is_empty() {
         return Err(IpcError::new(
             IpcErrorCode::InvalidRequest,
             "Refusing to upload an empty file",
         ));
     }
-
-    let host = resolve_paired_host(daemon, data_dir, workspace_id).await?;
 
     let supports_v2 = match daemon
         .paired_host_operation(OperationRequest {
@@ -116,7 +135,7 @@ where
     if supports_v2 {
         upload_parallel_v2(
             daemon,
-            &host,
+            host,
             &upload_id,
             file_name,
             &bytes,
@@ -128,7 +147,7 @@ where
         let legacy_name = crate::clipboard_image::legacy_safe_drop_file_name(&upload_id, file_name);
         upload_sequential_legacy(
             daemon,
-            &host,
+            host,
             &upload_id,
             &legacy_name,
             &bytes,

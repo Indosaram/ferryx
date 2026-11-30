@@ -29,18 +29,18 @@ export function WorktreesHome({ children, headerAction, contextTitle, onOpenAcco
 
   return (
     <div data-testid="worktrees-home" className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
-      <header data-testid="phone-home-header" className="flex shrink-0 flex-col gap-0.5 px-4 pb-2 pt-1">
-        <div className="flex h-[52px] items-center justify-end gap-1">{trailing}</div>
-        <div className="px-1">
-          <h1 className="text-[32px] font-bold leading-[38px] tracking-[-0.01em] text-chat-foreground">
+      <header data-testid="phone-home-header" className="flex shrink-0 flex-col gap-0.5 px-4 pb-1.5 pt-1">
+        <div className="flex min-h-11 items-center justify-between gap-2">
+          <h1 className="min-w-0 truncate pl-1 text-[20px] font-bold leading-7 tracking-[-0.015em] text-chat-foreground">
             Worktrees
           </h1>
-          {context ? (
-            <p data-testid="phone-home-context" className="mt-0.5 truncate text-sm text-chat-foreground-secondary">
-              {context}
-            </p>
-          ) : null}
+          {trailing ? <div className="-mr-1 flex shrink-0 items-center gap-0.5">{trailing}</div> : null}
         </div>
+        {context ? (
+          <p data-testid="phone-home-context" className="truncate pl-1 text-[13px] leading-snug text-chat-foreground-secondary">
+            {context}
+          </p>
+        ) : null}
       </header>
       <div ref={scrollRef} className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {refresh ? <PullToRefreshIndicator {...pull} /> : null}

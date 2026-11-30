@@ -76,6 +76,21 @@ describe("remote sidebar section retry", () => {
 });
 
 describe("remote sidebar on a phone", () => {
+  it("does not select an out-of-date worktree in grouped touch mode", () => {
+    const machine = section("this-mac", "ok", true);
+    const model = machine.model;
+    if (!model) throw new Error("expected sidebar fixture");
+    const row = model.projects[0]?.worktrees[0];
+    if (!row) throw new Error("expected worktree fixture");
+    row.stale = true;
+    const onSelect = vi.fn();
+    render(<RemoteSidebar sections={[machine]} density="touch" groupedTouch pending={null} onSelect={onSelect} view="worktrees" />);
+
+    fireEvent.click(screen.getByRole("button", { name: /main/ }));
+
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
   it("scrolls the whole page once, with one filter for every machine", () => {
     const classes = renderSections([section("offline-mac", "offline", true), section("online-mac", "ok", true)], "touch");
     expect(screen.getAllByRole("searchbox", { name: "Filter worktrees" })).toHaveLength(1);

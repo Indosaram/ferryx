@@ -739,6 +739,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
         <RemoteSidebar
           sections={sidebarSections}
           density={desktopSidebar ? "compact" : "touch"}
+          groupedTouch={inline && !desktopSidebar}
           pending={pending ? { machineId: pending.machineId ?? null, workspaceId: pending.workspaceId, worktreeSlug: pending.worktreeSlug } : null}
           onSelect={(target) => {
             onSelectorOpenChange(false);
@@ -766,7 +767,15 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
           )
         ) : null}
       </div>
-      {desktopSidebar ? null : (
+      {inline && !desktopSidebar && !sidebarEmpty && onCreateTerminal ? (
+        <div className="flex shrink-0 justify-end border-t border-chat-border px-3 py-2">
+          <button type="button" disabled={createDisabled} onClick={onCreateTerminal} className={PHONE_ACTION}>
+            <TerminalIcon className="size-4" aria-hidden="true" />
+            New terminal
+          </button>
+        </div>
+      ) : null}
+      {desktopSidebar || inline ? null : (
         <div className="flex shrink-0 items-center justify-end gap-2 border-t border-chat-border px-3 py-2">
           {onOpenHosts && !onSignOut ? (
             <button type="button" onClick={onOpenHosts} className={cn(PHONE_ACTION, "mr-auto")}>
@@ -778,12 +787,6 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
             <button type="button" disabled={createDisabled} onClick={onCreateWorktree} className={PHONE_ACTION}>
               <GitBranch className="size-4" aria-hidden="true" />
               New worktree
-            </button>
-          ) : null}
-          {inline && onCreateTerminal ? (
-            <button type="button" disabled={createDisabled} onClick={onCreateTerminal} className={PHONE_ACTION}>
-              <Plus className="size-4" aria-hidden="true" />
-              New terminal
             </button>
           ) : null}
         </div>

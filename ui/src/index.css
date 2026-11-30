@@ -278,6 +278,17 @@ body {
   -webkit-user-select: none;
 }
 
+::selection {
+  background: rgb(var(--primary-rgb) / 0.24);
+  color: var(--foreground);
+}
+
+input,
+textarea,
+[contenteditable="true"] {
+  caret-color: var(--foreground);
+}
+
 /* Native touch feel: no page rubber-band or pull-to-reload, no grey tap flash, no
    double-tap-zoom wait or long-press callout on controls. Text selection is untouched.
    `:where` keeps these at zero specificity so utilities such as `touch-none` still win. */
@@ -455,6 +466,9 @@ html.platform-macos [data-dnd-type="group-body"]:has([data-testid="remote-deskto
 html.platform-macos [data-testid="pane-split"]:has([data-testid="remote-desktop-pane"][data-rd-native="true"]),
 html.platform-macos [data-testid="pane-leaf"]:has([data-testid="remote-desktop-pane"][data-rd-native="true"]),
 html.platform-macos [data-testid="terminal-pane-surface"]:has([data-testid="remote-desktop-pane"][data-rd-native="true"]),
+html.platform-macos [data-testid="activity-canvas-remote-desktop"][data-active="true"]:has([data-testid^="rd-view-"]:not([hidden]) [data-testid="remote-desktop-pane"][data-rd-native="true"]),
+html.platform-macos [data-testid="activity-canvas-remote-desktop"][data-active="true"] > div:has(> [data-testid^="rd-view-"]:not([hidden]) [data-testid="remote-desktop-pane"][data-rd-native="true"]),
+html.platform-macos [data-testid^="rd-view-"]:not([hidden]):has([data-testid="remote-desktop-pane"][data-rd-native="true"]),
 html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"] {
   background-color: transparent !important;
   background: transparent !important;

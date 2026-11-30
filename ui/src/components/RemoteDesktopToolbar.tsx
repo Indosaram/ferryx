@@ -299,41 +299,50 @@ export function RemoteDesktopToolbar({
       data-native-terminal-yield="off"
       role="toolbar"
       aria-label="Remote desktop controls"
-      className="flex flex-wrap items-center gap-2 border-b border-border bg-background/90 px-2 py-1 text-[11px] text-foreground"
+      className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border/50 pb-2.5 text-[11px] text-foreground"
     >
-      <SegmentedControl
-        label="Playout preset"
-        value={activePlayout}
-        options={PLAYOUT_OPTIONS}
-        onChange={changePlayout}
-        disabled={disabled}
-        className="w-[190px] shrink-0"
-      />
+      <div className="flex items-center gap-2">
+        <span className="text-[11px] font-medium text-muted-foreground">Playout</span>
+        <SegmentedControl
+          label="Playout preset"
+          value={activePlayout}
+          options={PLAYOUT_OPTIONS}
+          onChange={changePlayout}
+          disabled={disabled}
+          className="w-[196px] shrink-0"
+        />
+      </div>
 
-      <SegmentedControl
-        label="Resolution scale"
-        value={activeScale}
-        options={SCALE_OPTIONS}
-        onChange={changeScale}
-        disabled={disabled}
-        className="w-[160px] shrink-0"
-      />
+      <div className="flex items-center gap-2">
+        <span className="text-[11px] font-medium text-muted-foreground">Scale</span>
+        <SegmentedControl
+          label="Resolution scale"
+          value={activeScale}
+          options={SCALE_OPTIONS}
+          onChange={changeScale}
+          disabled={disabled}
+          className="w-[164px] shrink-0"
+        />
+      </div>
 
-      <div className="flex shrink-0 items-center gap-1">
+      <div className="flex shrink-0 items-center gap-1.5">
         <Button
           type="button"
           variant="ghost"
           size="sm"
-          className="h-6 px-2"
+          className={cn(
+            "h-7 w-7 px-0 text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+            activeAudio.muted && "bg-accent text-foreground",
+          )}
           aria-label={activeAudio.muted ? "Unmute audio" : "Mute audio"}
           aria-pressed={activeAudio.muted}
           onClick={toggleMute}
           disabled={disabled}
         >
-          {activeAudio.muted ? <VolumeX aria-hidden="true" /> : <Volume2 aria-hidden="true" />}
+          {activeAudio.muted ? <VolumeX className="size-3.5" aria-hidden="true" /> : <Volume2 className="size-3.5" aria-hidden="true" />}
         </Button>
         <SliderPrimitive.Root
-          className="relative flex h-4 w-20 shrink-0 touch-none select-none items-center"
+          className="relative flex h-5 w-20 shrink-0 touch-none select-none items-center"
           min={0}
           max={100}
           step={1}
@@ -363,45 +372,53 @@ export function RemoteDesktopToolbar({
           </SliderPrimitive.Track>
           <SliderPrimitive.Thumb
             aria-label="Audio volume"
-            className="block size-3 rounded-full border border-primary/50 bg-background shadow transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="block size-3.5 rounded-full border border-primary/50 bg-background shadow transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           />
         </SliderPrimitive.Root>
         <span
           data-testid="remote-desktop-volume-readout"
-          className="w-9 text-right tabular-nums text-muted-foreground"
+          className="w-8 text-right font-mono text-[11px] tabular-nums text-muted-foreground"
         >{`${volumePercent}%`}</span>
       </div>
 
-      <Button
-        type="button"
-        variant="ghost"
-        size="sm"
-        className={cn("h-6 gap-1 px-2", statsOpen && "bg-accent text-foreground")}
-        aria-label="Toggle stats overlay"
-        aria-pressed={statsOpen}
-        onClick={toggleStats}
-        disabled={disabled}
-      >
-        <Activity aria-hidden="true" />
-        <span>Stats</span>
-      </Button>
+      <div className="flex shrink-0 items-center gap-1">
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className={cn(
+            "h-7 gap-1.5 px-2 text-[11px] text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+            statsOpen && "bg-accent text-foreground",
+          )}
+          aria-label="Toggle stats overlay"
+          aria-pressed={statsOpen}
+          onClick={toggleStats}
+          disabled={disabled}
+        >
+          <Activity className="size-3.5" aria-hidden="true" />
+          <span>Stats</span>
+        </Button>
 
-      <Button
-        type="button"
-        variant="ghost"
-        size="sm"
-        className={cn("h-6 gap-1 px-2", pointerLocked && "bg-accent text-foreground")}
-        aria-label="Toggle pointer lock"
-        aria-pressed={pointerLocked}
-        onClick={togglePointerLock}
-        disabled={disabled}
-      >
-        <MousePointer2 aria-hidden="true" />
-        <span>Lock</span>
-      </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className={cn(
+            "h-7 gap-1.5 px-2 text-[11px] text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+            pointerLocked && "bg-accent text-foreground",
+          )}
+          aria-label="Toggle pointer lock"
+          aria-pressed={pointerLocked}
+          onClick={togglePointerLock}
+          disabled={disabled}
+        >
+          <MousePointer2 className="size-3.5" aria-hidden="true" />
+          <span>Lock</span>
+        </Button>
+      </div>
 
       {warning ? (
-        <span role="status" className="min-w-0 truncate text-[10px] text-status-warning">
+        <span role="status" className="min-w-0 truncate text-[11px] text-status-warning">
           {warning}
         </span>
       ) : null}
@@ -409,7 +426,7 @@ export function RemoteDesktopToolbar({
       {refreshHz !== null && refreshHz !== undefined && Number.isFinite(refreshHz) && refreshHz > 0 ? (
         <span
           data-testid="remote-desktop-refresh-badge"
-          className="ml-auto shrink-0 rounded border border-border px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground"
+          className="ml-auto shrink-0 rounded-md border border-border bg-muted/40 px-2 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground"
         >
           {formatRefreshHz(refreshHz)}
         </span>

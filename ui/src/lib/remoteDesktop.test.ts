@@ -26,13 +26,16 @@ import {
   onRdDisplayRefreshChanged,
   rdClipboardSend,
   rdConnect,
+  rdCopyClipboardImage,
   rdDisplayRefresh,
+  rdDownloadFile,
   rdErrorMessage,
   rdHostSet,
   RdInputSender,
   rdMouseButton,
   rdRequestKeyframe,
   rdSendClipboard,
+  rdSendClipboardImage,
   rdSetAudio,
   rdSetAudioMuted,
   rdSetOptions,
@@ -43,6 +46,7 @@ import {
   rdSurfaceAttach,
   rdSurfaceDetach,
   rdSurfaceUpdateBounds,
+  rdUploadFile,
   registerRemoteDesktopShortcutCapture,
   wheelDeltaPixels,
   type RdFrameMessage,
@@ -422,5 +426,47 @@ describe("commands", () => {
     expect(seen).toEqual(["cmdW"]);
     dispose();
     expect(forwardCapturedRemoteDesktopShortcut("cmdW")).toBe(false);
+  });
+
+  it("decodes clipboard image frames and invokes image clipboard and file transfer commands", async () => {
+    const png = new Uint8Array([0x08, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    expect(parseRdFrameMessage(png)).toEqual({
+      kind: "clipboardImage",
+      png: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    });
+    expect(() => parseRdFrameMessage(new Uint8Array([0x08]))).toThrow(/empty/);
+
+    invoke.mockResolvedValueOnce(128);
+    await expect(rdSendClipboardImage("rd-1", "iVBORw==")).resolves.toBe(128);
+    expect(invoke).toHaveBeenCalledWith("cmd_rd_send_clipboard_image", {
+      rdSessionId: "rd-1",
+      pngBase64: "iVBORw==",
+    });
+
+    invoke.mockResolvedValueOnce(undefined);
+    await rdCopyClipboardImage("iVBORw==");
+    expect(invoke).toHaveBeenCalledWith("cmd_rd_copy_clipboard_image", { pngBase64: "iVBORw==" });
+
+    invoke.mockResolvedValueOnce({ remotePath: "/tmp/ferryx-paste/a.txt", byteLength: 4 });
+    await expect(rdUploadFile("rd-1", "a.txt", "dGVzdA==")).resolves.toEqual({
+      remotePath: "/tmp/ferryx-paste/a.txt",
+      byteLength: 4,
+    });
+    expect(invoke).toHaveBeenCalledWith("cmd_rd_upload_file", {
+      rdSessionId: "rd-1",
+      fileName: "a.txt",
+      dataBase64: "dGVzdA==",
+    });
+
+    invoke.mockResolvedValueOnce({ localPath: "/Users/me/Downloads/a.txt", remotePath: "/tmp/a.txt", byteLength: 4 });
+    await expect(rdDownloadFile("rd-1", "/tmp/a.txt")).resolves.toEqual({
+      localPath: "/Users/me/Downloads/a.txt",
+      remotePath: "/tmp/a.txt",
+      byteLength: 4,
+    });
+    expect(invoke).toHaveBeenCalledWith("cmd_rd_download_file", {
+      rdSessionId: "rd-1",
+      remotePath: "/tmp/a.txt",
+    });
   });
 });

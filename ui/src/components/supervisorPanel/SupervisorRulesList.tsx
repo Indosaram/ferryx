@@ -137,7 +137,7 @@ export function SupervisorRulesList({
     setAdding(false);
   };
 
-  const renderSwitchRow = (spec: RuleToggleSpec) => {
+  const renderSwitchRow = (spec: RuleToggleSpec, idx: number) => {
     const rule = latestGlobalRule(rules, spec.kind);
     const checked = isRuleEnabled(rule);
     const busy = pendingKind === spec.kind;
@@ -148,15 +148,18 @@ export function SupervisorRulesList({
         className={cn(
           "flex items-center gap-3",
           touch
-            ? "min-h-[56px] px-4 py-2.5"
+            ? cn(
+                "min-h-[56px] px-4 py-2.5",
+                idx > 0 && "relative before:pointer-events-none before:absolute before:left-4 before:right-0 before:top-0 before:h-px before:bg-chat-border/50",
+              )
             : "rounded-[9px] bg-card px-2.5 py-2",
         )}
       >
         <div className="min-w-0 flex-1">
-          <p className={cn("font-medium text-foreground", touch ? "text-[16px] leading-snug" : "text-[12.5px]")}>
+          <p className={cn("text-foreground", touch ? "text-[16.5px] leading-[21px] text-chat-foreground" : "text-[12.5px] font-medium")}>
             {spec.title}
           </p>
-          <p className={cn("text-muted-foreground", touch ? "text-[13.5px] leading-snug" : "text-[11px]")}>
+          <p className={cn(touch ? "text-[13.5px] leading-[18px] text-chat-foreground-secondary" : "text-[11px] text-muted-foreground")}>
             {spec.detail(rule)}
           </p>
         </div>
@@ -168,27 +171,27 @@ export function SupervisorRulesList({
           disabled={busy}
           onClick={() => void toggle(spec, checked)}
           className={cn(
-            "relative shrink-0 rounded-full transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
-            touch ? "h-[31px] w-[51px] min-h-11 py-1.5" : "h-5 w-[34px]",
+            "inline-flex shrink-0 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+            touch ? "h-11 w-[51px]" : "h-5 w-[34px]",
           )}
         >
           <span
             aria-hidden
             className={cn(
-              "block rounded-full transition-colors",
+              "flex items-center rounded-full p-[2px] transition-colors",
               touch ? "h-[31px] w-[51px]" : "h-5 w-[34px]",
               checked ? "bg-[#30a46c]" : "bg-[#39393d]",
             )}
           >
             <span
               className={cn(
-                "block rounded-full bg-white transition-transform",
-                touch ? "size-[27px] translate-y-[2px]" : "size-4 translate-y-[2px]",
+                "block rounded-full bg-white shadow-sm transition-transform",
+                touch ? "size-[27px]" : "size-4",
                 checked
                   ? touch
-                    ? "translate-x-[22px]"
-                    : "translate-x-[16px]"
-                  : "translate-x-[2px]",
+                    ? "translate-x-[20px]"
+                    : "translate-x-[14px]"
+                  : "translate-x-0",
               )}
             />
           </span>
@@ -203,7 +206,7 @@ export function SupervisorRulesList({
   if (!touch) {
     return (
       <div className="flex flex-col gap-2" data-testid="supervisor-rules-list">
-        {RULE_SPECS.map(renderSwitchRow)}
+        {RULE_SPECS.map((spec, idx) => renderSwitchRow(spec, idx))}
         {error ? (
           <p role="alert" className="text-xs text-status-warning">
             {error}
@@ -216,33 +219,41 @@ export function SupervisorRulesList({
   return (
     <div className="flex flex-col gap-5" data-testid="supervisor-rules-list">
       <section aria-label="When something goes wrong" className="flex flex-col gap-1.5">
-        <h2 className="px-3.5 text-xs uppercase tracking-wide text-chat-foreground-secondary">
+        <h2 className="px-3.5 text-[12.5px] uppercase tracking-[0.02em] text-chat-foreground-secondary">
           When something goes wrong
         </h2>
-        <div className="divide-y divide-chat-border overflow-hidden rounded-[14px] bg-chat-surface-raised">
-          {recovery.map(renderSwitchRow)}
+        <div className="overflow-hidden rounded-[14px] bg-chat-surface-raised">
+          {recovery.map((spec, idx) => renderSwitchRow(spec, idx))}
         </div>
-        <p className="px-3.5 text-xs leading-relaxed text-chat-foreground-secondary">
+        <p className="px-3.5 text-[13px] leading-[18px] text-chat-foreground-secondary">
           Every automatic action appears in Done automatically with an Undo option when reversible.
         </p>
       </section>
 
       <section aria-label="Always ask me" className="flex flex-col gap-1.5">
-        <h2 className="px-3.5 text-xs uppercase tracking-wide text-chat-foreground-secondary">Always ask me</h2>
-        <div className="overflow-hidden rounded-[14px] bg-chat-surface-raised">{safety.map(renderSwitchRow)}</div>
+        <h2 className="px-3.5 text-[12.5px] uppercase tracking-[0.02em] text-chat-foreground-secondary">Always ask me</h2>
+        <div className="overflow-hidden rounded-[14px] bg-chat-surface-raised">
+          {safety.map((spec, idx) => renderSwitchRow(spec, idx))}
+        </div>
       </section>
 
       <section aria-label="Your own rules" className="flex flex-col gap-1.5">
-        <h2 className="px-3.5 text-xs uppercase tracking-wide text-chat-foreground-secondary">Your own rules</h2>
-        <div className="divide-y divide-chat-border overflow-hidden rounded-[14px] bg-chat-surface-raised">
-          {scopedRules.map((rule) => (
-            <div key={rule.id} className="flex min-h-[52px] items-center gap-3 px-4 py-2.5">
+        <h2 className="px-3.5 text-[12.5px] uppercase tracking-[0.02em] text-chat-foreground-secondary">Your own rules</h2>
+        <div className="overflow-hidden rounded-[14px] bg-chat-surface-raised">
+          {scopedRules.map((rule, idx) => (
+            <div
+              key={rule.id}
+              className={cn(
+                "flex min-h-[52px] items-center gap-3 px-4 py-2.5",
+                idx > 0 && "relative before:pointer-events-none before:absolute before:left-4 before:right-0 before:top-0 before:h-px before:bg-chat-border/50",
+              )}
+            >
               <span className="min-w-0 flex-1 text-[16px] text-chat-foreground">{scopedRuleLabel(rule)}</span>
               <ChevronRight aria-hidden className="size-4 shrink-0 text-chat-foreground-tertiary" />
             </div>
           ))}
           {adding ? (
-            <div className="flex flex-col gap-2 p-3">
+            <div className={cn("flex flex-col gap-2 p-3", scopedRules.length > 0 && "relative before:pointer-events-none before:absolute before:left-4 before:right-0 before:top-0 before:h-px before:bg-chat-border/50")}>
               <input
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
@@ -281,7 +292,10 @@ export function SupervisorRulesList({
             <button
               type="button"
               onClick={() => setAdding(true)}
-              className="flex min-h-[52px] w-full items-center gap-3 px-4 py-2.5 text-left text-[16px] text-chat-link transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className={cn(
+                "flex min-h-[52px] w-full items-center gap-3 px-4 py-2.5 text-left text-[16px] text-chat-link transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                scopedRules.length > 0 && "relative before:pointer-events-none before:absolute before:left-4 before:right-0 before:top-0 before:h-px before:bg-chat-border/50",
+              )}
             >
               <Plus aria-hidden className="size-4 shrink-0" />
               <span>Add a rule in your own words</span>

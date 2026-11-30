@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Check, Copy, KeyRound, Laptop, ShieldCheck, Users } from "lucide-react";
 import {
   createPairingCode,
   listRemoteDevices,
@@ -18,6 +19,7 @@ import {
   type RdHostSettings,
   type RdHostState,
 } from "../../../lib/remoteDesktop";
+import { cn } from "../../../lib/cn";
 import { Button } from "../../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../../ui/dialog";
 import { Switch } from "../../ui/switch";
@@ -30,23 +32,30 @@ const TOGGLES: ReadonlyArray<{ key: ToggleKey; label: string; description: strin
   { key: "allowClipboard", label: "Allow clipboard", description: "Share the clipboard with viewers." },
 ];
 
+export type RemoteDesktopHostSectionProps = {
+  /** When embedded inside an existing panel card (e.g. Computers library), omit the redundant outer frame and heading. */
+  embedded?: boolean;
+};
+
 /**
  * Settings > Remote: hosting this machine's desktop for paired devices. Hidden in builds without
  * the remote-desktop feature.
  */
-export function RemoteDesktopHostSection() {
+export function RemoteDesktopHostSection({ embedded = false }: RemoteDesktopHostSectionProps = {}) {
   const supported = useRemoteDesktopSupported();
-  return supported ? <RemoteDesktopHostSettings /> : null;
+  return supported ? <RemoteDesktopHostSettings embedded={embedded} /> : null;
 }
 
-export function RemoteDesktopHostSettings() {
+export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHostSectionProps = {}) {
   const [state, setState] = useState<RdHostState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [pairing, setPairing] = useState<CreatePairingCodeResponse | null>(null);
   const [pairingBusy, setPairingBusy] = useState(false);
+  const [pinCopied, setPinCopied] = useState(false);
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const mountedRef = useRef(true);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const refresh = useCallback(() => {
     rdHostState().then(
@@ -81,6 +90,7 @@ export function RemoteDesktopHostSettings() {
       mountedRef.current = false;
       disposed = true;
       unlisten?.();
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, [refresh]);
 
@@ -111,6 +121,7 @@ export function RemoteDesktopHostSettings() {
 
   const handleGeneratePin = () => {
     setPairingBusy(true);
+    setPinCopied(false);
     setError(null);
     createPairingCode("control")
       .then(
@@ -124,6 +135,18 @@ export function RemoteDesktopHostSettings() {
       .finally(() => {
         if (mountedRef.current) setPairingBusy(false);
       });
+  };
+
+  const handleCopyPin = () => {
+    if (!pairing?.code || !navigator.clipboard?.writeText) return;
+    void navigator.clipboard.writeText(pairing.code).then(() => {
+      if (!mountedRef.current) return;
+      setPinCopied(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        if (mountedRef.current) setPinCopied(false);
+      }, 2000);
+    }, () => undefined);
   };
 
   const handleRespondPending = (requestId: string, approve: boolean) => {
@@ -149,27 +172,67 @@ export function RemoteDesktopHostSettings() {
   };
 
   const hostError = error ?? state?.error ?? null;
+  const isRunning = Boolean(state?.running);
 
   return (
-    <section aria-labelledby="remote-desktop-host" className="space-y-3" data-testid="remote-desktop-host-section">
-      <header className="border-b border-border pb-2">
-        <h2 id="remote-desktop-host" className="text-[13px] font-semibold text-foreground">Remote desktop host</h2>
-        <p className="text-[12px] text-muted-foreground">
-          {state ? (state.running ? "Hosting is running." : "Hosting is stopped.") : "Loading…"}
-        </p>
-      </header>
+    <section
+      aria-labelledby={embedded ? undefined : "remote-desktop-host"}
+      aria-label={embedded ? "Remote desktop host" : undefined}
+      className={cn(
+        embedded
+          ? "divide-y divide-border/50"
+          : "overflow-hidden rounded-xl border border-border bg-panel shadow-elevation-1 divide-y divide-border/50",
+      )}
+      data-testid="remote-desktop-host-section"
+    >
+      <div className={cn("flex items-center justify-between gap-3", embedded ? "pb-3" : "px-4 py-3 bg-muted/25")}>
+        <div className="min-w-0">
+          {!embedded ? (
+            <h2 id="remote-desktop-host" className="text-[13px] font-semibold text-foreground">
+              Remote desktop host
+            </h2>
+          ) : null}
+          <p className="text-[12px] text-muted-foreground">
+            {state ? (isRunning ? "Hosting is running." : "Hosting is stopped.") : "Loading…"}
+          </p>
+        </div>
+        {state ? (
+          <span
+            className={cn(
+              "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium",
+              isRunning
+                ? "border-status-success-border/40 bg-status-success-container text-status-success-on"
+                : "border-status-idle-border/40 bg-status-idle-container text-status-idle-on",
+            )}
+          >
+            <span
+              aria-hidden="true"
+              className={cn("size-1.5 rounded-full", isRunning ? "bg-status-success" : "bg-status-idle")}
+            />
+            {isRunning ? "Active" : "Off"}
+          </span>
+        ) : null}
+      </div>
+
       {hostError ? (
-        <p role="alert" className="break-words text-[12px] text-destructive">{hostError}</p>
+        <div className={cn(embedded ? "py-3" : "px-4 py-3")}>
+          <p role="alert" className="break-words rounded-lg bg-destructive/10 px-3 py-2 text-[12px] text-destructive">
+            {hostError}
+          </p>
+        </div>
       ) : null}
-      <div className="space-y-2">
+
+      <div className={cn("divide-y divide-border/40", !embedded && "px-4")}>
         {TOGGLES.map(({ key, label, description }) => {
           const id = `remote-desktop-host-${key}`;
           const dependent = key !== "enabled";
           return (
-            <div key={key} className="flex items-center justify-between gap-3 rounded-lg border border-border p-3">
+            <div key={key} className="flex items-center justify-between gap-3 py-3">
               <div className="min-w-0">
-                <label htmlFor={id} className="text-[13px] font-medium text-foreground">{label}</label>
-                <p className="text-[12px] text-muted-foreground">{description}</p>
+                <label htmlFor={id} className="block text-[13px] font-medium text-foreground">
+                  {label}
+                </label>
+                <p className="mt-0.5 text-pretty text-[12px] leading-snug text-muted-foreground">{description}</p>
               </div>
               <Switch
                 id={id}
@@ -182,44 +245,99 @@ export function RemoteDesktopHostSettings() {
           );
         })}
       </div>
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border p-3" data-testid="rd-host-pairing-pin">
-        <div className="min-w-0">
-          <p className="text-[13px] font-medium text-foreground">Pairing PIN</p>
-          <p className="text-[12px] text-muted-foreground">
-            {pairing ? (
-              <span data-testid="rd-host-pin-code" className="font-mono font-semibold text-foreground">{pairing.code}</span>
-            ) : (
-              "Generate a one-time PIN to pair a device with this computer."
-            )}
-          </p>
+
+      <div
+        className={cn("space-y-2.5 py-3.5", !embedded && "px-4")}
+        data-testid="rd-host-pairing-pin"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5 text-[12px] font-medium text-foreground">
+            <KeyRound aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+            <span>Pairing PIN</span>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 px-2.5 text-[11px]"
+            disabled={pairingBusy}
+            onClick={handleGeneratePin}
+          >
+            {pairing ? "Regenerate PIN" : "Generate PIN"}
+          </Button>
         </div>
-        <Button type="button" size="sm" variant="outline" disabled={pairingBusy} onClick={handleGeneratePin}>
-          {pairing ? "Regenerate PIN" : "Generate PIN"}
-        </Button>
+        {pairing ? (
+          <div className="flex items-center justify-between gap-2 rounded-lg bg-background/70 px-3 py-2">
+            <span
+              data-testid="rd-host-pin-code"
+              className="select-text font-mono text-[16px] font-semibold tracking-[0.2em] tabular-nums text-foreground"
+            >
+              {pairing.code}
+            </span>
+            <button
+              type="button"
+              aria-label="Copy pairing PIN"
+              onClick={handleCopyPin}
+              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              {pinCopied ? <Check aria-hidden="true" className="size-3.5 text-status-success" /> : <Copy aria-hidden="true" className="size-3.5" />}
+              <span>{pinCopied ? "Copied" : "Copy"}</span>
+            </button>
+          </div>
+        ) : (
+          <p className="text-pretty text-[12px] leading-snug text-muted-foreground">
+            Generate a one-time PIN to pair another device.
+          </p>
+        )}
       </div>
+
       {state && state.pending.length > 0 ? (
-        <div className="space-y-1.5" data-testid="rd-host-pending-requests">
-          <h3 className="text-[12px] font-medium text-foreground">Pending guest requests</h3>
-          <ul aria-label="Pending guest requests" className="space-y-1">
+        <div className={cn("space-y-2 py-3.5", !embedded && "px-4")} data-testid="rd-host-pending-requests">
+          <h3 className="flex items-center gap-1.5 text-[12px] font-medium text-status-warning">
+            <ShieldCheck aria-hidden="true" className="size-3.5 shrink-0" />
+            <span>Pending guest requests</span>
+            <span className="ml-auto tabular-nums text-[11px] text-muted-foreground">{state.pending.length}</span>
+          </h3>
+          <ul aria-label="Pending guest requests" className="space-y-1.5">
             {state.pending.map((req) => (
-              <li key={req.requestId} className="flex items-center justify-between gap-2 rounded border border-border/70 px-2.5 py-1.5 text-[12px] text-foreground">
-                <span className="truncate">{req.clientName || "Guest device"}</span>
+              <li
+                key={req.requestId}
+                className="flex items-center justify-between gap-2 rounded-lg bg-background/70 px-2.5 py-2 text-[12px] text-foreground"
+              >
+                <span className="truncate font-medium">{req.clientName || "Guest device"}</span>
                 <span className="flex shrink-0 gap-1.5">
-                  <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => handleRespondPending(req.requestId, true)}>Allow</Button>
-                  <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => handleRespondPending(req.requestId, false)}>Deny</Button>
+                  <Button type="button" size="sm" variant="default" className="h-7 px-2.5 text-[11px]" disabled={busy} onClick={() => handleRespondPending(req.requestId, true)}>
+                    Allow
+                  </Button>
+                  <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-[11px]" disabled={busy} onClick={() => handleRespondPending(req.requestId, false)}>
+                    Deny
+                  </Button>
                 </span>
               </li>
             ))}
           </ul>
         </div>
       ) : null}
-      <div className="space-y-1">
-        <h3 className="text-[12px] font-medium text-foreground">Active sessions</h3>
+
+      <div className={cn("space-y-2 py-3.5", !embedded && "px-4")}>
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
+            <Users aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+            <span>Active sessions</span>
+          </h3>
+          {state && state.sessions.length > 0 ? (
+            <span className="tabular-nums text-[11px] text-status-success">{state.sessions.length}</span>
+          ) : null}
+        </div>
         {state && state.sessions.length > 0 ? (
           <ul aria-label="Active remote desktop sessions" className="space-y-1">
             {state.sessions.map((session) => (
-              <li key={session.sessionId} className="rounded border border-border/70 px-2 py-1 text-[12px] text-foreground">
-                {session.clientName || "Unknown device"}
+              <li
+                key={session.sessionId}
+                className="flex items-center gap-2 rounded-lg bg-background/60 px-2.5 py-1.5 text-[12px] text-foreground"
+              >
+                <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-status-success" />
+                <span className="truncate">{session.clientName || "Unknown device"}</span>
               </li>
             ))}
           </ul>
@@ -227,14 +345,34 @@ export function RemoteDesktopHostSettings() {
           <p className="text-[12px] text-muted-foreground">No one is viewing this machine.</p>
         )}
       </div>
-      <div className="space-y-1" data-testid="rd-host-trusted-devices">
-        <h3 className="text-[12px] font-medium text-foreground">Trusted devices</h3>
+
+      <div className={cn("space-y-2 py-3.5", !embedded && "px-4")} data-testid="rd-host-trusted-devices">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
+            <Laptop aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+            <span>Trusted devices</span>
+          </h3>
+          {devices.length > 0 ? (
+            <span className="tabular-nums text-[11px] text-muted-foreground">{devices.length}</span>
+          ) : null}
+        </div>
         {devices.length > 0 ? (
           <ul aria-label="Trusted remote desktop devices" className="space-y-1">
             {devices.map((device) => (
-              <li key={device.id} className="flex items-center justify-between gap-2 rounded border border-border/70 px-2.5 py-1 text-[12px] text-foreground">
+              <li
+                key={device.id}
+                className="flex items-center justify-between gap-2 rounded-lg bg-background/60 px-2.5 py-1.5 text-[12px] text-foreground"
+              >
                 <span className="truncate">{device.name}</span>
-                <Button type="button" size="sm" variant="ghost" disabled={busy} aria-label={`Revoke ${device.name}`} onClick={() => handleRevokeDevice(device.id)}>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 px-2 text-[11px] text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                  disabled={busy}
+                  aria-label={`Revoke ${device.name}`}
+                  onClick={() => handleRevokeDevice(device.id)}
+                >
                   Revoke
                 </Button>
               </li>
@@ -306,7 +444,7 @@ export function RemoteDesktopConsentDialog() {
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !busy) respond(false); }}>
       <DialogContent
-        className="max-w-[420px] gap-3 p-5"
+        className="max-w-[420px] gap-3 border-border bg-popover p-5 shadow-elevation-4"
         closeDisabled={busy}
         onInteractOutside={(event) => event.preventDefault()}
         data-testid="remote-desktop-consent-dialog"

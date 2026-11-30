@@ -59,6 +59,8 @@ type PhoneSupervisorSubview = "home" | "sessions" | "activity" | "rules";
 
 const ROW_BUTTON =
   "flex min-h-[54px] w-full min-w-0 items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-chat-row-hover active:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+const INSET_DIVIDER = "relative before:pointer-events-none before:absolute before:left-[52px] before:right-0 before:top-0 before:h-px before:bg-chat-border/50";
+const PLAIN_DIVIDER = "relative before:pointer-events-none before:absolute before:left-4 before:right-0 before:top-0 before:h-px before:bg-chat-border/50";
 
 export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   const { state, now, actions, headerAction, onOpenAccount, onOpenAppearance, resume, onStartSession } = props;
@@ -147,19 +149,21 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   const callConverse = (text: string) =>
     actions.converse(text, []).then((result) => (result.ok && result.reply ? result.reply.text : ""));
 
-  const renderSessionRow = (item: (typeof allSessions)[number]) => (
+  const renderSessionRow = (item: (typeof allSessions)[number], idx: number) => (
     <button
       key={item.sessionRef}
       type="button"
       data-testid="session-row"
       data-state={item.glyph}
       onClick={() => actions.openSession(item.sessionRef)}
-      className={ROW_BUTTON}
+      className={cn(ROW_BUTTON, idx > 0 && INSET_DIVIDER)}
     >
-      <StatusGlyph state={item.glyph} />
+      <span className="grid size-6 shrink-0 place-items-center">
+        <StatusGlyph state={item.glyph} />
+      </span>
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-[16px] leading-snug text-chat-foreground">{item.title}</span>
-        <span className="block truncate text-[13.5px] leading-snug text-chat-foreground-secondary">{item.detail}</span>
+        <span className="block truncate text-[16px] leading-[21px] text-chat-foreground">{item.title}</span>
+        <span className="block truncate text-[13.5px] leading-[18px] text-chat-foreground-secondary">{item.detail}</span>
       </span>
       {item.statusLabel ? (
         <span
@@ -184,110 +188,110 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
       <main className="flex min-h-0 min-w-0 flex-1 flex-col">
         <div ref={scrollRef} className="relative flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-y-contain scrollbar-sleek">
           <PullToRefreshIndicator {...pull} />
-          <div className={cn("flex w-full flex-col gap-5 px-4 pb-6 pt-1", pullContent.className)} style={pullContent.style}>
+          <div className={cn("flex w-full flex-col gap-4 px-4 pb-6 pt-1", pullContent.className)} style={pullContent.style}>
             {subview === "home" ? (
               <>
-                <header className="flex flex-col gap-1">
-                  <div className="flex h-[52px] items-center justify-end gap-1">
-                    {snapshot && !snapshot.setupRequired ? (
-                      <SupervisorCallButton
-                        variant="mobile"
-                        view={props.voice?.view ?? null}
-                        client={props.voice?.client ?? null}
-                        projectId={props.voice?.projectId ?? null}
-                        port={props.voice ? () => props.voice!.port : null}
-                        onConverse={callConverse}
-                      />
-                    ) : null}
-                    {(snapshot && !snapshot.setupRequired) || onStartSession || onOpenAppearance || onOpenAccount ? (
-                      <div ref={menuRef} className="relative">
-                        <button
-                          type="button"
-                          aria-label="More supervisor actions"
-                          aria-haspopup="menu"
-                          aria-expanded={menuOpen}
-                          data-testid="phone-supervisor-more"
-                          onClick={() => setMenuOpen((open) => !open)}
-                          className="grid size-11 place-items-center rounded-full text-chat-link transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                        >
-                          <span className="grid size-[34px] place-items-center rounded-full bg-chat-surface-raised">
-                            <Ellipsis aria-hidden className="size-4" />
-                          </span>
-                        </button>
-                        {menuOpen ? (
-                          <div
-                            role="menu"
-                            className="absolute right-0 top-full z-30 mt-1 min-w-[210px] overflow-hidden rounded-[13px] border border-chat-border bg-popover p-1 shadow-elevation-4"
-                          >
-                            {snapshot && !snapshot.setupRequired && view ? (
-                              <button
-                                type="button"
-                                role="menuitem"
-                                disabled={pausing}
-                                onClick={() => void togglePause()}
-                                className="flex min-h-11 w-full items-center justify-between rounded-lg px-3 text-left text-sm text-foreground hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-                              >
-                                <span>{view.paused ? "Resume supervisor" : "Pause supervisor"}</span>
-                                {view.paused ? <Play aria-hidden className="size-4" /> : <Pause aria-hidden className="size-4" />}
-                              </button>
-                            ) : null}
-                            {onStartSession ? (
-                              <button
-                                type="button"
-                                role="menuitem"
-                                onClick={() => {
-                                  setMenuOpen(false);
-                                  onStartSession();
-                                }}
-                                className="flex min-h-11 w-full items-center justify-between rounded-lg px-3 text-left text-sm text-foreground hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                              >
-                                <span>New session</span>
-                                <Plus aria-hidden className="size-4" />
-                              </button>
-                            ) : null}
-                            {onOpenAppearance ? (
-                              <button
-                                type="button"
-                                role="menuitem"
-                                onClick={() => {
-                                  setMenuOpen(false);
-                                  onOpenAppearance();
-                                }}
-                                className="flex min-h-11 w-full items-center justify-between rounded-lg px-3 text-left text-sm text-foreground hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                              >
-                                <span>Appearance</span>
-                                <Palette aria-hidden className="size-4" />
-                              </button>
-                            ) : null}
-                            {onOpenAccount ? (
-                              <button
-                                type="button"
-                                role="menuitem"
-                                data-testid="account-open"
-                                onClick={() => {
-                                  setMenuOpen(false);
-                                  onOpenAccount();
-                                }}
-                                className="flex min-h-11 w-full items-center justify-between rounded-lg px-3 text-left text-sm text-foreground hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                              >
-                                <span>Account</span>
-                                <UserRound aria-hidden className="size-4" />
-                              </button>
-                            ) : null}
-                          </div>
-                        ) : null}
-                      </div>
-                    ) : null}
-                    {headerAction}
-                  </div>
-                  <div className="px-1" data-testid="supervisor-status-line">
-                    <h1 className="text-[32px] font-bold leading-[38px] tracking-[-0.01em] text-chat-foreground">
+                <header className="flex flex-col gap-0.5" data-testid="supervisor-status-line">
+                  <div className="flex min-h-11 items-center justify-between gap-2">
+                    <h1 className="min-w-0 truncate pl-1 text-[20px] font-bold leading-7 tracking-[-0.015em] text-chat-foreground">
                       Supervisor
                     </h1>
-                    {subtitle ? (
-                      <p className="mt-1 text-[15px] text-chat-foreground-secondary">{subtitle}</p>
-                    ) : null}
+                    <div className="-mr-1 flex shrink-0 items-center gap-0.5">
+                      {snapshot && !snapshot.setupRequired ? (
+                        <SupervisorCallButton
+                          variant="mobile"
+                          view={props.voice?.view ?? null}
+                          client={props.voice?.client ?? null}
+                          projectId={props.voice?.projectId ?? null}
+                          port={props.voice ? () => props.voice!.port : null}
+                          onConverse={callConverse}
+                        />
+                      ) : null}
+                      {(snapshot && !snapshot.setupRequired) || onStartSession || onOpenAppearance || onOpenAccount ? (
+                        <div ref={menuRef} className="relative">
+                          <button
+                            type="button"
+                            aria-label="More supervisor actions"
+                            aria-haspopup="menu"
+                            aria-expanded={menuOpen}
+                            data-testid="phone-supervisor-more"
+                            onClick={() => setMenuOpen((open) => !open)}
+                            className="grid size-11 place-items-center rounded-full text-chat-link transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                          >
+                            <span className="grid size-[34px] place-items-center rounded-full bg-chat-surface-raised">
+                              <Ellipsis aria-hidden className="size-4" />
+                            </span>
+                          </button>
+                          {menuOpen ? (
+                            <div
+                              role="menu"
+                              className="absolute right-0 top-full z-30 mt-1 min-w-[210px] overflow-hidden rounded-[13px] border border-chat-border bg-popover p-1 shadow-elevation-4"
+                            >
+                              {snapshot && !snapshot.setupRequired && view ? (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  disabled={pausing}
+                                  onClick={() => void togglePause()}
+                                  className="flex min-h-11 w-full items-center justify-between rounded-lg px-3 text-left text-sm text-foreground hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                                >
+                                  <span>{view.paused ? "Resume supervisor" : "Pause supervisor"}</span>
+                                  {view.paused ? <Play aria-hidden className="size-4" /> : <Pause aria-hidden className="size-4" />}
+                                </button>
+                              ) : null}
+                              {onStartSession ? (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setMenuOpen(false);
+                                    onStartSession();
+                                  }}
+                                  className="flex min-h-11 w-full items-center justify-between rounded-lg px-3 text-left text-sm text-foreground hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                                >
+                                  <span>New session</span>
+                                  <Plus aria-hidden className="size-4" />
+                                </button>
+                              ) : null}
+                              {onOpenAppearance ? (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setMenuOpen(false);
+                                    onOpenAppearance();
+                                  }}
+                                  className="flex min-h-11 w-full items-center justify-between rounded-lg px-3 text-left text-sm text-foreground hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                                >
+                                  <span>Appearance</span>
+                                  <Palette aria-hidden className="size-4" />
+                                </button>
+                              ) : null}
+                              {onOpenAccount ? (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  data-testid="account-open"
+                                  onClick={() => {
+                                    setMenuOpen(false);
+                                    onOpenAccount();
+                                  }}
+                                  className="flex min-h-11 w-full items-center justify-between rounded-lg px-3 text-left text-sm text-foreground hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                                >
+                                  <span>Account</span>
+                                  <UserRound aria-hidden className="size-4" />
+                                </button>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+                      {headerAction}
+                    </div>
                   </div>
+                  {subtitle ? (
+                    <p className="pl-1 text-[13.5px] leading-snug text-chat-foreground-secondary">{subtitle}</p>
+                  ) : null}
                 </header>
 
                 {props.lease}
@@ -334,7 +338,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                       ) : null}
 
                       {activeDecision ? (
-                        <section aria-label="Needs you" className="flex flex-col gap-3">
+                        <section aria-label="Needs you" className="flex flex-col gap-2">
                           <LiveDecision
                             key={activeDecision.sessionRef}
                             decision={activeDecision}
@@ -342,23 +346,22 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                             touch
                           />
                           {decisionCount > 1 ? (
-                            <div className="flex items-center justify-between px-1" data-testid="decision-pager">
+                            <div className="-my-1.5 flex items-center justify-center gap-2" data-testid="decision-pager">
                               <button
                                 type="button"
                                 aria-label="Previous question"
                                 disabled={clampedDecisionIdx === 0}
                                 onClick={() => setDecisionIdx((i) => Math.max(0, i - 1))}
-                                className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg text-sm font-medium text-chat-link disabled:opacity-40"
+                                className="grid size-11 place-items-center rounded-full text-chat-foreground-secondary transition-colors hover:text-chat-foreground disabled:opacity-30"
                               >
                                 <ChevronLeft aria-hidden className="size-4" />
-                                Prev
                               </button>
-                              <div className="flex items-center gap-1.5" aria-label={`Question ${clampedDecisionIdx + 1} of ${decisionCount}`}>
+                              <div className="flex items-center gap-[7px]" aria-label={`Question ${clampedDecisionIdx + 1} of ${decisionCount}`}>
                                 {view.decisions.map((item, idx) => (
                                   <span
                                     key={item.sessionRef}
                                     className={cn(
-                                      "size-1.5 rounded-full",
+                                      "size-[7px] rounded-full transition-colors",
                                       idx === clampedDecisionIdx ? "bg-chat-foreground" : "bg-chat-foreground-tertiary/50",
                                     )}
                                   />
@@ -369,20 +372,19 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                                 aria-label="Next question"
                                 disabled={clampedDecisionIdx >= decisionCount - 1}
                                 onClick={() => setDecisionIdx((i) => Math.min(decisionCount - 1, i + 1))}
-                                className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg text-sm font-medium text-chat-link disabled:opacity-40"
+                                className="grid size-11 place-items-center rounded-full text-chat-foreground-secondary transition-colors hover:text-chat-foreground disabled:opacity-30"
                               >
-                                Next
                                 <ChevronRight aria-hidden className="size-4" />
                               </button>
                             </div>
                           ) : null}
                         </section>
                       ) : view.waitingCount > 0 ? (
-                        <section aria-label="Needs you" className="divide-y divide-chat-border overflow-hidden rounded-[14px] bg-chat-surface-raised">
+                        <section aria-label="Needs you" className="overflow-hidden rounded-[14px] bg-chat-surface-raised">
                           {waitingSessions.map(renderSessionRow)}
                         </section>
                       ) : (
-                        <div className="flex flex-col items-center gap-1.5 rounded-[16px] bg-chat-surface-raised px-5 py-7 text-center">
+                        <div className="flex flex-col items-center gap-1.5 rounded-[20px] bg-chat-surface-raised px-5 py-7 text-center">
                           <StatusGlyph state="done" className="size-6" />
                           <p className="text-[17px] font-semibold text-chat-foreground">Nothing needs you</p>
                           <p className="text-sm text-chat-foreground-secondary">Questions will show up here.</p>
@@ -391,7 +393,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
 
                       <nav
                         aria-label="Supervisor sections"
-                        className="divide-y divide-chat-border overflow-hidden rounded-[14px] bg-chat-surface-raised"
+                        className="overflow-hidden rounded-[14px] bg-chat-surface-raised"
                       >
                         <button
                           type="button"
@@ -399,9 +401,11 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                           onClick={() => setSubview("sessions")}
                           className={ROW_BUTTON}
                         >
-                          <Layers aria-hidden className="size-4 shrink-0 text-chat-foreground-secondary" />
-                          <span className="min-w-0 flex-1 text-[16px] text-chat-foreground">All sessions</span>
-                          <span className="text-[16px] tabular-nums text-chat-foreground-secondary">
+                          <span className="grid size-6 shrink-0 place-items-center text-chat-foreground-secondary">
+                            <Layers aria-hidden className="size-4" />
+                          </span>
+                          <span className="min-w-0 flex-1 text-[16.5px] leading-[21px] text-chat-foreground">All sessions</span>
+                          <span className="text-[16.5px] tabular-nums text-chat-foreground-secondary">
                             {allSessions.length}
                           </span>
                           <ChevronRight aria-hidden className="size-4 shrink-0 text-chat-foreground-tertiary" />
@@ -410,11 +414,13 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                           type="button"
                           data-testid="phone-supervisor-open-activity"
                           onClick={() => setSubview("activity")}
-                          className={ROW_BUTTON}
+                          className={cn(ROW_BUTTON, INSET_DIVIDER)}
                         >
-                          <History aria-hidden className="size-4 shrink-0 text-chat-foreground-secondary" />
-                          <span className="min-w-0 flex-1 text-[16px] text-chat-foreground">Done automatically</span>
-                          <span className="text-[16px] tabular-nums text-chat-foreground-secondary">
+                          <span className="grid size-6 shrink-0 place-items-center text-chat-foreground-secondary">
+                            <History aria-hidden className="size-4" />
+                          </span>
+                          <span className="min-w-0 flex-1 text-[16.5px] leading-[21px] text-chat-foreground">Done automatically</span>
+                          <span className="text-[16.5px] tabular-nums text-chat-foreground-secondary">
                             {view.log.total + view.handling.length}
                           </span>
                           <ChevronRight aria-hidden className="size-4 shrink-0 text-chat-foreground-tertiary" />
@@ -423,11 +429,13 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                           type="button"
                           data-testid="phone-supervisor-open-rules"
                           onClick={() => setSubview("rules")}
-                          className={ROW_BUTTON}
+                          className={cn(ROW_BUTTON, INSET_DIVIDER)}
                         >
-                          <Shield aria-hidden className="size-4 shrink-0 text-chat-foreground-secondary" />
-                          <span className="min-w-0 flex-1 text-[16px] text-chat-foreground">Rules</span>
-                          <span className="text-[16px] tabular-nums text-chat-foreground-secondary">
+                          <span className="grid size-6 shrink-0 place-items-center text-chat-foreground-secondary">
+                            <Shield aria-hidden className="size-4" />
+                          </span>
+                          <span className="min-w-0 flex-1 text-[16.5px] leading-[21px] text-chat-foreground">Rules</span>
+                          <span className="text-[16.5px] tabular-nums text-chat-foreground-secondary">
                             {rulesOnCount} on
                           </span>
                           <ChevronRight aria-hidden className="size-4 shrink-0 text-chat-foreground-tertiary" />
@@ -451,34 +459,38 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                 )}
               </>
             ) : subview === "sessions" ? (
-              <div data-testid="phone-supervisor-subview" className="flex flex-col gap-4">
-                <div className="flex h-[52px] items-center justify-between">
-                  <button
-                    type="button"
-                    onClick={() => setSubview("home")}
-                    className="inline-flex min-h-11 items-center gap-0.5 text-[17px] text-chat-link focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    <ChevronLeft aria-hidden className="size-5" />
-                    Supervisor
-                  </button>
+              <div data-testid="phone-supervisor-subview" className="flex flex-col gap-3.5">
+                <header className="flex min-h-11 items-center justify-between gap-2">
+                  <div className="-ml-2 flex min-w-0 flex-1 items-center gap-0.5">
+                    <button
+                      type="button"
+                      aria-label="Back to Supervisor"
+                      onClick={() => setSubview("home")}
+                      className="grid size-11 shrink-0 place-items-center rounded-full text-chat-link transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      <ChevronLeft aria-hidden className="size-6" />
+                    </button>
+                    <h1 className="min-w-0 truncate text-[20px] font-bold leading-7 tracking-[-0.015em] text-chat-foreground">
+                      All sessions
+                    </h1>
+                  </div>
                   {onStartSession ? (
                     <button
                       type="button"
                       aria-label="Start a session"
                       onClick={onStartSession}
-                      className="grid size-11 place-items-center rounded-full text-chat-link"
+                      className="-mr-1 grid size-11 shrink-0 place-items-center rounded-full text-chat-link transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                     >
                       <span className="grid size-[34px] place-items-center rounded-full bg-chat-surface-raised">
-                        <Plus aria-hidden className="size-5" />
+                        <Plus aria-hidden className="size-[18px]" />
                       </span>
                     </button>
                   ) : null}
-                </div>
-                <h1 className="px-1 text-[32px] font-bold leading-[38px] text-chat-foreground">All sessions</h1>
+                </header>
                 <div
                   role="tablist"
                   aria-label="Filter sessions"
-                  className="grid grid-cols-3 rounded-[10px] bg-chat-surface p-0.5"
+                  className="grid grid-cols-3 rounded-[9px] bg-chat-surface p-0.5"
                 >
                   {(
                     [
@@ -494,9 +506,9 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                       aria-selected={sessionFilter === key}
                       onClick={() => setSessionFilter(key)}
                       className={cn(
-                        "min-h-11 rounded-[8px] text-xs font-semibold transition-colors",
+                        "h-8 rounded-[7px] text-[13px] font-semibold transition-colors",
                         sessionFilter === key
-                          ? "bg-chat-surface-raised text-chat-foreground"
+                          ? "bg-chat-surface-raised text-chat-foreground shadow-sm"
                           : "text-chat-foreground-secondary",
                       )}
                     >
@@ -507,11 +519,11 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
 
                 {(sessionFilter === "all" || sessionFilter === "waiting") && waitingSessions.length > 0 ? (
                   <section aria-label="Waiting for you" className="flex flex-col gap-1.5">
-                    <h2 className="flex items-center justify-between px-3.5 text-xs uppercase text-chat-foreground-secondary">
+                    <h2 className="flex items-center justify-between px-3.5 text-[12.5px] uppercase tracking-[0.02em] text-chat-foreground-secondary">
                       <span>Waiting for you</span>
                       <span className="tabular-nums">{waitingSessions.length}</span>
                     </h2>
-                    <div className="divide-y divide-chat-border overflow-hidden rounded-[14px] bg-chat-surface-raised">
+                    <div className="overflow-hidden rounded-[14px] bg-chat-surface-raised">
                       {waitingSessions.map(renderSessionRow)}
                     </div>
                   </section>
@@ -519,11 +531,11 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
 
                 {(sessionFilter === "all" || sessionFilter === "running") && runningSessions.length > 0 ? (
                   <section aria-label="Running" className="flex flex-col gap-1.5">
-                    <h2 className="flex items-center justify-between px-3.5 text-xs uppercase text-chat-foreground-secondary">
+                    <h2 className="flex items-center justify-between px-3.5 text-[12.5px] uppercase tracking-[0.02em] text-chat-foreground-secondary">
                       <span>Running</span>
                       <span className="tabular-nums">{runningSessions.length}</span>
                     </h2>
-                    <div className="divide-y divide-chat-border overflow-hidden rounded-[14px] bg-chat-surface-raised">
+                    <div className="overflow-hidden rounded-[14px] bg-chat-surface-raised">
                       {runningSessions.map(renderSessionRow)}
                     </div>
                   </section>
@@ -531,29 +543,33 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
 
                 {sessionFilter === "all" && finishedSessions.length > 0 ? (
                   <section aria-label="Finished" className="flex flex-col gap-1.5">
-                    <h2 className="flex items-center justify-between px-3.5 text-xs uppercase text-chat-foreground-secondary">
+                    <h2 className="flex items-center justify-between px-3.5 text-[12.5px] uppercase tracking-[0.02em] text-chat-foreground-secondary">
                       <span>Finished</span>
                       <span className="tabular-nums">{finishedSessions.length}</span>
                     </h2>
-                    <div className="divide-y divide-chat-border overflow-hidden rounded-[14px] bg-chat-surface-raised">
+                    <div className="overflow-hidden rounded-[14px] bg-chat-surface-raised">
                       {finishedSessions.map(renderSessionRow)}
                     </div>
                   </section>
                 ) : null}
               </div>
             ) : subview === "activity" && view ? (
-              <div data-testid="phone-supervisor-subview" className="flex flex-col gap-4">
-                <div className="flex h-[52px] items-center">
-                  <button
-                    type="button"
-                    onClick={() => setSubview("home")}
-                    className="inline-flex min-h-11 items-center gap-0.5 text-[17px] text-chat-link focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    <ChevronLeft aria-hidden className="size-5" />
-                    Supervisor
-                  </button>
-                </div>
-                <h1 className="px-1 text-[32px] font-bold leading-[38px] text-chat-foreground">Done automatically</h1>
+              <div data-testid="phone-supervisor-subview" className="flex flex-col gap-3.5">
+                <header className="flex min-h-11 items-center gap-2">
+                  <div className="-ml-2 flex min-w-0 flex-1 items-center gap-0.5">
+                    <button
+                      type="button"
+                      aria-label="Back to Supervisor"
+                      onClick={() => setSubview("home")}
+                      className="grid size-11 shrink-0 place-items-center rounded-full text-chat-link transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      <ChevronLeft aria-hidden className="size-6" />
+                    </button>
+                    <h1 className="min-w-0 truncate text-[20px] font-bold leading-7 tracking-[-0.015em] text-chat-foreground">
+                      Done automatically
+                    </h1>
+                  </div>
+                </header>
                 {actionError ? (
                   <p role="alert" data-testid="supervisor-panel-error" className="px-1 text-sm text-status-warning">
                     {actionError}
@@ -561,14 +577,16 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                 ) : null}
                 {view.handling.length > 0 ? (
                   <section aria-label="In progress" className="flex flex-col gap-1.5">
-                    <h2 className="px-3.5 text-xs uppercase text-chat-foreground-secondary">In progress</h2>
-                    <div className="divide-y divide-chat-border overflow-hidden rounded-[14px] bg-chat-surface-raised">
-                      {view.handling.map((entry) => {
+                    <h2 className="px-3.5 text-[12.5px] uppercase tracking-[0.02em] text-chat-foreground-secondary">In progress</h2>
+                    <div className="overflow-hidden rounded-[14px] bg-chat-surface-raised">
+                      {view.handling.map((entry, idx) => {
                         const ref = entry.sessionRef;
                         const session = ref ? snapshot?.sessions.find((s) => s.sessionRef === ref) : undefined;
                         return (
-                          <div key={entry.id} data-testid="handling-row" className="flex items-center gap-3 px-4 py-3">
-                            <StatusGlyph state="working" />
+                          <div key={entry.id} data-testid="handling-row" className={cn("flex items-center gap-3 px-4 py-3", idx > 0 && INSET_DIVIDER)}>
+                            <span className="grid size-6 shrink-0 place-items-center">
+                              <StatusGlyph state="working" />
+                            </span>
                             <button
                               type="button"
                               onClick={() => {
@@ -598,18 +616,18 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                   </section>
                 ) : null}
                 <section aria-label="Earlier today" className="flex flex-col gap-1.5">
-                  <h2 className="px-3.5 text-xs uppercase text-chat-foreground-secondary">Earlier today</h2>
+                  <h2 className="px-3.5 text-[12.5px] uppercase tracking-[0.02em] text-chat-foreground-secondary">Earlier today</h2>
                   {view.log.all.length === 0 ? (
                     <p className="rounded-[14px] bg-chat-surface-raised px-4 py-4 text-sm text-chat-foreground-secondary">
                       Nothing handled automatically today.
                     </p>
                   ) : (
-                    <ul className="divide-y divide-chat-border overflow-hidden rounded-[14px] bg-chat-surface-raised">
-                      {view.log.all.map((entry) => (
+                    <ul className="overflow-hidden rounded-[14px] bg-chat-surface-raised">
+                      {view.log.all.map((entry, idx) => (
                         <li
                           key={entry.id}
                           data-testid="action-log-line"
-                          className="flex items-start gap-3 px-4 py-3"
+                          className={cn("flex items-start gap-3 px-4 py-3", idx > 0 && PLAIN_DIVIDER)}
                         >
                           <StatusGlyph state="done" className="mt-1" />
                           <div className="min-w-0 flex-1">
@@ -642,18 +660,22 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                 </section>
               </div>
             ) : subview === "rules" && snapshot ? (
-              <div data-testid="phone-supervisor-subview" className="flex flex-col gap-4">
-                <div className="flex h-[52px] items-center">
-                  <button
-                    type="button"
-                    onClick={() => setSubview("home")}
-                    className="inline-flex min-h-11 items-center gap-0.5 text-[17px] text-chat-link focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    <ChevronLeft aria-hidden className="size-5" />
-                    Supervisor
-                  </button>
-                </div>
-                <h1 className="px-1 text-[32px] font-bold leading-[38px] text-chat-foreground">Rules</h1>
+              <div data-testid="phone-supervisor-subview" className="flex flex-col gap-3.5">
+                <header className="flex min-h-11 items-center gap-2">
+                  <div className="-ml-2 flex min-w-0 flex-1 items-center gap-0.5">
+                    <button
+                      type="button"
+                      aria-label="Back to Supervisor"
+                      onClick={() => setSubview("home")}
+                      className="grid size-11 shrink-0 place-items-center rounded-full text-chat-link transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      <ChevronLeft aria-hidden className="size-6" />
+                    </button>
+                    <h1 className="min-w-0 truncate text-[20px] font-bold leading-7 tracking-[-0.015em] text-chat-foreground">
+                      Rules
+                    </h1>
+                  </div>
+                </header>
                 <SupervisorRulesList
                   touch
                   rules={snapshot.rules}

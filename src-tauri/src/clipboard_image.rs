@@ -441,6 +441,198 @@ pub async fn read_clipboard_image_for_app<R: tauri::Runtime>(
     }
 }
 
+/// Ensures an arbitrary supported image payload (PNG/JPEG/WebP/GIF) is encoded as PNG bytes.
+pub fn ensure_png_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if bytes.is_empty() {
+        return Err("Clipboard image is empty".to_owned());
+    }
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Ok(bytes.to_vec());
+    }
+    let decoded = image::load_from_memory(bytes)
+        .map_err(|err| format!("Unsupported clipboard image format: {err}"))?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    decoded
+        .write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|err| format!("Failed to encode clipboard image as PNG: {err}"))?;
+    Ok(out.into_inner())
+}
+
+/// Writes PNG bytes to the local OS clipboard.
+#[cfg(target_os = "macos")]
+pub fn write_clipboard_image_png(png: &[u8]) -> Result<(), String> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
+    use objc2_foundation::NSData;
+
+    if !png.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Err("Invalid PNG image bytes".to_owned());
+    }
+    objc2::rc::autoreleasepool(|_| {
+        let pasteboard = NSPasteboard::generalPasteboard();
+        let data = NSData::with_bytes(png);
+        pasteboard.clearContents();
+        // SAFETY: NSPasteboardTypePNG is an immutable AppKit constant.
+        let ok = unsafe { pasteboard.setData_forType(Some(&data), NSPasteboardTypePNG) };
+        if ok {
+            Ok(())
+        } else {
+            Err("macOS pasteboard rejected PNG image data".to_owned())
+        }
+    })
+}
+
+/// Writes PNG bytes to the Windows clipboard under the standard `"PNG"` registered format.
+#[cfg(target_os = "windows")]
+pub fn write_clipboard_image_png(png: &[u8]) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+
+    if !png.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Err("Invalid PNG image bytes".to_owned());
+    }
+    let png_name: Vec<u16> = "PNG\0".encode_utf16().collect();
+    // SAFETY: null-terminated UTF-16 string passed to RegisterClipboardFormatW.
+    let format = unsafe { RegisterClipboardFormatW(png_name.as_ptr()) };
+    if format == 0 {
+        return Err("Failed to register Windows PNG clipboard format".to_owned());
+    }
+    let mut opened = false;
+    for _ in 0..5 {
+        // SAFETY: null HWND associates clipboard access with current task.
+        if unsafe { OpenClipboard(std::ptr::null_mut::<std::ffi::c_void>() as HWND) } != 0 {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    if !opened {
+        return Err("Windows clipboard is currently busy".to_owned());
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe { CloseClipboard() };
+        }
+    }
+    let _guard = Guard;
+    unsafe {
+        EmptyClipboard();
+        let handle = GlobalAlloc(GMEM_MOVEABLE, png.len());
+        if handle.is_null() {
+            return Err("Failed to allocate clipboard memory".to_owned());
+        }
+        let dst = GlobalLock(handle) as *mut u8;
+        if dst.is_null() {
+            GlobalFree(handle);
+            return Err("Failed to lock clipboard memory".to_owned());
+        }
+        std::ptr::copy_nonoverlapping(png.as_ptr(), dst, png.len());
+        GlobalUnlock(handle);
+        if SetClipboardData(format, handle).is_null() {
+            GlobalFree(handle);
+            return Err("Failed to write PNG image to Windows clipboard".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Writes PNG bytes to the Linux clipboard via `wl-copy` (Wayland) or `xclip` (X11).
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn write_clipboard_image_png(png: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    if !png.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Err("Invalid PNG image bytes".to_owned());
+    }
+    let helpers: &[(&str, &[&str])] = &[
+        ("wl-copy", &["--type", "image/png"]),
+        ("xclip", &["-selection", "clipboard", "-t", "image/png", "-i"]),
+    ];
+    for &(program, args) in helpers {
+        let Ok(mut child) = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            if stdin.write_all(png).is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                continue;
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+    }
+    Err("No Linux clipboard image helper (wl-copy or xclip) succeeded".to_owned())
+}
+
+#[cfg(feature = "desktop")]
+/// Writes PNG bytes to the local OS clipboard on the thread required by the platform.
+pub async fn write_clipboard_image_png_for_app<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    png: Vec<u8>,
+) -> Result<(), crate::ipc::IpcError> {
+    #[cfg(target_os = "macos")]
+    {
+        let window = crate::window_registry::focused_window(app)
+            .ok_or_else(|| crate::ipc::IpcError::internal("No Ferryx window is available"))?;
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        window
+            .run_on_main_thread(move || {
+                let _ = sender.send(write_clipboard_image_png(&png));
+            })
+            .map_err(|error| {
+                crate::ipc::IpcError::internal(format!(
+                    "Could not dispatch native clipboard image write: {error}"
+                ))
+            })?;
+        receiver
+            .await
+            .map_err(|_| {
+                crate::ipc::IpcError::internal(
+                    "Main thread stopped before native clipboard image write completed",
+                )
+            })?
+            .map_err(crate::ipc::IpcError::internal)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        tokio::task::spawn_blocking(move || write_clipboard_image_png(&png))
+            .await
+            .map_err(|error| {
+                crate::ipc::IpcError::internal(format!(
+                    "blocking clipboard image write failed: {error}"
+                ))
+            })?
+            .map_err(crate::ipc::IpcError::internal)
+    }
+}
+
 const BITMAP_INFO_HEADER_BYTES: usize = 40;
 const BI_RGB: u32 = 0;
 const BI_BITFIELDS: u32 = 3;

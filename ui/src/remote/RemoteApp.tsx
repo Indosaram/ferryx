@@ -1,4 +1,4 @@
-import { ChevronDown, LoaderCircle } from "lucide-react";
+import { ChevronDown, LoaderCircle, Plus } from "lucide-react";
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Toaster } from "../components/ui/sonner";
 import { createCoalescedRunner } from "./coalescedRunner";
@@ -6865,8 +6865,21 @@ export const RemoteHostConnection: React.FC<{
   const phoneWorktrees = (
     <WorktreesHome
       headerAction={
-        <div className="flex items-center">
-          <RemoteAppearanceButton open={appearanceOpen} onOpen={() => setAppearanceOpen(true)} />
+        <div className="flex items-center gap-0.5">
+          {createWorktree ? (
+            <button
+              type="button"
+              aria-label="New worktree"
+              title="New worktree"
+              disabled={pending !== null || !model.context.workspaceId}
+              onClick={createWorktree}
+              className="grid size-11 shrink-0 place-items-center rounded-full text-chat-link transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
+            >
+              <span className="grid size-[34px] place-items-center rounded-full bg-chat-surface-raised">
+                <Plus aria-hidden="true" className="size-[18px]" />
+              </span>
+            </button>
+          ) : null}
           <AccountButton onOpen={() => setAccountSheetOpen(true)} />
         </div>
       }
