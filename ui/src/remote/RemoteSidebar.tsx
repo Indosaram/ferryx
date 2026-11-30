@@ -255,6 +255,7 @@ function TouchWorktreeSection({
                           >
                             <button
                               type="button"
+                              disabled={disabled}
                               onClick={() => select(project, node)}
                               data-shortcut-worktree-path={node.path}
                               aria-current={rowLive.active ? "true" : undefined}
