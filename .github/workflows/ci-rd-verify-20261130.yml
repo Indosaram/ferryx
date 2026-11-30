@@ -93,6 +93,24 @@ jobs:
           bun scripts/fetch-mhc.mjs --target aarch64-apple-darwin --prune
           bun scripts/fetch-ffmpeg.mjs --target aarch64-apple-darwin
 
+      - name: Prebuild libghostty-vt with retry for transient Codeberg errors
+        run: |
+          set -euo pipefail
+          CACHE_ENTRY="$HOME/Library/Caches/ferryx/ghostty-vt/0d3ac625e0b41098b2a907a2863f37d9bd68b3a5-zig0.17.0-aarch64-macos-ReleaseFast-v2"
+          mkdir -p "$CACHE_ENTRY"
+          export ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/zig-global-cache"
+          ok=0
+          for i in 1 2 3 4 5; do
+            if (cd src-tauri/vendor/ghostty && zig build -Demit-lib-vt=true -Demit-xcframework=false -Demit-docs=false -Demit-exe=false -Demit-test-exe=false -Doptimize=ReleaseFast -Dtarget=aarch64-macos -p "$CACHE_ENTRY"); then
+              touch "$CACHE_ENTRY/.complete"
+              ok=1
+              break
+            fi
+            echo "zig build attempt $i failed; retrying..."
+            sleep $((i * 5))
+          done
+          test "$ok" = "1"
+
       - name: Test remote::remote_desktop::tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib remote::remote_desktop::tests -- --nocapture
 
