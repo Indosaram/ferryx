@@ -98,6 +98,10 @@ struct Cli {
     #[arg(long)]
     display: Option<u8>,
 
+    /// Pinned encoder bitrate in Mbps sent with the stream options (0 keeps the host's).
+    #[arg(long)]
+    bitrate_mbps: Option<u32>,
+
     /// Path to write legacy decode-latency statistics and a receiver snapshot.
     #[arg(long)]
     stats_json: Option<PathBuf>,
@@ -162,6 +166,7 @@ impl std::fmt::Debug for Cli {
             .field("codec", &self.codec)
             .field("scale", &self.scale)
             .field("display", &self.display)
+            .field("bitrate_mbps", &self.bitrate_mbps)
             .field("stats_json", &self.stats_json)
             .field("timeout_secs", &self.timeout_secs)
             .field("client_name", &self.client_name)
@@ -764,7 +769,11 @@ fn run_client(mut cli: Cli) -> Result<()> {
     let mut decoded_frames: u64 = 0;
 
     let has_options_requested =
-        cli.fps.is_some() || cli.codec.is_some() || cli.scale.is_some() || cli.display.is_some();
+        cli.fps.is_some()
+            || cli.codec.is_some()
+            || cli.scale.is_some()
+            || cli.display.is_some()
+            || cli.bitrate_mbps.is_some();
     let mut stream_options_sent = false;
     let mut stream_options_active = false;
 
@@ -954,6 +963,9 @@ fn run_client(mut cli: Cli) -> Result<()> {
                         debug!("UDP ping received");
                     }
                     Ok(_) => {}
+                    Err(err) if ferryx_rd_app::is_rejected_datagram(&err) => {
+                        debug!(%err, "dropped rejected UDP datagram");
+                    }
                     Err(err) => {
                         if let ferryx_rd_app::SessionError::Io(ref io_err) = err {
                             if matches!(
@@ -1097,10 +1109,29 @@ fn run_client(mut cli: Cli) -> Result<()> {
                             active.display_index
                         );
                         stream_options_active = true;
-                        // Decoder recreation on codec or size change:
-                        // drop existing decoder so the next keyframe initializes a fresh decoder
-                        decoder = None;
-                        current_codec = None;
+                        // Rebuild only when the stream actually changed, as the desktop
+                        // viewer does. The restart IDR can arrive before this reply, so
+                        // dropping a still-valid decoder here waited for a keyframe that
+                        // had already been consumed and stalled the run.
+                        let codec_changed = match active.codec {
+                            StreamCodecPreference::Hevc => {
+                                current_codec != Some(ferryx_rd_decode::CodecKind::Hevc)
+                            }
+                            StreamCodecPreference::H264 => {
+                                current_codec != Some(ferryx_rd_decode::CodecKind::H264)
+                            }
+                            StreamCodecPreference::Auto => false,
+                        };
+                        let size_changed = last_logged_size != Some((active.width, active.height));
+                        if codec_changed || size_changed {
+                            decoder = None;
+                            current_codec = None;
+                            if let Err(error) =
+                                session.send_control(ControlMessage::RequestKeyFrame)
+                            {
+                                warn!(%error, "keyframe request after stream change failed");
+                            }
+                        }
                     }
                     ControlMessage::StreamConfigResponse(response) => {
                         frame_rx.reconfigure(FrameQueueConfig::for_fps(
@@ -1212,7 +1243,9 @@ fn run_client(mut cli: Cli) -> Result<()> {
                                         fps: cli.fps.unwrap_or(60),
                                         codec: cli.codec.unwrap_or(StreamCodecPreference::Auto),
                                         display_index: cli.display.unwrap_or(0),
-                                        bitrate: 0,
+                                        bitrate: cli
+                                            .bitrate_mbps
+                                            .map_or(0, |mbps| mbps.saturating_mul(1_000_000)),
                                     };
                                     if let Err(e) = session.request_stream_options(req) {
                                         warn!(%e, "failed to send stream options request");
@@ -1222,6 +1255,15 @@ fn run_client(mut cli: Cli) -> Result<()> {
                                 }
 
                                 if let Some(last) = nv12_frames.last() {
+                                    // The decoder reports its backend once frames flow;
+                                    // the label set at init is always Software.
+                                    let _ = session
+                                        .set_decoder_backend(format!("{:?}", dec.acceleration()));
+                                    // Headless has no display: decode completion is its
+                                    // presentation point, so capture_to_present measures
+                                    // host capture through client decode.
+                                    let _ = session
+                                        .frame_presented(assembled_frame.header.frame_id);
                                     store_latest_frame(
                                         &latest_frame,
                                         &frame_metadata,

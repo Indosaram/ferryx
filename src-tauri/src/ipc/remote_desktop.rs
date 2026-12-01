@@ -1833,6 +1833,8 @@ pub mod viewer {
                         error.kind(),
                         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
                     ) => {}
+                // One replayed or forged datagram is dropped; it never ends the stream.
+                Err(error) if ferryx_rd_app::is_rejected_datagram(&error) => {}
                 Err(error) => {
                     if reconnecting || ferryx_rd_app::should_reconnect(&error) {
                         // The TCP runtime owns recovery; wait for it instead of failing.
