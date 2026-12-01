@@ -599,6 +599,59 @@ describe("session glyphs", () => {
   });
 });
 
+describe("session recency", () => {
+  it("puts the most recent state change first within a glyph", () => {
+    const view = buildPanelView(
+      withSessions([
+        fleetSession({ sessionRef: "mac:a", title: "A", state: "working", stateSinceMs: NOW - 30 * MIN }),
+        fleetSession({ sessionRef: "mac:b", title: "B", state: "working", stateSinceMs: NOW - 2 * MIN }),
+        fleetSession({ sessionRef: "mac:c", title: "C", state: "blocked", stateSinceMs: NOW - 40 * MIN }),
+      ]),
+      options,
+    );
+    expect(view.sessions.map((s) => s.sessionRef)).toEqual(["mac:c", "mac:b", "mac:a"]);
+  });
+});
+
+describe("blocker summary", () => {
+  it("lists failed, then waiting, then stalled sessions with what they are stuck on", () => {
+    const view = buildPanelView(
+      withSessions([
+        fleetSession({ sessionRef: "mac:run", title: "Run", state: "working", screenChangedAtMs: NOW - MIN }),
+        fleetSession({
+          sessionRef: "mac:stall",
+          title: "Stall",
+          state: "working",
+          screenChangedAtMs: NOW - 9 * MIN,
+        }),
+        fleetSession({
+          sessionRef: "mac:old",
+          title: "Old",
+          state: "blocked",
+          stateSinceMs: NOW - 30 * MIN,
+          reason: "needs the API key",
+        }),
+        fleetSession({ sessionRef: "mac:new", title: "New", state: "blocked", stateSinceMs: NOW - 3 * MIN }),
+        fleetSession({ sessionRef: "mac:dead", title: "Dead", state: "idle", health: { type: "failed", reason: "x" } }),
+      ]),
+      options,
+    );
+    expect(view.blockers.map((b) => [b.sessionRef, b.kind, b.text])).toEqual([
+      ["mac:dead", "failed", "the agent stopped"],
+      ["mac:new", "waiting", "waiting 3 min"],
+      ["mac:old", "waiting", "needs the API key"],
+      ["mac:stall", "stalled", "screen unchanged for 9 min"],
+    ]);
+  });
+
+  it("names a decision by its question and is empty when nothing is stuck", () => {
+    const view = buildPanelView(panelSnapshotFixture, options);
+    const decisionLines = view.blockers.filter((b) => b.kind === "decision");
+    expect(decisionLines.map((b) => b.text)).toEqual(view.decisions.map((d) => d.question));
+    expect(buildPanelView(withSessions([fleetSession({ state: "working" })]), options).blockers).toEqual([]);
+  });
+});
+
 describe("mention parsing", () => {
   const sessions = panelSnapshotFixture.sessions;
 

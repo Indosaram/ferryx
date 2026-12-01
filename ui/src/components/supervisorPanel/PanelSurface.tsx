@@ -12,6 +12,7 @@ import {
   type SessionGlyph,
 } from '../../lib/supervisorPanel/model';
 import { ActionLog } from './ActionLog';
+import { BlockerSummary } from './BlockerSummary';
 import { Composer } from './Composer';
 import type { VoiceConversationProps } from '../supervisor/VoiceConversationButton';
 import { LiveDecision } from './LiveDecision';
@@ -208,6 +209,7 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
         paused={view.paused}
         onTogglePause={() => void togglePause()}
       />
+      <BlockerSummary blockers={view.blockers} onOpen={actions.openSession} touch={touch} />
       {actionError ? (
         <p role="alert" data-testid="supervisor-panel-error" className={cn('text-status-warning', touch ? 'text-sm' : 'text-xs')}>
           {actionError}

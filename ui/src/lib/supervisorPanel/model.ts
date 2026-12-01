@@ -87,6 +87,20 @@ export interface SessionRowView {
   judging: boolean;
   /** Blocked rows are waiting; an inject-now nudge makes sense. */
   injectable: boolean;
+  /** ms epoch the session entered its current state (falls back to its last report). */
+  changedAtMs: number;
+}
+
+/** Why a session cannot go on without the owner, worst first. */
+export type BlockerKind = "failed" | "decision" | "waiting" | "stalled";
+
+/** One line of the "what is stuck on what" summary at the top of the panel. */
+export interface BlockerLine {
+  sessionRef: SessionRef;
+  title: string;
+  kind: BlockerKind;
+  /** What it is stuck on, in one line: the question, the stop reason, or how long it has been silent. */
+  text: string;
 }
 
 export interface LogView {
@@ -108,7 +122,10 @@ export interface PanelView {
   setupRequired: boolean;
   decisions: DecisionView[];
   handling: ActionView[];
+  /** Sessions read most recent state change first within their glyph rank. */
   sessions: SessionRowView[];
+  /** Every session that is stuck: failed, a decision, waiting on the owner, then stalled. */
+  blockers: BlockerLine[];
   log: LogView;
   rulesLine: string;
   rejected: RejectedEscalation[];
@@ -436,7 +453,41 @@ function sessionRow(
     stale: session.stale,
     judging,
     injectable: session.state === "blocked",
+    changedAtMs: session.stateSinceMs ?? session.updatedAtMs,
   };
+}
+
+const BLOCKER_RANK: Record<BlockerKind, number> = { failed: 0, decision: 1, waiting: 2, stalled: 3 };
+
+/**
+ * What is stuck and on what, worst first and most recent first within a kind. Sessions with a
+ * decision card are stuck on its question; waiting and failed rows on their stop reason; a
+ * stalled working row on its silent screen, which is otherwise buried among the running ones.
+ */
+function blockerLines(decisions: DecisionView[], sessions: SessionRowView[]): BlockerLine[] {
+  const atMs = new Map<SessionRef, number>();
+  const lines: BlockerLine[] = decisions.map((decision) => {
+    atMs.set(decision.sessionRef, decision.createdAtMs);
+    return { sessionRef: decision.sessionRef, title: decision.sessionTitle, kind: "decision", text: decision.question };
+  });
+  for (const row of sessions) {
+    const kind: BlockerKind | null =
+      row.glyph === "failed" ? "failed" : row.glyph === "needsYou" ? "waiting" : row.stalled ? "stalled" : null;
+    if (kind === null) continue;
+    const fallback = kind === "failed" ? "the agent stopped" : (row.age ?? "waiting for you");
+    atMs.set(row.sessionRef, row.changedAtMs);
+    lines.push({
+      sessionRef: row.sessionRef,
+      title: row.title,
+      kind,
+      text: kind === "stalled" ? (row.age ?? fallback) : (row.reason ? plainReason(row.reason) : fallback),
+    });
+  }
+  return lines.sort(
+    (a, b) =>
+      BLOCKER_RANK[a.kind] - BLOCKER_RANK[b.kind] ||
+      (atMs.get(b.sessionRef) ?? 0) - (atMs.get(a.sessionRef) ?? 0),
+  );
 }
 
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
@@ -535,7 +586,9 @@ export function buildPanelView(
     .map((session) => sessionRow(session, nowMs, stallMs, options.health?.get(session.sessionRef)))
     .sort(
       (a, b) =>
-        GLYPH_RANK[a.glyph] - GLYPH_RANK[b.glyph] || a.title.localeCompare(b.title),
+        GLYPH_RANK[a.glyph] - GLYPH_RANK[b.glyph] ||
+        b.changedAtMs - a.changedAtMs ||
+        a.title.localeCompare(b.title),
     );
 
   const doneEntries = snapshot.log.filter((entry) => !entry.live).sort(newestFirst);
@@ -551,6 +604,7 @@ export function buildPanelView(
     (row) => row.glyph === "needsYou" || row.glyph === "failed",
   ).length;
   const judgingCount = sessions.filter((row) => row.judging).length;
+  const blockers = blockerLines(decisions, sessions);
 
   return {
     statusLine: formatStatusLine(decisions.length, waitingCount, judgingCount),
@@ -565,6 +619,7 @@ export function buildPanelView(
     decisions,
     handling,
     sessions,
+    blockers,
     log: { visible: all.slice(0, LOG_COLLAPSED_COUNT), all, total: all.length },
     rulesLine: formatRulesLine(snapshot.rules),
     rejected,

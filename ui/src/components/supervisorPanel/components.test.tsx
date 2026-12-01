@@ -249,6 +249,16 @@ describe('PanelSurface', () => {
     expect(document.querySelectorAll('[data-testid="session-row"] [data-glyph="done"]')).toHaveLength(0);
   });
 
+  it('summarises what is stuck on top and opens the session from its line', () => {
+    const openSession = vi.fn();
+    const actions = { ...(inert as object), openSession } as never;
+    render(<PanelSurface snapshot={{ ...panelSnapshotFixture, decisions: [] }} actions={actions} nowMs={NOW} />);
+    const lines = within(screen.getByTestId('supervisor-blockers')).getAllByTestId('blocker-line');
+    expect(lines.map((line) => line.getAttribute('data-kind'))).toEqual(['waiting', 'waiting']);
+    fireEvent.click(lines[0]);
+    expect(openSession).toHaveBeenCalledTimes(1);
+  });
+
   it('puts a waiting session under Needs you, so the headline count matches the rows there', () => {
     // Without cards the two blocked sessions are still the owner's work.
     render(<PanelSurface snapshot={{ ...panelSnapshotFixture, decisions: [] }} actions={inert} nowMs={NOW} />);
