@@ -6199,6 +6199,34 @@ impl HostServer {
                                         }
                                         let (tx, rx) =
                                             mpsc::sync_channel(SESSION_MEDIA_QUEUE_DEPTH);
+                                        let mut rx = Some(rx);
+                                        // DXGI grants one desktop duplication per output per
+                                        // process. Starting the replacement while the running
+                                        // pipeline still holds it makes the GPU path fail, and
+                                        // the session silently drops to CPU capture with the
+                                        // software encoder. Release the old pipeline first: the
+                                        // sender switches to the new receiver before the old one
+                                        // ends, and `swap_guard` keeps that receiver connected
+                                        // until a pipeline (new or restored) feeds it.
+                                        #[cfg(target_os = "windows")]
+                                        let swap_guard = tx.clone();
+                                        #[cfg(target_os = "windows")]
+                                        {
+                                            let rx = rx.take().expect("receiver not yet handed over");
+                                            if let Some(ref stx) = swap_tx {
+                                                let _ = stx.send((rx, w, h));
+                                            } else {
+                                                media_receiver = Some(rx);
+                                                stream_dims = (w, h);
+                                            }
+                                            let old_handle = pipeline
+                                                .lock()
+                                                .expect("pipeline slot poisoned")
+                                                .take();
+                                            if let Some(mut old) = old_handle {
+                                                old.stop();
+                                            }
+                                        }
                                         let new_handle = match source
                                             .start_with_capabilities(tx, peer_caps)
                                         {
@@ -6216,9 +6244,51 @@ impl HostServer {
                                                         },
                                                     ),
                                                 )?;
+                                                // The old pipeline is already gone: restore the
+                                                // active configuration so the session keeps video.
+                                                #[cfg(target_os = "windows")]
+                                                {
+                                                    let display = displays
+                                                        .iter()
+                                                        .find(|d| Some(&d.name) == selected_output.as_ref())
+                                                        .unwrap_or(selected);
+                                                    let scaled = |side: u32| {
+                                                        ((u64::from(side) * u64::from(active_scale) / 1000)
+                                                            as u32
+                                                            & !1)
+                                                            .max(2)
+                                                    };
+                                                    let previous = StreamRestart {
+                                                        width: scaled(display.width),
+                                                        height: scaled(display.height),
+                                                        scale_permille: active_scale,
+                                                        fps: active_fps,
+                                                        codec: active_codec,
+                                                        output_name: Some(display.name.clone()),
+                                                        bitrate: active_bitrate,
+                                                    };
+                                                    let (ptx, prx) =
+                                                        mpsc::sync_channel(SESSION_MEDIA_QUEUE_DEPTH);
+                                                    if let Some(ref stx) = swap_tx {
+                                                        let _ = stx.send((prx, previous.width, previous.height));
+                                                    } else {
+                                                        media_receiver = Some(prx);
+                                                        stream_dims = (previous.width, previous.height);
+                                                    }
+                                                    let restored = factory(&previous)
+                                                        .start_with_capabilities(ptx, peer_caps)?;
+                                                    if let Err(error) = restored.force_key_frame() {
+                                                        warn!(%error, "failed to force key frame on restored media pipeline");
+                                                    }
+                                                    *pipeline.lock().expect("pipeline slot poisoned") =
+                                                        Some(restored);
+                                                    drop(swap_guard);
+                                                }
                                                 continue;
                                             }
                                         };
+                                        #[cfg(target_os = "windows")]
+                                        drop(swap_guard);
                                         #[cfg(target_os = "macos")]
                                         {
                                             if let Some(mut previous) = pending_mac.take() {
@@ -6226,7 +6296,7 @@ impl HostServer {
                                             }
                                             pending_mac = Some(PendingMacPipeline {
                                                 handle: new_handle,
-                                                receiver: rx,
+                                                receiver: rx.take().expect("receiver not yet handed over"),
                                                 restart,
                                                 response: Some(StreamOptionsActive {
                                                     request_id: request.request_id,
@@ -6243,12 +6313,14 @@ impl HostServer {
                                         #[cfg(not(target_os = "macos"))]
                                         {
                                             let resolved_codec = new_handle.codec();
-                                            // Hand the receiver over FIRST
-                                            if let Some(ref stx) = swap_tx {
-                                                let _ = stx.send((rx, w, h));
-                                            } else {
-                                                media_receiver = Some(rx);
-                                                stream_dims = (w, h);
+                                            // Hand the receiver over FIRST (Windows already did)
+                                            if let Some(rx) = rx.take() {
+                                                if let Some(ref stx) = swap_tx {
+                                                    let _ = stx.send((rx, w, h));
+                                                } else {
+                                                    media_receiver = Some(rx);
+                                                    stream_dims = (w, h);
+                                                }
                                             }
                                             // THEN take old handle and stop it
                                             let old_handle = pipeline
@@ -12189,6 +12261,161 @@ mod tests {
 
         send_tcp_control(&mut tcp, ControlMessage::Disconnect).unwrap();
         server_thread.join().unwrap();
+    }
+
+    /// Models a DXGI desktop duplication: one live holder per output, and a
+    /// configurable start that fails so the restore path can be exercised.
+    #[cfg(target_os = "windows")]
+    struct ExclusiveSource {
+        held: Arc<AtomicBool>,
+        starts: Arc<AtomicUsize>,
+        fail_start: Option<usize>,
+    }
+
+    #[cfg(target_os = "windows")]
+    struct ExclusiveHandle(Arc<AtomicBool>);
+
+    #[cfg(target_os = "windows")]
+    impl MediaSource for ExclusiveSource {
+        fn start_with_capabilities(
+            &self,
+            sender: SyncSender<MediaEvent>,
+            _peer: Capabilities,
+        ) -> Result<Box<dyn MediaHandle>, SessionError> {
+            let start = self.starts.fetch_add(1, Ordering::SeqCst) + 1;
+            if Some(start) == self.fail_start || self.held.swap(true, Ordering::SeqCst) {
+                return Err(SessionError::MediaStopped);
+            }
+            let now = Instant::now();
+            let _ = sender.try_send(MediaEvent::Video(VideoFrame {
+                data: vec![0, 0, 0, 3, 0x26, 0x01, 0],
+                is_key_frame: true,
+                capture_at: now,
+                encode_started_at: now,
+                encode_completed_at: now,
+            }));
+            Ok(Box::new(ExclusiveHandle(Arc::clone(&self.held))))
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    impl MediaHandle for ExclusiveHandle {
+        fn force_key_frame(&self) -> Result<(), SessionError> {
+            Ok(())
+        }
+
+        fn update_bitrate(&self, _bitrate: u32) -> Result<(), SessionError> {
+            Ok(())
+        }
+
+        fn stop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Runs one session against an exclusive source, sends a full-scale stream
+    /// options request, and returns the reply plus how many starts happened.
+    #[cfg(target_os = "windows")]
+    fn restart_exclusive_source(fail_start: Option<usize>) -> (ControlMessage, usize, bool) {
+        let directory = tempdir().unwrap();
+        let store = PairingStore::new(directory.path().join("pairing-keys.json"));
+        let key = [0x78; 32];
+        store
+            .save(PairingRecord {
+                id: "exclusive-test".into(),
+                name: "client-exclusive".into(),
+                key,
+                added_at_unix_ms: 0,
+            })
+            .unwrap();
+        let (consent_tx, _) = mpsc::channel();
+        let mut config = test_config(store, consent_tx);
+        config.display.pixel_width = 1920;
+        config.display.pixel_height = 1080;
+        let held = Arc::new(AtomicBool::new(false));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let source = Arc::new(ExclusiveSource {
+            held: Arc::clone(&held),
+            starts: Arc::clone(&starts),
+            fail_start,
+        });
+        let factory_source = Arc::clone(&source);
+        let factory: RestartFactory =
+            Arc::new(move |_restart| Arc::clone(&factory_source) as Arc<dyn MediaSource>);
+        let server =
+            HostServer::bind_with_media_advertising_and_factory(config, source, Some(factory), false)
+                .unwrap();
+        let tcp_addr = server.tcp_addr().unwrap();
+        let server_thread = thread::spawn(move || server.serve_n(1).unwrap());
+
+        let client =
+            TlsPskClient::new(PskIdentity::pairing("exclusive-test", &key).unwrap()).unwrap();
+        let mut tcp = client.connect(tcp_addr).unwrap();
+        let handshake = Handshake {
+            name: "client-exclusive".into(),
+            width: 0,
+            height: 0,
+            scale: 1.0,
+            version: PROTOCOL_VERSION,
+            capabilities: Capabilities::AUTHENTICATED_UDP_REGISTRATION
+                | Capabilities::STREAM_OPTIONS,
+            pairing_id: "exclusive-test".into(),
+            session_salt: [0x54; 16],
+        };
+        let mut packet = PacketHeader::new(PacketType::Handshake, 0, 0, 0)
+            .encode()
+            .unwrap();
+        packet.extend_from_slice(&handshake.encode().unwrap());
+        tcp.write_frame(&packet).unwrap();
+        let _ack = tcp.read_frame().unwrap();
+        let _policy = tcp.read_frame().unwrap();
+        let _displays = tcp.read_frame().unwrap();
+        let _initial = tcp.read_frame().unwrap();
+
+        let request = StreamOptionsRequest {
+            request_id: 202,
+            scale_permille: 1000,
+            fps: 60,
+            codec: StreamCodecPreference::Auto,
+            display_index: 0,
+            bitrate: 0,
+        };
+        send_tcp_control(&mut tcp, ControlMessage::StreamOptionsRequest(request)).unwrap();
+        let reply = tcp.read_frame().unwrap();
+        let reply = ControlMessage::decode(decode_tcp_packet(&reply).1).unwrap();
+        let live = held.load(Ordering::SeqCst);
+        send_tcp_control(&mut tcp, ControlMessage::Disconnect).unwrap();
+        server_thread.join().unwrap();
+        (reply, starts.load(Ordering::SeqCst), live)
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_restart_releases_exclusive_capture_before_starting_replacement() {
+        // Given a source that, like DXGI duplication, refuses a second live holder.
+        // When the client renegotiates stream options.
+        let (reply, starts, live) = restart_exclusive_source(None);
+        // Then the replacement starts on the released output instead of failing.
+        assert!(
+            matches!(reply, ControlMessage::StreamOptionsActive(ref active) if active.request_id == 202),
+            "expected StreamOptionsActive, got {reply:?}"
+        );
+        assert_eq!(starts, 2);
+        assert!(live);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_failed_restart_restores_the_previous_pipeline() {
+        // Given the replacement start fails after the old pipeline was released.
+        let (reply, starts, live) = restart_exclusive_source(Some(2));
+        // Then the request is rejected and the previous configuration runs again.
+        assert!(
+            matches!(reply, ControlMessage::StreamConfigReject(ref reject) if reject.request_id == 202),
+            "expected StreamConfigReject, got {reply:?}"
+        );
+        assert_eq!(starts, 3);
+        assert!(live);
     }
 
     #[cfg(target_os = "windows")]

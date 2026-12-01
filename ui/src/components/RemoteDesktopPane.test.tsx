@@ -802,6 +802,15 @@ describe("RemoteDesktopPane", () => {
     );
 
     fireEvent.click(screen.getByTestId("rd-quality-trigger"));
+    fireEvent.click(screen.getByTestId("rd-quality-game"));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("cmd_rd_set_stream_options", {
+        rdSessionId: "rd-1",
+        options: expect.objectContaining({ scalePermille: 1000, bitrate: 50_000_000 }),
+      }),
+    );
+
+    fireEvent.click(screen.getByTestId("rd-quality-trigger"));
     fireEvent.change(screen.getByRole("combobox", { name: "Stream frame rate" }), { target: { value: "120" } });
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_set_stream_options", { rdSessionId: "rd-1", options: { fps: 120 } }));
     fireEvent.click(screen.getByRole("button", { name: "50 Mbps" }));

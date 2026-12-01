@@ -885,6 +885,18 @@ pub mod viewer {
     const ABR_MIN_BITRATE: i32 = 1_500_000;
     const ABR_MAX_BITRATE: i32 = 100_000_000;
 
+    /// ABR bounds for a requested bitrate. Zero leaves the rate adaptive across the
+    /// default range; a pinned rate (game streaming) becomes the ceiling and the
+    /// controller may only back off to half of it under congestion, so quality never
+    /// collapses the way a desktop-tuned controller allows.
+    pub fn abr_bounds_for(bitrate: u32) -> (i32, i32) {
+        if bitrate == 0 {
+            return (ABR_MIN_BITRATE, ABR_MAX_BITRATE);
+        }
+        let ceiling = bitrate.min(i32::MAX as u32) as i32;
+        ((ceiling / 2).max(ABR_MIN_BITRATE).min(ceiling), ceiling)
+    }
+
     /// Route, host name and the frame channel for one session: the meta emitter shared by
     /// the Tauri commands and the bridge's route callback. Everything else it reports comes
     /// from [`ViewerShared`], so commands and the pipeline never hold two copies of a value.
@@ -1643,7 +1655,8 @@ pub mod viewer {
             return Some(format!("Remote desktop media channel failed: {error}"));
         }
         // The session drives ABR from authenticated receive ingress; only its bounds are set.
-        if let Err(error) = session.configure_abr(ABR_MIN_BITRATE, ABR_MAX_BITRATE) {
+        let (abr_min, abr_max) = abr_bounds_for(0);
+        if let Err(error) = session.configure_abr(abr_min, abr_max) {
             tracing::debug!(%error, "remote desktop ABR bounds rejected");
         }
         *shared.session_handle.lock() = Some(Arc::clone(session));
@@ -2181,6 +2194,16 @@ pub mod viewer {
             assert_eq!(playout_name(PlayoutMode::LatestWins), "latest_wins");
             assert_eq!(stream_fps(75), 75);
             assert_eq!(stream_fps(0), 1);
+        }
+
+        #[test]
+        fn pinned_bitrate_bounds_abr_to_half_of_the_ceiling() {
+            assert_eq!(abr_bounds_for(0), (ABR_MIN_BITRATE, ABR_MAX_BITRATE));
+            assert_eq!(abr_bounds_for(50_000_000), (25_000_000, 50_000_000));
+            // A low ceiling keeps the global floor without inverting the bounds.
+            assert_eq!(abr_bounds_for(2_000_000), (ABR_MIN_BITRATE, 2_000_000));
+            assert_eq!(abr_bounds_for(1_000_000), (1_000_000, 1_000_000));
+            assert_eq!(abr_bounds_for(u32::MAX), (i32::MAX / 2, i32::MAX));
         }
 
         #[test]
@@ -3143,6 +3166,12 @@ pub mod commands {
                         }
                         if let Some(bitrate) = options.bitrate {
                             stream.set_bitrate(bitrate);
+                        }
+                    }
+                    if let Some(bitrate) = options.bitrate {
+                        let (abr_min, abr_max) = viewer::abr_bounds_for(bitrate);
+                        if let Err(error) = session.configure_abr(abr_min, abr_max) {
+                            tracing::debug!(%error, "remote desktop ABR bounds rejected");
                         }
                     }
                     viewer::send_stream_options(&session, &shared, false);

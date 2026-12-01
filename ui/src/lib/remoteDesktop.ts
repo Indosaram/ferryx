@@ -92,7 +92,7 @@ export type RdSpecialKeyAction =
   | "escape"
   | "printScreen";
 
-export type RdQualityPresetId = "sharp" | "balanced" | "fast";
+export type RdQualityPresetId = "game" | "sharp" | "balanced" | "fast";
 
 export type RdQualityPreset = {
   id: RdQualityPresetId;
@@ -102,6 +102,12 @@ export type RdQualityPreset = {
 };
 
 export const RD_QUALITY_PRESETS: readonly RdQualityPreset[] = [
+  {
+    id: "game",
+    label: "Game",
+    description: "Native scale · 50 Mbps pinned · display refresh",
+    options: { scalePermille: 1000, fps: 60, bitrate: 50_000_000, jpegQuality: 85, maxPresentFps: 0 },
+  },
   {
     id: "sharp",
     label: "Sharp",
