@@ -5430,3 +5430,7 @@ mod live_tests;
 #[cfg(test)]
 #[path = "remote_desktop_contract_tests.rs"]
 mod contract_tests;
+
+#[cfg(feature = "remote-desktop")]
+#[path = "remote_desktop_probe.rs"]
+pub mod probe;
