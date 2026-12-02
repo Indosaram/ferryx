@@ -1154,7 +1154,6 @@ mod tests {
         let now = Utc::now();
         sqlx::query(
             "INSERT INTO inbox_items(id, source, source_ref, author, title, snippet, received_at, link, raw_hash, collected_at)
-             VALUES('mail-1','mail','ref','Ada','Quote','please sign',?,?, 'h', ?)",
              VALUES('mail-1','mail','ref','Ada','Quote','please sign, invoice 1234 due',?,?, 'h', ?)",
         )
         .bind(now.to_rfc3339())
