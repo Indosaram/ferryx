@@ -113,7 +113,11 @@ fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain(Some(0)).collect()
 }
 
-fn command_line(exe: &Path, argument: &str) -> io::Result<Vec<u16>> {
+/// The subcommand every service-owned process runs. Declared where the reaping
+/// rule lives, so it stays testable off Windows.
+pub use crate::windows_session::SUBCOMMAND;
+
+fn command_line(exe: &Path, arguments: &[&str]) -> io::Result<Vec<u16>> {
     let path: Vec<u16> = exe.as_os_str().encode_wide().collect();
     if path.iter().any(|c| *c == 0 || *c == b'"' as u16) {
         return Err(io::Error::new(
@@ -123,7 +127,10 @@ fn command_line(exe: &Path, argument: &str) -> io::Result<Vec<u16>> {
     }
     let mut command = vec![b'"' as u16];
     command.extend(path);
-    command.extend(format!("\" {argument}").encode_utf16());
+    command.extend(format!("\" {SUBCOMMAND}").encode_utf16());
+    for argument in arguments {
+        command.extend(format!(" {argument}").encode_utf16());
+    }
     command.push(0);
     Ok(command)
 }
@@ -183,7 +190,7 @@ impl Drop for Environment {
 pub fn install(exe: &Path) -> io::Result<()> {
     let name = wide(OsStr::new(SERVICE_NAME));
     let display = wide(OsStr::new(SERVICE_DISPLAY_NAME));
-    let command = command_line(exe, "--service-run")?;
+    let command = command_line(exe, &["--service-run"])?;
     // SAFETY: strings are NUL-terminated and remain alive for each synchronous SCM call.
     unsafe {
         let manager = ServiceHandle(
@@ -827,7 +834,7 @@ pub fn console_state() -> io::Result<ConsoleState> {
 pub fn spawn_session_worker(session_id: u32, desktop: DesktopKind) -> io::Result<WorkerHandle> {
     let exe = std::env::current_exe()?;
     let application = wide(exe.as_os_str());
-    let mut command = command_line(&exe, "--session-worker")?;
+    let mut command = command_line(&exe, &["--session-worker"])?;
     let mut desktop_name = wide(OsStr::new(desktop.startup_desktop()));
     // SAFETY: all output pointers refer to initialized storage; owned tokens and buffers outlive process creation.
     unsafe {

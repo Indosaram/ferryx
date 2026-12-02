@@ -5,6 +5,14 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// The subcommand every service-owned process runs, so one image can be both
+/// the app and the host. The SCM and the worker spawn carry it explicitly.
+///
+/// Declared here rather than in `service_windows`: that module is Windows-only,
+/// while this one is target-independent so the reaping rule stays unit-tested
+/// everywhere.
+pub const SUBCOMMAND: &str = "rd-host";
+
 /// A desktop of `WinSta0`. `Winlogon` is the secure desktop: a worker bound to
 /// `Default` loses DXGI access the moment Windows switches to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,12 +178,23 @@ pub fn service_store_security_descriptor() -> &'static str {
 ///
 /// Matching on the image name alone would also kill a host a developer is
 /// running by hand, or a second install; only a process carrying the
-/// `--session-worker` flag is ours to clear.
+/// `rd-host --session-worker` arguments is ours to clear.
+///
+/// The host is no longer its own image: the service, the worker and the app are
+/// all `ferryx.exe`, so the image name alone would match the user's GUI and the
+/// daemon. Both the subcommand and the flag must be present.
 pub fn is_reapable_worker(image_name: &str, command_line: &str) -> bool {
-    image_name.eq_ignore_ascii_case("ferryx-rd-host.exe")
-        && command_line
-            .split_whitespace()
-            .any(|argument| argument.eq_ignore_ascii_case("--session-worker"))
+    if !image_name.eq_ignore_ascii_case("ferryx.exe") {
+        return false;
+    }
+    let mut has_subcommand = false;
+    let mut has_worker_flag = false;
+    for argument in command_line.split_whitespace() {
+        let argument = argument.trim_matches('"');
+        has_subcommand |= argument.eq_ignore_ascii_case(SUBCOMMAND);
+        has_worker_flag |= argument.eq_ignore_ascii_case("--session-worker");
+    }
+    has_subcommand && has_worker_flag
 }
 
 /// Whether a starting service should terminate workers left by a previous
@@ -494,22 +513,24 @@ mod tests {
         // workers orphaned by the previous instance without killing a host a
         // developer or another install is running.
         assert!(
-            is_reapable_worker("ferryx-rd-host.exe", "--session-worker"),
+            is_reapable_worker("ferryx.exe", "rd-host --session-worker"),
             "an orphaned session worker must be reaped"
         );
         assert!(
             is_reapable_worker(
-                "FERRYX-RD-HOST.EXE",
-                "\"C:\\erd\\ferryx-rd-host.exe\"  --session-worker "
+                "FERRYX.EXE",
+                "\"C:\\Program Files\\Ferryx\\ferryx.exe\"  RD-HOST  --session-worker "
             ),
             "matching is case- and spacing-insensitive"
         );
 
         // Then: everything else is left alone.
         for (name, command) in [
-            ("ferryx-rd-host.exe", "--service-run"),
-            ("ferryx-rd-host.exe", ""),
-            ("ferryx-rd-host.exe", "--pin generate"),
+            ("ferryx.exe", "rd-host --service-run"),
+            ("ferryx.exe", ""),
+            ("ferryx.exe", "--daemon"),
+            ("ferryx.exe", "rd-host --pin generate"),
+            ("ferryx.exe", "--session-worker"),
             ("ferryx-rd-client.exe", "--session-worker"),
             ("notepad.exe", "--session-worker"),
         ] {

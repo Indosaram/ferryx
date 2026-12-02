@@ -111,6 +111,7 @@ remote-desktop = [
     "dep:ferryx-rd-proto",
     "dep:ferryx-rd-net",
     "dep:ferryx-rd-host",
+    "ferryx-rd-host/cli",
     "dep:ferryx-rd-decode",
     "dep:ferryx-rd-render",
     "dep:ferryx-rd-app",
