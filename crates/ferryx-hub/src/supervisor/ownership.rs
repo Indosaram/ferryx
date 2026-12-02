@@ -268,6 +268,9 @@ pub async fn read_views(
     )
     .fetch_all(pool)
     .await?;
+    if bound.is_empty() {
+        return Ok(HashMap::new());
+    }
     let mut hosts = vec!["local".to_string()];
     for (_, host, _) in &bound {
         if !hosts.contains(host) {
@@ -896,5 +899,29 @@ mod tests {
         set_paused(&pool, &goal_id, false).await.unwrap();
         supervise(&pool, &control, now, NUDGE).await.unwrap();
         assert_eq!(sent_texts(&control).len(), 1, "resuming restores the nudge");
+    }
+
+    #[tokio::test]
+    async fn supervise_with_no_running_goals_skips_fleet_polling_and_wal_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferryx-ownership-wal-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = crate::storage::connect(&dir.join("hub.sqlite")).await.unwrap();
+        let control = crate::agent_control::RecordingControl::default();
+        let actions = supervise(&pool, &control, 10_000, NUDGE).await.unwrap();
+        assert!(actions.is_empty());
+        let cached: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fleet_inventory_cache")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            cached, 0,
+            "an ownership pass with zero running goals must not list or cache the fleet"
+        );
+        crate::storage::close_fully(&pool).await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

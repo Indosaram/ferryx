@@ -5534,10 +5534,13 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
     }
     let cron_pool = launch.hub.pool.clone();
     tasks.push(tokio::spawn(async move {
+        let mut idle_zero_waits: u32 = 0;
         loop {
-            match ferryx_hub::schedule::drive_due_now(&cron_pool).await {
-                Ok(deliveries) => {
-                    for item in deliveries {
+            let mut ran_any = false;
+            match ferryx_hub::schedule::drive_due_now_outcome(&cron_pool).await {
+                Ok(outcome) => {
+                    ran_any = outcome.claimed > 0;
+                    for item in outcome.deliveries {
                         let error = post_cron_delivery(&item).await;
                         if let Err(error) = ferryx_hub::schedule::remember_delivery(
                             &cron_pool,
@@ -5552,9 +5555,17 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
                 }
                 Err(error) => tracing::warn!(%error, "cron drive failed"),
             }
-            let wait = ferryx_hub::schedule::next_wait_now(&cron_pool)
+            let mut wait = ferryx_hub::schedule::next_wait_now(&cron_pool)
                 .await
                 .unwrap_or(std::time::Duration::from_secs(60 * 60));
+            if wait.is_zero() && !ran_any {
+                idle_zero_waits = idle_zero_waits.saturating_add(1);
+                if idle_zero_waits >= 2 {
+                    wait = std::time::Duration::from_millis(250);
+                }
+            } else {
+                idle_zero_waits = 0;
+            }
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
                 _ = ferryx_hub::schedule::scheduler_wake().notified() => {}
