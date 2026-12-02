@@ -1239,7 +1239,9 @@ pub async fn revoke_machine(
                     lease.expires_at = now;
                     lease.reserved_for = None;
                     lease.reserved_fence = None;
-                    lease.updated_at = now;
+                    // The store only overwrites a lease row with a strictly newer update at the
+                    // same fence, so the release must not reuse a same-second timestamp.
+                    lease.updated_at = now.max(lease.updated_at.saturating_add(1));
                 }
             }
             Ok(())
@@ -1721,7 +1723,7 @@ pub async fn enroll(
                         for lease in store.supervisor_leases.values_mut() {
                             if lease.holder_machine_id == machine.machine_id {
                                 lease.holder_machine_id = updated.machine_id.clone();
-                                lease.updated_at = now;
+                                lease.updated_at = now.max(lease.updated_at.saturating_add(1));
                             }
                         }
                         for pending in store.machine_requests.values_mut() {
