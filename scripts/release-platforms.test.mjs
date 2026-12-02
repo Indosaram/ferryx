@@ -1826,7 +1826,8 @@ test("remote builders: every release builds, stages and checks the LGPL FFmpeg p
 
   const windows = createWindowsBuildScript(args);
   assert.match(windows, /\$ffmpegScript = Join-Path \$sourceDir 'scripts\/build-ffmpeg-lgpl\.sh'/);
-  assert.match(windows, /& \$msysBash -lc \$ffmpegCmd ferryx-ffmpeg \$ffmpegScript \$ffmpegPrefix/);
+  assert.match(windows, /& \$msysBash -l \$ffmpegRunner \$ffmpegScript \$ffmpegPrefix/);
+  assert.doesNotMatch(windows, /msysBash -lc/, "a quoted bash -lc string loses its inner quotes in PowerShell 5.1");
   assert.match(windows, /vcvars64\.bat/);
   assert.match(windows, /stage-ffmpeg\.mjs'\) --target x86_64-pc-windows-msvc --prefix \$ffmpegPrefix --prune;/);
   assert.doesNotMatch(windows, /BtbN|openh264/i, "Windows FFmpeg comes from the pinned source build only");

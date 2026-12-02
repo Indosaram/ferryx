@@ -875,8 +875,17 @@ if (-not (Test-Path -LiteralPath (Join-Path $ffmpegPrefix 'build-receipt.txt')))
   $env:MSYSTEM = 'MINGW64'
   $env:MSYS2_PATH_TYPE = 'inherit'
   $env:CHERE_INVOKING = '1'
-  $ffmpegCmd = 'set -euo pipefail; bash "$(cygpath -u "$1")" "$(cygpath -u "$2")" "$(cygpath -u "$3")"'
-  & $msysBash -lc $ffmpegCmd ferryx-ffmpeg $ffmpegScript $ffmpegPrefix "$ffmpegPrefix.build"; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  # Windows PowerShell 5.1 drops the inner double quotes of an argument it passes to a native
+  # program, so a "bash -lc '<command with quotes>'" string reaches bash truncated ("unexpected
+  # end of file while looking for ')'"). Hand bash a script file instead: its arguments are plain
+  # paths, and the script itself converts them and puts MSYS2's /usr/bin first for coreutils.
+  $ffmpegRunner = Join-Path $workspace 'ffmpeg-run.sh'
+  [System.IO.File]::WriteAllLines($ffmpegRunner, [string[]]@(
+    'set -euo pipefail',
+    'export PATH=/usr/bin:/mingw64/bin:$PATH',
+    'exec bash "$(cygpath -u "$1")" "$(cygpath -u "$2")" "$(cygpath -u "$3")"'
+  ))
+  & $msysBash -l $ffmpegRunner $ffmpegScript $ffmpegPrefix "$ffmpegPrefix.build"; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   Remove-Item -LiteralPath "$ffmpegPrefix.build" -Recurse -Force -ErrorAction SilentlyContinue
 }
 bun (Join-Path $sourceDir 'scripts/stage-ffmpeg.mjs') --target x86_64-pc-windows-msvc --prefix $ffmpegPrefix --prune; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
