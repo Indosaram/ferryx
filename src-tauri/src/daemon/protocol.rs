@@ -596,6 +596,8 @@ pub struct DaemonRemoteStatus {
     pub machine_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_connected: Option<bool>,
+    #[serde(default, flatten)]
+    pub relay_health: crate::remote::relay_client::RelayControlHealth,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_channel_connected: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4137,6 +4139,7 @@ mod tests {
                 relay_url: None,
                 machine_id: None,
                 relay_connected: None,
+                relay_health: Default::default(),
                 control_channel_connected: None,
                 gate_status: None,
                 gate_reason: None,

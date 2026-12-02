@@ -968,6 +968,8 @@ impl RemoteSessionBackend for SessionRouter {
             if let Some(peer) = self.find_legacy_peer_for_session(id) {
                 return peer.recovery(id).await;
             }
+            // "Session unavailable" is a wire code peers match on; the id goes to the log.
+            tracing::info!(session_id = %id, "recovery requested for a session no local or peer daemon holds");
             Err("Session unavailable".into())
         })
     }

@@ -551,12 +551,24 @@ struct SessionRequest {
     opaque: bool,
 }
 
+/// Control-link history for this client lifetime. Times are Unix milliseconds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RelayControlHealth {
+    /// Reconnection attempts, excluding the initial connection attempt.
+    pub relay_reconnect_count: u64,
+    pub relay_last_disconnect_at: Option<u64>,
+    pub relay_last_error: Option<String>,
+    pub relay_connected_since: Option<u64>,
+}
+
+fn control_timestamp_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
 /// Reverse tunnel client run by the desktop daemon.
-///
-/// Construct with [`RelayClient::new`] and drive with [`RelayClient::run`],
-/// typically spawned onto its own long-lived task. `run` never returns
-/// under normal operation - it reconnects on any control-channel failure
-/// and only exits if the task itself is dropped/aborted.
+/// Construct with [`RelayClient::new`] and drive with [`RelayClient::run`].
+/// Reconnects until the task is dropped or aborted.
 #[derive(Clone)]
 pub struct RelayClient {
     /// Base HTTP(S) URL of the relay, e.g. `https://relay.example.com`.
@@ -581,6 +593,7 @@ pub struct RelayClient {
     /// True only while a control session has passed authentication and has not dropped.
     /// Shared across clones so status reads the client the gateway published, not a copy.
     control_accepted: Arc<std::sync::atomic::AtomicBool>,
+    control_health: Arc<parking_lot::Mutex<RelayControlHealth>>,
     /// Supervisor lease request queue and the live session's lease capability.
     lease: LeaseCalls,
     /// Why the last control session ended or was refused (the relay's close reason, or the
@@ -591,19 +604,28 @@ pub struct RelayClient {
 /// Holds `control_accepted` for one live control session and clears it on every exit.
 pub(crate) struct ControlChannelAdmission {
     accepted: Arc<std::sync::atomic::AtomicBool>,
+    health: Arc<parking_lot::Mutex<RelayControlHealth>>,
 }
 
 impl ControlChannelAdmission {
-    fn admit(accepted: &Arc<std::sync::atomic::AtomicBool>) -> Self {
+    fn admit(
+        accepted: &Arc<std::sync::atomic::AtomicBool>,
+        health: &Arc<parking_lot::Mutex<RelayControlHealth>>,
+    ) -> Self {
+        health.lock().relay_connected_since = Some(control_timestamp_ms());
         accepted.store(true, std::sync::atomic::Ordering::Release);
         Self {
             accepted: Arc::clone(accepted),
+            health: Arc::clone(health),
         }
     }
 }
 
 impl Drop for ControlChannelAdmission {
     fn drop(&mut self) {
+        let mut health = self.health.lock();
+        health.relay_connected_since = None;
+        health.relay_last_disconnect_at = Some(control_timestamp_ms());
         self.accepted
             .store(false, std::sync::atomic::Ordering::Release);
     }
@@ -643,6 +665,7 @@ impl RelayClient {
             machine_token,
             gateway_addr: gateway_addr.into(),
             identity: None,
+            control_health: Arc::new(parking_lot::Mutex::new(RelayControlHealth::default())),
             register_rx: Arc::new(Mutex::new(rx)),
             attach_tx,
             attach_rx: Arc::new(Mutex::new(attach_rx)),
@@ -696,6 +719,7 @@ impl RelayClient {
             machine_token: String::new(),
             gateway_addr: gateway_addr.into(),
             identity: Some(identity),
+            control_health: Arc::new(parking_lot::Mutex::new(RelayControlHealth::default())),
             register_rx: Arc::new(Mutex::new(rx)),
             attach_tx,
             attach_rx: Arc::new(Mutex::new(attach_rx)),
@@ -801,13 +825,20 @@ impl RelayClient {
         self.last_close_reason.lock().clone()
     }
 
+    pub fn control_health(&self) -> RelayControlHealth {
+        self.control_health.lock().clone()
+    }
+
     fn record_close_reason(&self, reason: Option<String>) {
+        if let Some(reason) = &reason {
+            self.control_health.lock().relay_last_error = Some(reason.clone());
+        }
         *self.last_close_reason.lock() = reason;
     }
 
     #[cfg(test)]
     pub(crate) fn test_admit_control_channel(&self) -> ControlChannelAdmission {
-        ControlChannelAdmission::admit(&self.control_accepted)
+        ControlChannelAdmission::admit(&self.control_accepted, &self.control_health)
     }
 
     /// Follows the lease capability of the live control session: `None` while disconnected,
@@ -950,7 +981,13 @@ impl RelayClient {
     /// repeats. Intended to be spawned onto a dedicated task.
     pub async fn run(&self) {
         let mut backoff = INITIAL_BACKOFF;
+        let mut first_attempt = true;
         loop {
+            if !first_attempt {
+                let mut health = self.control_health.lock();
+                health.relay_reconnect_count = health.relay_reconnect_count.saturating_add(1);
+            }
+            first_attempt = false;
             let started = tokio::time::Instant::now();
             let result = self.run_control_session().await;
             backoff = self.backoff_after_session(started.elapsed(), backoff);
@@ -1055,7 +1092,7 @@ impl RelayClient {
         capabilities: &[String],
     ) -> anyhow::Result<()> {
         // Set only after authentication succeeds. Drop clears every exit, including a later reject.
-        let _admitted = ControlChannelAdmission::admit(&self.control_accepted);
+        let _admitted = ControlChannelAdmission::admit(&self.control_accepted, &self.control_health);
         let _lease_capability = LeaseCapabilityPublication::publish(
             &self.lease.capability,
             capabilities
@@ -1636,6 +1673,36 @@ const PROXY_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_health_survives_reconnection_and_is_shared_across_clones() {
+        let client = RelayClient::with_gateway("https://relay.example", "", LOCAL_GATEWAY_ADDR);
+        let clone = client.clone();
+        assert_eq!(client.control_health(), RelayControlHealth::default());
+        let admitted = client.test_admit_control_channel();
+        assert!(clone.control_health().relay_connected_since.is_some());
+        assert_eq!(clone.control_health().relay_last_disconnect_at, None);
+        client.record_close_reason(Some("connection reset".into()));
+        drop(admitted);
+        let disconnected = clone.control_health();
+        assert_eq!(disconnected.relay_connected_since, None);
+        assert!(disconnected.relay_last_disconnect_at.is_some());
+        assert_eq!(disconnected.relay_last_error.as_deref(), Some("connection reset"));
+        let _readmitted = clone.test_admit_control_channel();
+        clone.record_close_reason(None);
+        let health = client.control_health();
+        assert!(health.relay_connected_since.is_some());
+        assert_eq!(health.relay_last_disconnect_at, disconnected.relay_last_disconnect_at);
+        assert_eq!(health.relay_last_error, disconnected.relay_last_error);
+        assert_eq!(client.last_control_close_reason(), None, "pairing sees only the live refusal");
+        let legacy: RelayControlHealth = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(legacy, RelayControlHealth::default());
+        let json = serde_json::to_value(health).unwrap();
+        assert!(json["relayConnectedSince"].is_u64());
+        assert!(json["relayLastDisconnectAt"].is_u64());
+        assert_eq!(json["relayLastError"], "connection reset");
+        assert_eq!(json["relayReconnectCount"], 0);
+    }
 
     fn test_identity() -> MachineIdentity {
         use base64::Engine;

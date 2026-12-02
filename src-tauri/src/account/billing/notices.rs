@@ -628,11 +628,23 @@ pub fn spawn_billing_notice_sweeper(state: Arc<AccountState>) -> tokio::task::Jo
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(NOTICE_SWEEP_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_error: Option<String> = None;
         loop {
             ticker.tick().await;
             let now = crate::account::billing::routes::billing_now();
-            if let Err(error) = sweep_billing_notices(&state, now).await {
-                tracing::warn!(%error, "billing notice sweep failed");
+            match sweep_billing_notices(&state, now).await {
+                Ok(_) => last_error = None,
+                // A persistently broken store fails identically every tick: warn when the
+                // failure starts or changes, not every ten minutes for as long as it lasts.
+                Err(error) => {
+                    let error = error.to_string();
+                    if last_error.as_deref() == Some(error.as_str()) {
+                        tracing::debug!(%error, "billing notice sweep still failing");
+                    } else {
+                        tracing::warn!(%error, "billing notice sweep failed");
+                        last_error = Some(error);
+                    }
+                }
             }
         }
     })

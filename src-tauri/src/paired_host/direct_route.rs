@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 /// Retry backoff after a failed attempt or a lost connection.
-pub const RETRY_BASE: Duration = Duration::from_secs(5);
-pub const RETRY_MAX: Duration = Duration::from_secs(300);
+pub const RETRY_BASE: Duration = Duration::from_secs(30);
+pub const RETRY_MAX: Duration = Duration::from_secs(1800);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RouteState {
@@ -123,7 +123,7 @@ impl Default for DirectRoutes {
 
 pub static GLOBAL_DIRECT_ROUTES: LazyLock<DirectRoutes> = LazyLock::new(DirectRoutes::new);
 
-fn backoff(failures: u32) -> Duration {
+pub(crate) fn backoff(failures: u32) -> Duration {
     let shift = failures.saturating_sub(1).min(6);
     (RETRY_BASE * (1u32 << shift)).min(RETRY_MAX)
 }

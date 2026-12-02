@@ -492,14 +492,17 @@ struct RemoteSnapshotFileLock(std::fs::File);
 
 impl RemoteSnapshotFileLock {
     fn acquire(path: &std::path::Path) -> std::io::Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        let with_path = |error: std::io::Error| {
+            std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+        };
+        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(with_path)?;
         }
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(path)?;
+            .open(path).map_err(with_path)?;
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -512,7 +515,7 @@ impl RemoteSnapshotFileLock {
             // because snapshot cycles are short and contention is rare.
             let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
             if ret != 0 {
-                return Err(std::io::Error::last_os_error());
+                return Err(with_path(std::io::Error::last_os_error()));
             }
         }
         #[cfg(windows)]
@@ -547,7 +550,7 @@ impl RemoteSnapshotFileLock {
                 )
             };
             if ret == 0 {
-                return Err(std::io::Error::last_os_error());
+                return Err(with_path(std::io::Error::last_os_error()));
             }
         }
         Ok(Self(file))
@@ -4795,6 +4798,24 @@ fn keeper_describe_ok(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_snapshot_lock_creates_missing_parents_and_names_failed_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing/nested/remote.lock");
+        let lock = RemoteSnapshotFileLock::acquire(&path).unwrap();
+        assert!(path.is_file());
+        drop(lock);
+        let blocked = dir.path().join("file");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let path = blocked.join("remote.lock");
+        let error = match RemoteSnapshotFileLock::acquire(&path) {
+            Ok(_) => panic!("a file cannot be a parent directory"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains(&path.display().to_string()));
+    }
+
 
     #[tokio::test]
     async fn paired_metadata_retention_ends_on_real_close_and_never_retains_an_unbacked_id() {

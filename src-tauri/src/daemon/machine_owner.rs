@@ -9,13 +9,21 @@ use crate::{
 };
 use std::sync::Arc;
 
+/// The wire code stays exactly `MACHINE_SERVICE_UNAVAILABLE` (callers match it), but the
+/// reason the blocking worker never answered - a panic or a cancelled task - is logged here
+/// instead of being dropped, so the daemon log says why the machine service was unavailable.
+fn machine_service_join_failed(error: impl std::fmt::Display) -> String {
+    tracing::warn!(%error, "machine service worker did not complete");
+    "MACHINE_SERVICE_UNAVAILABLE".into()
+}
+
 impl DaemonSessionService {
     pub(crate) async fn machine_only_async(self: &Arc<Self>, id: &str) -> Result<bool, String> {
         let service = self.clone();
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || service.machine_only(&id))
             .await
-            .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".into())
+            .map_err(machine_service_join_failed)
     }
 
     pub(crate) async fn machine_detail_routed(
@@ -55,7 +63,7 @@ impl DaemonSessionService {
         let id = id.to_owned();
         crate::ipc::run_blocking(move || Ok(service.machine_detail(&id, epoch)))
             .await
-            .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_owned())?
+            .map_err(machine_service_join_failed)?
     }
 
     /// The workspace a live session belongs to, derived from its own path when nothing
@@ -268,7 +276,7 @@ impl DaemonSessionService {
             })())
         })
         .await
-        .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_owned())??;
+        .map_err(machine_service_join_failed)??;
         for session in &mut inventory.sessions {
             if self
                 .session_router

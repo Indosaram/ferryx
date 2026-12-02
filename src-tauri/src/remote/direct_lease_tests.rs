@@ -9,6 +9,18 @@ use crate::remote::direct_lease::{
 };
 use ed25519_dalek::SigningKey;
 
+#[test]
+fn lease_retry_backs_off_from_one_minute_to_thirty_minutes() {
+    use crate::remote::direct_lease::{renewal_retry_after, RENEWAL_RETRY_INTERVAL, RENEWAL_RETRY_MAX};
+    use std::time::Duration;
+    assert_eq!(renewal_retry_after(1), RENEWAL_RETRY_INTERVAL);
+    assert_eq!(renewal_retry_after(2), RENEWAL_RETRY_INTERVAL * 2);
+    assert_eq!(renewal_retry_after(5), RENEWAL_RETRY_INTERVAL * 16);
+    assert_eq!(renewal_retry_after(6), RENEWAL_RETRY_MAX);
+    assert_eq!(renewal_retry_after(u32::MAX), RENEWAL_RETRY_MAX);
+    assert_eq!(RENEWAL_RETRY_MAX, Duration::from_secs(1800));
+}
+
 fn test_account_key() -> SigningKey {
     SigningKey::from_bytes(&[42; 32])
 }
