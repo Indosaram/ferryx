@@ -292,7 +292,7 @@ if ($FerryxVersion -eq "latest") {
     if (-not $latestHasSums) {
         try {
             $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/Indosaram/ferryx/releases?per_page=30" -UseBasicParsing -ErrorAction Stop
-            $stable = $releases | Where-Object { -not $_.draft -and -not $_.prerelease -and $_.tag_name -match '^v[0-9][0-9.]* } | Select-Object -First 1
+            $stable = $releases | Where-Object { -not $_.draft -and -not $_.prerelease -and $_.tag_name -match '^v[0-9][0-9.]*$' } | Select-Object -First 1
             if ($stable) {
                 Write-Host ("--> GitHub's latest release has no SHA256SUMS; using the newest stable release " + $stable.tag_name)
                 $releaseBaseUrl = "https://github.com/Indosaram/ferryx/releases/download/" + $stable.tag_name
