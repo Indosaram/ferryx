@@ -208,11 +208,16 @@ fn ferryx_command_event<'a>(command: &'a str, agent: &str) -> Option<&'a str> {
     // Split on both separators: the desktop recognises entries it wrote for a remote host of the
     // other platform, and `Path` only knows this one's.
     let name = exe.rsplit(['/', '\\']).next()?;
-    // `ferryx-remote-helper` is the reporter the SSH integration installs on a remote host
-    // (`ssh/remote_hooks.rs`); it runs the same `agent-hook` code.
+    // `ferryx-daemon.exe` is the staged Windows daemon; `ferryx-remote-helper` is the reporter
+    // the SSH integration installs on a remote host (`ssh/remote_hooks.rs`); it runs the same
+    // `agent-hook` code.
     matches!(
         name,
-        "ferryx" | "ferryx.exe" | "ferryx-remote-helper" | "ferryx-remote-helper.exe"
+        "ferryx"
+            | "ferryx.exe"
+            | "ferryx-daemon.exe"
+            | "ferryx-remote-helper"
+            | "ferryx-remote-helper.exe"
     )
     .then_some(event)
 }
@@ -1074,10 +1079,32 @@ mod tests {
             assert_eq!(ferryx_command_event(&command, "claude"), Some("Stop"), "{command}");
             assert_eq!(ferryx_command_event(&command, "codex"), None);
         }
-        #[cfg(windows)]
         assert_eq!(ferryx_command_event("\"C:\\x\\ferryx.exe\" agent-hook codex Stop", "codex"), Some("Stop"));
+        assert_eq!(
+            ferryx_command_event("\"C:\\x\\ferryx-daemon.exe\" agent-hook codex Stop", "codex"),
+            Some("Stop")
+        );
         assert_eq!(ferryx_command_event("'/bin/ferryx' agent-hook claude Stop; rm -rf /", "claude"), None);
         assert_eq!(ferryx_command_event("ferryx agent-hook claude Stop", "claude"), None);
+
+        let mut root = serde_json::json!({
+            "hooks": {
+                "Stop": [
+                    {"hooks": [{"type": "command", "command": "\"C:\\rt\\old\\ferryx.exe\" agent-hook codex Stop"}]}
+                ]
+            }
+        });
+        let reporter = Reporter {
+            exe: r"C:\rt\new\ferryx-daemon.exe".to_string(),
+            windows: true,
+        };
+        merge_hooks(&mut root, "codex", &["Stop"], &reporter).unwrap();
+        let groups = root["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            ferryx_group_command(&groups[0], "codex"),
+            Some(r#""C:\rt\new\ferryx-daemon.exe" agent-hook codex Stop"#)
+        );
     }
 
     /// Grok's file lives in a subdirectory of the directory that gates the install, so the install

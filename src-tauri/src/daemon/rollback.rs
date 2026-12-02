@@ -462,7 +462,7 @@ pub struct RollbackPlan {
 }
 
 /// The staged daemon executable inside a generation directory: a helper bundle on macOS, a bare file
-/// elsewhere.
+/// elsewhere (checking both the current Windows daemon name and legacy `ferryx.exe`).
 fn staged_executable(generation_dir: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -474,8 +474,19 @@ fn staged_executable(generation_dir: &Path) -> Option<PathBuf> {
             return Some(bundle);
         }
     }
-    let bare = generation_dir.join(if cfg!(windows) { "ferryx.exe" } else { "ferryx" });
-    bare.is_file().then_some(bare)
+    let bare = generation_dir.join(crate::daemon::runtime_stage::DAEMON_FILE_NAME);
+    if bare.is_file() {
+        return Some(bare);
+    }
+    #[cfg(windows)]
+    {
+        let legacy = generation_dir
+            .join(crate::daemon::runtime_stage::LEGACY_WINDOWS_DAEMON_FILE_NAME);
+        if legacy.is_file() {
+            return Some(legacy);
+        }
+    }
+    None
 }
 
 /// Resolves the target generation and the plists a rollback touches, without writing anything.
@@ -812,7 +823,7 @@ mod tests {
     fn stage_generation(root: &Path, key: &str) -> PathBuf {
         let dir = root.join(key);
         std::fs::create_dir_all(&dir).unwrap();
-        let executable = if cfg!(windows) { dir.join("ferryx.exe") } else { dir.join("ferryx") };
+        let executable = dir.join(crate::daemon::runtime_stage::DAEMON_FILE_NAME);
         std::fs::write(&executable, b"#!/bin/sh\n").unwrap();
         executable
     }
@@ -1004,5 +1015,32 @@ mod tests {
         assert!(compare_versions("2026.1116.1", "2026.1117.0").is_lt());
         assert!(compare_versions("2026.1116.10", "2026.1116.9").is_gt());
         assert!(compare_versions("2026.1116.1", "2026.1116.1").is_eq());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plan_rollback_finds_legacy_ferryx_exe_and_new_ferryx_daemon_exe_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("daemon-runtime");
+        let agents = dir.path().join("LaunchAgents");
+        let logs = dir.path().join("Logs");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+
+        let legacy_dir = root.join("2026.1013.2-aaaaaaaa");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_exe = legacy_dir.join(crate::daemon::runtime_stage::LEGACY_WINDOWS_DAEMON_FILE_NAME);
+        std::fs::write(&legacy_exe, b"legacy").unwrap();
+        let current_exe = stage_generation(&root, "2026.1201.1-bbbbbbbb");
+
+        let paths = RollbackPaths {
+            agents_dir: agents,
+            log_dir: logs,
+            runtime_root: root,
+        };
+        let legacy_plan = plan_rollback("2026.1013.2", &paths).expect("legacy generation is found");
+        assert_eq!(legacy_plan.target_executable, legacy_exe);
+        let current_plan = plan_rollback("2026.1201.1", &paths).expect("new generation is found");
+        assert_eq!(current_plan.target_executable, current_exe);
     }
 }

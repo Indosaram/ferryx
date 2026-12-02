@@ -660,7 +660,7 @@ builds with the same version still get different keys. A generation directory is
 | --- | --- | --- | --- |
 | macOS | `~/Library/Application Support/Ferryx/daemon-runtime` | `<key>/Ferryx Daemon.app` | launchd `com.ferryx.daemon.<key>` (`~/Library/LaunchAgents/<label>.plist`) |
 | Linux | `$XDG_DATA_HOME/ferryx/daemon-runtime` (`~/.local/share`) | `<key>/ferryx` | systemd --user `ferryx-daemon-<key>.service` |
-| Windows | `%LOCALAPPDATA%\Ferryx\daemon-runtime` | `<key>\ferryx.exe` | scheduled task `Ferryx\Daemon-<key>` |
+| Windows | `%LOCALAPPDATA%\Ferryx\daemon-runtime` | `<key>\ferryx-daemon.exe` | scheduled task `Ferryx\Daemon-<key>` |
 
 With `FERRYX_DATA_DIR` set (isolated QA) the root is `$FERRYX_DATA_DIR/daemon-runtime`. Only the
 newest generation autostarts at login; older jobs lose their login trigger without being
