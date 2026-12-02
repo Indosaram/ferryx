@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Provision an Arch/Omarchy Linux box as a Ferryx build host (idempotent).
+# Provision a Linux box as a Ferryx build host (idempotent): Arch/Omarchy via pacman and
+# Ubuntu/Debian via apt are both supported.
 #
 # Run it on the target host, not on the Mac:
 #   ssh omarchy2 'bash -s' < scripts/provision-linux-build-host.sh
@@ -45,21 +46,25 @@ if [ "$(id -u)" -ne 0 ]; then
   fi
 fi
 
-# This provisioner is Arch/Omarchy-only: it assumes pacman, the pacman package names below,
-# and rolling-release maintenance. The target's distro was never measured (the box has been
-# offline since it was created), so refuse other distros up front instead of failing halfway
-# through a package step with a confusing error.
-if ! command -v pacman >/dev/null 2>&1; then
-  log "pacman not found: this provisioner supports Arch/Omarchy only"
+# Two package managers are supported: pacman (Arch/Omarchy) and apt (Ubuntu/Debian). Everything
+# after the package step is distro-independent, so the difference is confined to the first
+# section. Refuse anything else up front rather than failing halfway with a confusing error.
+if command -v pacman >/dev/null 2>&1; then
+  PKG_MANAGER=pacman
+elif command -v apt-get >/dev/null 2>&1; then
+  PKG_MANAGER=apt
+else
+  log "neither pacman nor apt-get found: this provisioner supports Arch/Omarchy and Ubuntu"
   log "uname: $(uname -sm)"
   if [ -r /etc/os-release ]; then
     log "os-release: $(. /etc/os-release && printf '%s %s' "${NAME:-?}" "${VERSION_ID:-}")"
   fi
   exit 2
 fi
+log "package manager: $PKG_MANAGER"
 
-# 1. Native dependencies. These mirror the Linux list in .github/workflows/build-test.yml,
-#    mapped to Arch package names.
+# 1. Native dependencies. These mirror the Linux list in .github/workflows/build-test.yml, in
+#    each distro's package names.
 PACMAN_PKGS=(
   base-devel curl wget file git rsync unzip xz jq patchelf pkgconf cmake
   clang llvm
@@ -70,15 +75,68 @@ PACMAN_PKGS=(
   mold
 )
 log "installing native dependencies"
-# A partial upgrade (`pacman -Sy <pkgs>`) breaks Arch's rolling-release dependency
-# invariants - pipewire/systemd version pins reject it. Do the full upgrade the distro
-# expects, then add what is missing. SKIP_SYSTEM_UPGRADE=1 skips the upgrade for a host
-# that is already current.
-if [ "${SKIP_SYSTEM_UPGRADE:-0}" != "1" ]; then
-  log "upgrading the system (pacman -Syu)"
-  $SUDO pacman -Syu --needed --noconfirm
+# APT_PKGS mirrors the Linux list in .github/workflows/build-test.yml, plus the tools a build
+# host needs that the CI image happens to ship already (git, rsync, jq, cmake, pkg-config,
+# xz/unzip). libwebkit2gtk-4.1-dev pulls in the gtk3 headers, exactly as it does in CI.
+APT_PKGS=(
+  build-essential pkg-config curl wget file git rsync unzip xz-utils jq patchelf cmake
+  clang libclang-dev
+  libwebkit2gtk-4.1-dev libxdo-dev libssl-dev
+  libayatana-appindicator3-dev librsvg2-dev
+  libasound2-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev
+  libva-dev libdrm-dev libgbm-dev libegl-dev libgl-dev
+  libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev libxcb-xfixes0-dev
+  libx11-dev libxext-dev libxrandr-dev libxfixes-dev libxtst-dev libxi-dev
+  libevdev-dev libudev-dev
+)
+if [ "$PKG_MANAGER" = apt ]; then
+  # A fresh Ubuntu VM runs apt from cloud-init at boot; installing while it holds the dpkg
+  # lock fails with "Could not get lock". Wait for cloud-init and any running apt to finish.
+  # pgrep rather than fuser: psmisc is not guaranteed to be installed.
+  command -v cloud-init >/dev/null 2>&1 && $SUDO cloud-init status --wait >/dev/null 2>&1 || true
+  waited=0
+  # -f matches the whole command line; -x would demand an exact full-line match and never fire.
+  while pgrep -f "^(/usr/bin/)?(apt|apt-get|dpkg|unattended-upgr)" >/dev/null 2>&1; do
+    [ "$waited" -ge 300 ] && { log "apt still busy after 300s"; break; }
+    sleep 5; waited=$((waited + 5))
+  done
+  $SUDO apt-get update -qq
+  $SUDO apt-get install -y -qq --no-install-recommends "${APT_PKGS[@]}"
+
+  # The libspa crate binds spa_video_info_raw, which grew a `flags` field and changed
+  # `modifier` to u64 in pipewire 1.x. Ubuntu 22.04 ships 0.3.48, so the build fails with
+  # E0560/E0609/E0308 unless the 1.x headers are present. CI pins ubuntu-24.04 for the same
+  # reason; this makes jammy reach an equivalent header version.
+  if [ "${SKIP_PIPEWIRE_UPGRADE:-0}" != "1" ]; then
+    spa_major=$(pkg-config --modversion libspa-0.2 2>/dev/null | cut -d. -f1)
+    if [ -n "$spa_major" ] && [ "$spa_major" -lt 1 ]; then
+      log "libspa is $(pkg-config --modversion libspa-0.2); installing pipewire 1.x headers"
+      $SUDO add-apt-repository -y ppa:pipewire-debian/pipewire-upstream >/dev/null
+      $SUDO apt-get update -qq
+      $SUDO apt-get install -y -qq --no-install-recommends libspa-0.2-dev libpipewire-0.3-dev
+    fi
+  fi
+else
+  # A partial upgrade (`pacman -Sy <pkgs>`) breaks Arch's rolling-release dependency
+  # invariants - pipewire/systemd version pins reject it. Do the full upgrade the distro
+  # expects, then add what is missing. SKIP_SYSTEM_UPGRADE=1 skips the upgrade for a host
+  # that is already current.
+  if [ "${SKIP_SYSTEM_UPGRADE:-0}" != "1" ]; then
+    log "upgrading the system (pacman -Syu)"
+    $SUDO pacman -Syu --needed --noconfirm
+  fi
+  $SUDO pacman -S --needed --noconfirm "${PACMAN_PKGS[@]}"
 fi
-$SUDO pacman -S --needed --noconfirm "${PACMAN_PKGS[@]}"
+
+# bindgen writes its output into the cargo target dir and cargo does not treat a header
+# version change as an input, so a host whose libspa headers were upgraded keeps compiling
+# against stale bindings until those artifacts are dropped. This bit us once on jammy:
+# the headers had `flags`, the cached bindings did not.
+if [ -d "${CARGO_TARGET_DIR:-$HOME/code/ferryx-wt/.target}" ]; then
+  log "dropping cached libspa bindings (headers may have changed)"
+  rm -rf "${CARGO_TARGET_DIR:-$HOME/code/ferryx-wt/.target}"/debug/build/libspa-sys-* \
+         "${CARGO_TARGET_DIR:-$HOME/code/ferryx-wt/.target}"/debug/.fingerprint/libspa-sys-* 2>/dev/null || true
+fi
 
 # 2. Rust toolchain (rustup, matching the revision other Ferryx hosts build with).
 if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
@@ -157,6 +215,11 @@ fi
 
 # 7. A detached-job runner. Long cargo jobs die with the SSH session, so every build/test
 #    goes through systemd-run and terminates with a TPI-DONE sentinel line.
+#    A headless cloud VM has no login session, so its user systemd manager is not running and
+#    `systemd-run --user` would fail with "Failed to connect to bus". Lingering keeps that
+#    manager alive across logins; the runtime dir is set explicitly for the same reason.
+$SUDO loginctl enable-linger "$(id -un)" 2>/dev/null || log "loginctl enable-linger failed; fx-run may not work"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 mkdir -p "$HOME/bin" "$WORKTREE_ROOT/.evidence"
 {
 printf '#!/usr/bin/env bash\n'
