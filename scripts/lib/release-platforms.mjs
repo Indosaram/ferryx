@@ -704,8 +704,28 @@ export NO_STRIP=true
 rm -rf "$CARGO_TARGET_DIR/release/bundle"
 cd "$source_dir"
 ${tauriBuild}
-cargo build --manifest-path "$source_dir/src-tauri/Cargo.toml" --release --no-default-features --features remote-desktop --bin ferryx-cli
-cp "$CARGO_TARGET_DIR/release/ferryx-cli" "$out_dir/ferryx-cli-linux-amd64" || cp "$source_dir/src-tauri/target/release/ferryx-cli" "$out_dir/ferryx-cli-linux-amd64"
+# The desktop artifacts above stay native. The distributable headless CLI is cross-compiled
+# against glibc 2.28 with zig so it starts on the oldest supported servers: Ubuntu 24.04 ships
+# glibc 2.39, and a native build there died on SLES 15 / RHEL 8-9 / Debian 12 / Ubuntu 22.04
+# with "version 'GLIBC_2.39' not found". FFmpeg is built by the same compiler, in its own
+# cache prefix so the native payload above is never reused.
+(
+cli_zig_cc="zig cc -target x86_64-linux-gnu.2.28"
+cli_ffmpeg_prefix="$ffmpeg_cache/lgpl-$ffmpeg_key-noopenh264-zig-$(zig version)-glibc2.28-x86_64"
+if [ ! -s "$cli_ffmpeg_prefix/build-receipt.txt" ]; then
+  rm -rf "$cli_ffmpeg_prefix" "$cli_ffmpeg_prefix.build"
+  FERRYX_FFMPEG_CC="$cli_zig_cc" FERRYX_FFMPEG_OPENH264=0 \\
+    bash "$source_dir/scripts/build-ffmpeg-lgpl.sh" "$cli_ffmpeg_prefix" "$cli_ffmpeg_prefix.build"
+  rm -rf "$cli_ffmpeg_prefix.build"
+fi
+export FFMPEG_DIR="$cli_ffmpeg_prefix"
+export LD_LIBRARY_PATH="$cli_ffmpeg_prefix/lib\${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+bun "$source_dir/scripts/stage-ffmpeg.mjs" --target x86_64-unknown-linux-gnu --prefix "$cli_ffmpeg_prefix" --prune
+bun "$source_dir/scripts/stage-ffmpeg.mjs" --target x86_64-unknown-linux-gnu --check
+export PKG_CONFIG_ALLOW_CROSS=1
+cargo zigbuild --target x86_64-unknown-linux-gnu.2.28 --manifest-path "$source_dir/src-tauri/Cargo.toml" --release --no-default-features --features remote-desktop --bin ferryx-cli
+cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ferryx-cli" "$out_dir/ferryx-cli-linux-amd64"
+)
 test -s "$out_dir/ferryx-cli-linux-amd64"
 # ferryx-cli-linux-amd64 carries remote-desktop hosting by default (FFmpeg + PipeWire) but must
 # never pull in the GUI stack (GTK, WebKitGTK, JavaScriptCore, GDK).
@@ -715,8 +735,9 @@ if [ -n "$cli_extra_needed" ]; then
   echo "ferryx-cli-linux-amd64 must link only the C runtime and remote-desktop stack; it also needs: $cli_extra_needed" >&2
   exit 1
 fi
-# Bundle ferryx-cli with its FFmpeg + PipeWire shared libraries so install.sh works on clean
-# headless servers (rpath $ORIGIN/ffmpeg).
+# Bundle FFmpeg (rpath $ORIGIN/ffmpeg) plus the host's libpipewire-0.3.so.0. Both are NEEDED
+# by the CLI: a headless server without PipeWire installed could not even start the binary
+# (ld.so fails before main), so the copy ships as before and the glibc gate below covers it.
 cli_bundle_dir="$workspace/cli-bundle"
 rm -rf "$cli_bundle_dir"
 mkdir -p "$cli_bundle_dir/ffmpeg"
@@ -724,11 +745,41 @@ cp "$out_dir/ferryx-cli-linux-amd64" "$cli_bundle_dir/ferryx-cli"
 if [ -d "$source_dir/${FFMPEG_PAYLOAD_REL}/x86_64-unknown-linux-gnu/runtime" ]; then
   cp -a "$source_dir/${FFMPEG_PAYLOAD_REL}/x86_64-unknown-linux-gnu/runtime/." "$cli_bundle_dir/ffmpeg/"
 fi
+cp -a "$source_dir/${FFMPEG_PAYLOAD_REL}/x86_64-unknown-linux-gnu/legal" "$cli_bundle_dir/ffmpeg-legal"
 pw_lib="$(ldd "$out_dir/ferryx-cli-linux-amd64" 2>/dev/null | awk '/libpipewire-0\\.3\\.so\\.0/ && $3 ~ /^\\// { print $3; exit }' || true)"
-if [ -n "$pw_lib" ] && [ -r "$pw_lib" ]; then
+if printf '%s\\n' "$cli_needed" | grep -qx 'libpipewire-0\\.3\\.so\\.0'; then
+  if [ -z "$pw_lib" ] || [ ! -r "$pw_lib" ]; then
+    echo "ferryx-cli-linux-amd64 links libpipewire-0.3.so.0 but ldd resolved no readable path for it" >&2
+    exit 1
+  fi
   cp -L "$pw_lib" "$cli_bundle_dir/ffmpeg/libpipewire-0.3.so.0"
+  test -s "$cli_bundle_dir/ffmpeg/libpipewire-0.3.so.0"
 fi
-tar -C "$cli_bundle_dir" -czf "$out_dir/ferryx-cli-linux-amd64.tar.gz" ferryx-cli ffmpeg
+# BEGIN CLI GLIBC GATE: inspect undefined dynamic symbols, fail closed on inspection errors.
+# FERRYX_CLI_GLIBC_FLOOR lowers or raises the accepted floor (default 2.28); the CLI and FFmpeg
+# are compiled for 2.28, so a lower value is the only way to tighten this into a real check.
+cli_glibc_floor="\${FERRYX_CLI_GLIBC_FLOOR:-2.28}"
+check_cli_glibc() {
+  local elf="$1" symbols max_glibc
+  symbols="$(objdump -T "$elf")" || return 1
+  max_glibc="$(printf '%s\\n' "$symbols" | awk '/\\*UND\\*/ { print }' | { grep -oE 'GLIBC_[0-9]+(\\.[0-9]+)+' || test "$?" -eq 1; } | sort -V | tail -1)"
+  if [ -n "$max_glibc" ] && [ "$(printf '%s\\n' "GLIBC_$cli_glibc_floor" "$max_glibc" | sort -V | tail -1)" != "GLIBC_$cli_glibc_floor" ]; then
+    echo "$elf requires $max_glibc; maximum permitted is GLIBC_$cli_glibc_floor" >&2
+    return 1
+  fi
+  if printf '%s\\n' "$symbols" | awk '/\\*UND\\*/ { print }' | grep -q 'GLIBC_PRIVATE'; then
+    echo "$elf requires private glibc symbols" >&2
+    return 1
+  fi
+}
+check_cli_glibc "$out_dir/ferryx-cli-linux-amd64"
+cli_libraries=()
+while IFS= read -r -d '' lib; do cli_libraries+=("$lib"); done < <(find "$cli_bundle_dir" -type f -name '*.so*' -print0)
+test "${"${#cli_libraries[@]}"}" -gt 0
+for lib in "${"${cli_libraries[@]}"}"; do check_cli_glibc "$lib"; done
+printf 'GLIBC_FLOOR=%s\\n' "$cli_glibc_floor" > "$cli_bundle_dir/build-receipt.txt"
+# END CLI GLIBC GATE
+tar -C "$cli_bundle_dir" -czf "$out_dir/ferryx-cli-linux-amd64.tar.gz" ferryx-cli ffmpeg ffmpeg-legal build-receipt.txt
 test -s "$out_dir/ferryx-cli-linux-amd64.tar.gz"
 # The remote-desktop client is a separate headless binary (crates/ferryx-rd/ferryx-rd-app,
 # required-features "cli"). Without it every remote host answered "no RD client on PATH" and the

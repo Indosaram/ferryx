@@ -43,6 +43,7 @@ Ferryx maintains compatibility with earlier runtime and branch conventions. The 
 ### Host Environment
 
 * **Architecture:** Linux `x86_64` is the only architecture with prebuilt binaries (`.github/workflows/build-test.yml:53-66`, `scripts/lib/release-platforms.mjs:576-624`). Linux `aarch64` has no prebuilt `ferryx-cli`: the one-line installer exits with code 2 and points to [the source build](../CONTRIBUTING.md#build-prerequisites) (`src-tauri/native_terminal/build_ghostty.rs:129-132,315-319`).
+* **glibc floor:** the prebuilt `ferryx-cli` bundle requires glibc 2.28 or newer (symbols above `GLIBC_2.28` are rejected at release time by the build's `check_cli_glibc` gate in `scripts/lib/release-platforms.mjs`). That covers RHEL/Alma/Rocky 8 and newer, Debian 10 and newer, Ubuntu 20.04 and newer, and SLES 15 SP3 and newer (glibc 2.31). Older distributions must build from source (Option C). Check a host with `ldd --version | head -1`.
 * **Init System:** `systemd` is recommended as an external process manager, not a runtime daemon prerequisite.
 * **Operating Account:** A standard, non-root user account is recommended. The daemon verifies that the runtime directory is owned by the process real UID (`src-tauri/src/daemon/server.rs:434-439`), without explicitly blocking `root`. Running as `root` carries operational risks, including root-owned cache and worktree files conflicting with unprivileged workflows.
 * **Core Utilities:** `hostname` is resolved via `PATH` lookup with fallback to `"Ferryx machine"` (`src-tauri/src/remote/auth.rs:86-94`). Git is used for worktree operations (`src-tauri/src/worktree/manager.rs:1-5`). Shell tools like `curl`, `ss`, `lsof`, and `ip` are suggested diagnostic aids.
@@ -126,6 +127,21 @@ the SHA256 checksum listed in the release's `SHA256SUMS`, and installs to `~/.lo
 binary exists; use Option C. Pass `--no-up` to install without running `ferryx-cli up`. Override the target
 directory with `FERRYX_INSTALL_DIR`, or the download origin with `FERRYX_ORIGIN`.
 The same script is served from `https://ferryx.dev/install.sh`.
+
+The Linux artifact is a tarball (`ferryx-cli-linux-amd64.tar.gz`) whose payload installs beside
+the binary into `<install dir>/ffmpeg`:
+
+* `ferryx-cli`: the headless daemon plus remote-desktop host, cross-compiled with
+  `cargo zigbuild --target x86_64-unknown-linux-gnu.2.28`, so it loads against glibc 2.28 on
+  every distribution listed under [Host Environment](#host-environment).
+* `ffmpeg/`: the LGPL FFmpeg 9 shared libraries, built by the same zig C toolchain, plus
+  `libpipewire-0.3.so.0`. Both are hard `NEEDED` entries of `ferryx-cli`, so the bundle carries
+  them: a server with no `pipewire` package installed still starts the binary instead of failing
+  in `ld.so` with `libpipewire-0.3.so.0: cannot open shared object file`. The copy is taken from
+  the build host, so it is inspected by the same gate; a host whose `libpipewire` needs a symbol
+  newer than `GLIBC_2.28` fails the release build instead of shipping a bundle that cannot start.
+* `ffmpeg-legal/`, `build-receipt.txt`: licence texts, the FFmpeg configuration and
+  `GLIBC_FLOOR=2.28`, the floor the artifact was verified against.
 
 ### Option C: Build from Source
 
@@ -816,3 +832,34 @@ HTTP 429); waiting for it to expire does not revive an expired PIN.
 
 **Resolution:**
 Monitor both stdout and stderr in your script. Capture stderr to identify initialization errors if the ready token does not arrive. A 10-second wait is an operator timeout choice, not an implementation guarantee.
+
+### Problem 6: `version `GLIBC_2.xx' not found` or `libpipewire-0.3.so.0: cannot open shared object file`
+
+**Symptom:** The freshly installed `ferryx-cli` exits immediately, before printing anything, with
+`error while loading shared libraries: libfoo.so: version `GLIBC_2.39' not found` or
+`libpipewire-0.3.so.0: cannot open shared object file: No such file or directory`.
+
+**Cause:** The dynamic loader resolves the executable's `NEEDED` entries before `main` runs. A build
+made natively on a newer distribution pins the release host's libc (Ubuntu 24.04's glibc 2.39,
+which is why 2026.11 artifacts failed on RHEL 8/9, Debian 12 and Ubuntu 22.04), and
+`libpipewire-0.3.so.0` is not installed on a minimal headless server. Both are build-time
+problems, so releases are gated: `ferryx-cli` and every bundled `.so` are cross-compiled for
+glibc 2.28 and the build fails loudly if any undefined symbol above that floor (`GLIBC_2.29` and
+newer, or `GLIBC_PRIVATE`) or a missing PipeWire copy would ship.
+
+**Resolution:**
+1. Confirm the artifact is the bundle, not an older standalone binary:
+   ```bash
+   tar -tzf ferryx-cli-linux-amd64.tar.gz | head
+   ```
+   It must contain `ffmpeg/libpipewire-0.3.so.0` and `build-receipt.txt` with `GLIBC_FLOOR=2.28`.
+2. Reinstall with the one-line installer, which stages `<install dir>/ffmpeg` beside the binary.
+3. Verify the floor the artifact was built against:
+   ```bash
+   objdump -T "$(command -v ferryx-cli)" | grep '\*UND\*' | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1
+   ```
+   A result above your host's `ldd --version` is a release bug, not a host problem; report it
+   rather than installing a newer glibc.
+4. `ferryx-cli` needs `libpipewire-0.3.so.0` at load time even when audio capture is unused. The
+   bundled copy removes that requirement; installing `pipewire-libs` (or the distribution's
+   equivalent) is only necessary when running a binary without the bundle.

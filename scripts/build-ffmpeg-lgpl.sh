@@ -19,6 +19,12 @@
 #                           hard load-time dependency, and Cisco's patent licence only covers the
 #                           binary Cisco itself distributes. stage-ffmpeg.mjs refuses any
 #                           receipt with --enable-libopenh264.
+#   FERRYX_FFMPEG_CC        Linux only: C compiler command for configure (--cc). Set to
+#                           "zig cc -target x86_64-linux-gnu.2.28" to build libraries that load on
+#                           glibc 2.28 hosts; configure ignores the CC environment variable, so it
+#                           has to travel through this flag. The linker defaults to the same
+#                           command. Nothing else in the build (headers, pkg-config, dlopen'd VAAPI
+#                           and NVENC) changes.
 set -euo pipefail
 
 if [[ $# != 2 || $1 != /* || $2 != /* ]]; then
@@ -65,6 +71,11 @@ case "$(uname -s)" in
     make -C "nv-codec-headers-${nv_headers}" PREFIX="$work/codec-headers" install
     export PKG_CONFIG_PATH="$work/codec-headers/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
     flags+=(--enable-vaapi --enable-ffnvcodec --enable-nvenc)
+    # zig's glibc stubs emit versioned symbols for the requested floor, which is the only way
+    # to ship libraries that load on a host older than the release host's libc.
+    if [[ -n ${FERRYX_FFMPEG_CC:-} ]]; then
+      flags+=("--cc=$FERRYX_FFMPEG_CC")
+    fi
     case "${FERRYX_FFMPEG_OPENH264:-1}" in
       1) flags+=(--enable-libopenh264) ;;
       0) ;;
