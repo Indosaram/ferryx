@@ -84,7 +84,15 @@ pub struct SessionSettings {
 #[serde(rename_all = "camelCase")]
 pub struct CreateSessionBody {
     pub provider: String,
+    /// The directory the agent runs in. A caller that names `terminal_session_id` instead leaves
+    /// it empty, and the gateway fills it from that terminal session on this host.
+    #[serde(default)]
     pub cwd: String,
+    /// The host terminal session this chat sits beside. A remote client knows the session id but
+    /// not the host's filesystem, so the gateway resolves the cwd from it and the binding is kept
+    /// on the session row, where the client finds the same chat again.
+    #[serde(default)]
+    pub terminal_session_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -501,6 +509,9 @@ pub struct SessionSummary {
     /// session row keeps its five-field shape while it is idle.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_turn_id: Option<String>,
+    /// The terminal session this chat was opened beside, when it was opened that way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_session_id: Option<String>,
 }
 
 /// Typed structured-chat failures the routes map to HTTP statuses.

@@ -2027,6 +2027,7 @@ export const RemoteHostConnection: React.FC<{
     if (activeTunnelConnection && accountHostBaseUrl) {
       const unregister = registerRelayE2E(accountHostBaseUrl, {
         fetchLike: (pathAndQuery, init) => activeTunnelConnection.transport.fetchLike(pathAndQuery, init),
+        fetchHeld: (pathAndQuery, init) => activeTunnelConnection.fetchHeld(pathAndQuery, init),
         openWebSocket: (pathAndQuery) => activeTunnelConnection.openWebSocket(pathAndQuery),
       });
       setRelayE2EBase(accountHostBaseUrl);
@@ -5813,8 +5814,18 @@ export const RemoteHostConnection: React.FC<{
   const normalizedChatProvider = (chatAgentType ?? "").trim().toLowerCase();
   const supportsRemoteStructured = REMOTE_STRUCTURED_PROVIDERS.has(normalizedChatProvider);
 
+  // A structured chat belongs to the terminal it was opened beside. Another terminal, or the
+  // same one under a different agent, starts back on the PTY chat instead of showing this one.
+  const structuredChatOwner = effectiveSessionId ? `${effectiveSessionId}\u0000${normalizedChatProvider}` : null;
+  useEffect(() => {
+    setChatStructuredMode(false);
+    setChatStructuredSessionId(null);
+    setChatStructuredError(null);
+  }, [structuredChatOwner]);
+
   const openRemoteStructuredChat = useCallback(async () => {
-    if (!supportsRemoteStructured || chatStructuredOpening || !token) return;
+    const terminalSessionId = effectiveSessionId;
+    if (!supportsRemoteStructured || chatStructuredOpening || !token || !terminalSessionId) return;
     setChatStructuredOpening(true);
     setChatStructuredError(null);
     try {
@@ -5822,8 +5833,13 @@ export const RemoteHostConnection: React.FC<{
       const signal = new AbortController().signal;
       const listed = await transport({ op: "listSessions", body: {} }, signal);
       if (listed.ok) {
+        // Only the chat opened beside THIS terminal, for this agent: any other running session
+        // of the same provider belongs to another pane, possibly in another repository.
         const active = listed.data.find(
-          (row) => row.provider === normalizedChatProvider && row.state === "running",
+          (row) =>
+            row.provider === normalizedChatProvider &&
+            row.terminalSessionId === terminalSessionId &&
+            row.state === "running",
         );
         if (active) {
           setChatStructuredSessionId(active.sessionId);
@@ -5831,11 +5847,11 @@ export const RemoteHostConnection: React.FC<{
           return;
         }
       }
-      const cwd = model.context.worktreeLabel ?? model.context.workspaceId ?? ".";
+      // The phone knows the terminal, not the host's filesystem: the host resolves the cwd.
       const created = await transport(
         {
           op: "createSession",
-          body: { provider: normalizedChatProvider, cwd },
+          body: { provider: normalizedChatProvider, terminalSessionId },
         },
         signal,
       );
@@ -5854,8 +5870,7 @@ export const RemoteHostConnection: React.FC<{
     }
   }, [
     chatStructuredOpening,
-    model.context.workspaceId,
-    model.context.worktreeLabel,
+    effectiveSessionId,
     normalizedChatProvider,
     supportsRemoteStructured,
     token,

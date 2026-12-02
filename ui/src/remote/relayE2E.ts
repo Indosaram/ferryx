@@ -50,6 +50,12 @@ export function clientBuild(): string {
 export interface RelayE2ETransport {
   fetchLike(pathAndQuery: string, init?: FetchLikeInit): Promise<TunnelResponse>;
   openWebSocket(pathAndQuery: string, headers?: Record<string, string>): Promise<TunnelWebSocket>;
+  /**
+   * A request the host may hold open (a long-poll). The shared HTTP stream serves one request at
+   * a time, so a held request there would stall every request behind it; this one rides its own
+   * encrypted session instead. Absent means the transport has only the shared stream.
+   */
+  fetchHeld?(pathAndQuery: string, init?: FetchLikeInit): Promise<TunnelResponse>;
 }
 
 const registry = new Map<string, RelayE2ETransport>();
@@ -147,20 +153,51 @@ async function throwIfE2ERequired(response: Response): Promise<void> {
  * `/host/` URLs. A relay refusing plaintext (426 E2E_REQUIRED) rejects with RelayRepairRequiredError.
  */
 export async function remoteFetch(baseUrl: string, path: string, init: RequestInit = {}): Promise<Response> {
+  return remoteFetchOn(baseUrl, path, init, false);
+}
+
+/**
+ * remoteFetch for a request the host holds open until it has news (a long-poll). Inside an
+ * encrypted tunnel it rides a session of its own, so it never queues the requests behind it, and
+ * it gets `timeoutMs` instead of the shared stream's default deadline. Plain fetch runs each
+ * request on its own connection already, so it only needs the longer deadline.
+ */
+export async function remoteFetchHeld(
+  baseUrl: string,
+  path: string,
+  init: RequestInit = {},
+  timeoutMs: number,
+): Promise<Response> {
+  return remoteFetchOn(baseUrl, path, init, true, timeoutMs);
+}
+
+async function remoteFetchOn(
+  baseUrl: string,
+  path: string,
+  init: RequestInit,
+  held: boolean,
+  timeoutMs?: number,
+): Promise<Response> {
   const e2e = relayE2EFor(baseUrl);
   if (e2e) {
     init.signal?.throwIfAborted();
-    const raw = await e2e.fetchLike(path, {
+    const request: FetchLikeInit = {
       method: init.method,
       headers: headerRecord(init.headers),
       body: await bodyBytes(init.body),
       signal: init.signal ?? undefined,
-    });
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    };
+    const raw = held && e2e.fetchHeld ? await e2e.fetchHeld(path, request) : await e2e.fetchLike(path, request);
     init.signal?.throwIfAborted();
     return tunnelResponse(raw);
   }
   const url = remoteApiUrl(baseUrl, path);
-  const response = await fetchWithDeadline(url, isRelayHostUrl(url) ? { ...init, headers: withClientBuild(init.headers) } : init);
+  const response = await fetchWithDeadline(
+    url,
+    isRelayHostUrl(url) ? { ...init, headers: withClientBuild(init.headers) } : init,
+    timeoutMs,
+  );
   await throwIfE2ERequired(response);
   return response;
 }
@@ -330,8 +367,6 @@ export function openRelayE2ETransport(params: OpenRelayE2ETransportParams): Rela
   // A key that cannot be created surfaces on the first request, never as an unhandled rejection.
   attachKey.catch(() => {});
   let closed = false;
-  let http: OpenedTunnel | null = null;
-  let opening: Promise<OpenedTunnel> | null = null;
   const sockets = new Set<{ socket: TunnelWebSocket; tunnel: OpenedTunnel }>();
   // Negative cache: while the relay says the machine is offline or we are rate limited, every
   // poll gets the cached rejection instead of another POST (which would only earn a 429).
@@ -376,30 +411,49 @@ export function openRelayE2ETransport(params: OpenRelayE2ETransportParams): Rela
     });
   };
 
-  const httpTunnel = async (): Promise<OpenedTunnel> => {
-    assertOpen();
-    if (http && http.transport.isClosed !== true) return http;
-    http = null;
-    if (!opening) {
-      opening = openSession()
-        .then((tunnel) => {
-          if (closed) {
-            tunnel.close();
-            throw new RelayE2EError("CONNECTION_CLOSED", "Encrypted relay connection has been closed");
-          }
-          http = tunnel;
-          return tunnel;
-        })
-        .finally(() => {
-          opening = null;
-        });
-    }
-    return opening;
+  /** One HTTP session, opened lazily and reopened once it closes. */
+  const lane = () => {
+    let tunnel: OpenedTunnel | null = null;
+    let opening: Promise<OpenedTunnel> | null = null;
+    return {
+      async get(): Promise<OpenedTunnel> {
+        assertOpen();
+        if (tunnel && tunnel.transport.isClosed !== true) return tunnel;
+        tunnel = null;
+        if (!opening) {
+          opening = openSession()
+            .then((opened) => {
+              if (closed) {
+                opened.close();
+                throw new RelayE2EError("CONNECTION_CLOSED", "Encrypted relay connection has been closed");
+              }
+              tunnel = opened;
+              return opened;
+            })
+            .finally(() => {
+              opening = null;
+            });
+        }
+        return opening;
+      },
+      close(): void {
+        tunnel?.close();
+        tunnel = null;
+      },
+    };
   };
+  // Ordinary requests share one session. Requests the host holds open (long-polls) get a
+  // second one, so a quiet poll never sits in front of a send or a sidebar read.
+  const http = lane();
+  const held = lane();
 
   return {
     async fetchLike(pathAndQuery: string, init?: FetchLikeInit): Promise<TunnelResponse> {
-      const tunnel = await httpTunnel();
+      const tunnel = await http.get();
+      return tunnel.transport.fetchLike(pathAndQuery, init);
+    },
+    async fetchHeld(pathAndQuery: string, init?: FetchLikeInit): Promise<TunnelResponse> {
+      const tunnel = await held.get();
       return tunnel.transport.fetchLike(pathAndQuery, init);
     },
     async openWebSocket(pathAndQuery: string, headers?: Record<string, string>): Promise<TunnelWebSocket> {
@@ -432,8 +486,8 @@ export function openRelayE2ETransport(params: OpenRelayE2ETransportParams): Rela
     close(): void {
       if (closed) return;
       closed = true;
-      http?.close();
-      http = null;
+      http.close();
+      held.close();
       for (const entry of sockets) {
         try {
           entry.socket.close();

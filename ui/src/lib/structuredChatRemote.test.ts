@@ -10,7 +10,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { bindStructuredChatRemote, remoteStructuredChatTransport } from "./structuredChatRemote";
 import { desktopStructuredChatTransport } from "./structuredChatIpc";
-import type { StructuredChatOp } from "./structuredChatTransport";
+import { structuredChatHttpWire, structuredChatTransportFrom, type StructuredChatOp } from "./structuredChatTransport";
 
 const SIGNAL = new AbortController().signal;
 
@@ -231,6 +231,57 @@ describe("remote structured chat: media", () => {
     await expect(
       transport({ op: "media", sessionId: "s1", body: { toolCallId: "c", contentIndex: 0 } }, SIGNAL),
     ).resolves.toMatchObject({ ok: false });
+  });
+});
+
+describe("remote structured chat: the long-poll and the terminal binding", () => {
+  it("sends only the events poll through the held fetch, so it never queues a send", async () => {
+    const plain: string[] = [];
+    const held: string[] = [];
+    const answer = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+    const transport = structuredChatTransportFrom(
+      structuredChatHttpWire(
+        { baseUrl: "https://host", token: "tok" },
+        async (path) => {
+          plain.push(path);
+          return answer({ seq: 1, parts: [] });
+        },
+        async (path) => {
+          held.push(path);
+          return answer({ parts: [] });
+        },
+      ),
+    );
+    await transport({ op: "events", sessionId: "s1", body: { after: 4 } }, SIGNAL);
+    await transport({ op: "history", sessionId: "s1", body: { after: 0 } }, SIGNAL);
+    await transport({ op: "turn", sessionId: "s1", body: { text: "hi" } }, SIGNAL);
+    expect(held).toEqual(["/api/v1/structured-chat/sessions/s1/events?after=4"]);
+    expect(plain).toEqual([
+      "/api/v1/structured-chat/sessions/s1/history?after=0",
+      "/api/v1/structured-chat/sessions/s1/turns",
+    ]);
+  });
+
+  it("opens a chat beside a terminal by naming it, and reads the binding back", async () => {
+    const { seen, transport } = gateway({
+      sessionId: "sc-1",
+      provider: "codex",
+      cwd: "/home/u/repo",
+      state: "running",
+      settings: {},
+      terminalSessionId: "pty-7",
+    });
+    const created = await transport(
+      { op: "createSession", body: { provider: "codex", terminalSessionId: "pty-7" } },
+      SIGNAL,
+    );
+    expect(seen[0]).toEqual({
+      path: "/api/v1/structured-chat/sessions",
+      method: "POST",
+      // No cwd: the phone cannot name a host path, so the host resolves it from the terminal.
+      body: { provider: "codex", terminalSessionId: "pty-7" },
+    });
+    expect(created).toMatchObject({ ok: true, data: { sessionId: "sc-1", cwd: "/home/u/repo", terminalSessionId: "pty-7" } });
   });
 });
 

@@ -308,7 +308,30 @@ fn agent_control_mutation(method: &Method, path: &str) -> bool {
 }
 
 fn outcome_unknown_mutation(method: &Method, path: &str) -> bool {
-    reference_chat_mutation(method, path) || agent_control_mutation(method, path)
+    reference_chat_mutation(method, path)
+        || agent_control_mutation(method, path)
+        || structured_chat_mutation(method, path)
+}
+
+/// The structured-chat route below `/api/v1/`, split into segments, query dropped.
+fn structured_chat_route(path: &str) -> Option<Vec<&str>> {
+    let route = path.split('?').next().unwrap_or_default();
+    let parts: Vec<&str> = route.strip_prefix("/api/v1/")?.split('/').collect();
+    (parts.first() == Some(&"structured-chat")).then_some(parts)
+}
+
+/// Every structured-chat write starts, steers or rewrites a provider thread on the host. A
+/// dropped reply after forwarding is outcome-unknown: the turn may already be running.
+fn structured_chat_mutation(method: &Method, path: &str) -> bool {
+    !matches!(*method, Method::GET | Method::HEAD) && structured_chat_route(path).is_some()
+}
+
+/// The events read is a long-poll: the host holds it until a part lands or its own timeout
+/// passes, so an idle reply is the expected answer, not a dead channel.
+fn structured_chat_long_poll(method: &Method, path: &str) -> bool {
+    *method == Method::GET
+        && structured_chat_route(path)
+            .is_some_and(|parts| matches!(parts.as_slice(), ["structured-chat", "sessions", _, "events"]))
 }
 
 /// A `wait` may block for the clamped timeout. The relay budget covers that plus a margin,
@@ -3437,6 +3460,8 @@ async fn host_http_handler(
         REFERENCE_CHAT_RELAY_BODY_MAX
     } else if voice_http_path(&path) {
         VOICE_RELAY_BODY_MAX
+    } else if path.starts_with("structured-chat/") {
+        STRUCTURED_CHAT_RELAY_BODY_MAX
     } else {
         64 * 1024
     };
@@ -3470,6 +3495,21 @@ fn voice_http_path(path: &str) -> bool {
         path,
         "/api/v1/voice/transcribe" | "/api/v1/voice/speak" | "/api/v1/voice/status"
     )
+}
+
+/// The host's own structured-chat body bound (`STRUCTURED_CHAT_BODY_MAX` in the gateway): text
+/// and attachment paths, never file bytes.
+const STRUCTURED_CHAT_RELAY_BODY_MAX: usize = 256 * 1024;
+
+/// The relay budget for a structured-chat request. A turn waits on the provider's own request
+/// deadline (120 s for codex and claude); the events long-poll waits the host's poll timeout.
+fn structured_chat_budget(method: &Method, path: &str) -> Option<Duration> {
+    if structured_chat_long_poll(method, path) {
+        return Some(
+            crate::structured_chat::store::EVENTS_LONG_POLL_TIMEOUT + Duration::from_secs(15),
+        );
+    }
+    structured_chat_route(path).map(|_| Duration::from_secs(120 + 15))
 }
 /// Most informational (1xx) responses one forwarded request may receive before its final one.
 const MAX_INFORMATIONAL_RESPONSES: usize = 8;
@@ -3623,6 +3663,30 @@ pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
             | ("GET", ["reference-chat", _, "payload"])
             | ("POST", ["reference-chat", _, "submit" | "stop" | "answer" | "files" | "acknowledge-outcome" | "control"])
             | ("GET" | "DELETE", ["reference-chat", _, "files", _])
+            // Structured chat: the host's own route table, one arm per method. The machine's
+            // gateway authenticates, requires Control for every write and resolves a terminal
+            // binding against its own sessions, exactly as it does for a direct caller.
+            | ("GET" | "POST", ["structured-chat", "sessions"])
+            | ("DELETE", ["structured-chat", "sessions", _])
+            | (
+                "GET",
+                ["structured-chat", "sessions", _, "history" | "events" | "capabilities" | "commands" | "tree" | "stats"]
+            )
+            | (
+                "POST",
+                [
+                    "structured-chat",
+                    "sessions",
+                    _,
+                    "turns" | "steer" | "interrupt" | "rollback" | "clear" | "compact" | "resume"
+                        | "navigate-tree" | "fork" | "clone" | "edit-message" | "reload"
+                ]
+            )
+            | ("PUT", ["structured-chat", "sessions", _, "settings" | "name"])
+            | ("POST", ["structured-chat", "sessions", _, "approvals" | "extension-ui", _])
+            | ("POST", ["structured-chat", "sessions", _, "queue", "clear"])
+            | ("PUT", ["structured-chat", "sessions", _, "models", "preferences"])
+            | ("GET", ["structured-chat", "sessions", _, "media", _, _])
             // Agent control. Reads and mutations are separate paths so a dropped mutation
             // reply is outcome-unknown and a dropped wait stays a timeout.
             | ("GET", ["agent-control", "sessions" | "events"])
@@ -3805,6 +3869,9 @@ pub(super) fn validate_http_query(path: &str, query: Option<&str>) -> Result<(),
         ["reference-chat", _, "files"] => reference_chat_read_fields,
         ["reference-chat", _, "files", _] => reference_chat_read_fields,
         ["agent-control", "events"] => &["after", "instance"],
+        // Structured chat reads page by sequence; only `history` walks backwards.
+        ["structured-chat", "sessions", _, "history"] => &["after", "before", "limit"],
+        ["structured-chat", "sessions", _, "events"] => &["after"],
         ["supervisor", "conversation"] => &["projectId", "after"],
         ["agent-control", "sessions", _, "wait"] => &["until", "after", "instance", "timeoutMs", "revision"],
         _ => &[],
@@ -4041,8 +4108,10 @@ async fn proxy_http(
     let transfer = async {
         // Only safe methods ride an idle channel: if it turns out to be dead
         // before any response byte arrives, the request is replayed on a fresh
-        // channel, which must never repeat a mutation.
-        if matches!(method, Method::GET | Method::HEAD) {
+        // channel, which must never repeat a mutation. A long-poll is excluded too: its
+        // first byte arrives only when the host has news, so the dead-channel probe would
+        // read every quiet poll as a dead channel and send it twice.
+        if matches!(method, Method::GET | Method::HEAD) && !structured_chat_long_poll(&method, path) {
             if let Some((socket, control_generation)) =
                 state.take_pooled_data(machine, expected_generation)
             {
@@ -4092,6 +4161,8 @@ async fn proxy_http(
             + Duration::from_secs(15)
     } else if let Some(wait) = agent_control_wait_budget(path) {
         wait
+    } else if let Some(budget) = structured_chat_budget(&method, path) {
+        budget
     } else {
         Duration::from_secs(40)
     };
@@ -6534,6 +6605,87 @@ mod tests {
         assert_eq!(response.unwrap().status(), StatusCode::CONFLICT);
         state.unregister_control_channel("m", generation);
         server.abort();
+    }
+
+    #[test]
+    fn structured_chat_routes_cross_the_relay_on_the_hosts_own_route_table() {
+        // Every route the client's transport sends (structuredChatRequestRoute) is admitted,
+        // with the method the host serves it under.
+        for (method, route) in [
+            (Method::GET, "structured-chat/sessions"),
+            (Method::POST, "structured-chat/sessions"),
+            (Method::DELETE, "structured-chat/sessions/s1"),
+            (Method::POST, "structured-chat/sessions/s1/turns"),
+            (Method::GET, "structured-chat/sessions/s1/history"),
+            (Method::GET, "structured-chat/sessions/s1/events"),
+            (Method::POST, "structured-chat/sessions/s1/steer"),
+            (Method::POST, "structured-chat/sessions/s1/interrupt"),
+            (Method::POST, "structured-chat/sessions/s1/rollback"),
+            (Method::POST, "structured-chat/sessions/s1/approvals/req-1"),
+            (Method::PUT, "structured-chat/sessions/s1/settings"),
+            (Method::GET, "structured-chat/sessions/s1/capabilities"),
+            (Method::POST, "structured-chat/sessions/s1/clear"),
+            (Method::POST, "structured-chat/sessions/s1/compact"),
+            (Method::POST, "structured-chat/sessions/s1/resume"),
+            (Method::GET, "structured-chat/sessions/s1/commands"),
+            (Method::POST, "structured-chat/sessions/s1/extension-ui/req-1"),
+            (Method::GET, "structured-chat/sessions/s1/tree"),
+            (Method::POST, "structured-chat/sessions/s1/navigate-tree"),
+            (Method::POST, "structured-chat/sessions/s1/fork"),
+            (Method::POST, "structured-chat/sessions/s1/clone"),
+            (Method::POST, "structured-chat/sessions/s1/edit-message"),
+            (Method::PUT, "structured-chat/sessions/s1/name"),
+            (Method::GET, "structured-chat/sessions/s1/stats"),
+            (Method::POST, "structured-chat/sessions/s1/reload"),
+            (Method::GET, "structured-chat/sessions/s1/media/call-1/0"),
+            (Method::POST, "structured-chat/sessions/s1/queue/clear"),
+            (Method::PUT, "structured-chat/sessions/s1/models/preferences"),
+        ] {
+            assert!(allowed_http_route(&method, route), "{method} {route}");
+        }
+        // The wrong method, an unknown suffix and a traversal stay refused.
+        for (method, route) in [
+            (Method::PUT, "structured-chat/sessions"),
+            (Method::GET, "structured-chat/sessions/s1/turns"),
+            (Method::DELETE, "structured-chat/sessions/s1/history"),
+            (Method::GET, "structured-chat/sessions/s1"),
+            (Method::POST, "structured-chat/sessions/s1/secret"),
+            (Method::GET, "structured-chat/sessions/../history"),
+            (Method::GET, "structured-chat/admin"),
+        ] {
+            assert!(!allowed_http_route(&method, route), "{method} {route} must stay refused");
+        }
+        assert!(validate_http_query("structured-chat/sessions/s1/history", Some("after=0&before=9&limit=50")).is_ok());
+        assert!(validate_http_query("structured-chat/sessions/s1/events", Some("after=12")).is_ok());
+        assert!(validate_http_query("structured-chat/sessions/s1/events", Some("before=12")).is_err());
+        assert!(validate_http_query("structured-chat/sessions", Some("cwd=/etc")).is_err());
+    }
+
+    #[test]
+    fn a_structured_chat_write_is_outcome_unknown_and_the_events_poll_is_not_probed() {
+        for path in [
+            "/api/v1/structured-chat/sessions",
+            "/api/v1/structured-chat/sessions/s1/turns",
+            "/api/v1/structured-chat/sessions/s1/steer",
+        ] {
+            assert!(outcome_unknown_mutation(&Method::POST, path), "{path}");
+        }
+        assert!(outcome_unknown_mutation(&Method::PUT, "/api/v1/structured-chat/sessions/s1/settings"));
+        assert!(outcome_unknown_mutation(&Method::DELETE, "/api/v1/structured-chat/sessions/s1"));
+        assert!(!outcome_unknown_mutation(&Method::GET, "/api/v1/structured-chat/sessions/s1/history"));
+        // The long-poll keeps the host's full poll window plus a margin, and never rides the
+        // pooled channel's 5-second first-byte probe.
+        let poll = "/api/v1/structured-chat/sessions/s1/events?after=3";
+        assert!(structured_chat_long_poll(&Method::GET, poll));
+        assert!(!structured_chat_long_poll(&Method::GET, "/api/v1/structured-chat/sessions/s1/history?after=3"));
+        let budget = structured_chat_budget(&Method::GET, poll).expect("poll budget");
+        assert!(budget > crate::structured_chat::store::EVENTS_LONG_POLL_TIMEOUT);
+        assert!(budget > POOLED_FIRST_RESPONSE_TIMEOUT);
+        // A turn waits on the provider's 120 s request deadline, past the generic 40 s budget.
+        let turn = structured_chat_budget(&Method::POST, "/api/v1/structured-chat/sessions/s1/turns")
+            .expect("turn budget");
+        assert!(turn > Duration::from_secs(120));
+        assert!(structured_chat_budget(&Method::GET, "/api/v1/sessions").is_none());
     }
 
     #[test]

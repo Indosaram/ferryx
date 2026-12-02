@@ -6,7 +6,7 @@
  * credentials the app already holds, and a caller with no binding gets a typed refusal rather
  * than a fetch to an empty base URL.
  */
-import { remoteFetch } from "../remote/relayE2E";
+import { remoteFetch, remoteFetchHeld } from "../remote/relayE2E";
 import {
   structuredChatHttpWire,
   structuredChatTransportFrom,
@@ -15,6 +15,13 @@ import {
   type StructuredChatResponse,
   type StructuredChatTransport,
 } from "./structuredChatTransport";
+
+/**
+ * Deadline for one `events` long-poll. The gateway holds the poll for up to 25 s
+ * (`EVENTS_LONG_POLL_TIMEOUT`) before answering an empty page, so the ordinary 15 s request
+ * deadline would abort every quiet poll; this one covers the hold plus the relay round trip.
+ */
+export const STRUCTURED_CHAT_EVENTS_TIMEOUT_MS = 40_000;
 
 export interface StructuredChatRemoteDeps {
   readonly baseUrl: string;
@@ -43,7 +50,11 @@ export function remoteStructuredChatTransport(deps: StructuredChatRemoteDeps | n
     }));
   }
   return structuredChatTransportFrom(
-    structuredChatHttpWire(deps, (path, init) => remoteFetch(deps.baseUrl, path, init)),
+    structuredChatHttpWire(
+      deps,
+      (path, init) => remoteFetch(deps.baseUrl, path, init),
+      (path, init) => remoteFetchHeld(deps.baseUrl, path, init, STRUCTURED_CHAT_EVENTS_TIMEOUT_MS),
+    ),
   );
 }
 
