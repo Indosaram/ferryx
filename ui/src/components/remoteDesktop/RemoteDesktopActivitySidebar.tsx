@@ -7,7 +7,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { ChevronRight, LayoutGrid, Monitor, Moon, ScreenShare, Server, Terminal, Wifi, WifiOff } from "lucide-react";
+import { ChevronRight, LayoutGrid, Monitor, Moon, PanelRight, ScreenShare, Server, Terminal, Wifi, WifiOff } from "lucide-react";
 
 import { cn } from "../../lib/cn";
 import { onRdHostConsent, rdErrorMessage, rdHostState, useRemoteDesktopSupported, type RdHostState } from "../../lib/remoteDesktop";
@@ -21,6 +21,7 @@ import {
 import { remoteDesktopStore, useRemoteDesktopSession, type RemoteDesktopStatus } from "../../state/remoteDesktopStore";
 import { remoteHostStore, selectHostList, type HostEndpoint } from "../../state/remoteHostStore";
 import { Button } from "../ui/button";
+import { IconButton } from "../ui/IconButton";
 
 const RANGE = SIDEBAR_RANGE_BY_MODE.remoteDesktop;
 const KEYBOARD_STEP = 16;
@@ -117,6 +118,11 @@ export type RemoteDesktopActivitySidebarProps = {
   /** The machine the global canvas shows; the drawer highlights its row. */
   activeHostId: string | null;
   onSelectHost: (hostId: string | null) => void;
+  /**
+   * Places this machine in a pane beside the focused terminal. Omitted where the surface is not a
+   * pane host (the remote web client has no pane tree), which hides the action instead of faking it.
+   */
+  onOpenBesideTerminal?: (hostId: string) => void;
 };
 
 /**
@@ -156,7 +162,11 @@ export function mergeSshHostsForRemoteDesktop(
   return [...pairedHosts, ...extra];
 }
 
-export function RemoteDesktopActivitySidebar({ activeHostId, onSelectHost }: RemoteDesktopActivitySidebarProps) {
+export function RemoteDesktopActivitySidebar({
+  activeHostId,
+  onSelectHost,
+  onOpenBesideTerminal,
+}: RemoteDesktopActivitySidebarProps) {
   const remoteState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
   const rdState = useSyncExternalStore(remoteDesktopStore.subscribe, remoteDesktopStore.getState, remoteDesktopStore.getState);
   const { hosts: sshHosts } = useSshHosts();
@@ -305,6 +315,7 @@ export function RemoteDesktopActivitySidebar({ activeHostId, onSelectHost }: Rem
                   active={activeHostId === host.hostId}
                   onConnect={connect}
                   onSelect={onSelectHost}
+                  onOpenBesideTerminal={onOpenBesideTerminal}
                 />
               ))}
             </ul>
@@ -368,12 +379,13 @@ export function RemoteDesktopActivitySidebar({ activeHostId, onSelectHost }: Rem
   );
 }
 
-export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, library = false }: {
+export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, onOpenBesideTerminal, library = false }: {
   host: HostEndpoint;
   active: boolean;
   onConnect: (host: HostEndpoint) => void;
   onSelect: (hostId: string) => void;
   onWake?: (host: HostEndpoint) => void;
+  onOpenBesideTerminal?: (hostId: string) => void;
   library?: boolean;
 }) {
   const session = useRemoteDesktopSession(host.hostId);
@@ -459,6 +471,17 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, li
           </button>
 
           <div className="flex shrink-0 items-center gap-1">
+            {onOpenBesideTerminal ? (
+              <IconButton
+                size="sm"
+                label={`Open ${name} beside terminal`}
+                data-testid={`rd-open-beside-${id}`}
+                disabled={block !== null}
+                onClick={() => onOpenBesideTerminal(host.hostId)}
+              >
+                <PanelRight aria-hidden="true" className="size-3.5" />
+              </IconButton>
+            ) : null}
             {live ? (
               <Button
                 type="button"
@@ -653,6 +676,18 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, li
             : `Last seen: ${formatLastSeen(host.lastSeenAt)}`}
         </span>
         <div className="flex shrink-0 items-center gap-1.5">
+          {onOpenBesideTerminal ? (
+            <IconButton
+              size="sm"
+              className="size-7"
+              label={`Open ${name} beside terminal`}
+              data-testid={`rd-open-beside-${id}`}
+              disabled={block !== null}
+              onClick={() => onOpenBesideTerminal(host.hostId)}
+            >
+              <PanelRight aria-hidden="true" className="size-3.5" />
+            </IconButton>
+          ) : null}
           {live ? (
             <>
               <Button

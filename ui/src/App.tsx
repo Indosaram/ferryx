@@ -24,7 +24,7 @@ import { agentDisplayNameForType } from "./lib/agentTitle";
 import { TERMINAL_COPY_MODE_EVENT, type TerminalCopyModeEventDetail } from "./components/TerminalCopyMode";
 import { RemoteHostConnection } from "./remote/RemoteApp";
 import { RemoteBrowserSharingIndicator } from "./components/RemoteBrowserSharingIndicator";
-import { remoteHostStore, selectActiveHost } from "./state/remoteHostStore";
+import { remoteHostStore, selectActiveHost, selectHostList } from "./state/remoteHostStore";
 import { pairedHostInventory } from "./lib/pairedHostInventory";
 import { WorktreeDeleteDialog } from "./components/WorktreeDeleteDialog";
 import { isSameWorktreePath } from "./components/sidebar/sidebarSupervisor";
@@ -48,7 +48,7 @@ import { useAppearanceSettings, useApplyAppearanceSettings } from "./lib/appeara
 import { workspaceName } from "./lib/branchFilter";
 import { collectDagWatchRoots, isLocalDagProject, remoteProjectsWatchKey } from "./lib/dagWatchRoots";
 import { loadBrowserSettings, newBrowserTabUrl } from "./lib/browserSettings";
-import { BROWSER_SHORTCUT_EVENT, browserActivityModeIndex, browserTabIdForBrowserId, closeBrowser, navigateBrowser, onBrowserLinkClicked, onBrowserOpenRequested, onBrowserPopupCloseRequested, onBrowserSessionCreated, onBrowserShortcutRequested, onBrowserTabSwitch, openExternalUrl, popupOpenerLink, reportBrowserAdoption, browserTabSelectIndex, browserWorkspaceSelectIndex, type BrowserReloadOptions, type BrowserShortcutAction, type BrowserShortcutDomEvent } from "./lib/browserTauri";
+import { BROWSER_SHORTCUT_EVENT, browserActivityModeIndex, browserTabIdForBrowserId, closeBrowser, ensureBrowser, navigateBrowser, onBrowserLinkClicked, onBrowserOpenRequested, onBrowserPopupCloseRequested, onBrowserSessionCreated, onBrowserShortcutRequested, onBrowserTabSwitch, openExternalUrl, popupOpenerLink, reportBrowserAdoption, browserTabSelectIndex, browserWorkspaceSelectIndex, type BrowserReloadOptions, type BrowserShortcutAction, type BrowserShortcutDomEvent } from "./lib/browserTauri";
 import { startInboundUrlDelivery } from "./lib/inboundUrls";
 import { printBrowser, stepBrowserZoom } from "./lib/browserSystem";
 import { browserTabNavigation } from "./lib/browserTabNavigation";
@@ -246,7 +246,14 @@ import { reconnectLocalSession, replaceExitedShellSession, restartPaneSession } 
 import { initialGridFields, measureInitialGeometry } from "./lib/initialPtyGeometry";
 import { enqueueStrictPersistence } from "./lib/persistenceQueue";
 import { workspaceReducer, requestLocalRecoveryAdmission, localRecoveryBlockReason, type LocalRecoveryAdmissionResult, type WorkspaceAction } from "./state/workspaceStore";
-import type { NotificationTarget, PersistedWorkspaceSession, SystemPermissionsStatus } from "./lib/types";
+import {
+  createBrowserPaneContent,
+  createRemoteDesktopPaneContent,
+  type NotificationTarget,
+  type PaneContent,
+  type PersistedWorkspaceSession,
+  type SystemPermissionsStatus,
+} from "./lib/types";
 import { staticTabLabel } from "./lib/tabTitle";
 import { subscribeNotificationActivations } from "./lib/notificationActivation";
 import { ensureTerminalEvents } from "./lib/terminalEvents";
@@ -1221,6 +1228,7 @@ function WorkspaceApp({
     closeTabsToRight,
     closeTabsToLeft,
     splitPane,
+    openBrowserPane,
     moveTabToGroup,
     moveTabToSplit,
     detachPaneToTab,
@@ -4768,7 +4776,7 @@ function WorkspaceApp({
   );
 
   const handleSplitPane = useCallback(
-    (tabId: string, leafId: string, direction: PaneDirection, options?: { position?: "first" | "second"; startup?: SpawnTerminalRequest["startup"]; view?: PaneView; agentType?: string }) => {
+    (tabId: string, leafId: string, direction: PaneDirection, options?: { position?: "first" | "second"; startup?: SpawnTerminalRequest["startup"]; view?: PaneView; agentType?: string; content?: PaneContent }) => {
       if (activeRemoteHostRef.current) {
         refuseTerminalOpen("remote-host-active", "Pane was not split because a remote host is active.");
         return;
@@ -4789,6 +4797,198 @@ function WorkspaceApp({
       void pending.catch(reportRuntimeError);
     },
     [refuseTerminalOpen, reportRuntimeError, splitPane],
+  );
+
+  /** Adds a remote desktop surface beside an existing pane instead of opening its own tab. */
+  const handleSplitRemoteDesktop = useCallback(
+    (tabId: string, leafId: string, direction: PaneDirection, hostId: string): Promise<string | null> => {
+      if (!hostId) return Promise.resolve(null);
+      return splitPane(tabId, leafId, direction, { content: createRemoteDesktopPaneContent(hostId) })
+        .catch((error: unknown) => {
+          reportRuntimeError(error);
+          return null;
+        });
+    },
+    [reportRuntimeError, splitPane],
+  );
+
+  /** Pane toolbar: put a browser beside this pane. Reuses the worktree the tab belongs to. */
+  const handleSplitWithBrowser = useCallback(
+    (tabId: string, leafId: string, direction: PaneDirection) => {
+      void openBrowserPane(tabId, leafId, direction, { url: newBrowserTabUrl() }).catch(reportRuntimeError);
+    },
+    [openBrowserPane, reportRuntimeError],
+  );
+
+  /**
+   * Pane toolbar: put a remote desktop surface beside this pane. There is no host picker in a
+   * terminal pane, so it uses the host Remote Desktop mode last selected and otherwise the first
+   * paired host; with none paired it refuses with the same toast a blocked terminal split uses.
+   */
+  const handleSplitWithRemoteDesktop = useCallback(
+    (tabId: string, leafId: string, direction: PaneDirection) => {
+      const hostId =
+        remoteDesktopHostId ?? selectHostList(remoteHostStore.getState())[0]?.hostId ?? null;
+      if (!hostId) {
+        refuseTerminalOpen("remote-desktop-unpaired", "No paired machine is available for a remote desktop pane.");
+        return;
+      }
+      void handleSplitRemoteDesktop(tabId, leafId, direction, hostId);
+    },
+    [handleSplitRemoteDesktop, refuseTerminalOpen, remoteDesktopHostId],
+  );
+
+  /**
+   * The command palette has no pane to point at, so it resolves the same target a keyboard split
+   * does: the focused leaf of the active terminal tab, falling back to the most recent terminal tab
+   * because Browser and Remote Desktop mode can own the active tab with no terminal in it.
+   */
+  const paletteSplitTarget = useCallback((): { tabId: string; leafId: string } | null => {
+    const tabs = stateRef.current.layout.tabs;
+    const activeTab =
+      tabs.find((tab) => tab.id === stateRef.current.layout.activeTabId && isTerminalTab(tab))
+      ?? [...tabs].reverse().find(isTerminalTab)
+      ?? null;
+    if (!activeTab) return null;
+    const tabLayout = stateRef.current.layout.layoutsByTabId?.[activeTab.id];
+    const leafId = tabLayout?.activeLeafId ?? (tabLayout?.root ? collectLeafIds(tabLayout.root)[0] : null);
+    return leafId ? { tabId: activeTab.id, leafId } : null;
+  }, []);
+
+  const handlePaletteSplitWithBrowser = useCallback(() => {
+    const target = paletteSplitTarget();
+    if (!target) {
+      refuseTerminalOpen("no-terminal-tab", "Browser pane was not opened: there is no terminal pane to split.");
+      return;
+    }
+    handleSplitWithBrowser(target.tabId, target.leafId, "horizontal");
+  }, [handleSplitWithBrowser, paletteSplitTarget, refuseTerminalOpen]);
+
+  const handlePaletteSplitWithRemoteDesktop = useCallback(() => {
+    const target = paletteSplitTarget();
+    if (!target) {
+      refuseTerminalOpen("no-terminal-tab", "Remote desktop pane was not opened: there is no terminal pane to split.");
+      return;
+    }
+    handleSplitWithRemoteDesktop(target.tabId, target.leafId, "horizontal");
+  }, [handleSplitWithRemoteDesktop, paletteSplitTarget, refuseTerminalOpen]);
+
+  /**
+   * Remote Desktop surfaces that name a machine (the activity sidebar row, a canvas host tab):
+   * put that machine in a pane beside the focused terminal. The target leaf is resolved the same
+   * way `handleSplitActive` resolves it, so both entry points split where the caret is.
+   */
+  const handleOpenRemoteDesktopBeside = useCallback(
+    (hostId: string) => {
+      if (!hostId) return;
+      if (activeRemoteHostRef.current) {
+        refuseTerminalOpen("remote-host-active", "Remote desktop pane was not opened while a remote host is active.");
+        return;
+      }
+      if (activeProjectRef.current.target?.kind === "pairedDaemon" && remoteHostStore.getState().machineFeaturesEnabled !== true) {
+        refuseTerminalOpen("paired-features-disabled", "Remote desktop pane was not opened: paired machine features are not enabled.");
+        return;
+      }
+      const currentState = stateRef.current;
+      const activeTab =
+        currentState.layout.tabs.find((tab) => tab.id === currentState.layout.activeTabId) ?? currentState.layout.tabs[0];
+      if (!activeTab) {
+        refuseTerminalOpen("no-terminal-tab", "Remote desktop pane was not opened: there is no tab to split.");
+        return;
+      }
+      const activeLayout = currentState.layout.layoutsByTabId?.[activeTab.id];
+      const targetLeafId =
+        activeLayout?.activeLeafId ?? (activeLayout?.root ? collectLeafIds(activeLayout.root)[0] : "leaf-default");
+      void handleSplitRemoteDesktop(activeTab.id, targetLeafId, "horizontal", hostId).then((leafId) => {
+        if (!leafId) return;
+        // Every caller here is a Remote Desktop surface, which draws over the hidden worktree
+        // surface: reveal the panes or the new one lands where the user cannot see it.
+        selectActivityMode("worktrees");
+        handleContinuityFocusPane(activeTab.id, leafId);
+      });
+    },
+    [handleContinuityFocusPane, handleSplitRemoteDesktop, refuseTerminalOpen, selectActivityMode],
+  );
+
+  /**
+   * Maho's "open beside terminal": attaches the tab the user clicked to a pane of the focused
+   * terminal tab. It deliberately does not go through `openBrowserPane`: that mints a new browser
+   * session, which would throw away the cookies, scroll offset and history the click came from.
+   */
+  const handleOpenBrowserBeside = useCallback(
+    (browserId: string) => {
+      if (!browserId) return;
+      if (activeRemoteHostRef.current) {
+        refuseTerminalOpen("remote-host-active", "Browser pane was not opened while a remote host is active.");
+        return;
+      }
+      if (activeProjectRef.current.target?.kind === "pairedDaemon" && remoteHostStore.getState().machineFeaturesEnabled !== true) {
+        refuseTerminalOpen("paired-features-disabled", "Browser pane was not opened: paired machine features are not enabled.");
+        return;
+      }
+      const currentState = stateRef.current;
+      // Browser mode owns the screen when Maho is visible, so the active layout tab can be a
+      // standalone browser tab with no terminal in it. Fall back to the most recent terminal tab
+      // instead of refusing: the click came from a browser surface and it wants panes.
+      const tabs = currentState.layout.tabs;
+      const activeTab =
+        tabs.find((tab) => tab.id === currentState.layout.activeTabId && isTerminalTab(tab))
+        ?? [...tabs].reverse().find(isTerminalTab)
+        ?? null;
+      const activeLayout = activeTab ? currentState.layout.layoutsByTabId?.[activeTab.id] : undefined;
+      const targetLeafId =
+        activeLayout?.activeLeafId ?? (activeLayout?.root ? collectLeafIds(activeLayout.root)[0] : null);
+      if (!activeTab || !targetLeafId) {
+        refuseTerminalOpen("no-terminal-tab", "Browser pane was not opened: there is no terminal pane to split.");
+        return;
+      }
+      const tab = browserStore.getState().tabs[browserId];
+      if (!tab) {
+        refuseTerminalOpen("browser-missing", "Browser pane was not opened: that browser tab is gone.");
+        return;
+      }
+      const targetTabId = activeTab.id;
+      const worktreeTag = tab.worktreeTag;
+      // A suspended tab has no backend session: `ensureBrowser` restores the SAME browserId, so the
+      // pane shows the clicked tab instead of a blank surface.
+      const suspended = tab.suspended === true;
+      const prepare = suspended
+        ? ensureBrowser({
+          browserId,
+          url: tab.url,
+          ...(worktreeTag ? { workspaceId: worktreeTag.workspaceId, worktreePath: worktreeTag.worktreePath } : {}),
+          ...(tab.profileId ? { profile: tab.profileId } : {}),
+          visible: false,
+        }).then(() => browserStore.setSuspended(browserId, false))
+        : Promise.resolve();
+      void prepare
+        .then(() => splitPane(targetTabId, targetLeafId, "horizontal", {
+          content: createBrowserPaneContent({
+            browserId: tab.browserId,
+            url: tab.url,
+            title: tab.title ?? null,
+            loading: tab.loading,
+            canGoBack: tab.canGoBack,
+            canGoForward: tab.canGoForward,
+            ...(tab.profileId ? { profileId: tab.profileId } : {}),
+            ...(worktreeTag ? { worktreePath: worktreeTag.worktreePath } : {}),
+            ...(worktreeTag?.label ? { worktreeLabel: worktreeTag.label } : {}),
+          }),
+        }))
+        .then((leafId) => {
+          if (!leafId) return;
+          // Only a worktree-owned tab is a split attachment: a tab that lives purely in Browser
+          // mode has no worktree whose deletion would detach it, so it must not claim one.
+          if (worktreeTag) {
+            browserStore.attachSplit(browserId, { workspaceId: worktreeTag.workspaceId, tabId: targetTabId, leafId });
+          }
+          browserStore.touch(browserId);
+          selectActivityMode("worktrees");
+          handleContinuityFocusPane(targetTabId, leafId);
+        })
+        .catch(reportRuntimeError);
+    },
+    [handleContinuityFocusPane, refuseTerminalOpen, reportRuntimeError, selectActivityMode, splitPane],
   );
 
   const handleSplitChat = useCallback(
@@ -5672,6 +5872,9 @@ function WorkspaceApp({
     drawerOpen: isSidebarOpen,
     activity: browserActivity,
     onRevealBrowser: handleOpenBrowserFullscreen,
+    // The rail's beside button: put the clicked tab in a pane next to the focused terminal,
+    // which is the one thing Browser mode could not do before (it only had fullscreen).
+    onOpenBesideTerminal: handleOpenBrowserBeside,
     // The chip's Details reveals the Agent Tasks section, which lives in the drawer. Opening it
     // also persists the drawer, the way selecting a mode with a drawer does.
     onOpenDrawer: isSidebarOpen ? undefined : () => {
@@ -5889,7 +6092,11 @@ function WorkspaceApp({
       ) : null}
       {mahoBrowser.drawer}
       {isSidebarOpen && activityMode === "remoteDesktop" ? (
-        <RemoteDesktopActivitySidebar activeHostId={remoteDesktopHostId} onSelectHost={setRemoteDesktopHostId} />
+        <RemoteDesktopActivitySidebar
+          activeHostId={remoteDesktopHostId}
+          onSelectHost={setRemoteDesktopHostId}
+          onOpenBesideTerminal={handleOpenRemoteDesktopBeside}
+        />
       ) : null}
 
       <main
@@ -6047,6 +6254,8 @@ function WorkspaceApp({
             onReloadBrowserTab={handleReloadBrowserTab}
             onDuplicateBrowserTab={handleDuplicateBrowserTab}
             onSplitPane={handleSplitPane}
+            onSplitWithBrowser={handleSplitWithBrowser}
+            onSplitWithRemoteDesktop={handleSplitWithRemoteDesktop}
             onClosePane={handleClosePane}
             onDetachBrowserPane={handleDetachBrowserPane}
             onOpenBrowserFullscreen={handleOpenBrowserFullscreen}
@@ -6092,6 +6301,7 @@ function WorkspaceApp({
         active={activityMode === "remoteDesktop"}
         activeHostId={remoteDesktopHostId}
         onSelectHost={setRemoteDesktopHostId}
+        onOpenBesideTerminal={handleOpenRemoteDesktopBeside}
       />
 
       {isCommandPaletteOpen && !activeRemoteHost ? (
@@ -6103,6 +6313,8 @@ function WorkspaceApp({
           onSelectTab={handleSelectTerminalTab}
           onShowChanges={activeWorktreeCanShowChanges ? handleShowActiveWorktreeChanges : undefined}
           onNewWindow={isNativeRuntime ? handleNewWindow : undefined}
+          onSplitWithBrowser={handlePaletteSplitWithBrowser}
+          onSplitWithRemoteDesktop={handlePaletteSplitWithRemoteDesktop}
           appearance={{ ...paletteAppearance, onOpen: () => handleOpenSettings("appearance") }}
           onClose={handleCloseCommandPalette}
         />

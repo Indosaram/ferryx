@@ -138,7 +138,7 @@ describe("SSH spawn completion ownership", () => {
     );
 
     try {
-      let splitPromise!: Promise<void>;
+      let splitPromise!: Promise<string | null>;
       act(() => {
         splitPromise = hook.result.current.splitPane("tab-ssh-1", "leaf-ssh-1", "horizontal");
       });
@@ -257,7 +257,7 @@ describe("SSH spawn completion ownership", () => {
     );
 
     try {
-      let splitPromise!: Promise<void>;
+      let splitPromise!: Promise<string | null>;
       act(() => {
         splitPromise = hook.result.current.splitPane("tab-ssh-1", "leaf-ssh-1", "horizontal");
       });
@@ -351,7 +351,7 @@ describe("SSH spawn completion ownership", () => {
     );
 
     try {
-      let splitPromise!: Promise<void>;
+      let splitPromise!: Promise<string | null>;
       act(() => {
         splitPromise = hook.result.current.splitPane("tab-ssh-1", "leaf-ssh-1", "horizontal");
       });
@@ -679,7 +679,7 @@ describe("SSH spawn completion ownership", () => {
       { initialProps: { wsId: pairedWorkspaceId, worktrees: [sshWorktree] } },
     );
     try {
-      let splitPromise!: Promise<void>;
+      let splitPromise!: Promise<string | null>;
       act(() => { splitPromise = hook.result.current.splitPane("tab-p", "leaf-p", "horizontal"); });
       await waitForStarted(spawnStarted.promise);
       const splitSessionId = Object.keys(hook.result.current.state.sessions).find((id) => id !== "session-p")!;

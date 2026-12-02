@@ -28,11 +28,39 @@ describe("remoteDesktop pane content", () => {
     expect(paneLayout.contentsByLeafId?.[paneLayout.activeLeafId!]).toEqual({ kind: "remoteDesktop", hostId: "host-1" });
   });
 
-  it("refuses to split into or out of a remote desktop tab", () => {
+  it("moves a remote desktop tab into a terminal pane and a terminal tab into a remote desktop pane", () => {
     const layout = createLayoutState([terminal, rdTab], terminal.id);
     const terminalLeaf = layout.layoutsByTabId[terminal.id].activeLeafId!;
     const rdLeaf = layout.layoutsByTabId[rdTab.id].activeLeafId!;
-    expect(moveTabIntoPaneSplit(layout, rdTab.id, terminal.id, terminalLeaf, "horizontal").tabs).toHaveLength(2);
-    expect(moveTabIntoPaneSplit(layout, terminal.id, rdTab.id, rdLeaf, "horizontal").tabs).toHaveLength(2);
+
+    // Remote desktop beside a terminal: the terminal tab keeps the merged split and the source
+    // remote desktop tab is absorbed, so both panels stay alive under one tab.
+    const rdBesideTerminal = moveTabIntoPaneSplit(layout, rdTab.id, terminal.id, terminalLeaf, "horizontal");
+    expect(rdBesideTerminal.tabs.map((tab) => tab.id)).toEqual([terminal.id]);
+    expect(rdBesideTerminal.activeTabId).toBe(terminal.id);
+    const mergedTerminal = rdBesideTerminal.layoutsByTabId[terminal.id];
+    expect(mergedTerminal.root.type).toBe("split");
+    expect(Object.values(mergedTerminal.contentsByLeafId ?? {})).toEqual(
+      expect.arrayContaining([
+        { kind: "remoteDesktop", hostId: "host-1" },
+        { kind: "terminal", sessionId: "sess-1" },
+      ]),
+    );
+    expect(Object.values(mergedTerminal.sessionIdsByLeafId)).toEqual(expect.arrayContaining(["sess-1"]));
+
+    // Terminal beside a remote desktop: the reverse direction lands the terminal leaf in the
+    // remote desktop tab without dropping its session binding.
+    const terminalBesideRd = moveTabIntoPaneSplit(layout, terminal.id, rdTab.id, rdLeaf, "horizontal");
+    expect(terminalBesideRd.tabs.map((tab) => tab.id)).toEqual([rdTab.id]);
+    expect(terminalBesideRd.activeTabId).toBe(rdTab.id);
+    const mergedRd = terminalBesideRd.layoutsByTabId[rdTab.id];
+    expect(mergedRd.root.type).toBe("split");
+    expect(Object.values(mergedRd.contentsByLeafId ?? {})).toEqual(
+      expect.arrayContaining([
+        { kind: "remoteDesktop", hostId: "host-1" },
+        { kind: "terminal", sessionId: "sess-1" },
+      ]),
+    );
+    expect(Object.values(mergedRd.sessionIdsByLeafId)).toEqual(expect.arrayContaining(["sess-1"]));
   });
 });

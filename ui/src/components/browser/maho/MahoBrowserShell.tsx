@@ -198,6 +198,8 @@ export type MahoBrowserShellOptions = {
   onRevealBrowser?: (browserId: string) => void;
   /** Opens the rail so the chip's Details can reveal the Agent Tasks section. */
   onOpenDrawer?: () => void;
+  /** Puts a browser tab in a pane beside the focused terminal; omitted on hosts without panes. */
+  onOpenBesideTerminal?: (browserId: string) => void;
   store?: BrowserStore;
 };
 
@@ -221,6 +223,7 @@ export function useMahoBrowserShell({
   activity,
   onRevealBrowser,
   onOpenDrawer,
+  onOpenBesideTerminal,
   store = browserStore,
 }: MahoBrowserShellOptions): MahoBrowserShellElements {
   const state = useBrowserStore((snapshot) => snapshot, store);
@@ -553,6 +556,7 @@ export function useMahoBrowserShell({
             if (activeBrowserId) void reloadBrowser(activeBrowserId).catch(() => undefined);
           }}
           onActivateTab={activateTab}
+          onOpenBesideTerminal={onOpenBesideTerminal}
           onOpenCommandBar={() => openCommandBar("navigate")}
           onNewTab={handleNewTab}
           onTidy={handleTidy}

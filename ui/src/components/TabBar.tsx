@@ -60,6 +60,12 @@ type TabBarProps = {
   /** Terminal-pane split. Intentionally separate from whole-tab group split. */
   onSplitRight?: (tabId: string) => void;
   onSplitDown?: (tabId: string) => void;
+  /**
+   * Split a terminal tab's focused pane with a browser or a remote desktop surface instead of
+   * another shell. Omitted where those surfaces cannot mount, which hides the menu items.
+   */
+  onSplitWithBrowser?: (tabId: string, direction: "horizontal" | "vertical") => void;
+  onSplitWithRemoteDesktop?: (tabId: string, direction: "horizontal" | "vertical") => void;
   /** Whole-tab split, valid for terminal and browser tabs. */
   onMoveTabToSplit?: (tabId: string, edge: TabDropEdge) => void;
   onAdd: (shell?: string) => void;
@@ -160,6 +166,8 @@ export function TabBar({
   onRevealFileTab,
   onSplitRight,
   onSplitDown,
+  onSplitWithBrowser,
+  onSplitWithRemoteDesktop,
   onMoveTabToSplit,
   onAdd,
   onAddBrowser,
@@ -449,6 +457,32 @@ export function TabBar({
       });
       actions["split-down"] = () => onSplitDown(tab.id);
     }
+    // Browser and remote desktop panes attach to a terminal tab only: they need a shell pane to
+    // sit beside, and their own tabs already offer "move into split".
+    if (onSplitWithBrowser && canSplitTerminal) {
+      items.push({
+        kind: "submenu",
+        label: "Split with browser",
+        items: [
+          { kind: "item", id: "split-browser-right", label: "Right" },
+          { kind: "item", id: "split-browser-down", label: "Down" },
+        ],
+      });
+      actions["split-browser-right"] = () => onSplitWithBrowser(tab.id, "horizontal");
+      actions["split-browser-down"] = () => onSplitWithBrowser(tab.id, "vertical");
+    }
+    if (onSplitWithRemoteDesktop && canSplitTerminal) {
+      items.push({
+        kind: "submenu",
+        label: "Split with remote desktop",
+        items: [
+          { kind: "item", id: "split-rd-right", label: "Right" },
+          { kind: "item", id: "split-rd-down", label: "Down" },
+        ],
+      });
+      actions["split-rd-right"] = () => onSplitWithRemoteDesktop(tab.id, "horizontal");
+      actions["split-rd-down"] = () => onSplitWithRemoteDesktop(tab.id, "vertical");
+    }
     const splitChatAgents = onSplitChat && canSplitTerminal ? chatAgents() : [];
     if (onSplitChat && splitChatAgents.length > 0) {
       const splits: Array<["horizontal" | "vertical", string, string]> = [
@@ -606,7 +640,7 @@ export function TabBar({
       return;
     }
     void listOtherWindows().catch(() => [] as string[]).then(openWithWindows);
-  }, [browserSettings, tabs, handleStartRename, onActivate, onClose, onCloseOthers, onCloseToLeft, onCloseToRight, onDuplicateBrowser, onMoveTabToSplit, onMoveTabToWindow, listOtherWindows, onResetAgentState, onRestartPane, onSplitDown, onSplitRight, onSplitChat, chatAgents, onTogglePin, sessionIdForLifecycle, filePathsForTab, onReloadFileTab, onOpenFileExternally, onRevealFileTab]);
+  }, [browserSettings, tabs, handleStartRename, onActivate, onClose, onCloseOthers, onCloseToLeft, onCloseToRight, onDuplicateBrowser, onMoveTabToSplit, onMoveTabToWindow, listOtherWindows, onResetAgentState, onRestartPane, onSplitDown, onSplitRight, onSplitWithBrowser, onSplitWithRemoteDesktop, onSplitChat, chatAgents, onTogglePin, sessionIdForLifecycle, filePathsForTab, onReloadFileTab, onOpenFileExternally, onRevealFileTab]);
 
   const handleCommitRename = useCallback((tabId: string) => {
     const cancelled = renameCancelledRef.current;
