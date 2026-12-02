@@ -215,6 +215,11 @@ pub async fn request_lease_from_account(
     if status.as_u16() == 402 {
         return Ok(Err(LeaseRefusal::RemoteSuspended));
     }
+    // The account no longer has this machine: its enrollment was revoked (or the record removed).
+    // The lease it still holds must stop authorising the direct path now, not at its own expiry.
+    if status.as_u16() == 404 {
+        return Ok(Err(LeaseRefusal::NotEnrolled));
+    }
 
     if !status.is_success() {
         return Ok(Err(LeaseRefusal::ServerError(status.as_u16())));
@@ -230,6 +235,8 @@ pub async fn request_lease_from_account(
 #[derive(Debug, PartialEq, Eq)]
 pub enum LeaseRefusal {
     RemoteSuspended,
+    /// The account answered 404 for this machine: the enrollment no longer exists.
+    NotEnrolled,
     ServerError(u16),
     ClientError(String),
 }
@@ -241,7 +248,8 @@ pub enum LeaseAttempt {
     Renewed,
     /// No new lease. The current lease (if any) stays authoritative until its own expiry.
     Kept,
-    /// The account refused remote access (`402 REMOTE_SUSPENDED`): the lease was revoked.
+    /// The account refused remote access (`402 REMOTE_SUSPENDED`) or no longer has this machine
+    /// (`404`): the lease was revoked.
     Revoked,
 }
 
@@ -290,6 +298,11 @@ pub async fn renew_host_lease(state: &HostLeaseState, context: &HostLeaseContext
             }
         }
         Ok(Err(LeaseRefusal::RemoteSuspended)) => {
+            state.revoke();
+            LeaseAttempt::Revoked
+        }
+        Ok(Err(LeaseRefusal::NotEnrolled)) => {
+            tracing::warn!("account has no enrollment for this machine; dropping the direct-path lease");
             state.revoke();
             LeaseAttempt::Revoked
         }

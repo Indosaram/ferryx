@@ -281,26 +281,9 @@ $secondaryUrl = $FerryxOrigin + "/download/ferryx-cli" + $versionQuery
 if ($FerryxVersion -eq "latest") {
     $releaseBaseUrl = "https://github.com/Indosaram/ferryx/releases/latest/download"
     # GitHub's "latest" release is whatever was marked latest last; a non-product release (a
-    # dev build, an SDK) can take it over and then carries no CLI or SHA256SUMS. Fall back to the
-    # newest stable v* release when the latest one has no checksums.
-    $latestHasSums = $true
-    try {
-        Invoke-WebRequest -Uri ($releaseBaseUrl + "/SHA256SUMS") -Method Head -UseBasicParsing -ErrorAction Stop | Out-Null
-    } catch {
-        $latestHasSums = $false
-    }
-    if (-not $latestHasSums) {
-        try {
-            $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/Indosaram/ferryx/releases?per_page=30" -UseBasicParsing -ErrorAction Stop
-            $stable = $releases | Where-Object { -not $_.draft -and -not $_.prerelease -and $_.tag_name -match '^v[0-9][0-9.]*$' } | Select-Object -First 1
-            if ($stable) {
-                Write-Host ("--> GitHub's latest release has no SHA256SUMS; using the newest stable release " + $stable.tag_name)
-                $releaseBaseUrl = "https://github.com/Indosaram/ferryx/releases/download/" + $stable.tag_name
-            }
-        } catch {
-            # Keep the latest URL; the checksum step below fails closed with a clear message.
-        }
-    }
+    # dev build, an SDK) can take it over and then carries no CLI or SHA256SUMS. The checksum step
+    # below switches to the newest stable v* release only when the latest one has none, so a
+    # healthy install makes no extra request.
 } else {
     $releaseBaseUrl = "https://github.com/Indosaram/ferryx/releases/download/v" + $FerryxVersion
 }
@@ -335,6 +318,20 @@ try {
     Write-Host ("--> Downloading SHA256SUMS from " + $releaseBaseUrl + " ...")
     $sumsFound = Get-FerryxChecksums -BaseUrl ($FerryxOrigin + "/download") -Query $versionQuery
     if (-not $sumsFound) { $sumsFound = Get-FerryxChecksums -BaseUrl $releaseBaseUrl -Query "" }
+    if ((-not $sumsFound) -and $FerryxVersion -eq "latest") {
+        try {
+            $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/Indosaram/ferryx/releases?per_page=30" -UseBasicParsing -ErrorAction Stop
+            $stable = $releases | Where-Object { -not $_.draft -and -not $_.prerelease -and $_.tag_name -match '^v[0-9][0-9.]*$' } | Select-Object -First 1
+            if ($stable) {
+                Write-Host ("--> GitHub's latest release has no SHA256SUMS; using the newest stable release " + $stable.tag_name)
+                $releaseBaseUrl = "https://github.com/Indosaram/ferryx/releases/download/" + $stable.tag_name
+                $githubUrl = $releaseBaseUrl + "/" + $artifactName
+                $sumsFound = Get-FerryxChecksums -BaseUrl $releaseBaseUrl -Query ""
+            }
+        } catch {
+            # Keep the latest URL; the checks below fail closed with a clear message.
+        }
+    }
     if (-not $sumsFound) {
         Write-FerryxError ("could not download SHA256SUMS from " + $releaseBaseUrl + "; refusing to install an unverified binary.")
         exit 1

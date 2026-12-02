@@ -1171,31 +1171,81 @@ pub(crate) fn authenticate_account_reader(
     state.read(|store| account_reader_in_store(store, headers, method, path))
 }
 
+/// Owners whose machines `user_id` may list and revoke: themselves, plus every member of their
+/// team when they own or administer it. The plan limit counts the whole team pool, so a team
+/// admin must be able to see and free any of its slots, not only their own.
+fn manageable_owner_ids(store: &AccountStore, user_id: &str) -> std::collections::HashSet<String> {
+    let mut owners = std::collections::HashSet::from([user_id.to_owned()]);
+    let admin_of = store
+        .org_members
+        .values()
+        .filter(|member| member.user_id == user_id && store.orgs.contains_key(&member.org_id))
+        .filter(|member| {
+            matches!(
+                member.role.as_str(),
+                crate::account::billing::routes::ROLE_OWNER | crate::account::billing::routes::ROLE_ADMIN
+            )
+        })
+        .map(|member| member.org_id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    owners.extend(
+        store
+            .org_members
+            .values()
+            .filter(|member| admin_of.contains(&member.org_id))
+            .map(|member| member.user_id.clone()),
+    );
+    owners
+}
+
 pub async fn revoke_machine(
     State(state): State<Arc<AccountState>>,
     axum::extract::Path(record_id): axum::extract::Path<String>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let path = format!("/api/account/v1/machines/{record_id}/revoke");
-    state.mutate(|store| {
-        // Authenticate inside the mutation so a concurrently revoked caller cannot remove peers.
-        let user = account_reader_in_store(store, &headers, "POST", &path)?;
-        let machine = store.machines.get(&record_id).ok_or_else(||
-            ApiError::new(StatusCode::NOT_FOUND, "NOT_FOUND", "no such machine"))?;
-        if machine.owner_user_id != user.user_id {
-            return Err(ApiError::new(StatusCode::FORBIDDEN, "MACHINE_OWNER_MISMATCH", "the machine belongs to a different owner"));
-        }
-        // Removing the enrollment frees its slot and invalidates grants/leases that reference it.
-        // A later enrollment receives a fresh record id, so old capabilities cannot revive.
-        // The grants rows must go in the same mutation: they carry a foreign key on the machine
-        // record, so a save that kept them would fail to re-insert them against the deleted row
-        // and the whole revoke (slot included) would roll back.
-        store.machines.remove(&record_id);
-        store
-            .grants
-            .retain(|_, grant| grant.machine_record_id != record_id);
-        Ok(())
-    })?;
+    let state = state.clone();
+    // The store mutation is a SQLite transaction plus a full load and save: synchronous disk IO
+    // that must stay off the async runtime threads.
+    run_account_blocking(move || {
+        state.mutate(|store| {
+            // Authenticate inside the mutation so a concurrently revoked caller cannot remove peers.
+            let user = account_reader_in_store(store, &headers, "POST", &path)?;
+            // A missing record and one this caller may not manage answer the same way, so the
+            // route does not reveal which machine ids exist on other accounts.
+            let machine = store
+                .machines
+                .get(&record_id)
+                .filter(|machine| manageable_owner_ids(store, &user.user_id).contains(&machine.owner_user_id))
+                .cloned()
+                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "MACHINE_NOT_FOUND", "no such machine on this account"))?;
+            // Removing the enrollment frees its slot and drops its grants. Its direct-path lease is
+            // not revocable from here (leases are verified offline), so the host drops it on its
+            // next renewal, which the account answers with 404 for a machine it no longer has.
+            // A later enrollment receives a fresh record id, so old capabilities cannot revive.
+            // The grants rows must go in the same mutation: they carry a foreign key on the machine
+            // record, so a save that kept them would fail to re-insert them against the deleted row
+            // and the whole revoke (slot included) would roll back.
+            store.machines.remove(&record_id);
+            store
+                .grants
+                .retain(|_, grant| grant.machine_record_id != record_id);
+            // A supervisor lease held by the revoked machine would keep refusing its siblings
+            // until the lease timed out; release it now so another machine can take over.
+            let now = now_secs();
+            for lease in store.supervisor_leases.values_mut() {
+                if lease.holder_machine_id == machine.machine_id && !lease.released {
+                    lease.released = true;
+                    lease.expires_at = now;
+                    lease.reserved_for = None;
+                    lease.reserved_fence = None;
+                    lease.updated_at = now;
+                }
+            }
+            Ok(())
+        })
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1203,18 +1253,23 @@ pub async fn list_machines(
     State(state): State<Arc<AccountState>>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<MachineViewResponse>>, ApiError> {
-    let user = authenticate_account_reader(&state, &headers, "GET", "/api/account/v1/machines")?;
-    let now = now_secs();
-    state
-        .read(|store| {
+    let state = state.clone();
+    // One store load serves both the authentication and the listing, on a blocking thread.
+    run_account_blocking(move || {
+        let now = now_secs();
+        state.read(|store| {
+            let user = account_reader_in_store(store, &headers, "GET", "/api/account/v1/machines")?;
+            let owners = manageable_owner_ids(store, &user.user_id);
             Ok(store
                 .machines
                 .values()
-                .filter(|machine| machine.owner_user_id == user.user_id)
+                .filter(|machine| owners.contains(&machine.owner_user_id))
                 .map(|machine| state.machine_view(machine, now))
                 .collect())
         })
-        .map(Json)
+    })
+    .await
+    .map(Json)
 }
 
 impl From<&MachineRecord> for MachineViewResponse {
@@ -1660,6 +1715,21 @@ pub async fn enroll(
                         enrolled_at: machine.enrolled_at,
                         last_seen_at: now,
                     };
+                    // A re-key under a new machine id keeps the record (and its slot); rows that
+                    // name the machine by its old id would otherwise point at nothing.
+                    if machine.machine_id != updated.machine_id {
+                        for lease in store.supervisor_leases.values_mut() {
+                            if lease.holder_machine_id == machine.machine_id {
+                                lease.holder_machine_id = updated.machine_id.clone();
+                                lease.updated_at = now;
+                            }
+                        }
+                        for pending in store.machine_requests.values_mut() {
+                            if pending.machine_id == machine.machine_id {
+                                pending.machine_id = updated.machine_id.clone();
+                            }
+                        }
+                    }
                     store
                         .machines
                         .insert(updated.machine_record_id.clone(), updated.clone());
@@ -3655,8 +3725,9 @@ mod tests {
         )
         .await
         .expect_err("a different owner must not revoke the machine");
-        assert_eq!(error.status, StatusCode::FORBIDDEN);
-        assert_eq!(error.code, "MACHINE_OWNER_MISMATCH");
+        // Indistinguishable from a missing record: the route must not confirm that the id exists.
+        assert_eq!(error.status, StatusCode::NOT_FOUND);
+        assert_eq!(error.code, "MACHINE_NOT_FOUND");
 
         let store = state.load().expect("reload after refused revoke");
         assert!(store.machines.contains_key("rec-victim"), "the machine must survive");
@@ -3670,6 +3741,121 @@ mod tests {
         .await
         .expect_err("an unknown record id must 404");
         assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        assert_eq!(missing.code, error.code, "missing and foreign records answer alike");
+    }
+
+    #[tokio::test]
+    async fn a_team_admin_lists_and_revokes_a_member_machine_but_a_member_cannot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+        let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
+        let admin = "team-admin";
+        let member = "team-member";
+        let admin_token = seed_user_with_session(&state, admin);
+        let member_token = seed_user_with_session(&state, member);
+        let member_machine = test_identity("team-member-machine");
+        let admin_machine = test_identity("team-admin-machine");
+        seed_machine_with_grant(&state, member, &member_machine, "rec-member", 1);
+        seed_machine_with_grant(&state, admin, &admin_machine, "rec-admin", 1);
+        state
+            .mutate(|store| {
+                store.orgs.insert(
+                    "org-1".into(),
+                    crate::account::store::OrgRecord {
+                        org_id: "org-1".into(),
+                        owner_user_id: admin.into(),
+                        name: "Team".into(),
+                        created_at: 1,
+                    },
+                );
+                for (user, role) in [(admin, "admin"), (member, "member")] {
+                    store.org_members.insert(
+                        format!("org-1:{user}"),
+                        crate::account::store::OrgMemberRecord {
+                            org_id: "org-1".into(),
+                            user_id: user.into(),
+                            role: role.into(),
+                            joined_at: 1,
+                        },
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let listed = list_machines(State(state.clone()), bearer_headers(&admin_token)).await.expect("admin list");
+        let mut ids: Vec<&str> = listed.0.iter().map(|m| m.machine_record_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["rec-admin", "rec-member"], "an admin sees every slot of the team pool");
+
+        let listed = list_machines(State(state.clone()), bearer_headers(&member_token)).await.expect("member list");
+        assert_eq!(
+            listed.0.iter().map(|m| m.machine_record_id.as_str()).collect::<Vec<_>>(),
+            vec!["rec-member"],
+            "a plain member sees only its own machines"
+        );
+
+        let refused = revoke_machine(
+            State(state.clone()),
+            axum::extract::Path("rec-admin".to_string()),
+            bearer_headers(&member_token),
+        )
+        .await
+        .expect_err("a member must not revoke the admin's machine");
+        assert_eq!(refused.status, StatusCode::NOT_FOUND);
+
+        revoke_machine(
+            State(state.clone()),
+            axum::extract::Path("rec-member".to_string()),
+            bearer_headers(&admin_token),
+        )
+        .await
+        .expect("an admin frees a member's slot");
+        assert!(!state.load().unwrap().machines.contains_key("rec-member"));
+    }
+
+    #[tokio::test]
+    async fn revoking_the_supervisor_lease_holder_releases_its_lease() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+        let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
+        let user_id = "lease-owner";
+        let token = seed_user_with_session(&state, user_id);
+        let holder = test_identity("lease-holder");
+        seed_machine_with_grant(&state, user_id, &holder, "rec-holder", 1);
+        let far = now_secs() + 3600;
+        state
+            .mutate(|store| {
+                store.supervisor_leases.insert(
+                    user_id.into(),
+                    crate::account::store::SupervisorLeaseRecord {
+                        user_id: user_id.into(),
+                        holder_machine_id: holder.machine_id.clone(),
+                        fence: 7,
+                        expires_at: far,
+                        checkpoint_id: None,
+                        checkpoint_at: None,
+                        released: false,
+                        reserved_for: None,
+                        reserved_fence: None,
+                        updated_at: 1,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        revoke_machine(
+            State(state.clone()),
+            axum::extract::Path("rec-holder".to_string()),
+            bearer_headers(&token),
+        )
+        .await
+        .expect("revoke the holder");
+        let lease = state.load().unwrap().supervisor_leases.get(user_id).cloned().expect("lease row kept");
+        assert!(lease.released, "the revoked holder's lease is released");
+        assert!(lease.expires_at < far, "and no longer blocks a sibling until its old expiry");
+        assert_eq!(lease.fence, 7, "the fence never moves backwards");
     }
 
     #[tokio::test]

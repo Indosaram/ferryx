@@ -1092,7 +1092,14 @@ impl RelayClient {
         capabilities: &[String],
     ) -> anyhow::Result<()> {
         // Set only after authentication succeeds. Drop clears every exit, including a later reject.
+        let reconnected = self.control_health.lock().relay_last_disconnect_at.is_some();
         let _admitted = ControlChannelAdmission::admit(&self.control_accepted, &self.control_health);
+        // The control link came back after a drop: the network most likely changed (sleep, Wi-Fi
+        // switch, VPN). Direct hole punches that kept failing may work now, so their backoff is
+        // reset instead of holding every host on the relay for up to the full retry cap.
+        if reconnected {
+            crate::paired_host::direct_route::GLOBAL_DIRECT_ROUTES.clear_backoff_all();
+        }
         let _lease_capability = LeaseCapabilityPublication::publish(
             &self.lease.capability,
             capabilities

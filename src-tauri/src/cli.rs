@@ -2562,7 +2562,7 @@ pub enum AccountCliCommand {
     Machines(account_machines::Command),
 }
 
-const ACCOUNT_USAGE: &str = "expected `ferryx account <enroll|login|plan|machines>`\n  enroll: `ferryx account enroll (--code <code>|--code-file <path>) [--origin <url>]` (--code-file keeps the enrollment code out of argv and out of a process listing)\n  login:  `ferryx account login [--email <email>] [--origin <url>]`\n  plan:   `ferryx account plan [--json] [--origin <url>]` (uses an environment/saved session, otherwise the enrolled identity)\n  machines: `ferryx-cli account machines [--json]` or `ferryx-cli account machines remove <id|--duplicates> [--yes] [--json]`";
+const ACCOUNT_USAGE: &str = "expected `ferryx account <enroll|login|plan|machines>`\n  enroll: `ferryx account enroll (--code <code>|--code-file <path>) [--origin <url>]` (--code-file keeps the enrollment code out of argv and out of a process listing)\n  login:  `ferryx account login [--email <email>] [--origin <url>]`\n  plan:   `ferryx account plan [--json] [--origin <url>]` (uses an environment/saved session, otherwise the enrolled identity)\n  machines: `ferryx-cli account machines [--json] [--origin <url>]` or `ferryx-cli account machines remove <id|--duplicates> [--yes] [--force] [--json] [--origin <url>]`";
 
 pub fn parse_account_cli<I, T>(args: I) -> Result<AccountCliCommand, String>
 where
@@ -2714,8 +2714,17 @@ fn account_cli_origin(origin: Option<String>) -> Result<String, AccountCliError>
             Err(error) => match enrolled_origin() {
                 Some(origin) => crate::account::origin::normalize_account_origin(&origin)
                     .map_err(|error| AccountCliError::usage(error.to_string())),
-                None if error.code == "ACCOUNT_ORIGIN_UNSET" => crate::account::origin::account_origin()
-                    .map_err(|error| AccountCliError::usage(error.to_string())),
+                None if error.code == "ACCOUNT_ORIGIN_UNSET" => {
+                    // Nothing configured and nothing enrolled: use the hosted service, but say so
+                    // before any email, code or session goes to it. A self-hosted operator who
+                    // forgot FERRYX_ACCOUNT_ORIGIN sees where the request is headed and can stop.
+                    let origin = crate::account::origin::account_origin()
+                        .map_err(|error| AccountCliError::usage(error.to_string()))?;
+                    eprintln!(
+                        "Using the hosted account service {origin}; set FERRYX_ACCOUNT_ORIGIN or pass --origin to use your own."
+                    );
+                    Ok(origin)
+                }
                 None => Err(AccountCliError::usage(error.to_string())),
             },
         },
@@ -2850,7 +2859,7 @@ pub fn run_account_cli(command: AccountCliCommand) -> Result<(), AccountCliError
             Ok(())
         }
         AccountCliCommand::Machines(command) => {
-            let origin = account_cli_origin(None)?;
+            let origin = account_cli_origin(command.origin())?;
             account_cli_runtime()?.block_on(account_machines::run(command, &origin))
         }
         AccountCliCommand::Plan { json, origin } => {

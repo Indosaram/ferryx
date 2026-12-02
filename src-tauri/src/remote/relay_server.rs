@@ -4925,15 +4925,52 @@ async fn download_version_handler() -> axum::Json<serde_json::Value> {
     download_version_from_dirs(download_candidate_dirs(std::env::var_os("FERRYX_DOWNLOADS_DIR"))).await
 }
 
-// Hash large artifacts incrementally without blocking the async runtime.
+/// Digests of staged artifacts keyed by path, size and modification time. The download routes are
+/// unauthenticated, so a staged binary is hashed once per version of the file, never per request:
+/// re-reading tens of megabytes on every `.sha256` or `SHA256SUMS` hit would let anyone keep
+/// the relay's disk and CPU busy.
+static STAGED_DIGESTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (u64, std::time::SystemTime, String)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The `<sha256>  <artifact>` line a staged `SHA256SUMS` already carries for `artifact`.
+async fn staged_inventory_line(dir: &std::path::Path, artifact: &str) -> Option<String> {
+    for name in ["SHA256SUMS", "SHA256SUMS.txt"] {
+        let Ok(text) = tokio::fs::read_to_string(dir.join(name)).await else { continue };
+        let line = text.lines().find(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next().is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+                && fields.next().map(|file| file.trim_start_matches('*')) == Some(artifact)
+        });
+        if let Some(line) = line {
+            return Some(format!("{}\n", line.trim_end()));
+        }
+    }
+    None
+}
+
+// Hash large artifacts incrementally without blocking the async runtime, once per file version.
 async fn staged_artifact_checksum(dir: &std::path::Path, artifact: &str) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncReadExt;
     let path = dir.join(artifact);
-    if !tokio::fs::symlink_metadata(&path).await?.file_type().is_file() {
+    let metadata = tokio::fs::symlink_metadata(&path).await?;
+    if !metadata.file_type().is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular artifact"));
     }
-    let mut file = tokio::fs::File::open(path).await?;
+    let size = metadata.len();
+    let modified = metadata.modified()?;
+    if let Some((cached_size, cached_modified, digest)) = STAGED_DIGESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&path)
+        .cloned()
+    {
+        if cached_size == size && cached_modified == modified {
+            return Ok(format!("{digest}  {artifact}\n"));
+        }
+    }
+    let mut file = tokio::fs::File::open(&path).await?;
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 64 * 1024];
     loop {
@@ -4941,7 +4978,12 @@ async fn staged_artifact_checksum(dir: &std::path::Path, artifact: &str) -> std:
         if count == 0 { break; }
         hash.update(&buffer[..count]);
     }
-    Ok(format!("{:x}  {artifact}\n", hash.finalize()))
+    let digest = format!("{:x}", hash.finalize());
+    STAGED_DIGESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(path, (size, modified, digest.clone()));
+    Ok(format!("{digest}  {artifact}\n"))
 }
 
 /// Internal artifact download implementation searching caller-provided candidate directories.
@@ -4971,7 +5013,13 @@ async fn download_cli_artifact_with_version(
             if staged_download_version(&dir).await.as_deref() != Some(version) { continue; }
         }
         if let Some(binary) = artifact.strip_suffix(".sha256") {
-            // Only derive a checksum when this directory also supplies the binary.
+            // The staged inventory is authoritative and costs no hashing; derive a digest only for
+            // a legacy directory without one, and only when this directory supplies the binary.
+            if tokio::fs::symlink_metadata(dir.join(binary)).await.is_ok_and(|meta| meta.file_type().is_file()) {
+                if let Some(line) = staged_inventory_line(&dir, binary).await {
+                    return line.into_response();
+                }
+            }
             match staged_artifact_checksum(&dir, binary).await {
                 Ok(checksum) => return checksum.into_response(),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -12174,6 +12222,43 @@ mod tests {
         assert!(value["staged"].is_null());
         handle.abort();
         assert!(handle.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn staged_digest_is_computed_once_per_file_version() {
+        use sha2::{Digest, Sha256};
+        let staging = tempfile::tempdir().unwrap();
+        let artifact = "ferryx-cli-linux-amd64";
+        let path = staging.path().join(artifact);
+        std::fs::write(&path, b"first payload").unwrap();
+        let first = staged_artifact_checksum(staging.path(), artifact).await.unwrap();
+        assert_eq!(first, format!("{:x}  {artifact}\n", Sha256::digest(b"first payload")));
+        assert!(
+            STAGED_DIGESTS.lock().unwrap().contains_key(&path),
+            "the digest is cached after the first request"
+        );
+        // A replaced file (new size) is hashed again rather than answered from the cache.
+        std::fs::write(&path, b"a different, longer payload").unwrap();
+        let second = staged_artifact_checksum(staging.path(), artifact).await.unwrap();
+        assert_eq!(second, format!("{:x}  {artifact}\n", Sha256::digest(b"a different, longer payload")));
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn per_artifact_checksum_comes_from_the_staged_inventory() {
+        let staging = tempfile::tempdir().unwrap();
+        let artifact = "ferryx-cli-linux-amd64";
+        std::fs::write(staging.path().join(artifact), b"payload").unwrap();
+        // The inventory is authoritative: its line is served verbatim, without hashing the file.
+        let recorded = format!("{}  {artifact}\n", "a".repeat(64));
+        std::fs::write(staging.path().join("SHA256SUMS"), format!("{}  other\n{recorded}", "b".repeat(64))).unwrap();
+        assert_eq!(staged_inventory_line(staging.path(), artifact).await.as_deref(), Some(recorded.as_str()));
+        let (url, handle) = spawn_test_download_relay_with_dirs(vec![staging.path().to_path_buf()]).await;
+        let body = reqwest::get(format!("{url}/download/{artifact}.sha256")).await.unwrap().text().await.unwrap();
+        assert_eq!(body, recorded);
+        handle.abort();
+        let _ = handle.await;
     }
 
     #[tokio::test]

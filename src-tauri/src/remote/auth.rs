@@ -1394,7 +1394,17 @@ impl AuthManager {
             }
         };
         if touched && self.last_persisted_at.read().elapsed() >= LAST_SEEN_PERSIST_INTERVAL {
-            self.persist_best_effort();
+            // Called from the attach handshake on an async worker: the snapshot write is
+            // synchronous disk IO, so it goes to a blocking thread instead of stalling the worker.
+            // Stamping first keeps a burst of attaches from queueing a write each.
+            *self.last_persisted_at.write() = Instant::now();
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => {
+                    let manager = self.clone();
+                    drop(runtime.spawn_blocking(move || manager.persist_best_effort()));
+                }
+                Err(_) => self.persist_best_effort(),
+            }
         }
         touched
     }

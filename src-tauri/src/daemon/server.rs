@@ -2307,6 +2307,8 @@ fn ingress_publish_identity(
 /// How often the daemon re-pairs account machines on its own (see `spawn_account_reconcile`).
 /// An already-usable host costs one inventory read per pass, so this stays cheap.
 const ACCOUNT_RECONCILE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// Shortest gap between two reconcile passes woken by attach-key refusals.
+const ACCOUNT_RECONCILE_WAKE_FLOOR: Duration = Duration::from_secs(30);
 const MACHINE_IDENTITY_PROBE_FLOOR: Duration = Duration::from_secs(2);
 /// Longest wait between probes. kimi and gjc create their session file only after the first
 /// persisted message, so a pane can sit at a fresh prompt for a while before discovery can work.
@@ -5842,8 +5844,24 @@ impl DaemonServer {
             let mut ticks = tokio::time::interval(interval);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_blocked: Option<String> = None;
+            let mut last_woken: Option<tokio::time::Instant> = None;
             loop {
-                ticks.tick().await;
+                // Reconcile on the interval, and at once when a host refuses this client's
+                // attach key: that refusal is exactly the stale binding a pass repairs.
+                tokio::select! {
+                    _ = ticks.tick() => {}
+                    _ = crate::paired_host::attach::ATTACH_KEY_REFUSED_WAKE.notified() => {
+                        // Attaches retry on their own cadence; a refusal on each must not turn
+                        // into an account request each, so woken passes are spaced out.
+                        if let Some(last) = last_woken {
+                            let since = tokio::time::Instant::now().duration_since(last);
+                            if since < ACCOUNT_RECONCILE_WAKE_FLOOR {
+                                tokio::time::sleep(ACCOUNT_RECONCILE_WAKE_FLOOR - since).await;
+                            }
+                        }
+                        last_woken = Some(tokio::time::Instant::now());
+                    }
+                }
                 let Some(daemon) = server.upgrade() else { break };
                 if !Self::owns_paired_host_inventory(&server) {
                     break;

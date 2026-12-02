@@ -188,16 +188,7 @@ fi
 
 # GitHub's "latest" release is whatever was marked latest last, which a non-product release
 # (a dev build, an SDK) can take over; it then carries no CLI or SHA256SUMS. When the latest
-# release has no checksums, fall back to the newest stable `v*` release.
-url_exists() {
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsIL "$1" >/dev/null 2>&1
-  elif command -v wget >/dev/null 2>&1; then
-    wget -q --spider "$1" >/dev/null 2>&1
-  else
-    return 1
-  fi
-}
+# release has no checksums, the GitHub fallback below switches to the newest stable `v*` release.
 newest_stable_tag() {
   api="https://api.github.com/repos/Indosaram/ferryx/releases?per_page=30"
   if command -v curl >/dev/null 2>&1; then
@@ -217,13 +208,17 @@ newest_stable_tag() {
       if (tag ~ /^v[0-9][0-9.]*$/ && draft == "false" && pre == "false") { print tag; exit }
     }'
 }
-if [ "$FERRYX_VERSION" = "latest" ] && ! url_exists "${RELEASE_BASE_URL}/SHA256SUMS"; then
+# Moves the GitHub URLs from "latest" to the newest stable release. Only ever called after the
+# latest release failed to provide checksums, so a healthy install makes no extra request.
+use_newest_stable_release() {
+  [ "$FERRYX_VERSION" = "latest" ] || return 1
   stable_tag="$(newest_stable_tag || true)"
-  if [ -n "$stable_tag" ]; then
-    echo "--> GitHub's latest release has no SHA256SUMS; using the newest stable release ${stable_tag}"
-    RELEASE_BASE_URL="https://github.com/Indosaram/ferryx/releases/download/${stable_tag}"
-  fi
-fi
+  [ -n "$stable_tag" ] || return 1
+  echo "--> GitHub's latest release has no SHA256SUMS; using the newest stable release ${stable_tag}"
+  RELEASE_BASE_URL="https://github.com/Indosaram/ferryx/releases/download/${stable_tag}"
+  GITHUB_URL="${RELEASE_BASE_URL}/${ARTIFACT_NAME}"
+  GITHUB_BUNDLE_URL="${RELEASE_BASE_URL}/${BUNDLE_ARTIFACT_NAME}"
+}
 GITHUB_URL="${RELEASE_BASE_URL}/${ARTIFACT_NAME}"
 PRIMARY_BUNDLE_URL="${FERRYX_ORIGIN}/download/${BUNDLE_ARTIFACT_NAME}${VERSION_QUERY}"
 GITHUB_BUNDLE_URL="${RELEASE_BASE_URL}/${BUNDLE_ARTIFACT_NAME}"
@@ -339,7 +334,10 @@ fetch_checksums() {
 }
 checksums_for_url() {
   case "$1" in
-    https://github.com/*) fetch_checksums "$RELEASE_BASE_URL" "" ;;
+    https://github.com/*)
+      fetch_checksums "$RELEASE_BASE_URL" "" && return 0
+      use_newest_stable_release && fetch_checksums "$RELEASE_BASE_URL" ""
+      ;;
     *) fetch_checksums "${FERRYX_ORIGIN}/download" "$VERSION_QUERY" ;;
   esac
 }

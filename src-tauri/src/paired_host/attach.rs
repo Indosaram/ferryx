@@ -89,7 +89,54 @@ async fn pin_attach(
         enrollment_epoch,
     )
     .await
-    .map_err(anyhow::Error::new)
+    .map_err(|error| attach_failure(machine_id, error))
+}
+
+/// The host refused this client's attach key (see [`crate::remote::attach_crypto::AttachError::KeyNotBound`]).
+pub const ATTACH_KEY_NOT_BOUND: &str = "ATTACH_KEY_NOT_BOUND";
+
+/// Machines whose host refused this client's attach key since the last successful re-pair.
+/// Account reconciliation treats them as needing a fresh grant even when their enrollment epoch
+/// still matches the inventory, which is the case a re-enrollment-only check could never repair.
+static ATTACH_KEY_REFUSED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Woken whenever a host refuses this client's attach key, so the daemon re-pairs right away
+/// instead of waiting for its next periodic reconcile.
+pub(crate) static ATTACH_KEY_REFUSED_WAKE: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+pub(crate) fn note_attach_key_refused(machine_id: &str) {
+    tracing::info!(machine_id, "host refused this client's attach key; queued for re-pairing");
+    ATTACH_KEY_REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(machine_id.to_owned());
+    ATTACH_KEY_REFUSED_WAKE.notify_one();
+}
+
+/// True while `machine_id` waits for a re-pair because its host refused the attach key.
+pub(crate) fn attach_key_refused(machine_id: &str) -> bool {
+    ATTACH_KEY_REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(machine_id)
+}
+
+/// Called once a re-pair succeeded, so the machine is again trusted on its epoch alone.
+pub(crate) fn clear_attach_key_refused(machine_id: &str) {
+    ATTACH_KEY_REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(machine_id);
+}
+
+fn attach_failure(machine_id: &str, error: crate::remote::attach_crypto::AttachError) -> anyhow::Error {
+    if matches!(error, crate::remote::attach_crypto::AttachError::KeyNotBound) {
+        note_attach_key_refused(machine_id);
+        return anyhow::anyhow!(ATTACH_KEY_NOT_BOUND);
+    }
+    anyhow::Error::new(error)
 }
 
 /// Typed failure for an attach race in which every candidate was rejected because it named a
@@ -270,6 +317,8 @@ pub async fn attach_paired_session_with_candidates_and_path(
         let epoch = enrollment_epoch.to_string();
         let rejected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let rejections = Arc::clone(&rejected);
+        let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refusals = Arc::clone(&refused);
 
         // The direct attempt is a PROBE: it either answers quickly or it does not, and a slow
         // direct dial says nothing about the machine. The relay can only be reached through a cold
@@ -286,6 +335,7 @@ pub async fn attach_paired_session_with_candidates_and_path(
                 let s = sid.clone();
                 let e = epoch.clone();
                 let rejections = Arc::clone(&rejections);
+                let key_refusals = Arc::clone(&refusals);
                 async move {
                     if !candidate_names_expected_machine(&candidate, &m) {
                         rejections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -307,7 +357,11 @@ pub async fn attach_paired_session_with_candidates_and_path(
                         &e,
                     )
                     .await
-                    .map_err(|_| ())?;
+                    .map_err(|error| {
+                        if matches!(error, crate::remote::attach_crypto::AttachError::KeyNotBound) {
+                            key_refusals.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    })?;
                     Ok((attached, start.elapsed()))
                 }
             },
@@ -323,6 +377,14 @@ pub async fn attach_paired_session_with_candidates_and_path(
         // rather than re-dialled: nothing here was ever dialled in the first place.
         if rejected.load(std::sync::atomic::Ordering::SeqCst) == candidates.len() {
             return Err(anyhow::anyhow!(ATTACH_IDENTITY_MISMATCH));
+        }
+
+        // The host answered and refused this client's attach key: the binding is gone, not the
+        // network. Report it typed and queue a re-pair, so the next reconcile redeems a fresh
+        // grant instead of trusting an inventory row whose enrollment epoch still matches.
+        if refused.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            note_attach_key_refused(machine_id);
+            return Err(anyhow::anyhow!(ATTACH_KEY_NOT_BOUND));
         }
 
         // Every remaining candidate was tried and none attached. Falling through would dial a route this
@@ -357,7 +419,7 @@ pub async fn attach_paired_session_with_candidates_and_path(
         enrollment_epoch,
     )
     .await
-    .map_err(anyhow::Error::new)?;
+    .map_err(|error| attach_failure(machine_id, error))?;
 
     confirm_attach_origin(session_id, &chosen_origin);
 
@@ -433,6 +495,30 @@ pub async fn attach_relay_session_with_candidates_and_path(
         AttachCandidates { paths, http_client: None },
     )
     .await
+}
+
+#[cfg(test)]
+mod key_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_attach_key_queues_the_machine_until_it_is_re_paired() {
+        let machine = "machine-key-refusal-test";
+        assert!(!attach_key_refused(machine));
+        let error = attach_failure(machine, crate::remote::attach_crypto::AttachError::KeyNotBound);
+        assert_eq!(error.to_string(), ATTACH_KEY_NOT_BOUND);
+        assert!(attach_key_refused(machine), "the refusal must queue a re-pair");
+        clear_attach_key_refused(machine);
+        assert!(!attach_key_refused(machine));
+    }
+
+    #[test]
+    fn other_attach_failures_do_not_queue_a_re_pair() {
+        let machine = "machine-key-refusal-other-test";
+        let error = attach_failure(machine, crate::remote::attach_crypto::AttachError::StreamClosed);
+        assert_eq!(error.to_string(), "ATTACH_STREAM_CLOSED");
+        assert!(!attach_key_refused(machine));
+    }
 }
 
 #[cfg(test)]

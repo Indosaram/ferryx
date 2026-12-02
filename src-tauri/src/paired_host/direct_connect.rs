@@ -175,7 +175,12 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
             }
         }
         failures = failures.saturating_add(1);
-        tokio::time::sleep(worker_backoff(failures)).await;
+        // A network change (the relay link came back after a drop) ends the wait early: the
+        // failures above may have been caused by the old network, not by this host.
+        tokio::select! {
+            _ = tokio::time::sleep(worker_backoff(failures)) => {}
+            _ = super::direct_route::NETWORK_CHANGED.notified() => failures = 0,
+        }
     }
 }
 
