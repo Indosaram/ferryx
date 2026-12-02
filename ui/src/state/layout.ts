@@ -791,6 +791,87 @@ export function normalizeLayout(state: LayoutState): LayoutState {
   return normalizeLayoutInternal(state, false);
 }
 
+/**
+ * Repairs one tab against the sessions that actually exist.
+ *
+ * A leaf whose terminal session is gone has nothing to attach to. Left in place it renders a
+ * blank pane and keeps republishing it, so every window that restores the tab inherits a pane
+ * with no PTY; removing the leaf - and, once nothing live is left, the tab - is what stops a
+ * stale snapshot from erasing the panes a valid one describes. Non-terminal leaves are never
+ * touched: a file, browser, changes or remote-desktop pane holds no session to lose.
+ *
+ * `sessionExists` is answered by the caller's already-filtered session map, so a session it
+ * deliberately retains is never mistaken for a missing one.
+ */
+export function pruneTabWithoutSessions(
+  layout: LayoutState,
+  tab: WorkspaceTab,
+  sessionExists: (sessionId: string) => boolean,
+): LayoutState {
+  const tabLayout = layout.layoutsByTabId[tab.id];
+  if (!tabLayout) return layout;
+
+  const primarySessionId = isTerminalTab(tab) ? tab.sessionId : "";
+  const sessionIdFor = (leafId: string) => tabLayout.sessionIdsByLeafId?.[leafId] ?? primarySessionId;
+  // Absent content means a terminal pane: layouts saved before panes carried content only name
+  // their sessions, and dropping those leaves would empty every restored tab.
+  const isTerminalLeaf = (leafId: string) => {
+    const content = tabLayout.contentsByLeafId?.[leafId];
+    return !content || content.kind === "terminal";
+  };
+
+  let root = tabLayout.root;
+  let changed = false;
+  for (const leafId of collectLeafIds(tabLayout.root)) {
+    if (!isTerminalLeaf(leafId)) continue;
+    const sessionId = sessionIdFor(leafId);
+    if (!sessionId || sessionExists(sessionId)) continue;
+    const nextRoot = removeLeaf(root, leafId);
+    if (!nextRoot) return layoutReducer(layout, { type: "CLOSE_TAB", tabId: tab.id });
+    root = nextRoot;
+    changed = true;
+  }
+  if (!changed) return layout;
+
+  const leafIds = collectLeafIds(root);
+  const hasLiveLeaf = leafIds.some((leafId) => {
+    if (!isTerminalLeaf(leafId)) return true;
+    const sessionId = sessionIdFor(leafId);
+    return Boolean(sessionId && sessionExists(sessionId));
+  });
+  if (!hasLiveLeaf) return layoutReducer(layout, { type: "CLOSE_TAB", tabId: tab.id });
+
+  const leafIdSet = new Set(leafIds);
+  const sessionIdsByLeafId = Object.fromEntries(
+    Object.entries(tabLayout.sessionIdsByLeafId ?? {}).filter(
+      ([leafId, sessionId]) => leafIdSet.has(leafId) && (!sessionId || sessionExists(sessionId)),
+    ),
+  );
+  const contentsByLeafId = tabLayout.contentsByLeafId
+    ? Object.fromEntries(Object.entries(tabLayout.contentsByLeafId).filter(([leafId]) => leafIdSet.has(leafId)))
+    : undefined;
+  const activeLeafId = tabLayout.activeLeafId && leafIdSet.has(tabLayout.activeLeafId)
+    ? tabLayout.activeLeafId
+    : (leafIds[0] ?? tabLayout.activeLeafId);
+  const expandedLeafId = tabLayout.expandedLeafId && leafIdSet.has(tabLayout.expandedLeafId)
+    ? tabLayout.expandedLeafId
+    : null;
+  return {
+    ...layout,
+    layoutsByTabId: {
+      ...layout.layoutsByTabId,
+      [tab.id]: {
+        ...tabLayout,
+        root,
+        activeLeafId,
+        expandedLeafId,
+        sessionIdsByLeafId,
+        ...(contentsByLeafId ? { contentsByLeafId } : {}),
+      },
+    },
+  };
+}
+
 export function toPaneContent(raw: unknown, fallbackSessionId = ""): PaneContent {
   if (raw && typeof raw === "object" && "kind" in raw) {
     const item = raw as {

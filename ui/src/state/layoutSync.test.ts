@@ -135,6 +135,33 @@ describe("applySharedLayout", () => {
     expect(layout.activeTabId).toBe("tab");
   });
 
+  it("never mints a shared-session ghost for a leaf that names no backend", () => {
+    // A leaf published with an empty backend is the "no PTY" marker: the host wrote it for a
+    // pane it could not resolve. Minting a frontend id here names a session that is never
+    // created, and because that id is truthy the restore path keeps it instead of falling back
+    // to a live session, so the blank pane persists across restarts and republishes as empty.
+    const orphaned: SharedLayout = {
+      workspaceId: "ws",
+      revision: 9,
+      tabs: [{
+        id: "tab", kind: "terminal", label: "tab", pinned: false,
+        paneTree: {
+          type: "split", direction: "horizontal", ratio: 0.5,
+          first: { type: "leaf", leafId: "leaf-live", backendSessionId: "backend-1" },
+          second: { type: "leaf", leafId: "leaf-gone", backendSessionId: "" },
+        },
+      }],
+    };
+    const { layout, unattachedBackendSessionIds } = applySharedLayout(
+      createLayoutState(), orphaned, (id) => (id === "backend-1" ? "s1" : null),
+    );
+    const panes = layout.layoutsByTabId.tab;
+    expect(panes.sessionIdsByLeafId["leaf-gone"]).toBe("");
+    expect(panes.sessionIdsByLeafId["leaf-live"]).toBe("s1");
+    expect(Object.values(panes.sessionIdsByLeafId).some((id) => id.startsWith("shared-session:"))).toBe(false);
+    expect(unattachedBackendSessionIds).toEqual([]);
+  });
+
   it("reports leaves whose backend session has no local proxy yet", () => {
     const { layout, unattachedBackendSessionIds } = applySharedLayout(createLayoutState(), doc, () => null);
     expect(unattachedBackendSessionIds).toEqual(["backend-1", "backend-2"]);

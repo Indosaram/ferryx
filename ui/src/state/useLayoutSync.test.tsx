@@ -332,6 +332,26 @@ describe("useLayoutSync transport scoping", () => {
     expect(mocks.layoutGet.mock.calls[0][2]).toBeUndefined();
     third.unmount();
   });
+
+  it("derives the bucket from the active path before worktree rows hydrate", async () => {
+    // A fresh window polls layouts before the worktree listing arrives, so the active path is
+    // often the only identity in hand. Falling back to "no key" there targets the workspace-level
+    // document, which any earlier window may have written with tab entries that carry no pane
+    // tree - applying it is what leaves a restored window with no panes at all.
+    parkedRead(null);
+    const main = renderSync({ project: localProject(), state: stateWith([], REPO_ROOT) });
+    await waitFor(() => expect(mocks.layoutGet).toHaveBeenCalled());
+    expect(mocks.layoutGet.mock.calls[0][2]).toBe("main");
+    main.unmount();
+
+    mocks.layoutGet.mockClear();
+    parkedRead(null);
+    const external = renderSync({ project: localProject(), state: stateWith([], "/Volumes/scratch/feature-b") });
+    await waitFor(() => expect(mocks.layoutGet).toHaveBeenCalled());
+    expect(mocks.layoutGet.mock.calls[0][2]).toMatch(/^ext:[0-9a-f]{16}$/);
+    expect(JSON.stringify(mocks.layoutGet.mock.calls)).not.toContain("/Volumes/scratch");
+    external.unmount();
+  });
 });
 
 describe("useLayoutSync detached-pane enrichment", () => {

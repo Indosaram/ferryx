@@ -79,7 +79,7 @@ import type {
   Worktree,
   WorktreeIdentity,
 } from "../lib/types";
-import { createLayoutState, createTabForPaneContent, getFocusedGroupId, getGroupForTab, getTabsForGroup, layoutReducer } from "./layout";
+import { createLayoutState, createTabForPaneContent, getFocusedGroupId, getGroupForTab, getTabsForGroup, layoutReducer, pruneTabWithoutSessions } from "./layout";
 import { collectLeafIds, type PaneDirection, type PaneView, type ResolvedSeam } from "./paneTree";
 import { moveTabIntoPaneSplit } from "./tabPaneDrop";
 import { hasRecentObservationInteraction } from "../lib/observationInteraction";
@@ -4104,8 +4104,9 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         Object.entries(state.activityBySessionId ?? {}).filter(([sessionId]) => Boolean(sessions[sessionId])),
       );
       let layout = state.layout;
-      for (const tab of state.layout.tabs) {
-        const hasRetainedSession = [...getTabSessionIdsForLayout(state.layout, tab.id)].some((sessionId) => Boolean(sessions[sessionId]));
+      for (const tab of [...state.layout.tabs]) {
+        layout = pruneTabWithoutSessions(layout, tab, (sessionId) => Boolean(sessions[sessionId]));
+        const hasRetainedSession = [...getTabSessionIdsForLayout(layout, tab.id)].some((sessionId) => Boolean(sessions[sessionId]));
         if (isTerminalTab(tab) && !hasRetainedSession) {
           layout = layoutReducer(layout, { type: "CLOSE_TAB", tabId: tab.id });
         }
@@ -4119,8 +4120,9 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         );
         if (!validWorktreePaths.has(canonicalWorktreeKey(path)) && !keepsRetainedTab) continue;
         let cleanedLayout = parkedLayout;
-        for (const tab of parkedLayout.tabs) {
-          const hasRetainedSession = [...getTabSessionIdsForLayout(parkedLayout, tab.id)].some((sessionId) => Boolean(sessions[sessionId]));
+        for (const tab of [...parkedLayout.tabs]) {
+          cleanedLayout = pruneTabWithoutSessions(cleanedLayout, tab, (sessionId) => Boolean(sessions[sessionId]));
+          const hasRetainedSession = [...getTabSessionIdsForLayout(cleanedLayout, tab.id)].some((sessionId) => Boolean(sessions[sessionId]));
           if (isTerminalTab(tab) && !hasRetainedSession) {
             cleanedLayout = layoutReducer(cleanedLayout, { type: "CLOSE_TAB", tabId: tab.id });
           }
