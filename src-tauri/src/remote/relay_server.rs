@@ -4929,9 +4929,11 @@ async fn download_version_handler() -> axum::Json<serde_json::Value> {
 /// unauthenticated, so a staged binary is hashed once per version of the file, never per request:
 /// re-reading tens of megabytes on every `.sha256` or `SHA256SUMS` hit would let anyone keep
 /// the relay's disk and CPU busy.
-static STAGED_DIGESTS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (u64, std::time::SystemTime, String)>>,
-> = std::sync::LazyLock::new(Default::default);
+/// Cached digest of one staged artifact: the size and modification time it was computed for.
+type StagedDigest = (u64, std::time::SystemTime, String);
+
+static STAGED_DIGESTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, StagedDigest>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// The `<sha256>  <artifact>` line a staged `SHA256SUMS` already carries for `artifact`.
 async fn staged_inventory_line(dir: &std::path::Path, artifact: &str) -> Option<String> {
