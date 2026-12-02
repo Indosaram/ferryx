@@ -208,12 +208,43 @@ async fn reissuable_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<
     Ok(rows)
 }
 
+/// How much one owner item needs the owner. Mail is the noisy source: most of it is a receipt,
+/// a sign-in notice or a newsletter, and mailing each one verbatim is what flooded the owner DM.
+/// A mail alert is `Action` only when it is an account/security/billing notice
+/// ([`crate::inbox_prefilter::is_account_critical`]) or its brief says there is something to do;
+/// every other mail goes to the daily digest as `Fyi`, still with its brief. Every other source
+/// keeps `Action`: a message a human sent the owner is never folded into a digest.
+pub(crate) fn alert_salience(
+    alert: &PendingAlert,
+    brief: Option<&crate::mail_brief::Brief>,
+) -> crate::report_gate::Salience {
+    if alert.source != "mail" {
+        return crate::report_gate::Salience::Action;
+    }
+    let text = [
+        alert.author.as_deref().unwrap_or_default(),
+        alert.title.as_deref().unwrap_or_default(),
+        alert.snippet.as_str(),
+    ]
+    .join(" ")
+    .to_lowercase();
+    let actionable = brief.is_some_and(|brief| brief.action.is_some());
+    if actionable || crate::inbox_prefilter::is_account_critical(&text) {
+        crate::report_gate::Salience::Action
+    } else {
+        crate::report_gate::Salience::Fyi
+    }
+}
+
 /// The gate report for one pending owner item. Its topic is the obligation identity (the
 /// item), never the wording, so a re-worded alert about the same item is a duplicate.
 /// Its quote is the subject owner rules match (the title, or the message when the title only
 /// repeats the sender), and empty when the message has nothing readable ([`alert_content`]),
 /// so the gate drops such an alert (`Empty`) and the conversation's next alert carries on.
-pub fn alert_report(alert: &PendingAlert) -> crate::report_gate::Report {
+pub fn alert_report(
+    alert: &PendingAlert,
+    brief: Option<&crate::mail_brief::Brief>,
+) -> crate::report_gate::Report {
     let label = source_label(&alert.source);
     let author = alert.author.as_deref().map(str::trim);
     let quote = if alert_content(alert).is_empty() {
@@ -231,7 +262,7 @@ pub fn alert_report(alert: &PendingAlert) -> crate::report_gate::Report {
         format!("{OBLIGATION_PREFIX}{}", alert.item_id),
         alert.source.clone(),
         format!("inbox:{}", alert.item_id),
-        crate::report_gate::Salience::Action,
+        alert_salience(alert, brief),
         crate::locale::current().pick(
             &format!("확인이 필요한 {label} 연락"),
             &format!("A {label} message that needs you"),
@@ -253,18 +284,26 @@ pub async fn sweep(pool: &SqlitePool, owner_session: &str, now: DateTime<Utc>) -
         return Ok(0);
     }
     for alert in &alerts {
-        let report = alert_report(alert);
-        let obligation = format!("{OBLIGATION_PREFIX}{}", alert.item_id);
-        if let Some(anchor) = coalesce_target(pool, owner_session, alert, now).await? {
-            if coalesce(pool, &anchor, alert, &report, &obligation).await? {
-                continue;
-            }
-        }
         let brief = if alert.source == "mail" {
             crate::mail_brief::for_item(&alert.item_id).await
         } else {
             None
         };
+        let report = alert_report(alert, brief.as_ref());
+        let obligation = format!("{OBLIGATION_PREFIX}{}", alert.item_id);
+        // A mail item the gate sends to the digest is one line there, never an addition to an
+        // unanswered alert of the same conversation.
+        let anchor = if report.salience == crate::report_gate::Salience::Fyi {
+            None
+        } else {
+            coalesce_target(pool, owner_session, alert, now).await?
+        };
+        if let Some(anchor) = anchor {
+            let absorbed = coalesce(pool, &anchor, alert, &report, &obligation).await?;
+            if absorbed {
+                continue;
+            }
+        }
         let text = alert_text(alert, brief.as_ref());
         let (_, outbox_id) = crate::report_gate::queue_delivery(
             pool, owner_session, &report, false, &text, Some(&obligation),
@@ -592,6 +631,11 @@ pub async fn repair_orphaned_obligations(
     let settled = sqlx::query(
         "UPDATE delivery_obligations SET state = 'suppressed', updated_at = ?
           WHERE state = 'pending' AND id LIKE ? || '%'
+            -- A report still waiting in the daily digest is not orphaned: its line is queued
+            -- at the digest hour, and its obligation settles through reconcile once that line
+            -- goes out. Suppressing it here would report the item as never delivered.
+            AND NOT EXISTS (SELECT 1 FROM report_digest_pending g
+                             WHERE g.report_id = delivery_obligations.report_id)
             AND NOT EXISTS (SELECT 1 FROM chat_outbox o
                 WHERE ((delivery_obligations.report_id IS NOT NULL AND EXISTS (
                     SELECT 1 FROM report_delivery_parts p
@@ -797,7 +841,7 @@ pub(crate) async fn delivery_tick(pool: &SqlitePool, owner_session: &str) {
                 };
                 let text = alert_text(alert, brief.as_ref());
                 if let Err(error) =
-                    reissue(pool, owner_session, &obligation, &alert_report(alert), &text).await
+                    reissue(pool, owner_session, &obligation, &alert_report(alert, brief.as_ref()), &text).await
                 {
                     tracing::warn!(%error, %obligation, "owner alert reissue failed");
                 }
@@ -1111,6 +1155,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO inbox_items(id, source, source_ref, author, title, snippet, received_at, link, raw_hash, collected_at)
              VALUES('mail-1','mail','ref','Ada','Quote','please sign',?,?, 'h', ?)",
+             VALUES('mail-1','mail','ref','Ada','Quote','please sign, invoice 1234 due',?,?, 'h', ?)",
         )
         .bind(now.to_rfc3339())
         .bind("https://mail.example/x")
@@ -1181,7 +1226,7 @@ mod tests {
             assert_eq!(alert_line(&alert), "📬 [KakaoTalk] Ann — Bring the straws");
             assert_eq!(source_label("imessage"), "SMS");
             assert_eq!(source_label("mail"), "Mail");
-            assert_eq!(alert_report(&alert).body, "A KakaoTalk message that needs you");
+            assert_eq!(alert_report(&alert, None).body, "A KakaoTalk message that needs you");
             let brief = crate::mail_brief::Brief { summary: "A quote.".into(), action: Some("Sign it.".into()) };
             assert!(alert_text(&alert, Some(&brief)).ends_with("\nSummary: A quote.\nTo do: Sign it."));
         });
@@ -1204,7 +1249,7 @@ mod tests {
         assert_eq!(alert_line(&group), "📬 [카톡] NESL 연말모임 · 강우용 — 저녁 만찬장은 어디인가요??");
         for empty in ["", " 여신님😍 ", "[이모티콘]", "사진", "(사진)", "https://x.example/a.png"] {
             let blank = PendingAlert { snippet: empty.into(), ..alert.clone() };
-            assert_eq!(alert_report(&blank).quote.as_deref(), Some(""), "{empty:?}");
+            assert_eq!(alert_report(&blank, None).quote.as_deref(), Some(""), "{empty:?}");
             assert_eq!(alert_line(&blank), "📬 [카톡] 여신님😍", "{empty:?}");
         }
     }
@@ -1482,10 +1527,10 @@ mod tests {
             title: Some("여신님😍".into()), snippet: " 여신님😍 ".into(), link: None,
         };
         let pool = crate::storage::memory().await.unwrap();
-        assert_eq!(crate::report_gate::submit(&pool, &alert_report(&alert)).await.unwrap(),
+        assert_eq!(crate::report_gate::submit(&pool, &alert_report(&alert, None)).await.unwrap(),
             crate::report_gate::Decision::Empty);
         alert.snippet = "빨대 있으면 가져다주세요".into();
-        assert_eq!(alert_report(&alert).quote.as_deref(), Some("빨대 있으면 가져다주세요"));
+        assert_eq!(alert_report(&alert, None).quote.as_deref(), Some("빨대 있으면 가져다주세요"));
     }
 
     #[tokio::test]
@@ -1609,9 +1654,142 @@ mod tests {
             link: None,
         };
         assert!(alert_line(&alert).ends_with(&alert.snippet));
-        assert_eq!(alert_report(&alert).quote.as_deref(), Some(alert.snippet.as_str()));
+        assert_eq!(alert_report(&alert, None).quote.as_deref(), Some(alert.snippet.as_str()));
         let image = PendingAlert { snippet: "[사진]".into(), ..alert };
-        assert_eq!(crate::report_gate::decide(&alert_report(&image), None, None, false),
+        assert_eq!(crate::report_gate::decide(&alert_report(&image, None), None, None, false),
             crate::report_gate::Decision::Empty);
+    }
+    /// A mail item as the mail watcher stores it: title is the subject, snippet the preview.
+    async fn mail_item(
+        pool: &SqlitePool,
+        id: &str,
+        author: &str,
+        title: &str,
+        snippet: &str,
+        at: DateTime<Utc>,
+    ) {
+        sqlx::query(
+            "INSERT INTO inbox_items(id, source, source_ref, author, title, snippet, received_at, link, raw_hash, collected_at)
+             VALUES(?,'mail',?,?,?,?,?,NULL,'h',?)",
+        )
+        .bind(id)
+        .bind(format!("ref-{id}"))
+        .bind(author)
+        .bind(title)
+        .bind(snippet)
+        .bind(at.to_rfc3339())
+        .bind(at.to_rfc3339())
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO inbox_decisions(item_id, class, reason, status, decided_at) VALUES(?,'owner','needs you','open',?)",
+        )
+        .bind(id)
+        .bind(at.to_rfc3339())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// 2026-12-02: 96 distinct mail subjects reached the owner DM verbatim, most of them receipts,
+    /// sales and product news. A mail with nothing to do waits for the daily digest instead, and
+    /// its obligation settles only once that digest line is actually delivered.
+    #[tokio::test]
+    async fn a_low_value_mail_waits_for_the_digest_instead_of_the_owner_dm() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now();
+        mail_item(&pool, "mail-low", "Deals", "Weekend sale", "50% off everything", now).await;
+        assert_eq!(sweep(&pool, "owner-dm", now).await.unwrap(), 1);
+        assert!(live_outbox(&pool).await.is_empty(), "no DM line for a mail with nothing to do");
+        let decision: String = sqlx::query_scalar("SELECT decision FROM report_suppressions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(decision, "digest");
+        let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_digest_pending")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(waiting, 1);
+        assert!(!delivered(&pool, "mail-low").await.unwrap(), "the digest line is still owed");
+        let at = crate::report_gate::next_digest_slot(now);
+        let id = crate::report_gate::queue_digest(&pool, "owner-dm", at).await.unwrap().unwrap();
+        let text: String = sqlx::query_scalar("SELECT text FROM chat_outbox WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(text.contains("Weekend sale"), "{text}");
+        assert!(!delivered(&pool, "mail-low").await.unwrap());
+        sqlx::query("UPDATE chat_outbox SET delivered_at = 'x' WHERE id = ?")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(reconcile(&pool).await.unwrap(), 1);
+        assert!(delivered(&pool, "mail-low").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_account_critical_mail_still_pages_the_owner() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now();
+        mail_item(&pool, "mail-sec", "Bank", "Security alert", "A new sign-in from Seoul", now).await;
+        assert_eq!(sweep(&pool, "owner-dm", now).await.unwrap(), 1);
+        assert_eq!(live_outbox(&pool).await.len(), 1);
+        let decision: String = sqlx::query_scalar("SELECT decision FROM report_suppressions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(decision, "sent");
+    }
+
+    /// The subject alone is noise; an action the brief read from the mail is what makes a page.
+    #[tokio::test]
+    async fn a_mail_brief_with_an_action_keeps_the_mail_a_live_alert() {
+        let alert = PendingAlert {
+            item_id: "mail:act".into(),
+            source: "mail".into(),
+            author: Some("Recruiter".into()),
+            title: Some("Quick call?".into()),
+            snippet: "Are you free this week?".into(),
+            link: None,
+        };
+        let brief = crate::mail_brief::Brief {
+            summary: "A recruiter asks for a call.".into(),
+            action: Some("Reply with a time.".into()),
+        };
+        assert_eq!(alert_salience(&alert, None), crate::report_gate::Salience::Fyi);
+        assert_eq!(alert_salience(&alert, Some(&brief)), crate::report_gate::Salience::Action);
+        let pool = crate::storage::memory().await.unwrap();
+        let (decision, outbox) = crate::report_gate::queue_delivery(
+            &pool,
+            "owner-dm",
+            &alert_report(&alert, Some(&brief)),
+            false,
+            &alert_text(&alert, Some(&brief)),
+            Some(&format!("{OBLIGATION_PREFIX}mail:act")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(decision, crate::report_gate::Decision::Sent);
+        assert!(outbox.is_some());
+        assert_eq!(reconcile(&pool).await.unwrap(), 0, "nothing was delivered yet");
+    }
+
+    /// A person writing to the owner is never folded into a digest.
+    #[tokio::test]
+    async fn a_message_from_a_person_is_never_folded_into_a_digest() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now();
+        owner_item(&pool, "im-p", now).await;
+        assert_eq!(sweep(&pool, "owner-dm", now).await.unwrap(), 1);
+        assert_eq!(live_outbox(&pool).await.len(), 1);
+        let decision: String = sqlx::query_scalar("SELECT decision FROM report_suppressions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(decision, "sent");
     }
 }

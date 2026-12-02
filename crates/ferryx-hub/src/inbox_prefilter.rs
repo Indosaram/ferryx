@@ -250,7 +250,7 @@ fn contains_any(text: &str, needles: &[&str]) -> bool {
 
 /// Security, billing and account notices: sign-in alerts, password and 2FA changes, failed
 /// payments, suspended or expiring accounts. `text` is the lowercased sender, subject and snippet.
-fn is_account_critical(text: &str) -> bool {
+pub(crate) fn is_account_critical(text: &str) -> bool {
     contains_any(
         text,
         &[
@@ -291,6 +291,11 @@ fn is_account_critical(text: &str) -> bool {
             "will expire",
             "만료",
             "action required",
+            "login alert",
+            "sign-in from new location",
+            "update your card",
+            "has been paused",
+            "sites are offline",
         ],
     )
 }

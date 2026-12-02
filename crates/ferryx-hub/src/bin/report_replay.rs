@@ -321,7 +321,7 @@ async fn admit(pool: &sqlx::SqlitePool, judge: &Judge, producer: Producer, text:
             }
             (session.storage_key(), ferryx_hub::owner_alert::alert_report(&ferryx_hub::owner_alert::PendingAlert {
                 item_id, source, author, title, snippet, link,
-            }))
+            }, None))
         }
         // schedule::deliver_run_output
         Producer::Cron { job_id, payload } => {
