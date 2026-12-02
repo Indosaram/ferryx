@@ -59,6 +59,23 @@ They are listed as legacy in `CHANGELOG.md`, and the version tools still parse t
 `vYYYY.MM.DD.N` form so plans and receipts of those releases keep validating. The app versions
 both forms produce are the same, so the change does not reorder updates.
 
+### Relay CLI download staging
+
+The relay serves only the directory explicitly selected by `FERRYX_DOWNLOADS_DIR`.
+After assembling a release, stage its CLI artifacts together with their checksums and version:
+
+```sh
+sh scripts/stage-relay-downloads.sh "$RUN/publish" 2026.1112.3 /srv/ferryx/downloads-2026.1112.3
+```
+
+The destination must not exist. The script copies CLI artifacts, hashes the copied bytes into
+`SHA256SUMS`, and writes `VERSION`. Only after it succeeds, configure `FERRYX_DOWNLOADS_DIR` to
+that directory and restart the relay. Do not copy binaries into a live staging directory.
+`GET /download/version` reports the relay build `version` and staged CLI `staged` version
+(or null). `/download/{artifact}?version=2026.1112.3` serves staging only for that version,
+otherwise redirecting to the corresponding `v2026.1112.3` GitHub release. Installers accept
+`FERRYX_VERSION=2026.1112.3` and fetch checksums through the same origin as each binary candidate.
+
 ### Update channels
 
 The in-app updater has two channels, chosen in Settings > General > Software Update > "Update

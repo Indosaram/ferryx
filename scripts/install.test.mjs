@@ -78,6 +78,8 @@ function sandbox({ arch, binary, sums, os = "Linux" }) {
       "    *) url=\"$1\"; shift ;;",
       "  esac",
       "done",
+      `printf '%s\\n' "$url" >> "${root}/requests"`,
+      'url="${url%%\\?*}"',
       `exec /usr/bin/curl -fsS "file://${fixtures}/\${url##*/}" -o "$out"`,
       "",
     ].join("\n"),
@@ -91,12 +93,13 @@ function sandbox({ arch, binary, sums, os = "Linux" }) {
   return { root, bin, installDir };
 }
 
-async function runInstaller({ bin, installDir }) {
+async function runInstaller({ bin, installDir, version }) {
   const proc = Bun.spawn(["sh", INSTALL_SH, "--no-up"], {
     env: {
       PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin`,
       HOME: installDir,
       FERRYX_INSTALL_DIR: installDir,
+      ...(version ? { FERRYX_VERSION: version } : {}),
     },
     stdin: "ignore",
     stdout: "pipe",
@@ -187,3 +190,25 @@ test("Linux x86_64 bundle archive installs ferryx-cli together with its ffmpeg r
   expect(readFileSync(join(box.installDir, "ffmpeg", "libavcodec.so.63"), "utf8")).toBe("mock-ffmpeg-so");
   expect(readFileSync(join(box.installDir, "ffmpeg", "libpipewire-0.3.so.0"), "utf8")).toBe("mock-pipewire-so");
 });
+
+
+test("pinned installer gets the binary and sums through the same relay version query", async () => {
+  const binary = fakeLinuxAmd64Binary();
+  const box = sandbox({ arch: "x86_64", binary, sums: `${sha256(binary)}  ${ARTIFACT}\n` });
+  const result = await runInstaller({ ...box, version: "2026.1112.3" });
+  expect(result.code).toBe(0);
+  const requests = readFileSync(join(box.root, "requests"), "utf8").trim().split("\n");
+  expect(requests).toContain("https://relay.ferryx.dev/download/SHA256SUMS?version=2026.1112.3");
+  expect(requests).toContain(`https://relay.ferryx.dev/download/${ARTIFACT}?version=2026.1112.3`);
+  expect(requests.every((url) => url.startsWith("https://relay.ferryx.dev/download/"))).toBe(true);
+});
+
+for (const version of ["v2026.1112.3", "2026..3", "../secret", "2026.3-dev"]) {
+  test(`installer rejects invalid pinned version ${version} before network access`, async () => {
+    const box = sandbox({ arch: "x86_64" });
+    const result = await runInstaller({ ...box, version });
+    expect(result.code).not.toBe(0);
+    expect(existsSync(join(box.root, "requests"))).toBe(false);
+    expect(existsSync(join(box.installDir, "ferryx-cli"))).toBe(false);
+  });
+}

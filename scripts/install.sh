@@ -17,11 +17,11 @@ set -eu
 # Custom options via environment variables:
 #   FERRYX_INSTALL_DIR : directory where binary is placed (default: ~/.local/bin or /usr/local/bin)
 #   FERRYX_ORIGIN      : custom relay/download origin (default: https://relay.ferryx.dev, must be https or http on loopback)
-#   FERRYX_VERSION     : specific tag version or 'latest' (default: latest, must match ^[A-Za-z0-9._-]+$)
+#   FERRYX_VERSION     : numeric dotted version or 'latest' (default: latest)
 #   FERRYX_INSTALL_KEY : install key (same as --key)
 #
-# Every downloaded binary is checked against the SHA256SUMS of the same GitHub release
-# (FERRYX_VERSION, or the latest release); a source whose bytes do not match is skipped, and
+# Every downloaded binary is checked against SHA256SUMS from the same download origin;
+# a source whose bytes do not match is skipped, and
 # the install fails when no source matches.
 #
 # Exit codes: 0 installed, 1 install failure, 2 usage error or unsupported platform
@@ -117,17 +117,12 @@ case "$FERRYX_ORIGIN" in
     ;;
 esac
 
-# Validate FERRYX_VERSION: must match ^[A-Za-z0-9._-]+$
+# Match the relay's numeric dotted version grammar before constructing a URL.
 case "$FERRYX_VERSION" in
-  "")
-    echo "Error: Invalid FERRYX_VERSION '$FERRYX_VERSION'. Must match ^[A-Za-z0-9._-]+$." >&2
+  latest) ;;
+  *[!0-9.]*|.*|*.|*..*)
+    echo "Error: Invalid FERRYX_VERSION '$FERRYX_VERSION'. Use digits separated by dots." >&2
     exit 1
-    ;;
-  *[!A-Za-z0-9._-]*|"")
-    echo "Error: Invalid FERRYX_VERSION '$FERRYX_VERSION'. Must match ^[A-Za-z0-9._-]+$." >&2
-    exit 1
-    ;;
-  *)
     ;;
 esac
 
@@ -181,15 +176,56 @@ fi
 
 # 4. Resolve download URLs
 BUNDLE_ARTIFACT_NAME="${ARTIFACT_NAME}.tar.gz"
-PRIMARY_URL="${FERRYX_ORIGIN}/download/${ARTIFACT_NAME}"
-SECONDARY_URL="${FERRYX_ORIGIN}/download/ferryx-cli"
+VERSION_QUERY=""
+if [ "$FERRYX_VERSION" != "latest" ]; then VERSION_QUERY="?version=${FERRYX_VERSION}"; fi
+PRIMARY_URL="${FERRYX_ORIGIN}/download/${ARTIFACT_NAME}${VERSION_QUERY}"
+SECONDARY_URL="${FERRYX_ORIGIN}/download/ferryx-cli${VERSION_QUERY}"
 if [ "$FERRYX_VERSION" = "latest" ]; then
   RELEASE_BASE_URL="https://github.com/Indosaram/ferryx/releases/latest/download"
 else
-  RELEASE_BASE_URL="https://github.com/Indosaram/ferryx/releases/download/${FERRYX_VERSION}"
+  RELEASE_BASE_URL="https://github.com/Indosaram/ferryx/releases/download/v${FERRYX_VERSION}"
+fi
+
+# GitHub's "latest" release is whatever was marked latest last, which a non-product release
+# (a dev build, an SDK) can take over; it then carries no CLI or SHA256SUMS. When the latest
+# release has no checksums, fall back to the newest stable `v*` release.
+url_exists() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsIL "$1" >/dev/null 2>&1
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --spider "$1" >/dev/null 2>&1
+  else
+    return 1
+  fi
+}
+newest_stable_tag() {
+  api="https://api.github.com/repos/Indosaram/ferryx/releases?per_page=30"
+  if command -v curl >/dev/null 2>&1; then
+    body="$(curl -fsSL "$api" 2>/dev/null)" || return 1
+  elif command -v wget >/dev/null 2>&1; then
+    body="$(wget -qO- "$api" 2>/dev/null)" || return 1
+  else
+    return 1
+  fi
+  # One release object per "tag_name"; keep the first one that is neither a draft nor a
+  # prerelease and whose tag is a product version tag.
+  printf '%s\n' "$body" | tr ',' '\n' | awk '
+    /"tag_name"[[:space:]]*:/ { gsub(/.*"tag_name"[[:space:]]*:[[:space:]]*"|".*/, ""); tag = $0; draft = ""; pre = "" }
+    /"draft"[[:space:]]*:/ { draft = ($0 ~ /true/) ? "true" : "false" }
+    /"prerelease"[[:space:]]*:/ {
+      pre = ($0 ~ /true/) ? "true" : "false"
+      if (tag ~ /^v[0-9][0-9.]*$/ && draft == "false" && pre == "false") { print tag; exit }
+    }'
+}
+if [ "$FERRYX_VERSION" = "latest" ] && ! url_exists "${RELEASE_BASE_URL}/SHA256SUMS"; then
+  stable_tag="$(newest_stable_tag || true)"
+  if [ -n "$stable_tag" ]; then
+    echo "--> GitHub's latest release has no SHA256SUMS; using the newest stable release ${stable_tag}"
+    RELEASE_BASE_URL="https://github.com/Indosaram/ferryx/releases/download/${stable_tag}"
+  fi
 fi
 GITHUB_URL="${RELEASE_BASE_URL}/${ARTIFACT_NAME}"
-PRIMARY_BUNDLE_URL="${FERRYX_ORIGIN}/download/${BUNDLE_ARTIFACT_NAME}"
+PRIMARY_BUNDLE_URL="${FERRYX_ORIGIN}/download/${BUNDLE_ARTIFACT_NAME}${VERSION_QUERY}"
 GITHUB_BUNDLE_URL="${RELEASE_BASE_URL}/${BUNDLE_ARTIFACT_NAME}"
 
 # 5. Temporary download location
@@ -205,7 +241,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # 6. Helper download function
-download() {
+download() (
   url="$1"
   dest="$2"
   if command -v curl >/dev/null 2>&1; then
@@ -216,7 +252,7 @@ download() {
     echo "Error: Neither curl nor wget was found on your system." >&2
     exit 1
   fi
-}
+)
 
 # Returns 0 when the artifact is a structurally valid executable for this platform.
 # Four magic bytes are not enough: a shell script with a Mach-O magic prefix, or a
@@ -288,21 +324,30 @@ sha256_of() {
   fi
 }
 
-# 6a. Fetch the release checksums. Releases publish SHA256SUMS; older ones SHA256SUMS.txt.
-echo "--> Downloading SHA256SUMS from ${RELEASE_BASE_URL} ..."
-SUMS_FOUND=0
-for sums_name in SHA256SUMS SHA256SUMS.txt; do
-  if download "${RELEASE_BASE_URL}/${sums_name}" "$TMP_SUMS" 2>/dev/null && [ -s "$TMP_SUMS" ]; then
-    SUMS_FOUND=1
-    break
-  fi
-done
-if [ "$SUMS_FOUND" -ne 1 ]; then
-  echo "Error: could not download SHA256SUMS from ${RELEASE_BASE_URL}; refusing to install an unverified binary." >&2
+# Resolve checksums from the same endpoint family as each binary candidate.
+fetch_checksums() {
+  sums_base="$1"
+  sums_query="$2"
+  for sums_name in SHA256SUMS SHA256SUMS.txt; do
+    if download "${sums_base}/${sums_name}${sums_query}" "$TMP_SUMS" 2>/dev/null && [ -s "$TMP_SUMS" ]; then
+      EXPECTED_BUNDLE_SHA256="$(awk -v name="$BUNDLE_ARTIFACT_NAME" '$2 == name || $2 == "*" name { print tolower($1); exit }' "$TMP_SUMS")"
+      EXPECTED_SHA256="$(awk -v name="$ARTIFACT_NAME" '$2 == name || $2 == "*" name { print tolower($1); exit }' "$TMP_SUMS")"
+      return 0
+    fi
+  done
+  return 1
+}
+checksums_for_url() {
+  case "$1" in
+    https://github.com/*) fetch_checksums "$RELEASE_BASE_URL" "" ;;
+    *) fetch_checksums "${FERRYX_ORIGIN}/download" "$VERSION_QUERY" ;;
+  esac
+}
+echo "--> Downloading SHA256SUMS ..."
+if ! checksums_for_url "$PRIMARY_URL" && ! checksums_for_url "$GITHUB_URL"; then
+  echo "Error: could not download SHA256SUMS; refusing to install an unverified binary." >&2
   exit 1
 fi
-EXPECTED_BUNDLE_SHA256="$(awk -v name="$BUNDLE_ARTIFACT_NAME" '$2 == name || $2 == "*" name { print tolower($1); exit }' "$TMP_SUMS")"
-EXPECTED_SHA256="$(awk -v name="$ARTIFACT_NAME" '$2 == name || $2 == "*" name { print tolower($1); exit }' "$TMP_SUMS")"
 INSTALL_MODE="binary"
 case "$EXPECTED_BUNDLE_SHA256" in
   ????????????????????????????????????????????????????????????????)
@@ -331,6 +376,7 @@ CHECKSUM_MISMATCH=0
 if [ "$INSTALL_MODE" = "bundle" ]; then
   for url in "$PRIMARY_BUNDLE_URL" "$GITHUB_BUNDLE_URL"; do
     echo "    Trying $url ..."
+    checksums_for_url "$url" || continue
     if download "$url" "$TMP_BUNDLE" 2>/dev/null && [ -s "$TMP_BUNDLE" ]; then
       actual_sha256="$(sha256_of "$TMP_BUNDLE" | tr 'A-F' 'a-f')"
       if [ "$actual_sha256" != "$EXPECTED_BUNDLE_SHA256" ]; then
@@ -358,17 +404,14 @@ if [ "$INSTALL_MODE" = "bundle" ]; then
     fi
   done
   if [ "$DOWNLOAD_SUCCESS" -ne 1 ]; then
-    case "$EXPECTED_SHA256" in
-      ????????????????????????????????????????????????????????????????)
-        INSTALL_MODE="binary"
-        ;;
-    esac
+    INSTALL_MODE="binary"
   fi
 fi
 
 if [ "$INSTALL_MODE" = "binary" ] && [ "$DOWNLOAD_SUCCESS" -ne 1 ]; then
   for url in "$PRIMARY_URL" "$SECONDARY_URL" "$GITHUB_URL"; do
     echo "    Trying $url ..."
+    checksums_for_url "$url" || continue
     if download "$url" "$TMP_BIN" 2>/dev/null && [ -s "$TMP_BIN" ]; then
       if ! artifact_matches_platform "$TMP_BIN"; then
         echo "    Skipping: artifact is not a ${PLATFORM_OS}/${PLATFORM_ARCH} executable"
@@ -392,7 +435,8 @@ if [ "$DOWNLOAD_SUCCESS" -ne 1 ]; then
     echo "Error: no downloaded ferryx-cli matched the SHA256SUMS of the release (${ARTIFACT_NAME})." >&2
     exit 1
   fi
-  echo "Error: Failed to download ferryx-cli from available endpoints." >&2
+  echo "Error: Failed to download ferryx-cli (${ARTIFACT_NAME}) from ${PRIMARY_URL}, ${SECONDARY_URL} or ${GITHUB_URL}." >&2
+  echo "       Set FERRYX_ORIGIN=<relay origin> or FERRYX_VERSION=<version> and retry." >&2
   exit 1
 fi
 
