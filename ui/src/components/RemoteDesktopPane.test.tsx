@@ -1000,6 +1000,7 @@ describe("RemoteDesktopPane modal yielding", () => {
     }));
     // A child surface above the WebView would paint over the dialog.
     expect(pane).toHaveAttribute("data-rd-surface-visible", "false");
+    expect(pane).toHaveAttribute("data-native-terminal-input-owner", "false");
     expect(fireEvent.keyDown(canvas, { code: "KeyA" })).toBe(true);
     expect(invoke).not.toHaveBeenCalledWith("cmd_rd_input", expect.anything());
 
@@ -1013,6 +1014,8 @@ describe("RemoteDesktopPane modal yielding", () => {
       visible: true,
     }));
     expect(pane).toHaveAttribute("data-rd-surface-visible", "true");
+    // The surface is up, so the terminal behind it must hand over document keystrokes.
+    expect(pane).toHaveAttribute("data-native-terminal-input-owner", "true");
   });
 
   it("keeps the macOS surface beneath a modal while still suspending input", async () => {
@@ -1025,6 +1028,8 @@ describe("RemoteDesktopPane modal yielding", () => {
     await waitFor(() => expect(pane).toHaveAttribute("data-rd-interactive", "false"));
     // WKWebView paints the dialog over the native view, so the surface may stay up.
     expect(pane).toHaveAttribute("data-rd-surface-visible", "true");
+    // Staying painted is not owning input: the modal takes the keys, not this canvas.
+    expect(pane).toHaveAttribute("data-native-terminal-input-owner", "false");
     expect(invoke).not.toHaveBeenCalledWith("cmd_rd_surface_update_bounds", expect.objectContaining({ bounds: null }));
   });
 
@@ -1041,6 +1046,7 @@ describe("RemoteDesktopPane modal yielding", () => {
       visible: false,
     }));
     expect(hiddenPane).toHaveAttribute("data-rd-surface-visible", "false");
+    expect(hiddenPane).toHaveAttribute("data-native-terminal-input-owner", "false");
     hidden.unmount();
     // The session outlives the pane (GAP-7), so the second phase needs a fresh session id to
     // prove the covered pane hides its own surface rather than the one that just unmounted.
@@ -1058,6 +1064,7 @@ describe("RemoteDesktopPane modal yielding", () => {
       visible: false,
     }));
     expect(coveredPane).toHaveAttribute("data-rd-surface-visible", "false");
+    expect(coveredPane).toHaveAttribute("data-native-terminal-input-owner", "false");
   });
 });
 

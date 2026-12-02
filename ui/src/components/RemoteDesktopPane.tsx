@@ -1607,6 +1607,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       data-rd-presented={nativePresented ? "true" : "false"}
       data-rd-interactive={paneInteractive ? "true" : "false"}
       data-rd-surface-visible={surfaceVisible ? "true" : "false"}
+      data-native-terminal-input-owner={paneInteractive ? "true" : "false"}
       data-rd-pointer-locked={pointerLocked ? "true" : "false"}
       data-rd-cursor={remoteCursor}
       onDragEnter={handlePaneDragEnter}

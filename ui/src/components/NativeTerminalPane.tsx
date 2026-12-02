@@ -54,7 +54,7 @@ import {
 } from "../lib/tauri";
 import { currentWindowLabel } from "../lib/windowIdentity";
 import { decodeBase64 } from "../lib/terminalOutput";
-import { useNativeTerminalVisibilityState } from "../lib/nativeTerminalVisibility";
+import { useExternalInputOwner, useNativeTerminalVisibilityState } from "../lib/nativeTerminalVisibility";
 import { classifyNativeTerminalAttachError } from "../lib/nativeTerminalAttachPolicy";
 import { isPairedWorkspaceId, isRemoteWorkspaceId, pasteClipboardImageLocally, pasteClipboardImageToRemote, uploadDroppedFilesToRemote, cancelRemoteDropUpload, quoteRemotePath } from "../lib/remoteProject";
 import { safeRandomUUID } from "../lib/uuid";
@@ -707,6 +707,7 @@ export function NativeTerminalPane({
   const scaleFactorRef = useRef(1);
   const cellSizeRef = useRef<NativeCellSize | null>(null);
   const { visible: surfaceVisible, interactive } = useNativeTerminalVisibilityState();
+  const externalInputOwned = useExternalInputOwner();
   const [imeAnchor, setImeAnchor] = useState<ImeAnchor | null>(null);
   const [error, setError] = useState<string | null>(null);
   const overflowReportedRef = useRef(false);
@@ -1636,12 +1637,14 @@ export function NativeTerminalPane({
   }, [emitNativeObservation, measureGeometry, sessionId, writeCurrentNativeSnapshot]);
 
   const restoreFocusIfLost = useCallback(() => {
-    if (!visible || active === false) return;
+    // Another surface owning the keys must keep DOM focus: stealing it back would send the
+    // next keystroke to this PTY even though the user is typing into that surface.
+    if (!visible || externalInputOwned || active === false) return;
     const focusedElement = typeof document !== "undefined" ? document.activeElement : null;
     if (!focusedElement || focusedElement === document.body || !isEditableElement(focusedElement)) {
       inputRef.current?.focus();
     }
-  }, [visible, active]);
+  }, [visible, externalInputOwned, active]);
 
   const setPreedit = useCallback((preedit: string | null) => {
     if (!visible || !isTauri() || !targetSessionId) {
@@ -2514,6 +2517,7 @@ export function NativeTerminalPane({
             ? hoveredPane === containerRef.current
             : fallbackSessionId === targetSessionId;
       const canClaimInput =
+        !externalInputOwned &&
         ownsInput &&
         (!activeEl ||
           activeEl === document.body ||
@@ -2670,8 +2674,8 @@ export function NativeTerminalPane({
       const fallbackSessionId =
         lastFocusedNativeTerminalSessionId ?? mountedNativeTerminalSessionCounts.keys().next().value;
       const ownsPaste = targetedPane
-        ? targetedPane === containerRef.current
-        : fallbackSessionId === targetSessionId;
+        ? !externalInputOwned && targetedPane === containerRef.current
+        : !externalInputOwned && fallbackSessionId === targetSessionId;
       const activeElement = `${activeEl?.tagName ?? ""}/${activeEl?.getAttribute("data-testid") ?? ""}`;
       switchDebug("terminal.surface.paste.dom.capture", {
         suppressed: suppressNextPasteRef.current,
@@ -2726,10 +2730,12 @@ export function NativeTerminalPane({
       window.removeEventListener("blur", clearPasteSuppression);
       clearPasteSuppression();
     };
-  }, [active, copyModeActiveRef, copyModeHandleKey, copySelectionOrInterrupt, pasteClipboardImage, performNativePasteFallback, sendCtrlC, sendImagePasteShortcut, sendInput, sendPaste, session?.workspaceId, targetSessionId, visible]);
+  }, [active, copyModeActiveRef, copyModeHandleKey, copySelectionOrInterrupt, externalInputOwned, pasteClipboardImage, performNativePasteFallback, sendCtrlC, sendImagePasteShortcut, sendInput, sendPaste, session?.workspaceId, targetSessionId, visible]);
 
   useEffect(() => {
-    if (!visible || !targetSessionId || !isTauri()) return;
+    // The host emits these for the surface the user is actually typing into, so a pane that
+    // has handed the keys to another surface must not act on them.
+    if (!visible || externalInputOwned || !targetSessionId || !isTauri()) return;
 
     let disposed = false;
     let unlisten: (() => void) | undefined;
@@ -2768,10 +2774,10 @@ export function NativeTerminalPane({
       disposed = true;
       unlisten?.();
     };
-  }, [performNativePasteFallback, targetSessionId, visible]);
+  }, [externalInputOwned, performNativePasteFallback, targetSessionId, visible]);
 
   useEffect(() => {
-    if (!visible || !targetSessionId || !isTauri()) return;
+    if (!visible || externalInputOwned || !targetSessionId || !isTauri()) return;
 
     let disposed = false;
     let unlisten: (() => void) | undefined;
@@ -2807,10 +2813,10 @@ export function NativeTerminalPane({
       disposed = true;
       unlisten?.();
     };
-  }, [copySelectionOrInterrupt, targetSessionId, visible]);
+  }, [copySelectionOrInterrupt, externalInputOwned, targetSessionId, visible]);
 
   useEffect(() => {
-    if (!visible || !targetSessionId || !isTauri()) return;
+    if (!visible || externalInputOwned || !targetSessionId || !isTauri()) return;
 
     let disposed = false;
     let unlisten: (() => void) | undefined;
@@ -2854,7 +2860,7 @@ export function NativeTerminalPane({
       if (focusTimer !== undefined) clearTimeout(focusTimer);
       unlisten?.();
     };
-  }, [paneIdentity, targetSessionId, visible]);
+  }, [externalInputOwned, paneIdentity, targetSessionId, visible]);
 
   useEffect(() => {
     if (!visible || !isTauri() || !targetSessionId) {

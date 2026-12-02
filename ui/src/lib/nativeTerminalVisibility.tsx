@@ -24,12 +24,15 @@ const HIDDEN_SURFACE_SELECTOR = '[aria-hidden="true"], [hidden]';
 // invisible, but a native pane under the pointer would otherwise swallow the drag's
 // pointerup and leave the drag (and its mask) running forever.
 const FORCE_YIELD_SELECTOR = '[data-native-terminal-force-yield="true"]';
+// A non-modal surface that handles its own keystrokes while on screen (the Remote Desktop
+// canvas) marks itself here so the terminal behind it stops claiming document-level input.
+const INPUT_OWNER_SELECTOR = '[data-native-terminal-input-owner="true"]';
 
 // Docked search sits outside native bounds: retain rendering, not terminal input.
 // This applies to the marked surface only; it never exempts a separate modal.
 const KEEP_VISIBLE_SELECTOR = '[data-native-terminal-keep-visible="true"]';
 
-type OverlayState = { inputOwned: boolean; occluding: boolean };
+type OverlayState = { inputOwned: boolean; occluding: boolean; externalInputOwned: boolean };
 
 const overlaySubscribers = new Set<(state: OverlayState) => void>();
 let overlayObserver: MutationObserver | null = null;
@@ -37,7 +40,7 @@ let lastReportedInputOwner: boolean | undefined;
 
 function getOverlayState(): OverlayState {
   if (typeof document === "undefined") {
-    return { inputOwned: false, occluding: false };
+    return { inputOwned: false, occluding: false, externalInputOwned: false };
   }
   // A surface only forces the terminal to yield when it (and its ancestors) has
   // not opted out. Consulting the closest opt-out for every matching surface
@@ -55,7 +58,16 @@ function getOverlayState(): OverlayState {
     inputOwned = true;
     if (!surface.matches(KEEP_VISIBLE_SELECTOR)) occluding = true;
   }
-  return { inputOwned, occluding };
+  // An input owner takes the keys only: it never hides or detaches the terminal behind it,
+  // because a pane that stays attached keeps its PTY binding and scrollback across the switch.
+  let externalInputOwned = false;
+  for (const owner of document.querySelectorAll(INPUT_OWNER_SELECTOR)) {
+    if (owner.closest(OPT_OUT_SELECTOR) !== null) continue;
+    if (owner.closest(HIDDEN_SURFACE_SELECTOR) !== null) continue;
+    externalInputOwned = true;
+    break;
+  }
+  return { inputOwned, occluding, externalInputOwned };
 }
 
 /**
@@ -88,7 +100,8 @@ function subscribeOverlayState(subscriber: (state: OverlayState) => void): () =>
       childList: true, subtree: true, attributes: true,
       attributeFilter: [
         "role", "data-native-terminal-yield", "data-native-terminal-keep-visible",
-        "data-native-terminal-force-yield", "aria-hidden", "hidden",
+        "data-native-terminal-force-yield", "data-native-terminal-input-owner",
+        "aria-hidden", "hidden",
       ],
     });
   }
@@ -137,7 +150,10 @@ export function useNativeTerminalVisibilityState(): { readonly visible: boolean;
     }
 
     return subscribeOverlayState((next) => {
-      setOverlay((current) => (current.inputOwned === next.inputOwned && current.occluding === next.occluding
+      // Only the fields this hook derives from decide whether it re-renders; a surface that
+      // merely takes the keys leaves visible/interactive untouched for its readers.
+      setOverlay((current) => (current.inputOwned === next.inputOwned &&
+        current.occluding === next.occluding
         ? current : next));
     });
   }, []);
@@ -151,4 +167,28 @@ export function useNativeTerminalVisibilityState(): { readonly visible: boolean;
 
 export function useNativeTerminalVisibility(): boolean {
   return useNativeTerminalVisibilityState().interactive;
+}
+
+/**
+ * True while a surface that is not a dialog owns the keyboard (the Remote Desktop canvas).
+ *
+ * The terminal keeps its PTY binding and scrollback, so it must stay attached; what it must
+ * stop doing is claiming input: document keystrokes, native paste/copy events, and DOM focus.
+ * Each of those would deliver a key the user typed on the remote screen to the local PTY.
+ */
+export function useExternalInputOwner(): boolean {
+  const owner = useContext(NativeTerminalVisibilityContext);
+  const [overlay, setOverlay] = useState(getOverlayState);
+
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof MutationObserver === "undefined") {
+      return;
+    }
+
+    return subscribeOverlayState((next) => {
+      setOverlay((current) => (current.externalInputOwned === next.externalInputOwned ? current : next));
+    });
+  }, []);
+
+  return owner.visible && !owner.occluded && overlay.externalInputOwned;
 }
