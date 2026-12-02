@@ -6062,6 +6062,7 @@ async fn ensure_file_read_session_is_host_local(
     };
     session_is_host_local(backend, id)
         .await
+        .map(|_| ())
         .map_err(|(status, code)| machine_error(status, code).into())
 }
 
