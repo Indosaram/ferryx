@@ -2304,6 +2304,9 @@ fn ingress_publish_identity(
 
 /// First wait between process-discovery probes of one machine-pane agent (re-explore-4 G2). It
 /// matches the UI's `PROVIDER_SESSION_PROBE_INTERVAL_MS` floor for local panes.
+/// How often the daemon re-pairs account machines on its own (see `spawn_account_reconcile`).
+/// An already-usable host costs one inventory read per pass, so this stays cheap.
+const ACCOUNT_RECONCILE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const MACHINE_IDENTITY_PROBE_FLOOR: Duration = Duration::from_secs(2);
 /// Longest wait between probes. kimi and gjc create their session file only after the first
 /// persisted message, so a pane can sit at a fresh prompt for a while before discovery can work.
@@ -5827,6 +5830,47 @@ impl DaemonServer {
         ))
     }
 
+    /// Reconciles the account's machines at start and then every `interval`. Pairing used to
+    /// happen only when the GUI asked (sign-in, or the settings page), so a machine whose peer
+    /// re-enrolled kept a stale attach binding forever: every relay attach was refused, and
+    /// neither a daemon restart nor `ferryx-cli up` repaired it. A host already usable at its
+    /// current enrollment epoch costs one inventory read; a parked (terminally refused) machine
+    /// is skipped. Stops with the daemon and once a handover leaves it Draining or Retired.
+    fn spawn_account_reconcile(self: &Arc<Self>, interval: Duration) -> tokio::task::JoinHandle<()> {
+        let server = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(interval);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_blocked: Option<String> = None;
+            loop {
+                ticks.tick().await;
+                let Some(daemon) = server.upgrade() else { break };
+                if !Self::owns_paired_host_inventory(&server) {
+                    break;
+                }
+                let report = daemon
+                    .reconcile_and_open_account_machines(daemon.paired_hosts.reconcile_account_machines())
+                    .await;
+                drop(daemon);
+                if !report.paired.is_empty() || !report.skipped.is_empty() {
+                    tracing::info!(
+                        paired = ?report.paired,
+                        skipped = ?report.skipped.iter().map(|skip| (&skip.machine_id, &skip.code)).collect::<Vec<_>>(),
+                        "account machine reconcile"
+                    );
+                }
+                // Not signed in is the normal state of a machine that never used an account:
+                // say it once, not every pass.
+                if report.blocked != last_blocked {
+                    if let Some(blocked) = &report.blocked {
+                        tracing::debug!(blocked, "account machine reconcile did not run");
+                    }
+                    last_blocked = report.blocked.clone();
+                }
+            }
+        })
+    }
+
     /// True while the server is alive and has not handed its authority to a successor.
     fn owns_paired_host_inventory(server: &std::sync::Weak<Self>) -> bool {
         server.upgrade().is_some_and(|server| {
@@ -7241,6 +7285,7 @@ impl DaemonServer {
         // A pane spawned as another pane's child reports its block or stall to that parent.
         crate::daemon::parent_notice::spawn(&self.remote_state);
         self.spawn_paired_host_probe(crate::paired_host::client::PROBE_INTERVAL);
+        self.spawn_account_reconcile(ACCOUNT_RECONCILE_INTERVAL);
         self.spawn_paired_host_route_forwarder();
         // Restart the remote desktop host the owner left enabled. Capture setup may block, so it
         // runs on a blocking worker and never delays readiness.
@@ -8707,9 +8752,11 @@ impl DaemonServer {
                         .ok()
                         .and_then(|dir| crate::remote::auth::load_or_generate_machine_identity(&dir).ok());
                     let machine_id = identity.map(|id| id.machine_id);
-                    let (relay_connected, control_channel_connected) = {
+                    let (relay_connected, control_channel_connected, relay_health) = {
                         let relay_client = self.remote_state.relay_client.read();
-                        crate::remote::relay_client::relay_connection_flags(relay_client.as_ref())
+                        let (connected, control) = crate::remote::relay_client::relay_connection_flags(relay_client.as_ref());
+                        let health = relay_client.as_ref().map(|client| client.control_health()).unwrap_or_default();
+                        (connected, control, health)
                     };
                     let (gate_status, gate_reason) = {
                         let handle_guard = self.remote_server_handle.lock();
@@ -8734,6 +8781,7 @@ impl DaemonServer {
                             relay_url: config.relay_url,
                             machine_id,
                             relay_connected,
+                            relay_health,
                             control_channel_connected,
                             gate_status,
                             gate_reason,

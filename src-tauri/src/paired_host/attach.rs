@@ -89,7 +89,7 @@ async fn pin_attach(
         enrollment_epoch,
     )
     .await
-    .map_err(|error| anyhow::anyhow!(error.to_string()))
+    .map_err(anyhow::Error::new)
 }
 
 /// Typed failure for an attach race in which every candidate was rejected because it named a
@@ -357,7 +357,7 @@ pub async fn attach_paired_session_with_candidates_and_path(
         enrollment_epoch,
     )
     .await
-    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    .map_err(anyhow::Error::new)?;
 
     confirm_attach_origin(session_id, &chosen_origin);
 
