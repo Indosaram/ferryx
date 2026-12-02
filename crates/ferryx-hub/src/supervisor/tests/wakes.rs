@@ -1490,3 +1490,58 @@ async fn a_wake_turns_model_call_carries_its_cause_and_merged_event_ids() {
     assert_eq!(cause.wake_turn_id, Some(turn.turn_id));
     assert_eq!(cause.merged_event_ids, ["rep-a", "rep-b"]);
 }
+
+/// Retry ticks for an already-pending wake turn (handler Busy/NotApplicable) must reuse the
+/// existing row via the read fast-path without writing to the WAL on every rescan.
+#[tokio::test]
+async fn busy_wake_retry_ticks_write_zero_wal_bytes() {
+    let dir = std::env::temp_dir().join(format!(
+        "ferryx-wakes-wal-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("hub.sqlite");
+    let wal = dir.join("hub.sqlite-wal");
+    let pool = crate::storage::connect(&db).await.unwrap();
+    let fixture = fixture_on(pool.clone()).await;
+    let goal = admit(&fixture, "busy-retry").await;
+    let request = start_run(&pool, &goal, "run-1").await;
+    settle_run(&pool, &request, "run-1").await;
+    let handler = Arc::new(Recorder::new(None, 60));
+    let scheduler = WakeScheduler::new(pool.clone(), handler.clone());
+
+    // First tick applies the settle event and opens the pending turn.
+    scheduler.tick(epoch()).await.unwrap();
+    let wal_after_open = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+
+    // 50 subsequent retry ticks while the handler stays Busy must not grow the WAL.
+    for step in 1..=50 {
+        scheduler.tick(epoch() + secs(step * 5)).await.unwrap();
+    }
+    let wal_after_retries = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(
+        wal_after_retries, wal_after_open,
+        "retry ticks for an unchanged pending wake turn must write zero WAL bytes"
+    );
+
+    // If a pending or superseded turn had stale `urgent`/`causes`, `open_turn` must refresh them.
+    sqlx::query("UPDATE supervisor_wake_turns SET urgent = 0, state = 'superseded' WHERE goal_id = ?")
+        .bind(&goal)
+        .execute(&pool)
+        .await
+        .unwrap();
+    scheduler.tick(epoch() + secs(300)).await.unwrap();
+    let (revived_state, revived_urgent): (String, bool) = sqlx::query_as(
+        "SELECT state, urgent FROM supervisor_wake_turns WHERE goal_id = ?",
+    )
+    .bind(&goal)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(revived_state, "pending");
+    assert!(revived_urgent, "reviving a superseded turn must refresh urgent");
+
+    crate::storage::close_fully(&pool).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

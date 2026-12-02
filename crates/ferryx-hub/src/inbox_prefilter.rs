@@ -295,37 +295,68 @@ fn is_account_critical(text: &str) -> bool {
     )
 }
 
-/// omo's `record_drop`, per owner-local day. The table is omo's; it is created when missing.
+/// omo's `record_drop`, per owner-local day. Aggregates counts in memory and commits once so
+/// a noisy prefilter batch does not execute one auto-commit transaction per dropped item.
 pub async fn record_drops(pool: &SqlitePool, drops: &[(&'static str, &'static str)]) {
+    use crate::storage::WriteTx;
     if drops.is_empty() {
         return;
     }
-    let _ = sqlx::query(
-        "CREATE TABLE IF NOT EXISTS inbox_filter_stats (
-            day TEXT NOT NULL,
-            source TEXT NOT NULL,
-            rule TEXT NOT NULL,
-            count INTEGER NOT NULL CHECK(count >= 0),
-            PRIMARY KEY(day, source, rule)
-        )",
-    )
-    .execute(pool)
-    .await;
+    let mut counts = std::collections::BTreeMap::<(&'static str, &'static str), i64>::new();
+    for &(source, rule) in drops {
+        *counts.entry((source, rule)).or_insert(0) += 1;
+    }
     let day = drop_day(Utc::now());
-    for (source, rule) in drops {
-        if let Err(error) = sqlx::query(
-            "INSERT INTO inbox_filter_stats(day, source, rule, count) VALUES(?, ?, ?, 1)
-             ON CONFLICT(day, source, rule) DO UPDATE SET count = count + 1",
+    let mut tx = match pool.begin_write().await {
+        Ok(tx) => tx,
+        Err(error) => {
+            tracing::debug!(%error, "inbox filter stats transaction did not begin");
+            return;
+        }
+    };
+    for ((source, rule), count) in counts {
+        let mut res = sqlx::query(
+            "INSERT INTO inbox_filter_stats(day, source, rule, count) VALUES(?, ?, ?, ?)
+             ON CONFLICT(day, source, rule) DO UPDATE SET count = count + excluded.count",
         )
         .bind(&day)
         .bind(source)
         .bind(rule)
-        .execute(pool)
-        .await
-        {
+        .bind(count)
+        .execute(&mut *tx)
+        .await;
+        if let Err(error) = &res {
+            if error.to_string().contains("no such table") {
+                let _ = sqlx::query(
+                    "CREATE TABLE IF NOT EXISTS inbox_filter_stats (
+                        day TEXT NOT NULL,
+                        source TEXT NOT NULL,
+                        rule TEXT NOT NULL,
+                        count INTEGER NOT NULL CHECK(count >= 0),
+                        PRIMARY KEY(day, source, rule)
+                    )",
+                )
+                .execute(&mut *tx)
+                .await;
+                res = sqlx::query(
+                    "INSERT INTO inbox_filter_stats(day, source, rule, count) VALUES(?, ?, ?, ?)
+                     ON CONFLICT(day, source, rule) DO UPDATE SET count = count + excluded.count",
+                )
+                .bind(&day)
+                .bind(source)
+                .bind(rule)
+                .bind(count)
+                .execute(&mut *tx)
+                .await;
+            }
+        }
+        if let Err(error) = res {
             tracing::debug!(%error, "inbox filter stat was not recorded");
             return;
         }
+    }
+    if let Err(error) = tx.commit().await {
+        tracing::debug!(%error, "inbox filter stats commit failed");
     }
 }
 
@@ -534,5 +565,30 @@ mod tests {
         assert_eq!(drop_day(evening), "2026-11-01", "a Seoul owner's day");
         let utc = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || drop_day(evening));
         assert_eq!(utc, "2026-10-31");
+    }
+
+    #[tokio::test]
+    async fn record_drops_batches_duplicate_rules_into_one_transaction() {
+        let pool = crate::storage::memory().await.unwrap();
+        let mut drops = vec![("kakao", "kakao_noise_room_no_keyword"); 50];
+        drops.extend(std::iter::repeat_n(("mail", "mail_otp"), 12));
+        crate::locale::scope(crate::locale::OwnerLocale::english_utc(), async {
+            record_drops(&pool, &drops).await;
+        })
+        .await;
+        let kakao: i64 = sqlx::query_scalar(
+            "SELECT count FROM inbox_filter_stats WHERE source = 'kakao' AND rule = 'kakao_noise_room_no_keyword'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let mail: i64 = sqlx::query_scalar(
+            "SELECT count FROM inbox_filter_stats WHERE source = 'mail' AND rule = 'mail_otp'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(kakao, 50);
+        assert_eq!(mail, 12);
     }
 }

@@ -40,6 +40,11 @@ fn row_of(raw: RawRow) -> Row {
     }
 }
 
+pub(super) async fn load(pool: &SqlitePool, lane: &str) -> sqlx::Result<Option<Row>> {
+    let raw: Option<RawRow> = sqlx::query_as(ROW_SQL).bind(lane).fetch_optional(pool).await?;
+    Ok(raw.map(row_of))
+}
+
 pub(super) async fn load_in(conn: &mut SqliteConnection, lane: &str) -> sqlx::Result<Option<Row>> {
     let raw: Option<RawRow> = sqlx::query_as(ROW_SQL).bind(lane).fetch_optional(&mut *conn).await?;
     Ok(raw.map(row_of))
@@ -112,10 +117,12 @@ pub async fn note_report_in(
 
 pub(super) async fn store_deadline_in(conn: &mut SqliteConnection, lane: &str, row: &Row, now_ms: i64) -> sqlx::Result<Option<i64>> {
     let at = if row.ended { None } else { deadline(&row.snapshot, row.backend, now_ms) };
-    sqlx::query("UPDATE lane_oversight SET deadline_at_ms = ? WHERE lane_key = ?")
-        .bind(at).bind(lane)
-        .execute(&mut *conn)
-        .await?;
+    if row.deadline_at_ms != at {
+        sqlx::query("UPDATE lane_oversight SET deadline_at_ms = ? WHERE lane_key = ? AND deadline_at_ms IS NOT ?")
+            .bind(at).bind(lane).bind(at)
+            .execute(&mut *conn)
+            .await?;
+    }
     Ok(at)
 }
 

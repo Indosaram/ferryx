@@ -179,7 +179,8 @@ pub async fn cursor_of(pool: &SqlitePool, source: &str) -> Result<Option<String>
 async fn store_cursor(pool: &SqlitePool, source: &str, cursor: &str) -> Result<()> {
     sqlx::query(
         "INSERT INTO inbox_cursors(source, cursor, updated_at) VALUES(?,?,?)
-         ON CONFLICT(source) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at",
+         ON CONFLICT(source) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at
+         WHERE inbox_cursors.cursor IS NOT excluded.cursor",
     )
     .bind(source)
     .bind(cursor)
@@ -1739,5 +1740,75 @@ exit /b 0
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].snippet, "kakao ping");
         assert!(cursor.contains("m9"));
+    }
+
+    #[tokio::test]
+    async fn unchanged_cursor_writes_zero_wal_bytes_and_watcher_heartbeat_refreshes_timestamp() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferryx-inbox-wal-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("hub.sqlite");
+        let wal = dir.join("hub.sqlite-wal");
+        let pool = crate::storage::connect(&db).await.unwrap();
+        let big_cursor = format!(r#"{{"room":"{}"}}"#, "9".repeat(8192));
+
+        store_cursor(&pool, "kakao", &big_cursor).await.unwrap();
+        let cursor_ts: String = sqlx::query_scalar("SELECT updated_at FROM inbox_cursors WHERE source = 'kakao'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let wal_after_init = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+
+        for _ in 0..50 {
+            store_cursor(&pool, "kakao", &big_cursor).await.unwrap();
+        }
+        let cursor_ts_after: String = sqlx::query_scalar("SELECT updated_at FROM inbox_cursors WHERE source = 'kakao'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let wal_after_repeats = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+
+        assert_eq!(cursor_ts_after, cursor_ts);
+        assert_eq!(wal_after_repeats, wal_after_init);
+
+        // Watcher heartbeat must still refresh updated_at so liveness reporting stays current.
+        let old_health_ts = "2026-01-01T00:00:00Z";
+        sqlx::query(
+            "INSERT INTO inbox_watcher_health(source, status, detail, updated_at) VALUES('mail', 'running', NULL, ?)",
+        )
+        .bind(old_health_ts)
+        .execute(&pool)
+        .await
+        .unwrap();
+        write_watcher_health(&pool, "mail", "running", None).await;
+        let refreshed_health_ts: String =
+            sqlx::query_scalar("SELECT updated_at FROM inbox_watcher_health WHERE source = 'mail'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_ne!(refreshed_health_ts, old_health_ts);
+
+        // Real cursor and health changes must persist.
+        store_cursor(&pool, "kakao", r#"{"room":"next"}"#).await.unwrap();
+        write_watcher_health(&pool, "mail", "failed", Some("auth error")).await;
+        let new_cursor: String = sqlx::query_scalar("SELECT cursor FROM inbox_cursors WHERE source = 'kakao'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let (new_status, new_detail): (String, Option<String>) = sqlx::query_as(
+            "SELECT status, detail FROM inbox_watcher_health WHERE source = 'mail'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(new_cursor, r#"{"room":"next"}"#);
+        assert_eq!(new_status, "failed");
+        assert_eq!(new_detail.as_deref(), Some("auth error"));
+
+        crate::storage::close_fully(&pool).await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -873,10 +873,23 @@ impl WakeScheduler {
                 }
             };
             let pause = match report.next_due {
-                Some(due) => (due - self.clock.now())
-                    .to_std()
-                    .unwrap_or(Duration::ZERO)
-                    .min(self.rescan),
+                Some(due) => {
+                    let raw = (due - self.clock.now())
+                        .to_std()
+                        .unwrap_or(Duration::ZERO)
+                        .min(self.rescan);
+                    let made_progress = report.events > 0
+                        || report.resolved_waits > 0
+                        || !report.waiting.is_empty()
+                        || !report.delivered.is_empty()
+                        || !report.skipped.is_empty()
+                        || report.closed > 0;
+                    if raw.is_zero() && !made_progress {
+                        Duration::from_millis(50).min(self.rescan)
+                    } else {
+                        raw
+                    }
+                }
                 None => self.rescan,
             };
             if let Some(probe) = &self.ticked {
@@ -1521,6 +1534,25 @@ impl WakeScheduler {
         urgent: bool,
         now: DateTime<Utc>,
     ) -> Result<(i64, String, Option<f64>), SupervisorError> {
+        // Fast path: `uq_supervisor_wake_turns_one_pending` guarantees at most one pending turn
+        // per goal, so if this exact turn is already pending with matching causes and urgency,
+        // retry ticks need no write transaction while still poking the lead in memory.
+        let existing: Option<(i64, String, Option<f64>, String, bool)> = sqlx::query_as(
+            "SELECT id, state, judge_score, causes, urgent FROM supervisor_wake_turns
+             WHERE goal_id = ? AND event_set_sha256 = ? AND goal_revision = ? AND generation = ?",
+        )
+        .bind(&goal.goal_id)
+        .bind(key)
+        .bind(goal.revision)
+        .bind(generation)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some((id, state, judge_score, existing_causes, existing_urgent)) = existing {
+            if state == "pending" && existing_causes == causes && existing_urgent == urgent {
+                crate::meta::mhc_supervisor::poke_installed_lead();
+                return Ok((id, state, judge_score));
+            }
+        }
         let stamp = now.to_rfc3339();
         let mut tx = self.pool.begin_write().await?;
         sqlx::query(
@@ -1540,8 +1572,9 @@ impl WakeScheduler {
                     event_set_sha256, causes, urgent, state, created_at)
              VALUES(?,?,?,?,?,?,'pending',?)
              ON CONFLICT(goal_id, event_set_sha256, goal_revision, generation)
-             DO UPDATE SET state = 'pending', settled_at = NULL
-             WHERE supervisor_wake_turns.state = 'superseded'",
+             DO UPDATE SET state = 'pending', settled_at = NULL,
+                           causes = excluded.causes, urgent = excluded.urgent
+             WHERE supervisor_wake_turns.state IN ('superseded', 'pending')",
         )
         .bind(&goal.goal_id)
         .bind(goal.revision)
@@ -1565,7 +1598,9 @@ impl WakeScheduler {
         tx.commit().await?;
         // A pending wake turn is a waking message nobody handled yet: the lead must not sleep
         // under it, so it is told to look at its outstanding work again.
-        crate::meta::mhc_supervisor::poke_installed_lead();
+        if row.1 == "pending" {
+            crate::meta::mhc_supervisor::poke_installed_lead();
+        }
         Ok(row)
     }
 }
