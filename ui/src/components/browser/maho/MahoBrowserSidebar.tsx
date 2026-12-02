@@ -49,6 +49,8 @@ export type MahoBrowserSidebarProps = {
   onForward?: () => void;
   onReload?: () => void;
   onActivateTab?: (browserId: string) => void;
+  /** Puts a tab in a pane beside the focused terminal. Absent where no pane system exists. */
+  onOpenBesideTerminal?: (browserId: string) => void;
   onOpenCommandBar?: () => void;
   onNewTab?: () => void;
   onTidy?: () => void;
@@ -79,6 +81,7 @@ export function MahoBrowserSidebar({
   onForward,
   onReload,
   onActivateTab,
+  onOpenBesideTerminal,
   onNewTab,
   onTidy,
   controlActivity,
@@ -152,6 +155,7 @@ export function MahoBrowserSidebar({
               store={store}
               activeBrowserId={selectedBrowserId}
               onActivateTab={onActivateTab}
+              onOpenBesideTerminal={onOpenBesideTerminal}
             />
             <MahoSpaceHeader store={store} space={space} />
             {agentSection ? <div className="maho-sidebar__agents">{agentSection}</div> : null}
@@ -162,6 +166,7 @@ export function MahoBrowserSidebar({
                 showSpaceHeader={false}
                 activeBrowserId={selectedBrowserId}
                 onActivateTab={onActivateTab}
+                onOpenBesideTerminal={onOpenBesideTerminal}
               />
               <div className="maho-sidebar__separator" aria-hidden="true" />
               <MahoActionRow store={store} spaceId={space.id} onNewTab={onNewTab} onTidy={onTidy} />
@@ -170,6 +175,7 @@ export function MahoBrowserSidebar({
                 spaceId={space.id}
                 activeBrowserId={selectedBrowserId}
                 onActivateTab={onActivateTab}
+                onOpenBesideTerminal={onOpenBesideTerminal}
               />
             </div>
           </>

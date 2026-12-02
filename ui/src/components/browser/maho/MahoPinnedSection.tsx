@@ -33,6 +33,8 @@ export type MahoPinnedSectionProps = {
   spaceId?: string;
   activeBrowserId?: string | null;
   onActivateTab?: (browserId: string) => void;
+  /** Absent on a host with no pane system (the remote web client); rows then omit the action. */
+  onOpenBesideTerminal?: (browserId: string) => void;
   showSpaceHeader?: boolean;
 };
 
@@ -135,6 +137,7 @@ function FolderRow({
   tabs,
   selectedBrowserId,
   onActivateTab,
+  onOpenBesideTerminal,
 }: {
   folder: BrowserFolder;
   store: BrowserStore;
@@ -143,6 +146,7 @@ function FolderRow({
   tabs: ReturnType<typeof selectTabsInSection>;
   selectedBrowserId: string | null;
   onActivateTab: (browserId: string) => void;
+  onOpenBesideTerminal?: (browserId: string) => void;
 }) {
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState(folder.name);
@@ -230,6 +234,7 @@ function FolderRow({
                   active={tab.browserId === selectedBrowserId}
                   onActivate={onActivateTab}
                   onClose={(browserId) => store.closeTab(browserId)}
+                  onOpenBesideTerminal={onOpenBesideTerminal}
                 />
               ))}
             </SortableContext>
@@ -240,7 +245,7 @@ function FolderRow({
   );
 }
 
-export function MahoPinnedSection({ store = browserStore, spaceId, activeBrowserId, onActivateTab, showSpaceHeader = true }: MahoPinnedSectionProps) {
+export function MahoPinnedSection({ store = browserStore, spaceId, activeBrowserId, onActivateTab, onOpenBesideTerminal, showSpaceHeader = true }: MahoPinnedSectionProps) {
   const state = useBrowserStore((snapshot) => snapshot, store);
   const targetSpaceId = spaceId ?? state.activeSpaceId;
   const space = useMemo(
@@ -327,6 +332,7 @@ export function MahoPinnedSection({ store = browserStore, spaceId, activeBrowser
               active={tab.browserId === selectedBrowserId}
               onActivate={activate}
               onClose={(browserId) => store.closeTab(browserId)}
+              onOpenBesideTerminal={onOpenBesideTerminal}
             />
           ))}
         </SortableContext>
@@ -342,6 +348,7 @@ export function MahoPinnedSection({ store = browserStore, spaceId, activeBrowser
             tabs={selectTabsInSection(state, targetSpaceId, "pinned", folder.id)}
             selectedBrowserId={selectedBrowserId}
             onActivateTab={activate}
+            onOpenBesideTerminal={onOpenBesideTerminal}
           />
         ))}
       </div>

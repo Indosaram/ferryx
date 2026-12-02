@@ -4,6 +4,8 @@ import {
   Check,
   GitBranch,
   GitCompare,
+  Globe,
+  Monitor,
   Palette,
   Search,
   Sparkles,
@@ -35,6 +37,10 @@ export type CommandPaletteProps = {
   onSelectTab: (tabId: string) => void;
   onShowChanges?: () => void;
   onNewWindow?: () => void;
+  /** Splits the focused terminal pane and puts a fresh browser surface in the new pane. */
+  onSplitWithBrowser?: () => void;
+  /** Splits the focused terminal pane and puts a remote desktop surface in the new pane. */
+  onSplitWithRemoteDesktop?: () => void;
   appearance?: Pick<ReturnType<typeof useAppearanceSettings>, "settings" | "updateSettings"> & { onOpen: () => void };
   initialMode?: "default" | "themes";
   onClose: () => void;
@@ -59,6 +65,8 @@ export function CommandPalette({
   onSelectTab,
   onShowChanges,
   onNewWindow,
+  onSplitWithBrowser,
+  onSplitWithRemoteDesktop,
   appearance,
   initialMode = "default",
   onClose,
@@ -91,6 +99,17 @@ export function CommandPalette({
     const commands: PaletteCommand[] = [];
     if (onShowChanges) commands.push({ id: "show-changes", title: "Show changes", run: onShowChanges, icon: GitCompare });
     if (onNewWindow) commands.push({ id: "window.new", title: "New Window", run: onNewWindow, icon: AppWindow });
+    if (onSplitWithBrowser) {
+      commands.push({ id: "pane.splitWithBrowser", title: "Split right with browser", run: onSplitWithBrowser, icon: Globe });
+    }
+    if (onSplitWithRemoteDesktop) {
+      commands.push({
+        id: "pane.splitWithRemoteDesktop",
+        title: "Split right with remote desktop",
+        run: onSplitWithRemoteDesktop,
+        icon: Monitor,
+      });
+    }
     if (appearance) {
       commands.push(
         { id: "appearance.cycleTheme", title: "Cycle theme", run: () => cycleAppearanceTheme(appearance.settings, appearance.updateSettings), icon: Palette },
@@ -116,7 +135,7 @@ export function CommandPalette({
       }
     }
     return commands.filter((command) => command.title.toLowerCase().includes(normalizedQuery));
-  }, [appearance, normalizedQuery, onNewWindow, onShowChanges]);
+  }, [appearance, normalizedQuery, onNewWindow, onShowChanges, onSplitWithBrowser, onSplitWithRemoteDesktop]);
 
   const filteredTabs = useMemo(
     () => tabs.filter((tab) => staticTabLabel(tab).toLowerCase().includes(normalizedQuery)),

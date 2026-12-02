@@ -22,9 +22,11 @@ export type MahoTodayListProps = {
   spaceId?: string;
   activeBrowserId?: string | null;
   onActivateTab?: (browserId: string) => void;
+  /** Absent on a host with no pane system (the remote web client); the row then omits the action. */
+  onOpenBesideTerminal?: (browserId: string) => void;
 };
 
-export function MahoTodayList({ store = browserStore, spaceId, activeBrowserId, onActivateTab }: MahoTodayListProps) {
+export function MahoTodayList({ store = browserStore, spaceId, activeBrowserId, onActivateTab, onOpenBesideTerminal }: MahoTodayListProps) {
   const activeSpaceId = useBrowserStore((state) => state.activeSpaceId, store);
   const targetSpaceId = spaceId ?? activeSpaceId;
   const tabs = useBrowserStore((state) => selectTodayTabs(state, targetSpaceId), store);
@@ -67,6 +69,7 @@ export function MahoTodayList({ store = browserStore, spaceId, activeBrowserId, 
               active={tab.browserId === selectedBrowserId}
               onActivate={activate}
               onClose={(browserId) => store.closeTab(browserId)}
+              onOpenBesideTerminal={onOpenBesideTerminal}
 
             />
           ))}

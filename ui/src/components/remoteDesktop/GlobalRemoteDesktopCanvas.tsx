@@ -1,5 +1,5 @@
 import { useMemo, useState, useSyncExternalStore } from "react";
-import { LayoutGrid, Monitor, PlugZap, ScreenShare, Search, X } from "lucide-react";
+import { LayoutGrid, Monitor, PanelRight, PlugZap, ScreenShare, Search, X } from "lucide-react";
 
 import { cn } from "../../lib/cn";
 import {
@@ -359,6 +359,8 @@ export type GlobalRemoteDesktopCanvasProps = {
   active: boolean;
   activeHostId: string | null;
   onSelectHost: (hostId: string | null) => void;
+  /** Puts a host in a pane beside the focused terminal; omitted where no pane tree exists. */
+  onOpenBesideTerminal?: (hostId: string) => void;
 };
 
 /**
@@ -367,7 +369,12 @@ export type GlobalRemoteDesktopCanvasProps = {
  * native session behind a hidden pane survives every switch; only the tab's close button (or the
  * pane's own Disconnect) calls `remoteDesktopStore.disconnect`.
  */
-export function GlobalRemoteDesktopCanvas({ active, activeHostId, onSelectHost }: GlobalRemoteDesktopCanvasProps) {
+export function GlobalRemoteDesktopCanvas({
+  active,
+  activeHostId,
+  onSelectHost,
+  onOpenBesideTerminal,
+}: GlobalRemoteDesktopCanvasProps) {
   const state = useSyncExternalStore(remoteDesktopStore.subscribe, remoteDesktopStore.getState, remoteDesktopStore.getState);
   const sessions = useMemo(() => openRemoteDesktopSessions(state), [state]);
   const selectedId = sessions.some((session) => session.hostId === activeHostId) ? activeHostId : null;
@@ -452,6 +459,18 @@ export function GlobalRemoteDesktopCanvas({ active, activeHostId, onSelectHost }
               >
                 {name}
               </button>
+              {onOpenBesideTerminal ? (
+                <button
+                  type="button"
+                  aria-label={`Open ${name} beside terminal`}
+                  title={`Open ${name} beside terminal`}
+                  data-testid={`rd-tab-open-beside-${session.hostId}`}
+                  onClick={() => onOpenBesideTerminal(session.hostId)}
+                  className="inline-flex size-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <PanelRight aria-hidden="true" className="size-3" />
+                </button>
+              ) : null}
               <button
                 type="button"
                 aria-label={`Disconnect ${name}`}

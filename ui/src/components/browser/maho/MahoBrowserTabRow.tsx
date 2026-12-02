@@ -7,7 +7,7 @@
 
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { Globe, GripVertical, Minus, X } from "lucide-react";
+import { Globe, GripVertical, Minus, PanelRight, X } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { toast } from "sonner";
 import { openNativePopupMenu } from "../../../lib/nativeMenu";
@@ -21,6 +21,8 @@ export type MahoBrowserTabRowProps = {
   active?: boolean;
   onActivate: (browserId: string) => void;
   onClose?: (browserId: string) => void;
+  /** Puts this tab in a pane beside the focused terminal, when the host has a pane system. */
+  onOpenBesideTerminal?: (browserId: string) => void;
   /** Prefixes the row's accessible name, e.g. "Pinned". */
   sectionLabel?: string;
 };
@@ -31,6 +33,7 @@ export function MahoBrowserTabRow({
   active = false,
   onActivate,
   onClose,
+  onOpenBesideTerminal,
   sectionLabel,
 }: MahoBrowserTabRowProps) {
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({
@@ -49,6 +52,7 @@ export function MahoBrowserTabRow({
       data-selected={active ? "true" : undefined}
       data-dragging={isDragging ? "true" : undefined}
       data-suspended={tab.suspended ? "true" : undefined}
+      data-beside={onOpenBesideTerminal ? "true" : undefined}
       onKeyDown={(event) => {
         if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
           event.preventDefault();
@@ -111,6 +115,21 @@ export function MahoBrowserTabRow({
         {tab.agentControlled ? <span className="maho-agent-badge" title="Agent controlled" aria-hidden="true" /> : null}
       </button>
       <span className="maho-tab-row__actions">
+        {onOpenBesideTerminal ? (
+          <button
+            type="button"
+            className="maho-row__action maho-tab-row__beside"
+            aria-label={`Open ${label} beside terminal`}
+            title="Open beside terminal"
+            data-testid={`maho-open-beside-${tab.browserId}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              onOpenBesideTerminal(tab.browserId);
+            }}
+          >
+            <PanelRight aria-hidden="true" />
+          </button>
+        ) : null}
         {onClose ? (
           <button
             type="button"

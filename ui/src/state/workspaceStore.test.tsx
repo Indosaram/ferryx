@@ -582,7 +582,7 @@ describe("useWorkspaceStore terminal ownership", () => {
     const initialLayout = result.current.state.layout.layoutsByTabId["tab-primary"];
     expect(initialLayout.root.type).toBe("split");
 
-    let splitPromise!: Promise<void>;
+    let splitPromise!: Promise<string | null>;
     act(() => {
       splitPromise = result.current.splitPane("tab-primary", "leaf-2", "vertical");
     });
@@ -627,7 +627,7 @@ describe("useWorkspaceStore terminal ownership", () => {
     const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services }));
     act(() => result.current.restoreWorkspace(restoredSplitState()));
 
-    let splitPromise!: Promise<void>;
+    let splitPromise!: Promise<string | null>;
     act(() => {
       splitPromise = result.current.splitPane("tab-primary", "leaf-2", "vertical");
     });

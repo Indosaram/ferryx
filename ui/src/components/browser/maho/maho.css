@@ -448,6 +448,32 @@
   height: 11px;
 }
 
+/* Sits inside the unpin button's left edge, so the tile keeps one 16px action strip. */
+.maho-favorite-tile__beside {
+  position: absolute;
+  top: 1px;
+  right: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background-color: var(--maho-space-surface);
+  color: var(--maho-space-muted-foreground);
+  opacity: 0;
+}
+
+.maho-favorite-tile:hover .maho-favorite-tile__beside,
+.maho-favorite-tile:focus-within .maho-favorite-tile__beside {
+  opacity: 1;
+}
+
+.maho-favorite-tile__beside svg {
+  width: 11px;
+  height: 11px;
+}
+
 /* ---- Tab rows ----------------------------------------------------------- */
 
 .maho-row {
@@ -1160,6 +1186,7 @@
 .maho-tab-row:hover .maho-tab-row__actions > .maho-row__action,
 .maho-tab-row:focus-within .maho-tab-row__actions > .maho-row__action { pointer-events: auto; }
 .maho-tab-row__main { padding-right: 24px; }
+.maho-tab-row[data-beside="true"] .maho-tab-row__main { padding-right: 56px; }
 .maho-tab-row:hover .maho-tab-row__title,
 .maho-tab-row:focus-within .maho-tab-row__title { padding-right: 48px; }
 .maho-row__action { color: var(--maho-space-neutral-glyph); }
@@ -1535,3 +1562,9 @@
 .maho-control-activity__chip[data-state="disconnected"] > svg,
 .maho-control-activity__chip[data-state="error"] > svg { color: var(--destructive); }
 /* ---- end panels parity ---- */
+
+/* A row that offers "open beside terminal" carries two actions, so the title keeps clear of both.
+   This has to sit after the panels-parity reset above, which zeroes the title padding on hover. */
+.maho-tab-row[data-beside="true"] .maho-tab-row__title,
+.maho-tab-row[data-beside="true"]:hover .maho-tab-row__title,
+.maho-tab-row[data-beside="true"]:focus-within .maho-tab-row__title { padding-right: 44px; }

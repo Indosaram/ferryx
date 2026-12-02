@@ -3,7 +3,7 @@
 import { useDroppable } from "@dnd-kit/core";
 import { SortableContext, rectSortingStrategy, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { Globe, GripVertical, StarOff, WandSparkles, X } from "lucide-react";
+import { Globe, GripVertical, PanelRight, StarOff, WandSparkles, X } from "lucide-react";
 import { useState, type CSSProperties } from "react";
 
 import {
@@ -21,6 +21,8 @@ export type MahoFavoritesGridProps = {
   store?: BrowserStore;
   activeBrowserId?: string | null;
   onActivateTab?: (browserId: string) => void;
+  /** Absent on a host with no pane system (the remote web client); tiles then omit the action. */
+  onOpenBesideTerminal?: (browserId: string) => void;
 };
 
 const FAVORITES = MAHO_LAYOUT_TOKENS.favorites;
@@ -42,11 +44,13 @@ function FavoriteTile({
   active,
   onActivate,
   onUnpin,
+  onOpenBesideTerminal,
 }: {
   tab: BrowserStoreTab;
   active: boolean;
   onActivate: (browserId: string) => void;
   onUnpin: (browserId: string) => void;
+  onOpenBesideTerminal?: (browserId: string) => void;
 }) {
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({
     id: mahoDragId({ kind: "tab", tabId: tab.browserId }),
@@ -100,11 +104,23 @@ function FavoriteTile({
       >
         <StarOff aria-hidden="true" />
       </button>
+      {onOpenBesideTerminal ? (
+        <button
+          type="button"
+          className="maho-favorite-tile__beside"
+          aria-label={`Open ${label} beside terminal`}
+          title="Open beside terminal"
+          data-testid={`maho-open-beside-${tab.browserId}`}
+          onClick={() => onOpenBesideTerminal(tab.browserId)}
+        >
+          <PanelRight aria-hidden="true" />
+        </button>
+      ) : null}
     </div>
   );
 }
 
-export function MahoFavoritesGrid({ store = browserStore, activeBrowserId = null, onActivateTab }: MahoFavoritesGridProps) {
+export function MahoFavoritesGrid({ store = browserStore, activeBrowserId = null, onActivateTab, onOpenBesideTerminal }: MahoFavoritesGridProps) {
   const favorites = useBrowserStore(selectFavoriteTabs, store);
   const [hintDismissed, setHintDismissed] = useState(false);
   const columns = favoriteColumns(favorites.length);
@@ -137,6 +153,7 @@ export function MahoFavoritesGrid({ store = browserStore, activeBrowserId = null
             active={tab.browserId === activeBrowserId}
             onActivate={activate}
             onUnpin={(browserId) => moveTabToToday(store, browserId)}
+            onOpenBesideTerminal={onOpenBesideTerminal}
           />
         ))}
       </SortableContext>

@@ -18,7 +18,7 @@ import {
 } from "@dnd-kit/core";
 import { sortableKeyboardCoordinates } from "@dnd-kit/sortable";
 import { getEventCoordinates } from "@dnd-kit/utilities";
-import { Columns2, Copy, MessageSquare, RotateCcw, Rows2, SquareTerminal, X } from "lucide-react";
+import { Columns2, Copy, Globe, MessageSquare, Monitor, RotateCcw, Rows2, SquareTerminal, X } from "lucide-react";
 import { continuationOutcomeUnknown, continuationUnknownHeld } from "../lib/agentResume";
 import { getContinuationAffordance } from "../lib/agentResumeAffordance";
 import type { AgentContinueMode, SpawnTerminalRequest } from "../lib/tauri";
@@ -259,6 +259,10 @@ type TerminalSplitViewProps = {
   onNavigateBrowserTab?: (tabId: string, url: string, browserId?: string) => void;
   onReloadBrowserTab?: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void;
   onSplitPane?: (tabId: string, leafId: string, direction: PaneDirection, options?: SplitPaneOptions) => void;
+  /** Places a fresh browser surface beside this pane instead of in its own tab. */
+  onSplitWithBrowser?: (tabId: string, leafId: string, direction: PaneDirection) => void;
+  /** Places a remote desktop surface beside this pane instead of in its own tab. */
+  onSplitWithRemoteDesktop?: (tabId: string, leafId: string, direction: PaneDirection) => void;
   onClosePane?: (tabId: string, leafId: string) => void;
   /** Split browser `×` default: drop the split reference, keep the live tab in the store. */
   onDetachBrowserPane?: (browserId: string, tabId: string, leafId: string) => void;
@@ -339,6 +343,8 @@ export function TerminalSplitView({
   onNavigateBrowserTab = NOOP,
   onReloadBrowserTab = NOOP,
   onSplitPane = NOOP,
+  onSplitWithBrowser,
+  onSplitWithRemoteDesktop,
   onClosePane = NOOP,
   onDetachBrowserPane,
   onOpenBrowserFullscreen,
@@ -613,6 +619,8 @@ export function TerminalSplitView({
     onNavigateBrowserTab,
     onReloadBrowserTab,
     onSplitPane,
+    onSplitWithBrowser,
+    onSplitWithRemoteDesktop,
     onMoveTabToSplit,
     onClosePane,
     onDetachBrowserPane,
@@ -841,6 +849,10 @@ type TabGroupViewProps = {
     position?: "first" | "second",
     targetPane?: { tabId: string; leafId: string },
   ) => void;
+  /** Places a browser surface beside a pane of this group instead of in its own tab. */
+  onSplitWithBrowser?: (tabId: string, leafId: string, direction: PaneDirection) => void;
+  /** Places a remote desktop surface beside a pane of this group instead of in its own tab. */
+  onSplitWithRemoteDesktop?: (tabId: string, leafId: string, direction: PaneDirection) => void;
   onClosePane: (tabId: string, leafId: string) => void;
   onDetachBrowserPane?: (browserId: string, tabId: string, leafId: string) => void;
   onOpenBrowserFullscreen?: (browserId: string) => void;
@@ -912,6 +924,8 @@ function TabGroupView({
   onNavigateBrowserTab,
   onReloadBrowserTab,
   onSplitPane,
+  onSplitWithBrowser,
+  onSplitWithRemoteDesktop,
   onMoveTabToSplit,
   onClosePane,
   onSetRatio,
@@ -989,6 +1003,21 @@ function TabGroupView({
   const activeTab = tabs.find((tab) => tab.id === group.activeTabId) ?? tabs[0] ?? null;
   const isFocused = layout.focusedGroupId === groupId;
 
+  // Same leaf resolution as a shell split, but the new pane is a browser or a remote desktop
+  // surface. Kept separate from `splitTerminalTab` so a missing handler hides the menu item
+  // instead of silently spawning a shell where the user asked for a browser.
+  const splitTabWith = (
+    tabId: string,
+    direction: PaneDirection,
+    handler: ((tabId: string, leafId: string, direction: PaneDirection) => void) | undefined,
+  ) => {
+    if (!handler) return;
+    const tab = tabs.find((candidate) => candidate.id === tabId);
+    if (!tab || !isTerminalTab(tab)) return;
+    const tabLayout = getTabPaneLayout(layout, tab);
+    handler(tab.id, tabLayout.activeLeafId ?? firstLeafId(tabLayout.root), direction);
+  };
+
   const focusGroup = () => {
     if (activeTab) onActivateTab(activeTab.id);
   };
@@ -1042,6 +1071,14 @@ function TabGroupView({
         sessionIdForLifecycle={(tab) => focusedPaneSessionId(layout, tab)}
         onSplitRight={(tabId) => splitTerminalTab(tabId, "horizontal")}
         onSplitDown={(tabId) => splitTerminalTab(tabId, "vertical")}
+        onSplitWithBrowser={
+          onSplitWithBrowser ? (tabId, direction) => splitTabWith(tabId, direction, onSplitWithBrowser) : undefined
+        }
+        onSplitWithRemoteDesktop={
+          onSplitWithRemoteDesktop
+            ? (tabId, direction) => splitTabWith(tabId, direction, onSplitWithRemoteDesktop)
+            : undefined
+        }
         onMoveTabToSplit={moveTabToSplitEdge}
         onAdd={(shell) => {
           focusGroup();
@@ -1201,6 +1238,10 @@ type PaneRendererProps = {
   onNavigateBrowserTab: (tabId: string, url: string, browserId?: string) => void;
   onReloadBrowserTab: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void;
   onSplitPane: (tabId: string, leafId: string, direction: PaneDirection, options?: SplitPaneOptions) => void;
+  /** Places a browser surface beside this leaf instead of in its own tab. */
+  onSplitWithBrowser?: (tabId: string, leafId: string, direction: PaneDirection) => void;
+  /** Places a remote desktop surface beside this leaf instead of in its own tab. */
+  onSplitWithRemoteDesktop?: (tabId: string, leafId: string, direction: PaneDirection) => void;
   onClosePane: (tabId: string, leafId: string) => void;
   onSetRatio: (tabId: string, path: string, ratio: number, options?: { isolated?: boolean; seam?: ResolvedSeam | null }) => void;
   onEqualizePaneRun: (tabId: string, path: string) => void;
@@ -1396,6 +1437,8 @@ const PaneRenderer = React.memo(function PaneRenderer(props: PaneRendererProps) 
         onNavigateBrowserTab={onNavigateBrowserTab}
         onReloadBrowserTab={onReloadBrowserTab}
         onSplitPane={props.onSplitPane}
+        onSplitWithBrowser={props.onSplitWithBrowser}
+        onSplitWithRemoteDesktop={props.onSplitWithRemoteDesktop}
         onClosePane={props.onClosePane}
         onFocusPane={props.onFocusPane}
         onDetachBrowserPane={props.onDetachBrowserPane}
@@ -1470,6 +1513,8 @@ type PaneLeafViewProps = {
   onNavigateBrowserTab: (tabId: string, url: string, browserId?: string) => void;
   onReloadBrowserTab: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void;
   onSplitPane: (tabId: string, leafId: string, direction: PaneDirection, options?: SplitPaneOptions) => void;
+  onSplitWithBrowser?: (tabId: string, leafId: string, direction: PaneDirection) => void;
+  onSplitWithRemoteDesktop?: (tabId: string, leafId: string, direction: PaneDirection) => void;
   onClosePane: (tabId: string, leafId: string) => void;
   onFocusPane: (tabId: string, leafId: string) => void;
   /** Detach-by-default: drop this browser leaf's split reference, keeping the tab in the store. */
@@ -1545,6 +1590,8 @@ const PaneLeafView = React.memo(function PaneLeafView({
   onNavigateBrowserTab,
   onReloadBrowserTab,
   onSplitPane,
+  onSplitWithBrowser,
+  onSplitWithRemoteDesktop,
   onClosePane,
   onFocusPane,
   onDetachBrowserPane,
@@ -1920,6 +1967,36 @@ const PaneLeafView = React.memo(function PaneLeafView({
           >
             <Rows2 className="size-3" />
           </IconButton>
+          {onSplitWithBrowser ? (
+            <IconButton
+              label="Split pane right with browser"
+              data-testid="pane-split-browser"
+              size="sm"
+              className="size-5 rounded p-0 text-muted-foreground/70 hover:bg-accent/60 hover:text-foreground"
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation();
+                onSplitWithBrowser(tab.id, leafId, "horizontal");
+              }}
+            >
+              <Globe className="size-3" />
+            </IconButton>
+          ) : null}
+          {onSplitWithRemoteDesktop ? (
+            <IconButton
+              label="Split pane right with remote desktop"
+              data-testid="pane-split-remote-desktop"
+              size="sm"
+              className="size-5 rounded p-0 text-muted-foreground/70 hover:bg-accent/60 hover:text-foreground"
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation();
+                onSplitWithRemoteDesktop(tab.id, leafId, "horizontal");
+              }}
+            >
+              <Monitor className="size-3" />
+            </IconButton>
+          ) : null}
           {!isOnlyLeaf ? (
             <IconButton
               label={paneBrowserId ? "Detach browser pane" : "Close split view"}

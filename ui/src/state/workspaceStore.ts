@@ -50,7 +50,13 @@ import {
   hasLocalSplit,
   type LocalSplitSession,
 } from "../lib/localSplitLifecycle";
-import { createBrowserPaneContent, createTerminalPaneContent, isManagedBranchPrefix, isTerminalTab, worktreeIdentity } from "../lib/types";
+import {
+  createBrowserPaneContent,
+  createTerminalPaneContent,
+  isManagedBranchPrefix,
+  isTerminalTab,
+  worktreeIdentity,
+} from "../lib/types";
 import { declaredLaneLifecycleTransport, foldTabPin, importLocalWorktreeOrderOnce, isLaneLifecycleModel, worktreeLifecycleIdentity, type LaneLifecycleModel, type LaneLifecycleState, type LanePullRequestView } from "../lib/sidebarPersistence";
 import { toast } from "../components/ui/sonner";
 import type {
@@ -856,7 +862,11 @@ export type WorkspaceAction =
       newLeafId: string;
       content?: PaneContent;
       view?: PaneView;
-      session: TerminalSession;
+      /**
+       * Required for a terminal leaf; omitted by a content-driven split (browser, remote desktop),
+       * which has no session to clone and must not register one.
+       */
+      session?: TerminalSession;
     }
   | { type: "MOVE_TAB_TO_GROUP"; sourceTabId: string; targetGroupId: string; targetIndex?: number }
   | {
@@ -2195,19 +2205,45 @@ export function useWorkspaceStore({
       targetLeafId: string,
       direction: PaneDirection,
       options: SplitPaneOptions = {},
-    ) => {
+    ): Promise<string | null> => {
       const snapshot = stateRef.current;
       const targetTab = snapshot.layout.tabs.find((candidate) => candidate.id === tabId);
       if (!targetTab) {
         switchDebug("split.pane.refused.non-terminal-tab", { reason: `tab-not-found:${tabId}` });
-        return;
+        return null;
       }
       const targetLayout = snapshot.layout.layoutsByTabId?.[targetTab.id];
       if (!targetLayout || !collectLeafIds(targetLayout.root).includes(targetLeafId)) {
         switchDebug("split.pane.refused.target-leaf-not-in-layout", {
           reason: `targetLeafId=${targetLeafId} layoutPresent=${targetLayout !== undefined} layoutLeaves=${targetLayout ? collectLeafIds(targetLayout.root).join("|") : "-"}`,
         });
-        return;
+        return null;
+      }
+
+      // A content-driven split places a browser or remote desktop leaf beside the target. It has
+      // no session to clone, so it runs before the source-session guard below, which is what
+      // refused every non-terminal split: a browser or remote desktop leaf names no local session.
+      // The layout reducer already accepts any content, so nothing else is required.
+      if (options.content && options.content.kind !== "terminal") {
+        const contentLeafId = createId("leaf");
+        // Commit synchronously like the terminal path: the new leaf must exist in the tree before
+        // the pane is mounted or measured.
+        flushSync(() => {
+          dispatch({
+            type: "SPLIT_PANE",
+            tabId: targetTab.id,
+            targetLeafId,
+            direction,
+            position: options.position,
+            newLeafId: contentLeafId,
+            content: options.content,
+            view: options.view,
+          });
+        });
+        switchDebug("split.pane.dispatched-content", {
+          reason: `tabId=${targetTab.id} targetLeafId=${targetLeafId} kind=${options.content.kind} newLeafId=${contentLeafId}`,
+        });
+        return contentLeafId;
       }
 
       // A split clones the pane it targets, not the tab: a terminal pane inside a browser or file
@@ -2220,14 +2256,14 @@ export function useWorkspaceStore({
         switchDebug("split.pane.refused.source-session-missing", {
           reason: `sourceLocalSessionId=${sourceLocalSessionId} tabKind=${targetTab.kind} tabId=${targetTab.id}`,
         });
-        return;
+        return null;
       }
       const continueStartup = options.startup?.kind === "agentContinue" ? options.startup : null;
       if (continueStartup && continuationUnknownHeld(continueStartup)) {
         switchDebug("split.pane.refused.continuation-unknown", {
           reason: `sourceLocalSessionId=${sourceLocalSessionId} mode=${continueStartup.mode}`,
         });
-        return;
+        return null;
       }
 
       const localSessionId = createId("session");
@@ -2279,10 +2315,6 @@ export function useWorkspaceStore({
         reason: `tabId=${targetTab.id} targetLeafId=${targetLeafId} direction=${direction} newLeafId=${newLeafId}`,
       });
 
-      if (options.content && options.content.kind !== "terminal") {
-        return;
-      }
-
       const grid = await measureFor(services, { kind: "session", sessionId: localSessionId });
 
       if (session.spawnIntent) {
@@ -2298,7 +2330,7 @@ export function useWorkspaceStore({
         if (continueStartup && created?.reconnectError && continuationOutcomeUnknown(created.reconnectError)) {
           holdContinuationUnknown(continueStartup);
         }
-        return;
+        return newLeafId;
       }
 
       let backendSessionId: string | null = null;
@@ -2379,6 +2411,7 @@ export function useWorkspaceStore({
         }, owningWorkspaceId);
         throw error;
       }
+      return newLeafId;
     },
     [dispatchToOwner, services, workspaceId, splitController],
   );
@@ -3156,6 +3189,57 @@ export function useWorkspaceStore({
     [dispatch],
   );
 
+  /**
+   * Creates a browser session and places it beside `targetLeafId` as a pane of that tab instead of
+   * opening a browser tab of its own. The webview is created hidden: `BrowserPane` reveals it once
+   * it reports real bounds, exactly like a browser tab's first paint.
+   */
+  const openBrowserPane = useCallback(
+    async (
+      tabId: string,
+      targetLeafId: string,
+      direction: PaneDirection,
+      options: { url?: string; profileId?: string } = {},
+    ): Promise<string | null> => {
+      const capturedWorktreePath = stateRef.current.activeWorktreePath ?? undefined;
+      const targetWorktree = capturedWorktreePath
+        ? stateRef.current.worktrees.find((worktree) => worktree.path === capturedWorktreePath)
+        : getActiveWorktree(stateRef.current);
+      const browserState = await createBrowser({
+        workspaceId,
+        worktreePath: targetWorktree?.path,
+        url: options.url ?? "about:blank",
+        profile: options.profileId,
+        visible: false,
+      });
+      if (mountedWorkspaceIdRef.current !== workspaceId) {
+        await closeBrowser(browserState.browserId).catch((error: unknown) => {
+          switchDebug("browser.pane.discarded-close.error", {
+            browserId: browserState.browserId,
+            error: String(error),
+          });
+        });
+        return null;
+      }
+      const content = createBrowserPaneContent({
+        browserId: browserState.browserId,
+        url: browserState.url,
+        title: browserState.title,
+        loading: browserState.loading,
+        canGoBack: browserState.canGoBack,
+        canGoForward: browserState.canGoForward,
+        profileId: browserState.profileId,
+        worktreePath: targetWorktree?.path,
+      });
+      await splitPane(tabId, targetLeafId, direction, { content });
+      switchDebug("browser.pane.opened", {
+        reason: `tabId=${tabId} targetLeafId=${targetLeafId} browserId=${browserState.browserId}`,
+      });
+      return browserState.browserId;
+    },
+    [splitPane, workspaceId],
+  );
+
   const adoptBrowserSession = useCallback(
     (
       browserState: BrowserState | BrowserSessionCreatedPayload["browser"],
@@ -3371,6 +3455,7 @@ export function useWorkspaceStore({
     openFilePreviewTab,
     openChangesTab,
     openRemoteDesktopTab,
+    openBrowserPane,
     adoptBrowserSession,
     adoptBackendSession,
     duplicateBrowserTab,
@@ -4388,7 +4473,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         newLeafId: action.newLeafId,
         content: action.content,
         view: action.view,
-        sessionId: action.session.id,
+        sessionId: action.session?.id ?? "",
       });
       if (layout === state.layout) {
         // The layout refused the split, so the session is deliberately not inserted below and the
@@ -4412,7 +4497,12 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       }
       return {
         ...state,
-        sessions: { ...state.sessions, [action.session.id]: action.session },
+        // A content-driven split (browser, remote desktop) registers no session: inserting a
+        // placeholder would hand ensureSessionBackends a spawn target with no backend and no
+        // spawn intent, and it would open a real PTY for a pane that is not a terminal.
+        sessions: action.session
+          ? { ...state.sessions, [action.session.id]: action.session }
+          : state.sessions,
         layout,
       };
     }
