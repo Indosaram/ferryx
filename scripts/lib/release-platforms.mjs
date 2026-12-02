@@ -17,7 +17,14 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
-import { runHostScript, runProcess, quoteSh, quotePowerShell } from "./release-hosts.mjs";
+import {
+  formatStderrTail,
+  redactProcessOutput,
+  runHostScript,
+  runProcess,
+  quoteSh,
+  quotePowerShell,
+} from "./release-hosts.mjs";
 import { verifyMinisign } from "./minisign-verify.mjs";
 import {
   assertDsymGate,
@@ -1588,6 +1595,21 @@ export function packageMacosCliBundle({
   }
 }
 
+export const DEFAULT_BUILD_TIMEOUT_MS = 3 * 60 * 60 * 1000;
+export const DEFAULT_TRANSFER_TIMEOUT_MS = 5 * 60 * 1000;
+export const DEFAULT_STAGING_TIMEOUT_MS = 60 * 1000;
+
+export function resolveBuildTimeouts({ hostConfig, timeoutMs, env = process.env } = {}) {
+  const envTimeoutMs = Number(env?.FERRYX_BUILD_TIMEOUT_MS);
+  const buildTimeoutMs =
+    (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : null) ??
+    (Number.isFinite(envTimeoutMs) && envTimeoutMs > 0 ? envTimeoutMs : null) ??
+    (hostConfig?.buildTimeoutMinutes ? hostConfig.buildTimeoutMinutes * 60 * 1000 : DEFAULT_BUILD_TIMEOUT_MS);
+  const transferTimeoutMs = Math.min(buildTimeoutMs, DEFAULT_TRANSFER_TIMEOUT_MS);
+  const stagingTimeoutMs = Math.min(buildTimeoutMs, DEFAULT_STAGING_TIMEOUT_MS);
+  return { buildTimeoutMs, transferTimeoutMs, stagingTimeoutMs };
+}
+
 /**
  * Orchestrates an isolated platform build for a specific host.
  */
@@ -1597,7 +1619,7 @@ export async function buildHost({
   runDir,
   approveNotarization = false,
   runner = null,
-  timeoutMs = Number(process.env.FERRYX_BUILD_TIMEOUT_MS) || 1800000,
+  timeoutMs,
 }) {
   if (!VALID_HOSTS.includes(hostName)) {
     throw new Error(`Unknown host: '${hostName}'. Valid hosts: ${VALID_HOSTS.join(", ")}`);
@@ -1607,6 +1629,14 @@ export async function buildHost({
   if (!hostConfig) {
     throw new Error(`Host '${hostName}' not defined in config`);
   }
+
+  const { buildTimeoutMs, transferTimeoutMs, stagingTimeoutMs } = resolveBuildTimeouts({
+    hostConfig,
+    timeoutMs,
+  });
+  const logsDir = join(runDir, "logs");
+  mkdirSync(logsDir, { recursive: true });
+  const buildLogPath = join(logsDir, `${hostName}-build.log`);
 
   const planPath = join(runDir, "plan.json");
   if (!existsSync(planPath)) {
@@ -1727,6 +1757,35 @@ export async function buildHost({
       mkdirSync(workspaceDir, { recursive: true });
       const isolatedSource = join(workspaceDir, "source");
       const isolatedGhostty = join(workspaceDir, "ghostty");
+      const macLogSections = [];
+      const runMacExec = (cmd, args, opts = {}) => {
+        try {
+          const out = execFileSync(cmd, args, opts);
+          const text = out ? out.toString("utf8") : "";
+          macLogSections.push(
+            `=== ${cmd} ${args.join(" ")} ===\n${redactProcessOutput(text, opts.env ?? process.env)}`,
+          );
+          return out;
+        } catch (err) {
+          const envForRedact = opts.env ?? process.env;
+          const stdoutText = redactProcessOutput(err?.stdout ? err.stdout.toString("utf8") : "", envForRedact);
+          const stderrText = redactProcessOutput(err?.stderr ? err.stderr.toString("utf8") : "", envForRedact);
+          macLogSections.push(
+            `=== FAILED: ${cmd} ${args.join(" ")} ===`,
+            "--- stdout ---",
+            stdoutText,
+            "--- stderr ---",
+            stderrText,
+          );
+          try {
+            writeFileSync(buildLogPath, `${macLogSections.join("\n")}\n`, "utf8");
+          } catch {}
+          const stderrTail = formatStderrTail(stderrText);
+          err.logFile = buildLogPath;
+          err.message = `${err.message}\nFull build log: ${buildLogPath}${stderrTail}`;
+          throw err;
+        }
+      };
 
       // Clone source & ghostty
       execFileSync("git", ["clone", sourceBundlePath, isolatedSource], { stdio: "pipe" });
@@ -1795,48 +1854,48 @@ export async function buildHost({
       // Build Darwin arm64 binaries first (skip bundle)
       const aarch64Rel = join(cargoTargetDir, "aarch64-apple-darwin", "release");
 
-      execFileSync(
+      runMacExec(
         "bun",
         ["tauri", "build", "--target", "aarch64-apple-darwin", "--no-bundle"],
         {
           cwd: isolatedSource,
           env: buildEnv,
           stdio: "pipe",
-          timeout: timeoutMs,
+          timeout: buildTimeoutMs,
         },
       );
 
       // ferryx-cli includes remote-desktop hosting by default (no GUI/Tauri stack); server-only
       // binaries (ferryx-account, ferryx-relay) build without default features.
       for (const triple of ["aarch64-apple-darwin"]) {
-        execFileSync(
+        runMacExec(
           "cargo",
           [
             "build", "--manifest-path", join(isolatedSource, "src-tauri", "Cargo.toml"), "--release",
             "--no-default-features", "--features", "remote-desktop", "--target", triple,
             "--bin", "ferryx-cli",
           ],
-          { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: timeoutMs },
+          { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: buildTimeoutMs },
         );
-        execFileSync(
+        runMacExec(
           "cargo",
           [
             "build", "--manifest-path", join(isolatedSource, "src-tauri", "Cargo.toml"), "--release",
             "--no-default-features", "--target", triple,
             "--bin", "ferryx-account", "--bin", "ferryx-relay",
           ],
-          { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: timeoutMs },
+          { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: buildTimeoutMs },
         );
         // The remote-desktop client lives in its own workspace (crates/ferryx-rd) and needs the
         // "cli" feature. Remote hosts cannot drive the daemon-lifetime GUI lanes without it.
-        execFileSync(
+        runMacExec(
           "cargo",
           [
             "build", "--manifest-path", join(isolatedSource, "crates", "ferryx-rd", "Cargo.toml"),
             "--release", "-p", "ferryx-rd-app", "--features", "cli", "--target", triple,
             "--bin", "ferryx-rd-client",
           ],
-          { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: timeoutMs },
+          { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: buildTimeoutMs },
         );
       }
 
@@ -1861,7 +1920,7 @@ export async function buildHost({
       // window and fails outright over SSH with no GUI session:
       //   Error failed to bundle project error running bundle_dmg.sh
       // That killed the whole Darwin build after a 20-minute compile.
-      execFileSync(
+      runMacExec(
         "bun",
         [
           "tauri", "build", "--target", "aarch64-apple-darwin", "--bundles", "app",
@@ -1871,9 +1930,12 @@ export async function buildHost({
           cwd: isolatedSource,
           env: buildEnv,
           stdio: "pipe",
-          timeout: timeoutMs,
+          timeout: buildTimeoutMs,
         },
       );
+      try {
+        writeFileSync(buildLogPath, `${macLogSections.join("\n")}\n`, "utf8");
+      } catch {}
 
       // Collect and verify macOS bundle artifacts
       const bundleDir = join(
@@ -2144,14 +2206,22 @@ export async function buildHost({
           powershell: `$ErrorActionPreference = 'Stop'\nif (-not (Test-Path ${quotePowerShell(hostConfig.root)})) { New-Item -ItemType Directory -Path ${quotePowerShell(hostConfig.root)} -Force | Out-Null }\nNew-Item -ItemType Directory -Path ${quotePowerShell(workspaceDir)} | Out-Null`,
         }, { timeoutMs: 10000 });
       }
-      await runProcess(scpCommand, [...sshArgs, sourceBundlePath, ghosttyBundlePath, bundleTarget], { timeoutMs });
+      await runProcess(scpCommand, [...sshArgs, sourceBundlePath, ghosttyBundlePath, bundleTarget], {
+        timeoutMs: transferTimeoutMs,
+      });
 
       if (hostConfig.platform === "linux") {
         const script = createLinuxBuildScript({ workspaceDir, plan, hostConfig });
-        const result = await runHostScript(hostConfig, { posix: script }, { timeoutMs });
+        const result = await runHostScript(
+          hostConfig,
+          { posix: script },
+          { timeoutMs: buildTimeoutMs, logFile: buildLogPath },
+        );
         toolchains = parseBuildResult(result.stdout);
         for (const name of ["Ferryx_amd64.AppImage", "Ferryx_amd64.deb", "ferryx-cli-linux-amd64", "ferryx-cli-linux-amd64.tar.gz", "ferryx-rd-client-linux-amd64"]) {
-          await runProcess(scpCommand, [...sshArgs, `${hostConfig.ssh}:${workspaceDir}/out/${name}`, artifactsOutDir], { timeoutMs });
+          await runProcess(scpCommand, [...sshArgs, `${hostConfig.ssh}:${workspaceDir}/out/${name}`, artifactsOutDir], {
+            timeoutMs: transferTimeoutMs,
+          });
         }
       } else {
         const signingKey = process.env.TAURI_SIGNING_PRIVATE_KEY;
@@ -2163,7 +2233,9 @@ export async function buildHost({
             writeFileSync(secretPath, JSON.stringify({ key: signingKey, password: signingPassword ?? "" }), {
               mode: 0o600,
             });
-            await runProcess(scpCommand, [...sshArgs, secretPath, `${bundleTarget}tauri-signing-secret.json`], { timeoutMs });
+            await runProcess(scpCommand, [...sshArgs, secretPath, `${bundleTarget}tauri-signing-secret.json`], {
+              timeoutMs: stagingTimeoutMs,
+            });
           }
           const script = createWindowsBuildScript({
             workspaceDir,
@@ -2171,12 +2243,18 @@ export async function buildHost({
             hostConfig,
             signingSecretFile: signingKey ? "tauri-signing-secret.json" : null,
           });
-          const result = await runHostScript(hostConfig, { powershell: script }, { timeoutMs });
+          const result = await runHostScript(
+            hostConfig,
+            { powershell: script },
+            { timeoutMs: buildTimeoutMs, stagingTimeoutMs, logFile: buildLogPath },
+          );
           toolchains = parseBuildResult(result.stdout);
           const names = ["Ferryx_x64.msix", "ferryx-rd-client-windows-amd64.zip"];
           if (plan.channels.nsisMigration) names.push("Ferryx_x64-setup.exe");
           for (const name of names) {
-            await runProcess(scpCommand, [...sshArgs, `${hostConfig.ssh}:${workspaceDir.replaceAll("\\", "/")}/out/${name}`, artifactsOutDir], { timeoutMs });
+            await runProcess(scpCommand, [...sshArgs, `${hostConfig.ssh}:${workspaceDir.replaceAll("\\", "/")}/out/${name}`, artifactsOutDir], {
+              timeoutMs: transferTimeoutMs,
+            });
           }
         } finally {
           rmSync(secretDir, { recursive: true, force: true });

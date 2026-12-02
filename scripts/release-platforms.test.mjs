@@ -16,6 +16,10 @@ import {
   createLinuxBuildScript,
   createWindowsBuildScript,
   buildHost,
+  resolveBuildTimeouts,
+  DEFAULT_BUILD_TIMEOUT_MS,
+  DEFAULT_TRANSFER_TIMEOUT_MS,
+  DEFAULT_STAGING_TIMEOUT_MS,
   signUpdaterArtifact,
   submitForNotarization,
   recreateDmgFromApp,
@@ -2221,6 +2225,149 @@ test("packageMacosCliBundle: signs bundled FFmpeg dylibs and ferryx-cli before a
       /has no dylibs/,
     );
   } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("resolveBuildTimeouts: defaults build timeout to 3 hours, honours host buildTimeoutMinutes and env override, and keeps transfer/staging short", () => {
+  assert.equal(DEFAULT_BUILD_TIMEOUT_MS, 3 * 60 * 60 * 1000);
+  assert.equal(DEFAULT_TRANSFER_TIMEOUT_MS, 5 * 60 * 1000);
+  assert.equal(DEFAULT_STAGING_TIMEOUT_MS, 60 * 1000);
+
+  assert.deepEqual(
+    resolveBuildTimeouts({ hostConfig: { platform: "win32" }, env: {} }),
+    {
+      buildTimeoutMs: 10800000,
+      transferTimeoutMs: 300000,
+      stagingTimeoutMs: 60000,
+    }
+  );
+
+  assert.deepEqual(
+    resolveBuildTimeouts({ hostConfig: { platform: "win32", buildTimeoutMinutes: 240 }, env: {} }),
+    {
+      buildTimeoutMs: 14400000,
+      transferTimeoutMs: 300000,
+      stagingTimeoutMs: 60000,
+    }
+  );
+
+  assert.deepEqual(
+    resolveBuildTimeouts({
+      hostConfig: { platform: "win32", buildTimeoutMinutes: 240 },
+      env: { FERRYX_BUILD_TIMEOUT_MS: "5400000" },
+    }),
+    {
+      buildTimeoutMs: 5400000,
+      transferTimeoutMs: 300000,
+      stagingTimeoutMs: 60000,
+    }
+  );
+
+  assert.deepEqual(
+    resolveBuildTimeouts({
+      hostConfig: { platform: "win32", buildTimeoutMinutes: 240 },
+      timeoutMs: 15000,
+      env: { FERRYX_BUILD_TIMEOUT_MS: "5400000" },
+    }),
+    {
+      buildTimeoutMs: 15000,
+      transferTimeoutMs: 15000,
+      stagingTimeoutMs: 15000,
+    }
+  );
+});
+
+test("buildHost: writes $RUN/logs/maho-win-build.log and keeps remote stderr tail when maho-win build fails", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-buildhost-win-log-"));
+  const savedSsh = process.env.FERRYX_SSH_COMMAND;
+  const savedScp = process.env.FERRYX_SCP_COMMAND;
+  try {
+    const runDir = join(tmp, "run");
+    mkdirSync(join(runDir, "bundles"), { recursive: true });
+    writeFileSync(join(runDir, "bundles", "source.bundle"), "FIXTURE_SOURCE");
+    writeFileSync(join(runDir, "bundles", "ghostty.bundle"), "FIXTURE_GHOSTTY");
+    writeFileSync(
+      join(runDir, "plan.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        runId: "rel-run-win-log-1",
+        repo: "Indosaram/ferryx",
+        commitSha: "5d5499806a1b207849778f488b4e3e7b821a751b",
+        tag: "v2026.09.08.1",
+        appVersion: "2026.908.1",
+        msixVersion: "2026.908.1.0",
+        channels: { store: true, nsisMigration: false },
+        requiredTargets: ["darwin-aarch64", "linux-x86_64"],
+        toolchains: { node: ">=22.0.0", bun: ">=1.4.0", zig: "0.17.0" },
+        sourceDateEpoch: 1788868800,
+        createdAt: "2026-09-08T12:00:00.000Z",
+      })
+    );
+
+    const countFile = join(tmp, "ssh-count.txt");
+    const fakeScp = join(tmp, "scp");
+    const fakeSsh = join(tmp, "ssh");
+    writeFileSync(fakeScp, "#!/usr/bin/env node\nprocess.exit(0);\n", "utf8");
+    chmodSync(fakeScp, 0o755);
+    writeFileSync(
+      fakeSsh,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const countFile = ${JSON.stringify(countFile)};
+const count = fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, "utf8")) + 1 : 1;
+fs.writeFileSync(countFile, String(count));
+// Call 1: workspace existence check; Call 2: mkdir workspace; Call 3: build script
+if (count < 3) process.exit(0);
+process.stdout.write("WIN_BUILD_STDOUT_MARKER\\n");
+process.stderr.write("error[E0308]: mismatched types in windows build\\n");
+process.exit(1);
+`,
+      "utf8"
+    );
+    chmodSync(fakeSsh, 0o755);
+
+    process.env.FERRYX_SSH_COMMAND = fakeSsh;
+    process.env.FERRYX_SCP_COMMAND = fakeScp;
+
+    const config = {
+      schemaVersion: 1,
+      repository: tmp,
+      ghosttyRepository: tmp,
+      repo: "Indosaram/ferryx",
+      hosts: {
+        "maho-win": {
+          platform: "win32",
+          ssh: "maho-win",
+          root: "C:/Users/sook/ferryx-releases",
+          minFreeBytes: 1024,
+          buildTimeoutMinutes: 180,
+        },
+      },
+    };
+
+    let caught = null;
+    try {
+      await buildHost({ hostName: "maho-win", config, runDir });
+    } catch (err) {
+      caught = err;
+    }
+
+    assert.ok(caught, "Expected maho-win build failure to reject");
+    assert.equal(caught.name, "ProcessExecutionError");
+    assert.doesNotMatch(caught.message, /Failed to stage the host script/);
+    assert.match(caught.message, /error\[E0308\]: mismatched types in windows build/);
+    const expectedLog = join(runDir, "logs", "maho-win-build.log");
+    assert.ok(caught.message.includes(expectedLog));
+    assert.ok(existsSync(expectedLog), "build log file must exist under $RUN/logs/");
+    const logText = readFileSync(expectedLog, "utf8");
+    assert.match(logText, /WIN_BUILD_STDOUT_MARKER/);
+    assert.match(logText, /error\[E0308\]: mismatched types in windows build/);
+  } finally {
+    if (savedSsh === undefined) delete process.env.FERRYX_SSH_COMMAND;
+    else process.env.FERRYX_SSH_COMMAND = savedSsh;
+    if (savedScp === undefined) delete process.env.FERRYX_SCP_COMMAND;
+    else process.env.FERRYX_SCP_COMMAND = savedScp;
     rmSync(tmp, { recursive: true, force: true });
   }
 });

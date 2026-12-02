@@ -129,10 +129,13 @@ the permitted fields. It must contain `repository`, the standalone `ghosttyRepos
 }
 ```
 
-Windows paths in this JSON use forward slashes. Optional `path` and `expectedTools` fields are
-supported. Never put credentials, tokens, passwords, private keys, or credential-file paths in
-the config, plan, receipts, command arguments, or logs; the config parser rejects credential-like
-fields and values.
+Windows paths in this JSON use forward slashes. Optional `path`, `expectedTools`, and
+`buildTimeoutMinutes` (positive integer minutes for the host build step; defaults to `180`, i.e. 3
+hours, while script staging and bundle/artifact transfers keep short timeouts) fields are
+supported. Non-release host entries in `hosts` (such as a SaladCloud `salad` entry) are ignored
+with a stderr warning rather than aborting `prepare`. Never put credentials, tokens, passwords,
+private keys, or credential-file paths in the config, plan, receipts, command arguments, or logs;
+the config parser rejects credential-like fields and values.
 
 Preserve continuity with the updater public key already committed at
 `src-tauri/tauri.conf.json` and with the established macOS Developer ID identity. Moving releases

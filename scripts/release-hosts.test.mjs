@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import childProcess, { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir, type } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -111,19 +111,65 @@ test("validateHostConfig: rejects relative repository or ghosttyRepository paths
   );
 });
 
-test("validateHostConfig: rejects missing required hosts or unknown hosts", () => {
+test("validateHostConfig: rejects missing required hosts and ignores extra non-release hosts with one stderr warning", () => {
   const missingOmaki = makeValidConfig();
   delete missingOmaki.hosts.omaki;
   assert.throws(() => validateHostConfig(missingOmaki), /Missing required host: 'omaki'/);
 
   const extraHost = makeValidConfig();
+  extraHost.hosts.salad = {
+    transport: "salad",
+    image: "ferryx-builder",
+  };
   extraHost.hosts["extra-pc"] = {
     ssh: "extra",
     platform: "linux",
     root: "/tmp/extra",
     minFreeBytes: 1000,
   };
-  assert.throws(() => validateHostConfig(extraHost), /Unknown host in config: 'extra-pc'/);
+
+  const warnings = [];
+  const origWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk, encoding, cb) => {
+    warnings.push(String(chunk));
+    if (typeof encoding === "function") encoding();
+    else if (typeof cb === "function") cb();
+    return true;
+  };
+  let normalized;
+  try {
+    normalized = validateHostConfig(extraHost);
+  } finally {
+    process.stderr.write = origWrite;
+  }
+
+  assert.equal(warnings.length, 1, "expected exactly one stderr warning for extra hosts");
+  assert.match(warnings[0], /salad/);
+  assert.match(warnings[0], /extra-pc/);
+  assert.equal("salad" in normalized.hosts, false);
+  assert.equal("extra-pc" in normalized.hosts, false);
+  assert.equal(normalized.hosts.macbook.platform, "darwin");
+  assert.equal(normalized.hosts.omaki.platform, "linux");
+  assert.equal(normalized.hosts["maho-win"].platform, "win32");
+});
+
+test("validateHostConfig: validates optional buildTimeoutMinutes as a positive integer", () => {
+  const valid = makeValidConfig();
+  valid.hosts["maho-win"].buildTimeoutMinutes = 240;
+  valid.hosts.omaki.buildTimeoutMinutes = 120;
+  const normalized = validateHostConfig(valid);
+  assert.equal(normalized.hosts["maho-win"].buildTimeoutMinutes, 240);
+  assert.equal(normalized.hosts.omaki.buildTimeoutMinutes, 120);
+  assert.equal(normalized.hosts.macbook.buildTimeoutMinutes, undefined);
+
+  for (const invalidValue of [0, -15, 1.5, "180", null, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const bad = makeValidConfig();
+    bad.hosts["maho-win"].buildTimeoutMinutes = invalidValue;
+    assert.throws(
+      () => validateHostConfig(bad),
+      /buildTimeoutMinutes must be a positive integer for host 'maho-win'/
+    );
+  }
 });
 
 test("validateHostConfig: rejects unknown root properties", () => {
@@ -802,4 +848,186 @@ test("runProcess reports non-EPIPE input errors after terminating its child", as
       /input write fault/,
     );
     assert.ok(child.exitCode !== null || child.signalCode !== null);
+});
+
+test("runProcess: includes last 40 lines of redacted stderr in error message and writes full stdout/stderr to logFile", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-runprocess-log-"));
+  const logFile = join(tmp, "logs", "maho-win-build.log");
+  const secret = "fake_secret_token_xyz_987";
+
+  try {
+    const script = [
+      "for (let i = 1; i <= 60; i++) process.stdout.write('OUT_LINE_' + i + '\\n');",
+      "for (let i = 1; i <= 59; i++) process.stderr.write('ERR_LINE_' + i + '\\n');",
+      "process.stderr.write('ERR_LINE_60 secret=' + process.env.TAURI_SIGNING_PRIVATE_KEY + '\\n');",
+      "process.exit(1);",
+    ].join("\n");
+
+    let caught = null;
+    try {
+      await runProcess("node", ["-e", script], {
+        env: { ...process.env, TAURI_SIGNING_PRIVATE_KEY: secret },
+        logFile,
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    assert.ok(caught, "Expected non-zero exit to reject");
+    assert.equal(caught.name, "ProcessExecutionError");
+    assert.equal(caught.logFile, logFile);
+    assert.ok(caught.message.includes(logFile), "error message should reference logFile");
+    assert.ok(!caught.message.includes(secret), "raw secret must not appear in error message");
+    assert.match(caught.message, /last 40 of 60 lines/);
+    assert.ok(!caught.message.includes("ERR_LINE_20\n"), "lines older than last 40 must be omitted from message");
+    assert.ok(caught.message.includes("ERR_LINE_21\n"), "line 21 must be in last 40 lines");
+    assert.ok(caught.message.includes("ERR_LINE_60 secret=[REDACTED]"), "last line must be redacted");
+
+    const fullLog = readFileSync(logFile, "utf8");
+    assert.ok(!fullLog.includes(secret), "raw secret must not appear in logFile");
+    assert.ok(fullLog.includes("OUT_LINE_1\n"));
+    assert.ok(fullLog.includes("OUT_LINE_60\n"));
+    assert.ok(fullLog.includes("ERR_LINE_1\n"));
+    assert.ok(fullLog.includes("ERR_LINE_60 secret=[REDACTED]"));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("runHostScript: win32 remote execution failure keeps ProcessExecutionError, stderr tail, and logFile without mislabeling as staging error", async () => {
+  const fixtureDir = mkdtempSync(join(tmpdir(), "ferryx-win32-err-"));
+  const fakeSshBin = join(fixtureDir, "ssh");
+  const fakeScpBin = join(fixtureDir, "scp");
+  const logFile = join(fixtureDir, "logs", "maho-win-build.log");
+
+  writeFileSync(fakeScpBin, "#!/usr/bin/env node\nprocess.exit(0);\n", "utf8");
+  chmodSync(fakeScpBin, 0o755);
+
+  writeFileSync(
+    fakeSshBin,
+    `#!/usr/bin/env node
+process.stdout.write("Compiling ferryx v2026.1202.1\\n");
+process.stderr.write("error[E0425]: cannot find value \`missing_sym\` in this scope\\n");
+process.exit(1);
+`,
+    "utf8"
+  );
+  chmodSync(fakeSshBin, 0o755);
+
+  try {
+    const config = makeValidConfig();
+    let caught = null;
+    try {
+      await runHostScript(
+        config.hosts["maho-win"],
+        { powershell: "cargo build --release" },
+        { sshCommand: fakeSshBin, scpCommand: fakeScpBin, logFile }
+      );
+    } catch (err) {
+      caught = err;
+    }
+
+    assert.ok(caught, "Expected win32 ssh failure to reject");
+    assert.equal(caught.name, "ProcessExecutionError");
+    assert.equal(caught.exitCode, 1);
+    assert.doesNotMatch(caught.message, /Failed to stage the host script/);
+    assert.match(caught.message, /error\[E0425\]: cannot find value/);
+    assert.ok(caught.message.includes(logFile));
+    assert.match(caught.stdout, /Compiling ferryx/);
+    assert.match(caught.stderr, /error\[E0425\]/);
+
+    const fullLog = readFileSync(logFile, "utf8");
+    assert.match(fullLog, /Compiling ferryx/);
+    assert.match(fullLog, /error\[E0425\]/);
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+});
+
+test("runHostScript: win32 scp staging failure reports staging error while preserving stderr and exitCode", async () => {
+  const fixtureDir = mkdtempSync(join(tmpdir(), "ferryx-win32-scp-fail-"));
+  const fakeSshBin = join(fixtureDir, "ssh");
+  const fakeScpBin = join(fixtureDir, "scp");
+
+  writeFileSync(fakeSshBin, "#!/usr/bin/env node\nprocess.exit(0);\n", "utf8");
+  chmodSync(fakeSshBin, 0o755);
+
+  writeFileSync(
+    fakeScpBin,
+    `#!/usr/bin/env node
+process.stderr.write("ssh: connect to host maho-win: Connection refused\\n");
+process.exit(255);
+`,
+    "utf8"
+  );
+  chmodSync(fakeScpBin, 0o755);
+
+  try {
+    const config = makeValidConfig();
+    let caught = null;
+    try {
+      await runHostScript(
+        config.hosts["maho-win"],
+        { powershell: "Write-Output 'hi'" },
+        { sshCommand: fakeSshBin, scpCommand: fakeScpBin }
+      );
+    } catch (err) {
+      caught = err;
+    }
+
+    assert.ok(caught, "Expected scp staging failure to reject");
+    assert.equal(caught.name, "ProcessExecutionError");
+    assert.equal(caught.exitCode, 255);
+    assert.match(caught.message, /^Failed to stage the host script on 'maho-win':/);
+    assert.match(caught.message, /Connection refused/);
+    assert.match(caught.stderr, /Connection refused/);
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+});
+
+test("runHostScript: omaki linux ssh failure includes stderr tail and writes logFile", async () => {
+  const fixtureDir = mkdtempSync(join(tmpdir(), "ferryx-omaki-err-"));
+  const fakeSshBin = join(fixtureDir, "ssh");
+  const logFile = join(fixtureDir, "logs", "omaki-build.log");
+
+  writeFileSync(
+    fakeSshBin,
+    `#!/usr/bin/env node
+process.stdout.write("LINUX_BUILD_STDOUT\\n");
+for (let i = 1; i <= 45; i++) process.stderr.write("LINUX_ERR_" + i + "\\n");
+process.exit(2);
+`,
+    "utf8"
+  );
+  chmodSync(fakeSshBin, 0o755);
+
+  try {
+    const config = makeValidConfig();
+    let caught = null;
+    try {
+      await runHostScript(
+        config.hosts.omaki,
+        { posix: "exit 2" },
+        { sshCommand: fakeSshBin, logFile }
+      );
+    } catch (err) {
+      caught = err;
+    }
+
+    assert.ok(caught, "Expected linux ssh failure to reject");
+    assert.equal(caught.name, "ProcessExecutionError");
+    assert.equal(caught.exitCode, 2);
+    assert.ok(caught.message.includes(logFile));
+    assert.ok(!caught.message.includes("LINUX_ERR_5\n"));
+    assert.ok(caught.message.includes("LINUX_ERR_6\n"));
+    assert.ok(caught.message.includes("LINUX_ERR_45"));
+
+    const fullLog = readFileSync(logFile, "utf8");
+    assert.ok(fullLog.includes("LINUX_BUILD_STDOUT"));
+    assert.ok(fullLog.includes("LINUX_ERR_1\n"));
+    assert.ok(fullLog.includes("LINUX_ERR_45\n"));
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
 });
