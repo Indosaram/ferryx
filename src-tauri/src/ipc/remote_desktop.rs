@@ -864,7 +864,9 @@ pub mod viewer {
     use ferryx_rd_decode::{
         detect_codec, CodecKind, DecodedVideoFrame, HardwareAcceleration, HevcDecoder,
     };
-    use ferryx_rd_proto::{ControlMessage, StreamCodecPreference, StreamOptionsRequest};
+    use ferryx_rd_proto::{
+        ControlMessage, StreamCodecPreference, StreamOptionsActive, StreamOptionsRequest,
+    };
     use parking_lot::Mutex;
     use serde::{Deserialize, Serialize};
     use tauri::ipc::{Channel, Response};
@@ -1621,6 +1623,18 @@ pub mod viewer {
         shared.surface_slot.lock().presented.reset();
     }
 
+    /// True when `next` changes codec or dimensions from `previous`, so the current
+    /// decoder cannot keep decoding. The first activation of a session (`None`) does
+    /// not reset because a decoder built from the initial or restart IDR is valid.
+    fn should_reset_decoder(
+        previous: Option<&StreamOptionsActive>,
+        next: &StreamOptionsActive,
+    ) -> bool {
+        previous.is_some_and(|prev| {
+            prev.codec != next.codec || prev.width != next.width || prev.height != next.height
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_session(
         session: &Arc<ClientSession>,
@@ -1671,6 +1685,7 @@ pub mod viewer {
 
         let mut cursor_encoder = RdCursorEncoder::default();
         let mut last_frame_id: Option<u32> = None;
+        let mut last_active: Option<StreamOptionsActive> = None;
         let mut last_meta_emit = Instant::now();
         let mut reconnecting = false;
         let mut ended: Option<String> = None;
@@ -1687,8 +1702,11 @@ pub mod viewer {
                         ended = Some(format!("The host ended the session ({:?})", end.reason));
                     }
                     Ok(SessionEvent::StreamConfig(ControlMessage::StreamOptionsActive(active))) => {
-                        // Codec or size changed: the next keyframe builds a fresh decoder.
-                        signals.reset_decoder.store(true, Ordering::SeqCst);
+                        if should_reset_decoder(last_active.as_ref(), &active) {
+                            // Codec or size changed: the next keyframe builds a fresh decoder.
+                            signals.reset_decoder.store(true, Ordering::SeqCst);
+                        }
+                        last_active = Some(active);
                         shared.frame_queue.reconfigure_fps(u32::from(active.fps));
                         meta_dirty = true;
                     }
@@ -1763,6 +1781,7 @@ pub mod viewer {
                 );
                 restart_pipeline(shared, signals, codec_policy);
                 last_frame_id = None;
+                last_active = None;
                 if !reconnecting {
                     // A new host session starts from its defaults; restate ours.
                     send_stream_options(session, shared, true);
@@ -2291,6 +2310,47 @@ pub mod viewer {
                 .expect("a new rate is a new request");
             assert_eq!(at_75.fps, 75);
             assert!(at_75.request_id > at_60.request_id);
+        }
+
+        #[test]
+        fn stream_options_active_only_resets_decoder_when_codec_or_size_changes() {
+            let base = StreamOptionsActive {
+                request_id: 1,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                codec: StreamCodecPreference::Hevc,
+                display_index: 0,
+                bitrate: 10_000_000,
+            };
+            assert!(!should_reset_decoder(None, &base));
+
+            let same_codec_and_size = StreamOptionsActive {
+                request_id: 2,
+                fps: 120,
+                display_index: 1,
+                bitrate: 20_000_000,
+                ..base
+            };
+            assert!(!should_reset_decoder(Some(&base), &same_codec_and_size));
+
+            let codec_changed = StreamOptionsActive {
+                codec: StreamCodecPreference::H264,
+                ..base
+            };
+            assert!(should_reset_decoder(Some(&base), &codec_changed));
+
+            let width_changed = StreamOptionsActive {
+                width: 2560,
+                ..base
+            };
+            assert!(should_reset_decoder(Some(&base), &width_changed));
+
+            let height_changed = StreamOptionsActive {
+                height: 1440,
+                ..base
+            };
+            assert!(should_reset_decoder(Some(&base), &height_changed));
         }
     }
 }
