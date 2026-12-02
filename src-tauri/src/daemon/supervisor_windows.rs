@@ -1568,7 +1568,7 @@ mod tests {
                 .join("Ferryx")
                 .join("daemon-runtime")
                 .join(key)
-                .join(super::runtime_stage::WINDOWS_DAEMON_FILE_NAME);
+                .join(crate::daemon::runtime_stage::WINDOWS_DAEMON_FILE_NAME);
             std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
             std::fs::write(&executable, key.as_bytes()).unwrap();
             StagedRuntime {
