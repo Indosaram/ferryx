@@ -50,6 +50,21 @@ impl Fleet {
     }
 }
 
+const FLEET_CACHE_HEARTBEAT: Duration = Duration::from_secs(300);
+
+fn sessions_without_observed_at(sessions: &[Value]) -> Vec<Value> {
+    sessions
+        .iter()
+        .map(|session| {
+            let mut normalized = session.clone();
+            if let Some(obj) = normalized.as_object_mut() {
+                obj.remove("observedAt");
+            }
+            normalized
+        })
+        .collect()
+}
+
 /// Lists `hosts` with the last successful lists kept in `pool`, so a host that hangs is shown
 /// stale with its last sessions even when the caller (a CLI or a new MCP process) is new.
 pub async fn list_persisted(
@@ -59,21 +74,41 @@ pub async fn list_persisted(
     timeout: Duration,
 ) -> Vec<InventoryEntry> {
     let mut cache = HashMap::new();
+    let mut stored: HashMap<String, (Vec<Value>, Option<chrono::DateTime<chrono::Utc>>)> =
+        HashMap::new();
     for host in hosts {
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT sessions FROM fleet_inventory_cache WHERE host_id = ?")
-                .bind(host)
-                .fetch_optional(pool)
-                .await
-                .unwrap_or(None);
-        if let Some(sessions) =
-            row.and_then(|(text,)| serde_json::from_str::<Vec<Value>>(&text).ok())
-        {
-            cache.insert(host.clone(), sessions);
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT sessions, updated_at FROM fleet_inventory_cache WHERE host_id = ?",
+        )
+        .bind(host)
+        .fetch_optional(pool)
+        .await
+        .unwrap_or(None);
+        if let Some((text, updated_at)) = row {
+            if let Ok(sessions) = serde_json::from_str::<Vec<Value>>(&text) {
+                let ts = chrono::DateTime::parse_from_rfc3339(&updated_at)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&chrono::Utc));
+                stored.insert(host.clone(), (sessions_without_observed_at(&sessions), ts));
+                cache.insert(host.clone(), sessions);
+            }
         }
     }
     let entries = list_hosts(control, hosts, timeout, &mut cache).await;
+    let now = chrono::Utc::now();
     for entry in entries.iter().filter(|entry| entry.error.is_none()) {
+        let fresh_normalized = sessions_without_observed_at(&entry.sessions);
+        let unchanged_and_fresh = stored.get(&entry.host_id).is_some_and(|(prev, ts)| {
+            *prev == fresh_normalized
+                && ts.is_some_and(|prev_ts| {
+                    now.signed_duration_since(prev_ts)
+                        .to_std()
+                        .is_ok_and(|age| age < FLEET_CACHE_HEARTBEAT)
+                })
+        });
+        if unchanged_and_fresh {
+            continue;
+        }
         let _ = sqlx::query(
             "INSERT INTO fleet_inventory_cache (host_id, sessions, updated_at) VALUES (?, ?, ?) \
              ON CONFLICT(host_id) DO UPDATE SET sessions = excluded.sessions, updated_at = excluded.updated_at",
@@ -421,6 +456,44 @@ mod tests {
         let hung = list_persisted(control.as_ref(), &pool, &hosts, Duration::from_millis(30)).await;
         assert!(hung[0].stale);
         assert_eq!(hung[0].sessions[0]["sessionId"], "remote-pane");
+    }
+
+    #[tokio::test]
+    async fn persisted_list_skips_sqlite_write_when_only_observed_at_changes() {
+        let pool = crate::storage::memory().await.unwrap();
+        let control = Arc::new(RecordingControl::default());
+        let hosts = vec!["h1".to_string()];
+
+        *control.result.lock().unwrap() =
+            json!({"sessions": [{"sessionId": "p1", "state": "idle", "observedAt": 1000}]});
+        let _ = list_persisted(control.as_ref(), &pool, &hosts, Duration::from_millis(30)).await;
+        let first_ts: String =
+            sqlx::query_scalar("SELECT updated_at FROM fleet_inventory_cache WHERE host_id = 'h1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        *control.result.lock().unwrap() =
+            json!({"sessions": [{"sessionId": "p1", "state": "idle", "observedAt": 2000}]});
+        let second =
+            list_persisted(control.as_ref(), &pool, &hosts, Duration::from_millis(30)).await;
+        assert_eq!(second[0].sessions[0]["observedAt"], 2000);
+        let second_ts: String =
+            sqlx::query_scalar("SELECT updated_at FROM fleet_inventory_cache WHERE host_id = 'h1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(first_ts, second_ts, "only observedAt changed so SQLite row must not be rewritten");
+
+        *control.result.lock().unwrap() =
+            json!({"sessions": [{"sessionId": "p1", "state": "blocked", "observedAt": 3000}]});
+        let _ = list_persisted(control.as_ref(), &pool, &hosts, Duration::from_millis(30)).await;
+        let third_sessions: String =
+            sqlx::query_scalar("SELECT sessions FROM fleet_inventory_cache WHERE host_id = 'h1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(third_sessions.contains("blocked"), "semantic change must persist immediately");
     }
 
     fn host_entry(host: &str, sessions: Vec<Value>, error: Option<&str>, stale: bool) -> InventoryEntry {

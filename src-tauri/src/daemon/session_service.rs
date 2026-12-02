@@ -477,12 +477,20 @@ impl From<String> for SpawnError {
     }
 }
 
-#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
-struct DurableRemoteSession {
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct DurableRemoteSession {
     descriptor: crate::terminal::remote::RemoteSessionDescriptor,
     metadata: Option<StoredSessionMeta>,
     #[serde(default)]
     terminal: bool,
+}
+
+impl DurableRemoteSession {
+    fn checkpoint_key(&self) -> Self {
+        let mut key = self.clone();
+        key.descriptor.remote_cursor = crate::ssh::bridge::RemoteCursor(0);
+        key
+    }
 }
 
 /// Blocking cross-process guard for durable remote snapshot read-modify-write
@@ -2682,6 +2690,11 @@ impl DaemonSessionService {
                 &record.descriptor.config.project_id,
                 Some(self.ssh_store_path.clone()),
             );
+            let baseline = DurableRemoteSession {
+                descriptor: record.descriptor.clone(),
+                metadata: record.metadata.clone(),
+                terminal: false,
+            };
             if let Some(meta) = record.metadata {
                 self.session_metadata.write().insert(id.clone(), meta);
             }
@@ -2698,7 +2711,7 @@ impl DaemonSessionService {
             if restore_cols > 0 && restore_rows > 0 {
                 self.record_desktop_geometry(&id, restore_cols, restore_rows);
             }
-            self.watch_remote_session(&id)?;
+            self.watch_remote_session_with_baseline(&id, Some(baseline))?;
             self.watch_agent_session(&id);
         }
         Ok(())
@@ -2806,6 +2819,14 @@ impl DaemonSessionService {
     }
 
     pub(super) fn watch_remote_session(&self, id: &str) -> Result<(), String> {
+        self.watch_remote_session_with_baseline(id, None)
+    }
+
+    pub(super) fn watch_remote_session_with_baseline(
+        &self,
+        id: &str,
+        initial_checkpointed: Option<DurableRemoteSession>,
+    ) -> Result<(), String> {
         let mut rx = self
             .terminal_service
             .remote()
@@ -2825,7 +2846,8 @@ impl DaemonSessionService {
         #[cfg(test)]
         let barrier = SETTLEMENT_TEST_BARRIER.try_with(Arc::clone).ok();
         let mut record_removable = false;
-        let mut last_checkpointed: Option<DurableRemoteSession> = None;
+        let mut last_checkpointed: Option<DurableRemoteSession> =
+            initial_checkpointed.map(|durable| durable.checkpoint_key());
         tokio::spawn(async move {
             loop {
                 let details = rx.borrow_and_update().clone();
@@ -2929,12 +2951,13 @@ impl DaemonSessionService {
                 let Some(runtime_arc) = runtime.upgrade() else {
                     break;
                 };
-                let durable = DurableRemoteSession {
+                let durable_key = DurableRemoteSession {
                     descriptor: details.descriptor.clone(),
                     metadata: metadata.read().get(&cleanup_session_id).cloned(),
                     terminal: false,
-                };
-                if last_checkpointed.as_ref() != Some(&durable) {
+                }
+                .checkpoint_key();
+                if last_checkpointed.as_ref() != Some(&durable_key) {
                     match Self::checkpoint_remote_sessions(
                         path.clone(),
                         Arc::clone(&lock),
@@ -2943,7 +2966,7 @@ impl DaemonSessionService {
                     )
                     .await
                     {
-                        Ok(()) => last_checkpointed = Some(durable),
+                        Ok(()) => last_checkpointed = Some(durable_key),
                         Err(error) => {
                             tracing::error!(%error, "Remote session checkpoint persistence failed");
                         }
@@ -5012,5 +5035,33 @@ mod tests {
             "session worktree_path must be the workspace root, not the subdirectory"
         );
         let _ = server.handle_close(&session_id).await;
+    }
+
+    #[test]
+    fn durable_remote_session_checkpoint_key_ignores_remote_cursor_advances() {
+        let descriptor: crate::terminal::remote::RemoteSessionDescriptor = serde_json::from_value(serde_json::json!({
+            "backendSessionId": "s1",
+            "target": {"hostId": "h", "ownerId": "o", "epoch": "1", "backendSessionId": "t1"},
+            "config": {
+                "host": {"id": "h", "label": "h", "hostname": "127.0.0.1", "port": 22, "source": "manual", "authMethod": "agent"},
+                "environment": {"platform": "posix", "executor": "sh", "version": "1", "home": "/tmp", "temp": "/tmp", "git": true},
+                "helper": {"executable": "/bin/true", "root": "/tmp"},
+                "projectId": "ssh:1",
+                "projectPath": "/tmp",
+                "worktree": null,
+                "agentIdentity": null
+            },
+            "clientRequestId": "req-1",
+            "remoteCursor": "10",
+            "cols": 80,
+            "rows": 24
+        })).unwrap();
+        let a = DurableRemoteSession { descriptor: descriptor.clone(), metadata: None, terminal: false };
+        let mut moved_cursor = a.clone();
+        moved_cursor.descriptor.remote_cursor = crate::ssh::bridge::RemoteCursor(999_999);
+        assert!(a.checkpoint_key() == moved_cursor.checkpoint_key());
+        let mut resized = a.clone();
+        resized.descriptor.cols = 120;
+        assert!(a.checkpoint_key() != resized.checkpoint_key());
     }
 }

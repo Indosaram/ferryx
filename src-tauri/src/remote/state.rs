@@ -2018,6 +2018,9 @@ impl RemoteGatewayState {
 }
 
 /// How long the stamp writer gathers changes before one journal write.
+#[cfg(not(test))]
+const AGENT_STAMP_WRITE_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
+#[cfg(test)]
 const AGENT_STAMP_WRITE_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Keeps each session's state and screen times in the machine journal's own session record, so a
