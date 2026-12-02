@@ -518,6 +518,7 @@ pub struct MachineViewResponse {
     pub online: bool,
     pub enrollment_epoch: u64,
     pub last_seen_at: u64,
+    pub enrolled_at: u64,
 }
 
 impl MachineViewResponse {
@@ -533,6 +534,7 @@ impl MachineViewResponse {
             online,
             enrollment_epoch: record.enrollment_epoch,
             last_seen_at: record.last_seen_at,
+            enrolled_at: record.enrolled_at,
         }
     }
 }
@@ -1125,11 +1127,83 @@ pub async fn create_enrollment_code(
     Ok(Json(EnrollmentCodeResponse { code, expires_at }))
 }
 
+/// Reuses peer-record Ed25519 headers, binding proofs to the HTTP method and exact path.
+/// A session, when supplied, must be valid; failed bearer auth never falls back to a machine.
+fn account_reader_in_store(
+    store: &AccountStore,
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+) -> Result<UserRecord, ApiError> {
+    let now = now_secs();
+    if headers.contains_key(axum::http::header::AUTHORIZATION) {
+        return bearer(headers)
+            .and_then(|token| store.user_for_session(&token, now).cloned())
+            .ok_or_else(|| ApiError::unauthorized("UNAUTHORIZED", "unknown or expired session"));
+    }
+    use crate::account::peer_record as pr;
+    // No credential at all keeps the existing UNAUTHORIZED answer every client already handles;
+    // MACHINE_AUTH_REQUIRED is reserved for a machine signature that was sent and failed.
+    let Some(id) = header_str(headers, pr::PEER_AUTH_MACHINE_HEADER) else {
+        return Err(ApiError::unauthorized("UNAUTHORIZED", "missing bearer token"));
+    };
+    let refused = || ApiError::unauthorized("MACHINE_AUTH_REQUIRED", "valid enrolled machine signature required");
+    let timestamp = header_str(headers, pr::PEER_AUTH_TS_HEADER)
+        .and_then(|value| value.parse::<u64>().ok()).ok_or_else(refused)?;
+    let signature = header_str(headers, pr::PEER_AUTH_SIG_HEADER).ok_or_else(refused)?;
+    if timestamp.abs_diff(now) > PEER_RECORD_CLOCK_SKEW_SECS {
+        return Err(refused());
+    }
+    let machine = store.machines.values().find(|machine| machine.machine_id == id).ok_or_else(refused)?;
+    let nonce = format!("ferryx-account-machine-v1:{id}:{method}:{path}");
+    if !crate::remote::auth::verify_machine_signature(&machine.public_key, &nonce, timestamp, signature) {
+        return Err(refused());
+    }
+    store.users.get(&machine.owner_user_id).cloned().ok_or_else(refused)
+}
+
+pub(crate) fn authenticate_account_reader(
+    state: &AccountState,
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+) -> Result<UserRecord, ApiError> {
+    state.read(|store| account_reader_in_store(store, headers, method, path))
+}
+
+pub async fn revoke_machine(
+    State(state): State<Arc<AccountState>>,
+    axum::extract::Path(record_id): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let path = format!("/api/account/v1/machines/{record_id}/revoke");
+    state.mutate(|store| {
+        // Authenticate inside the mutation so a concurrently revoked caller cannot remove peers.
+        let user = account_reader_in_store(store, &headers, "POST", &path)?;
+        let machine = store.machines.get(&record_id).ok_or_else(||
+            ApiError::new(StatusCode::NOT_FOUND, "NOT_FOUND", "no such machine"))?;
+        if machine.owner_user_id != user.user_id {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "MACHINE_OWNER_MISMATCH", "the machine belongs to a different owner"));
+        }
+        // Removing the enrollment frees its slot and invalidates grants/leases that reference it.
+        // A later enrollment receives a fresh record id, so old capabilities cannot revive.
+        // The grants rows must go in the same mutation: they carry a foreign key on the machine
+        // record, so a save that kept them would fail to re-insert them against the deleted row
+        // and the whole revoke (slot included) would roll back.
+        store.machines.remove(&record_id);
+        store
+            .grants
+            .retain(|_, grant| grant.machine_record_id != record_id);
+        Ok(())
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn list_machines(
     State(state): State<Arc<AccountState>>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<MachineViewResponse>>, ApiError> {
-    let user = require_user(&state, &headers)?;
+    let user = authenticate_account_reader(&state, &headers, "GET", "/api/account/v1/machines")?;
     let now = now_secs();
     state
         .read(|store| {
@@ -1499,6 +1573,8 @@ pub async fn enroll(
                 .machines
                 .values()
                 .find(|machine| machine.machine_id == request_clone.machine_id)
+                .or_else(|| store.machines.values().find(|machine|
+                    machine.owner_user_id == user_id && machine.public_key == request_clone.public_key))
                 .cloned();
 
             if let Some(ref machine) = existing {
@@ -1545,7 +1621,7 @@ pub async fn enroll(
                     let refusal = ApiError::new(
                         StatusCode::PAYMENT_REQUIRED,
                         "PLAN_LIMIT_REACHED",
-                        "plan machine limit reached",
+                        format!("{used}/{} machines used; run `ferryx-cli account machines` to list and `ferryx-cli account machines remove <id>` to free a slot", entitlement.machine_limit),
                     )
                     .with_details(serde_json::json!({
                         "plan": plan_key_str(entitlement.effective_plan),
@@ -1574,7 +1650,7 @@ pub async fn enroll(
                     let updated = MachineRecord {
                         machine_record_id: machine.machine_record_id.clone(),
                         owner_user_id: machine.owner_user_id.clone(),
-                        machine_id: machine.machine_id.clone(),
+                        machine_id: request_clone.machine_id.clone(),
                         display_name: request_clone.display_name.clone(),
                         public_key: request_clone.public_key.clone(),
                         attach_public_key: request_clone.attach_public_key.clone(),
@@ -1948,6 +2024,7 @@ pub fn router(state: Arc<AccountState>) -> Router {
             post(create_enrollment_code),
         )
         .route("/api/account/v1/machines", get(list_machines))
+        .route("/api/account/v1/machines/{machine_record_id}/revoke", post(revoke_machine))
         .route(
             "/api/account/v1/install-keys",
             post(super::install_keys::issue_install_key).get(super::install_keys::list_install_keys),
@@ -3381,6 +3458,450 @@ mod tests {
             .expect("machine must exist in store");
         assert_eq!(stored_machine.machine_record_id, machine_rec_id);
         assert_eq!(stored_machine.enrollment_epoch, 2);
+    }
+
+    fn bearer_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
+    }
+
+    /// Machine auth headers exactly as `account_reader_in_store` reads them: the caller signs
+    /// `"{nonce}:{ts}"` with its enrolled key, so `nonce` is the thing a test can vary.
+    fn machine_headers(
+        identity: &crate::remote::auth::MachineIdentity,
+        nonce: &str,
+        timestamp: u64,
+    ) -> HeaderMap {
+        use crate::account::peer_record as pr;
+        let signature =
+            crate::remote::auth::sign_challenge(identity, nonce, timestamp).expect("sign nonce");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            pr::PEER_AUTH_MACHINE_HEADER,
+            axum::http::HeaderValue::from_str(&identity.machine_id).unwrap(),
+        );
+        headers.insert(
+            pr::PEER_AUTH_TS_HEADER,
+            axum::http::HeaderValue::from_str(&timestamp.to_string()).unwrap(),
+        );
+        headers.insert(
+            pr::PEER_AUTH_SIG_HEADER,
+            axum::http::HeaderValue::from_str(&signature).unwrap(),
+        );
+        headers
+    }
+
+    fn machine_nonce(
+        identity: &crate::remote::auth::MachineIdentity,
+        method: &str,
+        path: &str,
+    ) -> String {
+        format!("ferryx-account-machine-v1:{}:{method}:{path}", identity.machine_id)
+    }
+
+    fn seed_user_with_session(state: &AccountState, user_id: &str) -> String {
+        let now = now_secs();
+        let token = random_token();
+        let key = token_hash(&token);
+        state
+            .mutate(|store| {
+                store.users.insert(
+                    user_id.into(),
+                    UserRecord {
+                        user_id: user_id.into(),
+                        email: format!("{user_id}@example.test"),
+                        created_at: now,
+                    },
+                );
+                store.sessions.insert(
+                    key,
+                    SessionRecord {
+                        user_id: user_id.into(),
+                        expires_at: now + 3600,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        token
+    }
+
+    /// Enrolls `identity` as `record_id` for `user_id` and issues it one live grant, so a test can
+    /// tell "machine removed" apart from "machine removed with its grants".
+    fn seed_machine_with_grant(
+        state: &AccountState,
+        user_id: &str,
+        identity: &crate::remote::auth::MachineIdentity,
+        record_id: &str,
+        epoch: u64,
+    ) {
+        let now = now_secs();
+        let grant_id = format!("grant-{record_id}");
+        state
+            .mutate(|store| {
+                store.machines.insert(
+                    record_id.into(),
+                    MachineRecord {
+                        machine_record_id: record_id.into(),
+                        owner_user_id: user_id.into(),
+                        machine_id: identity.machine_id.clone(),
+                        display_name: identity.display_name.clone(),
+                        public_key: identity.public_key.clone(),
+                        attach_public_key: identity.public_key.clone(),
+                        relay_origin: "https://relay.test".into(),
+                        platform: "linux".into(),
+                        enrollment_epoch: epoch,
+                        enrolled_at: now,
+                        last_seen_at: now,
+                    },
+                );
+                store.grants.insert(
+                    grant_id.clone(),
+                    GrantRecord {
+                        grant_id,
+                        machine_record_id: record_id.into(),
+                        owner_user_id: user_id.into(),
+                        pairing_token_hash: format!("hash-{record_id}"),
+                        grant_scope: "machine".into(),
+                        device_attach_public_key: STANDARD.encode([7u8; 32]),
+                        installation_id: format!("install-{record_id}"),
+                        issued_at: now,
+                        expires_at: now + 600,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    const REVOKE_PREFIX: &str = "/api/account/v1/machines";
+
+    fn revoke_path(record_id: &str) -> String {
+        format!("{REVOKE_PREFIX}/{record_id}/revoke")
+    }
+
+    #[tokio::test]
+    async fn owner_session_revoke_removes_the_machine_its_grants_and_frees_the_slot() {
+        use crate::account::billing::entitlement::FREE_HOSTS;
+        let tmp = tempfile::tempdir().unwrap();
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+        let state = Arc::new(
+            AccountState::new(tmp.path(), "https://relay.test", mailer)
+                .with_deployment_mode(DeploymentMode::Commercial),
+        );
+        let user_id = "revoke-owner";
+        let token = seed_user_with_session(&state, user_id);
+        let doomed = test_identity("revoke-doomed");
+        seed_machine_with_grant(&state, user_id, &doomed, "rec-doomed", 1);
+        let now = now_secs();
+        state
+            .mutate(|store| {
+                seed_filler_machines(store, user_id, FREE_HOSTS - 1, now);
+                Ok(())
+            })
+            .unwrap();
+
+        let used_before = state.load().expect("load before revoke");
+        assert_eq!(
+            machines_used_for_user(&used_before, user_id),
+            FREE_HOSTS,
+            "fixture must start at the plan limit"
+        );
+        assert_eq!(used_before.grants.len(), 1, "the doomed machine holds one grant");
+
+        let status = revoke_machine(
+            State(state.clone()),
+            axum::extract::Path("rec-doomed".to_string()),
+            bearer_headers(&token),
+        )
+        .await
+        .expect("the owner may revoke its own machine");
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let store = state.load().expect("reload after revoke");
+        assert!(!store.machines.contains_key("rec-doomed"), "the machine row must be gone");
+        assert!(
+            store.grants.values().all(|grant| grant.machine_record_id != "rec-doomed"),
+            "every grant of the revoked machine must be gone"
+        );
+        assert_eq!(store.grants.len(), 0, "the seeded grant was the only one");
+        assert_eq!(
+            machines_used_for_user(&store, user_id),
+            FREE_HOSTS - 1,
+            "revoking must free exactly one slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn other_owner_session_revoke_is_forbidden_and_keeps_the_machine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+        let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
+        let owner = "revoke-victim";
+        let owner_token = seed_user_with_session(&state, owner);
+        let intruder = "revoke-intruder";
+        let victim = test_identity("revoke-victim-machine");
+        seed_machine_with_grant(&state, owner, &victim, "rec-victim", 1);
+        let intruder_token = seed_user_with_session(&state, intruder);
+
+        let error = revoke_machine(
+            State(state.clone()),
+            axum::extract::Path("rec-victim".to_string()),
+            bearer_headers(&intruder_token),
+        )
+        .await
+        .expect_err("a different owner must not revoke the machine");
+        assert_eq!(error.status, StatusCode::FORBIDDEN);
+        assert_eq!(error.code, "MACHINE_OWNER_MISMATCH");
+
+        let store = state.load().expect("reload after refused revoke");
+        assert!(store.machines.contains_key("rec-victim"), "the machine must survive");
+        assert_eq!(store.grants.len(), 1, "the machine's grants must survive");
+        // And a 404 stays a 404 for the owner, not a silent success.
+        let missing = revoke_machine(
+            State(state.clone()),
+            axum::extract::Path("rec-does-not-exist".to_string()),
+            bearer_headers(&owner_token),
+        )
+        .await
+        .expect_err("an unknown record id must 404");
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn enrolled_machine_signature_revokes_a_sibling_and_refuses_any_other_binding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+        let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
+        let user_id = "machine-auth-owner";
+        seed_user_with_session(&state, user_id);
+        let caller = test_identity("machine-auth-caller");
+        let sibling = test_identity("machine-auth-sibling");
+        seed_machine_with_grant(&state, user_id, &caller, "rec-caller", 1);
+        seed_machine_with_grant(&state, user_id, &sibling, "rec-sibling", 1);
+
+        let path = revoke_path("rec-sibling");
+        let now = now_secs();
+
+        // A signature bound to a different path, a different method, or a stale clock is refused.
+        for (label, nonce, timestamp) in [
+            ("other path", machine_nonce(&caller, "POST", &revoke_path("rec-caller")), now),
+            ("other method", machine_nonce(&caller, "DELETE", &path), now),
+            ("stale", machine_nonce(&caller, "POST", &path), now - PEER_RECORD_CLOCK_SKEW_SECS - 1),
+        ] {
+            let error = revoke_machine(
+                State(state.clone()),
+                axum::extract::Path("rec-sibling".to_string()),
+                machine_headers(&caller, &nonce, timestamp),
+            )
+            .await
+            .expect_err(label);
+            assert_eq!(error.status, StatusCode::UNAUTHORIZED, "{label}");
+            assert_eq!(error.code, "MACHINE_AUTH_REQUIRED", "{label}");
+            assert!(
+                state.load().unwrap().machines.contains_key("rec-sibling"),
+                "a refused proof must not revoke anything ({label})"
+            );
+        }
+
+        // A bearer token that does not resolve never falls back to a valid machine signature.
+        let mut mixed = machine_headers(&caller, &machine_nonce(&caller, "POST", &path), now);
+        mixed.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_str("Bearer not-a-real-session").unwrap(),
+        );
+        let error = revoke_machine(
+            State(state.clone()),
+            axum::extract::Path("rec-sibling".to_string()),
+            mixed,
+        )
+        .await
+        .expect_err("an invalid bearer must fail closed");
+        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(error.code, "UNAUTHORIZED");
+        assert!(state.load().unwrap().machines.contains_key("rec-sibling"));
+
+        // The real binding works and removes the sibling plus its grants.
+        let status = revoke_machine(
+            State(state.clone()),
+            axum::extract::Path("rec-sibling".to_string()),
+            machine_headers(&caller, &machine_nonce(&caller, "POST", &path), now),
+        )
+        .await
+        .expect("a same-owner machine may revoke its sibling");
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let store = state.load().unwrap();
+        assert!(!store.machines.contains_key("rec-sibling"));
+        assert!(store.machines.contains_key("rec-caller"), "the caller keeps its own enrollment");
+        assert!(store.grants.values().all(|grant| grant.machine_record_id != "rec-sibling"));
+    }
+
+    #[tokio::test]
+    async fn list_machines_accepts_machine_signature_auth() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+        let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
+        let user_id = "list-maker-owner";
+        let other = "list-maker-stranger";
+        seed_user_with_session(&state, user_id);
+        let caller = test_identity("list-maker-caller");
+        let sibling = test_identity("list-maker-sibling");
+        seed_machine_with_grant(&state, user_id, &caller, "rec-list-caller", 1);
+        seed_machine_with_grant(&state, user_id, &sibling, "rec-list-sibling", 4);
+        let stranger = test_identity("list-maker-stranger-machine");
+        seed_user_with_session(&state, other);
+        seed_machine_with_grant(&state, other, &stranger, "rec-list-stranger", 1);
+
+        let now = now_secs();
+        let list_path = "/api/account/v1/machines";
+        let json = list_machines(
+            State(state.clone()),
+            machine_headers(&caller, &machine_nonce(&caller, "GET", list_path), now),
+        )
+        .await
+        .expect("an enrolled machine may list its owner's machines");
+        let mut ids: Vec<&str> = json
+            .0
+            .iter()
+            .map(|view| view.machine_record_id.as_str())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            vec!["rec-list-caller", "rec-list-sibling"],
+            "only the caller's owner is listed"
+        );
+        let sibling_view = json
+            .0
+            .iter()
+            .find(|view| view.machine_record_id == "rec-list-sibling")
+            .expect("sibling row");
+        assert_eq!(sibling_view.enrollment_epoch, 4);
+
+        let error = list_machines(
+            State(state.clone()),
+            machine_headers(&caller, &machine_nonce(&caller, "POST", list_path), now),
+        )
+        .await
+        .err()
+        .expect("the list route binds GET");
+        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn reenroll_with_a_new_machine_id_at_the_limit_reuses_the_record() {
+        use crate::account::billing::entitlement::FREE_HOSTS;
+        let tmp = tempfile::tempdir().unwrap();
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+        let state = Arc::new(
+            AccountState::new(tmp.path(), "https://relay.test", mailer)
+                .with_deployment_mode(DeploymentMode::Commercial),
+        );
+        let now = now_secs();
+        let user_id = "rekey-user";
+        let code1 = "rekey-code-1";
+        let code2 = "rekey-code-2";
+        state
+            .mutate(|store| {
+                store.users.insert(
+                    user_id.into(),
+                    UserRecord {
+                        user_id: user_id.into(),
+                        email: "rekey@example.com".into(),
+                        created_at: now,
+                    },
+                );
+                for code in [code1, code2] {
+                    store.enrollment_codes.insert(
+                        crate::remote::auth::enrollment_code_hash(code),
+                        EnrollmentCodeRecord {
+                            user_id: user_id.into(),
+                            account_origin: "https://relay.test".into(),
+                            expires_at: now + 3600,
+                            ..Default::default()
+                        },
+                    );
+                }
+                seed_filler_machines(store, user_id, FREE_HOSTS - 1, now);
+                Ok(())
+            })
+            .unwrap();
+
+        let first = test_identity("rekey-machine-old");
+        let req1 = test_enroll_request(&state, &first, code1);
+        let resp1 = enroll(State(state.clone()), Bytes::from(serde_json::to_vec(&req1).unwrap()))
+            .await
+            .expect("the last Free slot must enroll");
+        assert_eq!(resp1.0.enrollment_epoch, "1");
+        let used = state.load().expect("load after first enroll");
+        assert_eq!(
+            machines_used_for_user(&used, user_id),
+            FREE_HOSTS,
+            "the plan is now full"
+        );
+
+        // Same key, new installation id: the store must match the public key and reuse the row
+        // instead of demanding a slot the plan no longer has.
+        let mut rekeyed = first.clone();
+        rekeyed.machine_id = "rekey-machine-new".into();
+        let req2 = test_enroll_request(&state, &rekeyed, code2);
+        let resp2 = enroll(State(state.clone()), Bytes::from(serde_json::to_vec(&req2).unwrap()))
+            .await
+            .expect("re-enrolling an existing key must not hit PLAN_LIMIT_REACHED");
+        assert_eq!(
+            resp2.0.machine_record_id, resp1.0.machine_record_id,
+            "the same machine record must be reused"
+        );
+        assert_eq!(resp2.0.enrollment_epoch, "2", "the epoch must be bumped");
+
+        let store = state.load().unwrap();
+        assert_eq!(store.machines.len(), FREE_HOSTS as usize, "no extra machine row may appear");
+        let reused = store
+            .machines
+            .get(&resp2.0.machine_record_id)
+            .expect("the reused record must exist");
+        assert_eq!(reused.machine_id, "rekey-machine-new");
+        assert_eq!(reused.public_key, first.public_key);
+        assert_eq!(reused.enrollment_epoch, 2);
+    }
+
+    #[tokio::test]
+    async fn revoke_survives_a_reload_without_a_foreign_key_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+        let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
+        let user_id = "persist-owner";
+        let token = seed_user_with_session(&state, user_id);
+        let doomed = test_identity("persist-doomed");
+        seed_machine_with_grant(&state, user_id, &doomed, "rec-persist", 1);
+
+        let status = revoke_machine(
+            State(state.clone()),
+            axum::extract::Path("rec-persist".to_string()),
+            bearer_headers(&token),
+        )
+        .await
+        .expect("revoke must persist, not roll back on the grants foreign key");
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // A fresh load from SQLite, not the in-memory value the handler mutated.
+        let reloaded = state.load().expect("reload after revoke");
+        assert!(!reloaded.machines.contains_key("rec-persist"));
+        assert!(
+            reloaded.grants.values().all(|grant| grant.machine_record_id != "rec-persist"),
+            "no grant may survive referencing a deleted machine row"
+        );
+
+        // The store is still writable: a save with an orphan grant would fail here.
+        let survivor = test_identity("persist-survivor");
+        seed_machine_with_grant(&state, user_id, &survivor, "rec-persist-survivor", 1);
+        let after = state.load().unwrap();
+        assert_eq!(after.machines.len(), 1);
+        assert_eq!(after.grants.len(), 1);
     }
 
     #[tokio::test]
