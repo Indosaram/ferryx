@@ -32,7 +32,8 @@ vi.mock("../lib/tauri", async (importOriginal) => ({
 vi.mock("../components/NativeTerminalPane", () => ({
   NativeTerminalPane: () => <div data-testid="native-terminal-placeholder" />,
 }));
-vi.mock("../lib/sshHosts", () => ({
+vi.mock("../lib/sshHosts", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../lib/sshHosts")>(),
   useSshHosts: () => ({ hosts: [{ id: "build", label: "Build machine" }] }),
   getCachedSshHosts: () => [{ id: "build", label: "Build machine" }],
   subscribeSshHosts: () => () => undefined,

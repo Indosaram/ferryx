@@ -274,7 +274,7 @@ export const WorktreeRow = memo(function WorktreeRow({
 
   return (
     <SidebarWorktreeRow
-      node={{ path: worktree.path, label: displayName, hostLabel: hostName ?? null, stale: isStale }}
+      node={{ ...worktree, label: displayName, hostLabel: hostName ?? null, stale: isStale }}
       live={rowLive}
       disabled={isDisabled}
       onContextMenu={handleContextMenu}

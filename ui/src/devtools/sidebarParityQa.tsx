@@ -17,6 +17,7 @@ export const SIDEBAR_PARITY_QA_STATES = ["sidebar-parity", "sidebar-parity-inven
 /** A second account machine that is offline and never loaded a list. */
 const OFFLINE_MACHINE: RemoteSidebarSection = {
   machineId: "machine-offline",
+  platform: "macos",
   label: "Studio Mac",
   state: "offline",
   model: null,
@@ -57,6 +58,7 @@ export function sidebarParitySections(
     : built;
   const connected: RemoteSidebarSection = {
     machineId: "machine-fixture",
+    platform: "macos",
     label: "Fixture Mac",
     state: "ok",
     model,

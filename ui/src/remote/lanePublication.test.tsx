@@ -45,7 +45,7 @@ function machine() {
   const read = new Promise<SupervisorHttpResponse>((resolve) => { reply = resolve; });
   const fetchLike = vi.fn(() => read);
   const subscribe = vi.fn((handler: (frame: unknown) => void) => { handlers.add(handler); return () => { handlers.delete(handler); }; });
-  const value: RemoteSidebarMachine = { machineId: "owner-machine", label: "Owner", inventory: null, selection: null, fetchLike, subscribe };
+  const value: RemoteSidebarMachine = { machineId: "owner-machine", platform: "unknown", label: "Owner", inventory: null, selection: null, fetchLike, subscribe };
   const emit = (frame: unknown) => act(() => { for (const handler of handlers) handler(frame); });
   return { value, fetchLike, subscribe, emit, answer: async (body: unknown) => { await act(async () => { reply(response(body)); await read; }); } };
 }

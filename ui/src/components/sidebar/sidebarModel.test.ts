@@ -56,6 +56,53 @@ const activity = (state: "working" | "waiting"): ActivitySummary => ({
 });
 
 describe("buildSidebarModel", () => {
+  it("stamps each member's platform and connectivity in a mixed-host repository, not the primary machine's", () => {
+    const pairedMember = { ...paired, gitRemote: REMOTE };
+    const model = buildSidebarModel(fixture({
+      projects: [local, ssh, pairedMember],
+      hostPlatformFor: (target) => target.kind === "ssh" ? "linux" : target.kind === "pairedDaemon" ? "windows" : "macos",
+      // Even polluted local input must not fabricate a local badge.
+      worktrees: [row(local.repoRoot, "main", { hostPlatform: "macos", hostConnectivity: "online" })],
+      inactiveProjectWorktrees: {
+        [ssh.workspaceId]: [row(ssh.repoRoot, "main"), row("/srv/ferryx/stale", "old", { stale: true })],
+        [paired.workspaceId]: [row(paired.repoRoot, "main"), row("/work/site/stale", "old", { offline: true })],
+      },
+      remoteState: { ...offlineHosts, hosts: { studio: { ...offlineHosts.hosts.studio, online: true } } },
+    }));
+    expect(model.projects).toHaveLength(1);
+    const rows = model.projects[0].worktrees;
+    expect(rows.find((node) => node.workspaceId === local.workspaceId)).toMatchObject({ hostPlatform: null, hostConnectivity: null });
+    expect(rows.find((node) => node.path === ssh.repoRoot)).toMatchObject({ hostPlatform: "linux", hostConnectivity: "ssh" });
+    expect(rows.find((node) => node.path === "/srv/ferryx/stale")).toMatchObject({ hostPlatform: "linux", hostConnectivity: "offline" });
+    expect(rows.find((node) => node.path === paired.repoRoot)).toMatchObject({ hostPlatform: "windows", hostConnectivity: "online" });
+    expect(rows.find((node) => node.path === "/work/site/stale")).toMatchObject({ hostPlatform: "windows", hostConnectivity: "offline" });
+  });
+
+  it.each([
+    [false, "online", false, "offline"],
+    [true, "offline", false, "offline"],
+    [true, "checking", false, "checking"],
+    [true, "online", false, "online"],
+    [true, "online", true, "offline"],
+    [undefined, undefined, false, "checking"],
+  ] as const)("resolves paired row presence=%s probe=%s stale=%s as %s", (online, state, stale, expected) => {
+    const model = buildSidebarModel(fixture({
+      projects: [paired], activeProjectId: undefined, worktrees: [],
+      inactiveProjectWorktrees: { [paired.workspaceId]: [row(paired.repoRoot, "main", { stale, hostPlatform: "linux" })] },
+      remoteState: { ...offlineHosts, hosts: online === undefined ? {} : { studio: { ...offlineHosts.hosts.studio, online } } },
+      reachability: () => ({ supported: Boolean(state), entry: state ? {
+        hostId: "studio", generation: "1", state, checkedAtMs: 0, lastError: null,
+      } : null }),
+    }));
+    expect(model.projects[0].worktrees[0]).toMatchObject({ hostPlatform: "linux", hostConnectivity: expected });
+  });
+
+  it("carries resolved platform and SSH connectivity on a synthesized standalone root", () => {
+    const model = buildSidebarModel(fixture({ projects: [ssh], worktrees: [], activeProjectId: ssh.workspaceId,
+      hostPlatformFor: () => "windows" }));
+    expect(model.projects[0].worktrees[0]).toMatchObject({ hostPlatform: "windows", hostConnectivity: "ssh" });
+  });
+
   it("renders an unmanaged project-root pin under the action and tab-pin identity", () => {
     const root = row(local.repoRoot, "main");
     const identity = worktreeLifecycleIdentity(root, local.workspaceId);

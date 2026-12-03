@@ -13,7 +13,7 @@ vi.mock("../lib/pairedHostReachability", async (importOriginal) => ({
   subscribePairedHostReachability: () => () => undefined,
   usePairedHostReachability: () => reach.view,
 }));
-vi.mock("../lib/sshHosts", () => ({ useSshHosts: () => ({ hosts: [{ id: "ssh", label: "SSH machine" }] }), subscribeSshHosts: () => () => undefined }));
+vi.mock("../lib/sshHosts", async (importOriginal) => ({ ...await importOriginal<typeof import("../lib/sshHosts")>(), useSshHosts: () => ({ hosts: [{ id: "ssh", label: "SSH machine" }] }), subscribeSshHosts: () => () => undefined }));
 afterEach(() => { cleanup(); localStorage.clear(); remoteHostStore.reset(); reach.view = { supported: false, entry: null }; });
 it("opens the registered SSH folder rather than its parent Git worktree", () => {
   const local: RegisteredProject = { workspaceId: "project", repoRoot: "/Users/indo/code/project", gitRoot: null };

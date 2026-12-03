@@ -459,7 +459,7 @@ describe("account worktree picker", () => {
     ];
     const sectionFor = (machineId: string, label: string, rows: FixtureWorktree[]): RemoteSidebarSection => {
       const model = sidebarModelFixture(rows);
-      return { machineId, label, state: "ok", model, signals: {}, error: null };
+      return { machineId, platform: "unknown", label, state: "ok", model, signals: {}, error: null };
     };
     const onSelect = vi.fn();
     render(

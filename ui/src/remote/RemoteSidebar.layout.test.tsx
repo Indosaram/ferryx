@@ -13,6 +13,7 @@ const ROWS = [{ workspaceId: "ws-ferryx", slug: "main", label: "main", projectLa
 function section(machineId: string, state: RemoteSidebarSection["state"], withModel: boolean): RemoteSidebarSection {
   return {
     machineId,
+    platform: "unknown",
     label: machineId,
     state,
     model: withModel ? sidebarModelFixture(ROWS) : null,

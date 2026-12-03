@@ -55,7 +55,7 @@ const directories = vi.hoisted(() => ({ listRemoteDirectories: vi.fn() }));
 vi.mock("../lib/remoteDirectories", () => directories);
 vi.mock("@tauri-apps/plugin-dialog", () => dialog);
 vi.mock("../lib/remoteProject", () => remote);
-vi.mock("../lib/sshHosts", () => ssh);
+vi.mock("../lib/sshHosts", async (importOriginal) => ({ ...await importOriginal<typeof import("../lib/sshHosts")>(), ...ssh }));
 
 import {
   AddProjectDialog,
