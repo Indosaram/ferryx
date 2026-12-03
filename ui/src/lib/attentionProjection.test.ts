@@ -1,0 +1,60 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { selectUnifiedAttentionCounts, selectUnifiedInboxItems } from "./attentionProjection";
+import { panelSnapshotFixture } from "./supervisorPanel/fixtures";
+import { emptyPanelSnapshot } from "./supervisorPanel/emptySnapshot";
+import { recordOptimisticAck, resetSessionStatusStoreForTests } from "./sessionStatusStore";
+
+afterEach(resetSessionStatusStoreForTests);
+
+describe("unified attention projection", () => {
+  it("merges an escalation into its waiting session, never including working sessions", () => {
+    const items = selectUnifiedInboxItems({ snapshot: panelSnapshotFixture });
+    expect(items).toHaveLength(2);
+    expect(items.every((item) => item.decision !== null)).toBe(true);
+    expect(selectUnifiedAttentionCounts(items)).toEqual({ inboxCount: 2, worktreesBadge: 2, dockBadge: 2, supervisorDecisionCount: 2 });
+  });
+
+  it("retains prompt dismissal watermarks across repeated frames but admits a new prompt", () => {
+    const snapshot = { ...panelSnapshotFixture, sessions: [], decisions: [panelSnapshotFixture.decisions[0]!] };
+    const first = selectUnifiedInboxItems({ snapshot })[0]!;
+    recordOptimisticAck(first.sessionRef!, first.episodeId, first.promptId);
+    expect(selectUnifiedInboxItems({ snapshot })).toEqual([]);
+    expect(selectUnifiedInboxItems({ snapshot: { ...snapshot, decisions: [{ ...snapshot.decisions[0]!, prompt: { ...snapshot.decisions[0]!.prompt, promptId: "next" } }] } })).toHaveLength(1);
+  });
+
+  it("uses canonical host identity across parked panes and fleet, and rejects seen and expired demand", () => {
+    const waiting = panelSnapshotFixture.sessions[0]!;
+    const snapshot = { ...emptyPanelSnapshot(), sessions: [waiting,
+      { ...waiting, sessionRef: "mac:expired", leaseExpiresAtMs: 1 },
+      { ...waiting, sessionRef: "mac:seen", state: "idle" as const, pendingPrompt: null,
+        completedAtMs: 2, lastSeenAtMs: 3 },
+    ] };
+    const items = selectUnifiedInboxItems({ snapshot, nowMs: 100, workspaces: [{
+      workspaceId: "parked", hostId: "mac", locationLabel: "Parked / branch",
+      sessions: [{ sessionId: "pane", backendSessionId: "relay", tabId: "tab" }],
+      activityBySessionId: { pane: { state: "waiting", title: "Local", isAgent: true } },
+    }] });
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ key: "mac:relay", workspaceId: "parked", sessionId: "pane", tabId: "tab" });
+  });
+
+  it("includes local and parked attention with supervisor off, sorting urgency then return time then key", () => {
+    const snapshot = emptyPanelSnapshot();
+    const workspace = {
+      workspaceId: "project", locationLabel: "Project / branch",
+      sessions: [{ sessionId: "waiting" }, { sessionId: "failed" }, { sessionId: "done" }, { sessionId: "working" }],
+      activityBySessionId: {
+        waiting: { state: "waiting" as const, title: "Question", isAgent: true, episodeAtMs: 10 },
+        failed: { state: "done" as const, title: "Failed", isAgent: true, failed: true, completedAtMs: 20 },
+        done: { state: "done" as const, title: "Done", isAgent: true, completedAtMs: 100 },
+        working: { state: "working" as const, title: "Working", isAgent: true },
+      },
+      tabs: [{ id: "bell", unread: true, bellEpisodeId: "ring-1", bellAtMs: 200 }],
+    };
+    const items = selectUnifiedInboxItems({ snapshot, workspaces: [workspace] });
+    expect(items.map((item) => item.kind)).toEqual(["failed", "question", "bell", "completed"]);
+    expect(selectUnifiedInboxItems({ snapshot, workspaces: [workspace], peerWindowItems: items })).toEqual(items);
+    const tied = items.map((item) => ({ ...item, returnAtMs: 0 }));
+    expect(selectUnifiedInboxItems({ snapshot, peerWindowItems: tied }).map((item) => item.key)).toEqual(["project:failed", "project:waiting", "project:bell", "project:done"]);
+  });
+});
