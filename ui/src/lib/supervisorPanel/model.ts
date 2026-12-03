@@ -210,6 +210,14 @@ export function applyPanelEvent(
         ),
       };
     }
+    case "panel.sessionRemoved":
+      return {
+        ...snapshot,
+        sessions: snapshot.sessions.filter((item) => item.sessionRef !== event.sessionRef),
+        decisions: snapshot.decisions.filter((item) => item.sessionRef !== event.sessionRef),
+      };
+    case "panel.resync":
+      return snapshot;
     case "panel.rules":
       return { ...snapshot, rules: event.rules };
     case "panel.prs":
