@@ -238,6 +238,11 @@ impl Hub {
                 &mut tx, &session.storage_key(), &report, false, &text, None,
             ).await?,
         };
+        if let (Some(id), true) = (id, owner_actionable(&notice.kind)) {
+            // The notice's own message is where the owner answers it: record which pane the
+            // reply belongs to in this same transaction, so a reply can never outrun the row.
+            crate::report_feedback::bind_notice(&mut tx, &report, id, notice).await?;
+        }
         tx.commit().await?;
         if let Some(id) = id {
             crate::owner_alert::post_queued(&self.pool, id, &session.storage_key(), &text).await?;

@@ -1827,7 +1827,10 @@ pub async fn handle(config: &SlackTurnConfig, pool: &SqlitePool, admitted: Admit
     // Owner alert feedback ("이거 그만 보내") is handled by the bot itself, before and instead
     // of an agent turn.
     owner_commitment_reply(config, pool, &admitted).await;
-    if !owner_report_feedback(config, pool, &admitted).await {
+    // A reply in a session-watch notice's thread is that pane's answer, and runs no turn.
+    if !owner_watch_reply(config, pool, &admitted).await
+        && !owner_report_feedback(config, pool, &admitted).await
+    {
         Box::pin(run_admitted_turn(config, pool, admitted)).await;
     }
     let (bot, channel, thread, ts) = cursor;
@@ -1915,6 +1918,105 @@ async fn owner_commitment_reply(config: &SlackTurnConfig, pool: &SqlitePool, adm
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "owner reply was not checked against commitments"),
     }
+}
+
+/// An owner message in the thread of a session-watch notice is that pane's answer, not a new
+/// turn: it goes to the session the notice came from and the outcome is posted back in the
+/// thread. Returns whether the message was a notice reply, in which case no agent turn runs.
+async fn owner_watch_reply(
+    config: &SlackTurnConfig,
+    pool: &SqlitePool,
+    admitted: &Admitted,
+) -> bool {
+    let Some(control) = crate::sessions::live::installed() else {
+        return false;
+    };
+    deliver_watch_reply(control.as_ref(), config, pool, admitted).await
+}
+
+/// `owner_watch_reply` against a given control, so a test needs no installed daemon bridge.
+async fn deliver_watch_reply(
+    control: &dyn crate::agent_control::AgentControl,
+    config: &SlackTurnConfig,
+    pool: &SqlitePool,
+    admitted: &Admitted,
+) -> bool {
+    let Some(owner) = owner_id(config) else {
+        return false;
+    };
+    if admitted.user != owner {
+        return false;
+    }
+    let Some(thread) = reply_thread_ts(&admitted.event) else {
+        return false;
+    };
+    let binding =
+        match crate::report_feedback::binding_for_thread(pool, &admitted.channel, thread).await {
+            Ok(Some(binding)) => binding,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::warn!(%error, "watch notice binding was not read");
+                return false;
+            }
+        };
+    let text = admitted.text.trim();
+    if text.is_empty() {
+        return false;
+    }
+    let (Some(machine), Some(session_id)) = (binding.machine.clone(), binding.session_id.clone())
+    else {
+        post(
+            &admitted.channel,
+            Some(thread),
+            "이 알림에는 세션이 기록되어 있지 않아 답을 전달하지 못했습니다.",
+        )
+        .await;
+        return true;
+    };
+    let answered = crate::sessions::live::answer_on(
+        control,
+        pool,
+        &machine,
+        &session_id,
+        text,
+        binding.prompt_id.as_deref(),
+    )
+    .await;
+    let reply = match answered {
+        Ok(_) => format!("답을 {machine} · {session_id} 세션에 전달했습니다."),
+        // The prompt the notice named is gone (answered, or the agent moved on): the owner's
+        // text still belongs to that session, so it is sent as a message instead of dropped.
+        Err(error) if error.to_string().contains("no pending question") => {
+            match crate::sessions::live::send_on(
+                control, pool, &machine, &session_id, text,
+            )
+            .await
+            {
+                Ok(_) => format!("대기 중인 질문이 없어 {machine} · {session_id} 세션에 메시지로 전달했습니다."),
+                Err(error) => format!("답을 전달하지 못했습니다: {error}"),
+            }
+        }
+        Err(error) => {
+            let message = error.to_string();
+            match crate::chat::approval::click_failure_kind(&message) {
+                crate::chat::approval::ClickFailure::AlreadyAnswered => {
+                    "이미 답한 질문입니다.".to_owned()
+                }
+                crate::chat::approval::ClickFailure::InFlight => {
+                    "이전 답변이 아직 처리 중입니다. 잠시 후 다시 보내 주세요.".to_owned()
+                }
+                crate::chat::approval::ClickFailure::Stale => {
+                    "화면이 바뀌어 답을 전달하지 못했습니다. 세션에서 직접 확인해 주세요."
+                        .to_owned()
+                }
+                crate::chat::approval::ClickFailure::Other => {
+                    format!("답을 전달하지 못했습니다: {message}")
+                }
+            }
+        }
+    };
+    post(&admitted.channel, Some(thread), &reply).await;
+    true
 }
 
 /// Owner alert feedback (docs/design/hub-owner-reporting.md section 3, Capture): an owner
@@ -2181,6 +2283,129 @@ mod legacy_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn watch_admitted(text: &str) -> Admitted {
+        Admitted {
+            key: SessionKey::new("slack", Some("T1"), "D1", Some("100.1"), "UOWNER"),
+            channel: "D1".into(),
+            reply_thread: Some("100.1".into()),
+            message_ts: "100.2".into(),
+            user: "UOWNER".into(),
+            text: text.into(),
+            files: Vec::new(),
+            event: json!({"channel": "D1", "ts": "100.2", "thread_ts": "100.1", "user": "UOWNER"}),
+            dm: true,
+            bot_user: "UBOT".into(),
+        }
+    }
+
+    /// Queues one watch notice the way `post_notice` does, and returns its message ts stand-in.
+    async fn post_watch_notice(
+        pool: &sqlx::SqlitePool,
+        channel: &str,
+        ts: &str,
+        target: &str,
+        prompt_id: Option<&str>,
+    ) {
+        use crate::storage::WriteTx;
+        let notice = crate::sessions::watch::Notice {
+            dedupe_key: format!("q:{target}"),
+            target: target.into(),
+            kind: "question".into(),
+            text: "❓ Proceed?".into(),
+            approval: prompt_id.map(|prompt_id| crate::sessions::watch::ApprovalCard {
+                session_id: target.split_once(':').map(|(_, id)| id.to_owned()).unwrap_or_default(),
+                prompt_id: prompt_id.into(),
+                screen_revision: "r9".into(),
+                options: vec!["Proceed".into(), "Stop".into()],
+            }),
+        };
+        let report = crate::hub::notice_report(&notice);
+        let (_, id) = crate::report_gate::queue(pool, "owner", &report, false)
+            .await
+            .unwrap();
+        let id = id.unwrap();
+        let mut tx = pool.begin_write().await.unwrap();
+        crate::report_feedback::bind_notice(&mut tx, &report, id, &notice)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        crate::report_feedback::posted_from_outbox(
+            pool,
+            id,
+            &crate::chat::reply::PostedMessage { channel: channel.into(), ts: Some(ts.into()) },
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_owner_reply_in_a_notice_thread_answers_that_pane() {
+        let pool = crate::storage::memory().await.unwrap();
+        post_watch_notice(&pool, "D1", "100.1", "local:pane", Some("prompt-1")).await;
+        let control = crate::agent_control::RecordingControl::default();
+        *control.result.lock().unwrap() = json!({
+            "session": {"sessionId": "pane", "pending": {"id": "prompt-1"}, "screenRevision": "r9"}
+        });
+        let taken = deliver_watch_reply(&control, &config(), &pool, &watch_admitted("2")).await;
+        assert!(taken);
+        let ops = control.ops();
+        assert_eq!(ops.len(), 2, "a read then an answer, never a chat turn: {ops:?}");
+        match &ops[1].1 {
+            crate::agent_control::AgentOp::Answer { session_id, prompt_id, answer, .. } => {
+                assert_eq!(session_id, "pane");
+                assert_eq!(prompt_id, "prompt-1");
+                assert_eq!(answer, &json!({"optionIndex": 1}));
+            }
+            other => panic!("expected an answer, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_notice_reply_survives_the_prompt_going_away() {
+        let pool = crate::storage::memory().await.unwrap();
+        post_watch_notice(&pool, "D1", "100.1", "local:pane", Some("prompt-1")).await;
+        // The agent answered its own prompt and moved on: no pending question is left.
+        let control = crate::agent_control::RecordingControl::default();
+        *control.result.lock().unwrap() = json!({"session": {"sessionId": "pane"}});
+        let taken = deliver_watch_reply(&control, &config(), &pool, &watch_admitted("ship it")).await;
+        assert!(taken);
+        let ops = control.ops();
+        assert!(
+            matches!(&ops[1].1, crate::agent_control::AgentOp::Send { session_id, text, .. }
+                if session_id == "pane" && text == "ship it"),
+            "the owner's text still reaches its pane: {ops:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_elsewhere_is_an_ordinary_turn() {
+        let pool = crate::storage::memory().await.unwrap();
+        post_watch_notice(&pool, "D1", "100.1", "local:pane", Some("prompt-1")).await;
+        let control = crate::agent_control::RecordingControl::default();
+        // Same channel, a thread that carried no notice.
+        let mut elsewhere = watch_admitted("2");
+        elsewhere.event = json!({"channel": "D1", "ts": "200.2", "thread_ts": "200.1"});
+        elsewhere.channel = "D1".into();
+        assert!(!deliver_watch_reply(&control, &config(), &pool, &elsewhere).await);
+        // A stranger's reply in the notice thread is not the owner's answer.
+        let mut stranger = watch_admitted("2");
+        stranger.user = "UOTHER".into();
+        assert!(!deliver_watch_reply(&control, &config(), &pool, &stranger).await);
+        assert!(control.ops().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_notice_that_named_no_session_says_so_instead_of_running_a_turn() {
+        let pool = crate::storage::memory().await.unwrap();
+        post_watch_notice(&pool, "D1", "100.1", "pane-no-machine", None).await;
+        let control = crate::agent_control::RecordingControl::default();
+        assert!(deliver_watch_reply(&control, &config(), &pool, &watch_admitted("2")).await);
+        assert!(
+            control.ops().is_empty(),
+            "nothing is sent to a pane the notice never named"
+        );
+    }
 
     #[tokio::test]
     async fn an_ambiguous_turn_is_recorded_and_not_requeued_for_resume() {

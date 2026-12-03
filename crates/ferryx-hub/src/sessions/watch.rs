@@ -386,15 +386,29 @@ fn session_notices(obs: &Observation, was_streaming: Option<bool>) -> Vec<Notice
             dedupe_key: format!("b:{}:{}", obs.target, obs.message_count),
             target: obs.target.clone(),
             kind: "blocked".into(),
-            text: format!(
-                "⛔ {} · {}: waiting on a terminal question (`{shown}`)",
-                obs.machine, obs.name
-            ),
+            text: {
+                let context = compact(
+                    &obs.last_assistant.replace(['\n', '\r'], " "),
+                    220,
+                );
+                let context = context.trim();
+                if context.is_empty() {
+                    format!(
+                        "⛔ {} · {}: waiting on a terminal question (`{shown}`)",
+                        obs.machine, obs.name
+                    )
+                } else {
+                    format!(
+                        "⛔ {} · {}: waiting on input (`{shown}`)\n↳ {context}",
+                        obs.machine, obs.name
+                    )
+                }
+            },
             approval: obs.approval.clone(),
         });
     }
     if let Some(question) = obs.question.as_deref() {
-        let question = compact(&question.replace(['\n', '\r'], " "), 160);
+        let question = compact(&question.replace(['\n', '\r'], " "), 280);
         notices.push(Notice {
             dedupe_key: format!("q:{}:{}", obs.target, short_hash(&question)),
             target: obs.target.clone(),
@@ -509,6 +523,32 @@ mod tests {
             failed: false,
             approval: None,
         }
+    }
+
+    /// A blocked pane that reports no structured question still has the text it waits on: the
+    /// notice must carry it, or the owner reads a line with nothing to answer.
+    #[tokio::test]
+    async fn a_blocked_notice_without_a_question_carries_the_screen_text() {
+        let pool = crate::storage::memory().await.unwrap();
+        let watcher = Watcher::new(pool, NotifyPolicy {
+            notify_after: Duration::from_secs(60), quiet_hours: None, mode: NotifyMode::Actionable,
+        });
+        let start = Utc::now();
+        let mut blocked = question(false);
+        blocked.question = None;
+        blocked.blocking_question = true;
+        blocked.last_assistant = "Apply patch to src/main.rs?\n[y]es / [n]o".into();
+        // The first look only arms the notice; it comes due once `notify_after` has passed.
+        watcher.on_observation(&blocked, start).await.unwrap();
+        let later = start + chrono::Duration::seconds(61);
+        let outcome = watcher.on_observation(&blocked, later).await.unwrap();
+        let notice = outcome.due.iter().find(|notice| notice.kind == "blocked").unwrap();
+        assert!(
+            notice.text.contains("Apply patch to src/main.rs? [y]es / [n]o"),
+            "the screen text the pane waits on rides along: {}",
+            notice.text
+        );
+        assert!(notice.text.starts_with("⛔ host-a · agent: waiting on input"));
     }
 
     #[tokio::test]
