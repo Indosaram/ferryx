@@ -6,6 +6,7 @@ import { withTimeout } from "./lib/withTimeout";
 import { useDesktopContinuity } from "./lib/useDesktopContinuity";
 import { deriveContinuitySelection } from "./lib/continuitySelection";
 
+import { BootSplash } from "./components/BootSplash";
 import { CommandPalette } from "./components/CommandPalette";
 import { ACTIVITY_BAR_MODES, DesktopActivityBar, MAC_TRAFFIC_LIGHT_OVERHANG } from "./components/activity/DesktopActivityBar";
 import { BrowserAgentApprovalCard } from "./components/BrowserAgentApprovalCard";
@@ -834,7 +835,7 @@ export function App() {
     };
   }, [isNativeRuntime, isPrimary]);
 
-  if (!bootstrap) return <div className="h-screen w-screen bg-background" aria-label="Initializing project" />;
+  if (!bootstrap) return <BootSplash label="Initializing project" />;
 
   return (
     <WorkspaceApp

@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 
 import { describe, expect, it } from "vitest";
@@ -11,6 +11,17 @@ describe("ferryx browser document identity", () => {
     expect(html).toContain('href="/src/assets/ferryx-icon.png"');
     expect(html).not.toContain("ferryx-icon.svg");
     expect(html).not.toContain("crab-Orca");
+  });
+
+  it("keeps the boot splash mark on a shipped asset", () => {
+    const html = readFileSync(resolve(process.cwd(), "index.html"), "utf8");
+
+    // The splash is the first paint: a missing mark shows an empty screen with no error.
+    expect(html).toContain('id="boot-splash"');
+    expect(html).toContain('src="/boot-crown.png"');
+    const mark = resolve(process.cwd(), "public/boot-crown.png");
+    expect(existsSync(mark)).toBe(true);
+    expect(statSync(mark).size).toBeGreaterThan(1000);
   });
 
   it("uses semantic body theme tokens", () => {
