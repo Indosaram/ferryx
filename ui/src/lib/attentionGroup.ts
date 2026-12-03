@@ -9,6 +9,7 @@ export type { Attention, AttentionGroup } from "./supervisorPanel/contract";
 
 /** The daemon's judgment per backend session id; a session without one is absent. */
 export type SessionAttention = Pick<Attention, "group"> & {
+  readonly axes?: Attention["axes"];
   readonly episodeId?: string | null;
   readonly completedAtMs?: number | null;
   readonly lastSeenAtMs?: number | null;
@@ -45,16 +46,19 @@ export function groupOf(source: GroupSource): AttentionGroup {
   const daemon = source.attention;
   if (daemon?.group === "needsYou" || daemon?.group === "unread") return daemon.group;
   if (daemon?.group === "working" && (daemon.leaseExpiresAtMs == null || daemon.leaseExpiresAtMs > Date.now())) return "working";
-  const acknowledged = Boolean(source.seen)
-    || (daemon?.read === true && daemon.episodeId != null && daemon.episodeId === source.episodeId);
+  const hasLocalEvidence = source.source === "screen" || source.source === "title" || source.seen !== undefined;
+  const episodeMatchedRead = daemon?.read === true && daemon.episodeId != null && daemon.episodeId === source.episodeId;
+  const daemonSeen = Boolean(daemon?.axes ? (daemon.group === "seen" || daemon.axes.read === "read") : daemon?.read === true);
+  const daemonAcknowledged = !hasLocalEvidence && source.state !== "working" && daemonSeen;
+  const acknowledged = Boolean(source.seen) || episodeMatchedRead || daemonAcknowledged;
   if (!acknowledged && (source.failed || source.health?.type === "failed" || source.outcome === "error" || daemon?.failed || daemon?.outcome === "error")) return "needsYou";
   if (daemon) {
     const liveLocal = (source.source === "screen" || source.source === "title")
       && (source.state === "working" || source.state === "waiting") && !source.seen;
-    const acknowledged = daemon.read === true && daemon.episodeId != null && daemon.episodeId === source.episodeId;
-    if (daemon.group === "seen" && liveLocal && !acknowledged && !daemon.exited) {
+    if (daemon.group === "seen" && liveLocal && !episodeMatchedRead && !daemon.exited) {
       return source.state === "working" ? "working" : "needsYou";
     }
+    if (daemon.group === "seen" && daemonAcknowledged) return "seen";
     const completedAtMs = daemon.completedAtMs ?? source.completedAtMs;
     const lastSeenAtMs = daemon.lastSeenAtMs ?? source.lastSeenAtMs;
     if (completedAtMs != null) {
