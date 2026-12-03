@@ -21,6 +21,9 @@ pub mod clipboard_macos;
 pub mod clipboard_windows;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod cursor;
+/// Command-line front end of the host, run as `ferryx rd-host`.
+#[cfg(feature = "cli")]
+pub mod standalone;
 #[cfg(target_os = "linux")]
 pub mod encode_linux;
 #[cfg(target_os = "macos")]

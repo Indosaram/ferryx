@@ -12,13 +12,13 @@ currently owns input.
 ## Install
 
 ```powershell
-maho-host.exe --install-service      # registers MahoRDHost (LocalSystem, auto-start) and starts it
-maho-host.exe --uninstall-service    # stops, removes, and releases 19730/19731
+ferryx.exe rd-host --install-service      # registers MahoRDHost (LocalSystem, auto-start) and starts it
+ferryx.exe rd-host --uninstall-service    # stops, removes, and releases 19730/19731
 sc query MahoRDHost                  # expect: STATE : 4  RUNNING
 ```
 
-The SCM runs `maho-host.exe --service-run`. The supervisor spawns
-`maho-host.exe --session-worker` itself — **do not launch the worker by hand while
+The SCM runs `ferryx.exe rd-host --service-run`. The supervisor spawns
+`ferryx.exe rd-host --session-worker` itself — **do not launch the worker by hand while
 the service is running**, or it will hold TCP 19730 and the service's own worker
 will fail to bind and respawn in a loop.
 
@@ -75,7 +75,7 @@ with:
 
 ## Migrating from the scheduled-task host
 
-Earlier deployments ran `maho-host.exe` from a Windows scheduled task with a logon
+Earlier deployments ran the host from a Windows scheduled task with a logon
 trigger (`erd-host-run`). That task and the service both bind TCP 19730, and the
 `AUTO_START` service wins the race on boot, leaving the task's host to fail. Disable
 the task once the service is installed:
