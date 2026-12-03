@@ -154,11 +154,14 @@ fn extension_of(name: &str) -> String {
 
 /// Content class for a file name, or `None` when the format is explicitly not
 /// previewable. Unknown extensions are treated as text. SVG is an image via
-/// `<img>`, never an active document, so scripts in the file do not run.
+/// `<img>`, never an active document, so scripts in the file do not run. HTML is
+/// its own class because it is rendered in a sandboxed frame from decoded source
+/// rather than fetched through a capability URL.
 pub fn classify_extension(name: &str) -> Option<FilePreviewKind> {
     let ext = extension_of(name);
     match ext.as_str() {
         "md" | "markdown" => Some(FilePreviewKind::Markdown),
+        "html" | "htm" | "xhtml" => Some(FilePreviewKind::Html),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" => {
             Some(FilePreviewKind::Image)
         }
@@ -179,7 +182,7 @@ pub fn is_explicit_classify_extension(name: &str) -> bool {
     let ext = extension_of(name);
     matches!(
         ext.as_str(),
-        "md" | "markdown"
+        "md" | "markdown" | "html" | "htm" | "xhtml"
             | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg"
             | "mp4" | "m4v" | "mov" | "webm" | "ogv"
             | "mp3" | "m4a" | "wav" | "flac" | "aac" | "ogg" | "opus" | "oga"
@@ -1533,7 +1536,7 @@ fn open_blocking_path(
     }
 
     match kind {
-        FilePreviewKind::Text | FilePreviewKind::Markdown => {
+        FilePreviewKind::Text | FilePreviewKind::Markdown | FilePreviewKind::Html => {
             if byte_length > limits::TEXT_MAX_BYTES {
                 return Err(too_large(
                     &display_name,
@@ -1589,8 +1592,8 @@ fn open_blocking_path(
                 kind,
                 media_type: None,
                 byte_length,
-                // Only a Markdown document owns a child boundary; plain text
-                // never resolves relative references.
+                // Only a Markdown document owns a child boundary; plain text and
+                // HTML never resolve relative references.
                 parent_dir: match kind {
                     FilePreviewKind::Markdown => canonical.parent().map(Path::to_path_buf),
                     _ => None,

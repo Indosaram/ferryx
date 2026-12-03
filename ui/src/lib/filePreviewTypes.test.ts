@@ -19,7 +19,7 @@ const rustContract = readFileSync(
 
 describe("file preview shared discriminants", () => {
   it("freezes the previewable kinds", () => {
-    expect([...FILE_PREVIEW_KINDS]).toEqual(["text", "markdown", "image", "video", "audio", "pdf"]);
+    expect([...FILE_PREVIEW_KINDS]).toEqual(["text", "markdown", "html", "image", "video", "audio", "pdf"]);
   });
 
   it("freezes the nine machine error reasons", () => {
