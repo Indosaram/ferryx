@@ -715,7 +715,9 @@ ${tauriBuild}
 # against glibc 2.28 with zig so it starts on the oldest supported servers: Ubuntu 24.04 ships
 # glibc 2.39, and a native build there died on SLES 15 / RHEL 8-9 / Debian 12 / Ubuntu 22.04
 # with "version 'GLIBC_2.39' not found". FFmpeg is built by the same compiler, in its own
-# cache prefix so the native payload above is never reused.
+# cache prefix so the native payload above is never reused. The glibc-floor libpipewire prefix is
+# named outside the subshell because the bundle step below ships it.
+cli_pipewire_prefix="$ffmpeg_cache/pipewire-$(sha256sum "$source_dir/scripts/build-pipewire-glibc-floor.sh" | cut -c1-16)-zig-$(zig version)-glibc2.28-x86_64"
 (
 cli_zig_cc="zig cc -target x86_64-linux-gnu.2.28"
 cli_ffmpeg_prefix="$ffmpeg_cache/lgpl-$ffmpeg_key-noopenh264-zig-$(zig version)-glibc2.28-x86_64"
@@ -731,7 +733,6 @@ bun "$source_dir/scripts/stage-ffmpeg.mjs" --target x86_64-unknown-linux-gnu --p
 bun "$source_dir/scripts/stage-ffmpeg.mjs" --target x86_64-unknown-linux-gnu --check
 # libpipewire is linked (and shipped below) from a copy built against the same floor: the release
 # host's own libpipewire needs glibc 2.34+ symbols, which lld refuses under the 2.28 target.
-cli_pipewire_prefix="$ffmpeg_cache/pipewire-$(sha256sum "$source_dir/scripts/build-pipewire-glibc-floor.sh" | cut -c1-16)-zig-$(zig version)-glibc2.28-x86_64"
 if [ ! -s "$cli_pipewire_prefix/build-receipt.txt" ]; then
   rm -rf "$cli_pipewire_prefix" "$cli_pipewire_prefix.build"
   FERRYX_PIPEWIRE_GLIBC=2.28 bash "$source_dir/scripts/build-pipewire-glibc-floor.sh" "$cli_pipewire_prefix" "$cli_pipewire_prefix.build"
