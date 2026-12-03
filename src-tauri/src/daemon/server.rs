@@ -11830,6 +11830,587 @@ mod protocol_release_tests {
         server.terminal_service.close_session(&id).await.unwrap();
         drop(directory);
     }
+
+    /// Plan Todo 14 Part A: isolated real-daemon E2E verifying the full unified status and inbox
+    /// badge lifecycle across all 6 transitions, episode-bound acknowledgement + journal survival,
+    /// mid-turn failure retention, and pane removal.
+    #[tokio::test]
+    async fn unified_status_inbox_badge_e2e() {
+        use crate::agent_control::{AgentControlOp, AgentControlState};
+        use crate::daemon::agent_observer::{AgentObserverHub, ObserverTiming};
+        use crate::daemon::client::DaemonClient;
+        use crate::remote::machine_operation_journal::MachineOperationJournal;
+        use crate::remote::reference_chat::types::ReferencePromptAnswer;
+        use crate::remote::server::agent_control_service::handle;
+        use ferryx_hub::supervisor::panel_contract::{AttentionGroup, FleetSession, SessionRef};
+        use std::os::unix::fs::PermissionsExt;
+
+        const APPROVAL_SCREEN: &str =
+            include_str!("../remote/reference_chat/fixtures/claude/prompt/approval-command.screen");
+        const IDLE_TURN_SCREEN: &str = "❯ list it\n\n⏺ Listed the directory.\n  It has README.md and src.\n\n✻ Baked for 4s · done 4:03 PM\n\n\n────────────────────────────────────────\n❯\n────────────────────────────────────────\n  ⏸ manual mode on · ? for shortcuts · ← for agents\n";
+
+        let root = crate::ipc::run_blocking(|| {
+            let root = tempfile::Builder::new()
+                .prefix("fx-sib-e2e")
+                .tempdir_in("/tmp")
+                .unwrap();
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            Ok(root)
+        })
+        .await
+        .unwrap();
+        let data_dir = root.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config_path = data_dir.join("config");
+        let auth_path = data_dir.join("auth");
+
+        let server = Arc::new(DaemonServer::new_with_paths(
+            Some(config_path.clone()),
+            Some(auth_path.clone()),
+        ));
+        // Controlled observer timing: quiet > 3s (3.2s) and heartbeat renewal shortly after (4.0s)
+        // so silent-working persistence and lease renewal are verified without flaky sleeps.
+        let observer_hub = Arc::new(AgentObserverHub::with_timing(
+            Arc::clone(&server.terminal_service),
+            Arc::clone(&server.remote_state.agent_events),
+            ObserverTiming {
+                debounce: Duration::from_millis(50),
+                quiet: Duration::from_millis(3_200),
+                heartbeat: Duration::from_millis(4_000),
+            },
+        ));
+        observer_hub.attach(
+            server.session_service.agent_state_hub(),
+            Arc::clone(&server.session_service.workspace_service.machine_events),
+        );
+        server
+            .session_service
+            .install_agent_watch(Arc::clone(&observer_hub));
+
+        let repo = crate::ipc::run_blocking(|| Ok(init_test_git_repo()))
+            .await
+            .unwrap();
+        let workspace_id = format!("sib-e2e-{}", uuid::Uuid::new_v4());
+        server
+            .handle_register_workspace(&workspace_id, repo.path().to_str().unwrap())
+            .unwrap();
+
+        let socket = root.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let serving = Arc::clone(&server);
+        let accept_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let serving = Arc::clone(&serving);
+                tokio::spawn(async move { serving.handle_client(stream).await });
+            }
+        });
+        let client = DaemonClient::new_with_socket(socket.clone());
+
+        // Subscribe to the real daemon panel stream BEFORE spawning any PTY or triggering transitions.
+        let mut panel_events = client.subscribe_remote_events().await.unwrap();
+
+        let driver_script = root.path().join("driver.sh");
+        let omo_script = root.path().join("omo");
+        {
+            let driver_path = driver_script.clone();
+            let omo_path = omo_script.clone();
+            crate::ipc::run_blocking(move || {
+                let script = format!(
+                    concat!(
+                        "printf '\\033]2;⠋ Claude Code\\007\\033[2J\\033[HWorking on task...\\r\\n'\n",
+                        "read step1_done\n",
+                        "printf '\\033]2;Claude Code\\007\\033[2J\\033[H'\n",
+                        "cat <<'__FERRYX_APPROVAL__'\n{approval}\n__FERRYX_APPROVAL__\n",
+                        "read answer\n",
+                        "printf '\\033]2;✳ Claude Code\\007\\033[2J\\033[H'\n",
+                        "cat <<'__FERRYX_TURN__'\n{turn}\n__FERRYX_TURN__\n",
+                        "read step4_done\n",
+                    ),
+                    approval = APPROVAL_SCREEN.trim_end(),
+                    turn = IDLE_TURN_SCREEN.trim_end(),
+                );
+                std::fs::write(&driver_path, script).unwrap();
+                std::fs::write(
+                    &omo_path,
+                    "printf 'AGENT_PID=%s;PIDEND' $$\nread answer\n",
+                )
+                .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+
+        // 1. Spawn a real PTY session in the temp worktree -> emit OSC title + working output.
+        let spawn_resp = client
+            .send_request(DaemonRequest::Spawn {
+                client_request_id: format!("spawn-{}", uuid::Uuid::new_v4()),
+                workspace_id: workspace_id.clone(),
+                worktree: None,
+                cwd: None,
+                cols: 100,
+                rows: 30,
+                shell: Some("/bin/sh".to_string()),
+                startup: None,
+                local_split: None,
+                session_id: None,
+            })
+            .await
+            .unwrap();
+        let id = match spawn_resp {
+            DaemonResponse::SpawnOk { session_id, .. } => session_id,
+            other => panic!("expected SpawnOk, got {other:?}"),
+        };
+        let host_id = crate::remote::reference_chat::files::reference_host_id();
+        let wanted_ref = SessionRef::new(&host_id, &id).to_string();
+
+        let (_history, mut pty_output) = server
+            .terminal_service
+            .output_hub()
+            .observe_for_test(&id)
+            .unwrap();
+        server
+            .terminal_service
+            .write_input(&id, b"stty -echo; PS1='SHELL_''READY>'\n")
+            .unwrap();
+        output_until(&mut pty_output, "SHELL_READY>").await;
+
+        async fn next_panel_frame(
+            rx: &mut tokio::sync::mpsc::Receiver<DaemonRemoteEvent>,
+            target_ref: &str,
+        ) -> serde_json::Value {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let event = rx
+                        .recv()
+                        .await
+                        .expect("panel event stream closed unexpectedly");
+                    if event.event == SUPERVISOR_PANEL_EVENT
+                        && event.payload["sessionRef"] == target_ref
+                    {
+                        return event.payload;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for supervisor_panel_event")
+        }
+
+        let now_before_work = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        server
+            .terminal_service
+            .write_input(
+                &id,
+                format!("/bin/sh '{}'\n", driver_script.display()).as_bytes(),
+            )
+            .unwrap();
+
+        let working_payload = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let payload = next_panel_frame(&mut panel_events, &wanted_ref).await;
+                if payload["type"] == "panel.session"
+                    && payload["session"]["state"] == "working"
+                    && payload["session"]["attention"]["group"] == "working"
+                {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for working panel.session");
+        let working_fleet: FleetSession =
+            serde_json::from_value(working_payload["session"].clone()).unwrap();
+        assert_eq!(
+            working_fleet.attention.as_ref().map(|a| a.group),
+            Some(AttentionGroup::Working)
+        );
+        let lease1 = working_fleet
+            .lease_expires_at_ms
+            .expect("working session must carry leaseExpiresAtMs");
+        assert!(
+            lease1 > now_before_work,
+            "leaseExpiresAtMs ({lease1}) should exceed now ({now_before_work})"
+        );
+
+        // 2. Hold output silent for >3s while title/process remains working: must NOT drop at 3s,
+        //    and heartbeat must renew leaseExpiresAtMs.
+        let silent_since = tokio::time::Instant::now();
+        let renewed_payload = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let payload = next_panel_frame(&mut panel_events, &wanted_ref).await;
+                assert_eq!(payload["type"], "panel.session", "unexpected frame: {payload}");
+                assert_eq!(
+                    payload["session"]["state"], "working",
+                    "working must remain active across >3s silence: {payload}"
+                );
+                assert_eq!(
+                    payload["session"]["attention"]["group"], "working",
+                    "group must remain Working across >3s silence: {payload}"
+                );
+                let lease = payload["session"]["leaseExpiresAtMs"]
+                    .as_i64()
+                    .expect("renewed leaseExpiresAtMs");
+                if lease >= lease1 + 3_500 {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for heartbeat lease renewal after >3s silence");
+        assert!(
+            silent_since.elapsed() >= Duration::from_secs(3),
+            "silence hold must span >3s, elapsed {:?}",
+            silent_since.elapsed()
+        );
+        let lease2 = renewed_payload["session"]["leaseExpiresAtMs"]
+            .as_i64()
+            .unwrap();
+        assert!(
+            lease2 > lease1,
+            "heartbeat must renew leaseExpiresAtMs ({lease2} > {lease1})"
+        );
+
+        // 3. Emit pending prompt (Blocked) -> assert panel.session emits needsYou with promptId.
+        server.terminal_service.write_input(&id, b"\n").unwrap();
+        let blocked_payload = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let payload = next_panel_frame(&mut panel_events, &wanted_ref).await;
+                if payload["type"] == "panel.session"
+                    && payload["session"]["state"] == "blocked"
+                    && payload["session"]["attention"]["group"] == "needsYou"
+                {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for blocked needsYou panel.session");
+        let blocked_fleet: FleetSession =
+            serde_json::from_value(blocked_payload["session"].clone()).unwrap();
+        assert_eq!(
+            blocked_fleet.attention.as_ref().map(|a| a.group),
+            Some(AttentionGroup::NeedsYou)
+        );
+        let pending = blocked_fleet
+            .pending_prompt
+            .as_ref()
+            .expect("blocked panel.session must include pendingPrompt");
+        let prompt_id = pending.prompt_id.clone();
+        let screen_revision = pending
+            .screen_revision
+            .clone()
+            .expect("pendingPrompt must carry screenRevision");
+        assert!(!prompt_id.is_empty());
+
+        // 4. Resolve prompt -> finish (Idle) -> assert panel.session emits unread with completedAtMs + episodeId.
+        let answer_res = handle(
+            &server.remote_state,
+            AgentControlOp::Answer {
+                session_id: id.clone(),
+                prompt_id,
+                screen_revision,
+                answer: ReferencePromptAnswer {
+                    option_index: Some(0),
+                    ..Default::default()
+                },
+                request_id: None,
+            },
+        )
+        .await
+        .expect("answering pending prompt should succeed");
+        assert_eq!(answer_res["receipt"]["stage"], "accepted", "{answer_res}");
+
+        let unread_payload = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let payload = next_panel_frame(&mut panel_events, &wanted_ref).await;
+                if payload["type"] == "panel.session"
+                    && payload["session"]["state"] == "idle"
+                    && payload["session"]["attention"]["group"] == "unread"
+                {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for unread panel.session");
+        let unread_fleet: FleetSession =
+            serde_json::from_value(unread_payload["session"].clone()).unwrap();
+        assert_eq!(
+            unread_fleet.attention.as_ref().map(|a| a.group),
+            Some(AttentionGroup::Unread)
+        );
+        assert_eq!(
+            server.remote_state.agent_events.latest(&id).map(|obs| obs.state),
+            Some(AgentControlState::Idle)
+        );
+        let completed_at_ms = unread_fleet
+            .completed_at_ms
+            .expect("unread session must have completedAtMs");
+        let episode_id = unread_fleet
+            .episode_id
+            .clone()
+            .expect("unread session must have episodeId");
+
+        // 5. AcknowledgeAgentOutcome: stale-episode rejection first, then matching episode -> seen,
+        //    plus durable survival in machine_operation_journal / restart stamp seeding.
+        let stale_ack = client
+            .send_request(DaemonRequest::AcknowledgeAgentOutcome {
+                session_id: id.clone(),
+                expected_episode: Some("done:stale-mismatch".to_string()),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(stale_ack, DaemonResponse::AcknowledgeAgentOutcomeOk));
+        assert!(
+            !server.remote_state.agent_events.read_state(&id),
+            "stale expected_episode must not mark unread episode as read"
+        );
+        assert_eq!(
+            server.remote_state.agent_events.last_seen_at_ms(&id),
+            None
+        );
+        let read_after_stale = handle(
+            &server.remote_state,
+            AgentControlOp::Read {
+                session_id: id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_after_stale["session"]["attention"]["group"], "unread",
+            "unread must not be cleared on stale episode ack: {read_after_stale}"
+        );
+
+        let matching_ack = client
+            .send_request(DaemonRequest::AcknowledgeAgentOutcome {
+                session_id: id.clone(),
+                expected_episode: Some(episode_id.clone()),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(matching_ack, DaemonResponse::AcknowledgeAgentOutcomeOk));
+
+        let seen_payload = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let payload = next_panel_frame(&mut panel_events, &wanted_ref).await;
+                if payload["type"] == "panel.session"
+                    && payload["session"]["attention"]["group"] == "seen"
+                {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for seen panel.session after matching ack");
+        let seen_fleet: FleetSession =
+            serde_json::from_value(seen_payload["session"].clone()).unwrap();
+        assert_eq!(
+            seen_fleet.attention.as_ref().map(|a| a.group),
+            Some(AttentionGroup::Seen)
+        );
+        let last_seen_at_ms = seen_fleet
+            .last_seen_at_ms
+            .expect("seen session must carry lastSeenAtMs");
+        assert!(
+            last_seen_at_ms >= completed_at_ms,
+            "lastSeenAtMs ({last_seen_at_ms}) must be >= completedAtMs ({completed_at_ms})"
+        );
+        assert_eq!(seen_fleet.completed_at_ms, Some(completed_at_ms));
+        assert_eq!(seen_fleet.episode_id.as_deref(), Some(episode_id.as_str()));
+
+        // Flush stamp writer and verify durable survival in MachineOperationJournal + restarted seed.
+        server.remote_state.finish_agent_stamp_writer();
+        let journal = MachineOperationJournal::open(data_dir.join("machine-operations.v1.json"));
+        let persisted_stamps = journal.agent_stamps().unwrap();
+        let session_stamps = persisted_stamps
+            .get(&id)
+            .expect("acknowledged session stamps must be persisted in machine_operation_journal");
+        assert_eq!(session_stamps.last_seen_at_ms, Some(last_seen_at_ms));
+        assert_eq!(session_stamps.completed_at_ms, Some(completed_at_ms));
+        assert!(
+            session_stamps
+                .read
+                .as_ref()
+                .is_some_and(|mark| mark.read && mark.episode.as_deref() == Some(episode_id.as_str())),
+            "persisted read mark must retain episode and read=true: {session_stamps:?}"
+        );
+
+        let restarted = Arc::new(DaemonServer::new_with_paths(
+            Some(config_path),
+            Some(auth_path),
+        ));
+        assert!(
+            restarted.remote_state.agent_events.read_state(&id),
+            "restarted daemon must preserve read_state from seeded stamps"
+        );
+        assert_eq!(
+            restarted.remote_state.agent_events.last_seen_at_ms(&id),
+            Some(last_seen_at_ms)
+        );
+        assert_eq!(
+            restarted.remote_state.agent_events.completed_at_ms(&id),
+            Some(completed_at_ms)
+        );
+        assert_eq!(
+            restarted.remote_state.agent_events.episode_id(&id).as_deref(),
+            Some(episode_id.as_str())
+        );
+        restarted.remote_state.finish_agent_stamp_writer();
+        drop(restarted);
+
+        // 6. Trigger mid-turn agent death / error outcome inside open PTY -> stays failed/needsYou
+        //    until pane close -> close pane -> panel.sessionRemoved + snapshot() excludes session.
+        server.terminal_service.write_input(&id, b"\n").unwrap();
+        output_until(&mut pty_output, "SHELL_READY>").await;
+
+        server
+            .terminal_service
+            .write_input(
+                &id,
+                format!("/bin/sh '{}'\n", omo_script.display()).as_bytes(),
+            )
+            .unwrap();
+        let pid_text = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut text = String::new();
+            loop {
+                match pty_output.recv().await {
+                    Ok(chunk) => text.push_str(&String::from_utf8_lossy(&chunk)),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => panic!("PTY closed before PIDEND"),
+                }
+                if text.contains("PIDEND") {
+                    return text;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for omo agent PIDEND");
+        let pid_start = pid_text.find("AGENT_PID=").unwrap() + "AGENT_PID=".len();
+        let agent_pid: i32 = pid_text[pid_start..]
+            .split(';')
+            .next()
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        server.agent_states.publish_canonical(AgentState {
+            session_id: id.clone(),
+            state: "working".into(),
+            agent: Some("omo".into()),
+            provider_session: None,
+            detail: None,
+            origin: AgentStateOrigin::Agent,
+            outcome: None,
+            kind: None,
+        });
+
+        let (listed_tx, mut listed_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        server.spawn_foreground_observer_with(Arc::new(move || {
+            let _ = listed_tx.send(());
+            crate::terminal::foreground::capture_process_snapshot()
+        }));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            listed_rx.recv().await.unwrap();
+            listed_rx.recv().await.unwrap();
+        })
+        .await
+        .expect("foreground observer must sample agent process twice");
+
+        // SAFETY: `agent_pid` is the child script spawned inside our own test PTY.
+        assert_eq!(unsafe { libc::kill(agent_pid, libc::SIGKILL) }, 0);
+
+        let failed_payload = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let payload = next_panel_frame(&mut panel_events, &wanted_ref).await;
+                if payload["type"] == "panel.session"
+                    && payload["session"]["health"]["type"] == "failed"
+                    && payload["session"]["attention"]["group"] == "needsYou"
+                    && payload["session"]["outcome"] == "error"
+                {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for failed needsYou panel.session");
+        let failed_fleet: FleetSession =
+            serde_json::from_value(failed_payload["session"].clone()).unwrap();
+        assert_eq!(
+            failed_fleet.attention.as_ref().map(|a| a.group),
+            Some(AttentionGroup::NeedsYou)
+        );
+        assert_eq!(failed_fleet.outcome.as_deref(), Some("error"));
+
+        // Verify failed state stays visible while the PTY remains open.
+        assert!(server.terminal_service.get_session(&id).is_some());
+        let read_failed = handle(
+            &server.remote_state,
+            AgentControlOp::Read {
+                session_id: id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_failed["session"]["health"]["type"], "failed");
+        assert_eq!(read_failed["session"]["attention"]["group"], "needsYou");
+        assert_eq!(read_failed["session"]["outcome"], "error");
+        assert!(
+            server
+                .remote_state
+                .agent_events
+                .snapshot()
+                .iter()
+                .any(|obs| obs.session_id == id),
+            "snapshot must still contain session before pane close"
+        );
+
+        // Close pane -> panel.sessionRemoved emitted and AgentEventBus::snapshot() excludes session.
+        let close_resp = client
+            .send_request(DaemonRequest::Close {
+                session_id: id.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(close_resp, DaemonResponse::CloseOk));
+
+        let removed_payload = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let payload = next_panel_frame(&mut panel_events, &wanted_ref).await;
+                if payload["type"] == "panel.sessionRemoved" {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for panel.sessionRemoved");
+        assert_eq!(removed_payload["sessionRef"], wanted_ref.as_str());
+        assert!(
+            !server
+                .remote_state
+                .agent_events
+                .snapshot()
+                .iter()
+                .any(|obs| obs.session_id == id),
+            "AgentEventBus::snapshot() must exclude the closed session"
+        );
+
+        accept_task.abort();
+        let _ = accept_task.await;
+        drop(pty_output);
+        crate::ipc::run_blocking(move || {
+            drop(repo);
+            drop(root);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[cfg(all(test, unix))]
