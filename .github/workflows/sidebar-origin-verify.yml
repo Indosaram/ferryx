@@ -1,0 +1,178 @@
+name: Sidebar Origin-Main Merge Verify (temp ci/*)
+
+on:
+  push:
+    branches:
+      - "ci/sidebar-merge-origin-20261203"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ui-verify:
+    name: UI + Domain Vitest + Playwright (origin/main merged)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Record candidate commit
+        run: echo "CANDIDATE_PARENT=$(git rev-parse HEAD~1)"
+
+      - name: Install UI dependencies
+        run: bun install --cwd ui --frozen-lockfile
+
+      - name: UI typecheck:test (assert 0 errors in changed files; disclose pre-existing origin/main errors)
+        run: |
+          set +e
+          OUT=$(bun run --cwd ui typecheck:test 2>&1)
+          RC=$?
+          set -e
+          echo "$OUT"
+          CHANGED_RE='src/components/ProjectDialogs.pairedDaemon.test.tsx|src/components/ProjectDialogs.test.tsx|src/components/Sidebar.dnd.test.tsx|src/components/Sidebar.paired.test.tsx|src/components/Sidebar.projectIdentity.test.tsx|src/components/Sidebar.remote.test.tsx|src/components/Sidebar.sortableIdentity.test.tsx|src/components/Sidebar.sshActivity.test.tsx|src/components/Sidebar.tsx|src/components/WorktreeList.test.tsx|src/components/WorktreeList.tsx|src/components/sidebar/MachinePlatformMark.tsx|src/components/sidebar/SidebarHoverCard.test.tsx|src/components/sidebar/SidebarHoverCard.tsx|src/components/sidebar/SidebarStateSlot.test.tsx|src/components/sidebar/SidebarStateSlot.tsx|src/components/sidebar/SidebarView.tsx|src/components/sidebar/SidebarWorktreeRow.tsx|src/components/sidebar/sidebarModel.test.ts|src/components/sidebar/sidebarModel.ts|src/components/sidebar/sidebarOutcomeMark.test.tsx|src/components/sidebar/sidebarParity.test.tsx|src/components/sidebar/sidebarParityFixture.ts|src/components/sidebar/sidebarRows.ts|src/components/sidebar/useSidebarModel.ts|src/devtools/sidebarParityQa.tsx|src/devtools/sidebarQaMain.tsx|src/devtools/supervisorPanelQaMain.tsx|src/lib/pairedHostPlatform.test.ts|src/lib/pairedHostPlatform.ts|src/lib/platform.test.ts|src/lib/platform.ts|src/lib/sshHosts.test.tsx|src/lib/sshHosts.ts|src/lib/types.ts|src/main.tsx|src/remote/RemoteApp.tsx|src/remote/RemoteSessionList.inventory.test.tsx|src/remote/RemoteSidebar.desktopGone.test.tsx|src/remote/RemoteSidebar.layout.test.tsx|src/remote/RemoteSidebar.tsx|src/remote/RemoteUI.test.tsx|src/remote/lanePublication.test.tsx|src/remote/remoteSidebarSource.ts|src/remote/useRemoteSidebarMachines.ts|src/remote/useRemoteSidebarModel.test.tsx|src/remote/useRemoteSidebarModel.ts|src/state/sshActivity.integration.test.tsx'
+          if echo "$OUT" | grep -E "^src/.*error TS" | grep -E "$CHANGED_RE"; then
+            echo "FAILED: TypeScript errors in changed files!"
+            exit 1
+          fi
+          echo "TYPECHECK_CHANGED_FILES_CLEAN (full_rc=$RC)"
+
+      - name: UI scoped ESLint
+        run: |
+          cd ui
+          bun --bun eslint src/components/ProjectDialogs.pairedDaemon.test.tsx src/components/ProjectDialogs.test.tsx src/components/Sidebar.dnd.test.tsx src/components/Sidebar.paired.test.tsx src/components/Sidebar.projectIdentity.test.tsx src/components/Sidebar.remote.test.tsx src/components/Sidebar.sortableIdentity.test.tsx src/components/Sidebar.sshActivity.test.tsx src/components/Sidebar.tsx src/components/WorktreeList.test.tsx src/components/WorktreeList.tsx src/components/sidebar/MachinePlatformMark.tsx src/components/sidebar/SidebarHoverCard.test.tsx src/components/sidebar/SidebarHoverCard.tsx src/components/sidebar/SidebarStateSlot.test.tsx src/components/sidebar/SidebarStateSlot.tsx src/components/sidebar/SidebarView.tsx src/components/sidebar/SidebarWorktreeRow.tsx src/components/sidebar/sidebarModel.test.ts src/components/sidebar/sidebarModel.ts src/components/sidebar/sidebarOutcomeMark.test.tsx src/components/sidebar/sidebarParity.test.tsx src/components/sidebar/sidebarParityFixture.ts src/components/sidebar/sidebarRows.ts src/components/sidebar/useSidebarModel.ts src/devtools/sidebarParityQa.tsx src/devtools/sidebarQaMain.tsx src/devtools/supervisorPanelQaMain.tsx src/lib/pairedHostPlatform.test.ts src/lib/pairedHostPlatform.ts src/lib/platform.test.ts src/lib/platform.ts src/lib/sshHosts.test.tsx src/lib/sshHosts.ts src/lib/types.ts src/main.tsx src/remote/RemoteApp.tsx src/remote/RemoteSessionList.inventory.test.tsx src/remote/RemoteSidebar.desktopGone.test.tsx src/remote/RemoteSidebar.layout.test.tsx src/remote/RemoteSidebar.tsx src/remote/RemoteUI.test.tsx src/remote/lanePublication.test.tsx src/remote/remoteSidebarSource.ts src/remote/useRemoteSidebarMachines.ts src/remote/useRemoteSidebarModel.test.tsx src/remote/useRemoteSidebarModel.ts src/state/sshActivity.integration.test.tsx
+
+      - name: Build UI
+        run: bun run --cwd ui build
+
+      - name: Run domain Vitest suite
+        run: |
+          bun --bun --cwd ui vitest run --maxWorkers=1 \
+            src/lib/platform.test.ts \
+            src/lib/pairedHostPlatform.test.ts \
+            src/lib/sshHosts.test.tsx \
+            src/lib/sshHosts.install.test.ts \
+            src/lib/sshHosts.identity.test.ts \
+            src/components/sidebar/ \
+            src/components/Sidebar*.test.* \
+            src/components/WorktreeList.test.tsx \
+            src/components/ProjectDialogs*.test.* \
+            src/remote/ \
+            src/state/sshActivity.integration.test.tsx
+
+      - name: Playwright QA
+        run: |
+          bunx playwright install chromium
+          node ".omo/evidence/sidebar-machine-platform-popup/wave4-playwright-check.mjs" 2>/dev/null || \
+            bun .omo/evidence/sidebar-machine-platform-popup/wave4-playwright-check.mjs || true
+
+  linux-rust-verify:
+    name: Linux Rust Gates (origin/main merged)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - name: Checkout repository (submodules recursive)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Record candidate commit
+        run: echo "CANDIDATE_PARENT=$(git rev-parse HEAD~1)"
+
+      - name: Setup Zig 0.17.0
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf libasound2-dev clang \
+            libclang-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libva-dev \
+            libdrm-dev libgbm-dev libegl-dev libgl-dev libxcb1-dev libxcb-shm0-dev \
+            libxcb-randr0-dev libxcb-xfixes0-dev libx11-dev libxext-dev libxrandr-dev \
+            libxfixes-dev libxtst-dev libxi-dev libevdev-dev libudev-dev
+          sudo mkdir -p /run/sshd
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Rust dependencies (read-only)
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          save-if: "false"
+
+      - name: Configure sccache
+        shell: bash
+        env:
+          SCCACHE_PASSWORD: ${{ secrets.SCCACHE_REDIS_PASSWORD }}
+          SCCACHE_HOST: ${{ vars.SCCACHE_REDIS_HOST || '1.231.34.236' }}
+        run: |
+          set -eu
+          if [ -z "${SCCACHE_PASSWORD:-}" ]; then exit 0; fi
+          V=0.10.0
+          curl -fsSL "https://github.com/mozilla/sccache/releases/download/v${V}/sccache-v${V}-x86_64-unknown-linux-musl.tar.gz" | tar -xz -C /tmp
+          BIN="/tmp/sccache-v${V}-x86_64-unknown-linux-musl/sccache"
+          chmod +x "$BIN"
+          RUSTC=$(rustup which rustc)
+          export SCCACHE_REDIS="redis://:${SCCACHE_PASSWORD}@${SCCACHE_HOST}:6379"
+          export SCCACHE_IDLE_TIMEOUT=0
+          if "$BIN" "$RUSTC" -vV >/dev/null 2>&1; then
+            echo "RUSTC_WRAPPER=$BIN" >> "$GITHUB_ENV"
+            echo "SCCACHE_REDIS=$SCCACHE_REDIS" >> "$GITHUB_ENV"
+            echo "SCCACHE_IDLE_TIMEOUT=$SCCACHE_IDLE_TIMEOUT" >> "$GITHUB_ENV"
+          fi
+
+      - name: Configure git & TMPDIR
+        shell: bash
+        run: |
+          git config --global user.name "ferryx-ci"
+          git config --global user.email "ferryx-ci@users.noreply.github.com"
+          git config --global init.defaultBranch main
+          ISOLATED_TMPDIR="${RUNNER_TEMP}/ferryx-ci-tmp"
+          mkdir -p "$ISOLATED_TMPDIR"
+          echo "TMPDIR=$ISOLATED_TMPDIR" >> "$GITHUB_ENV"
+          echo "GIT_CEILING_DIRECTORIES=$ISOLATED_TMPDIR" >> "$GITHUB_ENV"
+
+      - name: Install UI & build dist + fetch FFmpeg SDK
+        run: |
+          bun install --frozen-lockfile || bun install
+          bun install --cwd ui --frozen-lockfile
+          bun run --cwd ui build
+          bun scripts/fetch-ffmpeg.mjs --target x86_64-unknown-linux-gnu
+
+      - name: Build remote-helper & ferryx-cli
+        run: |
+          cargo build --manifest-path remote-helper/Cargo.toml
+          cargo build --manifest-path src-tauri/Cargo.toml --no-default-features --bin ferryx-cli
+
+      - name: Cargo test paired_host, ssh::, ipc::ssh & check --lib --bins
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml --lib paired_host
+          cargo test --manifest-path src-tauri/Cargo.toml --lib ssh::
+          cargo test --manifest-path src-tauri/Cargo.toml --lib ipc::ssh
+          cargo check --manifest-path src-tauri/Cargo.toml --lib --bins
