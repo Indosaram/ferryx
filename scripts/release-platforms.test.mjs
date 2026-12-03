@@ -900,10 +900,10 @@ test("createLinuxBuildScript: executes end-to-end against isolated git bundles a
       join(repoA, "scripts", "build-ffmpeg-lgpl.sh"),
       'mkdir -p "$1" && printf "OPENH264=%s\\nFFMPEG_CC=%s\\n" "$FERRYX_FFMPEG_OPENH264" "${FERRYX_FFMPEG_CC:-}" > "$1/build-receipt.txt"\n',
     );
-    // The CLI links and ships a libpipewire built against the same glibc floor.
+    // The CLI links and ships libpipewire, libva, libva-drm and libdrm built against the same glibc floor.
     writeFileSync(
-      join(repoA, "scripts", "build-pipewire-glibc-floor.sh"),
-      'mkdir -p "$1/lib" && printf "ELF_MOCK_PIPEWIRE" > "$1/lib/libpipewire-0.3.so.0" && printf "GLIBC_FLOOR=%s\\n" "$FERRYX_PIPEWIRE_GLIBC" > "$1/build-receipt.txt"\n',
+      join(repoA, "scripts", "build-cli-runtime-glibc-floor.sh"),
+      'mkdir -p "$1/lib" && for l in libpipewire-0.3.so.0 libva.so.2 libva-drm.so.2 libdrm.so.2; do printf "ELF_MOCK_%s" "$l" > "$1/lib/$l"; done && printf "GLIBC_FLOOR=%s\\n" "$FERRYX_CLI_RUNTIME_GLIBC" > "$1/build-receipt.txt"\n',
     );
     mkdirSync(join(repoA, "ui"));
     writeFileSync(join(repoA, "ui", "package.json"), "{}");
@@ -1055,18 +1055,18 @@ fi
     assert.equal(nativeReceipt, "OPENH264=0\nFFMPEG_CC=\n");
     const cliReceipt = readFileSync(join(workspaceDir, "ffmpeg-cache", "lgpl-0123456789abcdef-noopenh264-zig-0.17.0-glibc2.28-x86_64", "build-receipt.txt"), "utf8");
     assert.equal(cliReceipt, "OPENH264=0\nFFMPEG_CC=zig cc -target x86_64-linux-gnu.2.28\n");
-    // The published CLI bundle carries the binary, FFmpeg, the glibc-floor PipeWire build and the floor receipt.
+    // The published CLI bundle carries the binary, FFmpeg, the glibc-floor runtime libraries and the floor receipt.
     const cliBundle = join(workspaceDir, "out", "ferryx-cli-linux-amd64.tar.gz");
     assert.ok(existsSync(cliBundle), "the CLI bundle tarball must be published");
     const bundleEntries = execFileSync("tar", ["-tzf", cliBundle], { encoding: "utf8" });
-    for (const entry of ["ferryx-cli", "ffmpeg/libavcodec.so.63", "ffmpeg/libpipewire-0.3.so.0", "ffmpeg-legal/build-receipt.txt", "build-receipt.txt"]) {
+    for (const entry of ["ferryx-cli", "ffmpeg/libavcodec.so.63", "ffmpeg/libpipewire-0.3.so.0", "ffmpeg/libva.so.2", "ffmpeg/libva-drm.so.2", "ffmpeg/libdrm.so.2", "ffmpeg-legal/build-receipt.txt", "build-receipt.txt"]) {
       assert.match(bundleEntries, new RegExp(`^${entry.replace(/\./g, "\\.")}$`, "m"), `the CLI bundle must contain ${entry}`);
     }
     assert.equal(
       execFileSync("tar", ["-xzOf", cliBundle, "build-receipt.txt"], { encoding: "utf8" }),
       "GLIBC_FLOOR=2.28\n",
     );
-    assert.equal(execFileSync("tar", ["-xzOf", cliBundle, "ffmpeg/libpipewire-0.3.so.0"], { encoding: "utf8" }), "ELF_MOCK_PIPEWIRE");
+    assert.equal(execFileSync("tar", ["-xzOf", cliBundle, "ffmpeg/libva.so.2"], { encoding: "utf8" }), "ELF_MOCK_libva.so.2");
     assert.match(runRes, /---BUILD_RESULT---/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });

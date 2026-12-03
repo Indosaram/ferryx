@@ -715,9 +715,10 @@ ${tauriBuild}
 # against glibc 2.28 with zig so it starts on the oldest supported servers: Ubuntu 24.04 ships
 # glibc 2.39, and a native build there died on SLES 15 / RHEL 8-9 / Debian 12 / Ubuntu 22.04
 # with "version 'GLIBC_2.39' not found". FFmpeg is built by the same compiler, in its own
-# cache prefix so the native payload above is never reused. The glibc-floor libpipewire prefix is
-# named outside the subshell because the bundle step below ships it.
-cli_pipewire_prefix="$ffmpeg_cache/pipewire-$(sha256sum "$source_dir/scripts/build-pipewire-glibc-floor.sh" | cut -c1-16)-zig-$(zig version)-glibc2.28-x86_64"
+# cache prefix so the native payload above is never reused. The glibc-floor runtime prefix
+# (libpipewire, libva, libva-drm, libdrm) is named outside the subshell because the bundle step
+# below ships it.
+cli_runtime_prefix="$ffmpeg_cache/cli-runtime-$(sha256sum "$source_dir/scripts/build-cli-runtime-glibc-floor.sh" | cut -c1-16)-zig-$(zig version)-glibc2.28-x86_64"
 (
 cli_zig_cc="zig cc -target x86_64-linux-gnu.2.28"
 cli_ffmpeg_prefix="$ffmpeg_cache/lgpl-$ffmpeg_key-noopenh264-zig-$(zig version)-glibc2.28-x86_64"
@@ -733,12 +734,12 @@ bun "$source_dir/scripts/stage-ffmpeg.mjs" --target x86_64-unknown-linux-gnu --p
 bun "$source_dir/scripts/stage-ffmpeg.mjs" --target x86_64-unknown-linux-gnu --check
 # libpipewire is linked (and shipped below) from a copy built against the same floor: the release
 # host's own libpipewire needs glibc 2.34+ symbols, which lld refuses under the 2.28 target.
-if [ ! -s "$cli_pipewire_prefix/build-receipt.txt" ]; then
-  rm -rf "$cli_pipewire_prefix" "$cli_pipewire_prefix.build"
-  FERRYX_PIPEWIRE_GLIBC=2.28 bash "$source_dir/scripts/build-pipewire-glibc-floor.sh" "$cli_pipewire_prefix" "$cli_pipewire_prefix.build"
-  rm -rf "$cli_pipewire_prefix.build"
+if [ ! -s "$cli_runtime_prefix/build-receipt.txt" ]; then
+  rm -rf "$cli_runtime_prefix" "$cli_runtime_prefix.build"
+  FERRYX_CLI_RUNTIME_GLIBC=2.28 bash "$source_dir/scripts/build-cli-runtime-glibc-floor.sh" "$cli_runtime_prefix" "$cli_runtime_prefix.build"
+  rm -rf "$cli_runtime_prefix.build"
 fi
-export RUSTFLAGS="\${RUSTFLAGS:+$RUSTFLAGS }-L native=$cli_pipewire_prefix/lib"
+export RUSTFLAGS="\${RUSTFLAGS:+$RUSTFLAGS }-L native=$cli_runtime_prefix/lib"
 export PKG_CONFIG_ALLOW_CROSS=1
 cargo zigbuild --target x86_64-unknown-linux-gnu.2.28 --manifest-path "$source_dir/src-tauri/Cargo.toml" --release --no-default-features --features remote-desktop --bin ferryx-cli
 cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ferryx-cli" "$out_dir/ferryx-cli-linux-amd64"
@@ -752,9 +753,10 @@ if [ -n "$cli_extra_needed" ]; then
   echo "ferryx-cli-linux-amd64 must link only the C runtime and remote-desktop stack; it also needs: $cli_extra_needed" >&2
   exit 1
 fi
-# Bundle FFmpeg (rpath $ORIGIN/ffmpeg) plus the glibc-floor libpipewire-0.3.so.0. Both are NEEDED
-# by the CLI: a headless server without PipeWire installed could not even start the binary
-# (ld.so fails before main), so the copy ships as before and the glibc gate below covers it.
+# Bundle FFmpeg (rpath $ORIGIN/ffmpeg) plus the glibc-floor runtime libraries. The CLI NEEDs
+# libpipewire and FFmpeg NEEDs libva/libva-drm (and through it libdrm): a headless server without
+# them, or with a libva older than FFmpeg 9 expects (Debian 10 has no vaMapBuffer2), could not
+# even start the binary (ld.so fails before main). The glibc gate below covers every copy.
 cli_bundle_dir="$workspace/cli-bundle"
 rm -rf "$cli_bundle_dir"
 mkdir -p "$cli_bundle_dir/ffmpeg"
@@ -763,15 +765,14 @@ if [ -d "$source_dir/${FFMPEG_PAYLOAD_REL}/x86_64-unknown-linux-gnu/runtime" ]; 
   cp -a "$source_dir/${FFMPEG_PAYLOAD_REL}/x86_64-unknown-linux-gnu/runtime/." "$cli_bundle_dir/ffmpeg/"
 fi
 cp -a "$source_dir/${FFMPEG_PAYLOAD_REL}/x86_64-unknown-linux-gnu/legal" "$cli_bundle_dir/ffmpeg-legal"
-pw_lib="$cli_pipewire_prefix/lib/libpipewire-0.3.so.0"
-if printf '%s\\n' "$cli_needed" | grep -qx 'libpipewire-0\\.3\\.so\\.0'; then
-  if [ ! -r "$pw_lib" ]; then
-    echo "ferryx-cli-linux-amd64 links libpipewire-0.3.so.0 but the glibc-floor build has none at $pw_lib" >&2
+for runtime_lib in libpipewire-0.3.so.0 libva.so.2 libva-drm.so.2 libdrm.so.2; do
+  if [ ! -r "$cli_runtime_prefix/lib/$runtime_lib" ]; then
+    echo "the glibc-floor runtime build has no $runtime_lib at $cli_runtime_prefix/lib" >&2
     exit 1
   fi
-  cp -L "$pw_lib" "$cli_bundle_dir/ffmpeg/libpipewire-0.3.so.0"
-  test -s "$cli_bundle_dir/ffmpeg/libpipewire-0.3.so.0"
-fi
+  cp -L "$cli_runtime_prefix/lib/$runtime_lib" "$cli_bundle_dir/ffmpeg/$runtime_lib"
+  test -s "$cli_bundle_dir/ffmpeg/$runtime_lib"
+done
 # BEGIN CLI GLIBC GATE: inspect undefined dynamic symbols, fail closed on inspection errors.
 # FERRYX_CLI_GLIBC_FLOOR lowers or raises the accepted floor (default 2.28); the CLI and FFmpeg
 # are compiled for 2.28, so a lower value is the only way to tighten this into a real check.
