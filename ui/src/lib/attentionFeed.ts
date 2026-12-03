@@ -1,8 +1,10 @@
 // The daemon's attention group per backend session, read from the same supervisor panel snapshot
 // and `panel.session` frames the panel renders. The badge and the desktop notifications count
 // from it; a session the daemon reports no attention for (an older peer) is absent here.
-import { getSupervisorPanel, onSupervisorPanelEvent } from "./tauri";
-import { subscribePairedHostReachability } from "./pairedHostReachability";
+import {
+  applySessionStatusEvent, getSessionStatusSnapshot, refreshSessionStatusStore,
+  resetSessionStatusStoreForTests, startSessionStatusStore, subscribeSessionStatusStore,
+} from "./sessionStatusStore";
 import type { AttentionGroup, FleetSession, PanelEvent } from "./supervisorPanel/contract";
 
 export type DaemonAttention = {
@@ -22,8 +24,8 @@ const byBackendSessionId = new Map<string, DaemonAttention>();
 type AttentionListener = (changes: readonly AttentionChange[], baseline: boolean) => void;
 const listeners = new Set<AttentionListener>();
 let started: Promise<void> | null = null;
-let subscribedEvents = false;
-let stopReachabilityWatch: (() => void) | null = null;
+let stopStoreWatch: (() => void) | null = null;
+let baselineOverride: boolean | undefined;
 
 /** `<hostId>:<backendSessionId>` -> backend id; a relay host id (`https://.../host/<id>`) keeps its colons. */
 export function backendSessionIdOfRef(sessionRef: string): string | null {
@@ -59,72 +61,80 @@ function entryOf(session: FleetSession): DaemonAttention | undefined {
   return { group, reason: session.reason ?? null, updatedAtMs: session.updatedAtMs };
 }
 
-/** Applies daemon sessions; an older report never replaces a newer one. Returns what changed. */
-export function applyDaemonSessions(sessions: readonly FleetSession[], baseline = false): AttentionChange[] {
-  const changes: AttentionChange[] = [];
-  for (const session of sessions) {
-    const backendSessionId = backendSessionIdOfRef(session.sessionRef);
-    if (!backendSessionId) continue;
-    const previous = byBackendSessionId.get(backendSessionId);
-    if (previous && session.updatedAtMs < previous.updatedAtMs) continue;
-    const next = entryOf(session);
-    if (next) byBackendSessionId.set(backendSessionId, next);
-    else byBackendSessionId.delete(backendSessionId);
-    if (previous?.group === next?.group && previous?.reason === next?.reason) continue;
-    changes.push({ backendSessionId, previous, next });
+/** The feed is only a projection; transport and session ordering belong to the store. */
+function syncAttention(): AttentionChange[] {
+  const snapshot = getSessionStatusSnapshot();
+  const nextById = new Map<string, DaemonAttention>();
+  for (const session of snapshot.sessions) {
+    const id = backendSessionIdOfRef(session.sessionRef);
+    const entry = entryOf(session);
+    if (id && entry) nextById.set(id, entry);
   }
-  if (changes.length > 0) {
-    for (const listener of [...listeners]) listener(changes, baseline);
+  const changes: AttentionChange[] = [];
+  for (const id of new Set([...byBackendSessionId.keys(), ...nextById.keys()])) {
+    const previous = byBackendSessionId.get(id);
+    const next = nextById.get(id);
+    if (previous?.group !== next?.group || previous?.reason !== next?.reason) {
+      changes.push({ backendSessionId: id, previous, next });
+    }
+  }
+  byBackendSessionId.clear();
+  for (const [id, entry] of nextById) byBackendSessionId.set(id, entry);
+  if (changes.length) {
+    for (const listener of [...listeners]) listener(changes, baselineOverride ?? snapshot.baseline);
   }
   return changes;
 }
 
-export function applyAttentionEvent(event: PanelEvent): AttentionChange[] {
-  return event.type === "panel.session" ? applyDaemonSessions([event.session]) : [];
+function watchStore(): void {
+  stopStoreWatch ??= subscribeSessionStatusStore(() => { syncAttention(); });
 }
 
-/** Reloads the panel snapshot so paired hosts that come online after boot populate attention. */
-export async function refreshDaemonAttentionFeed(baseline = false): Promise<void> {
+export function applyDaemonSessions(sessions: readonly FleetSession[], baseline = false): AttentionChange[] {
+  // Compatibility entry point for callers supplying daemon reports directly.
+  const before = new Map(byBackendSessionId);
+  baselineOverride = baseline;
   try {
-    const snapshot = await getSupervisorPanel();
-    if (Array.isArray(snapshot.sessions)) applyDaemonSessions(snapshot.sessions, baseline);
-  } catch (error) {
-    console.warn("daemon attention refresh failed", error);
-  }
+    watchStore();
+    for (const session of sessions) applySessionStatusEvent({ type: "panel.session", session });
+  } finally { baselineOverride = undefined; }
+  return [...new Set([...before.keys(), ...byBackendSessionId.keys()])].flatMap((backendSessionId) => {
+    const previous = before.get(backendSessionId);
+    const next = byBackendSessionId.get(backendSessionId);
+    return previous?.group === next?.group && previous?.reason === next?.reason
+      ? [] : [{ backendSessionId, previous, next }];
+  });
 }
 
-/** Loads the snapshot and follows `panel.session` frames, once per app. */
+export function applyAttentionEvent(event: PanelEvent): AttentionChange[] {
+  watchStore();
+  let changes: AttentionChange[] = [];
+  const stop = subscribeDaemonAttention((next) => { changes = [...next]; });
+  try { applySessionStatusEvent(event); } finally { stop(); }
+  return changes;
+}
+
+export async function refreshDaemonAttentionFeed(baseline = false): Promise<void> {
+  watchStore();
+  baselineOverride = baseline;
+  try { await refreshSessionStatusStore(); } finally { baselineOverride = undefined; }
+}
+
 export function startDaemonAttentionFeed(): Promise<void> {
   if (started) return started;
-  started = (async () => {
-    try {
-      // Subscribe first so a frame racing the load is not lost; the load never replaces it.
-      if (!subscribedEvents) {
-        await onSupervisorPanelEvent((event) => { applyAttentionEvent(event); });
-        subscribedEvents = true;
-      }
-      if (!stopReachabilityWatch) {
-        stopReachabilityWatch = subscribePairedHostReachability(() => {
-          void refreshDaemonAttentionFeed(false);
-        });
-      }
-      const snapshot = await getSupervisorPanel();
-      if (Array.isArray(snapshot.sessions)) applyDaemonSessions(snapshot.sessions, true);
-    } catch (error) {
-      // Allow a later retry if the daemon or paired inventory was not ready at startup.
-      started = null;
-      // A build or peer without the supervisor panel: every pane keeps its own state mapping.
-      console.warn("daemon attention feed unavailable", error);
-    }
-  })();
+  watchStore();
+  baselineOverride = true;
+  try { syncAttention(); } finally { baselineOverride = undefined; }
+  started = startSessionStatusStore();
   return started;
 }
 
 export function resetDaemonAttentionForTest(): void {
+  stopStoreWatch?.();
+  stopStoreWatch = null;
   byBackendSessionId.clear();
   listeners.clear();
   started = null;
-  subscribedEvents = false;
-  stopReachabilityWatch?.();
-  stopReachabilityWatch = null;
+  baselineOverride = undefined;
+  resetSessionStatusStoreForTests();
 }
