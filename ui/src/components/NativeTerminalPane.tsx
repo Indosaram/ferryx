@@ -1649,6 +1649,9 @@ export function NativeTerminalPane({
       inputRef.current?.focus();
     }
   }, [visible, externalInputOwned, active]);
+  /** Late callbacks read the latest rules without re-running the attach and send effects. */
+  const restoreFocusRef = useRef(restoreFocusIfLost);
+  restoreFocusRef.current = restoreFocusIfLost;
 
   const setPreedit = useCallback((preedit: string | null) => {
     if (!visible || !isTauri() || !targetSessionId) {
@@ -1786,7 +1789,7 @@ export function NativeTerminalPane({
         throw recoveryError;
       }
       if (!isCurrentOwner() || quarantinedBindingRef.current?.sessionId === currentSessionId) return false;
-      restoreFocusIfLost();
+      restoreFocusRef.current();
       return true;
     };
 
@@ -1965,7 +1968,7 @@ export function NativeTerminalPane({
     };
 
     void executeInput();
-  }, [bindingKey, paneIdentity, performAttach, remoteConnectionState, remoteGeneration, restoreFocusIfLost, targetSessionId, visible]);
+  }, [bindingKey, paneIdentity, performAttach, remoteConnectionState, remoteGeneration, targetSessionId, visible]);
 
   const sendCtrlC = useCallback(() => {
     sendInput({
@@ -3562,10 +3565,10 @@ export function NativeTerminalPane({
                 hadPriorTerminalFocus &&
                 (!currentFocus || currentFocus === document.body || currentFocus === inputRef.current);
               if (canRestoreRebindFocus && !needsAdmission && retryCount === 0 && !force) {
-                restoreFocusIfLost();
+                restoreFocusRef.current();
               }
             } else if (!needsAdmission && retryCount === 0 && !force) {
-              restoreFocusIfLost();
+              restoreFocusRef.current();
             }
           }
         } catch (error: unknown) {
@@ -3864,7 +3867,7 @@ export function NativeTerminalPane({
           reportNativeTerminalIpcFailure("cmd_native_terminal_detach", error);
         });
     };
-  }, [measureGeometry, performAttach, restoreFocusIfLost, sessionId, paneIdentity, surfaceSessionId, surfaceVisible, bindingKey]);
+  }, [measureGeometry, performAttach, sessionId, paneIdentity, surfaceSessionId, surfaceVisible, bindingKey]);
 
   const thumb = nativeScrollbarThumb(scrollbar);
   const overlayVisible = Boolean(visible && isScrollbarRevealed && thumb.visible);

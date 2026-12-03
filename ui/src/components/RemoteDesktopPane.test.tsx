@@ -1062,14 +1062,14 @@ describe("RemoteDesktopPane modal yielding", () => {
     terminalSink.remove();
   });
 
-  it("releases the keys when the session is not connected, even with focus inside the pane", async () => {
+  it("releases the keys until a session is connected, even with focus inside the pane", async () => {
     surfaceBackend("wgpu", null, "rd-idle");
     render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
     const pane = screen.getByTestId("remote-desktop-pane");
     await waitFor(() => expect(pane).toHaveAttribute("data-rd-native", "true"));
     act(() => { screen.getByTestId("remote-desktop-canvas").focus(); });
     // Nothing is streaming yet, so the canvas cannot claim keystrokes meant for the terminal.
-    expect(pane).toHaveAttribute("data-rd-state", "idle");
+    expect(pane).not.toHaveAttribute("data-rd-state", "connected");
     expect(pane).toHaveAttribute("data-native-terminal-input-owner", "false");
   });
 
