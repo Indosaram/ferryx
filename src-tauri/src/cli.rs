@@ -4296,6 +4296,191 @@ pub fn run_remote_cli(command: RemoteCliCommand) -> Result<(), String> {
     }
 }
 
+pub const SESSION_EXIT_INVALID_OR_UNAVAILABLE: i32 = 2;
+pub const SESSION_EXIT_OTHER: i32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionCliCommand {
+    List { json: bool },
+    Send { id: String, text: String, json: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCliError {
+    pub message: String,
+    pub exit_code: i32,
+}
+
+impl SessionCliError {
+    pub fn invalid_or_unavailable(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            exit_code: SESSION_EXIT_INVALID_OR_UNAVAILABLE,
+        }
+    }
+
+    pub fn other(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            exit_code: SESSION_EXIT_OTHER,
+        }
+    }
+}
+
+const SESSION_USAGE: &str = "expected `ferryx session <list|send --id <sessionId> <text>> [--json]`";
+
+pub fn parse_session_cli<I, T>(args: I) -> Result<SessionCliCommand, String>
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<str>,
+{
+    let args = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_string())
+        .collect::<Vec<_>>();
+    if args.get(1).is_none_or(|arg| arg != "session") {
+        return Err(SESSION_USAGE.into());
+    }
+    match args.get(2).map(String::as_str) {
+        Some("list") => {
+            let mut json = false;
+            for arg in args.iter().skip(3) {
+                match arg.as_str() {
+                    "--json" if !json => json = true,
+                    other => return Err(format!("unknown session list option `{other}`\n{SESSION_USAGE}")),
+                }
+            }
+            Ok(SessionCliCommand::List { json })
+        }
+        Some("send") => {
+            let mut id: Option<String> = None;
+            let mut json = false;
+            let mut text_parts: Vec<String> = Vec::new();
+            let mut index = 3;
+            let mut literal_only = false;
+            while index < args.len() {
+                let arg = &args[index];
+                if literal_only {
+                    text_parts.push(arg.clone());
+                    index += 1;
+                    continue;
+                }
+                match arg.as_str() {
+                    "--" => {
+                        literal_only = true;
+                        index += 1;
+                    }
+                    "--json" if !json => {
+                        json = true;
+                        index += 1;
+                    }
+                    "--id" if id.is_none() => {
+                        let value = args
+                            .get(index + 1)
+                            .ok_or_else(|| format!("missing value for --id\n{SESSION_USAGE}"))?;
+                        if value.trim().is_empty() {
+                            return Err(format!("empty value for --id\n{SESSION_USAGE}"));
+                        }
+                        id = Some(value.clone());
+                        index += 2;
+                    }
+                    other if other.starts_with("--id=") && id.is_none() => {
+                        let value = &other["--id=".len()..];
+                        if value.trim().is_empty() {
+                            return Err(format!("empty value for --id\n{SESSION_USAGE}"));
+                        }
+                        id = Some(value.to_string());
+                        index += 1;
+                    }
+                    "--id" => return Err(format!("duplicate --id flag\n{SESSION_USAGE}")),
+                    other if other.starts_with("--id=") => {
+                        return Err(format!("duplicate --id flag\n{SESSION_USAGE}"))
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown session send option `{other}`\n{SESSION_USAGE}"));
+                    }
+                    value => {
+                        text_parts.push(value.to_string());
+                        index += 1;
+                    }
+                }
+            }
+            let Some(id) = id else {
+                return Err(format!("missing required --id <sessionId>\n{SESSION_USAGE}"));
+            };
+            if text_parts.is_empty() {
+                return Err(format!("missing required <text> argument\n{SESSION_USAGE}"));
+            }
+            Ok(SessionCliCommand::Send {
+                id,
+                text: text_parts.join(" "),
+                json,
+            })
+        }
+        _ => Err(SESSION_USAGE.into()),
+    }
+}
+
+fn session_error_from_ipc(error: crate::ipc::IpcError) -> SessionCliError {
+    use crate::ipc::IpcErrorCode;
+    let message = format!("{}: {}", error.code, error.message);
+    match error.code {
+        IpcErrorCode::HostUnavailable
+        | IpcErrorCode::SessionNotFound
+        | IpcErrorCode::NotFound
+        | IpcErrorCode::InvalidArgument => SessionCliError::invalid_or_unavailable(message),
+        _ => SessionCliError::other(message),
+    }
+}
+
+async fn execute_session_cli(
+    client: &crate::daemon::DaemonClient,
+    command: &SessionCliCommand,
+) -> Result<String, SessionCliError> {
+    match command {
+        SessionCliCommand::List { json } => {
+            let sessions = client
+                .list_sessions()
+                .await
+                .map_err(session_error_from_ipc)?;
+            if *json {
+                serde_json::to_string(&sessions).map_err(|e| SessionCliError::other(e.to_string()))
+            } else {
+                Ok(sessions.join("\n"))
+            }
+        }
+        SessionCliCommand::Send { id, text, json } => {
+            let bytes = text.as_bytes().to_vec();
+            let byte_len = bytes.len();
+            client
+                .write_terminal(id, bytes)
+                .await
+                .map_err(session_error_from_ipc)?;
+            if *json {
+                serde_json::to_string(&serde_json::json!({
+                    "ok": true,
+                    "sessionId": id,
+                    "bytes": byte_len,
+                }))
+                .map_err(|e| SessionCliError::other(e.to_string()))
+            } else {
+                Ok(format!("sent {byte_len} bytes to {id}"))
+            }
+        }
+    }
+}
+
+pub fn run_session_cli(command: SessionCliCommand) -> Result<(), SessionCliError> {
+    let runtime = account_cli_runtime()
+        .map_err(|error| SessionCliError::other(error.message))?;
+    let client = crate::daemon::DaemonClient::existing_only(std::time::Duration::ZERO);
+    let output = runtime.block_on(execute_session_cli(&client, &command))?;
+    if !output.is_empty() {
+        println!("{output}");
+    }
+    Ok(())
+}
+
 fn format_browser_cli_response(
     command: &BrowserCliCommand,
     response: BrowserCliResponse,
@@ -10179,6 +10364,153 @@ mod tests {
         // `Some(..)` — this assertion then sees `Some("")` instead of `None` and
         // the download path would send an empty `Cookie:` header.
         assert_eq!(crate::ipc::browser::cookie_header_from_cookies(&[]), None);
+    }
+
+    #[test]
+    fn session_cli_parses_list_and_send_with_flags() {
+        assert_eq!(
+            parse_session_cli(["ferryx-cli", "session", "list"]).expect("list"),
+            SessionCliCommand::List { json: false }
+        );
+        assert_eq!(
+            parse_session_cli(["ferryx-cli", "session", "list", "--json"]).expect("list json"),
+            SessionCliCommand::List { json: true }
+        );
+        assert_eq!(
+            parse_session_cli(["ferryx-cli", "session", "send", "--id", "s1", "hello world"])
+                .expect("send"),
+            SessionCliCommand::Send {
+                id: "s1".into(),
+                text: "hello world".into(),
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_session_cli([
+                "ferryx-cli",
+                "session",
+                "send",
+                "--json",
+                "--id=s2",
+                "--",
+                "-flag-like",
+                "arg",
+            ])
+            .expect("send json"),
+            SessionCliCommand::Send {
+                id: "s2".into(),
+                text: "-flag-like arg".into(),
+                json: true,
+            }
+        );
+    }
+
+    #[test]
+    fn session_cli_rejects_invalid_arguments() {
+        for bad in [
+            vec!["ferryx-cli", "session"],
+            vec!["ferryx-cli", "session", "unknown"],
+            vec!["ferryx-cli", "session", "list", "--bogus"],
+            vec!["ferryx-cli", "session", "send", "hello"],
+            vec!["ferryx-cli", "session", "send", "--id", "s1"],
+            vec!["ferryx-cli", "session", "send", "--id", "", "hello"],
+            vec!["ferryx-cli", "session", "send", "--id", "s1", "--id", "s2", "hello"],
+            vec!["ferryx-cli", "session", "send", "--id", "s1", "--bogus", "hello"],
+        ] {
+            assert!(parse_session_cli(&bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_cli_lists_and_sends_against_running_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, server, task) = up_test_daemon(dir.path()).await;
+
+        client
+            .register_workspace("ws-session-cli", dir.path().to_string_lossy().as_ref())
+            .await
+            .expect("register workspace");
+
+        let empty_json = execute_session_cli(&client, &SessionCliCommand::List { json: true })
+            .await
+            .expect("empty list");
+        assert_eq!(empty_json, "[]");
+
+        let spawned = client
+            .spawn_terminal_with_startup(
+                "req-session-cli-1".into(),
+                "ws-session-cli".into(),
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: Some(dir.path().to_string_lossy().to_string()),
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("spawn test session");
+        let session_id = spawned.session_id.clone();
+
+        let listed_plain = execute_session_cli(&client, &SessionCliCommand::List { json: false })
+            .await
+            .expect("list plain");
+        assert!(
+            listed_plain.lines().any(|line| line == session_id),
+            "expected {session_id} in {listed_plain:?}"
+        );
+
+        let listed_json = execute_session_cli(&client, &SessionCliCommand::List { json: true })
+            .await
+            .expect("list json");
+        let ids: Vec<String> = serde_json::from_str(&listed_json).expect("json array");
+        assert!(ids.contains(&session_id));
+
+        let sent_json = execute_session_cli(
+            &client,
+            &SessionCliCommand::Send {
+                id: session_id.clone(),
+                text: "echo DRAY_SESSION_CLI_OK\n".into(),
+                json: true,
+            },
+        )
+        .await
+        .expect("send to live session");
+        let receipt: serde_json::Value = serde_json::from_str(&sent_json).expect("receipt json");
+        assert_eq!(receipt["ok"], true);
+        assert_eq!(receipt["sessionId"], session_id);
+        assert_eq!(receipt["bytes"], "echo DRAY_SESSION_CLI_OK\n".len());
+
+        let missing_err = execute_session_cli(
+            &client,
+            &SessionCliCommand::Send {
+                id: "missing-session-id".into(),
+                text: "hi".into(),
+                json: false,
+            },
+        )
+        .await
+        .expect_err("unknown session must fail");
+        assert_eq!(missing_err.exit_code, SESSION_EXIT_INVALID_OR_UNAVAILABLE);
+
+        let absent_client = crate::daemon::DaemonClient::existing_only_at(
+            dir.path().join("absent.sock"),
+            std::time::Duration::ZERO,
+        );
+        let absent_err = execute_session_cli(&absent_client, &SessionCliCommand::List { json: false })
+            .await
+            .expect_err("absent daemon must fail");
+        assert_eq!(absent_err.exit_code, SESSION_EXIT_INVALID_OR_UNAVAILABLE);
+
+        let _ = client.close_terminal(&session_id).await;
+        server
+            .handle_remote_configure(crate::remote::RemoteGatewayConfig::default())
+            .await
+            .unwrap();
+        task.abort();
     }
 }
 
