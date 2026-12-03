@@ -1,5 +1,26 @@
 export type HostPlatform = "macos" | "linux" | "windows" | "unknown";
 
+/** Normalizes an explicit host report, never the local runtime or navigator. */
+export function normalizeHostPlatform(raw: string | null | undefined): HostPlatform {
+  switch (raw?.trim().toLowerCase()) {
+    case "darwin":
+    case "macos":
+    case "mac":
+      return "macos";
+    case "linux":
+    case "freebsd":
+    case "openbsd":
+    case "netbsd":
+      return "linux";
+    case "windows":
+    case "win32":
+    case "win":
+      return "windows";
+    default:
+      return "unknown";
+  }
+}
+
 export type NavigatorPlatformSource = {
   userAgentData?: { platform?: string };
   platform?: string;
@@ -21,7 +42,6 @@ export function classifyNavigatorPlatform(nav: NavigatorPlatformSource | undefin
   if (!nav) return "unknown";
   const combined = `${nav.userAgentData?.platform ?? ""} ${nav.platform ?? ""} ${nav.userAgent ?? ""}`;
 
-  // "Darwin" contains "win", so match Windows tokens exactly instead of a bare /Win/i.
   // "Darwin" contains "win", so match Windows tokens exactly instead of a bare /Win/i.
   if (/Windows|Win32|Win64|WinNT/i.test(combined)) return "windows";
   if (/Mac|iPhone|iPad|iPod/i.test(combined)) return "macos";
