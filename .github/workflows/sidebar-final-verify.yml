@@ -1,0 +1,69 @@
+name: Sidebar Final Verify (temp ci/*)
+
+on:
+  push:
+    branches:
+      - "ci/sidebar-final-20261203"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ui-verify:
+    name: UI gates (final)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Bun
+        uses: actions/setup-bun@v1
+        with:
+          bun-version: latest
+
+      - name: Record candidate commit
+        run: echo "CANDIDATE_PARENT=$(git rev-parse HEAD~1)"
+
+      - name: Install UI dependencies
+        run: bun install --cwd ui --frozen-lockfile
+
+      - name: UI typecheck:test (changed files must be clean)
+        run: |
+          set +e
+          OUT=$(bun run --cwd ui typecheck:test 2>&1)
+          RC=$?
+          set -e
+          echo "$OUT"
+          CHANGED_RE='src/components/ProjectDialogs.pairedDaemon.test.tsx|src/components/ProjectDialogs.test.tsx|src/components/Sidebar.dnd.test.tsx|src/components/Sidebar.paired.test.tsx|src/components/Sidebar.projectIdentity.test.tsx|src/components/Sidebar.remote.test.tsx|src/components/Sidebar.sortableIdentity.test.tsx|src/components/Sidebar.sshActivity.test.tsx|src/components/Sidebar.tsx|src/components/WorktreeList.test.tsx|src/components/WorktreeList.tsx|src/components/sidebar/MachinePlatformMark.tsx|src/components/sidebar/SidebarHoverCard.test.tsx|src/components/sidebar/SidebarHoverCard.tsx|src/components/sidebar/SidebarStateSlot.test.tsx|src/components/sidebar/SidebarStateSlot.tsx|src/components/sidebar/SidebarView.tsx|src/components/sidebar/SidebarWorktreeRow.tsx|src/components/sidebar/sidebarModel.test.ts|src/components/sidebar/sidebarModel.ts|src/components/sidebar/sidebarOutcomeMark.test.tsx|src/components/sidebar/sidebarParity.test.tsx|src/components/sidebar/sidebarParityFixture.ts|src/components/sidebar/sidebarRows.ts|src/components/sidebar/useSidebarModel.ts|src/devtools/sidebarParityQa.tsx|src/devtools/sidebarQaMain.tsx|src/devtools/supervisorPanelQaMain.tsx|src/lib/pairedHostPlatform.test.ts|src/lib/pairedHostPlatform.ts|src/lib/platform.test.ts|src/lib/platform.ts|src/lib/sshHosts.test.tsx|src/lib/sshHosts.ts|src/lib/types.ts|src/main.tsx|src/remote/RemoteApp.tsx|src/remote/RemoteSessionList.inventory.test.tsx|src/remote/RemoteSidebar.desktopGone.test.tsx|src/remote/RemoteSidebar.layout.test.tsx|src/remote/RemoteSidebar.tsx|src/remote/RemoteUI.test.tsx|src/remote/lanePublication.test.tsx|src/remote/remoteSidebarSource.ts|src/remote/useRemoteSidebarMachines.ts|src/remote/useRemoteSidebarModel.test.tsx|src/remote/useRemoteSidebarModel.ts|src/state/sshActivity.integration.test.tsx'
+          if echo "$OUT" | grep -E "^src/.*error TS" | grep -E "$CHANGED_RE"; then
+            echo "FAILED: TypeScript errors in files this branch changed"
+            exit 1
+          fi
+          echo "TYPECHECK_CHANGED_FILES_CLEAN (repo-wide pre-existing rc=$RC)"
+
+      - name: UI scoped ESLint
+        run: |
+          cd ui
+          bun --bun eslint src/components/ProjectDialogs.pairedDaemon.test.tsx src/components/ProjectDialogs.test.tsx src/components/Sidebar.dnd.test.tsx src/components/Sidebar.paired.test.tsx src/components/Sidebar.projectIdentity.test.tsx src/components/Sidebar.remote.test.tsx src/components/Sidebar.sortableIdentity.test.tsx src/components/Sidebar.sshActivity.test.tsx src/components/Sidebar.tsx src/components/WorktreeList.test.tsx src/components/WorktreeList.tsx src/components/sidebar/MachinePlatformMark.tsx src/components/sidebar/SidebarHoverCard.test.tsx src/components/sidebar/SidebarHoverCard.tsx src/components/sidebar/SidebarStateSlot.test.tsx src/components/sidebar/SidebarStateSlot.tsx src/components/sidebar/SidebarView.tsx src/components/sidebar/SidebarWorktreeRow.tsx src/components/sidebar/sidebarModel.test.ts src/components/sidebar/sidebarModel.ts src/components/sidebar/sidebarOutcomeMark.test.tsx src/components/sidebar/sidebarParity.test.tsx src/components/sidebar/sidebarParityFixture.ts src/components/sidebar/sidebarRows.ts src/components/sidebar/useSidebarModel.ts src/devtools/sidebarParityQa.tsx src/devtools/sidebarQaMain.tsx src/devtools/supervisorPanelQaMain.tsx src/lib/pairedHostPlatform.test.ts src/lib/pairedHostPlatform.ts src/lib/platform.test.ts src/lib/platform.ts src/lib/sshHosts.test.tsx src/lib/sshHosts.ts src/lib/types.ts src/main.tsx src/remote/RemoteApp.tsx src/remote/RemoteSessionList.inventory.test.tsx src/remote/RemoteSidebar.desktopGone.test.tsx src/remote/RemoteSidebar.layout.test.tsx src/remote/RemoteSidebar.tsx src/remote/RemoteUI.test.tsx src/remote/lanePublication.test.tsx src/remote/remoteSidebarSource.ts src/remote/useRemoteSidebarMachines.ts src/remote/useRemoteSidebarModel.test.tsx src/remote/useRemoteSidebarModel.ts src/state/sshActivity.integration.test.tsx
+
+      - name: Build UI
+        run: bun run --cwd ui build
+
+      - name: Run domain Vitest suite
+        run: |
+          bun --bun --cwd ui vitest run --maxWorkers=1 \
+            src/lib/platform.test.ts \
+            src/lib/pairedHostPlatform.test.ts \
+            src/lib/sshHosts.test.tsx \
+            src/lib/sshHosts.install.test.ts \
+            src/lib/sshHosts.identity.test.ts \
+            src/components/sidebar/ \
+            src/components/Sidebar*.test.* \
+            src/components/WorktreeList.test.tsx \
+            src/components/ProjectDialogs*.test.* \
+            src/remote/ \
+            src/state/sshActivity.integration.test.tsx
