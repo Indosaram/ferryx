@@ -233,7 +233,7 @@ mod tailscale_sync_tests {
                 "hostname" => edited.hostname = "other-box".into(),
                 "username" => edited.username = Some("other-user".into()),
                 "port" => edited.port = Some(2223),
-                "jump_host" => edited.jump_host = Some("bastion".into()),
+                "jump_host" => edited.jump_host = Some("other-bastion".into()),
                 _ => unreachable!(),
             }
             let hosts = update_host_in_store(&path, edited).unwrap();
