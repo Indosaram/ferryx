@@ -695,10 +695,12 @@ async function assertAllBadgesAndInbox(expected: number, options?: { checkPopove
 
 async function setWindowFocused(focused: boolean): Promise<void> {
   native.windowFocused = focused;
+  vi.spyOn(document, "hasFocus").mockReturnValue(focused);
   await act(async () => {
-    for (const handler of native.windowFocusHandlers) {
+    for (const handler of [...native.windowFocusHandlers]) {
       handler({ payload: focused });
     }
+    window.dispatchEvent(new Event(focused ? "focus" : "blur"));
     await Promise.resolve();
   });
   await flushMicrotasks(4);
@@ -1187,6 +1189,7 @@ describe("App unified attention E2E", () => {
         { workspaceId: "ws-unopened", repoRoot: "/repo/unopened", gitRoot: "/repo/unopened" },
       ]),
     );
+    localStorage.setItem(SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, JSON.stringify(["ws-unopened"]));
     worktreesByWorkspace["ws-unopened"] = [
       {
         path: "/repo/unopened/wt-feature",
@@ -1200,8 +1203,8 @@ describe("App unified attention E2E", () => {
     ];
 
     await mountApp();
-    await flushUntil(() => expect(screen.getByRole("button", { name: "Expand unopened" })).toBeInTheDocument());
-    fireEvent.click(screen.getByRole("button", { name: "Expand unopened" }));
+    await flushUntil(() => expect(screen.getByRole("button", { name: "Expand ws-unopened" })).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Expand ws-unopened" }));
     await flushUntil(() => expect(document.querySelector('[data-shortcut-worktree-path="/repo/unopened/wt-feature"]')).not.toBeNull());
 
     const unopenedWorking = makeFleetSession({
