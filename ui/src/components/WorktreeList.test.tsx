@@ -696,7 +696,7 @@ describe("WorktreeList actions", () => {
     expect(screen.getByText("main")).toBeInTheDocument();
     const badge = screen.getByTestId("remote-machine-badge");
     expect(badge).toHaveTextContent("Build machine");
-    expect(badge).toHaveClass("truncate");
+    expect(badge.querySelector("span")).toHaveClass("truncate");
     expect(screen.queryByText("SSH")).not.toBeInTheDocument();
   });
 
@@ -740,7 +740,10 @@ describe("WorktreeList actions", () => {
     toastMocks.info.mockClear();
     const selectBtn = row.querySelector("button[data-shortcut-worktree-path]")!;
     expect(selectBtn).toHaveAttribute("aria-disabled", "true");
-    expect(selectBtn.getAttribute("title")).toContain("Offline (stale)");
+    fireEvent.keyDown(document, { key: "Tab" });
+    fireEvent.focus(selectBtn);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Offline (stale)");
+    expect(selectBtn).not.toHaveAttribute("title");
     fireEvent.click(selectBtn);
     expect(onSelect).not.toHaveBeenCalled();
     expect(toastMocks.info).toHaveBeenCalledTimes(1);

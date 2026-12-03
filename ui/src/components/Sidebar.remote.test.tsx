@@ -192,7 +192,7 @@ it("groups matching remote project under existing local project as a remote work
   expect(screen.getByText("main")).toBeInTheDocument();
   expect(screen.getByText("Build machine")).toBeInTheDocument();
   // Rows carry no path line: prove grouping by the remote checkout's row living in the local project's list.
-  const remoteRow = within(screen.getByRole("list", { name: "my-app worktrees" })).getByTitle(/Remote SSH root: \/srv\/my-app/);
+  const remoteRow = within(screen.getByRole("list", { name: "my-app worktrees" })).getByRole("button", { name: /Build machine/ });
   expect(remoteRow).toHaveAttribute("data-shortcut-workspace-id", remoteProject.workspaceId);
   expect(remoteRow).toHaveAttribute("data-shortcut-worktree-path", remoteProject.repoRoot);
 
@@ -238,7 +238,7 @@ it("groups remote project under local project when git remote matches even if fo
 
   expect(screen.getByText("Build machine")).toBeInTheDocument();
   // Rows carry no path line: prove grouping by the remote checkout's row living in the local project's list.
-  const remoteRow = within(screen.getByRole("list", { name: "frontend-local worktrees" })).getByTitle(/Remote SSH root: \/var\/www\/frontend-prod/);
+  const remoteRow = within(screen.getByRole("list", { name: "frontend-local worktrees" })).getByRole("button", { name: /Build machine/ });
   expect(remoteRow).toHaveAttribute("data-shortcut-workspace-id", remoteProject.workspaceId);
   expect(remoteRow).toHaveAttribute("data-shortcut-worktree-path", remoteProject.repoRoot);
 });

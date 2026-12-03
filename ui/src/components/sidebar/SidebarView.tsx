@@ -7,6 +7,7 @@ import { SectionHeader } from "../ui/SectionHeader";
 import { SIDEBAR_EMPTY_TEXT } from "./sidebarLabels";
 import { filterSidebarModel, type SidebarLive, type SidebarModel, type SidebarProjectNode, type SidebarRowLive, type SidebarWorktreeNode } from "./sidebarModel";
 import { SidebarFilter } from "./SidebarFilter";
+import { SidebarHoverCardProvider } from "./SidebarHoverCard";
 import { SidebarFooter } from "./SidebarFooter";
 import { SidebarProjectHeader, type SidebarProjectHeaderProps } from "./SidebarProjectHeader";
 import { SidebarViewTabs, type SidebarViewId } from "./SidebarViewTabs";
@@ -45,6 +46,7 @@ export type SidebarReorder = {
 };
 
 export type SidebarViewProps = {
+  readonly hoverCardDisabled?: boolean;
   readonly model: SidebarModel;
   readonly live: SidebarLive;
   /** The workspace whose project header reads as current. */
@@ -89,6 +91,7 @@ export function SidebarView({
   projectChrome,
   renderRow,
   reorder,
+  hoverCardDisabled = false,
 }: SidebarViewProps) {
   const touch = density === "touch";
   const activeView: SidebarViewId = view === "supervisor" && !supervisor ? "worktrees" : view;
@@ -151,7 +154,7 @@ export function SidebarView({
   });
 
   return (
-    <>
+    <SidebarHoverCardProvider disabled={hoverCardDisabled}>
       {showTitlebar ? (
         <div {...titlebarProps} className="flex h-titlebar shrink-0 items-center px-2 gap-0.5">
           {titlebarLeading}
@@ -233,6 +236,6 @@ export function SidebarView({
         onOpenSettings={actions.openSettings}
         settingsShortcut={shortcuts.settings}
       />
-    </>
+    </SidebarHoverCardProvider>
   );
 }

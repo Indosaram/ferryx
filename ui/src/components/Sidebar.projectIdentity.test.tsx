@@ -54,7 +54,8 @@ describe("Sidebar Git project identity", () => {
       worktrees={[row(main, "main")]} agents={[]} activePath={main.repoRoot}
       onSelectWorktree={onSelectWorktree} onCreateWorktree={() => undefined}
     />);
-    const target = screen.getByTitle(`Remote SSH root: ${remote.repoRoot} (linux)`);
+    const target = document.querySelector<HTMLButtonElement>(`button[data-shortcut-workspace-id="${remote.workspaceId}"]`)!;
+    expect(target).toHaveAttribute("data-shortcut-worktree-path", remote.repoRoot);
     fireEvent.click(target);
     expect(onSelectWorktree).toHaveBeenCalledWith(expect.objectContaining({
       path: remote.repoRoot, workspaceId: remote.workspaceId,
