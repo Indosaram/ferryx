@@ -441,6 +441,8 @@ struct LastMark {
 /// Retained agent-control observations. Publishing also forwards a slim machine event when the
 /// machine stream is attached.
 pub struct AgentEventBus {
+    /// Ephemeral, verified observer liveness; never restored from durable state.
+    leases: Mutex<HashMap<String, i64>>,
     log: Mutex<Log>,
     stamp_sink: Mutex<Option<StampSink>>,
     /// The durable journal's receiver of logged observations. Installed by the same writer that
@@ -564,7 +566,7 @@ impl AgentEventBus {
         Self::with_clock(capacity, Box::new(system_now_ms))
     }
 
-    fn with_clock(capacity: usize, now_ms: Box<dyn Fn() -> i64 + Send + Sync>) -> Self {
+    pub(crate) fn with_clock(capacity: usize, now_ms: Box<dyn Fn() -> i64 + Send + Sync>) -> Self {
         let capacity = capacity.max(1);
         let (tx, _) = broadcast::channel(capacity);
         let (history_tx, _) = broadcast::channel(64);
@@ -587,6 +589,7 @@ impl AgentEventBus {
             inputs: Mutex::new(InputLedger::default()),
             instance: OnceLock::new(),
             now_ms,
+            leases: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1220,22 +1223,42 @@ pub async fn wait_for(
     }
 }
 
+impl AgentEventBus {
+    pub fn set_verified_lease(&self, session_id: &str, lease_expires_at_ms: Option<i64>) {
+        let mut leases = self.leases.lock();
+        if let Some(expires) = lease_expires_at_ms {
+            leases.insert(session_id.to_string(), expires);
+        } else {
+            leases.remove(session_id);
+        }
+    }
+
+    pub fn verified_lease(&self, session_id: &str) -> Option<i64> {
+        self.leases.lock().get(session_id).copied()
+    }
+
+    pub(crate) fn lease_deadline(&self, stale_ms: i64) -> i64 {
+        (self.now_ms)().saturating_add(stale_ms)
+    }
+}
+
 /// Screen + provider reading the observer publishes.
 ///
 /// A self-reported provider state is left alone. A prompt on the screen is blocked. For every
-/// other screen-only reading, `quiet_elapsed` (the quiet timer, not a poll) moves Working and
-/// Unknown to Idle.
+/// unmatched screen-only reading, `quiet_elapsed` (the quiet timer, not a poll) moves Unknown
+/// to Idle. A current Working rule is positive evidence even without new output.
 pub fn classify_screen(
     provider: Option<&ProviderReport>,
     cols: u16,
     rows: u16,
     text: &str,
+    title: &str,
     quiet_elapsed: bool,
 ) -> ObservationDraft {
     let detection = crate::agent_detect::default_engine().detect(
         &crate::agent_detect::ScreenInput {
             rows: text.lines().map(str::to_string).collect(),
-            title: String::new(),
+            title: title.to_string(),
         },
         None,
     );
@@ -1258,6 +1281,9 @@ pub fn classify_screen(
     if quiet_elapsed
         && status.source != AgentStateSource::Provider
         && pending.is_none()
+        && !detection
+            .as_ref()
+            .is_some_and(|found| found.state == crate::agent_detect::AgentActivity::Working)
         && !matches!(
             status.state,
             AgentControlState::Blocked | AgentControlState::Idle
@@ -1508,10 +1534,10 @@ mod tests {
 
     #[test]
     fn quiet_time_makes_a_screen_only_unknown_idle_and_leaves_a_provider_alone() {
-        let quiet = classify_screen(None, 80, 24, "hello", true);
+        let quiet = classify_screen(None, 80, 24, "hello", "", true);
         assert_eq!(quiet.state, AgentControlState::Idle);
         assert_eq!(quiet.state_source, AgentStateSource::Screen);
-        let fresh = classify_screen(None, 80, 24, "hello", false);
+        let fresh = classify_screen(None, 80, 24, "hello", "", false);
         assert_eq!(fresh.state, AgentControlState::Unknown);
 
         let provider = ProviderReport {
@@ -1521,7 +1547,7 @@ mod tests {
             detail: None,
             outcome: None,
         };
-        let held = classify_screen(Some(&provider), 80, 24, "hello", true);
+        let held = classify_screen(Some(&provider), 80, 24, "hello", "", true);
         assert_eq!(held.state, AgentControlState::Working);
         assert_eq!(held.state_source, AgentStateSource::Provider);
         assert_eq!(held.tier, AgentTier::Native);
@@ -1531,7 +1557,7 @@ mod tests {
     fn a_prompt_on_the_screen_stays_blocked_through_the_quiet_timer() {
         let screen =
             include_str!("../remote/reference_chat/fixtures/claude/prompt/approval-command.screen");
-        let reading = classify_screen(None, 100, 30, screen, true);
+        let reading = classify_screen(None, 100, 30, screen, "", true);
         assert_eq!(reading.state, AgentControlState::Blocked);
         assert!(reading.prompt_id.is_some(), "the approval card has an id");
         assert_eq!(reading.kind.as_deref(), Some("approval"));

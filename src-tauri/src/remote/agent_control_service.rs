@@ -212,7 +212,7 @@ async fn observe_entry(
     let detection = screen.as_ref().and_then(|snapshot| {
         let input = crate::agent_detect::ScreenInput {
             rows: snapshot.text.lines().map(str::to_string).collect(),
-            title: String::new(),
+            title: snapshot.title.clone(),
         };
         crate::agent_detect::default_engine().detect(&input, None)
     });

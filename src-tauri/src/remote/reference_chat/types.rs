@@ -815,6 +815,9 @@ pub enum ReferenceSessionStartup {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReferenceScreenSnapshot {
+    /// Latest OSC window/icon title, parsed by the pane's VT mirror.
+    #[serde(default)]
+    pub title: String,
     /// Changes whenever the visible screen changes; an answer names the revision it saw.
     pub revision: String,
     pub text: String,
@@ -1365,6 +1368,7 @@ mod tests {
     #[test]
     fn screen_snapshot_is_answerable_only_when_complete() {
         let good = ReferenceScreenSnapshot {
+            title: String::new(),
             revision: "r1".into(),
             text: "Do you want to proceed?".into(),
             truncated: false,

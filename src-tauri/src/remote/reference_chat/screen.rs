@@ -118,6 +118,7 @@ pub fn snapshot_reference_screen(
     let (text, truncated) = bound_reference_screen_text_within(&text, max_lines, max_chars);
 
     Ok(ReferenceScreenSnapshot {
+        title: mirror.title().map_err(|err| err.to_string())?,
         revision,
         text,
         truncated,
@@ -235,6 +236,15 @@ mod tests {
     use crate::remote::protocol::{
         RemoteGridCursor, RemoteGridCursorVisualStyle, RemoteGridLine, RemoteGridRun,
     };
+
+    #[test]
+    fn snapshot_retains_the_osc_title_from_segmented_history() {
+        let mut mirror = RemoteTerminalMirror::new(80, 24).unwrap();
+        let segments = vec![b"\x1b]2;".to_vec(), "⠋ Claude Code\x07".as_bytes().to_vec()];
+        let snapshot = snapshot_reference_screen(&mut mirror, Some(&segments)).unwrap();
+        assert_eq!(snapshot.title, "⠋ Claude Code");
+        assert!(snapshot.text.is_empty());
+    }
 
     fn cursor() -> RemoteGridCursor {
         RemoteGridCursor {
