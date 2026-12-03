@@ -514,8 +514,14 @@ export function createDesktopLocalProjectSync() {
 const sendDesktopLocalProjects = createDesktopLocalProjectSync();
 
 /** Backend id of a frontend session held in this window's store (mounted or parked workspace). */
-function findBackendSessionId(mounted: WorkspaceState, sessionId: string, workspaceId?: string): string | null {
-  const candidates = workspaceId && workspaceId !== mounted.workspaceId
+function findBackendSessionId(
+  mounted: WorkspaceState,
+  sessionId: string,
+  workspaceId?: string,
+  mountedWorkspaceId?: string,
+): string | null {
+  const activeWorkspaceId = mounted.workspaceId ?? mountedWorkspaceId;
+  const candidates = workspaceId && workspaceId !== activeWorkspaceId
     ? [getWorkspaceSnapshot(workspaceId), mounted]
     : [mounted, ...listWorkspaceSnapshots().map(([, snapshot]) => snapshot)];
   for (const candidate of candidates) {
@@ -1371,7 +1377,12 @@ function WorkspaceApp({
 
   useEffect(() => subscribeActivityNotification((event) => {
     // Activity edges come from this window's own store, so this window owns the session.
-    const backendSessionId = findBackendSessionId(stateRef.current, event.sessionId, event.workspaceId);
+    const backendSessionId = findBackendSessionId(
+      stateRef.current,
+      event.sessionId,
+      event.workspaceId,
+      activeProjectRef.current.workspaceId,
+    );
     coordinatorRef.current!.handleAgentStateChange({
       ...event,
       nextState: event.state,
@@ -1389,8 +1400,9 @@ function WorkspaceApp({
     workspaceId: string; sessionId: string; backendSessionId?: string | null;
     sessionRef?: string; episodeId?: string | null; promptId?: string | null;
   }) => {
+    const activeWorkspaceId = stateRef.current.workspaceId ?? activeProjectRef.current.workspaceId;
     const snapshot = workspaceId
-      ? (stateRef.current.workspaceId === workspaceId ? stateRef.current : getWorkspaceSnapshot(workspaceId))
+      ? (activeWorkspaceId === workspaceId ? stateRef.current : getWorkspaceSnapshot(workspaceId))
       : undefined;
     // Store seen events also enter here. Do not re-dispatch those acknowledgments.
     const activity = sessionId ? snapshot?.activityBySessionId?.[sessionId] : undefined;
@@ -1417,7 +1429,12 @@ function WorkspaceApp({
   }, []);
 
   const acknowledgeAttentionForSession = useCallback((workspaceId: string, sessionId: string) => {
-    const backendSessionId = findBackendSessionId(stateRef.current, sessionId, workspaceId);
+    const backendSessionId = findBackendSessionId(
+      stateRef.current,
+      sessionId,
+      workspaceId,
+      activeProjectRef.current.workspaceId,
+    );
     const project = projectsRef.current.find((candidate) => candidate.workspaceId === workspaceId);
     const status = findSessionStatusByBackendId(backendSessionId, project);
     acknowledgeSessionAttention({ workspaceId, sessionId, backendSessionId,
