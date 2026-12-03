@@ -15,7 +15,7 @@ The Maho browser source is owned by the Ferryx owner. The owner granted reuse of
 | Grant | "maho 코드: 내가 maho 소유자, 그대로 써" |
 | Translation | "Maho code: I am the owner of Maho, use it as is" |
 | Date | 2026-11-01 |
-| Source tree | `maho/crates/maho-core`, `maho/crates/maho-types`, `maho/crates/maho-import`, `maho/crates/maho-browser-mcp`, `maho/crates/maho-cli`, `maho-chromium` |
+| Source tree | `maho/crates/maho-core`, `maho/crates/maho-types`, `maho/crates/maho-import`, `maho/crates/maho-browser-mcp`, `maho/crates/maho-cli`, `maho/mail-core`, `maho-chromium` |
 | Source repo and commit | `Project-Maho/maho-browser@c2830251` |
 | Recorded in | `maho-source-manifest.json` `ownerGrant`; `rights.compatible` is true because of it |
 
@@ -47,6 +47,8 @@ copied). Files ported later under the grant use `owner-granted-copy`.
 | `maho-core` `vault_manager/origin.rs` | `vault/origin.rs` | Exact-origin policy only |
 | `maho-core` `vault_manager/record.rs`, `maho_core/vault_items.rs` | `vault/store.rs` | Reduced to logins |
 | `maho-core` `bookmark_manager.rs` | `src-tauri/src/browser/library/bookmarks.rs` | Adapted |
+| `maho/mail-core/vendor/maho-core` (mail domain library) | `crates/ferryx-mail-core` | Store, migrations, IMAP/SMTP clients and services. The legacy stub C ABI (`ffi.rs`) and its `credential_store.rs` are `not-imported` |
+| `maho/mail-core` (mail backend) | `crates/ferryx-mail` | Sync, backfill, OAuth, compose, organize, calendar, crypto and AI. Pinned to rusqlite 0.32 so it links the same SQLite as `src-tauri`; tests release the single shared connection before calling the backend. cbindgen output is `not-imported` |
 | `maho-import` (whole crate) | `crates/ferryx-browser-import` | One row per file: 46 verbatim, 33 adapted. Two example probes and `tests/safari_fda_paths.rs` are `not-imported`. `src/sqlite_snapshot.rs` is Ferryx-only |
 
 The agent rows that pointed at `browser/agent/mcp.rs`, `pipe.rs` and `ownership.rs` were
@@ -65,7 +67,7 @@ corrected when those files did not exist yet. The MCP client/server and pipe sou
 
 ## Not imported
 
-Passkeys, the vault's passphrase KDF and sync, mail, Maho's own agent/LLM runtime, memory
+Passkeys, the vault's passphrase KDF and sync, Maho's own agent/LLM runtime, memory
 CLI, CSS boosts, notes, reading list, site scripts, Chromium patches and mobile shells.
 
 ## Behavior baseline (before integration)

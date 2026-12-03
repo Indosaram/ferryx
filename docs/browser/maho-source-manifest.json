@@ -891,6 +891,943 @@
       "destination": null,
       "reuseMode": "not-imported",
       "note": "Not copied: Maho-specific example probes and macOS Full Disk Access path tests."
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/Cargo.lock",
+      "blob": "8031d11b842321ce5b99432b6eb13fa3f080cc99",
+      "destination": null,
+      "reuseMode": "not-imported"
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/build.rs",
+      "blob": "d8166a0874154c43ae55bbb7b664d34b26f63e8a",
+      "destination": null,
+      "reuseMode": "not-imported"
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/cbindgen.toml",
+      "blob": "cce9f21ff24579797d495d339fa28a730a026086",
+      "destination": null,
+      "reuseMode": "not-imported"
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/generated/maho_mail_ffi.h",
+      "blob": "77d39fcc8b650dea7b411c7774e54a8ba1ef0aa0",
+      "destination": null,
+      "reuseMode": "not-imported"
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/benches/stress.rs",
+      "blob": "c9090cae1348f743fb33f46682a1e9845c80c191",
+      "destination": null,
+      "reuseMode": "not-imported"
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/credential_store.rs",
+      "blob": "b26368887ac9f4b3f7bd789e70b5aaee6373e080",
+      "destination": null,
+      "reuseMode": "not-imported"
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/ffi.rs",
+      "blob": "25df79cca61a68f3be2c7af461add2f5cee81df4",
+      "destination": null,
+      "reuseMode": "not-imported"
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/Cargo.toml",
+      "blob": "6f1c754acf0728797c0f46c0c99525af95f2c0b1",
+      "destination": "crates/ferryx-mail-core/Cargo.toml",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/db/calendar_date_migration.rs",
+      "blob": "44d1b1737e2609957f9264a1c6009f91d48b354f",
+      "destination": "crates/ferryx-mail-core/src/db/calendar_date_migration.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/db/migrations.rs",
+      "blob": "32bc8c9afd6ef14c921e6d240a3ed96e96be7f4d",
+      "destination": "crates/ferryx-mail-core/src/db/migrations.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/db/mod.rs",
+      "blob": "3595ddb32cc7fa05724f4710f5044a7ae2ac5b1e",
+      "destination": "crates/ferryx-mail-core/src/db/mod.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/db/queue_identity_review_tests.rs",
+      "blob": "ef4df8ae474683ae281d4eacc44dba275fd62047",
+      "destination": "crates/ferryx-mail-core/src/db/queue_identity_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/db_path.rs",
+      "blob": "ad906e101776abdbbf04532ca5bf1a573d726f81",
+      "destination": "crates/ferryx-mail-core/src/db_path.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/error.rs",
+      "blob": "1eb37c3b82148b415fce2e31e5a9e97a494d79b3",
+      "destination": "crates/ferryx-mail-core/src/error.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/folder_normalize.rs",
+      "blob": "77b0beca33f3023ce6e0f43d24684a734d5028e1",
+      "destination": "crates/ferryx-mail-core/src/folder_normalize.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/imap_client.rs",
+      "blob": "85d2bb96ce9094c4d2e688c53333339c92aa2b5b",
+      "destination": "crates/ferryx-mail-core/src/imap_client.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/imap_review_fixtures/localhost-key.der",
+      "blob": "5af7dcbcfbd3b2a0c1d5d79ff66de9fdbe99cf6f",
+      "destination": "crates/ferryx-mail-core/src/imap_review_fixtures/localhost-key.der",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/imap_review_fixtures/localhost.der",
+      "blob": "74e3da4fb29549978426f2ecb8846502ab062b6f",
+      "destination": "crates/ferryx-mail-core/src/imap_review_fixtures/localhost.der",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/imap_review_fixtures/tls.rs",
+      "blob": "b5c4b7e03f8013c92ff60f870278fe2566a35d18",
+      "destination": "crates/ferryx-mail-core/src/imap_review_fixtures/tls.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/imap_review_tests.rs",
+      "blob": "fd1fd6c6157cdd9597cbd14bc9df79a4af313e17",
+      "destination": "crates/ferryx-mail-core/src/imap_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/lib.rs",
+      "blob": "549c76eed01509a3abf7908484fa7526a11c5aad",
+      "destination": "crates/ferryx-mail-core/src/lib.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/models/account.rs",
+      "blob": "9cc3ea381771d3308942b6d361129609133b7c52",
+      "destination": "crates/ferryx-mail-core/src/models/account.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/models/ai.rs",
+      "blob": "b6bfdb1613752e39e87a7562266956c1da6fa98c",
+      "destination": "crates/ferryx-mail-core/src/models/ai.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/models/attachment.rs",
+      "blob": "bd5f323f2625365167dea658e61c3b34ec5d01e0",
+      "destination": "crates/ferryx-mail-core/src/models/attachment.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/models/email.rs",
+      "blob": "51b471bfa80be535c970ed5fbddc55e67f77157f",
+      "destination": "crates/ferryx-mail-core/src/models/email.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/models/folder.rs",
+      "blob": "82b44396b369c22ffd69002e79d54253b3d369b5",
+      "destination": "crates/ferryx-mail-core/src/models/folder.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/models/mod.rs",
+      "blob": "92ca36124fb01aec0a7de3b9d2df9f27527869a0",
+      "destination": "crates/ferryx-mail-core/src/models/mod.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/models/saved_search.rs",
+      "blob": "eba13725daaac86846161f7c9ddd1792cc618dd2",
+      "destination": "crates/ferryx-mail-core/src/models/saved_search.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/models/search.rs",
+      "blob": "dba48e04bf72672f7f156352926d026f07eca082",
+      "destination": "crates/ferryx-mail-core/src/models/search.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/services/account.rs",
+      "blob": "988cefc1b2a027b4244408cc67836b9da0792c19",
+      "destination": "crates/ferryx-mail-core/src/services/account.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/services/email.rs",
+      "blob": "3c3ee76835f1b14b776da5a4e6b2d0729d7084b2",
+      "destination": "crates/ferryx-mail-core/src/services/email.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/services/folder.rs",
+      "blob": "03fe73e56328167253ddf904adca6262be35194a",
+      "destination": "crates/ferryx-mail-core/src/services/folder.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/services/mod.rs",
+      "blob": "cef000cc9cfcaa635befb5e4b48df7c10c3f8fca",
+      "destination": "crates/ferryx-mail-core/src/services/mod.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/services/offline_queue.rs",
+      "blob": "e94a7a88678a7a64d179c9bcce5a4bdce1830726",
+      "destination": "crates/ferryx-mail-core/src/services/offline_queue.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/services/saved_search.rs",
+      "blob": "24f593ab26dd21bd287a10af8555b2ad880c05c6",
+      "destination": "crates/ferryx-mail-core/src/services/saved_search.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/services/seams.rs",
+      "blob": "1fce1ac4cf1fe4e0758cd075a94a9184384a093c",
+      "destination": "crates/ferryx-mail-core/src/services/seams.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/services/search.rs",
+      "blob": "6ff10631ae191e804321693abdc0a512ce1aa6e3",
+      "destination": "crates/ferryx-mail-core/src/services/search.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/smtp_client.rs",
+      "blob": "2dfe07f9e3ab9cd99a3a047152b4527fdb9b2a00",
+      "destination": "crates/ferryx-mail-core/src/smtp_client.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/transfer/artifact.rs",
+      "blob": "ad316db34ee1fcf8d14d1ba467e86f522aa36e7f",
+      "destination": "crates/ferryx-mail-core/src/transfer/artifact.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/transfer/copy.rs",
+      "blob": "e56b9bc2af65f527a6893a9044366324db168265",
+      "destination": "crates/ferryx-mail-core/src/transfer/copy.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/transfer/mod.rs",
+      "blob": "46beea107fc66fc737323a3f6a14534db06caa5b",
+      "destination": "crates/ferryx-mail-core/src/transfer/mod.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/transfer/runtime_export.rs",
+      "blob": "0ce2bfef73cd82597e8cb800685172f8066b457e",
+      "destination": "crates/ferryx-mail-core/src/transfer/runtime_export.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/transfer/tests.rs",
+      "blob": "a952f4be4c3ebbcc1e0851deb6d77a9a8d23ac80",
+      "destination": "crates/ferryx-mail-core/src/transfer/tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/tests/db_reopen_test.rs",
+      "blob": "9266671da848e1cf22dedd0179b7304ef9e000a9",
+      "destination": "crates/ferryx-mail-core/tests/db_reopen_test.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/Cargo.toml",
+      "blob": "5bd0d612eb8a1f5b6f87c6a2c5f0053e6ba2ac46",
+      "destination": "crates/ferryx-mail/Cargo.toml",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/account.rs",
+      "blob": "8c0cceba2b2ffecc499aea8877aca80ef3349e72",
+      "destination": "crates/ferryx-mail/src/account.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/account_auth_retry_review_tests.rs",
+      "blob": "048b61931439b85ab03de753d6e3120a11663f66",
+      "destination": "crates/ferryx-mail/src/account_auth_retry_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/account_review_tests.rs",
+      "blob": "22587ed09c21f967a0e2940c25770b7d77149f7f",
+      "destination": "crates/ferryx-mail/src/account_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/backfill.rs",
+      "blob": "2ab98ccb19e8ba9ddff88fc42a03a74555d9e68b",
+      "destination": "crates/ferryx-mail/src/backfill.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/backfill_commit_tests.rs",
+      "blob": "6f4349a684af89b53e5c6a22f0eeb6f4177fba95",
+      "destination": "crates/ferryx-mail/src/backfill_commit_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/backfill_lifecycle_tests.rs",
+      "blob": "b929210b72bce256d9b0517c97c656612fbc500e",
+      "destination": "crates/ferryx-mail/src/backfill_lifecycle_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/backfill_review_tests.rs",
+      "blob": "f23ddcd20bec0ccb00b324e155ab1ff3b0404439",
+      "destination": "crates/ferryx-mail/src/backfill_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/credentials.rs",
+      "blob": "765339b062916b9925df43a47f2b10e40d0f3254",
+      "destination": "crates/ferryx-mail/src/credentials.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/error.rs",
+      "blob": "81e9e216cd4596ff41e7315149553094a02ed465",
+      "destination": "crates/ferryx-mail/src/error.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi.rs",
+      "blob": "d64ba2ca615f035927e74f325cdee13acc7057e5",
+      "destination": "crates/ferryx-mail/src/ffi.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/account_wire_tests.rs",
+      "blob": "347da0052c73cec522c642fa9b2de081a9c17cb7",
+      "destination": "crates/ferryx-mail/src/ffi/account_wire_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/agent_send_delay.rs",
+      "blob": "b10e576e16d096c530539c727daef56a1c972a60",
+      "destination": "crates/ferryx-mail/src/ffi/agent_send_delay.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/agent_send_delay_tests.rs",
+      "blob": "4056aa832c19e3ec54ea8e336180ae9353ccfdd3",
+      "destination": "crates/ferryx-mail/src/ffi/agent_send_delay_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/ai_api.rs",
+      "blob": "6a93e8ed0eeded5d43674f6ed4a7f95e58fa8ed1",
+      "destination": "crates/ferryx-mail/src/ffi/ai_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/calendar_api.rs",
+      "blob": "4493d746fa5a83b06a49f4abbc03fcff036f6188",
+      "destination": "crates/ferryx-mail/src/ffi/calendar_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/calendar_date_wire_tests.rs",
+      "blob": "d7c038248327b5fd501d4b7bf818f845bf8de62f",
+      "destination": "crates/ferryx-mail/src/ffi/calendar_date_wire_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/calendar_replay.rs",
+      "blob": "fb8feb493ed6b734c651f002529354eecdf9ab4a",
+      "destination": "crates/ferryx-mail/src/ffi/calendar_replay.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/calendar_replay_tests.rs",
+      "blob": "d810b20e5f5fa4296e509b679804e081fd568d7c",
+      "destination": "crates/ferryx-mail/src/ffi/calendar_replay_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/calendar_reply_boundary_tests.rs",
+      "blob": "5c76b3d88e213a864a975af7526c88b1e359a27c",
+      "destination": "crates/ferryx-mail/src/ffi/calendar_reply_boundary_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/calendar_review_tests.rs",
+      "blob": "870b21a7116f7ebb73060fdf6f3401661480f407",
+      "destination": "crates/ferryx-mail/src/ffi/calendar_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/calendar_upgrade_tests.rs",
+      "blob": "4c43247f41c4e8f0e1b5450e3ed794cfceef9eae",
+      "destination": "crates/ferryx-mail/src/ffi/calendar_upgrade_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/compose_api.rs",
+      "blob": "6c7fe39ee92d91bf98b2fd5943cfab63d6da92d1",
+      "destination": "crates/ferryx-mail/src/ffi/compose_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/compose_review_tests.rs",
+      "blob": "9a10e93174d2d658a4941cb19d34b80903bf976b",
+      "destination": "crates/ferryx-mail/src/ffi/compose_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/compose_smtp_review_tests.rs",
+      "blob": "5d6c50f0ef200a014c8ba53d5475f4eed0fe0651",
+      "destination": "crates/ferryx-mail/src/ffi/compose_smtp_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/crypto_api.rs",
+      "blob": "be466e0b8e75eb1eb5bc0b787ff350ed4fd1c4c6",
+      "destination": "crates/ferryx-mail/src/ffi/crypto_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/crypto_api/smime/mod.rs",
+      "blob": "a4cb7f22198694c5c30602b642b2e36c1bf01f89",
+      "destination": "crates/ferryx-mail/src/ffi/crypto_api/smime/mod.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/crypto_api/smime/openssl.rs",
+      "blob": "a3d6270c679ff7eaf263f76bc4447119e2f47d72",
+      "destination": "crates/ferryx-mail/src/ffi/crypto_api/smime/openssl.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/crypto_api/smime/recipient.rs",
+      "blob": "14f497c07cf828aa1e93e75be96abeb2c0e9696c",
+      "destination": "crates/ferryx-mail/src/ffi/crypto_api/smime/recipient.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/crypto_api/smime/recipient_review_tests.rs",
+      "blob": "9a55e0491ddae1229d9023fb19340aa43877d70d",
+      "destination": "crates/ferryx-mail/src/ffi/crypto_api/smime/recipient_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/crypto_api/smime/windows.rs",
+      "blob": "ccacf18f4eb21e494760405092c11ea484ac609b",
+      "destination": "crates/ferryx-mail/src/ffi/crypto_api/smime/windows.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/data_api.rs",
+      "blob": "82b1722c1ae1a1c7ade400a61df1b736c9278189",
+      "destination": "crates/ferryx-mail/src/ffi/data_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/delete_semantics_tests.rs",
+      "blob": "5bf3a8f35e4b4d696928b1fb98f846b5ce68da2d",
+      "destination": "crates/ferryx-mail/src/ffi/delete_semantics_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/io_api.rs",
+      "blob": "91e678dfc46f3428cee215a912189489b094a142",
+      "destination": "crates/ferryx-mail/src/ffi/io_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/lifecycle_tests.rs",
+      "blob": "92e5211795b5af4c743486ce63f39d9136c77bd7",
+      "destination": "crates/ferryx-mail/src/ffi/lifecycle_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/mail_replay.rs",
+      "blob": "95f7407403e181388eec16dffaf395c0e65dc496",
+      "destination": "crates/ferryx-mail/src/ffi/mail_replay.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/memory_thread_batch_tests.rs",
+      "blob": "e6b1ba3b8c4220405402a330194198556d543de9",
+      "destination": "crates/ferryx-mail/src/ffi/memory_thread_batch_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/messages_otp_api.rs",
+      "blob": "a6f003d26ca383c1552136c7cb8b74a777ebbbfe",
+      "destination": "crates/ferryx-mail/src/ffi/messages_otp_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/messages_otp_api_tests.rs",
+      "blob": "466bff503a2c60b32f4b58a2da9d0fb034ea46d2",
+      "destination": "crates/ferryx-mail/src/ffi/messages_otp_api_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/mutation_review_tests.rs",
+      "blob": "60e8bb8d1f7ea9b3fdb608590a0c2f82647539fc",
+      "destination": "crates/ferryx-mail/src/ffi/mutation_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/onboarding_api.rs",
+      "blob": "406fa5fc35d8d823b12c6a2977d158983ef7c184",
+      "destination": "crates/ferryx-mail/src/ffi/onboarding_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/onboarding_api_tests.rs",
+      "blob": "7c0c1db73236943351b5c2bd2c049c8ca8ae0af1",
+      "destination": "crates/ferryx-mail/src/ffi/onboarding_api_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/organize_api.rs",
+      "blob": "52d2b966f2f501d43829676da2896764d6e98cc8",
+      "destination": "crates/ferryx-mail/src/ffi/organize_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/otp_api.rs",
+      "blob": "e87e7cfa64ab87d6a1210429d232330350b12a0a",
+      "destination": "crates/ferryx-mail/src/ffi/otp_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/otp_api_tests.rs",
+      "blob": "27c0753b25d5d81ac23720c2b38db15efb6192d1",
+      "destination": "crates/ferryx-mail/src/ffi/otp_api_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/read_api.rs",
+      "blob": "8afd15ccb21e6f2c5fa2ef8771eb117868bda0a1",
+      "destination": "crates/ferryx-mail/src/ffi/read_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/read_api_tests.rs",
+      "blob": "a1b5fd37fcba10934758c33aa38ca51ec8688d4b",
+      "destination": "crates/ferryx-mail/src/ffi/read_api_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/scheduler_delivery.rs",
+      "blob": "597dda04da56d0f4ca736f822a4c9669bb308a1a",
+      "destination": "crates/ferryx-mail/src/ffi/scheduler_delivery.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/scheduler_delivery_tests.rs",
+      "blob": "a77525d635f2290d423d5e7673e4af437758fc0c",
+      "destination": "crates/ferryx-mail/src/ffi/scheduler_delivery_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/write_api.rs",
+      "blob": "b0f59555efc5b369c6215043700c40c54d85e3fc",
+      "destination": "crates/ferryx-mail/src/ffi/write_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/lib.rs",
+      "blob": "0b61cb7442aa11427dbccb5d4e0e3ad4dfaadcbd",
+      "destination": "crates/ferryx-mail/src/lib.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/oauth/account_review_tests.rs",
+      "blob": "dd7ea46e17875a12f7eefedd84cc7be808fae11d",
+      "destination": "crates/ferryx-mail/src/oauth/account_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/oauth/loopback.rs",
+      "blob": "30d363a896495d0e5dcfdc70c7ba13f5b972ca33",
+      "destination": "crates/ferryx-mail/src/oauth/loopback.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/oauth/loopback_tests.rs",
+      "blob": "271eded4b8d6b4dac0b52cb2aba7de8a4a0f6afe",
+      "destination": "crates/ferryx-mail/src/oauth/loopback_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/oauth/mod.rs",
+      "blob": "316cc27234daf72eb08cb187a2346c944fc5804c",
+      "destination": "crates/ferryx-mail/src/oauth/mod.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/oauth/oauth_tests.rs",
+      "blob": "3c4ef0cffe50e8c14f46325d0a68843efe9df064",
+      "destination": "crates/ferryx-mail/src/oauth/oauth_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/oauth/transport.rs",
+      "blob": "f3d498d1cbe18f93365c4c8e3fdbb03a7bd0b005",
+      "destination": "crates/ferryx-mail/src/oauth/transport.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/otp/domain.rs",
+      "blob": "26a51e62acfc0aa4ae7599898a62164be04aa86a",
+      "destination": "crates/ferryx-mail/src/otp/domain.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/otp/extract.rs",
+      "blob": "eb12927a2f4639e7a6290062948c09b303cc79d9",
+      "destination": "crates/ferryx-mail/src/otp/extract.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/otp/mod.rs",
+      "blob": "d172374471669ff19688053964f26aeb0d688a74",
+      "destination": "crates/ferryx-mail/src/otp/mod.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/otp/tests.rs",
+      "blob": "32c121e4fb1321ed04999cc1a060c79eb07ccb89",
+      "destination": "crates/ferryx-mail/src/otp/tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/read.rs",
+      "blob": "b3f8f8e605cffb93c05d88f3a68dfb8afb05a3a0",
+      "destination": "crates/ferryx-mail/src/read.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/read_body_review_tests.rs",
+      "blob": "c5829b5a5ec624e655686e5321cef961b70763b4",
+      "destination": "crates/ferryx-mail/src/read_body_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/read_query_tests.rs",
+      "blob": "7d060ef059cdd49530e2081d24bf8fe45cd10bf7",
+      "destination": "crates/ferryx-mail/src/read_query_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/runtime.rs",
+      "blob": "12a94bb9847f535052b64bef19524ade10ced76b",
+      "destination": "crates/ferryx-mail/src/runtime.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/state.rs",
+      "blob": "0ed69d262aea48e43304f093073cf93721e520ed",
+      "destination": "crates/ferryx-mail/src/state.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/sync.rs",
+      "blob": "bf4e23523be6cd1ad36834d6da13949f36350bd4",
+      "destination": "crates/ferryx-mail/src/sync.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/sync_backfill_wake_tests.rs",
+      "blob": "98487f756666edfd6443466fe2e1441efebaee02",
+      "destination": "crates/ferryx-mail/src/sync_backfill_wake_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/sync_reconciliation.rs",
+      "blob": "b6c935f29d57e50247ca7c4b84a99840c62c01a4",
+      "destination": "crates/ferryx-mail/src/sync_reconciliation.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/sync_reconciliation_tests.rs",
+      "blob": "671683e4fa187c104ba282203ed9d96fb7f5846d",
+      "destination": "crates/ferryx-mail/src/sync_reconciliation_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/sync_review_tests.rs",
+      "blob": "4dd0281510e9192a05c0b2f001185927f689f39a",
+      "destination": "crates/ferryx-mail/src/sync_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/sync_rule_tests.rs",
+      "blob": "11ac36ea368450f1f7e2e9f8405a6d2389d06da9",
+      "destination": "crates/ferryx-mail/src/sync_rule_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/sync_wire_review_tests.rs",
+      "blob": "87fc42515d29e4efeac72ab389f91c15bd3cecca",
+      "destination": "crates/ferryx-mail/src/sync_wire_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/transfer.rs",
+      "blob": "4b5b04a0a0a98742f7bb2c9d8437733f654ab2c5",
+      "destination": "crates/ferryx-mail/src/transfer.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
     }
   ],
   "inspectedNotImported": [
