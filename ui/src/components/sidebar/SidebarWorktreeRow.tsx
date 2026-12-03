@@ -6,13 +6,13 @@ import type { MouseEvent, ReactNode } from "react";
 import { cn } from "../../lib/cn";
 import { openExternalUrl } from "../../lib/browserTauri";
 import type { SidebarRowLive, SidebarWorktreeNode } from "./sidebarModel";
-import { SidebarStateSlot } from "./SidebarStateSlot";
+import { RemoteMachineBadge, SidebarStateSlot } from "./SidebarStateSlot";
 
 /** `compact` is the desktop sidebar; `touch` is the phone drawer (44px rows, 14px labels). */
 export type SidebarDensity = "compact" | "touch";
 
 export type SidebarWorktreeRowProps = {
-  readonly node: Pick<SidebarWorktreeNode, "path" | "label" | "hostLabel" | "stale" | "pullRequest">;
+  readonly node: Pick<SidebarWorktreeNode, "path" | "label" | "hostLabel" | "hostPlatform" | "hostConnectivity" | "stale" | "pullRequest">;
   readonly live: SidebarRowLive;
   readonly density?: SidebarDensity;
   readonly onSelect?: () => void;
@@ -47,6 +47,10 @@ export function SidebarWorktreeRow({
 }: SidebarWorktreeRowProps) {
   const touch = density === "touch";
   const pullRequest = node.pullRequest;
+  const touchReason = touch && Boolean(busy || statusText);
+  const showOutcome = Boolean(live.outcome) && !live.supervisorTyping && !touchReason;
+  const showSupervisor = live.supervisorTyping && !touchReason;
+  const showState = !live.supervisorTyping && !touchReason && live.slot !== null;
   return (
     <div
       data-stale={node.stale ? "true" : undefined}
@@ -94,7 +98,7 @@ export function SidebarWorktreeRow({
         >
           {node.label}
         </span>
-        {live.outcome && !live.supervisorTyping && !(touch && (busy || statusText)) ? (
+        {showOutcome ? (
           <span
             data-testid="worktree-outcome-mark"
             data-outcome={live.outcome}
@@ -107,29 +111,39 @@ export function SidebarWorktreeRow({
             {live.outcome}
           </span>
         ) : null}
-        {touch && (busy || statusText) ? (
+        {touchReason ? (
           <span data-testid="worktree-row-reason" className="ml-auto inline-flex min-w-0 shrink-0 items-center gap-1 truncate text-xs text-chat-foreground-secondary">
             {busy ? <LoaderCircle aria-hidden="true" className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" /> : null}
             <span className="truncate">{busy ? "Opening…" : statusText}</span>
           </span>
-        ) : live.supervisorTyping ? (
+        ) : showSupervisor ? (
           <span
             data-testid="worktree-supervisor-slot"
             className={cn("ml-auto inline-flex min-w-0 shrink-0 items-center gap-1 truncate leading-none text-foreground", touch ? "text-xs" : "text-[10px]")}
           >
             <Eye aria-hidden="true" className={cn(touch ? "size-3.5" : "size-2.5", "shrink-0")} />
-            <span className="truncate">{touch ? "Supervisor typing" : "supervisor typing"}</span>
+            {touch || !node.hostLabel ? <span className="truncate">{touch ? "Supervisor typing" : "supervisor typing"}</span> : null}
           </span>
-        ) : (
+        ) : null}
+        {showState ? (
           <SidebarStateSlot
             state={live.slot}
-            host={node.hostLabel ?? undefined}
+            hideActivityProse={Boolean(node.hostLabel)}
             title={slotTitle}
-            className={cn("min-w-0 truncate", live.outcome ? null : "ml-auto")}
+            className={cn("min-w-0 truncate", showOutcome ? null : "ml-auto")}
             density={density}
-            data-testid={live.slot ? "worktree-status-dot" : "remote-machine-badge"}
+            data-testid="worktree-status-dot"
           />
-        )}
+        ) : null}
+        {node.hostLabel && !touchReason ? (
+          <RemoteMachineBadge
+            host={node.hostLabel}
+            hostPlatform={node.hostPlatform}
+            density={density}
+            title={slotTitle}
+            className={showOutcome || showSupervisor || showState ? undefined : "ml-auto"}
+          />
+        ) : null}
       </button>
       {pullRequest ? (
         <a

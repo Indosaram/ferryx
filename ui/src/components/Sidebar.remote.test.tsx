@@ -11,8 +11,8 @@ vi.mock("../lib/nativeMenu", () => ({ openNativePopupMenu: native.openNativePopu
 vi.mock("../lib/tauri", () => ({ revealPath: native.revealPath }));
 vi.mock("../lib/sshHosts", async (importOriginal) => ({
   ...await importOriginal<typeof import("../lib/sshHosts")>(),
-  useSshHosts: () => ({ hosts: [{ id: "build", label: "Build machine" }] }),
-  getCachedSshHosts: () => [{ id: "build", label: "Build machine" }],
+  useSshHosts: () => ({ hosts: [{ id: "build", label: "Build machine", os: "linux" }] }),
+  getCachedSshHosts: () => [{ id: "build", label: "Build machine", os: "linux" }],
   subscribeSshHosts: () => () => undefined,
 }));
 const project: RegisteredProject = { workspaceId: "ssh:opaque-hash", repoRoot: "/srv/repo", gitRoot: "/srv/repo", target: { kind: "ssh", hostId: "build" } };
@@ -26,6 +26,17 @@ it("renders a host-labelled remote root and selects its explicit backend workspa
   expect(screen.queryByText(project.workspaceId)).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "repo Build machine" }));
   expect(onSelectWorktree).toHaveBeenCalledWith(expect.objectContaining({ workspaceId: project.workspaceId, path: project.repoRoot, branch: null }));
+});
+
+it("keeps the SSH platform badge beside a working dot", () => {
+  render(<Sidebar projects={[project]} activeProjectId={project.workspaceId} worktrees={[]} agents={[]} activePath=""
+    activityByWorktreePath={{ [project.repoRoot]: {
+      workingCount: 1, waitingCount: 0, doneCount: 0, runningCount: 1,
+      hasWorking: true, hasWaiting: false, hasDone: false, hasUnread: false,
+    } }}
+    onSelectWorktree={vi.fn()} onCreateWorktree={vi.fn()} />);
+  expect(screen.getByTestId("worktree-status-dot").querySelector('[data-status-state="working"]')).toBeInTheDocument();
+  expect(screen.getByTestId("remote-machine-badge").querySelector("svg")).toHaveAttribute("data-platform", "linux");
 });
 
 it("renders remote worktree branch name on the left and machine badge on the right", () => {
@@ -50,7 +61,8 @@ it("renders remote worktree branch name on the left and machine badge on the rig
   expect(screen.getByRole("button", { name: "feature/auth-flow Build machine" })).toBeInTheDocument();
   const badge = screen.getByTestId("remote-machine-badge");
   expect(badge).toHaveTextContent("Build machine");
-  expect(badge).toHaveClass("truncate");
+  expect(badge.querySelector("span")).toHaveClass("truncate");
+  expect(badge.querySelector("svg")).toHaveAttribute("data-platform", "linux");
 });
 
 it("renders a host-labelled remote root for a Windows path with backslashes", () => {

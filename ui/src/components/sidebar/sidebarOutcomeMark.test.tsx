@@ -80,6 +80,56 @@ function renderRow(state: WorkspaceState) {
 }
 
 describe("program outcome mark on sidebar rows", () => {
+  it("keeps compact remote supervisor activity icon-only beside the machine badge", () => {
+    render(<SidebarWorktreeRow
+      node={{ path: worktree.path, label: "main", hostLabel: "omarchy", hostPlatform: "linux", stale: false }}
+      live={{ active: false, slot: "working", supervisorTyping: true, outcome: "done" }}
+    />);
+    const supervisor = screen.getByTestId("worktree-supervisor-slot");
+    expect(supervisor.textContent).toBe("");
+    expect(supervisor.querySelector("svg")).toHaveClass("lucide-eye", "size-2.5");
+    expect(screen.getByTestId("remote-machine-badge").querySelector("svg")).toHaveAttribute("data-platform", "linux");
+    expect(screen.getByRole("button", { name: "main omarchy" })).toHaveClass("h-7");
+    expect(screen.queryByTestId("worktree-status-dot")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("worktree-outcome-mark")).not.toBeInTheDocument();
+    expect(supervisor).toHaveClass("ml-auto");
+    expect(screen.getByTestId("remote-machine-badge")).not.toHaveClass("ml-auto");
+  });
+
+  it("keeps outcome, working dot and machine badge independent with only one auto margin", () => {
+    render(<SidebarWorktreeRow
+      node={{ path: worktree.path, label: "main", hostLabel: "mac", hostPlatform: "macos", stale: false }}
+      live={{ active: false, slot: "working", supervisorTyping: false, outcome: "error" }}
+    />);
+    expect(screen.getByTestId("worktree-outcome-mark")).toHaveClass("ml-auto");
+    const dot = screen.getByTestId("worktree-status-dot");
+    expect(dot.querySelector('[data-status-state="working"]')).toBeInTheDocument();
+    expect(dot).not.toHaveClass("ml-auto");
+    const badge = screen.getByTestId("remote-machine-badge");
+    expect(badge.querySelector("svg")).toHaveAttribute("data-platform", "macos");
+    expect(badge).not.toHaveClass("ml-auto");
+    expect(screen.queryByText("running")).not.toBeInTheDocument();
+  });
+
+  it.each(["compact", "touch"] as const)("keeps supervisor prose for a local %s row", (density) => {
+    render(<SidebarWorktreeRow density={density}
+      node={{ path: worktree.path, label: "main", hostLabel: null, stale: false }}
+      live={{ active: false, slot: "working", supervisorTyping: true }}
+    />);
+    expect(screen.getByTestId("worktree-supervisor-slot")).not.toHaveTextContent(/^$/);
+  });
+
+  it("lets the touch opening reason replace all other trailing marks", () => {
+    render(<SidebarWorktreeRow density="touch" busy
+      node={{ path: worktree.path, label: "main", hostLabel: "mac", hostPlatform: "macos", stale: false }}
+      live={{ active: false, slot: "working", supervisorTyping: true, outcome: "done" }}
+    />);
+    expect(screen.getByTestId("worktree-row-reason")).toHaveClass("ml-auto");
+    for (const testId of ["worktree-outcome-mark", "worktree-supervisor-slot", "worktree-status-dot", "remote-machine-badge"]) {
+      expect(screen.queryByTestId(testId)).not.toBeInTheDocument();
+    }
+  });
+
   it.each(["done", "error"] as const)("shows %s on the idle row until the pane is focused", (outcome) => {
     const finished = finish(outcome);
     expect(finished.activityBySessionId?.["session-a"]).toMatchObject({ state: "done", outcome, seen: false });

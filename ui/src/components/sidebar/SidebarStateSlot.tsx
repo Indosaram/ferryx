@@ -1,7 +1,7 @@
-import { Server } from "lucide-react";
-
 import { cn } from "../../lib/cn";
+import type { HostPlatform } from "../../lib/platform";
 import { StatusDot } from "../ui/StatusDot";
+import { MachinePlatformMark } from "./MachinePlatformMark";
 import type { SidebarDensity } from "./SidebarWorktreeRow";
 
 export type SidebarSlotState = "waiting" | "working" | "unread" | "done" | null;
@@ -10,8 +10,10 @@ export type SidebarStateSlotProps = {
   state: SidebarSlotState;
   /** Overrides "needs input" / "running"; for an idle slot it is the whole text (e.g. machine status). */
   label?: string;
-  /** Remote host name, shown with a server icon when the slot carries no activity state. */
+  /** Remote host identity, independent of the activity state. */
   host?: string;
+  readonly hostPlatform?: HostPlatform | null;
+  readonly hideActivityProse?: boolean;
   /** Makes the slot a button. Without it the slot is a non-interactive span. */
   onActivate?: () => void;
   title?: string;
@@ -25,19 +27,34 @@ export type SidebarStateSlotProps = {
 
 const ACTIVITY_LABELS = { waiting: "needs input", working: "running" } as const;
 
-/** The single trailing status element of a sidebar row (ui/DESIGN.md section 2 and section 4 rule 7). */
-export function SidebarStateSlot({ state, label, host, onActivate, title, ariaLabel, className, density = "compact", ...data }: SidebarStateSlotProps) {
+export function RemoteMachineBadge({ host, hostPlatform, density = "compact", title, className, "data-testid": testId }: {
+  readonly host: string;
+  readonly hostPlatform?: HostPlatform | null;
+  readonly density?: SidebarDensity;
+  readonly title?: string;
+  readonly className?: string;
+  readonly "data-testid"?: string;
+}) {
   const touch = density === "touch";
-  const showHost = state === null && Boolean(host);
+  return (
+    <span data-testid={testId ?? "remote-machine-badge"} title={title} className={cn("inline-flex shrink-0 items-center gap-1 leading-none text-muted-foreground", touch ? "text-xs" : "text-[10px]", className)}>
+      <MachinePlatformMark platform={hostPlatform} className={touch ? "size-3.5" : "size-2.5"} />
+      <span className="max-w-[88px] truncate">{host}</span>
+    </span>
+  );
+}
+
+/** The single trailing status element of a sidebar row (ui/DESIGN.md section 2 and section 4 rule 7). */
+export function SidebarStateSlot({ state, label, host, hostPlatform, hideActivityProse = false, onActivate, title, ariaLabel, className, density = "compact", ...data }: SidebarStateSlotProps) {
+  const touch = density === "touch";
   const text = state === "waiting" || state === "working"
-    ? (label ?? ACTIVITY_LABELS[state])
-    : state === null && !showHost ? label : undefined;
-  if (state === null && !showHost && !text) return null;
+    ? (label ?? (hideActivityProse ? undefined : ACTIVITY_LABELS[state]))
+    : state === null ? label : undefined;
+  if (state === null && !host && !text) return null;
 
   const content = (
     <>
-      {showHost ? <Server aria-hidden="true" className={cn(touch ? "size-3.5" : "size-2.5", "shrink-0")} /> : null}
-      {showHost ? <span className="max-w-[88px] truncate">{host}</span> : null}
+      {host ? <RemoteMachineBadge host={host} hostPlatform={hostPlatform} density={density} title={title} /> : null}
       {text ? <span className="truncate">{text}</span> : null}
       {state ? <StatusDot state={state} /> : null}
     </>

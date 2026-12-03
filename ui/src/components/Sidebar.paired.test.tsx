@@ -6,6 +6,13 @@ import { projectRootWorktree } from "../lib/projectIdentity";
 import { groupProjects } from "../lib/projectGrouping";
 import type { RegisteredProject } from "../lib/types";
 import type { PairedHostReachabilityView } from "../lib/pairedHostReachability";
+import { worktreeActivityKey } from "./sidebar/sidebarModel";
+const platforms = vi.hoisted(() => ({ supported: true, entries: { h: { hostId: "h", generation: "7", platform: "macos" as const, updatedAtMs: 1 } } }));
+vi.mock("../lib/pairedHostPlatform", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/pairedHostPlatform")>()),
+  getPairedHostPlatforms: () => platforms,
+  subscribePairedHostPlatforms: () => () => undefined,
+}));
 const reach = vi.hoisted(() => ({ view: { supported: false, entry: null } as PairedHostReachabilityView }));
 vi.mock("../lib/pairedHostReachability", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/pairedHostReachability")>()),
@@ -55,12 +62,23 @@ it("keeps identical local, SSH and paired paths separate and selects explicit pa
   fireEvent.click(screen.getByRole("button", { name: /main.*Beta/ }));
   expect(select).toHaveBeenCalledWith(expect.objectContaining({ workspaceId: paired[1].workspaceId, path: "/srv/repo" }));
 });
-function renderPairedProject(online: boolean, onOpenSettings = vi.fn()) {
+function renderPairedProject(online: boolean, onOpenSettings = vi.fn(), working = false) {
   const project: RegisteredProject = { workspaceId: `daemon:${"c".repeat(64)}`, repoRoot: "/srv/app", gitRoot: "/srv/app", remoteWorkspaceId: "app", target: { kind: "pairedDaemon", hostId: "h" } };
   remoteHostStore.setState(s => ({ ...s, nativeStatus: "ready", machineFeaturesEnabled: true, hosts: { h: { hostId: "h", name: "Gamma", address: "", transport: "relay", online, authStatus: "paired", grantScope: "machine", generation: "7" } } }));
-  render(<Sidebar projects={[project]} activeProjectId={project.workspaceId} activePath="" worktrees={[]} agents={[]} onSelectWorktree={vi.fn()} onCreateWorktree={vi.fn()} onOpenSettings={onOpenSettings} />);
+  render(<Sidebar projects={[project]} activeProjectId={project.workspaceId} activePath="" worktrees={[]} agents={[]}
+    activityByWorktreeKey={working ? { [worktreeActivityKey(project.workspaceId, project.repoRoot)]: {
+      workingCount: 1, waitingCount: 0, doneCount: 0, runningCount: 1,
+      hasWorking: true, hasWaiting: false, hasDone: false, hasUnread: false,
+    } } : undefined}
+    onSelectWorktree={vi.fn()} onCreateWorktree={vi.fn()} onOpenSettings={onOpenSettings} />);
   return onOpenSettings;
 }
+it("keeps the paired platform badge beside a working dot", () => {
+  localStorage.setItem(SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, "[]");
+  renderPairedProject(true, vi.fn(), true);
+  expect(screen.getByTestId("worktree-status-dot").querySelector('[data-status-state="working"]')).toBeInTheDocument();
+  expect(screen.getByTestId("remote-machine-badge").querySelector("svg")).toHaveAttribute("data-platform", "macos");
+});
 it("makes a not-connected paired project slot a button that deep-links to that machine in Settings > Remote", () => {
   const onOpenSettings = renderPairedProject(false);
   const slot = screen.getByRole("button", { name: "Offline: open remote settings for Gamma" });
@@ -85,5 +103,6 @@ it("labels paired worktree rows with the header's status when reachability says 
   // Rows carry no remote path line; the machine status rides on the row's host slot title.
   expect(screen.queryByText("/srv/app - Offline")).not.toBeInTheDocument();
   expect(screen.getByTestId("remote-machine-badge").getAttribute("title")).toContain("Offline");
+  expect(screen.getByTestId("remote-machine-badge").querySelector("svg")).toHaveAttribute("data-platform", "macos");
   expect(screen.queryByText(/Online \(/)).not.toBeInTheDocument();
 });

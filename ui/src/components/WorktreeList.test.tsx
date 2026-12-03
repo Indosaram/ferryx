@@ -56,6 +56,23 @@ const rootWorktree: Worktree = {
 afterEach(cleanup);
 
 describe("WorktreeList actions", () => {
+  it("keeps a busy remote row's platform badge beside its independent activity dot", () => {
+    render(<WorktreeList
+      worktrees={[{ ...worktree, workspaceId: "ssh:build", hostLabel: "Build machine", hostPlatform: "windows", hostConnectivity: "ssh" }]}
+      activePath="" agents={[]} statuses={{}}
+      activityByWorktreePath={{ [worktree.path]: {
+        workingCount: 1, waitingCount: 0, doneCount: 0, runningCount: 1,
+        hasWorking: true, hasWaiting: false, hasDone: false, hasUnread: false,
+      } }}
+      onSelect={vi.fn()} onDelete={vi.fn()}
+    />);
+    expect(screen.getByTestId("worktree-status-dot").querySelector('[data-status-state="working"]')).toBeInTheDocument();
+    const badge = screen.getByTestId("remote-machine-badge");
+    expect(badge).toHaveTextContent("Build machine");
+    expect(badge.querySelector("svg")).toHaveAttribute("data-platform", "windows");
+    expect(screen.queryByText("running")).not.toBeInTheDocument();
+  });
+
   it("marks a slash-normalized worktree path active only within the selected workspace", () => {
     const row = { ...worktree, path: "C:/Repo/feature/", workspaceId: "project-a" };
     const context = {
