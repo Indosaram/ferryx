@@ -164,9 +164,9 @@ export function InboxPopover({
                   <button type="button" aria-label={`Dismiss ${item.title}`} onClick={() => acknowledge(item)}>×</button>
                 </div>
                 <button type="button" className="block w-full text-left" onClick={() => focus(item)}>
-                  <span className="block font-medium">{item.title}</span>
+                  {!item.decision ? <span className="block font-medium">{item.title}</span> : null}
                   <span className="block truncate text-muted-foreground">{item.locationLabel}</span>
-                  {item.hostLabel ? <span className="rounded bg-muted px-1 text-[10px]">{item.hostLabel}</span> : null}
+                  {!item.decision && item.hostLabel ? <span className="rounded bg-muted px-1 text-[10px]">{item.hostLabel}</span> : null}
                   {!item.decision && item.reason ? <span className="block truncate">{item.reason}</span> : null}
                 </button>
                 {item.decision ? <LiveDecision decision={item.decision} actions={actions} /> : null}
