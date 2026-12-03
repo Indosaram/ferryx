@@ -89,8 +89,8 @@ export function summarizeActivities(
 
   for (const activity of activities) {
     const group = groupOf(activity);
-    const failed = activity.failed === true || activity.attention?.failed === true
-      || (group === "needsYou" && (activity.outcome === "error" || activity.attention?.outcome === "error"));
+    const failed = group !== "seen" && (activity.failed === true || activity.attention?.failed === true
+      || (group === "needsYou" && (activity.outcome === "error" || activity.attention?.outcome === "error")));
     if (failed) {
       failedCount += 1;
       outcome = mergeOutcome(outcome, "error");
