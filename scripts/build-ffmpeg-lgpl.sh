@@ -75,6 +75,22 @@ case "$(uname -s)" in
     # to ship libraries that load on a host older than the release host's libc.
     if [[ -n ${FERRYX_FFMPEG_CC:-} ]]; then
       flags+=("--cc=$FERRYX_FFMPEG_CC")
+      # zig cc does not search the host's /usr/include or library dirs, so the VAAPI probe
+      # (va/va.h, -lva) fails with "vaapi requested but not found" although libva is installed.
+      # Expose only libva: its headers and its link stubs, copied into private dirs. Adding
+      # /usr/include or /usr/lib wholesale would mix the host's glibc headers and libc.so linker
+      # script into the zig build and defeat the glibc floor. libva itself is loaded from the
+      # destination host at runtime (the .deb depends on libva2/libva-drm2).
+      va_include=$(pkg-config --variable=includedir libva 2>/dev/null || true)
+      va_libdir=$(pkg-config --variable=libdir libva 2>/dev/null || true)
+      if [[ -n $va_include && -d $va_include/va && -n $va_libdir ]]; then
+        mkdir -p "$work/va-sdk/include" "$work/va-sdk/lib"
+        cp -R "$va_include/va" "$work/va-sdk/include/"
+        for lib in libva.so libva-drm.so; do
+          [[ -e $va_libdir/$lib ]] && ln -sf "$(readlink -f "$va_libdir/$lib")" "$work/va-sdk/lib/$lib"
+        done
+        flags+=("--extra-cflags=-I$work/va-sdk/include" "--extra-ldflags=-L$work/va-sdk/lib")
+      fi
     fi
     case "${FERRYX_FFMPEG_OPENH264:-1}" in
       1) flags+=(--enable-libopenh264) ;;
