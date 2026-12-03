@@ -1331,6 +1331,9 @@ async fn a_new_prompt_on_the_agent_bus_pushes_one_prompt_changed_frame() {
         kind: Some("question".into()),
         screen_revision: Some(format!("rev-{prompt}")),
         workspace_id: None,
+        outcome: None,
+        lease_expires_at_ms: None,
+        interrupted: false,
     };
     let backend = SocketBackend::new(None);
     let state = socket_state(Arc::clone(&backend));

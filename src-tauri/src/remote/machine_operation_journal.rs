@@ -48,6 +48,9 @@ struct Store {
     /// history; there is no second one. Absent in journals written before it existed.
     #[serde(default, skip_serializing_if = "ObservationHistory::is_empty")]
     observation_history: ObservationHistory,
+    /// Observer stamps are independent of remote ownership: desktop panes have no MachineSession.
+    #[serde(default)]
+    agent_stamps: BTreeMap<String, crate::agent_control::events::SessionStamps>,
 }
 
 /// Lift a store read from disk to the journal schema step this build knows.
@@ -247,6 +250,7 @@ impl MachineOperationJournal {
                     schema: crate::agent_control::pending_input::schema_step(),
                     pending_inputs: BTreeMap::new(),
                     observation_history: ObservationHistory::default(),
+                    agent_stamps: BTreeMap::new(),
                 }),
                 stamp: None,
             },
@@ -541,18 +545,16 @@ impl MachineOperationJournal {
     pub(crate) fn agent_stamps(
         &self,
     ) -> Result<BTreeMap<String, crate::agent_control::events::SessionStamps>, String> {
-        Ok(self
-            .state
-            .lock()
-            .as_ref()
-            .map_err(Clone::clone)?
-            .sessions
-            .iter()
+        let state = self.state.lock();
+        let store = state.as_ref().map_err(Clone::clone)?;
+        let mut stamps: BTreeMap<_, _> = store.sessions.iter()
             .filter_map(|(id, session)| Some((id.clone(), session.agent_stamps.clone()?)))
-            .collect())
+            .collect();
+        stamps.extend(store.agent_stamps.clone());
+        Ok(stamps)
     }
     /// Stores the newest stamps of each named session in one write. A session this journal does
-    /// not own (a desktop pane, or one that ended) is skipped; it changes nothing else, so no
+    /// not own (including a desktop pane) is included; it changes nothing else, so no
     /// session revision moves and no machine event is owed.
     #[cfg(test)]
     pub(crate) fn record_agent_stamps(
@@ -562,6 +564,7 @@ impl MachineOperationJournal {
         self.record_journal(JournalBatch {
             stamps: stamps.clone(),
             observations: Vec::new(),
+            removed: Default::default(),
         })
     }
 
@@ -582,8 +585,7 @@ impl MachineOperationJournal {
     /// observations to append, oldest first. One writer applies both, so the journal stays the
     /// single store of record; a second writer would need a precedence rule nobody has.
     ///
-    /// Stamps are skipped for a session this journal does not own (a desktop pane, or one that
-    /// ended). The observation tail is not session-scoped that way: `replay` serves every
+    /// Stamps and the observation tail include desktop panes: `replay` serves every
     /// session the observer watches, and a desktop pane's readings are exactly what a waiting
     /// supervisor replays.
     ///
@@ -593,31 +595,38 @@ impl MachineOperationJournal {
         let JournalBatch {
             stamps,
             observations,
+            removed,
         } = batch;
-        if stamps.is_empty() && observations.is_empty() {
+        if stamps.is_empty() && observations.is_empty() && removed.is_empty() {
             return Ok(());
         }
         let mut state = self.state.lock();
         let _file_lock = self.refresh_locked(&mut state)?;
         let current = state.store.as_ref().map_err(Clone::clone)?;
         let stamps_differ = stamps.iter().any(|(id, stamps)| {
-            current
-                .sessions
-                .get(id)
-                .is_some_and(|session| session.agent_stamps.as_ref() != Some(stamps))
+            current.agent_stamps.get(id) != Some(stamps)
         });
-        if !stamps_differ && observations.is_empty() {
+        if !stamps_differ && observations.is_empty() && removed.is_empty() {
             return Ok(());
         }
         let mut candidate = current.clone();
         let mut changed = false;
+        for id in &removed {
+            changed |= candidate.agent_stamps.remove(id).is_some();
+            if let Some(session) = candidate.sessions.get_mut(id) {
+                changed |= session.agent_stamps.take().is_some();
+            }
+            let before = candidate.observation_history.retained.len();
+            candidate.observation_history.retained.retain(|row| &row.observation.session_id != id);
+            changed |= before != candidate.observation_history.retained.len();
+        }
         for (id, stamps) in &stamps {
-            let Some(session) = candidate.sessions.get_mut(id) else {
-                continue;
-            };
-            if session.agent_stamps.as_ref() != Some(stamps) {
-                session.agent_stamps = Some(stamps.clone());
+            if candidate.agent_stamps.get(id) != Some(stamps) {
+                candidate.agent_stamps.insert(id.clone(), stamps.clone());
                 changed = true;
+            }
+            if let Some(session) = candidate.sessions.get_mut(id) {
+                session.agent_stamps = Some(stamps.clone());
             }
         }
         for (instance, observation) in &observations {
@@ -1029,6 +1038,9 @@ mod agent_stamp_tests {
             state_since_ms: Some(since),
             screen_changed_at_ms: Some(changed),
             read: None,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
         }
     }
 
@@ -1082,13 +1094,29 @@ mod agent_stamp_tests {
     }
 
     #[test]
-    fn recording_stamps_for_a_session_the_journal_does_not_own_changes_nothing() {
+    fn desktop_pane_ack_survives_the_journal_and_seeded_restart() {
         let dir = tempfile::tempdir().unwrap();
         let journal = journal_with(&dir, &["s1"]);
         let revision = journal.session_revision().unwrap();
-        let batch = BTreeMap::from([("desktop-pane".to_string(), stamps("r", 1, 2))]);
+        let mut saved = stamps("r", 1, 2);
+        saved.state = AgentControlState::Idle;
+        saved.completed_at_ms = Some(3);
+        saved.last_seen_at_ms = Some(4);
+        saved.read = Some(crate::agent_control::events::ReadMark {
+            episode: Some("done:3".into()), read: true,
+            completed_at_ms: Some(3), last_seen_at_ms: Some(4), lease_expires_at_ms: None,
+        });
+        let batch = BTreeMap::from([("desktop-pane".to_string(), saved.clone())]);
         journal.record_agent_stamps(&batch).unwrap();
-        assert!(journal.agent_stamps().unwrap().is_empty());
+        let reopened = MachineOperationJournal::open(dir.path().join("machine-operations.v1.json"));
+        assert_eq!(reopened.agent_stamps().unwrap()["desktop-pane"], saved);
+        assert!(reopened.session("desktop-pane").unwrap().is_none());
+        let bus = crate::agent_control::events::AgentEventBus::new(8);
+        bus.seed_stamps(reopened.agent_stamps().unwrap());
+        assert_eq!(bus.episode_id("desktop-pane").as_deref(), Some("done:3"));
+        assert_eq!(bus.completed_at_ms("desktop-pane"), Some(3));
+        assert_eq!(bus.last_seen_at_ms("desktop-pane"), Some(4));
+        assert!(bus.read_state("desktop-pane"));
         assert_eq!(journal.session_revision().unwrap(), revision, "stamps never move the session revision");
     }
 
@@ -1148,6 +1176,9 @@ mod agent_stamp_tests {
             kind: None,
             screen_revision: Some(revision.into()),
             workspace_id: None,
+            outcome: None,
+            lease_expires_at_ms: None,
+            interrupted: false,
         };
         let unchanged = bus.publish(reading("rev"));
         assert_eq!(unchanged.state_since_ms, Some(100));
@@ -1179,6 +1210,9 @@ mod agent_stamp_tests {
             kind: None,
             screen_revision: Some(revision.into()),
             workspace_id: None,
+            outcome: None,
+            lease_expires_at_ms: None,
+            interrupted: false,
         };
 
         // One daemon run: a bus whose published rows the journal's writer applies, exactly as
@@ -1268,6 +1302,7 @@ mod agent_stamp_tests {
         reopened.record_journal(crate::agent_control::events::JournalBatch {
             stamps: BTreeMap::new(),
             observations: overflow,
+            removed: Default::default(),
         }).unwrap();
         let evicted = MachineOperationJournal::open(path.clone())
             .observation_history().unwrap();
@@ -1331,15 +1366,15 @@ mod agent_stamp_tests {
             recorded.lock().push(phase.to_string());
         }));
 
-        // Unchanged owned session stamp + unowned session stamp: skips both disk read/parse and persist.
+        // Identical stamps skip both disk read/parse and persist.
         let unchanged = BTreeMap::from([
             ("s1".to_string(), stamps("r1", 100, 200)),
-            ("desktop-pane".to_string(), stamps("r2", 300, 400)),
         ]);
         journal
             .record_journal(JournalBatch {
                 stamps: unchanged,
                 observations: Vec::new(),
+                removed: Default::default(),
             })
             .unwrap();
         assert!(
@@ -1357,6 +1392,7 @@ mod agent_stamp_tests {
             .record_journal(JournalBatch {
                 stamps: update_s2,
                 observations: Vec::new(),
+                removed: Default::default(),
             })
             .unwrap();
         let observed = phases.lock().clone();

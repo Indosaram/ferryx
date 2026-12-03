@@ -3576,6 +3576,9 @@ mod tests {
             kind: None,
             screen_revision: None,
             workspace_id: None,
+            outcome: None,
+            lease_expires_at_ms: None,
+            interrupted: false,
         }
     }
 
@@ -4723,6 +4726,9 @@ mod tests {
                 kind: None,
                 screen_revision: Some(format!("rev-{index}")),
                 workspace_id: None,
+                outcome: None,
+                lease_expires_at_ms: None,
+                interrupted: false,
             });
         }
 

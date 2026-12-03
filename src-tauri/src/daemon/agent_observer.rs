@@ -179,8 +179,10 @@ fn publish_if_changed(
     provider: Option<&ProviderReport>,
     screen: &VisibleScreen,
     quiet_elapsed: bool,
+    interrupted: bool,
 ) {
     let mut draft = classify_screen(provider, screen.cols, screen.rows, &screen.text, quiet_elapsed);
+    draft.interrupted = interrupted;
     draft.session_id = session_id.to_string();
     // The observer sees every screen change, so it is what notices a card leave and come back:
     // an identical re-ask after an answer is a new occurrence id, and the push fires for it.
@@ -276,6 +278,9 @@ async fn observe_session(
                             Some(&provider),
                             &screen,
                             false,
+                            matches!(update.state.origin,
+                                crate::daemon::protocol::AgentStateOrigin::ManualReset
+                                | crate::daemon::protocol::AgentStateOrigin::ProcessReleased),
                         );
                         quiet_done = false;
                     }
@@ -295,13 +300,21 @@ async fn observe_session(
             _ = tokio::time::sleep_until(debounce_at), if dirty => {
                 let Some(screen) = read_screen(&terminals, &session_id) else { break };
                 let provider = sources.as_ref().and_then(|states| provider_report(states, &session_id));
-                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, false);
+                let interrupted = sources.as_ref().and_then(|states| states.current(&session_id))
+                    .is_some_and(|state| matches!(state.origin,
+                        crate::daemon::protocol::AgentStateOrigin::ManualReset
+                        | crate::daemon::protocol::AgentStateOrigin::ProcessReleased));
+                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, false, interrupted);
                 dirty = false;
             }
             _ = tokio::time::sleep_until(quiet_at), if !dirty && !quiet_done => {
                 let Some(screen) = read_screen(&terminals, &session_id) else { break };
                 let provider = sources.as_ref().and_then(|states| provider_report(states, &session_id));
-                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, true);
+                let interrupted = sources.as_ref().and_then(|states| states.current(&session_id))
+                    .is_some_and(|state| matches!(state.origin,
+                        crate::daemon::protocol::AgentStateOrigin::ManualReset
+                        | crate::daemon::protocol::AgentStateOrigin::ProcessReleased));
+                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, true, interrupted);
                 quiet_done = true;
             }
         }
