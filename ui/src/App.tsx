@@ -80,7 +80,6 @@ import { startSupervisorFeed } from "./lib/supervisor";
 import { startDaemonAttentionFeed } from "./lib/attentionFeed";
 import { selectUnifiedAttentionCounts, selectUnifiedInboxItems, type UnifiedInboxItem, type UnifiedWorkspaceAttention } from "./lib/attentionProjection";
 import { getSessionStatusSnapshot, recordOptimisticAck, useSessionStatusSnapshot } from "./lib/sessionStatusStore";
-import { usePanelDecisionCount } from "./lib/supervisorPanel/usePanelDecisionCount";
 import { getSetupStatus, setupFinished, setupProjectsFrom } from "./lib/supervisorSetup";
 import { DesktopSupervisorSetupBanner } from "./components/supervisor/DesktopSupervisorSetupBanner";
 import { getNativeWindowFocused, startNativeWindowFocusTracking } from "./lib/nativeWindowFocus";
@@ -3004,8 +3003,6 @@ function WorkspaceApp({
   const deleteOwnerProject = projects.find((p) => p.workspaceId === deleteOwnerId);
   const [diskManageProject, setDiskManageProject] = useState<RegisteredProject | null>(null);
   const [historyProject, setHistoryProject] = useState<RegisteredProject | null>(null);
-  // The collapsed sidebar's badge counts the Supervisor panel's decisions for the owner.
-  const supervisorDecisionCount = usePanelDecisionCount();
   const sessionStatusSnapshot = useSessionStatusSnapshot();
   const peerWindowAttentionVersion = useSyncExternalStore(
     subscribePeerWindowAttentionItems,
@@ -6393,7 +6390,7 @@ function WorkspaceApp({
         mode={activityMode}
         onModeChange={selectActivityMode}
         supervisorBadgeTestId="collapsed-attention-badge"
-        supervisorBadge={supervisorDecisionCount > 0 ? supervisorDecisionCount : null}
+        supervisorBadge={unifiedCounts.supervisorDecisionCount > 0 ? unifiedCounts.supervisorDecisionCount : null}
         worktreesBadge={unifiedCounts.worktreesBadge > 0 ? unifiedCounts.worktreesBadge : null}
         remoteDesktopBadge={remoteDesktopSessionCount > 0 ? remoteDesktopSessionCount : null}
         browserBadge={browserActivity.badgeCount > 0 ? browserActivity.badgeCount : null}
