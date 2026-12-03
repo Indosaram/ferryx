@@ -276,3 +276,35 @@ fn audit_s10_expired_snooze_visible_without_scheduler_tick() {
     );
     assert_ids(search(&ctx, json!({"query":"Hello"})), &["em2", "em1"]);
 }
+
+#[test]
+fn all_inboxes_merges_accounts_newest_first_and_honors_after() {
+    let ctx = fixture();
+    ctx.with_db(|conn| {
+        conn.execute("INSERT INTO folders (id, account_id, name, path, folder_type) VALUES ('fold3', 'acc2', 'INBOX', 'INBOX', 'inbox')", [])?;
+        conn.execute(
+            "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, to_addresses, date, snippet, is_read, is_starred, is_draft, has_attachments, raw_size, smart_category)
+             VALUES ('em9', 'acc2', 'fold3', 9, '<msg9@example.com>', 'Other account', 'x@example.com', '[]', '2024-01-15T10:30:00Z', 'other', 0, 0, 0, 0, 1, 'promotion')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let all = list_all_inboxes(&ctx, None, false, 10, 0).unwrap();
+    assert_eq!(all.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["em2", "em9", "em1"]);
+    assert_eq!(all[1].account_email, "other@example.com");
+    assert_eq!(all[1].smart_category.as_deref(), Some("promotion"));
+
+    let later = list_all_inboxes(&ctx, Some("2024-01-15T10:00:00Z"), true, 10, 0).unwrap();
+    assert_eq!(later.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["em9", "em2"]);
+}
+
+#[test]
+fn body_text_reads_a_stored_body_or_none() {
+    let ctx = fixture();
+    ctx.with_db(|conn| Ok(conn.execute("UPDATE emails SET body_text = 'hello body' WHERE id = 'em1'", [])?)).unwrap();
+    assert_eq!(body_text(&ctx, "em1").unwrap().as_deref(), Some("hello body"));
+    assert_eq!(body_text(&ctx, "em2").unwrap(), None);
+    assert_eq!(body_text(&ctx, "missing").unwrap(), None);
+}

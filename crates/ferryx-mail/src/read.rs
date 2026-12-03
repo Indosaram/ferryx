@@ -40,6 +40,88 @@ pub fn list_accounts(ctx: &AppCtx) -> Result<Vec<AccountSummary>> {
     ferryx_mail_core::services::account::list_accounts(&conn).map_err(Into::into)
 }
 
+/// One inbox message of any account, with what the Ferryx inbox and the unified mail list show.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InboxMessage {
+    pub id: String,
+    pub account_id: String,
+    pub account_email: String,
+    pub folder_id: String,
+    pub uid: i64,
+    pub message_id: String,
+    pub subject: String,
+    pub from_address: String,
+    pub from_name: Option<String>,
+    pub date: String,
+    pub snippet: String,
+    pub is_read: bool,
+    pub is_starred: bool,
+    pub has_attachments: bool,
+    pub smart_category: Option<String>,
+}
+
+/// Inbox messages of every account, newest first. `after` (RFC 3339) keeps only messages dated
+/// later; `oldest_first` reverses the order, for a collector that walks forward from a cursor.
+pub fn list_all_inboxes(
+    ctx: &AppCtx,
+    after: Option<&str>,
+    oldest_first: bool,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<InboxMessage>> {
+    ctx.with_db(|conn| {
+        let order = if oldest_first { "ASC" } else { "DESC" };
+        let sql = format!(
+            "SELECT e.id, e.account_id, a.email, e.folder_id, e.uid, e.message_id, e.subject,
+                    e.from_address, e.from_name, e.date, e.snippet, e.is_read, e.is_starred,
+                    e.has_attachments, e.smart_category
+             FROM emails e
+             JOIN folders f ON f.id = e.folder_id
+             JOIN accounts a ON a.id = e.account_id
+             WHERE f.folder_type = 'inbox' AND e.is_draft = 0
+               AND (e.snoozed_until IS NULL OR julianday(e.snoozed_until) <= julianday('now'))
+               AND (?1 IS NULL OR julianday(e.date) > julianday(?1))
+             ORDER BY julianday(e.date) {order}, e.id {order}
+             LIMIT ?2 OFFSET ?3"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params![after, limit, offset], |row| {
+            Ok(InboxMessage {
+                id: row.get(0)?,
+                account_id: row.get(1)?,
+                account_email: row.get(2)?,
+                folder_id: row.get(3)?,
+                uid: row.get(4)?,
+                message_id: row.get(5)?,
+                subject: row.get(6)?,
+                from_address: row.get(7)?,
+                from_name: row.get(8)?,
+                date: row.get(9)?,
+                snippet: row.get(10)?,
+                is_read: row.get(11)?,
+                is_starred: row.get(12)?,
+                has_attachments: row.get(13)?,
+                smart_category: row.get(14)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    })
+}
+
+/// The plain-text body of one stored message, when it was fetched.
+pub fn body_text(ctx: &AppCtx, email_id: &str) -> Result<Option<String>> {
+    ctx.with_db(|conn| {
+        let body: Option<Option<String>> = conn
+            .query_row("SELECT body_text FROM emails WHERE id = ?1", [email_id], |row| row.get(0))
+            .map(Some)
+            .or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })?;
+        Ok(body.flatten())
+    })
+}
+
 pub fn list_folders(ctx: &AppCtx, account_id: &str) -> Result<Vec<Folder>> {
     let conn = ctx
         .pool

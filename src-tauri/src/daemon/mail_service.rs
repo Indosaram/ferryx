@@ -105,6 +105,82 @@ pub async fn import_legacy(plain_copy: PathBuf, legacy_key: Vec<u8>) -> Result<s
     .await
 }
 
+/// The hub inbox's view of the mail backend: every account's new inbox mail and stored bodies.
+/// Opening the store is deferred to the first call, so a hub start never prompts the keystore
+/// before the owner uses mail.
+pub struct HubMailSource;
+
+fn hub_error(error: impl std::fmt::Display) -> ferryx_hub::error::HubError {
+    ferryx_hub::error::HubError::message(format!("mail backend: {error}"))
+}
+
+#[async_trait::async_trait]
+impl ferryx_hub::inbox_mail::MailSource for HubMailSource {
+    async fn inbox_since(
+        &self,
+        after: Option<ferryx_hub::inbox_mail::DateTime<ferryx_hub::inbox_mail::Utc>>,
+        limit: usize,
+    ) -> ferryx_hub::error::Result<Vec<ferryx_hub::inbox_mail::MailMessage>> {
+        ensure_open().await.map_err(|error| hub_error(error.message))?;
+        let after = after.map(|at| at.to_rfc3339());
+        let rows = crate::ipc::run_blocking(move || {
+            let ctx = ferryx_mail::state::ctx().map_err(|error| IpcError::internal(error.to_string()))?;
+            ferryx_mail::read::list_all_inboxes(&ctx, after.as_deref(), true, limit as i64, 0)
+                .map_err(|error| IpcError::internal(error.to_string()))
+        })
+        .await
+        .map_err(|error| hub_error(error.message))?;
+        // A message whose Date header does not parse is not something the inbox can order.
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let received_at = ferryx_hub::inbox_mail::DateTime::parse_from_rfc3339(&row.date).ok()?.with_timezone(&ferryx_hub::inbox_mail::Utc);
+                let sender = match row.from_name.filter(|name| !name.trim().is_empty()) {
+                    Some(name) => format!("{name} <{}>", row.from_address),
+                    None => row.from_address,
+                };
+                Some(ferryx_hub::inbox_mail::MailMessage {
+                    account_id: row.account_id,
+                    account_email: row.account_email,
+                    email_id: row.id,
+                    message_id: row.message_id,
+                    sender,
+                    subject: row.subject,
+                    snippet: row.snippet,
+                    received_at,
+                    category: row.smart_category,
+                })
+            })
+            .collect())
+    }
+
+    async fn body(&self, email_id: &str) -> ferryx_hub::error::Result<Option<String>> {
+        ensure_open().await.map_err(|error| hub_error(error.message))?;
+        let email_id = email_id.to_owned();
+        crate::ipc::run_blocking(move || {
+            let ctx = ferryx_mail::state::ctx().map_err(|error| IpcError::internal(error.to_string()))?;
+            ferryx_mail::read::body_text(&ctx, &email_id).map_err(|error| IpcError::internal(error.to_string()))
+        })
+        .await
+        .map_err(|error| hub_error(error.message))
+    }
+
+    async fn arrival(&self) {
+        let Ok(events) = ensure_open().await else {
+            // No mail store here (no keystore): nothing will ever arrive.
+            return std::future::pending().await;
+        };
+        let mut events = events.subscribe();
+        loop {
+            match events.recv().await {
+                Ok(ferryx_mail::host::MailEvent::NewMail { .. }) => return,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return std::future::pending().await,
+            }
+        }
+    }
+}
+
 /// Runs one mail UI method. `args` is the method's positional argument array.
 pub async fn call(method: &str, args: serde_json::Value) -> Result<serde_json::Value, IpcError> {
     ensure_open().await?;
