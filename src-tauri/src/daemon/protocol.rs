@@ -1482,6 +1482,8 @@ pub enum DaemonRequest {
     #[serde(rename_all = "camelCase")]
     AcknowledgeAgentOutcome {
         session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_episode: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     Attach {

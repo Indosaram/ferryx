@@ -4251,6 +4251,11 @@ pub fn publish_panel_session(session: &ferryx_hub::supervisor::panel_contract::F
     }));
 }
 
+/// A successful remote inventory no longer contains this session.
+pub fn publish_panel_session_removed(session_ref: &ferryx_hub::supervisor::panel_contract::SessionRef) {
+    let _ = PANEL_EVENTS.send(json!({ "type": "panel.sessionRemoved", "sessionRef": session_ref }));
+}
+
 /// An action-log entry was created or updated in place.
 pub fn publish_panel_action(action: &ferryx_hub::supervisor::panel_contract::ActionEntry) {
     let _ = PANEL_EVENTS.send(json!({ "type": PANEL_ACTION_EVENT, "action": action }));

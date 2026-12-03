@@ -55,6 +55,12 @@ pub enum PanelFrame {
 /// a deep link to another session. A `panel.session` frame matters only through its attention
 /// group; an older peer's frame without one is ignored.
 pub fn classify_frame(frame: &Value) -> PanelFrame {
+    if frame.get("type").and_then(Value::as_str) == Some("panel.sessionRemoved") {
+        return frame.get("sessionRef").and_then(Value::as_str)
+            .filter(|raw| SessionRef::parse(raw).is_ok())
+            .map(|raw| PanelFrame::LeftNeedsYou { session_ref: raw.to_owned() })
+            .unwrap_or(PanelFrame::Ignore);
+    }
     if frame.get("type").and_then(Value::as_str) == Some("panel.session") {
         return classify_session_frame(frame);
     }
@@ -78,6 +84,21 @@ pub fn classify_frame(frame: &Value) -> PanelFrame {
         },
         _ => PanelFrame::Ignore,
     }
+}
+
+#[test]
+fn session_removed_cancels_a_held_push_without_admitting_a_push() {
+    let gate = DecisionGate::default();
+    let now = Instant::now();
+    assert_eq!(gate.admit("mac:first", "p1", false, false, now), Admission::Send);
+    assert!(matches!(gate.admit("mac:removed", "p2", false, false, now), Admission::Held { .. }));
+    let frame = serde_json::json!({ "type": "panel.sessionRemoved", "sessionRef": "mac:removed" });
+    match classify_frame(&frame) {
+        PanelFrame::LeftNeedsYou { session_ref } => assert!(gate.left_needs_you(&session_ref)),
+        other => panic!("removal must only cancel: {other:?}"),
+    }
+    assert!(!gate.left_needs_you("mac:removed"));
+    assert_eq!(classify_frame(&serde_json::json!({ "type": "panel.sessionRemoved" })), PanelFrame::Ignore);
 }
 
 fn classify_session_frame(frame: &Value) -> PanelFrame {

@@ -428,7 +428,7 @@ mod tests {
         let request: DaemonRequest =
             serde_json::from_str(r#"{"type":"acknowledgeAgentOutcome","sessionId":"s"}"#).unwrap();
         assert!(
-            matches!(request, DaemonRequest::AcknowledgeAgentOutcome { ref session_id } if session_id == "s")
+            matches!(request, DaemonRequest::AcknowledgeAgentOutcome { ref session_id, .. } if session_id == "s")
         );
     }
 }
