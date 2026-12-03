@@ -65,7 +65,10 @@ function Harness({ project, services, capture }: {
     services,
   });
   capture(store);
-  const coordinator = useMemo(() => new NotificationCoordinator({ isWindowFocused: () => false }), []);
+  // This harness proves where SSH activity is routed, not how long the desktop banner waits:
+  // the 2s completion grace is covered with fake timers in notificationCoordinator.test.ts, so
+  // announcing immediately keeps the assertion below free of timer coupling.
+  const coordinator = useMemo(() => new NotificationCoordinator({ isWindowFocused: () => false, completionSettleMs: 0 }), []);
   useEffect(() => store.subscribeActivityNotification((event) => {
     coordinator.handleAgentStateChange({ ...event, nextState: event.state });
   }), [store.subscribeActivityNotification, coordinator]);
