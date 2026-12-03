@@ -22,6 +22,9 @@ pub mod parent_watch;
 pub mod pending_input;
 pub mod policy;
 
+#[cfg(test)]
+mod status_projection_invariants_tests;
+
 /// Capability string the daemon advertises in `GetCapabilities` for local agent control.
 pub const AGENT_CONTROL_CAPABILITY: &str = "agentControlV1";
 
