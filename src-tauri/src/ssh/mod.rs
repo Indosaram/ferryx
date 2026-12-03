@@ -32,6 +32,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshHost {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<crate::remote::machine_protocol::Platform>,
     pub id: String,
     pub label: String,
     pub hostname: String,
@@ -76,6 +78,8 @@ impl<'de> Deserialize<'de> for SshHost {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct RawSshHost {
+            #[serde(default)]
+            os: Option<crate::remote::machine_protocol::Platform>,
             id: Option<String>,
 
             label: Option<String>,
@@ -185,6 +189,7 @@ impl<'de> Deserialize<'de> for SshHost {
         let shell = raw.shell.filter(|s| !s.trim().is_empty());
 
         Ok(SshHost {
+            os: raw.os,
             id,
             label,
             hostname,
@@ -270,6 +275,7 @@ mod tests {
 
     fn host(username: Option<&str>, hostname: &str, port: Option<u16>) -> SshHost {
         SshHost {
+            os: None,
             id: "h1".into(),
             label: "l".into(),
             hostname: hostname.into(),
@@ -312,6 +318,24 @@ mod tests {
         assert_eq!(host.username.as_deref(), Some("u"));
         assert_eq!(host.source, SshHostSource::Config);
         assert!(host.identity_file.is_none());
+        assert_eq!(host.os, None);
+        assert!(serde_json::to_value(host).unwrap().get("os").is_none());
+    }
+
+    #[test]
+    fn serde_round_trips_discovered_os_and_rejects_invalid_os() {
+        let original = SshHost {
+            os: Some(crate::remote::machine_protocol::Platform::Macos),
+            ..host(Some("user"), "mac", None)
+        };
+        let json = serde_json::to_value(&original).unwrap();
+        assert_eq!(json["os"], "macos");
+        assert_eq!(serde_json::from_value::<SshHost>(json).unwrap(), original);
+        for invalid in [serde_json::json!("unknown"), serde_json::json!(42)] {
+            assert!(serde_json::from_value::<SshHost>(serde_json::json!({
+                "id": "box", "hostname": "box", "os": invalid,
+            })).is_err());
+        }
     }
 
     #[test]

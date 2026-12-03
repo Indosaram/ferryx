@@ -1,6 +1,7 @@
 use crate::ipc::{run_blocking, IpcError, IpcErrorCode};
 use crate::ssh::config::parse_ssh_config;
 use crate::ssh::SshHost;
+use crate::remote::machine_protocol::Platform;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -80,13 +81,14 @@ mod tailscale_sync_tests {
     }
 
     fn host(id: &str, name: &str, source: crate::ssh::SshHostSource) -> SshHost {
-        SshHost { id: id.into(), label: name.into(), hostname: name.into(), username: Some("alice".into()), port: Some(2222), identity_file: Some("~/.ssh/id_test".into()), jump_host: Some("bastion".into()), source, auth_method: crate::ssh::SshAuthMethod::Key, disabled: None, shell: None }
+        SshHost { os: None, id: id.into(), label: name.into(), hostname: name.into(), username: Some("alice".into()), port: Some(2222), identity_file: Some("~/.ssh/id_test".into()), jump_host: Some("bastion".into()), source, auth_method: crate::ssh::SshAuthMethod::Key, disabled: None, shell: None }
     }
 
     #[test]
     fn merge_preserves_saved_identity_credentials_and_stable_node_updates() {
         let p = peer("node-a", true);
-        let alias = host("cfg-box", &p.hostname, crate::ssh::SshHostSource::Config);
+        let mut alias = host("cfg-box", &p.hostname, crate::ssh::SshHostSource::Config);
+        alias.os = Some(Platform::Linux);
         let mut store = SshHostStore { hosts: vec![alias.clone()], tombstones: Vec::new() };
         merge_tailscale_peers(&mut store, std::slice::from_ref(&p), std::slice::from_ref(&alias));
         assert_eq!(store.hosts, vec![alias.clone()]);
@@ -97,6 +99,7 @@ mod tailscale_sync_tests {
         merge_tailscale_peers(&mut imported, std::slice::from_ref(&p), &[alias]);
         assert_eq!(imported.hosts[0].id, "tailscale:node-a");
         assert_eq!(imported.hosts[0].username.as_deref(), Some("alice"));
+        assert_eq!(imported.hosts[0].os, Some(Platform::Linux));
         imported.hosts[0].label = "Custom label".into();
         let changed = TailscaleSshPeer { ipv4: "100.64.9.9".into(), hostname: "new-name".into(), dns_name: None, ..p.clone() };
         merge_tailscale_peers(&mut imported, &[changed], &[]);
@@ -107,6 +110,169 @@ mod tailscale_sync_tests {
         imported.tombstones.push("tailscale:node-a".into());
         merge_tailscale_peers(&mut imported, &[p], &[]);
         assert!(imported.hosts.is_empty());
+    }
+
+    #[test]
+    fn platform_normalization_and_merge_updates_are_conservative() {
+        for (raw, expected) in [
+            ("darwin", Some(Platform::Macos)),
+            ("MACOS", Some(Platform::Macos)),
+            ("linux", Some(Platform::Linux)),
+            ("windows", Some(Platform::Windows)),
+            ("FreeBSD", None),
+            ("malformed", None),
+            ("", None),
+        ] {
+            assert_eq!(normalize_platform_os(Some(raw)), expected);
+        }
+        assert_eq!(normalize_platform_os(None), None);
+        let mut p = peer("box", true);
+        let mut store = SshHostStore::default();
+        merge_tailscale_peers(&mut store, &[p.clone()], &[]);
+        assert_eq!(store.hosts[0].os, Some(Platform::Linux));
+        p.os = Some("darwin".into());
+        merge_tailscale_peers(&mut store, &[p.clone()], &[]);
+        assert_eq!(store.hosts[0].os, Some(Platform::Macos));
+        p.os = Some("unknown".into());
+        merge_tailscale_peers(&mut store, &[p], &[]);
+        assert_eq!(store.hosts[0].os, Some(Platform::Macos));
+    }
+
+    fn discovered_environment() -> crate::ssh::runtime::RemoteEnvironment {
+        crate::ssh::runtime::RemoteEnvironment {
+            os: Some(Platform::Macos),
+            platform: crate::ssh::runtime::RemotePlatform::Posix,
+            executor: crate::ssh::runtime::RemoteExecutor::Sh,
+            version: "Darwin".into(), home: "/Users/test".into(), temp: "/tmp".into(), git: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_saves_discovered_os_and_keeps_the_refreshed_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.json");
+        let status = crate::remote::discovery::tailscale::TailscaleSshStatus {
+            peers: vec![peer("box", true)], self_ipv4: None,
+        };
+        let result = sync_tailscale_peers_with(path.clone(), status, Some(Vec::new()), |host, _| async move {
+            sync_tailscale_target_with(host, || async { Ok(discovered_environment()) }, |_| async { Ok(()) }).await
+        }).await.unwrap();
+        assert_eq!(result.targets.len(), 1);
+        assert_eq!(result.hosts[0].os, Some(Platform::Macos));
+        assert_eq!(result.targets[0].host, result.hosts[0]);
+        assert_eq!(load_store(&path).unwrap().hosts, result.hosts);
+    }
+
+    #[tokio::test]
+    async fn stale_probe_cannot_stamp_a_replaced_or_deleted_endpoint() {
+        // Each barrier is registered before the probe task starts; no scheduling sleeps.
+        for mutation in ["hostname", "username", "port", "jump_host", "delete"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("hosts.json");
+            let probed = host("same-id", "original", crate::ssh::SshHostSource::Manual);
+            save_store(&path, &SshHostStore { hosts: vec![probed.clone()], tombstones: Vec::new() }).unwrap();
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+            let probe_path = path.clone();
+            let pending = tokio::spawn(async move {
+                started_tx.send(()).unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(5), resume_rx).await.unwrap().unwrap();
+                persist_discovered_ssh_os(&probe_path, &probed, Some(Platform::Macos))
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), started_rx).await.unwrap().unwrap();
+            {
+                let _guard = lock_ssh_store();
+                let mut current = load_store(&path).unwrap();
+                match mutation {
+                    "hostname" => current.hosts[0].hostname = "replacement".into(),
+                    "username" => current.hosts[0].username = Some("replacement".into()),
+                    "port" => current.hosts[0].port = Some(2223),
+                    "jump_host" => current.hosts[0].jump_host = Some("replacement".into()),
+                    "delete" => current.hosts.clear(),
+                    _ => unreachable!(),
+                }
+                save_store(&path, &current).unwrap();
+            }
+            let before = std::fs::read(&path).unwrap();
+            resume_tx.send(()).unwrap();
+            assert!(tokio::time::timeout(std::time::Duration::from_secs(5), pending).await.unwrap().unwrap().unwrap().is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn update_host_preserves_os_and_unknown_discovery_never_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.json");
+        let mut saved = host("box", "box", crate::ssh::SshHostSource::Manual);
+        saved.os = Some(Platform::Macos);
+        update_host_in_store(&path, saved.clone()).unwrap();
+        let mut edited = saved.clone();
+        edited.os = None;
+        edited.label = "renamed".into();
+        let hosts = update_host_in_store(&path, edited.clone()).unwrap();
+        assert_eq!(hosts[0].os, Some(Platform::Macos));
+        assert_eq!(hosts[0].label, "renamed");
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(persist_discovered_ssh_os(&path, &edited, None).unwrap(), Some(hosts[0].clone()));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(persist_discovered_ssh_os(&path, &edited, Some(Platform::Macos)).unwrap(), Some(hosts[0].clone()));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn sync_discards_targets_edited_or_deleted_while_detection_is_pending() {
+        for deleted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("hosts.json");
+            let status = crate::remote::discovery::tailscale::TailscaleSshStatus {
+                peers: vec![peer("box", true)], self_ipv4: None,
+            };
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+            let barriers = std::sync::Arc::new(Mutex::new(Some((started_tx, resume_rx))));
+            let sync_path = path.clone();
+            let pending = tokio::spawn(async move {
+                sync_tailscale_peers_with(sync_path, status, Some(Vec::new()), move |host, _| {
+                    let (started, resume) = barriers.lock().unwrap().take().unwrap();
+                    async move {
+                        sync_tailscale_target_with(host, || async move {
+                            started.send(()).unwrap();
+                            tokio::time::timeout(std::time::Duration::from_secs(5), resume).await.unwrap().unwrap();
+                            Ok(discovered_environment())
+                        }, |_| async { Ok(()) }).await
+                    }
+                }).await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), started_rx).await.unwrap().unwrap();
+            {
+                let _guard = lock_ssh_store();
+                let mut current = load_store(&path).unwrap();
+                if deleted {
+                    current.hosts.clear();
+                } else {
+                    current.hosts[0].hostname = "replacement".into();
+                    current.hosts[0].os = None;
+                }
+                save_store(&path, &current).unwrap();
+            }
+            let before = std::fs::read(&path).unwrap();
+            resume_tx.send(()).unwrap();
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), pending).await.unwrap().unwrap().unwrap();
+            assert!(result.targets.is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(result.hosts.iter().all(|host| host.os.is_none()));
+        }
+    }
+
+    #[test]
+    fn malformed_store_is_reported_without_overwriting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.json");
+        std::fs::write(&path, b"{not-json").unwrap();
+        let probed = host("box", "box", crate::ssh::SshHostSource::Manual);
+        assert!(persist_discovered_ssh_os(&path, &probed, Some(Platform::Linux)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{not-json");
     }
 
     #[tokio::test]
@@ -249,7 +415,7 @@ mod tailscale_sync_tests {
 
     #[tokio::test]
     async fn target_reports_authentication_and_provisioning_failures() {
-        let env = crate::ssh::runtime::RemoteEnvironment { platform: crate::ssh::runtime::RemotePlatform::Posix, executor: crate::ssh::runtime::RemoteExecutor::Sh, version: "Linux".into(), home: "/home/test".into(), temp: "/tmp".into(), git: true };
+        let env = crate::ssh::runtime::RemoteEnvironment { os: None, platform: crate::ssh::runtime::RemotePlatform::Posix, executor: crate::ssh::runtime::RemoteExecutor::Sh, version: "Linux".into(), home: "/home/test".into(), temp: "/tmp".into(), git: true };
         let h = host("test", "host", crate::ssh::SshHostSource::Tailscale);
         let failed = sync_tailscale_target_with(h.clone(), || async { Err(IpcError::new(IpcErrorCode::IoError, "authentication failed")) }, |_| async { panic!("must not provision after failed detection") }).await.unwrap();
         assert!(!failed.reachable);
@@ -411,7 +577,7 @@ pub async fn cmd_ssh_read_system_config<R: Runtime>(
     .await
 }
 
-fn load_store(path: &PathBuf) -> Result<SshHostStore, IpcError> {
+fn load_store(path: &Path) -> Result<SshHostStore, IpcError> {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
             IpcError::new(
@@ -427,7 +593,7 @@ fn load_store(path: &PathBuf) -> Result<SshHostStore, IpcError> {
     }
 }
 
-fn save_store(path: &PathBuf, store: &SshHostStore) -> Result<(), IpcError> {
+fn save_store(path: &Path, store: &SshHostStore) -> Result<(), IpcError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             IpcError::new(
@@ -463,6 +629,48 @@ fn save_store(path: &PathBuf, store: &SshHostStore) -> Result<(), IpcError> {
     })?;
     crate::ssh::projects::invalidate_store_memo(path);
     Ok(())
+}
+
+/// Fence OS results against concurrent deletion or routing changes.
+fn persist_discovered_ssh_os(
+    store_path: &Path,
+    probed_host: &SshHost,
+    discovered_os: Option<Platform>,
+) -> Result<Option<SshHost>, IpcError> {
+    let _guard = lock_ssh_store();
+    let mut store = load_store(store_path)?;
+    let Some(stored) = store.hosts.iter_mut().find(|host| host.id == probed_host.id) else {
+        return Ok(None);
+    };
+    if (&stored.hostname, &stored.username, stored.port, &stored.jump_host)
+        != (&probed_host.hostname, &probed_host.username, probed_host.port, &probed_host.jump_host)
+    {
+        return Ok(None);
+    }
+    let changed = discovered_os.is_some() && stored.os != discovered_os;
+    if changed {
+        stored.os = discovered_os;
+    }
+    let updated = stored.clone();
+    if changed {
+        save_store(store_path, &store)?;
+    }
+    Ok(Some(updated))
+}
+
+fn update_host_in_store(path: &Path, mut host: SshHost) -> Result<Vec<SshHost>, IpcError> {
+    let _guard = lock_ssh_store();
+    let mut store = load_store(path)?;
+    if let Some(slot) = store.hosts.iter_mut().find(|existing| existing.id == host.id) {
+        if host.os.is_none() {
+            host.os = slot.os;
+        }
+        *slot = host;
+    } else {
+        store.hosts.push(host);
+    }
+    save_store(path, &store)?;
+    Ok(store.hosts)
 }
 
 fn now_millis() -> u64 {
@@ -535,22 +743,7 @@ pub async fn cmd_ssh_update_host<R: Runtime>(
     host: SshHost,
 ) -> Result<Vec<SshHost>, IpcError> {
     let path = get_ssh_store_path(&app)?;
-    run_blocking(move || {
-        let _guard = lock_ssh_store();
-        let mut store = load_store(&path)?;
-        if let Some(slot) = store
-            .hosts
-            .iter_mut()
-            .find(|existing| existing.id == host.id)
-        {
-            *slot = host;
-        } else {
-            store.hosts.push(host);
-        }
-        save_store(&path, &store)?;
-        Ok(store.hosts)
-    })
-    .await
+    run_blocking(move || update_host_in_store(&path, host)).await
 }
 
 #[cfg(feature = "desktop")]
@@ -614,19 +807,23 @@ pub async fn ssh_test_connection_summary(host: SshHost) -> SshTargetSummary {
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
-pub async fn cmd_ssh_test_connection(
+pub async fn cmd_ssh_test_connection<R: Runtime>(
+    app: AppHandle<R>,
     daemon_client: tauri::State<'_, std::sync::Arc<crate::daemon::client::DaemonClient>>,
     host: SshHost,
     candidate_password: Option<crate::ssh::password::Password>,
 ) -> Result<SshTargetSummary, IpcError> {
+    let path = get_ssh_store_path(&app)?;
     let _transaction = SSH_CREDENTIAL_TRANSACTION.lock().await;
     if let Some(password) = candidate_password {
         let candidate = crate::ssh::password::push_candidate(&host, password)?;
-        let summary = ssh_test_connection_summary(host.clone()).await;
+        let mut summary = ssh_test_connection_summary(host.clone()).await;
         drop(candidate);
+        persist_connection_os(path, &mut summary).await?;
         return Ok(summary);
     }
-    let summary = ssh_test_connection_summary(host.clone()).await;
+    let mut summary = ssh_test_connection_summary(host.clone()).await;
+    persist_connection_os(path, &mut summary).await?;
     let authentication_stage_failed = summary
         .diagnostic
         .as_ref()
@@ -638,6 +835,18 @@ pub async fn cmd_ssh_test_connection(
         clear_password_in_daemon(&daemon_client, host).await?;
     }
     Ok(summary)
+}
+
+#[cfg(feature = "desktop")]
+async fn persist_connection_os(path: PathBuf, summary: &mut SshTargetSummary) -> Result<(), IpcError> {
+    if let Some(environment) = &summary.environment {
+        let os = environment.os;
+        let probed_host = summary.host.clone();
+        if let Some(updated) = run_blocking(move || persist_discovered_ssh_os(&path, &probed_host, os)).await? {
+            summary.host = updated;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "desktop")]
@@ -1202,9 +1411,17 @@ where
         }
     }
     let (hosts, targets) = run_blocking(move || {
+        let mut refreshed = Vec::with_capacity(targets.len());
+        for mut target in targets {
+            let os = target.environment.as_ref().and_then(|environment| environment.os);
+            if let Some(updated_host) = persist_discovered_ssh_os(&path, &target.host, os)? {
+                target.host = updated_host;
+                refreshed.push(target);
+            }
+        }
         let _guard = lock_ssh_store();
         let current = load_store(&path)?;
-        let valid: Vec<_> = targets.into_iter().filter(|target| current.hosts.iter().any(|host| host.id == target.host.id && host == &target.host)).collect();
+        let valid: Vec<_> = refreshed.into_iter().filter(|target| current.hosts.iter().any(|host| host.id == target.host.id && host == &target.host)).collect();
         Ok((current.hosts, valid))
     }).await?;
     Ok(SshTailscaleSyncResult { hosts, targets, discovery_error: None })
@@ -1261,6 +1478,15 @@ where
     Ok(SshTargetSummary { host, reachable: true, last_error: None, environment: Some(environment), helper, diagnostic: None, checked_at: now_millis() })
 }
 
+fn normalize_platform_os(raw: Option<&str>) -> Option<Platform> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "darwin" | "macos" => Some(Platform::Macos),
+        "linux" => Some(Platform::Linux),
+        "windows" => Some(Platform::Windows),
+        _ => None,
+    }
+}
+
 fn merge_tailscale_peers(store: &mut SshHostStore, peers: &[crate::remote::discovery::tailscale::TailscaleSshPeer], config_hosts: &[SshHost]) {
     for peer in peers {
         let id = format!("tailscale:{}", peer.node_id);
@@ -1270,7 +1496,7 @@ fn merge_tailscale_peers(store: &mut SshHostStore, peers: &[crate::remote::disco
         let saved = store.hosts.iter().find(|host| host.id == id)
             .or_else(|| store.hosts.iter().find(|host| tailnet_host_matches(host, peer)));
         let matched = saved.or_else(|| config_hosts.iter().find(|host| tailnet_host_matches(host, peer)));
-        let host = if let Some(existing) = matched {
+        let mut host = if let Some(existing) = matched {
             let mut host = existing.clone();
             if store.tombstones.contains(&host.key()) || store.tombstones.contains(&id) { continue; }
             if saved.is_none() {
@@ -1282,8 +1508,11 @@ fn merge_tailscale_peers(store: &mut SshHostStore, peers: &[crate::remote::disco
             }
             host
         } else {
-            SshHost { id: id.clone(), label: peer.dns_name.clone().unwrap_or_else(|| peer.hostname.clone()), hostname: peer.ipv4.clone(), username: None, port: None, identity_file: None, jump_host: None, source: crate::ssh::SshHostSource::Tailscale, auth_method: crate::ssh::SshAuthMethod::Agent, disabled: None, shell: None }
+            SshHost { os: None, id: id.clone(), label: peer.dns_name.clone().unwrap_or_else(|| peer.hostname.clone()), hostname: peer.ipv4.clone(), username: None, port: None, identity_file: None, jump_host: None, source: crate::ssh::SshHostSource::Tailscale, auth_method: crate::ssh::SshAuthMethod::Agent, disabled: None, shell: None }
         };
+        if let Some(os) = normalize_platform_os(peer.os.as_deref()) {
+            host.os = Some(os);
+        }
         if let Some(index) = store.hosts.iter().position(|current| current.id == host.id) {
             store.hosts[index] = host;
         } else if !store.hosts.iter().any(|current| current.id == id) {
@@ -1678,6 +1907,7 @@ mod tests {
     fn store_round_trips_through_json() {
         let store = SshHostStore {
             hosts: vec![SshHost {
+                os: None,
                 id: "h1".into(),
                 label: "win".into(),
                 hostname: "maho-win".into(),
@@ -1936,6 +2166,7 @@ Host dev-box
         let dir = tempfile::tempdir().expect("temporary store");
         let path = dir.path().join("ssh_hosts.json");
         let host = SshHost {
+            os: None,
             id: "h1".into(),
             label: "Host 1".into(),
             hostname: "127.0.0.1".into(),

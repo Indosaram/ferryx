@@ -576,6 +576,7 @@ mod tests {
 
     fn host(hostname: &str) -> SshHost {
         SshHost {
+            os: None,
             id: "t".into(),
             label: "t".into(),
             hostname: hostname.into(),

@@ -356,6 +356,7 @@ async fn direct_ssh_real_transport_registration_and_pty() {
         .unwrap();
     let qa_config = qa::QaConfig {
         host: SshHost {
+            os: None,
             id: "qa-loopback".into(),
             label: "QA seam regression".into(),
             hostname: "127.0.0.1".into(),
@@ -476,6 +477,7 @@ async fn exercise_child(root: &Path) {
         .unwrap();
     assert!(user.status.success());
     let mut host = SshHost {
+        os: None,
         id: "real-test-host".into(),
         label: "Loopback SSH".into(),
         hostname: "127.0.0.1".into(),
@@ -1309,6 +1311,7 @@ async fn remote_ssh_first_spawn_provisions_qualified_helper_child() {
     let user = std::process::Command::new("id").arg("-un").output().unwrap();
     assert!(user.status.success());
     let host = SshHost {
+        os: None,
         // Short id on purpose: `host_slug` appends "-" plus 32 hex characters, and the
         // fixture root must stay short enough for the helper's socket path.
         id: "fx".into(),

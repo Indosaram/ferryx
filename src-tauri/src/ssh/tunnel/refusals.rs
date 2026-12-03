@@ -37,6 +37,7 @@ mod tests {
 
     fn host() -> SshHost {
         SshHost {
+            os: None,
             id: "host-one".into(),
             label: "Test host".into(),
             hostname: "example.test".into(),

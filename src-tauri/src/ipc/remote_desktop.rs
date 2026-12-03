@@ -5143,6 +5143,7 @@ mod transport {
             use crate::ssh::{SshAuthMethod, SshHost, SshHostSource};
 
             let host = SshHost {
+                os: None,
                 id: "win-1".into(),
                 label: "Windows Box".into(),
                 hostname: "100.80.1.9".into(),
@@ -5162,6 +5163,7 @@ mod transport {
             assert!(posix_cmd.contains("RD_HOST_OFFLINE"));
 
             let win_env = RemoteEnvironment {
+                os: None,
                 platform: RemotePlatform::Windows,
                 executor: RemoteExecutor::Powershell,
                 version: "5.1".into(),

@@ -285,6 +285,7 @@ mod tests {
 
     fn environment() -> RemoteEnvironment {
         RemoteEnvironment {
+            os: None,
             platform: RemotePlatform::Posix,
             executor: RemoteExecutor::Sh,
             version: "test".into(),

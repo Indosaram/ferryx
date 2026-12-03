@@ -6,6 +6,7 @@ pub(crate) fn fixture() -> (tempfile::TempDir, PathBuf, SshHost) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ssh_hosts.json");
     let host = SshHost {
+        os: None,
         id: "h1".into(),
         label: "Host".into(),
         hostname: "127.0.0.1".into(),

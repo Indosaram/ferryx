@@ -6,6 +6,7 @@ fn fixture() -> (tempfile::TempDir, Arc<RemoteGatewayState>, String) {
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("ssh_hosts.json");
     let host = SshHost {
+        os: None,
         id: "build".into(),
         label: "Build".into(),
         hostname: "build.invalid".into(),

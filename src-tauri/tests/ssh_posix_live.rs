@@ -5,6 +5,7 @@ use std::time::Duration;
 #[ignore = "requires FERRYX_SSH_POSIX_HOST and a trusted POSIX SSH endpoint"]
 async fn posix_environment_directory_and_real_pty() {
     let host = SshHost {
+        os: None,
         id: "posix-live-qa".into(),
         label: "POSIX live QA".into(),
         hostname: std::env::var("FERRYX_SSH_POSIX_HOST").expect("explicit POSIX QA host"),

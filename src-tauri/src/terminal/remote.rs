@@ -2172,6 +2172,7 @@ mod tests {
             },
             config: RemoteSessionConfig {
                 host: SshHost {
+                    os: None,
                     id: "test-host".to_string(),
                     label: "test-host".to_string(),
                     hostname: "127.0.0.1".to_string(),
@@ -2185,6 +2186,7 @@ mod tests {
                     shell: None,
                 },
                 environment: RemoteEnvironment {
+                    os: None,
                     platform: crate::ssh::runtime::RemotePlatform::Posix,
                     executor: crate::ssh::runtime::RemoteExecutor::Sh,
                     version: "test".to_string(),

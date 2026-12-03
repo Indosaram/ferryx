@@ -379,6 +379,7 @@ mod memo_tests {
         let dir = tempfile::tempdir().unwrap();
         let host_path = dir.path().join("ssh_hosts.json");
         let host = SshHost {
+            os: None,
             id: "h1".into(),
             label: "Host 1".into(),
             hostname: "127.0.0.1".into(),

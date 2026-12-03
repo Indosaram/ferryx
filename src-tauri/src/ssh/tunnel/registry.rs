@@ -720,7 +720,7 @@ mod tests {
     static PORT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn host() -> SshHost {
-        SshHost { id: uuid::Uuid::new_v4().to_string(), label: "fixture".into(), hostname: "127.0.0.1".into(), username: None, port: Some(allocate_port().unwrap()), identity_file: None, jump_host: None, source: SshHostSource::Manual, auth_method: SshAuthMethod::Key, disabled: None, shell: None }
+        SshHost { os: None, id: uuid::Uuid::new_v4().to_string(), label: "fixture".into(), hostname: "127.0.0.1".into(), username: None, port: Some(allocate_port().unwrap()), identity_file: None, jump_host: None, source: SshHostSource::Manual, auth_method: SshAuthMethod::Key, disabled: None, shell: None }
     }
     fn spec(port: Option<u16>) -> TunnelSpec {
         TunnelSpec { id: TunnelSpecId("saved".into()), label: "database".into(), local_port: port, remote_host: "127.0.0.1".into(), remote_port: allocate_port().unwrap(), enabled: true }

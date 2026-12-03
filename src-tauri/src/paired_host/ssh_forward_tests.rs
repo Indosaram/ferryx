@@ -4,6 +4,7 @@ use crate::ssh::{SshAuthMethod, SshHostSource};
 
 fn sample_host(id: &str, label: &str, hostname: &str, username: Option<&str>) -> SshHost {
     SshHost {
+        os: None,
         id: id.to_owned(),
         label: label.to_owned(),
         hostname: hostname.to_owned(),

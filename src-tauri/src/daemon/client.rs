@@ -6209,6 +6209,7 @@ mod local_control_isolation_tests {
                             },
                             config: crate::terminal::remote::RemoteSessionConfig {
                                 host: crate::ssh::SshHost {
+                                    os: None,
                                     id: "test-host".to_string(),
                                     label: "test-host".to_string(),
                                     hostname: "127.0.0.1".to_string(),
@@ -6222,6 +6223,7 @@ mod local_control_isolation_tests {
                                     shell: None,
                                 },
                                 environment: crate::ssh::runtime::RemoteEnvironment {
+                                    os: None,
                                     platform: crate::ssh::runtime::RemotePlatform::Posix,
                                     executor: crate::ssh::runtime::RemoteExecutor::Sh,
                                     version: "test".to_string(),

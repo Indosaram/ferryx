@@ -11,6 +11,7 @@ async fn browse_home_child_parent_and_register_without_remote_writes() {
         let fixture = tempfile::tempdir().unwrap();
         let store = fixture.path().join("ssh_hosts.json");
         let host = SshHost {
+            os: None,
             id: "browse-live".into(),
             label: "Browse live QA".into(),
             hostname,

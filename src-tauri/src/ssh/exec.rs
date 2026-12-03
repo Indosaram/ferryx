@@ -170,6 +170,7 @@ mod tests {
         user: Option<&str>,
     ) -> SshHost {
         SshHost {
+            os: None,
             id: "h".into(),
             label: "l".into(),
             hostname: "maho-win".into(),

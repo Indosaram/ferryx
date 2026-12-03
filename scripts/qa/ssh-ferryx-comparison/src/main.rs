@@ -72,6 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 "powershell-direct" => {
                     let env = RemoteEnvironment {
+                        os: None,
                         platform: RemotePlatform::Windows,
                         executor: RemoteExecutor::Powershell,
                         version: "bridge-driver".into(),
@@ -96,6 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "ssh" => {
                     let (_, _, key) = ssh_direct_args.as_ref().expect("SSH args were parsed");
                     let host = SshHost {
+                        os: None,
                         id: "bridge-driver".into(),
                         label: "BridgeConnection driver".into(),
                         hostname: "127.0.0.1".into(),
@@ -106,6 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         source: SshHostSource::Manual,
                         auth_method: SshAuthMethod::Key,
                         disabled: Some(false),
+                        shell: None,
                     };
                     BridgeConnection::spawn(&host, &windows_environment(), &location).await?
                 }
@@ -165,6 +168,7 @@ fn required(
 
 fn windows_environment() -> RemoteEnvironment {
     RemoteEnvironment {
+        os: None,
         platform: RemotePlatform::Windows,
         executor: RemoteExecutor::Powershell,
         version: "bridge-driver".into(),

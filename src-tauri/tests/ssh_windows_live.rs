@@ -6,6 +6,7 @@ use std::time::Duration;
 
 fn host() -> SshHost {
     SshHost {
+        os: None,
         id: "windows-live-qa".into(),
         label: "Windows live QA".into(),
         hostname: std::env::var("FERRYX_SSH_WINDOWS_HOST").expect("explicit Windows QA host"),

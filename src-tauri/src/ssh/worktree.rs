@@ -944,7 +944,7 @@ mod tests {
     async fn preview_rejects_traversal_before_ssh() {
         // Given: an otherwise valid endpoint and a traversal path.
         let host: SshHost = serde_json::from_value(serde_json::json!({"id":"preview-jail","hostname":"never-contact.invalid"})).unwrap();
-        let environment = RemoteEnvironment { platform: RemotePlatform::Posix, executor: super::super::runtime::RemoteExecutor::Sh, version: "test".into(), home: "/tmp".into(), temp: "/tmp".into(), git: true };
+        let environment = RemoteEnvironment { os: None, platform: RemotePlatform::Posix, executor: super::super::runtime::RemoteExecutor::Sh, version: "test".into(), home: "/tmp".into(), temp: "/tmp".into(), git: true };
         // When: previewing outside the repository jail.
         let error = preview_remote_delete(&host, &environment, "/repo", "/repo/../escape").await.unwrap_err();
         // Then: it fails validation without attempting any SSH connection.
@@ -1250,6 +1250,7 @@ mod tests {
         use crate::ssh::{SshAuthMethod, SshHostSource};
 
         let host = SshHost {
+            os: None,
             id: "h1".into(),
             label: "test".into(),
             hostname: "localhost".into(),
@@ -1263,6 +1264,7 @@ mod tests {
             shell: None,
         };
         let env = RemoteEnvironment {
+            os: None,
             platform: RemotePlatform::Posix,
             executor: RemoteExecutor::Sh,
             version: "test".into(),

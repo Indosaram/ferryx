@@ -565,6 +565,7 @@ impl Fixture {
 
         let destination = EchoDestination::start().await;
         let host = SshHost {
+            os: None,
             id: "tunnel-forwarding-fixture".into(),
             label: "loopback sshd".into(),
             hostname: "127.0.0.1".into(),
@@ -1085,6 +1086,7 @@ async fn dead_destination_behind_live_bastion_shows_no_listener() {
     // Nothing listens here: the destination sshd is dead while the bastion is live.
     let dead = free_port();
     let host = SshHost {
+        os: None,
         id: "dead-destination".into(),
         label: "dead destination".into(),
         hostname: "127.0.0.1".into(),
