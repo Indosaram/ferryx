@@ -42,8 +42,8 @@ export function worktreeRowSlot(input: {
 }
 
 /** Needs input outranks the supervisor; the supervisor typing outranks running and unread. */
-export function supervisorSlotWins(slot: SidebarSlotState, remote: boolean, typing: boolean): boolean {
-  return slot !== "waiting" && !remote && typing;
+export function supervisorSlotWins(slot: SidebarSlotState, _remote: boolean, typing: boolean): boolean {
+  return slot !== "waiting" && typing;
 }
 
 /** Static part of a project slot: a listing failure or the paired machine state. */

@@ -282,6 +282,16 @@ describe("sidebarLiveState", () => {
     expect(relay && live.rows[relay.key]).toEqual({ active: false, slot: "waiting", supervisorTyping: false });
   });
 
+  it("lets supervisor typing surface on a remote row when not waiting", () => {
+    const model = buildSidebarModel(fixture());
+    const pairedRow = model.projects.find((p) => p.groupId === "daemon:site")?.worktrees[0];
+    const live = sidebarLiveState(model, {
+      activityByWorktreeKey: { [worktreeActivityKey("daemon:site", "/work/site")]: activity("working") },
+      isSupervisorTyping: () => true,
+    }, "");
+    expect(pairedRow && live.rows[pairedRow.key]).toEqual({ active: false, slot: "working", supervisorTyping: true });
+  });
+
   it("lights up a paired row from its workspace-scoped activity without leaking path-only local data", () => {
     const model = buildSidebarModel(fixture());
     const pairedRow = model.projects.find((p) => p.groupId === "daemon:site")?.worktrees[0];
