@@ -1,4 +1,5 @@
 import { JSDOM } from "jsdom";
+import type { LaneLifecycleModel, LaneLifecycleTransport } from "./lib/sidebarPersistence";
 
 if (typeof window === "undefined") {
   const dom = new JSDOM("<!DOCTYPE html><html><body></body></html>", { url: "http://localhost:3000" });
@@ -314,7 +315,7 @@ const {
   SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY,
   SIDEBAR_OPEN_STORAGE_KEY,
 } = await import("./lib/storageKeys");
-const { setLaneLifecycleTransport, type LaneLifecycleModel, type LaneLifecycleTransport } = await import("./lib/sidebarPersistence");
+const { setLaneLifecycleTransport } = await import("./lib/sidebarPersistence");
 const { saveNotificationSettings } = await import("./lib/notificationSettings");
 const { emptyPanelSnapshot } = await import("./lib/supervisorPanel/emptySnapshot");
 const { resetDaemonAttentionForTest } = await import("./lib/attentionFeed");

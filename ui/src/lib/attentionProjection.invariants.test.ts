@@ -195,7 +195,7 @@ describe("UI single-source attention projection architectural invariants", () =>
             "s-fail": { state: "done", title: "Fail", isAgent: true, failed: true, completedAtMs: NOW - 2_000 },
             "s-done": { state: "done", title: "Done", isAgent: true, completedAtMs: NOW - 3_000 },
             "s-work": { state: "working", title: "Working", isAgent: true },
-            "s-seen": { state: "done", title: "Seen", isAgent: true, seen: true, completedAtMs: NOW - 4_000 },
+            "s-seen": { state: "done", title: "Seen", isAgent: true, seen: true, completedAtMs: NOW - 4_000, lastSeenAtMs: NOW - 3_500 },
           },
         }],
         expectedKeys: ["local:s-wait", "local:s-fail", "local:s-done"],

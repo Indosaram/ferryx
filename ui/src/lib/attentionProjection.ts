@@ -103,7 +103,7 @@ export function selectUnifiedInboxItems(input: UnifiedInboxInput): UnifiedInboxI
       const daemon = ref ? fleet.get(ref) : undefined;
       const judged = daemon?.attention ? { ...daemon.attention, episodeId: daemon.episodeId,
         completedAtMs: daemon.completedAtMs, lastSeenAtMs: daemon.lastSeenAtMs,
-        leaseExpiresAtMs: daemon.leaseExpiresAtMs, read: daemon.attention.axes.read === "read" } : undefined;
+        leaseExpiresAtMs: daemon.leaseExpiresAtMs, read: daemon.attention.axes?.read === "read" } : undefined;
       if (daemon && isSessionLeaseStale(daemon, nowMs)
         && (groupOf(daemon) === "working" || groupOf(daemon) === "needsYou")) continue;
       const activity = withAttention(workspace.activityBySessionId?.[session.sessionId],
