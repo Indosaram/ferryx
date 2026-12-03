@@ -387,6 +387,9 @@ pub struct InventoryChangeEvent {
 
 pub type InventoryEventSink = Arc<dyn Fn(InventoryChangeEvent) + Send + Sync>;
 
+use super::platform_view::{HostPlatformView, PlatformBook, PlatformSink};
+use crate::remote::machine_protocol::Platform;
+
 struct Owner {
     directory: PathBuf,
     inventory: Option<std::result::Result<Inventory, InventoryError>>,
@@ -403,6 +406,8 @@ pub struct PairedHostService {
     pub(crate) event_sink: Option<InventoryEventSink>,
     pub(crate) reachability: Arc<Mutex<ReachabilityBook>>,
     pub(crate) reachability_sink: Option<ReachabilitySink>,
+    pub(crate) platform: Arc<Mutex<PlatformBook>>,
+    platform_sink: Arc<Mutex<Option<PlatformSink>>>,
     authority_changes: tokio::sync::watch::Sender<(u64, String)>,
     pub(crate) reconcile_state: super::account_reconcile::ReconcileState,
     #[cfg(test)]
@@ -431,6 +436,8 @@ impl PairedHostService {
             event_sink: None,
             reachability: Arc::new(Mutex::new(ReachabilityBook::default())),
             reachability_sink: None,
+            platform: Arc::new(Mutex::new(PlatformBook::default())),
+            platform_sink: Arc::new(Mutex::new(None)),
             authority_changes: tokio::sync::watch::channel((0, String::new())).0,
             reconcile_state: super::account_reconcile::ReconcileState::default(),
             #[cfg(test)]
@@ -441,6 +448,47 @@ impl PairedHostService {
     }
     pub fn set_event_sink(&mut self, sink: InventoryEventSink) {
         self.event_sink = Some(sink);
+    }
+    pub fn set_platform_sink(&self, sink: PlatformSink) {
+        *self.platform_sink.lock().expect("platform sink lock") = Some(sink);
+    }
+
+    pub async fn record_platform(&self, host_id: String, generation: Epoch, platform: Platform) -> bool {
+        self.update_platform(host_id, generation, platform, false).await
+    }
+
+    pub async fn seed_platform_if_absent(&self, host_id: String, generation: Epoch, platform: Platform) -> bool {
+        self.update_platform(host_id, generation, platform, true).await
+    }
+
+    async fn update_platform(&self, host_id: String, generation: Epoch, platform: Platform, seed: bool) -> bool {
+        let book = Arc::clone(&self.platform);
+        let sink = Arc::clone(&self.platform_sink);
+        self.run(move |store| {
+            store.read_verified(&host_id, generation)?;
+            let mut book = book.lock().map_err(|_| InventoryError::Unavailable)?;
+            // A repeated observation refreshes the timestamp but does not emit another event.
+            let changed = book.get(&host_id, generation).is_none_or(|entry| entry.platform != platform);
+            let entry = HostPlatformView { host_id, generation, platform, updated_at_ms: now_ms() };
+            let inserted = if seed { book.seed_if_absent(entry.clone()) } else { book.record_probe(entry.clone()) };
+            if inserted && changed {
+                let callback = sink.lock().map_err(|_| InventoryError::Unavailable)?.clone();
+                if let Some(callback) = callback {
+                    callback(entry);
+                }
+            }
+            Ok(inserted)
+        }).await.unwrap_or(false)
+    }
+
+    pub async fn platform_list(&self) -> Result<Vec<HostPlatformView>> {
+        let book = Arc::clone(&self.platform);
+        self.run(move |store| {
+            let book = book.lock().map_err(|_| InventoryError::Unavailable)?;
+            Ok(store.list().into_iter().filter_map(|host| {
+                book.get(&host.host_id, host.generation).cloned()
+            }).collect())
+        }).await
     }
     /// Receives one `HostReachability` per state change (never for a repeated state).
     pub fn set_reachability_sink(&mut self, sink: ReachabilitySink) {
@@ -697,12 +745,19 @@ impl PairedHostService {
     }
     pub async fn forget(&self, host_id: String, expected: Epoch) -> Result<()> {
         let host_id_clone = host_id.clone();
-        self.run(move |store| store.forget(&host_id, expected))
+        let platform = Arc::clone(&self.platform);
+        self.run(move |store| {
+            let mut platform = platform.lock().map_err(|_| InventoryError::Unavailable)?;
+            store.forget(&host_id, expected)?;
+            platform.remove(&host_id);
+            Ok(())
+        })
             .await?;
         // Synchronously drop the forgotten credential's direct worker and route.
         stop_direct(&GLOBAL_DIRECT_ROUTES, &host_id_clone, expected.0);
         super::relay_mux::evict_host(&host_id_clone);
         self.drop_reachability(&host_id_clone);
+
         self.authority_changed(&host_id_clone);
         if let Some(sink) = &self.event_sink {
             sink(InventoryChangeEvent {
@@ -728,8 +783,11 @@ impl PairedHostService {
     ) {
         let view = {
             let id = host_id.clone();
+            let platform = Arc::clone(&self.platform);
             self.run(move |store| {
+                let mut platform = platform.lock().map_err(|_| InventoryError::Unavailable)?;
                 store.mark_auth_unavailable(&id, generation, true)?;
+                platform.remove(&id);
                 store
                     .list()
                     .into_iter()
@@ -755,6 +813,7 @@ impl PairedHostService {
                 "paired host revoked after a confirmed auth failure; device token cleared"
             );
             self.drop_reachability(&host_id);
+
             self.authority_changed(&host_id);
             // Only the revoked (captured) generation is stopped; a newer worker survives.
             stop_direct(&GLOBAL_DIRECT_ROUTES, &host_id, generation.0);

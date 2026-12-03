@@ -481,7 +481,7 @@ fn probe_loop_skips_hosts_without_a_machine_grant() {
 }
 
 #[cfg(unix)]
-async fn fake_daemon(
+pub(crate) async fn fake_daemon(
     capabilities: Vec<&'static str>,
 ) -> (tempfile::TempDir, crate::daemon::client::DaemonClient, tokio::task::JoinHandle<()>) {
     use crate::daemon::protocol::{DaemonRequest, DAEMON_PROTOCOL_VERSION};
@@ -507,6 +507,10 @@ async fn fake_daemon(
                         Ok(DaemonRequest::PairedHostReachabilityList) => json!({
                             "type": "pairedHostReachabilityListOk",
                             "entries": [{"hostId":"https://relay.example/host/a","generation":"2","state":"offline","checkedAtMs":5,"lastError":null}]
+                        }),
+                        Ok(DaemonRequest::PairedHostPlatformList) if caps.contains(&super::super::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY) => json!({
+                            "type": "pairedHostPlatformListOk",
+                            "entries": [{"hostId":"https://relay.example/host/a","generation":"2","platform":"linux","updatedAtMs":5}]
                         }),
                         Ok(DaemonRequest::PairedHostRouteList) => json!({
                             "type": "pairedHostRouteListOk",

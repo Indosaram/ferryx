@@ -15,6 +15,7 @@ pub mod path_select;
 pub mod account_reconcile;
 pub mod inventory;
 pub mod projects;
+pub mod platform_view;
 pub mod reachability;
 pub mod relay_mux;
 pub mod route_view;
@@ -29,6 +30,9 @@ mod proxy_tests;
 
 #[cfg(test)]
 mod inventory_tests;
+
+#[cfg(test)]
+mod platform_view_tests;
 
 #[cfg(all(test, unix))]
 mod native_ambiguity_tests;

@@ -169,6 +169,28 @@ pub async fn paired_host_reachability_list(
     reachability_list_view(&daemon).await
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedHostPlatformList {
+    pub supported: bool,
+    pub entries: Vec<crate::paired_host::platform_view::HostPlatformView>,
+}
+
+pub async fn platform_list_view(daemon: &DaemonClient) -> Result<PairedHostPlatformList> {
+    Ok(match daemon.paired_host_platform_list().await? {
+        Some(entries) => PairedHostPlatformList { supported: true, entries },
+        None => PairedHostPlatformList { supported: false, entries: Vec::new() },
+    })
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn paired_host_platform_list(
+    daemon: State<'_, Arc<DaemonClient>>,
+) -> Result<PairedHostPlatformList> {
+    platform_list_view(&daemon).await
+}
+
 /// Mirrors `PairedHostRouteList` in ui/src/lib/pairedHostRoute.ts.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

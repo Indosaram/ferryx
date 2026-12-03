@@ -877,6 +877,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::AgentPromptResolveAmbiguous { .. } => "agentPromptResolveAmbiguous",
         DaemonRequest::PairedHostList => "pairedHostList",
         DaemonRequest::PairedHostReachabilityList => "pairedHostReachabilityList",
+        DaemonRequest::PairedHostPlatformList => "pairedHostPlatformList",
         DaemonRequest::PairedHostRouteList => "pairedHostRouteList",
         DaemonRequest::PairedTerminalReattach { .. } => "pairedTerminalReattach",
         DaemonRequest::PairedTerminalDetach { .. } => "pairedTerminalDetach",
@@ -2654,6 +2655,20 @@ impl DaemonClient {
             _ => Err(crate::paired_host::service::ServiceError::unavailable()),
         }
     }
+    /// Never sends the new request to a daemon that predates this capability.
+    pub async fn paired_host_platform_list(
+        &self,
+    ) -> crate::paired_host::service::Result<Option<Vec<crate::paired_host::platform_view::HostPlatformView>>> {
+        let capabilities = self.paired_daemon_capabilities().await?;
+        if !capabilities.iter().any(|c| c == crate::paired_host::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY) {
+            return Ok(None);
+        }
+        match self.paired_host_request(DaemonRequest::PairedHostPlatformList).await? {
+            DaemonResponse::PairedHostPlatformListOk { entries } => Ok(Some(entries)),
+            _ => Err(crate::paired_host::service::ServiceError::unavailable()),
+        }
+    }
+
     /// `Ok(None)` when the running daemon predates `pairedHostRouteV1`: the request is then
     /// never sent, so an old daemon never sees an unknown request type.
     pub async fn paired_host_route_list(

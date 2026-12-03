@@ -22,6 +22,8 @@ pub struct AccountMachine {
     #[serde(default)]
     pub display_name: Option<String>,
     #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
     pub machine_record_id: Option<String>,
     /// The account service serializes this as a JSON number while the paired-host inventory
     /// stores it as text, so it is read as either and normalized by [`AccountMachine::epoch`].
@@ -30,6 +32,16 @@ pub struct AccountMachine {
 }
 
 impl AccountMachine {
+    pub(crate) fn parsed_platform(&self) -> Option<crate::remote::machine_protocol::Platform> {
+        use crate::remote::machine_protocol::Platform;
+        match self.platform.as_deref()? {
+            "macos" | "darwin" => Some(Platform::Macos),
+            "linux" => Some(Platform::Linux),
+            "windows" => Some(Platform::Windows),
+            _ => None,
+        }
+    }
+
     fn epoch(&self) -> Option<String> {
         match self.enrollment_epoch.as_ref()? {
             serde_json::Value::String(text) => Some(text.clone()),
@@ -163,6 +175,31 @@ fn transport_code(error: &reqwest::Error) -> String {
 }
 
 impl PairedHostService {
+    pub(crate) async fn account_machine_already_usable(
+        &self,
+        machine: &AccountMachine,
+        paired: &std::collections::BTreeMap<String, String>,
+    ) -> bool {
+        let current = machine.epoch();
+        if current.is_some() && paired.get(&machine.machine_id) == current.as_ref() {
+            self.seed_account_platform(machine).await;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) async fn seed_account_platform(&self, machine: &AccountMachine) {
+        let Some(platform) = machine.parsed_platform() else { return; };
+        match self.list().await {
+            Ok(hosts) => {
+                if let Some(host) = hosts.into_iter().find(|host| host.machine_id == machine.machine_id) {
+                    self.seed_platform_if_absent(host.host_id, host.generation, platform).await;
+                }
+            }
+            Err(error) => tracing::debug!(code = %error.code, "account platform seed inventory unavailable"),
+        }
+    }
+
     /// Idempotent: an already-usable host costs one inventory read and no network call.
     pub async fn reconcile_account_machines(&self) -> ReconcileReport {
         let mut report = ReconcileReport::default();
@@ -199,8 +236,7 @@ impl PairedHostService {
             if self.reconcile_state.is_parked(&machine.machine_id).await {
                 continue;
             }
-            let current = machine.epoch();
-            if current.is_some() && paired.get(&machine.machine_id) == current.as_ref() {
+            if self.account_machine_already_usable(&machine, &paired).await {
                 report.already_usable.push(machine.machine_id);
                 continue;
             }
@@ -211,7 +247,10 @@ impl PairedHostService {
             let result = self.redeem_machine(&credential, &machine).await;
             drop(claim);
             match result {
-                Ok(host_id) => report.paired.push(host_id),
+                Ok(host_id) => {
+                    self.seed_account_platform(&machine).await;
+                    report.paired.push(host_id);
+                }
                 Err(code) => {
                     if classify(&code) == Class::Terminal {
                         self.reconcile_state.park(&machine.machine_id).await;
