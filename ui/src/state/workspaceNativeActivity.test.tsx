@@ -44,6 +44,8 @@ vi.mock("../lib/tauri", () => ({
     nativeListeners.focus.add(handler);
     return () => nativeListeners.focus.delete(handler);
   }),
+  getSupervisorPanel: vi.fn(async () => ({ decisions: [], handling: [], sessions: [], log: [], rules: [], paused: false, setupRequired: true })),
+  onSupervisorPanelEvent: vi.fn(async () => () => undefined),
 }));
 
 const { useWorkspaceStore } = await import("./workspaceStore");
@@ -435,9 +437,9 @@ describe("workspace store native activity subscription", () => {
   });
 
   it.each([
-    ["nobody touched the app recently", -120_000, false],
-    ["the user just interacted", 0, true],
-  ] as const)("on a focused window, treats the active pane's completion as observed only when %s", async (_label, offsetMs, seen) => {
+    ["nobody touched the app recently", -120_000],
+    ["the user just interacted", 0],
+  ] as const)("on a focused OS window, treats the active pane's completion as observed directly even when %s", async (_label, offsetMs) => {
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
     noteObservationInteraction(Date.now() + offsetMs);
     const { result } = renderHook(() => useWorkspaceStore({ workspaceId: `observe${offsetMs}`, initialWorktrees: [worktree], services: services() }));
@@ -446,7 +448,8 @@ describe("workspace store native activity subscription", () => {
       emitNativeAgentState({ sessionId: "backend-1", state: "working", ruleId: "r1", manifestId: "omo" });
       emitNativeAgentState({ sessionId: "backend-1", state: "idle", ruleId: "r2", manifestId: "omo" });
     });
-    expect(Object.values(result.current.state.activityBySessionId ?? {})[0]?.seen).toBe(seen);
+    expect(Object.values(result.current.state.activityBySessionId ?? {})[0]?.seen).toBe(true);
+    expect(result.current.unreadBadgeCount).toBe(0);
   });
 
   it("preserves independent terminal bell unread when quiet snapshot arrives", async () => {

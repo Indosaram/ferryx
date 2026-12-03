@@ -148,8 +148,8 @@ describe("WorktreeList actions", () => {
     expect(dot.querySelectorAll("[data-status-state]")).toHaveLength(1);
   });
 
-  it("uses unread ahead of done, but clears unread presentation for the active worktree", () => {
-    const activity = {
+  it("uses done ahead of unread, and clears unread presentation for the active worktree", () => {
+    const doneAndUnread = {
       workingCount: 0,
       waitingCount: 0,
       doneCount: 1,
@@ -165,7 +165,30 @@ describe("WorktreeList actions", () => {
         activePath=""
         agents={[]}
         statuses={{}}
-        activityByWorktreePath={{ [worktree.path]: activity }}
+        activityByWorktreePath={{ [worktree.path]: doneAndUnread }}
+        onSelect={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("worktree-status-dot").querySelector('[data-status-state="done"]')).toBeInTheDocument();
+
+    const unreadOnly = {
+      workingCount: 0,
+      waitingCount: 0,
+      doneCount: 0,
+      runningCount: 0,
+      hasWorking: false,
+      hasWaiting: false,
+      hasDone: false,
+      hasUnread: true,
+    };
+    rerender(
+      <WorktreeList
+        worktrees={[worktree]}
+        activePath=""
+        agents={[]}
+        statuses={{}}
+        activityByWorktreePath={{ [worktree.path]: unreadOnly }}
         onSelect={vi.fn()}
         onDelete={vi.fn()}
       />,
@@ -178,12 +201,12 @@ describe("WorktreeList actions", () => {
         activePath={worktree.path}
         agents={[]}
         statuses={{}}
-        activityByWorktreePath={{ [worktree.path]: activity }}
+        activityByWorktreePath={{ [worktree.path]: unreadOnly }}
         onSelect={vi.fn()}
         onDelete={vi.fn()}
       />,
     );
-    expect(screen.getByTestId("worktree-status-dot").querySelector('[data-status-state="done"]')).toBeInTheDocument();
+    expect(screen.queryByTestId("worktree-status-dot")).not.toBeInTheDocument();
   });
 
   it("opens deletion from the worktree card action", () => {
