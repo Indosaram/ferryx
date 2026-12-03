@@ -72,6 +72,12 @@ export interface FleetSession {
   attention?: Attention;
   /** Why the session stopped, in one line. Absent from older peers and for a pane with nothing to say. */
   reason?: string | null;
+  episodeId?: string | null;
+  completedAtMs?: number | null;
+  lastSeenAtMs?: number | null;
+  leaseExpiresAtMs?: number | null;
+  outcome?: 'done' | 'error' | null;
+  workspaceId?: string | null;
 }
 
 export type ActionKind =
@@ -213,6 +219,8 @@ export type PanelEvent =
   | { type: 'panel.decision'; sessionRef: SessionRef; decision: Escalation | null }
   | { type: 'panel.action'; action: ActionEntry }
   | { type: 'panel.session'; session: FleetSession }
+  | { type: 'panel.sessionRemoved'; sessionRef: SessionRef }
+  | { type: 'panel.resync'; reason: string; skipped?: number | null; sessionRef?: SessionRef | null }
   | { type: 'panel.rules'; rules: StandingRule[] }
   | { type: 'panel.prs'; lane: PrLane }
   | { type: 'panel.lanes'; model: LaneLifecycleModel };

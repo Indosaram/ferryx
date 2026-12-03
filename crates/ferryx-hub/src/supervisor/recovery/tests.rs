@@ -249,6 +249,12 @@ fn session(host: &str, id: &str, agent: &str, state: &str, source: &str, changed
         attention: None,
         reason: None,
         branch: None,
+        episode_id: None,
+        completed_at_ms: None,
+        last_seen_at_ms: None,
+        lease_expires_at_ms: None,
+        outcome: None,
+        workspace_id: None,
     }
 }
 

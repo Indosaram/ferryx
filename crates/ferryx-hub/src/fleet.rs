@@ -225,6 +225,12 @@ fn fleet_session(
             .and_then(|attention| serde_json::from_value::<Attention>(attention.clone()).ok()),
         reason: text("reason").map(str::to_owned),
         branch: text("branch").map(str::to_owned),
+        episode_id: text("episodeId").map(str::to_owned),
+        completed_at_ms: millis("completedAtMs"),
+        last_seen_at_ms: millis("lastSeenAtMs"),
+        lease_expires_at_ms: millis("leaseExpiresAtMs"),
+        outcome: text("outcome").map(str::to_owned),
+        workspace_id: text("workspaceId").map(str::to_owned),
     })
 }
 
@@ -698,6 +704,58 @@ mod tests {
         assert_eq!(merged[2].branch, None, "an empty branch is no branch");
         let wire = serde_json::to_value(&merged[0]).unwrap();
         assert!(wire.get("branch").is_none(), "an absent branch stays off the wire: {wire}");
+    }
+
+    #[test]
+    fn episode_metadata_is_optional_for_legacy_peers_and_preserved_for_new_peers() {
+        let entries = vec![host_entry(
+            "mac",
+            vec![
+                json!({"sessionId": "old"}),
+                json!({"sessionId": "new", "episodeId": "ep-1", "completedAtMs": 1000,
+                    "lastSeenAtMs": 2000, "leaseExpiresAtMs": 3000,
+                    "outcome": "error", "workspaceId": "ws-1"}),
+            ],
+            None,
+            false,
+        )];
+        let merged = merge_sessions(&HashMap::new(), &entries, 1);
+        let old = &merged[0];
+        assert_eq!(old.episode_id, None);
+        assert_eq!(old.completed_at_ms, None);
+        assert_eq!(old.last_seen_at_ms, None);
+        assert_eq!(old.lease_expires_at_ms, None);
+        assert_eq!(old.outcome, None);
+        assert_eq!(old.workspace_id, None);
+        let new = &merged[1];
+        assert_eq!(new.episode_id.as_deref(), Some("ep-1"));
+        assert_eq!(new.completed_at_ms, Some(1000));
+        assert_eq!(new.last_seen_at_ms, Some(2000));
+        assert_eq!(new.lease_expires_at_ms, Some(3000));
+        assert_eq!(new.outcome.as_deref(), Some("error"));
+        assert_eq!(new.workspace_id.as_deref(), Some("ws-1"));
+    }
+
+    #[test]
+    fn overlay_attention_keeps_supervisor_work_visible_but_suppresses_stopped_demands() {
+        use crate::supervisor::panel_contract::{AttentionActivity, AttentionGroup};
+        let mut session = merge_sessions(
+            &HashMap::new(),
+            &[host_entry("mac", vec![attended("s1", "error")], None, false)],
+            1,
+        ).remove(0);
+        session.attention.as_mut().unwrap().axes.activity = AttentionActivity::Working;
+        let handling = [handled("s1", true)];
+        overlay_attention(&mut session, &handling, &[]);
+        let attention = session.attention.unwrap();
+        assert_eq!(attention.axes.ownership, AttentionOwnership::Supervisor);
+        assert_eq!(attention.group, AttentionGroup::Working);
+
+        session.attention.as_mut().unwrap().axes.activity = AttentionActivity::Stopped;
+        overlay_attention(&mut session, &handling, &[]);
+        let attention = session.attention.unwrap();
+        assert_eq!(attention.axes.ownership, AttentionOwnership::Supervisor);
+        assert_eq!(attention.group, AttentionGroup::Seen);
     }
 
     fn handled(session: &str, live: bool) -> ActionEntry {

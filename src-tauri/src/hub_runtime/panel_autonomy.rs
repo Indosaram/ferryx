@@ -809,6 +809,12 @@ pub(crate) mod tests {
             attention: None,
             reason: None,
             branch: None,
+            episode_id: None,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
+            outcome: None,
+            workspace_id: None,
         }
     }
 
@@ -1309,6 +1315,12 @@ pub(crate) mod tests {
             attention: None,
             reason: None,
             branch: None,
+            episode_id: None,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
+            outcome: None,
+            workspace_id: None,
         }
     }
 
@@ -1419,6 +1431,12 @@ pub(crate) mod tests {
             })),
             reason: None,
             branch: None,
+            episode_id: None,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
+            outcome: None,
+            workspace_id: None,
         };
         let mut seen = std::collections::HashMap::new();
         let s1 = make("s1", "working", false);

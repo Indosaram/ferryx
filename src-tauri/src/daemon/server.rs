@@ -369,6 +369,12 @@ mod prompt_changed_event_tests {
             attention: None,
             reason: None,
             branch: None,
+            episode_id: None,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
+            outcome: None,
+            workspace_id: None,
         });
         let event = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
