@@ -106,6 +106,35 @@ describe("retired supervisor surfaces", () => {
     expect(app).toMatch(/collapsed-attention-badge[\s\S]{0,400}supervisorDecisionCount/);
   });
 
+  it("computes Inbox, Worktrees, and Dock badges exclusively through selectUnifiedAttentionCounts", () => {
+    const app = sources["./App.tsx"];
+    const inbox = sources["./components/sidebar/InboxPopover.tsx"];
+    expect(app).toBeDefined();
+    expect(inbox).toBeDefined();
+    expect(app).toMatch(/import\s*\{[^}]*\bselectUnifiedAttentionCounts\b[^}]*\}\s*from\s*["']\.\/lib\/attentionProjection["']/);
+    expect(app).toContain("selectUnifiedAttentionCounts(unifiedInboxItems)");
+    expect(app).toContain("setBadgeCount(unifiedCounts.dockBadge)");
+    expect(app).toMatch(/worktreesBadge=\{unifiedCounts\.worktreesBadge\b/);
+    expect(app).toMatch(/inboxCount=\{unifiedCounts\.inboxCount\}/);
+    expect(app).not.toMatch(/\bselectGlobalUnreadBadgeCount\b/);
+    expect(inbox).toContain("selectUnifiedInboxItems");
+    expect(inbox).toContain("useSessionStatusSnapshot");
+  });
+
+  it("keeps App.tsx and InboxPopover.tsx free of duplicate onSupervisorPanelEvent listeners", () => {
+    const app = sources["./App.tsx"];
+    const inbox = sources["./components/sidebar/InboxPopover.tsx"];
+    const store = sources["./lib/sessionStatusStore.ts"];
+    expect(app).toBeDefined();
+    expect(inbox).toBeDefined();
+    expect(store).toBeDefined();
+    expect(app).not.toMatch(/\bonSupervisorPanelEvent\b/);
+    expect(inbox).not.toMatch(/\bonSupervisorPanelEvent\b/);
+    expect(inbox).not.toMatch(/\bgetSupervisorPanel\b/);
+    expect(store).toMatch(/\bonSupervisorPanelEvent\b/);
+    expect(store).toMatch(/\bgetSupervisorPanel\b/);
+  });
+
   it("renders none of the retired test ids", () => {
     const hits = shipped.flatMap(([file, text]) =>
       RETIRED_TEST_IDS.filter((id) => text.includes(`"${id}`) || text.includes(`'${id}`)).map((id) => `${file}: ${id}`),
