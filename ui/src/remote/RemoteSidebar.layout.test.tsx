@@ -44,6 +44,7 @@ describe("remote sidebar failure rows", () => {
     if (!node) throw new Error("expected worktree fixture");
     const section: RemoteSidebarSection = {
       machineId: "this-mac",
+      platform: "unknown",
       label: "this-mac",
       state: "ok",
       model,
@@ -65,6 +66,7 @@ describe("remote sidebar failure rows", () => {
     const legacy = { workingCount: 0, waitingCount: 0, doneCount: 1, runningCount: 0, hasWorking: false, hasWaiting: false, hasDone: true, hasUnread: false };
     const section: RemoteSidebarSection = {
       machineId: "this-mac",
+      platform: "unknown",
       label: "this-mac",
       state: "ok",
       model,
