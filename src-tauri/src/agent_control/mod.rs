@@ -39,6 +39,7 @@ pub const AGENT_CONTROL_RECEIPTS_CAPABILITY: &str = "agentControlReceiptsV1";
 /// Capability for [`AgentControlOp::Acknowledge`]: the daemon owns one read state per session.
 /// A peer without it is refused `UNSUPPORTED` and never sent the op.
 pub const AGENT_CONTROL_ACK_CAPABILITY: &str = "agentControlAckV1";
+pub const AGENT_CONTROL_EPISODE_ACK_CAPABILITY: &str = "agentControlEpisodeAckV1";
 
 /// Capability for [`AgentControlOp::Spawn`]: open a new agent pane, optionally as the child of
 /// another pane. A peer without it is never sent a spawn.
@@ -153,6 +154,8 @@ pub enum AgentControlOp {
     /// resolves an open prompt; a new prompt id or a new completion is unread again.
     Acknowledge {
         session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_episode: Option<String>,
     },
     /// Open a new agent pane in `cwd`. With `parent_session_id` the pane is that pane's child:
     /// it inherits the parent's workspace and worktree and records its lineage. `command` and
@@ -217,7 +220,9 @@ pub fn required_capability(op: &AgentControlOp, host_id: Option<&str>) -> &'stat
         return AGENT_CONTROL_RECEIPTS_CAPABILITY;
     }
     if matches!(op, AgentControlOp::Acknowledge { .. }) {
-        return AGENT_CONTROL_ACK_CAPABILITY;
+        return if matches!(op, AgentControlOp::Acknowledge { expected_episode: Some(_), .. }) {
+            AGENT_CONTROL_EPISODE_ACK_CAPABILITY
+        } else { AGENT_CONTROL_ACK_CAPABILITY };
     }
     if matches!(op, AgentControlOp::Spawn { .. }) {
         return AGENT_CONTROL_SPAWN_CAPABILITY;
@@ -395,7 +400,7 @@ pub fn parse_agents_cli(args: &[String]) -> Result<ParsedAgents, UsageError> {
     let op = match command.as_str() {
         "list" => AgentControlOp::List,
         "read" => AgentControlOp::Read { session_id: session_arg(&rest)? },
-        "ack" => AgentControlOp::Acknowledge { session_id: session_arg(&rest)? },
+        "ack" => AgentControlOp::Acknowledge { session_id: session_arg(&rest)?, expected_episode: None },
         "send" => {
             let session_id = session_arg(&rest)?;
             let text = rest.get(1..).map(|words| words.join(" ")).unwrap_or_default();
@@ -932,7 +937,7 @@ mod tests {
     #[test]
     fn ack_parses_and_needs_the_ack_capability_locally_and_remotely() {
         let parsed = parse_agents_cli(&argv(&["agents", "ack", "s-1", "--host", "hub"])).unwrap();
-        assert_eq!(parsed.op, AgentControlOp::Acknowledge { session_id: "s-1".into() });
+        assert_eq!(parsed.op, AgentControlOp::Acknowledge { session_id: "s-1".into(), expected_episode: None });
         assert_eq!(parsed.host_id.as_deref(), Some("hub"));
         assert!(parse_agents_cli(&argv(&["agents", "ack"])).is_err());
         assert!(parse_agents_cli(&argv(&["agents", "ack", "s-1", "--request-id", "r"])).is_err());

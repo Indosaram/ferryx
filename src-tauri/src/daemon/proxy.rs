@@ -947,6 +947,7 @@ impl RemoteSessionBackend for SessionRouter {
             let peer = self.find_legacy_peer_for_session(id).ok_or(OutcomeAckError::UnknownSession)?;
             match peer.send_request(&DaemonRequest::AcknowledgeAgentOutcome {
                 session_id: id.into(),
+                expected_episode: None,
             }).await.map_err(OutcomeAckError::Unreachable)? {
                 DaemonResponse::AcknowledgeAgentOutcomeOk => Ok(()),
                 DaemonResponse::Error { message, code, .. } => {

@@ -163,11 +163,10 @@ impl RemoteFleetSource {
         row.and_then(|(text,)| serde_json::from_str::<Vec<Value>>(&text).ok())
             .unwrap_or_default()
     }
-}
 
-#[async_trait]
-impl FleetSource for RemoteFleetSource {
-    async fn list(&self) -> Result<Vec<FleetSession>> {
+    /// Sessions plus hosts whose inventory was read successfully in this tick, including
+    /// successful empty lists. Cached/offline inventory never authorizes removal.
+    pub async fn list_with_successful_hosts(&self) -> Result<(Vec<FleetSession>, std::collections::HashSet<String>)> {
         let paired = self.directory.hosts().await;
         let offline: Vec<String> = paired
             .iter()
@@ -202,7 +201,16 @@ impl FleetSource for RemoteFleetSource {
             });
         }
         let entries: Vec<InventoryEntry> = entries;
-        Ok(merge_sessions(&labels, &entries, now_ms()))
+        let succeeded = entries.iter().filter(|entry| entry.error.is_none() && !entry.stale)
+            .map(|entry| entry.host_id.clone()).collect();
+        Ok((merge_sessions(&labels, &entries, now_ms()), succeeded))
+    }
+}
+
+#[async_trait]
+impl FleetSource for RemoteFleetSource {
+    async fn list(&self) -> Result<Vec<FleetSession>> {
+        self.list_with_successful_hosts().await.map(|(sessions, _)| sessions)
     }
 }
 

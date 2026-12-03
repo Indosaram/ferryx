@@ -224,18 +224,26 @@ fn publish_failed_session(server: &Arc<DaemonServer>, session_id: &str) {
 const PROMPT_MOVED_SESSIONS: usize = 256;
 
 /// Sends `session_id`'s fresh local fleet entry to the desktop as a `panel.session`
-/// `supervisor_panel_event`. A session that cannot be read (gone, or the read timed out) sends
-/// nothing; the panel re-reads on its next load.
+/// `supervisor_panel_event`. A timed-out read emits `panel.resync` so the panel can reload.
 async fn relay_panel_session(
     state: Arc<RemoteGatewayState>,
     session_id: String,
     desktop: broadcast::Sender<DaemonRemoteEvent>,
+    transitions: Arc<parking_lot::Mutex<crate::remote::machine_events::PanelTransitions>>,
 ) {
     let read = tokio::time::timeout(
         crate::remote::machine_events::PANEL_SESSION_READ,
         crate::hub_runtime::local_fleet_session(&state, &session_id),
     );
-    let Ok(Some(session)) = read.await else { return };
+    let session = match read.await {
+        Ok(Some(session)) => session,
+        Ok(None) => return,
+        Err(_) => {
+            transitions.lock().clear();
+            emit_panel_resync(&desktop, "sessionReadTimeout");
+            return;
+        }
+    };
     let payload = serde_json::json!({
         "type": "panel.session",
         "sessionRef": session.session_ref,
@@ -248,6 +256,13 @@ async fn relay_panel_session(
     // Notify the push decision gate when a local pane leaves `needsYou` (e.g., acknowledged or
     // answered on the desktop) so any batched phone push for this session is cancelled.
     let _ = state.handle_panel_frame(&payload).await;
+}
+
+fn emit_panel_resync(desktop: &broadcast::Sender<DaemonRemoteEvent>, reason: &str) {
+    let _ = desktop.send(DaemonRemoteEvent {
+        event: SUPERVISOR_PANEL_EVENT.to_owned(),
+        payload: serde_json::json!({ "type": "panel.resync", "reason": reason }),
+    });
 }
 
 /// The desktop event name the UI's `onSupervisorPanelEvent` listens for.
@@ -275,6 +290,26 @@ fn prompt_changed_event(frame: &str) -> Option<DaemonRemoteEvent> {
 #[cfg(test)]
 mod prompt_changed_event_tests {
     use super::*;
+
+    #[test]
+    fn timeout_and_lagged_resync_reach_desktop_subscribers() {
+        let (desktop, mut events) = broadcast::channel(4);
+        for reason in ["sessionReadTimeout", "observationsLagged"] {
+            emit_panel_resync(&desktop, reason);
+            let event = events.try_recv().unwrap();
+            assert_eq!(event.event, SUPERVISOR_PANEL_EVENT);
+            assert_eq!(event.payload["type"], "panel.resync");
+            assert_eq!(event.payload["reason"], reason);
+        }
+    }
+
+    #[tokio::test]
+    async fn ssh_no_mirror_ack_records_the_local_read_watermark() {
+        let server = DaemonServer::new();
+        assert!(crate::remote::server::agent_control_service::acknowledge_read_episode(
+            &server.remote_state, "ssh-no-mirror", None));
+        assert!(server.remote_state.agent_events.read_state("ssh-no-mirror"));
+    }
 
     #[test]
     fn a_malformed_prompt_frame_is_not_relayed_as_null() {
@@ -4632,7 +4667,7 @@ impl DaemonServer {
                                 payload,
                             });
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Lagged(_)) => emit_panel_resync(&panel_tx, "panelLagged"),
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -4644,10 +4679,31 @@ impl DaemonServer {
             let panel_state = Arc::downgrade(&remote_state);
             let prune_sessions = Arc::downgrade(&session_service);
             let session_tx = remote_event_tx.clone();
+            let transitions = Arc::new(parking_lot::Mutex::new(crate::remote::machine_events::PanelTransitions::default()));
+            let removed_panel = transitions.clone();
+            let removed_tx = session_tx.clone();
+            let removed_state = Arc::downgrade(&remote_state);
+            let removed_bus = remote_state.agent_events.clone();
+            let removed_runtime = runtime.clone();
+            session_service.set_session_removed_sink(Arc::new(move |id| {
+                removed_bus.remove_session(id);
+                removed_panel.lock().remove(id);
+                let payload = serde_json::json!({
+                    "type": "panel.sessionRemoved",
+                    "sessionRef": ferryx_hub::supervisor::panel_contract::SessionRef::new(
+                        &crate::remote::reference_chat::files::reference_host_id(), id),
+                });
+                let _ = removed_tx.send(DaemonRemoteEvent {
+                    event: SUPERVISOR_PANEL_EVENT.to_owned(), payload: payload.clone(),
+                });
+                if let Some(state) = removed_state.upgrade() {
+                    removed_runtime.spawn(async move { let _ = state.handle_panel_frame(&payload).await; });
+                }
+            }));
             runtime.spawn(async move {
                 let mut filter = crate::agent_control::events::PromptChangeFilter::default();
                 let mut shown = std::collections::HashMap::<String, Option<String>>::new();
-                let mut panel = crate::remote::machine_events::PanelTransitions::default();
+                let panel = transitions;
                 let mut observations_seen: u64 = 0;
                 loop {
                     match observations.recv().await {
@@ -4664,12 +4720,13 @@ impl DaemonServer {
                                     break;
                                 }
                             }
-                            if panel.moved(&observation) {
+                            if panel.lock().moved(&observation) {
                                 if let Some(state) = panel_state.upgrade() {
                                     tokio::spawn(relay_panel_session(
                                         state,
                                         observation.session_id.clone(),
                                         session_tx.clone(),
+                                        panel.clone(),
                                     ));
                                 }
                             }
@@ -4685,7 +4742,8 @@ impl DaemonServer {
                         }
                         // Lost pushes: the next reading of every session is a transition again.
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            panel.clear();
+                            panel.lock().clear();
+                            emit_panel_resync(&session_tx, "observationsLagged");
                             shown.clear();
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
@@ -8251,28 +8309,16 @@ impl DaemonServer {
                         daemon_session_not_found(&session_id, "daemon_discover_agent")
                     }
                 }
-                Ok(DaemonRequest::AcknowledgeAgentOutcome { session_id }) => {
-                    // Desktop focus: one read state for every client, and the program's OSC 7501
-                    // outcome is still dropped. A pane without that mirror is acknowledged too.
-                    let read = self.session_router.is_local_session(&session_id)
-                        && crate::remote::server::agent_control_service::acknowledge_read(
-                            &self.remote_state,
-                            &session_id,
-                        );
-                    match crate::remote::backend::RemoteSessionBackend::acknowledge_agent_outcome(
-                        self.session_router.as_ref(), &session_id,
+                Ok(DaemonRequest::AcknowledgeAgentOutcome { session_id, expected_episode }) => {
+                    match crate::remote::server::agent_control_service::acknowledge_outcome_episode(
+                        &self.remote_state, &session_id, expected_episode.as_deref(),
                     ).await {
                         Ok(()) => DaemonResponse::AcknowledgeAgentOutcomeOk,
-                        Err(crate::remote::backend::OutcomeAckError::NoMirror) if read => {
-                            DaemonResponse::AcknowledgeAgentOutcomeOk
-                        }
                         Err(crate::remote::backend::OutcomeAckError::UnknownSession) => {
                             daemon_session_not_found(&session_id, "daemon_acknowledge_outcome")
                         }
                         Err(error) => DaemonResponse::Error {
-                            message: error.to_string(),
-                            code: Some(error.code().to_string()),
-                            details: None,
+                            message: error.to_string(), code: Some(error.code().to_string()), details: None,
                         },
                     }
                 }
@@ -9095,6 +9141,7 @@ impl DaemonServer {
                     capabilities.push(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY.into());
                     capabilities.push(crate::agent_control::AGENT_CONTROL_RECEIPTS_CAPABILITY.into());
                     capabilities.push(crate::agent_control::AGENT_CONTROL_ACK_CAPABILITY.into());
+                    capabilities.push(crate::agent_control::AGENT_CONTROL_EPISODE_ACK_CAPABILITY.into());
                     capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY.into());
                     capabilities.push(crate::hub_runtime::SUPERVISOR_DISPATCH_CAPABILITY.into());
                     capabilities.push(crate::hub_runtime::SUPERVISOR_GOAL_CAPABILITY.into());

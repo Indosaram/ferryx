@@ -4432,9 +4432,14 @@ impl DaemonClient {
 
     /// Drops the session's OSC 7501 `done`/`error` outcome once the user has seen it.
     pub async fn acknowledge_agent_outcome(&self, session_id: &str) -> Result<(), IpcError> {
+        self.acknowledge_agent_outcome_episode(session_id, None).await
+    }
+
+    pub async fn acknowledge_agent_outcome_episode(&self, session_id: &str, expected_episode: Option<String>) -> Result<(), IpcError> {
         acknowledge_outcome_response(
             self.send_request(DaemonRequest::AcknowledgeAgentOutcome {
                 session_id: session_id.to_string(),
+                expected_episode,
             })
             .await?,
         )

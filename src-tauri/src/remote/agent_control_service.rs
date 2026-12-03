@@ -36,15 +36,57 @@ pub(crate) fn note_raw_write(bus: &events::AgentEventBus, session_id: &str) {
 }
 
 /// Mark `session_id`'s current attention episode read in this daemon's read store and publish
-/// the flip. Returns `false` only for a paired host's pane, whose owner daemon tracks its own
-/// read state and receives the acknowledgement over the machine channel. SSH panes are observed
-/// by this daemon's own `agent_events` bus, so acknowledging them here keeps `read` in sync.
+/// the flip. SSH panes are observed by this daemon's own `agent_events` bus, so acknowledging
+/// them here keeps `read` in sync. Paired panes also retain a safe local watermark when their
+/// owner cannot accept episode-bound acknowledgments.
 pub(crate) fn acknowledge_read(state: &RemoteGatewayState, session_id: &str) -> bool {
-    if crate::terminal::paired_runtime::Runtime::owns(session_id) {
-        return false;
-    }
-    state.agent_events.acknowledge(session_id);
+    acknowledge_read_episode(state, session_id, None)
+}
+
+pub(crate) fn acknowledge_read_episode(state: &RemoteGatewayState, session_id: &str, expected_episode: Option<&str>) -> bool {
+    state.agent_events.acknowledge_episode(session_id, expected_episode);
     true
+}
+
+/// Episode-bound acknowledgments never fall back to the unguarded terminal-control wire.
+pub(crate) async fn acknowledge_outcome_episode(
+    state: &RemoteGatewayState,
+    session_id: &str,
+    expected_episode: Option<&str>,
+) -> Result<(), crate::remote::backend::OutcomeAckError> {
+    use crate::remote::backend::OutcomeAckError;
+    acknowledge_read_episode(state, session_id, expected_episode);
+    if let Some(episode) = expected_episode {
+        if crate::terminal::paired_runtime::Runtime::owns(session_id) {
+            if let (Some(hosts), Some(descriptor)) = (
+                state.paired_hosts(), state.terminal_service.paired().descriptor(session_id),
+            ) {
+                let operation = AgentControlOp::Acknowledge {
+                    session_id: descriptor.target.session_id,
+                    expected_episode: Some(episode.to_owned()),
+                };
+                // MachineClient checks the episode capability before POST. An old or unavailable
+                // owner keeps its own unread episode; only this daemon's watermark is recorded.
+                match tokio::time::timeout(std::time::Duration::from_secs(2),
+                    forward_once(&hosts, &descriptor.host_id, operation, None)).await {
+                    Ok(Ok(_)) => {},
+                    Ok(Err(error)) => tracing::debug!(code = %error.code, "paired episode ack not forwarded"),
+                    Err(_) => tracing::debug!("paired episode ack timed out"),
+                }
+            }
+            return Ok(());
+        }
+        if state.agent_events.episode_id(session_id).as_deref() != Some(episode) {
+            return Ok(());
+        }
+        // The unguarded SSH mirror wire must not erase a newer remote outcome.
+        // Its read watermark is authoritative on this observing daemon.
+        return Ok(());
+    }
+    match state.session_backend.acknowledge_agent_outcome(session_id).await {
+        Err(OutcomeAckError::NoMirror) => Ok(()),
+        result => result,
+    }
 }
 
 /// How long an SSH provider-reported `working` state may remain completely silent (no state
@@ -1040,25 +1082,13 @@ async fn dispatch_with_runtime(
             state.agent_events.replay_in_instance(after, instance.as_deref()),
             state.agent_events.instance(),
         )),
-        AgentControlOp::Acknowledge { session_id } => {
+        AgentControlOp::Acknowledge { session_id, expected_episode } => {
             live(state, &session_id).await?;
             if crate::terminal::paired_runtime::Runtime::owns(&session_id) {
-                // A paired pane: its owner keeps the read state and marks it on this ack.
-                state.session_backend.acknowledge_agent_outcome(&session_id).await.map_err(|error| {
-                    let code = match error {
-                        crate::remote::backend::OutcomeAckError::UnknownSession => ScopeErrorCode::NotFound,
-                        crate::remote::backend::OutcomeAckError::Uncertain(_) => ScopeErrorCode::OperationOutcomeUnknown,
-                        _ => ScopeErrorCode::Unsupported,
-                    };
-                    reference_chat_scope(code, error.to_string())
-                })?;
-                return Ok(serde_json::json!({ "session": { "sessionId": session_id, "read": true } }));
-            }
-            if !acknowledge_read(state, &session_id) {
-                return Err(reference_chat_scope(
-                    ScopeErrorCode::Unsupported,
-                    "an SSH or remote-helper pane keeps no read state; it stays unread until its next episode",
-                ));
+                acknowledge_outcome_episode(state, &session_id, expected_episode.as_deref()).await
+                    .map_err(|error| reference_chat_scope(ScopeErrorCode::Unsupported, error.to_string()))?;
+            } else {
+                acknowledge_read_episode(state, &session_id, expected_episode.as_deref());
             }
             Ok(serde_json::json!({
                 "session": { "sessionId": session_id, "read": state.agent_events.read_state(&session_id) }
@@ -2602,16 +2632,30 @@ pub(crate) async fn http_events(
     )
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AckRequestBody {
+    #[serde(default)]
+    expected_episode: Option<String>,
+}
+
 pub(crate) async fn http_ack(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
+    body: axum::body::Bytes,
 ) -> Response {
     let device = match http_device(&state, &headers, true) {
         Ok(device) => device,
         Err(response) => return response,
     };
-    control_finish(handle_as(&state, AgentControlOp::Acknowledge { session_id }, &device.id, None).await)
+    let expected_episode = if body.is_empty() { None } else {
+        match serde_json::from_slice::<AckRequestBody>(&body) {
+            Ok(body) => body.expected_episode,
+            Err(error) => return (axum::http::StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+        }
+    };
+    control_finish(handle_as(&state, AgentControlOp::Acknowledge { session_id, expected_episode }, &device.id, None).await)
 }
 
 pub(crate) async fn http_wait(
@@ -3612,6 +3656,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delayed_episode_ack_keeps_the_new_completion_unread() {
+        let id = "episode-ack-race";
+        let (_backend, state) = pane(id, "$ ");
+        state.agent_events.publish(events::ObservationDraft {
+            prompt_id: Some("a".into()),
+            ..reading(id, AgentControlState::Blocked, AgentStateSource::Provider)
+        });
+        let episode_a = state.agent_events.episode_id(id).unwrap();
+        state.agent_events.publish(reading(id, AgentControlState::Working, AgentStateSource::Provider));
+        state.agent_events.publish(reading(id, AgentControlState::Idle, AgentStateSource::Provider));
+        let episode_b = state.agent_events.episode_id(id).unwrap();
+        assert_ne!(episode_a, episode_b);
+        let body: AckRequestBody = serde_json::from_value(serde_json::json!({ "expectedEpisode": episode_a })).unwrap();
+        acknowledge_outcome_episode(&state, id, body.expected_episode.as_deref()).await.unwrap();
+        assert!(!state.agent_events.read_state(id), "B was never seen by the caller");
+        acknowledge_outcome_episode(&state, id, Some(&episode_b)).await.unwrap();
+        assert!(state.agent_events.read_state(id));
+    }
+
+    #[tokio::test]
+    async fn no_mirror_ack_still_marks_the_observing_daemon_read() {
+        let id = "episode-ack-no-mirror";
+        let (_backend, state) = pane(id, "$ ");
+        state.agent_events.publish(reading(id, AgentControlState::Working, AgentStateSource::Provider));
+        state.agent_events.publish(reading(id, AgentControlState::Idle, AgentStateSource::Provider));
+        assert!(acknowledge_read_episode(&state, id, None));
+        assert!(state.agent_events.read_state(id));
+    }
+
+    #[tokio::test]
     async fn an_acknowledged_completion_is_seen_until_the_next_one() {
         let session_id = "agent-control-attention-acked-completion";
         let (_backend, state) = pane(session_id, "$ ");
@@ -3623,7 +3697,7 @@ mod tests {
         state.agent_events.publish(reading(session_id, AgentControlState::Idle, AgentStateSource::Provider));
         assert_eq!(read(Arc::clone(&state)).await["group"], "unread");
 
-        let acked = handle(&state, AgentControlOp::Acknowledge { session_id: session_id.to_string() }).await.expect("ack");
+        let acked = handle(&state, AgentControlOp::Acknowledge { session_id: session_id.to_string(), expected_episode: None }).await.expect("ack");
         assert_eq!(acked["session"]["read"], true, "{acked}");
         let seen = read(Arc::clone(&state)).await;
         assert_eq!(seen["axes"]["completion"], "reported", "{seen}");
@@ -3654,7 +3728,7 @@ mod tests {
         state.agent_events.publish(prompt("p1"));
         assert_eq!(read(Arc::clone(&state)).await["attention"]["group"], "needsYou");
 
-        handle(&state, AgentControlOp::Acknowledge { session_id: session_id.to_string() }).await.expect("ack");
+        handle(&state, AgentControlOp::Acknowledge { session_id: session_id.to_string(), expected_episode: None }).await.expect("ack");
         let seen = read(Arc::clone(&state)).await;
         assert_eq!(seen["attention"]["axes"]["demand"], "approval", "the prompt stays open: {seen}");
         assert!(seen["pending"].is_object(), "an ack never answers the prompt: {seen}");

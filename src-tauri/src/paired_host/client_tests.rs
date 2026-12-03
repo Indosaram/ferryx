@@ -32,12 +32,19 @@ async fn fixture_identity(
     HostView,
     tokio::task::JoinHandle<()>,
 ) {
+    fixture_identity_capabilities(extra, wrong, Vec::new()).await
+}
+async fn fixture_identity_capabilities(
+    extra: Router,
+    wrong: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    capabilities: Vec<&'static str>,
+) -> (tempfile::TempDir, PairedHostService, HostView, tokio::task::JoinHandle<()>) {
     let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    let router=Router::new().route("/api/v1/pair/exchange",post(||async {Json(json!({"token":"fixture-secret","machineId":"a","device":{"id":"d","name":"d","permission":"control","accessScope":"machine","createdAt":1,"lastSeenAt":1}}))})).route("/host/a/api/v1/capabilities",get(move ||{let wrong=wrong.clone();async move {Json(caps(if wrong.load(std::sync::atomic::Ordering::SeqCst) {"b"} else {"a"}))}})).merge(extra);
+    let router=Router::new().route("/api/v1/pair/exchange",post(||async {Json(json!({"token":"fixture-secret","machineId":"a","device":{"id":"d","name":"d","permission":"control","accessScope":"machine","createdAt":1,"lastSeenAt":1}}))})).route("/host/a/api/v1/capabilities",get(move ||{let wrong=wrong.clone();let capabilities=capabilities.clone();async move {let mut value=caps(if wrong.load(std::sync::atomic::Ordering::SeqCst) {"b"} else {"a"});value["capabilities"].as_array_mut().unwrap().extend(capabilities.into_iter().map(|capability| json!(capability)));Json(value)}})).merge(extra);
     let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let service = PairedHostService::open_test_loopback(root.path().join("data"));
     let host = service
@@ -2055,7 +2062,7 @@ async fn a_delivery_to_a_host_without_receipts_reaches_nothing_and_is_a_capabili
 #[tokio::test]
 async fn an_old_paired_host_without_ack_capability_refuses_unsupported() {
     let ack = Operation::AgentControl {
-        op: crate::agent_control::AgentControlOp::Acknowledge { session_id: "s-1".into() },
+        op: crate::agent_control::AgentControlOp::Acknowledge { session_id: "s-1".into(), expected_episode: None },
         fence: None,
     };
     let route = ack.route().expect("ack route");
@@ -2084,6 +2091,78 @@ async fn an_old_paired_host_without_ack_capability_refuses_unsupported() {
         crate::remote::server::agent_control_service::forward_code(&error.code),
         "UNSUPPORTED"
     );
+}
+
+#[test]
+fn episode_ack_body_is_optional_and_requires_the_episode_capability() {
+    let route = Operation::AgentControl {
+        op: crate::agent_control::AgentControlOp::Acknowledge {
+            session_id: "s-1".into(), expected_episode: Some("prompt:a".into()),
+        }, fence: None,
+    }.route().unwrap();
+    assert_eq!(route.capability, Some("agentControlEpisodeAckV1"));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(route.body.as_ref().unwrap()).unwrap(), json!({ "expectedEpisode": "prompt:a" }));
+    let legacy = Operation::AgentControl {
+        op: crate::agent_control::AgentControlOp::Acknowledge {
+            session_id: "s-1".into(), expected_episode: None,
+        }, fence: None,
+    }.route().unwrap();
+    assert!(legacy.body.is_none());
+    assert_eq!(legacy.capability, Some("agentControlAckV1"));
+}
+
+#[tokio::test]
+async fn episode_ack_never_posts_to_a_v1_only_peer() {
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    let extra = Router::new().route("/host/a/api/v1/agent-control/sessions/s-1/ack", post(move || {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { Json(json!({"session": {"sessionId": "s-1", "read": true}})) }
+    }));
+    let (root, service, host, task) = fixture_identity_capabilities(extra,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), vec!["agentControlAckV1"]).await;
+    let error = MachineClient::new().execute(&service, request(&host, Operation::AgentControl {
+        op: crate::agent_control::AgentControlOp::Acknowledge {
+            session_id: "s-1".into(), expected_episode: Some("prompt:a".into()),
+        }, fence: None,
+    })).await.unwrap_err();
+    assert_eq!(error.code, "PAIRED_HOST_CAPABILITY_UNAVAILABLE");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    cleanup(root, task).await;
+}
+
+#[tokio::test]
+async fn delayed_paired_http_ack_does_not_read_a_newer_episode() {
+    let bus = std::sync::Arc::new(crate::agent_control::events::AgentEventBus::new(8));
+    let draft = |state, prompt_id| crate::agent_control::events::ObservationDraft {
+        session_id: "s-1".into(), state,
+        state_source: crate::agent_control::AgentStateSource::Provider,
+        tier: crate::agent_control::AgentTier::Native,
+        prompt_id, kind: None, screen_revision: None, workspace_id: None,
+        outcome: None, lease_expires_at_ms: None, interrupted: false,
+    };
+    bus.publish(draft(crate::agent_control::AgentControlState::Blocked, Some("a".into())));
+    let expected = bus.episode_id("s-1").unwrap();
+    bus.publish(draft(crate::agent_control::AgentControlState::Working, None));
+    bus.publish(draft(crate::agent_control::AgentControlState::Idle, None));
+    let peer_bus = bus.clone();
+    let extra = Router::new().route("/host/a/api/v1/agent-control/sessions/s-1/ack", post(move |Json(body): Json<serde_json::Value>| {
+        let peer_bus = peer_bus.clone();
+        async move {
+            peer_bus.acknowledge_episode("s-1", body["expectedEpisode"].as_str());
+            Json(json!({"session": {"sessionId": "s-1", "read": peer_bus.read_state("s-1")}}))
+        }
+    }));
+    let (root, service, host, task) = fixture_identity_capabilities(extra,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        vec!["agentControlAckV1", "agentControlEpisodeAckV1"]).await;
+    MachineClient::new().execute(&service, request(&host, Operation::AgentControl {
+        op: crate::agent_control::AgentControlOp::Acknowledge {
+            session_id: "s-1".into(), expected_episode: Some(expected),
+        }, fence: None,
+    })).await.unwrap();
+    assert!(!bus.read_state("s-1"));
+    cleanup(root, task).await;
 }
 
 #[test]
