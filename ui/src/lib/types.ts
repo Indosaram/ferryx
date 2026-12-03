@@ -1,5 +1,6 @@
 import type { PaneDirection, PaneNode } from "../state/paneTree";
 import type { BrowserScrollPosition } from "./browserHistory";
+import type { HostPlatform } from "./platform";
 
 export interface SplitIdentity {
   readonly requestId: string;
@@ -111,11 +112,15 @@ export type WorktreeIdentity = {
   slug: string;
 };
 
+export type HostConnectivity = "online" | "offline" | "checking" | "ssh";
+
 export type Worktree = {
   /** Explicit owner for SSH roots, whose paths can equal paths on other hosts. */
   workspaceId?: string;
   identity?: WorktreeIdentity | null;
   hostLabel?: string;
+  hostPlatform?: HostPlatform | null;
+  hostConnectivity?: HostConnectivity | null;
   hostSummary?: string;
   /** Cached paired-host rows whose host stopped answering: still listed, but not actionable. */
   stale?: boolean;

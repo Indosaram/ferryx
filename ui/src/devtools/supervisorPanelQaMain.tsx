@@ -128,6 +128,7 @@ function makeSignals(entries: readonly { path: string; activity: "working" | "wa
 const qaSections: readonly RemoteSidebarSection[] = [
   {
     machineId: "this-mac",
+    platform: "macos",
     label: "This Mac",
     state: "ok",
     error: null,
@@ -139,6 +140,7 @@ const qaSections: readonly RemoteSidebarSection[] = [
   },
   {
     machineId: "maho-win",
+    platform: "windows",
     label: "maho-win",
     state: "ok",
     error: null,
@@ -153,6 +155,7 @@ const qaSections: readonly RemoteSidebarSection[] = [
   },
   {
     machineId: "omarchy",
+    platform: "linux",
     label: "omarchy",
     state: "ok",
     error: null,

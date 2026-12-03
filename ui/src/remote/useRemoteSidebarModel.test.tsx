@@ -1,4 +1,4 @@
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, renderHook, waitFor, type RenderHookResult } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { sidebarLiveState, type SidebarModel } from "../components/sidebar/sidebarModel";
@@ -6,6 +6,9 @@ import { laneLifecycleKey } from "../lib/sidebarPersistence";
 import type { SupervisorHttpResponse } from "./remoteSupervisor";
 import type { RemoteSessionInventory } from "./remoteSessionInventory";
 import { useRemoteSidebarModel, type RemoteSidebarMachine } from "./useRemoteSidebarModel";
+import { loadRemoteSidebar } from "./remoteSidebarSource";
+import { useRemoteSidebarMachines } from "./useRemoteSidebarMachines";
+import { createSupervisorFrameBus } from "./home/machineSupervisorSources";
 
 /** The real builder, with a switch that makes its next call throw like a builder bug would. */
 const builder = vi.hoisted(() => ({ throwNext: false }));
@@ -32,7 +35,7 @@ const published = (revision: number, label: string): SidebarModel => ({
     primaryWorkspaceId: "ferryx", status: null, filterLabels: ["ferryx"], worktreesEmptyHint: null,
     worktrees: [{ key: "sidebar-worktree:ferryx:/code/ferryx", workspaceId: "ferryx", path: "/code/ferryx", worktreeSlug: null,
       lifecycleKey: laneLifecycleKey({ workspaceId: "ferryx", path: "/code/ferryx", worktreeSlug: null }), lifecycle: "active" as const, pinnedTabs: [],
-      label: "ferryx", hostLabel: null, stale: false, listingFailure: null }],
+      label: "ferryx", hostLabel: null, hostPlatform: null, hostConnectivity: null, stale: false, listingFailure: null }],
   }],
   collapsedGroupIds: ["ferryx"], advancedFeatures: true, emptyState: null,
 });
@@ -63,7 +66,7 @@ function fakeMachine(routes: () => Record<string, SupervisorHttpResponse>, over:
     return Promise.resolve(routes()[path] ?? json(500, {}));
   });
   const machine: RemoteSidebarMachine = {
-    machineId: "m1", label: "Studio", fetchLike, inventory: null, selection: null,
+    machineId: "m1", platform: "unknown", label: "Studio", fetchLike, inventory: null, selection: null,
     subscribe: (handler) => {
       log.push("subscribe");
       handlers.add(handler);
@@ -83,6 +86,75 @@ afterEach(() => {
 });
 
 describe("useRemoteSidebarModel", () => {
+  it.each([
+    {}, { hostPlatform: null, hostConnectivity: null },
+    { hostPlatform: "linux", hostConnectivity: "ssh" },
+    { hostPlatform: "macos", hostConnectivity: "online" },
+    { hostPlatform: "windows", hostConnectivity: "offline" },
+    { hostPlatform: "unknown", hostConnectivity: "checking" },
+  ])("accepts old and new published row metadata %j", async (metadata) => {
+    const snapshot = published(1, "ferryx");
+    const node = snapshot.projects[0].worktrees[0];
+    delete node.hostPlatform;
+    delete node.hostConnectivity;
+    Object.assign(node, metadata);
+    const m = fakeMachine(() => ({ "/api/v1/workspace/sidebar": json(200, { model: snapshot }) }));
+    expect(await loadRemoteSidebar(m.machine.fetchLike!)).toEqual({ kind: "ok", model: snapshot });
+    expect(m.fetchLike).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([{ hostPlatform: 123 }, { hostPlatform: "darwin" }, { hostConnectivity: 123 }, { hostConnectivity: "relay" }])(
+    "rejects malformed published row metadata %j", async (metadata) => {
+      const snapshot = published(1, "ferryx");
+      Object.assign(snapshot.projects[0].worktrees[0], metadata);
+      const m = fakeMachine(() => ({ ...inventoryRoutes, "/api/v1/workspace/sidebar": json(200, { model: snapshot }) }));
+      const result = await loadRemoteSidebar(m.machine.fetchLike!);
+      expect(result.kind === "ok" && result.model.source).toBe("inventory");
+    },
+  );
+
+  it("does not project a macOS gateway's platform onto downstream SSH or paired rows", async () => {
+    const snapshot = published(1, "ferryx");
+    const project = snapshot.projects[0];
+    const local = project.worktrees[0];
+    project.members.push({ workspaceId: "ssh:old", kind: "ssh", machineId: null }, { workspaceId: "daemon:new", kind: "paired", machineId: "downstream" });
+    project.worktrees.push(
+      { ...local, key: "ssh", workspaceId: "ssh:old", hostLabel: "Old SSH", hostPlatform: undefined, hostConnectivity: undefined },
+      { ...local, key: "paired", workspaceId: "daemon:new", hostLabel: "Windows", hostPlatform: "windows", hostConnectivity: "offline" },
+    );
+    const m = fakeMachine(() => ({ "/api/v1/workspace/sidebar": json(200, { model: snapshot }) }), { platform: "macos" });
+    let rendered!: RenderHookResult<ReturnType<typeof useRemoteSidebarModel>, unknown>;
+    // act drains the exact resolved fetch/update chain; no timer or polling required.
+    await act(async () => { rendered = renderHook(() => useRemoteSidebarModel({ machines: [m.machine] })); });
+    const section = rendered.result.current[0];
+    expect(section.state).toBe("ok");
+    expect(section.platform).toBe("macos");
+    expect(section.model?.projects[0].worktrees).toEqual([
+      expect.objectContaining({ hostLabel: null, hostPlatform: null, hostConnectivity: null }),
+      expect.objectContaining({ workspaceId: "ssh:old", hostPlatform: "unknown" }),
+      expect.objectContaining({ workspaceId: "daemon:new", hostPlatform: "windows", hostConnectivity: "offline" }),
+    ]);
+  });
+
+  it("keeps a direct section unknown without authenticated metadata, regardless of the browser platform", async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, "platform");
+    Object.defineProperty(navigator, "platform", { configurable: true, value: "MacIntel" });
+    try {
+      const bus = createSupervisorFrameBus();
+      const fetchLike = async () => json(200, { model: published(1, "ferryx") });
+      const { result, rerender } = renderHook(({ platform }: { platform?: string }) => {
+        const machines = useRemoteSidebarMachines({ kind: "direct", fetchLike, platform, connectionId: "gateway", inventory: null, bus, selection: null });
+        return useRemoteSidebarModel({ machines });
+      }, { initialProps: {} });
+      expect(result.current[0].platform).toBe("unknown");
+      await act(async () => { rerender({ platform: "win32" }); });
+      expect(result.current[0].platform).toBe("windows");
+    } finally {
+      if (descriptor) Object.defineProperty(navigator, "platform", descriptor);
+      else Reflect.deleteProperty(navigator, "platform");
+    }
+  });
+
   it("shows the model the desktop published, subscribing before the first fetch", async () => {
     const m = fakeMachine(() => ({ "/api/v1/workspace/sidebar": json(200, { model: published(3, "ferryx") }) }));
     const { result } = renderHook(() => useRemoteSidebarModel({ machines: [m.machine] }));

@@ -492,7 +492,7 @@ export function Sidebar({
     const group = groupById.get(node.groupId);
     if (!project || !group) return null;
     if (isStandaloneRemoteGroup(group)) {
-      const root = projectRootWorktree(project, node.hostLabel ?? undefined);
+      const root = { ...projectRootWorktree(project, node.hostLabel ?? undefined), hostPlatform: row.hostPlatform ?? null, hostConnectivity: row.hostConnectivity ?? null };
       return (
         <div role="listitem">
           <SidebarWorktreeRow

@@ -66,6 +66,8 @@ const isNullableString = (value: unknown) => value === null || isString(value);
 const isStringList = (value: unknown) => Array.isArray(value) && value.every(isString);
 const MEMBER_KINDS: readonly unknown[] = ["local", "ssh", "paired"];
 const STATUS_KINDS: readonly unknown[] = ["online", "offline", "checking", "relay", "failure"];
+const HOST_PLATFORMS: readonly unknown[] = [undefined, null, "macos", "linux", "windows", "unknown"];
+const HOST_CONNECTIVITY: readonly unknown[] = [undefined, null, "online", "offline", "checking", "ssh"];
 
 function isMemberNode(value: unknown): boolean {
   const m = objectOf(value);
@@ -75,7 +77,8 @@ function isMemberNode(value: unknown): boolean {
 function isWorktreeNode(value: unknown): boolean {
   const w = objectOf(value);
   return w !== null && isString(w.key) && isString(w.workspaceId) && isString(w.path) && isNullableString(w.worktreeSlug) &&
-    isString(w.label) && isNullableString(w.hostLabel) && typeof w.stale === "boolean" && isNullableString(w.listingFailure);
+    isString(w.label) && isNullableString(w.hostLabel) && typeof w.stale === "boolean" && isNullableString(w.listingFailure) &&
+    HOST_PLATFORMS.includes(w.hostPlatform) && HOST_CONNECTIVITY.includes(w.hostConnectivity);
 }
 
 function isProjectNode(value: unknown): boolean {

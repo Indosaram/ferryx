@@ -7,8 +7,11 @@ import { useEffect, useMemo, useReducer, useSyncExternalStore } from "react";
 import { useAdvancedFeatures } from "../../lib/advancedFeatures";
 import { getPairedHostReachability, subscribePairedHostReachability } from "../../lib/pairedHostReachability";
 import { getPairedHostRoute, subscribePairedHostRoute } from "../../lib/pairedHostRoute";
+import { getPairedHostPlatforms, resolvePairedHostPlatform, subscribePairedHostPlatforms } from "../../lib/pairedHostPlatform";
+import type { RunTarget as ProjectTarget } from "../../lib/scopedContracts";
+import { useTailscaleTargetsByHost } from "../../lib/tailscaleDiscovery";
 import type { SidebarLaneLifecycle, WorktreeOrder } from "../../lib/sidebarPersistence";
-import { useSshHosts } from "../../lib/sshHosts";
+import { resolveSshHostPlatform, subscribeSshHosts, useSshHosts } from "../../lib/sshHosts";
 import type { RegisteredProject } from "../../lib/tauri";
 import type { ActiveAgent, AgentState, Worktree } from "../../lib/types";
 import { remoteHostStore } from "../../state/remoteHostStore";
@@ -47,17 +50,28 @@ export function useSidebarModel(source: DesktopSidebarSource, persisted: Desktop
   const remoteState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
   const listingFailures = useSyncExternalStore(worktreeListingFailureStore.subscribe, worktreeListingFailureStore.getState);
   const advancedFeatures = useAdvancedFeatures();
+  const platforms = useSyncExternalStore(subscribePairedHostPlatforms, getPairedHostPlatforms, getPairedHostPlatforms);
+  const tailscaleTargets = useTailscaleTargetsByHost();
   // Paired rows read reachability non-reactively, so rebuild whenever it changes.
   const [reachabilityVersion, bumpReachability] = useReducer((version: number) => version + 1, 0);
   useEffect(() => {
     const unsubReach = subscribePairedHostReachability(bumpReachability);
     const unsubRoute = subscribePairedHostRoute(bumpReachability);
-    return () => { unsubReach(); unsubRoute(); };
+    const unsubSsh = subscribeSshHosts(bumpReachability);
+    return () => { unsubReach(); unsubRoute(); unsubSsh(); };
   }, []);
   const rowsInput = useMemo(
-    () => ({ worktrees, projects, activeProjectId, inactiveProjectWorktrees, hosts, remoteState, reachability: getPairedHostReachability, route: getPairedHostRoute }),
+    () => ({ worktrees, projects, activeProjectId, inactiveProjectWorktrees, hosts, remoteState, reachability: getPairedHostReachability, route: getPairedHostRoute,
+      hostPlatformFor: (target: ProjectTarget) => {
+        if (target.kind === "ssh") return resolveSshHostPlatform(target.hostId, tailscaleTargets.get(target.hostId), hosts);
+        if (target.kind === "pairedDaemon") {
+          return resolvePairedHostPlatform(target.hostId, remoteState.hosts[target.hostId]?.generation, platforms);
+        }
+        return null;
+      },
+    }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reachabilityVersion invalidates the store reads inside
-    [activeProjectId, hosts, inactiveProjectWorktrees, projects, worktrees, remoteState, reachabilityVersion],
+    [activeProjectId, hosts, inactiveProjectWorktrees, projects, worktrees, remoteState, reachabilityVersion, platforms, tailscaleTargets],
   );
   const { worktreeOrder, collapsedGroupIds, laneOrder, laneLifecycles } = persisted;
   const model = useMemo(() => buildSidebarModel({

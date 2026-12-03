@@ -5,7 +5,8 @@ import { summarizeActivities, type TerminalActivityState } from "../lib/activity
 import type { RegisteredProject } from "../lib/types";
 import { Sidebar } from "./Sidebar";
 
-vi.mock("../lib/sshHosts", () => ({
+vi.mock("../lib/sshHosts", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../lib/sshHosts")>(),
   useSshHosts: () => ({ hosts: [{ id: "build", label: "Build machine" }] }),
   getCachedSshHosts: () => [{ id: "build", label: "Build machine" }],
   subscribeSshHosts: () => () => undefined,

@@ -9,7 +9,7 @@ import { AddProjectDialog } from "./ProjectDialogs";
 const native = vi.hoisted(() => ({ invoke: vi.fn(), open: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: native.invoke, isTauri: () => true }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: native.open }));
-vi.mock("../lib/sshHosts", () => ({ useSshHosts: () => ({ hosts: [], loading: false, refresh: vi.fn() }), formatSshTarget: vi.fn(),
+vi.mock("../lib/sshHosts", async (importOriginal) => ({ ...await importOriginal<typeof import("../lib/sshHosts")>(), useSshHosts: () => ({ hosts: [], loading: false, refresh: vi.fn() }), formatSshTarget: vi.fn(),
   subscribeSshHosts: () => () => undefined }));
 const machines = ["machine-a", "machine-b"];
 let pairings = 5;

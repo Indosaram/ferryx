@@ -5,7 +5,8 @@ import { groupProjects, type ProjectGroup } from "../../lib/projectGrouping";
 import type { LaneLifecycleState, LanePullRequestView, SidebarLaneLifecycle, WorktreeOrder } from "../../lib/sidebarPersistence";
 import { laneLifecycleKey, worktreeLifecycleIdentity } from "../../lib/sidebarPersistence";
 import type { RegisteredProject } from "../../lib/tauri";
-import { worktreeIdentity, type AgentOutcome, type AgentState, type Worktree } from "../../lib/types";
+import { worktreeIdentity, type AgentOutcome, type AgentState, type HostConnectivity, type Worktree } from "../../lib/types";
+import type { HostPlatform } from "../../lib/platform";
 import {
   filterSidebarEntries,
   groupHeaderShowsHost,
@@ -61,6 +62,8 @@ export type SidebarWorktreeNode = {
   pinnedTabs: string[];
   label: string;
   hostLabel: string | null;
+  hostPlatform?: HostPlatform | null;
+  hostConnectivity?: HostConnectivity | null;
   stale: boolean;
   listingFailure: string | null;
 };
@@ -145,6 +148,8 @@ function worktreeNode(groupId: string, row: Worktree, input: SidebarModelInput, 
     pinnedTabs: [...(lifecycle?.pinnedTabs ?? [])],
     label,
     hostLabel: worktreeRowHost(row) ?? null,
+    hostPlatform: row.hostPlatform ?? null,
+    hostConnectivity: row.hostConnectivity ?? null,
     stale: Boolean(row.stale || row.freshness?.stale),
     listingFailure: input.listingFailures[workspaceId] ?? null,
   };
@@ -166,7 +171,8 @@ function projectNode(group: ProjectGroup, rows: readonly Worktree[], input: Side
       }
     : null;
   const standalone = isStandaloneRemoteGroup(group);
-  const root = projectRootWorktree(project, hostLabel ?? undefined);
+  const root = rows.find((row) => row.path === project.repoRoot && (row.workspaceId ?? project.workspaceId) === project.workspaceId)
+    ?? projectRootWorktree(project, hostLabel ?? undefined);
   // A lone SSH project is one root row named after the folder, never a managed slug.
   const worktrees = standalone
     ? [worktreeNode(group.groupId, root, input, workspaceName(root))]

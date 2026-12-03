@@ -798,6 +798,8 @@ interface ChatLaneRoute {
  */
 export interface ChatGatewayIdentity {
   readonly daemonEpoch: string;
+  /** Authenticated gateway report; omitted by older gateways. */
+  readonly platform?: string;
   readonly referenceHostId: string | null;
   readonly referenceOwnerId: string | null;
   readonly machineId: string | null;
@@ -844,6 +846,7 @@ export function parseChatGatewayIdentity(raw: unknown): ChatGatewayIdentity | nu
   }
   return {
     daemonEpoch,
+    ...(typeof body.platform === "string" ? { platform: body.platform } : {}),
     referenceHostId,
     referenceOwnerId: chatText(body[CHAT_OWNER_ID_FIELD]),
     machineId: chatText(body.machineId),
@@ -4094,6 +4097,7 @@ export const RemoteHostConnection: React.FC<{
       : {
           kind: "direct",
           fetchLike: directSidebarFetch,
+          platform: chatGateway?.platform,
           connectionId: `${transportBaseUrl}\u0000${token ?? ""}`,
           inventory: directInventory,
           bus: supervisorBus,

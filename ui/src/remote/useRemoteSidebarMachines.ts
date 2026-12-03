@@ -2,6 +2,7 @@
 // account over its tunnel, a direct pairing reads its one gateway. Change frames arrive through
 // the frame bus RemoteApp already feeds from its single events socket.
 import { useMemo, useRef } from "react";
+import { normalizeHostPlatform } from "../lib/platform";
 
 import type { AccountMachineView } from "./accountSession";
 import { discoverySidebarModel } from "./accountSidebarFallback";
@@ -28,6 +29,8 @@ type AccountInput = {
 
 type DirectInput = {
   readonly kind: "direct";
+  /** Platform reported by the authenticated gateway, never the viewing browser. */
+  readonly platform?: string | null;
   /** Null until paired: no machine is read. */
   readonly fetchLike: SidebarFetch | null;
   readonly connectionId: string;
@@ -61,6 +64,7 @@ export function useRemoteSidebarMachines(input: RemoteSidebarMachinesInput): Rem
       machines = input.fetchLike
         ? [{
             machineId: DIRECT_SIDEBAR_MACHINE,
+            platform: normalizeHostPlatform(input.platform),
             label: "This computer",
             fetchLike: input.fetchLike,
             subscribe: subscribe(DIRECT_SIDEBAR_MACHINE),
@@ -78,6 +82,7 @@ export function useRemoteSidebarMachines(input: RemoteSidebarMachinesInput): Rem
         const link = offline ? null : input.linkFor(machine.machineId);
         return {
           machineId: machine.machineId,
+          platform: normalizeHostPlatform(machine.platform),
           label: machine.displayName || machine.machineId,
           fetchLike: link ? tunnelSupervisorFetch(link.transport, link.deviceToken) : null,
           subscribe: subscribe(machine.machineId),
@@ -96,7 +101,7 @@ export function useRemoteSidebarMachines(input: RemoteSidebarMachinesInput): Rem
   }
   // The model hook keys subscriptions by id and connection; live state follows the inventories.
   const key = machines
-    .map((m) => `${m.machineId}\u0000${m.connectionId ?? ""}\u0000${m.inventory?.revision ?? ""}\u0000${m.inventory?.fetchedAt ?? ""}\u0000${m.unreachable ? 1 : 0}`)
+    .map((m) => `${m.machineId}\u0000${m.platform}\u0000${m.label}\u0000${m.connectionId ?? ""}\u0000${m.inventory?.revision ?? ""}\u0000${m.inventory?.fetchedAt ?? ""}\u0000${m.unreachable ? 1 : 0}`)
     .join("\u0001");
   const selectionKey = selection ? `${selection.workspaceId}\u0000${selection.worktreeSlug ?? ""}` : "";
   // key, selectionKey and the discovery statuses carry every input the list is built from.

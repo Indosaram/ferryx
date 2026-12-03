@@ -4,6 +4,8 @@ import { projectRootWorktree } from "../../lib/projectIdentity";
 import { groupProjects, isProjectGroupActive, type ProjectGroup } from "../../lib/projectGrouping";
 import type { WorktreeOrder } from "../../lib/sidebarPersistence";
 import type { RegisteredProject } from "../../lib/tauri";
+import type { HostPlatform } from "../../lib/platform";
+import type { RunTarget as ProjectTarget } from "../../lib/scopedContracts";
 import type { Worktree } from "../../lib/types";
 import { resolveWorktreeOwnerId } from "../../lib/worktreeOwnership";
 import { deduplicateSidebarProjects } from "./sidebarDedup";
@@ -18,6 +20,7 @@ export type SidebarRowsInput = SidebarLabelContext & {
   /** Read once per build; the caller rebuilds when reachability changes. */
   readonly reachability: (hostId: string) => PairedHostReachabilityView;
   readonly route?: (hostId: string) => PairedHostRouteView;
+  readonly hostPlatformFor?: (target: ProjectTarget) => HostPlatform | null;
 };
 
 export function worktreeSortableId(workspaceId: string, worktreePath: string, rowWorkspaceId?: string) {
@@ -230,6 +233,37 @@ export function groupWorktreesByProject(input: SidebarRowsInput) {
           head: newHead,
           detached: Boolean(newHead && !newBranch),
         };
+      }
+    }
+  }
+
+  // Resolve each row's member, not the primary target of a mixed-machine repository.
+  for (const group of groups) {
+    const bucket = grouped.get(group.primaryProject.workspaceId);
+    if (!bucket) continue;
+    for (let i = 0; i < bucket.length; i++) {
+      const row = bucket[i];
+      const member = group.memberProjects.find((member) => member.workspaceId === (row.workspaceId ?? group.primaryProject.workspaceId));
+      const target = member?.target;
+      const isStale = Boolean(row.stale || row.freshness?.stale);
+      if (target?.kind === "pairedDaemon") {
+        const host = remoteState.hosts[target.hostId];
+        const state = input.reachability(target.hostId).entry?.state;
+        bucket[i] = {
+          ...row,
+          hostPlatform: input.hostPlatformFor?.(target) ?? row.hostPlatform ?? null,
+          hostConnectivity: isStale || row.offline || host?.online === false || state === "offline"
+            ? "offline" : state === "checking" ? "checking"
+              : state === "online" || host?.online === true ? "online" : "checking",
+        };
+      } else if (target?.kind === "ssh") {
+        bucket[i] = {
+          ...row,
+          hostPlatform: input.hostPlatformFor?.(target) ?? row.hostPlatform ?? null,
+          hostConnectivity: isStale || row.offline ? "offline" : "ssh",
+        };
+      } else {
+        bucket[i] = { ...row, hostPlatform: null, hostConnectivity: null };
       }
     }
   }

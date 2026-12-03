@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { SidebarLiveSignals, SidebarModel } from "../components/sidebar/sidebarModel";
 import type { AttentionBySessionId } from "../lib/attentionGroup";
+import type { HostPlatform } from "../lib/platform";
 import { remoteSidebarSignals, type RemoteSidebarSelection, type RemoteSidebarSupervisor } from "./remoteSidebarLive";
 import { loadRemoteSidebar, SIDEBAR_OFFLINE, type RemoteSidebarResult, type SidebarFetch } from "./remoteSidebarSource";
 import type { RemoteSessionInventory } from "./remoteSessionInventory";
@@ -21,6 +22,7 @@ export const SIDEBAR_CHANGED_FRAME = "sidebarChanged";
  */
 export type RemoteSidebarMachine = {
   readonly machineId: string;
+  readonly platform: HostPlatform;
   readonly label: string;
   /** Null while no connection to the machine is open: nothing is fetched or subscribed. */
   readonly fetchLike: SidebarFetch | null;
@@ -39,6 +41,7 @@ export type RemoteSidebarState = "loading" | "ok" | "disconnected" | "offline" |
 
 export type RemoteSidebarSection = {
   readonly machineId: string;
+  readonly platform: HostPlatform;
   /** The machine name the section is headed with when an account has several machines. */
   readonly label: string;
   readonly state: RemoteSidebarState;
@@ -190,10 +193,28 @@ export function useRemoteSidebarModel({ machines, supervisors, attention }: Remo
         const entry = m.fetchLike
           ? settled[m.machineId] ?? { state: "loading", model: null, error: null }
           : unconnected(m, settled[m.machineId]);
+        // The gateway's OS says nothing about SSH/paired machines behind it. Older
+        // snapshots lack per-row metadata; only those downstream rows get unknown.
+        const model = entry.model ? {
+          ...entry.model,
+          projects: entry.model.projects.map((project) => ({
+            ...project,
+            worktrees: project.worktrees.map((node) => {
+              const member = project.members.find((member) => member.workspaceId === node.workspaceId);
+              const downstream = member?.kind === "ssh" || member?.kind === "paired"
+                || node.workspaceId.startsWith("ssh:") || node.workspaceId.startsWith("daemon:");
+              return downstream
+                ? { ...node, hostPlatform: node.hostPlatform ?? "unknown" }
+                : { ...node, hostLabel: null, hostPlatform: null, hostConnectivity: null };
+            }),
+          })),
+        } : null;
         return {
           machineId: m.machineId,
+          platform: m.platform,
           label: m.label,
           ...entry,
+          model,
           signals: entry.model ? remoteSidebarSignals(entry.model, m.inventory, m.selection, supervisors?.[m.machineId] ?? null, attention?.[m.machineId]) : null,
         };
       }),

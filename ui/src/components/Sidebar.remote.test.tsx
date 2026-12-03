@@ -9,7 +9,8 @@ const toastMocks = vi.hoisted(() => ({ info: vi.fn(), success: vi.fn(), error: v
 vi.mock("sonner", () => ({ toast: toastMocks }));
 vi.mock("../lib/nativeMenu", () => ({ openNativePopupMenu: native.openNativePopupMenu }));
 vi.mock("../lib/tauri", () => ({ revealPath: native.revealPath }));
-vi.mock("../lib/sshHosts", () => ({
+vi.mock("../lib/sshHosts", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../lib/sshHosts")>(),
   useSshHosts: () => ({ hosts: [{ id: "build", label: "Build machine" }] }),
   getCachedSshHosts: () => [{ id: "build", label: "Build machine" }],
   subscribeSshHosts: () => () => undefined,

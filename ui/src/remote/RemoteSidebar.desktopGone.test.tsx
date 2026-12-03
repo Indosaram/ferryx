@@ -58,7 +58,7 @@ describe("remote sidebar desktop errors", () => {
     // Given a raw server error containing transport internals.
     const error = { code: "MACHINE_KEY_CHANGED", message: "Noise handshake rejected: private-session-123" };
     const section: RemoteSidebarSection = {
-      machineId: "m1", label: "Studio", state: "error", error, model: null, signals: null,
+      machineId: "m1", platform: "unknown", label: "Studio", state: "error", error, model: null, signals: null,
     };
 
     // When the desktop sidebar renders the error.
@@ -76,7 +76,7 @@ describe("remote sidebar after the publishing desktop disconnects", () => {
     let served = published;
     const handlers = new Set<(frame: unknown) => void>();
     const machine: RemoteSidebarMachine = {
-      machineId: "m1", label: "Studio", inventory, selection: null,
+      machineId: "m1", platform: "unknown", label: "Studio", inventory, selection: null,
       fetchLike: (url) => Promise.resolve({ status: 200, body: JSON.stringify(url === "/api/v1/workspace/sidebar" ? { model: served } : {}) }),
       subscribe: (handler) => {
         handlers.add(handler);

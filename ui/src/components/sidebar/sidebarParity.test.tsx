@@ -196,6 +196,7 @@ function remoteMachine(published: SidebarModel): RemoteSidebarMachine {
   const body = JSON.stringify({ model: published });
   return {
     machineId: "desk",
+    platform: "unknown",
     label: "Desk",
     fetchLike: (path) => Promise.resolve(path === "/api/v1/workspace/sidebar" ? { status: 200, body } : { status: 404, body: "{}" }),
     subscribe: () => noop,
