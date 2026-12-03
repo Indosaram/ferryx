@@ -70,7 +70,7 @@ describe("WorktreeList actions", () => {
     const badge = screen.getByTestId("remote-machine-badge");
     expect(badge).toHaveTextContent("Build machine");
     expect(badge.querySelector("svg")).toHaveAttribute("data-platform", "windows");
-    expect(screen.queryByText("running")).not.toBeInTheDocument();
+    expect(screen.getByText("running")).toHaveClass("sr-only");
   });
 
   it("marks a slash-normalized worktree path active only within the selected workspace", () => {
