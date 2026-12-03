@@ -1276,7 +1276,12 @@ export function useWorkspaceStore({
     const collectUnseen = (ownerWorkspaceId: string, activityBySessionId: WorkspaceState["activityBySessionId"]) => {
       const unseen = new Set<string>();
       for (const [sessionId, activity] of Object.entries(activityBySessionId ?? {})) {
-        if ((activity.state === "waiting" || activity.state === "done") && !activity.seen) unseen.add(sessionId);
+        const isAttention =
+          activity.state === "waiting" || activity.state === "done" || activity.failed === true || activity.outcome === "error";
+        const unacked =
+          !activity.seen ||
+          (activity.completedAtMs != null && (activity.lastSeenAtMs == null || activity.lastSeenAtMs < activity.completedAtMs));
+        if (isAttention && unacked) unseen.add(sessionId);
       }
       unseenByWorkspaceId.set(ownerWorkspaceId, unseen);
     };
@@ -1406,7 +1411,13 @@ export function useWorkspaceStore({
       const tabId = findTabIdForSession(stateRef.current, sessionId);
       if (!tabId || !isSessionActivelyObserved(stateRef.current, tabId, sessionId)) return;
       const activity = stateRef.current.activityBySessionId?.[sessionId];
-      if (activity && !activity.seen && (activity.state === "done" || activity.state === "waiting")) {
+      const isAcknowledgeable = Boolean(
+        activity && (activity.state === "done" || activity.state === "waiting" || activity.failed === true || activity.outcome === "error"),
+      );
+      const needsAck = Boolean(
+        activity && (!activity.seen || (activity.completedAtMs != null && (activity.lastSeenAtMs == null || activity.lastSeenAtMs < activity.completedAtMs))),
+      );
+      if (isAcknowledgeable && needsAck) {
         dispatch({ type: "MARK_SESSION_ACTIVITY_SEEN", sessionId });
       }
     };
@@ -5467,18 +5478,50 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     }
     case "MARK_SESSION_ACTIVITY_SEEN": {
       const activity = state.activityBySessionId?.[action.sessionId];
-      if (
-        !activity ||
-        (activity.state !== "done" && activity.state !== "waiting") ||
-        activity.seen
-      ) return state;
-      return {
+      const isAcknowledgeable = Boolean(
+        activity &&
+          (activity.state === "done" ||
+            activity.state === "waiting" ||
+            activity.failed === true ||
+            activity.outcome === "error"),
+      );
+      const needsLastSeenAdvance = Boolean(
+        activity &&
+          activity.completedAtMs != null &&
+          (activity.lastSeenAtMs == null || activity.lastSeenAtMs < activity.completedAtMs),
+      );
+      if (!activity || !isAcknowledgeable || (activity.seen === true && !needsLastSeenAdvance)) return state;
+      const lastSeenAtMs = Math.max(Date.now(), activity.completedAtMs ?? 0, activity.lastSeenAtMs ?? 0);
+      let nextState: WorkspaceState = {
         ...state,
         activityBySessionId: {
           ...state.activityBySessionId,
-          [action.sessionId]: { ...activity, seen: true },
+          [action.sessionId]: { ...activity, seen: true, lastSeenAtMs },
         },
       };
+      const tabId = findTabIdForSession(nextState, action.sessionId);
+      if (tabId && nextState.unreadTabIds[tabId] && isTabVisible(nextState, tabId)) {
+        const tabSessionIds = getTabSessionIds(nextState, tabId);
+        const hasOtherUnseenSessionInTab = [...tabSessionIds].some((sId) => {
+          if (sId === action.sessionId) return false;
+          const other = nextState.activityBySessionId?.[sId];
+          if (!other) return false;
+          const otherAck =
+            other.state === "done" || other.state === "waiting" || other.failed === true || other.outcome === "error";
+          if (!otherAck) return false;
+          return (
+            other.seen !== true ||
+            (other.completedAtMs != null && (other.lastSeenAtMs == null || other.lastSeenAtMs < other.completedAtMs))
+          );
+        });
+        const hasBellUnread = Boolean(nextState.bellUnreadTabIds?.[tabId]);
+        if (!hasOtherUnseenSessionInTab && !hasBellUnread) {
+          const unreadTabIds = { ...nextState.unreadTabIds };
+          delete unreadTabIds[tabId];
+          nextState = clearWorktreeUnreadWhenRead({ ...nextState, unreadTabIds }, tabId);
+        }
+      }
+      return nextState;
     }
     case "RESET_AGENT_STATE": {
       let nextState = state;
@@ -5612,11 +5655,21 @@ function acknowledgeTabCompletions(state: WorkspaceState, tabId: string): Worksp
 
   for (const sessionId of getTabSessionIds(state, tabId)) {
     const activity = activityBySessionId[sessionId];
-    if (!activity || (activity.state !== "done" && activity.state !== "waiting") || activity.seen) continue;
+    const isAcknowledgeable = Boolean(
+      activity &&
+        (activity.state === "done" || activity.state === "waiting" || activity.failed === true || activity.outcome === "error"),
+    );
+    const needsLastSeenAdvance = Boolean(
+      activity &&
+        activity.completedAtMs != null &&
+        (activity.lastSeenAtMs == null || activity.lastSeenAtMs < activity.completedAtMs),
+    );
+    if (!activity || !isAcknowledgeable || (activity.seen && !needsLastSeenAdvance)) continue;
     if (tabLayout && tabLayout.root.type === "split" && sessionId !== activeSessionId) {
       continue;
     }
-    next[sessionId] = { ...activity, seen: true };
+    const lastSeenAtMs = Math.max(Date.now(), activity.completedAtMs ?? 0, activity.lastSeenAtMs ?? 0);
+    next[sessionId] = { ...activity, seen: true, lastSeenAtMs };
     changed = true;
   }
 

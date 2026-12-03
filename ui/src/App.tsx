@@ -1219,6 +1219,35 @@ function WorkspaceApp({
     [resolvedAgents],
   );
 
+  const rawInactiveProjectWorktrees = useInactiveProjectWorktrees(
+    projects,
+    activeProject.workspaceId,
+    [],
+    undefined,
+    (registered) => {
+      setProjects((current) => {
+        const index = current.findIndex((project) =>
+          project.workspaceId === registered.workspaceId &&
+          project.repoRoot === registered.repoRoot &&
+          project.target?.kind !== "ssh");
+        const previous = current[index];
+        // gitRoot follows the folder: a later `git init` or removed `.git` flips it.
+        if (!previous || (previous.gitRoot === registered.gitRoot &&
+            previous.gitRemote === registered.gitRemote &&
+            previous.gitCommonDir === registered.gitCommonDir)) return current;
+        const next = [...current];
+        next[index] = {
+          ...previous,
+          gitRoot: registered.gitRoot,
+          gitRemote: registered.gitRemote,
+          gitCommonDir: registered.gitCommonDir,
+        };
+        persistProjects(next);
+        return next;
+      });
+    },
+  );
+
   const {
     state,
     recoveredFromHmr,
@@ -1277,7 +1306,11 @@ function WorkspaceApp({
     beginLaneLifecycle,
     cancelLaneLifecycle,
     refreshLaneLifecycles,
-  } = useWorkspaceStore({ workspaceId: activeProject.workspaceId });
+  } = useWorkspaceStore({
+    workspaceId: activeProject.workspaceId,
+    registeredProjects: projects,
+    inactiveProjectWorktrees: rawInactiveProjectWorktrees,
+  });
   const { laneOrder, laneLifecycles } = useLaneLifecycleModel(state.laneOrder, state.laneLifecycle, state.lanePinnedTabs, state.lanePullRequests, state.lanePending);
   const handleLaneAction = useLaneActionHandler(activeProject.workspaceId, beginLaneLifecycle, cancelLaneLifecycle);
   useBrowserSessionHydration(state, activeProject.workspaceId);
@@ -1360,7 +1393,14 @@ function WorkspaceApp({
       ? (stateRef.current.workspaceId === workspaceId ? stateRef.current : getWorkspaceSnapshot(workspaceId))
       : undefined;
     // Store seen events also enter here. Do not re-dispatch those acknowledgments.
-    if (workspaceId && sessionId && snapshot?.activityBySessionId?.[sessionId]?.seen === false) {
+    const activity = sessionId ? snapshot?.activityBySessionId?.[sessionId] : undefined;
+    const hasUnackedActivity = Boolean(
+      activity &&
+      (activity.state === "done" || activity.state === "waiting" || activity.failed === true || activity.outcome === "error") &&
+      (activity.seen !== true ||
+        (activity.completedAtMs != null && (activity.lastSeenAtMs == null || activity.lastSeenAtMs < activity.completedAtMs))),
+    );
+    if (workspaceId && sessionId && hasUnackedActivity) {
       markSessionActivitySeenRef.current?.(sessionId, workspaceId);
     }
     if (sessionRef) recordOptimisticAck(sessionRef, episodeId, promptId);
@@ -1407,7 +1447,11 @@ function WorkspaceApp({
       const project = projectsRef.current.find((candidate) => candidate.workspaceId === currentWorkspaceId)
         ?? activeProjectRef.current;
       const status = findSessionStatusByBackendId(backendId, project);
-      const unread = activity && !activity.seen && (activity.state === "done" || activity.state === "waiting");
+      const unread = Boolean(
+        activity &&
+        (activity.state === "done" || activity.state === "waiting" || activity.failed === true || activity.outcome === "error") &&
+        (!activity.seen || (activity.completedAtMs != null && (activity.lastSeenAtMs == null || activity.lastSeenAtMs < activity.completedAtMs))),
+      );
       if (!unread && status?.attention?.group !== "unread" && status?.attention?.group !== "needsYou") return;
       acknowledgeAttentionForSession(currentWorkspaceId, sessionId);
     };
@@ -1587,34 +1631,11 @@ function WorkspaceApp({
     });
   }, [reportRuntimeError]);
 
-  const inactiveProjectWorktrees = useInactiveProjectWorktrees(
-    projects,
-    activeProject.workspaceId,
-    state.worktrees,
-    undefined,
-    (registered) => {
-      setProjects((current) => {
-        const index = current.findIndex((project) =>
-          project.workspaceId === registered.workspaceId &&
-          project.repoRoot === registered.repoRoot &&
-          project.target?.kind !== "ssh");
-        const previous = current[index];
-        // gitRoot follows the folder: a later `git init` or removed `.git` flips it.
-        if (!previous || (previous.gitRoot === registered.gitRoot &&
-            previous.gitRemote === registered.gitRemote &&
-            previous.gitCommonDir === registered.gitCommonDir)) return current;
-        const next = [...current];
-        next[index] = {
-          ...previous,
-          gitRoot: registered.gitRoot,
-          gitRemote: registered.gitRemote,
-          gitCommonDir: registered.gitCommonDir,
-        };
-        persistProjects(next);
-        return next;
-      });
-    },
-  );
+  const inactiveProjectWorktrees = useMemo(() => {
+    if (!activeProject.workspaceId || state.worktrees.length === 0) return rawInactiveProjectWorktrees;
+    if (rawInactiveProjectWorktrees[activeProject.workspaceId] === state.worktrees) return rawInactiveProjectWorktrees;
+    return { ...rawInactiveProjectWorktrees, [activeProject.workspaceId]: state.worktrees };
+  }, [rawInactiveProjectWorktrees, activeProject.workspaceId, state.worktrees]);
   const inactiveProjectWorktreesRef = useRef(inactiveProjectWorktrees);
 
   // Dag journals: watch every known project root, worktree and live session root so any omo
@@ -2963,6 +2984,7 @@ function WorkspaceApp({
       const worktreesByPath = new Map((wsState.worktrees ?? []).map((wt) => [wt.path, wt]));
       const tabBySessionId = new Map<string, WorkspaceTab>();
       const allTabs: WorkspaceTab[] = [];
+      const tabsWithActivity = new Set<string>();
       for (const ownerLayout of [wsState.layout, ...Object.values(wsState.worktreeLayouts ?? {})]) {
         if (!ownerLayout) continue;
         for (const tab of ownerLayout.tabs ?? []) {
@@ -2971,9 +2993,11 @@ function WorkspaceApp({
           const leafSessionIds = tabLayout ? Object.values(tabLayout.sessionIdsByLeafId ?? {}) : [];
           for (const sid of leafSessionIds) {
             if (sid && !tabBySessionId.has(sid)) tabBySessionId.set(sid, tab);
+            if (sid && wsState.activityBySessionId?.[sid]) tabsWithActivity.add(tab.id);
           }
-          if ("sessionId" in tab && tab.sessionId && !tabBySessionId.has(tab.sessionId)) {
-            tabBySessionId.set(tab.sessionId, tab);
+          if ("sessionId" in tab && tab.sessionId) {
+            if (!tabBySessionId.has(tab.sessionId)) tabBySessionId.set(tab.sessionId, tab);
+            if (wsState.activityBySessionId?.[tab.sessionId]) tabsWithActivity.add(tab.id);
           }
         }
       }
@@ -3012,7 +3036,7 @@ function WorkspaceApp({
         });
       }
       const tabs = allTabs.map((tab) => {
-        const unread = Boolean(wsState.unreadTabIds?.[tab.id] || wsState.bellUnreadTabIds?.[tab.id]);
+        const unread = Boolean(wsState.bellUnreadTabIds?.[tab.id] || (!tabsWithActivity.has(tab.id) && wsState.unreadTabIds?.[tab.id]));
         const bellKey = `${workspaceId}:${tab.id}`;
         let bellEntry = bellEpisodeByTabRef.current.get(bellKey);
         if (unread && !bellEntry) {
