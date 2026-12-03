@@ -4709,6 +4709,14 @@ impl DaemonServer {
             // Reachability changes ride the same broadcast; the GUI bridge forwards the raw
             // JSON under this event name, and an older GUI simply has no listener for it.
             let reachability_sink_tx = remote_event_tx.clone();
+            let platform_sink_tx = remote_event_tx.clone();
+            paired_hosts.set_platform_sink(Arc::new(move |entry| {
+                let payload = serde_json::to_value(&entry).unwrap_or(serde_json::Value::Null);
+                let _ = platform_sink_tx.send(DaemonRemoteEvent {
+                    event: crate::paired_host::platform_view::PAIRED_HOST_PLATFORM_CHANGED_EVENT.to_string(),
+                    payload,
+                });
+            }));
             paired_hosts.set_reachability_sink(Arc::new(move |entry| {
                 let payload = serde_json::to_value(&entry).unwrap_or(serde_json::Value::Null);
                 let _ = reachability_sink_tx.send(DaemonRemoteEvent {
@@ -8993,6 +9001,10 @@ impl DaemonServer {
                     Ok(hosts) => DaemonResponse::PairedHostListOk { hosts },
                     Err(error) => DaemonResponse::PairedHostError { error },
                 },
+                Ok(DaemonRequest::PairedHostPlatformList) => match self.paired_hosts.platform_list().await {
+                    Ok(entries) => DaemonResponse::PairedHostPlatformListOk { entries },
+                    Err(error) => DaemonResponse::PairedHostError { error },
+                },
                 Ok(DaemonRequest::PairedHostReachabilityList) => match self.paired_hosts.reachability_list().await {
                     Ok(entries) => DaemonResponse::PairedHostReachabilityListOk { entries },
                     Err(error) => DaemonResponse::PairedHostError { error },
@@ -9065,6 +9077,7 @@ impl DaemonServer {
                     if self.paired_hosts.available().await {
                         capabilities.push("pairedHostInventoryV1".into());
                         capabilities.push(crate::paired_host::reachability::PAIRED_HOST_REACHABILITY_CAPABILITY.into());
+                        capabilities.push(crate::paired_host::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY.into());
                         capabilities.push(crate::paired_host::route_view::PAIRED_HOST_ROUTE_CAPABILITY.into());
                         capabilities.push("pairedHostE2EV1".into());
                     }

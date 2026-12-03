@@ -2230,6 +2230,7 @@ impl MachineClient {
                     && caps.permission == m::Permission::Control =>
             {
                 store_cached_capabilities(capabilities_cache_key(&host), caps.clone());
+                service.record_platform(host.host_id.clone(), host.generation, caps.platform.clone()).await;
             }
             _ => evict_capabilities_for_host(&host.host_id, host.generation),
         }
@@ -2827,7 +2828,7 @@ fn agent_control_body(
 mod tests;
 #[cfg(test)]
 #[path = "probe_tests.rs"]
-mod probe_tests;
+pub(crate) mod probe_tests;
 
 /// One supervisor request to the paired host on `machine_id` over its shared end-to-end
 /// encrypted session only: a host without the machine attach key is refused

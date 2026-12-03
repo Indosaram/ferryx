@@ -1621,6 +1621,8 @@ pub enum DaemonRequest {
     PairedHostList,
     /// Gated by `pairedHostReachabilityV1`; an older daemon never receives it.
     PairedHostReachabilityList,
+    /// Gated by `pairedHostPlatformV1`; an older daemon never receives it.
+    PairedHostPlatformList,
     /// Gated by `pairedHostRouteV1`; an older daemon never receives it.
     PairedHostRouteList,
     PairedTerminalReattach {
@@ -2169,6 +2171,9 @@ pub enum DaemonResponse {
     },
     PairedHostReachabilityListOk {
         entries: Vec<crate::paired_host::reachability::HostReachability>,
+    },
+    PairedHostPlatformListOk {
+        entries: Vec<crate::paired_host::platform_view::HostPlatformView>,
     },
     PairedHostRouteListOk {
         entries: Vec<crate::paired_host::route_view::HostRoute>,
