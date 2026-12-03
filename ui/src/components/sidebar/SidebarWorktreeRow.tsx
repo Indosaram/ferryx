@@ -49,6 +49,8 @@ export function SidebarWorktreeRow({
   const pullRequest = node.pullRequest;
   return (
     <div
+      data-thread-item=""
+      data-active={live.active ? "true" : undefined}
       data-stale={node.stale ? "true" : undefined}
       data-disabled={disabled ? "true" : undefined}
       onContextMenu={onContextMenu}

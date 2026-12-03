@@ -205,6 +205,7 @@ export function SidebarView({
       ) : null}
 
       <div
+        data-slot="sidebar-inner"
         data-testid="worktree-region"
         hidden={worktreesHidden || undefined}
         className={cn("min-h-0 flex-1 flex-col", worktreesHidden ? "hidden" : "flex")}

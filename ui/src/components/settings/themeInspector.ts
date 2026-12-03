@@ -60,6 +60,7 @@ const SLOT_TO_ROLE: Readonly<Record<string, ThemeColorRole>> = {
   switch: "accent",
   "select-trigger": "surface",
   "dialog-popup": "surfaceOverlay",
+  "menu-popup": "surfaceOverlay",
   "popover-popup": "surfaceOverlay",
 };
 
@@ -76,6 +77,9 @@ function inspectRolesOnElement(element: Element): ThemeColorRole[] {
     if (cur.hasAttribute("data-theme-inspector-ignore")) return [];
     const slot = cur.getAttribute("data-slot");
     if (slot && SLOT_TO_ROLE[slot]) push(SLOT_TO_ROLE[slot]);
+    if (cur.hasAttribute("data-thread-item")) {
+      push(cur.getAttribute("data-active") === "true" ? "sidebarRowSelected" : "sidebar");
+    }
     if (cur.hasAttribute("data-user-message-bubble")) push("messageSurface");
     if (cur.hasAttribute("data-chat-header")) push("toolbar");
     if (cur.getAttribute("data-workspace-area") === "conversation") push("canvas");

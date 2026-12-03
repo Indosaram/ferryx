@@ -890,13 +890,13 @@ const PlainCodeBlock: React.FC<CodeBlockProps & { codeText: string; language: st
         </span>
       ))
     : (
-      <HighlightedCodeLines code={codeText} fenceLanguage={language} className="w-full" />
+      <HighlightedCodeLines code={codeText} fenceLanguage={language} className="chat-markdown-codeblock w-full" />
     );
 
   return (
     <div
       dir="ltr"
-      className="my-2.5 rounded-xl border border-chat-border bg-chat-screen overflow-hidden"
+      className="chat-markdown-codeblock my-2.5 rounded-xl border border-chat-border bg-chat-screen overflow-hidden"
     >
       <div className="flex items-center justify-between gap-2 bg-chat-surface pl-3 text-xs text-chat-foreground-secondary">
         <span className="font-mono">{language || "code"}</span>
@@ -1091,12 +1091,13 @@ export function ChatProseMarkdown({ text, assistant = false }: { text: string; a
   // With math off the prose is still markdown: remarkMath is only added when enabled, so
   // `$` stays literal on its own (see chatMath.test.tsx) without demoting the whole body
   // to plain text.
-  return <>
+  const markdown = <>
     {loadError && <span role="status">Math renderer unavailable; showing source.</span>}
     <ReactMarkdown remarkPlugins={enabled && math ? [remarkGfm, remarkMath] : [remarkGfm]} rehypePlugins={enabled && math ? chatMathRehypePlugins : []} components={components} urlTransform={chatMarkdownUrlTransform}>
       {text}
     </ReactMarkdown>
   </>;
+  return assistant ? <div className="chat-markdown">{markdown}</div> : markdown;
 }
 
 /** Markdown the page already carries, drawn the way the rest of the chat draws prose. */

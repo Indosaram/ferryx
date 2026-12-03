@@ -215,7 +215,7 @@ function SettingsDialogBody({ onClose, initialSection, onOpenSshProject, onOpenM
         </div>
       </aside>
 
-      <main className="min-w-0 flex-1 overflow-y-auto bg-background scrollbar-sleek">
+      <main data-settings-page-scroll="" className="min-w-0 flex-1 overflow-y-auto bg-background scrollbar-sleek">
         <div data-tauri-drag-region className="h-titlebar shrink-0 border-b border-border/70" />
         {/* Labels and descriptions are app chrome: Ctrl/Cmd+A must not select them. Inputs stay
             editable, and values worth copying (paths, commands) opt in with `selectable`. */}
