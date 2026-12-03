@@ -78,7 +78,8 @@ import { loadRevealOnWorktreeCreate, useGeneralSettings } from "./lib/generalSet
 import { NotificationCoordinator, isWindowForegroundFocused } from "./lib/notificationCoordinator";
 import { startSupervisorFeed } from "./lib/supervisor";
 import { startDaemonAttentionFeed } from "./lib/attentionFeed";
-import { getSessionStatusSnapshot, recordOptimisticAck } from "./lib/sessionStatusStore";
+import { selectUnifiedAttentionCounts, selectUnifiedInboxItems, type UnifiedInboxItem, type UnifiedWorkspaceAttention } from "./lib/attentionProjection";
+import { getSessionStatusSnapshot, recordOptimisticAck, useSessionStatusSnapshot } from "./lib/sessionStatusStore";
 import { usePanelDecisionCount } from "./lib/supervisorPanel/usePanelDecisionCount";
 import { getSetupStatus, setupFinished, setupProjectsFrom } from "./lib/supervisorSetup";
 import { DesktopSupervisorSetupBanner } from "./components/supervisor/DesktopSupervisorSetupBanner";
@@ -90,11 +91,13 @@ import {
   subscribeForwardedNotificationTargets,
 } from "./lib/notificationForwarding";
 import {
-  appBadgeTotal,
   forgetWindow,
-  publishWindowBadgeCount,
+  getPeerWindowAttentionVersion,
+  publishWindowAttentionItems,
   publishWindowSessions,
+  readPeerWindowAttentionItems,
   shouldThisWindowOwnBadge,
+  subscribePeerWindowAttentionItems,
   subscribeWindowStateChanges,
 } from "./lib/notificationLeader";
 import { planOrphanAdoption } from "./state/orphanAdoption";
@@ -291,7 +294,7 @@ import { useWorkspaceRuntime } from "./state/workspaceRuntime";
 import { layoutSyncHostTransport, useLayoutSync, usePairedLayoutAdapter } from "./state/useLayoutSync";
 import { publishPersistedLayouts } from "./state/layoutSync";
 import { listPairedProjectWorktrees } from "./state/pairedProjectWorktrees";
-import { getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectGlobalUnreadBadgeCount, selectNotificationWorkspaceLabel, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, LANE_LIFECYCLE_UNDO_MS, pendingLaneLifecycleState, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceState } from "./state/workspaceStore";
+import { getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectNotificationWorkspaceLabel, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, LANE_LIFECYCLE_UNDO_MS, pendingLaneLifecycleState, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceState } from "./state/workspaceStore";
 import { activityStateOfGroup, groupOf, type AttentionBySessionId } from "./lib/attentionGroup";
 
 export { ACTIVE_PROJECT_STORAGE_KEY, PROJECTS_STORAGE_KEY, SIDEBAR_OPEN_STORAGE_KEY };
@@ -1205,7 +1208,6 @@ function WorkspaceApp({
     worktreeActivity = {},
     worktreeActivityByKey,
     attentionBySessionId = NO_ATTENTION,
-    unreadBadgeCount: unreadBadgeCountFromStore,
     activityNotificationTargets,
     markTabUnread,
     markWorktreeUnread,
@@ -1335,10 +1337,11 @@ function WorkspaceApp({
     workspaceId: string; sessionId: string; backendSessionId?: string | null;
     sessionRef?: string; episodeId?: string | null; promptId?: string | null;
   }) => {
-    const snapshot = stateRef.current.workspaceId === workspaceId
-      ? stateRef.current : getWorkspaceSnapshot(workspaceId);
+    const snapshot = workspaceId
+      ? (stateRef.current.workspaceId === workspaceId ? stateRef.current : getWorkspaceSnapshot(workspaceId))
+      : undefined;
     // Store seen events also enter here. Do not re-dispatch those acknowledgments.
-    if (snapshot?.activityBySessionId?.[sessionId]?.seen === false) {
+    if (workspaceId && sessionId && snapshot?.activityBySessionId?.[sessionId]?.seen === false) {
       markSessionActivitySeenRef.current?.(sessionId, workspaceId);
     }
     if (sessionRef) recordOptimisticAck(sessionRef, episodeId, promptId);
@@ -1349,7 +1352,9 @@ function WorkspaceApp({
         // Local clearing must not depend on the native bridge or an online peer.
       }
     }
-    coordinatorRef.current?.withdrawForSession(workspaceId, sessionId);
+    if (workspaceId && sessionId) {
+      coordinatorRef.current?.withdrawForSession(workspaceId, sessionId);
+    }
   }, []);
 
   const acknowledgeAttentionForSession = useCallback((workspaceId: string, sessionId: string) => {
@@ -2907,13 +2912,159 @@ function WorkspaceApp({
   const [historyProject, setHistoryProject] = useState<RegisteredProject | null>(null);
   // The collapsed sidebar's badge counts the Supervisor panel's decisions for the owner.
   const supervisorDecisionCount = usePanelDecisionCount();
-  // The Worktrees rail mode's badge: agents that finished or are waiting for input in any lane.
-  const worktreeAgentAttention = useMemo(
-    () => Object.values(worktreeActivityByKey ?? worktreeActivity).reduce(
-      (sum, summary) => sum + (summary ? summary.waitingCount + summary.doneCount : 0),
-      0,
-    ),
-    [worktreeActivity, worktreeActivityByKey],
+  const sessionStatusSnapshot = useSessionStatusSnapshot();
+  const peerWindowAttentionVersion = useSyncExternalStore(
+    subscribePeerWindowAttentionItems,
+    getPeerWindowAttentionVersion,
+    getPeerWindowAttentionVersion,
+  );
+  const bellEpisodeByTabRef = useRef(new Map<string, { episodeId: string; bellAtMs: number }>());
+  const bellEpisodeSeqRef = useRef(0);
+
+  const localWorkspacesAttention = useMemo<UnifiedWorkspaceAttention[]>(() => {
+    const workspaceEntries: Array<readonly [string, WorkspaceState]> = [
+      [activeProject.workspaceId, state],
+      ...listWorkspaceSnapshots().filter(([id]) => id !== activeProject.workspaceId),
+    ];
+    return workspaceEntries.map(([workspaceId, wsState]) => {
+      const project = projects.find((candidate) => candidate.workspaceId === workspaceId);
+      const hostId = project?.target?.kind === "pairedDaemon"
+        ? project.target.hostId
+        : project?.target?.kind === "ssh"
+          ? `ssh:${project.target.hostId}`
+          : "local";
+      const hostLabel = project?.hostLabel ?? undefined;
+      const locationLabel = selectNotificationWorkspaceLabel(wsState)
+        || project?.repoRoot.split(/[\\/]/).filter(Boolean).pop()
+        || workspaceId;
+      const worktreesByPath = new Map((wsState.worktrees ?? []).map((wt) => [wt.path, wt]));
+      const tabBySessionId = new Map<string, WorkspaceTab>();
+      const allTabs: WorkspaceTab[] = [];
+      for (const ownerLayout of [wsState.layout, ...Object.values(wsState.worktreeLayouts ?? {})]) {
+        if (!ownerLayout) continue;
+        for (const tab of ownerLayout.tabs ?? []) {
+          allTabs.push(tab);
+          const tabLayout = ownerLayout.layoutsByTabId?.[tab.id];
+          const leafSessionIds = tabLayout ? Object.values(tabLayout.sessionIdsByLeafId ?? {}) : [];
+          for (const sid of leafSessionIds) {
+            if (sid && !tabBySessionId.has(sid)) tabBySessionId.set(sid, tab);
+          }
+          if ("sessionId" in tab && tab.sessionId && !tabBySessionId.has(tab.sessionId)) {
+            tabBySessionId.set(tab.sessionId, tab);
+          }
+        }
+      }
+      const seenSessionIds = new Set<string>();
+      const sessions: UnifiedWorkspaceAttention["sessions"][number][] = [];
+      for (const [sessionId, session] of Object.entries(wsState.sessions ?? {})) {
+        seenSessionIds.add(sessionId);
+        const tab = tabBySessionId.get(sessionId);
+        const worktreePath = session.worktreePath ?? session.cwd ?? null;
+        const worktree = worktreePath ? worktreesByPath.get(worktreePath) : undefined;
+        const backendSessionId = publishableBackendSessionId(session.backendSessionId) ?? null;
+        const sessionRef = backendSessionId ? `${hostId}:${backendSessionId}` : null;
+        const title = session.title
+          ?? (tab?.label ? staticTabLabel(tab) : undefined)
+          ?? worktree?.branch?.replace(/^refs\/heads\//, "")
+          ?? "Session";
+        sessions.push({
+          sessionId,
+          sessionRef,
+          backendSessionId,
+          tabId: tab?.id ?? null,
+          worktreePath,
+          title,
+        });
+      }
+      for (const sessionId of Object.keys(wsState.activityBySessionId ?? {})) {
+        if (seenSessionIds.has(sessionId)) continue;
+        const tab = tabBySessionId.get(sessionId);
+        sessions.push({
+          sessionId,
+          sessionRef: null,
+          backendSessionId: null,
+          tabId: tab?.id ?? null,
+          worktreePath: null,
+          title: tab?.label ? staticTabLabel(tab) : undefined,
+        });
+      }
+      const tabs = allTabs.map((tab) => {
+        const unread = Boolean(wsState.unreadTabIds?.[tab.id] || wsState.bellUnreadTabIds?.[tab.id]);
+        const bellKey = `${workspaceId}:${tab.id}`;
+        let bellEntry = bellEpisodeByTabRef.current.get(bellKey);
+        if (unread && !bellEntry) {
+          bellEntry = {
+            episodeId: `bell:${workspaceId}:${tab.id}:${++bellEpisodeSeqRef.current}`,
+            bellAtMs: Date.now(),
+          };
+          bellEpisodeByTabRef.current.set(bellKey, bellEntry);
+        }
+        return {
+          id: tab.id,
+          sessionId: "sessionId" in tab ? tab.sessionId : undefined,
+          title: tab.label ? staticTabLabel(tab) : "Terminal bell",
+          worktreePath: "worktreePath" in tab ? tab.worktreePath : undefined,
+          unread,
+          bellEpisodeId: unread ? bellEntry?.episodeId ?? null : null,
+          bellAtMs: unread ? bellEntry?.bellAtMs : undefined,
+        };
+      });
+      return {
+        workspaceId,
+        locationLabel,
+        hostId,
+        ...(hostLabel ? { hostLabel } : {}),
+        sessions,
+        activityBySessionId: wsState.activityBySessionId,
+        attentionBySessionId: workspaceId === activeProject.workspaceId ? attentionBySessionId : undefined,
+        tabs,
+      };
+    });
+  }, [activeProject.workspaceId, attentionBySessionId, parkedActivityVersion, projects, state]);
+
+  useEffect(() => {
+    const activeBellKeys = new Set<string>();
+    for (const ws of localWorkspacesAttention) {
+      for (const tab of ws.tabs ?? []) {
+        if (tab.unread) activeBellKeys.add(`${ws.workspaceId}:${tab.id}`);
+      }
+    }
+    for (const key of [...bellEpisodeByTabRef.current.keys()]) {
+      if (!activeBellKeys.has(key)) bellEpisodeByTabRef.current.delete(key);
+    }
+  }, [localWorkspacesAttention]);
+
+  const localUnifiedInboxItems = useMemo(
+    () => selectUnifiedInboxItems({
+      snapshot: sessionStatusSnapshot,
+      workspaces: localWorkspacesAttention,
+    }),
+    [sessionStatusSnapshot, localWorkspacesAttention],
+  );
+
+  useEffect(() => {
+    publishWindowAttentionItems(localUnifiedInboxItems);
+  }, [localUnifiedInboxItems]);
+
+  const peerWindowItems = useMemo(
+    () => readPeerWindowAttentionItems(),
+    [peerWindowAttentionVersion],
+  );
+
+  const unifiedInboxItems = useMemo(
+    () => selectUnifiedInboxItems({
+      snapshot: sessionStatusSnapshot,
+      workspaces: localWorkspacesAttention,
+      peerWindowItems,
+    }),
+    [sessionStatusSnapshot, localWorkspacesAttention, peerWindowItems],
+  );
+  const unifiedInboxItemsRef = useRef<readonly UnifiedInboxItem[]>([]);
+  unifiedInboxItemsRef.current = unifiedInboxItems;
+
+  const unifiedCounts = useMemo(
+    () => selectUnifiedAttentionCounts(unifiedInboxItems),
+    [unifiedInboxItems],
   );
   useDesktopSidebarPublisher({
     // One desktop sidebar model per app (consumed by remote clients): the primary publishes it.
@@ -3031,18 +3182,12 @@ function WorkspaceApp({
     };
   }, [focusedTerminalPayload, focusedTerminalRetry, isAppStateLeader, reportRuntimeError, windowStateVersion]);
 
-  const unreadBadgeCount = useMemo(
-    () => unreadBadgeCountFromStore ?? selectGlobalUnreadBadgeCount(state, activeProject.workspaceId),
-    [unreadBadgeCountFromStore, state, activeProject.workspaceId],
-  );
-
-  // Every window broadcasts its own unread count; only the badge leader (focused window, else the
-  // primary) writes the app-wide total to the dock, so windows never overwrite each other.
+  // Every window publishes its local unacknowledged UnifiedInboxItem[] and unions peer items
+  // by canonical item.key. Only the badge leader (focused window, else primary) writes the dock.
   useEffect(() => {
-    publishWindowBadgeCount(unreadBadgeCount);
     if (!isAppStateLeader()) return;
-    void setBadgeCount(appBadgeTotal(unreadBadgeCount)).catch(reportRuntimeError);
-  }, [isAppStateLeader, reportRuntimeError, unreadBadgeCount, windowStateVersion]);
+    void setBadgeCount(unifiedCounts.dockBadge).catch(reportRuntimeError);
+  }, [isAppStateLeader, reportRuntimeError, unifiedCounts.dockBadge, windowStateVersion]);
 
   // Announce the backend sessions this window holds so a broadcast event for one of them is
   // notified only here (see notificationLeader.ts).
@@ -3509,6 +3654,92 @@ function WorkspaceApp({
     handleNotificationTarget(target);
     flashPane(target.sessionId);
   }, [handleNotificationTarget, selectActivityMode]);
+
+  const handleAcknowledgeInboxItem = useCallback((item: UnifiedInboxItem) => {
+    const ackRef = item.sessionRef ?? item.key;
+    acknowledgeSessionAttention({
+      workspaceId: item.workspaceId ?? "",
+      sessionId: item.sessionId ?? "",
+      backendSessionId: item.backendSessionId,
+      sessionRef: ackRef,
+      episodeId: item.episodeId,
+      promptId: item.promptId,
+    });
+    if (item.tabId && item.workspaceId === stateRef.current.workspaceId && stateRef.current.unreadTabIds?.[item.tabId]) {
+      dispatchWorkspaceAction({ type: "CLEAR_TAB_UNREAD", tabId: item.tabId });
+    }
+  }, [acknowledgeSessionAttention, dispatchWorkspaceAction]);
+
+  const handleAcknowledgeAllInbox = useCallback(() => {
+    for (const item of unifiedInboxItemsRef.current) {
+      handleAcknowledgeInboxItem(item);
+    }
+  }, [handleAcknowledgeInboxItem]);
+
+  const handleFocusInboxItem = useCallback((item: UnifiedInboxItem) => {
+    handleAcknowledgeInboxItem(item);
+    if (item.workspaceId && item.sessionId) {
+      const project = projectsRef.current.find((candidate) => candidate.workspaceId === item.workspaceId);
+      const cached = item.workspaceId === activeProjectRef.current.workspaceId
+        ? stateRef.current
+        : getHmrWorkspaceState(item.workspaceId) ?? getWorkspaceSnapshot(item.workspaceId);
+      if (project && cached && hasNavigableSession(cached, item.sessionId)) {
+        selectActivityMode("worktrees");
+        handleNotificationTarget({ workspaceId: item.workspaceId, sessionId: item.sessionId });
+        flashPane(item.sessionId);
+        return;
+      }
+    }
+    if (item.sessionRef) {
+      const target = findSessionByBackendId(item.sessionRef, [
+        [activeProjectRef.current.workspaceId, stateRef.current],
+        ...listWorkspaceSnapshots(),
+      ]);
+      if (target) {
+        const cached = target.workspaceId === activeProjectRef.current.workspaceId
+          ? stateRef.current
+          : getHmrWorkspaceState(target.workspaceId) ?? getWorkspaceSnapshot(target.workspaceId);
+        if (cached && hasNavigableSession(cached, target.sessionId)) {
+          selectActivityMode("worktrees");
+          handleNotificationTarget(target);
+          flashPane(target.sessionId);
+          return;
+        }
+      }
+      if (item.workspaceId) {
+        const project = projectsRef.current.find((candidate) => candidate.workspaceId === item.workspaceId);
+        if (project && (project.target?.kind === "pairedDaemon" || project.target?.kind === "ssh")) {
+          selectActivityMode("worktrees");
+          handleSelectProject(project);
+          return;
+        }
+      }
+      handleFocusSupervisorSession(item.sessionRef);
+      return;
+    }
+    if (item.workspaceId) {
+      const project = projectsRef.current.find((candidate) => candidate.workspaceId === item.workspaceId);
+      if (project) {
+        selectActivityMode("worktrees");
+        if (project.workspaceId !== activeProjectRef.current.workspaceId) {
+          handleSelectProject(project);
+        } else if (item.tabId && stateRef.current.layout.tabs.some((tab) => tab.id === item.tabId)) {
+          activateTab(item.tabId);
+        } else if (item.worktreePath) {
+          const wt = stateRef.current.worktrees.find((candidate) => candidate.path === item.worktreePath);
+          if (wt) handleSelectWorktree(wt);
+        }
+      }
+    }
+  }, [
+    activateTab,
+    handleAcknowledgeInboxItem,
+    handleFocusSupervisorSession,
+    handleNotificationTarget,
+    handleSelectProject,
+    handleSelectWorktree,
+    selectActivityMode,
+  ]);
 
   useEffect(() => {
     if (!pendingNotificationTarget) return;
@@ -6062,7 +6293,7 @@ function WorkspaceApp({
         onModeChange={selectActivityMode}
         supervisorBadgeTestId="collapsed-attention-badge"
         supervisorBadge={supervisorDecisionCount > 0 ? supervisorDecisionCount : null}
-        worktreesBadge={worktreeAgentAttention > 0 ? worktreeAgentAttention : null}
+        worktreesBadge={unifiedCounts.worktreesBadge > 0 ? unifiedCounts.worktreesBadge : null}
         remoteDesktopBadge={remoteDesktopSessionCount > 0 ? remoteDesktopSessionCount : null}
         browserBadge={browserActivity.badgeCount > 0 ? browserActivity.badgeCount : null}
         sidebarOpen={isSidebarOpen}
@@ -6122,7 +6353,11 @@ function WorkspaceApp({
           onOpenResources={() => setIsResourcesOpen(true)}
 
           onFocusSupervisorSession={handleFocusSupervisorSession}
-          inboxCount={supervisorDecisionCount}
+          inboxCount={unifiedCounts.inboxCount}
+          inboxItems={unifiedInboxItems}
+          onFocusInboxItem={handleFocusInboxItem}
+          onAcknowledgeInboxItem={handleAcknowledgeInboxItem}
+          onAcknowledgeAllInbox={handleAcknowledgeAllInbox}
           revealGroupRequest={revealGroupRequest}
           onRevealGroupHandled={handleRevealGroupHandled}
           footerSlot={

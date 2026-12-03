@@ -1,5 +1,6 @@
 import { emit, listen } from "@tauri-apps/api/event";
 
+import type { UnifiedInboxItem } from "./attentionProjection";
 import { PRIMARY_WINDOW_LABEL, currentWindowLabel, isAppWindowLabel, isDesktopRuntime } from "./windowIdentity";
 
 /** Broadcast by every Ferryx window when its native focus changes: `{ label, focused }`. */
@@ -229,11 +230,12 @@ export function publishWindowSessions(backendSessionIds: readonly string[]): voi
   emitQuietly(WINDOW_SESSIONS_EVENT, { label: sharedClaims().selfLabel, backendSessionIds: lastClaims });
 }
 
-/** Forgets a closed window's focus and session claims. */
+/** Forgets a closed window's focus, session claims and attention items. */
 export function forgetWindow(label: string): void {
   sharedTracker().forget(label);
   sharedClaims().forget(label);
   if (otherBadgeCounts.delete(label)) notifyWindowState();
+  removeWindowAttentionItems(label);
 }
 
 /**
@@ -270,6 +272,330 @@ export function shouldThisWindowOwnBadge(isPrimary: boolean, fallbackSelfFocused
   return isBadgeLeader({ selfFocused, anyAppWindowFocused: selfFocused || self.isAnyFocused(), isPrimary });
 }
 
+export const WINDOW_ATTENTION_CHANNEL = "ferryx://window-attention";
+export const WINDOW_ATTENTION_STORAGE_PREFIX = "ferryx.windowAttention:";
+export const WINDOW_ATTENTION_STALE_MS = 15_000;
+export const WINDOW_ATTENTION_HEARTBEAT_MS = 5_000;
+
+export type WindowAttentionRecord = {
+  windowId: string;
+  updatedAtMs: number;
+  items: UnifiedInboxItem[];
+};
+
+type AttentionChannelMessage =
+  | { type: "upsert"; record: WindowAttentionRecord }
+  | { type: "remove"; windowId: string };
+
+const peerAttentionRecords = new Map<string, WindowAttentionRecord>();
+const peerAttentionListeners = new Set<() => void>();
+const publishedSelfWindowIds = new Set<string>();
+let peerAttentionVersion = 0;
+let lastSelfAttentionRecord: WindowAttentionRecord | null = null;
+let attentionChannel: BroadcastChannel | null = null;
+let attentionStorageHandler: ((event: StorageEvent) => void) | null = null;
+let attentionUnloadHandler: (() => void) | null = null;
+let attentionSweepTimer: ReturnType<typeof setInterval> | null = null;
+
+function notifyPeerAttention(): void {
+  peerAttentionVersion += 1;
+  for (const listener of [...peerAttentionListeners]) listener();
+}
+
+function attentionStorageKey(windowId: string): string {
+  return `${WINDOW_ATTENTION_STORAGE_PREFIX}${windowId}`;
+}
+
+function safeStorage(): Storage | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function isValidAttentionRecord(value: unknown): value is WindowAttentionRecord {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Partial<WindowAttentionRecord>;
+  return typeof candidate.windowId === "string"
+    && isAppWindowLabel(candidate.windowId)
+    && typeof candidate.updatedAtMs === "number"
+    && Number.isFinite(candidate.updatedAtMs)
+    && Array.isArray(candidate.items);
+}
+
+function canonicalAttentionKey(item: UnifiedInboxItem): string {
+  return item.sessionRef ?? (item.workspaceId && item.sessionId ? `${item.workspaceId}:${item.sessionId}` : item.key);
+}
+
+function mergeAttentionItems(items: readonly UnifiedInboxItem[]): UnifiedInboxItem[] {
+  const byKey = new Map<string, UnifiedInboxItem>();
+  for (const item of items) {
+    if (!item || typeof item.key !== "string" || !item.key) continue;
+    const key = canonicalAttentionKey(item);
+    const previous = byKey.get(key);
+    if (!previous) {
+      byKey.set(key, { ...item, key });
+      continue;
+    }
+    const newer = item.returnAtMs > previous.returnAtMs ? item : previous;
+    byKey.set(key, {
+      ...newer,
+      key,
+      workspaceId: previous.workspaceId ?? item.workspaceId,
+      sessionId: previous.sessionId ?? item.sessionId,
+      tabId: previous.tabId ?? item.tabId,
+      decision: item.decision ?? previous.decision,
+      locationLabel: previous.sessionId ? previous.locationLabel : item.locationLabel,
+    });
+  }
+  return [...byKey.values()];
+}
+
+function writeAttentionRecordToStorage(record: WindowAttentionRecord): void {
+  const storage = safeStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(attentionStorageKey(record.windowId), JSON.stringify(record));
+  } catch {
+    // Storage quota or privacy mode must never break in-memory attention sync.
+  }
+}
+
+function deleteAttentionRecordFromStorage(windowId: string): void {
+  const storage = safeStorage();
+  if (!storage) return;
+  try {
+    storage.removeItem(attentionStorageKey(windowId));
+  } catch {
+    // Ignore storage removal errors during unload/cleanup.
+  }
+}
+
+function readAllStorageAttentionRecords(): WindowAttentionRecord[] {
+  const storage = safeStorage();
+  if (!storage) return [];
+  const records: WindowAttentionRecord[] = [];
+  try {
+    for (let index = 0; index < storage.length; index += 1) {
+      const key = storage.key(index);
+      if (!key || !key.startsWith(WINDOW_ATTENTION_STORAGE_PREFIX)) continue;
+      const raw = storage.getItem(key);
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (isValidAttentionRecord(parsed)) records.push(parsed);
+      } catch {
+        // Ignore malformed entries from unrelated or crashed writes.
+      }
+    }
+  } catch {
+    return [];
+  }
+  return records;
+}
+
+function pruneStaleAttentionRecords(nowMs = Date.now()): boolean {
+  let pruned = false;
+  for (const [windowId, record] of [...peerAttentionRecords.entries()]) {
+    if (nowMs - record.updatedAtMs > WINDOW_ATTENTION_STALE_MS) {
+      peerAttentionRecords.delete(windowId);
+      deleteAttentionRecordFromStorage(windowId);
+      pruned = true;
+    }
+  }
+  for (const record of readAllStorageAttentionRecords()) {
+    if (nowMs - record.updatedAtMs > WINDOW_ATTENTION_STALE_MS) {
+      peerAttentionRecords.delete(record.windowId);
+      deleteAttentionRecordFromStorage(record.windowId);
+      pruned = true;
+    }
+  }
+  return pruned;
+}
+
+function postAttentionChannelMessage(message: AttentionChannelMessage): void {
+  if (!attentionChannel) return;
+  try {
+    attentionChannel.postMessage(message);
+  } catch {
+    // Closed or unsupported channel in test/teardown environments.
+  }
+}
+
+function ensureAttentionSyncStarted(): void {
+  if (!attentionChannel && typeof BroadcastChannel !== "undefined") {
+    try {
+      attentionChannel = new BroadcastChannel(WINDOW_ATTENTION_CHANNEL);
+      attentionChannel.onmessage = (event: MessageEvent<unknown>) => {
+        const data = event.data as Partial<AttentionChannelMessage> | null;
+        if (!data || typeof data !== "object") return;
+        const selfId = currentWindowLabel();
+        if (data.type === "upsert" && isValidAttentionRecord(data.record)) {
+          if (data.record.windowId === selfId) return;
+          const prev = peerAttentionRecords.get(data.record.windowId);
+          if (prev && prev.updatedAtMs > data.record.updatedAtMs) return;
+          peerAttentionRecords.set(data.record.windowId, {
+            ...data.record,
+            items: mergeAttentionItems(data.record.items),
+          });
+          notifyPeerAttention();
+          return;
+        }
+        if (data.type === "remove" && typeof data.windowId === "string" && isAppWindowLabel(data.windowId)) {
+          if (data.windowId === selfId) return;
+          const existed = peerAttentionRecords.delete(data.windowId);
+          deleteAttentionRecordFromStorage(data.windowId);
+          if (existed) notifyPeerAttention();
+        }
+      };
+    } catch {
+      attentionChannel = null;
+    }
+  }
+  if (typeof window !== "undefined") {
+    if (!attentionStorageHandler) {
+      attentionStorageHandler = (event: StorageEvent) => {
+        if (event.key !== null && !event.key.startsWith(WINDOW_ATTENTION_STORAGE_PREFIX)) return;
+        if (event.key && event.newValue === null) {
+          const windowId = event.key.slice(WINDOW_ATTENTION_STORAGE_PREFIX.length);
+          peerAttentionRecords.delete(windowId);
+        } else if (event.key && event.newValue) {
+          try {
+            const parsed = JSON.parse(event.newValue) as unknown;
+            if (isValidAttentionRecord(parsed) && parsed.windowId !== currentWindowLabel()) {
+              peerAttentionRecords.set(parsed.windowId, { ...parsed, items: mergeAttentionItems(parsed.items) });
+            }
+          } catch {
+            // Ignore malformed storage writes.
+          }
+        }
+        notifyPeerAttention();
+      };
+      window.addEventListener("storage", attentionStorageHandler);
+    }
+    if (!attentionUnloadHandler) {
+      attentionUnloadHandler = () => {
+        const selfIds = publishedSelfWindowIds.size > 0 ? [...publishedSelfWindowIds] : [currentWindowLabel()];
+        for (const windowId of selfIds) removeWindowAttentionItems(windowId);
+      };
+      window.addEventListener("beforeunload", attentionUnloadHandler);
+      window.addEventListener("pagehide", attentionUnloadHandler);
+    }
+  }
+  if (!attentionSweepTimer) {
+    attentionSweepTimer = setInterval(() => {
+      const nowMs = Date.now();
+      if (lastSelfAttentionRecord) {
+        lastSelfAttentionRecord = { ...lastSelfAttentionRecord, updatedAtMs: nowMs };
+        writeAttentionRecordToStorage(lastSelfAttentionRecord);
+        postAttentionChannelMessage({ type: "upsert", record: lastSelfAttentionRecord });
+      }
+      if (pruneStaleAttentionRecords(nowMs)) notifyPeerAttention();
+    }, WINDOW_ATTENTION_HEARTBEAT_MS);
+  }
+}
+
+/**
+ * Publishes this window's local unacknowledged UnifiedInboxItem[] over BroadcastChannel and a
+ * localStorage heartbeat so peer windows can union attention without summing integer counts.
+ */
+export function publishWindowAttentionItems(
+  items: readonly UnifiedInboxItem[],
+  options?: { windowId?: string; nowMs?: number },
+): void {
+  const selfId = currentWindowLabel();
+  const windowId = options?.windowId ?? selfId;
+  if (!isAppWindowLabel(windowId)) return;
+  ensureAttentionSyncStarted();
+  const nowMs = options?.nowMs ?? Date.now();
+  const record: WindowAttentionRecord = {
+    windowId,
+    updatedAtMs: nowMs,
+    items: mergeAttentionItems(items),
+  };
+  if (windowId === selfId) {
+    publishedSelfWindowIds.add(windowId);
+    lastSelfAttentionRecord = record;
+  } else {
+    peerAttentionRecords.set(windowId, record);
+  }
+  writeAttentionRecordToStorage(record);
+  postAttentionChannelMessage({ type: "upsert", record });
+  if (windowId !== selfId) notifyPeerAttention();
+}
+
+/** Removes a window's published attention record immediately (called on unload or close). */
+export function removeWindowAttentionItems(windowId: string = currentWindowLabel()): void {
+  if (!isAppWindowLabel(windowId)) return;
+  const selfId = currentWindowLabel();
+  const existed = peerAttentionRecords.delete(windowId);
+  if (windowId === selfId || publishedSelfWindowIds.has(windowId)) {
+    publishedSelfWindowIds.delete(windowId);
+    if (lastSelfAttentionRecord?.windowId === windowId) lastSelfAttentionRecord = null;
+  }
+  const storageHadKey = Boolean(safeStorage()?.getItem(attentionStorageKey(windowId)));
+  deleteAttentionRecordFromStorage(windowId);
+  postAttentionChannelMessage({ type: "remove", windowId });
+  if (windowId !== selfId && (existed || storageHadKey)) notifyPeerAttention();
+}
+
+/**
+ * Reads live peer windows' attention records, evicting stale (> 15_000 ms) windows, and unions
+ * items across live windows by canonical item.key (never summing integer counts).
+ */
+export function readPeerWindowAttentionItems(options?: {
+  selfWindowId?: string | null;
+  nowMs?: number;
+}): UnifiedInboxItem[] {
+  const selfWindowId = options?.selfWindowId === undefined ? currentWindowLabel() : options.selfWindowId;
+  const nowMs = options?.nowMs ?? Date.now();
+  const combined = new Map<string, WindowAttentionRecord>();
+
+  for (const record of readAllStorageAttentionRecords()) {
+    if (nowMs - record.updatedAtMs > WINDOW_ATTENTION_STALE_MS) {
+      peerAttentionRecords.delete(record.windowId);
+      deleteAttentionRecordFromStorage(record.windowId);
+      continue;
+    }
+    const existing = combined.get(record.windowId);
+    if (!existing || record.updatedAtMs >= existing.updatedAtMs) {
+      combined.set(record.windowId, record);
+    }
+  }
+  for (const [windowId, record] of [...peerAttentionRecords.entries()]) {
+    if (nowMs - record.updatedAtMs > WINDOW_ATTENTION_STALE_MS) {
+      peerAttentionRecords.delete(windowId);
+      deleteAttentionRecordFromStorage(windowId);
+      continue;
+    }
+    const existing = combined.get(windowId);
+    if (!existing || record.updatedAtMs >= existing.updatedAtMs) {
+      combined.set(windowId, record);
+    }
+  }
+
+  const collected: UnifiedInboxItem[] = [];
+  for (const record of combined.values()) {
+    if (selfWindowId !== null && record.windowId === selfWindowId) continue;
+    collected.push(...record.items);
+  }
+  return mergeAttentionItems(collected);
+}
+
+/** Subscribes to peer window attention changes, BroadcastChannel/storage updates, and expirations. */
+export function subscribePeerWindowAttentionItems(listener: () => void): () => void {
+  ensureAttentionSyncStarted();
+  peerAttentionListeners.add(listener);
+  return () => {
+    peerAttentionListeners.delete(listener);
+  };
+}
+
+export function getPeerWindowAttentionVersion(): number {
+  return peerAttentionVersion;
+}
+
 export function resetNotificationLeaderForTests(): void {
   tracker = null;
   claimTracker = null;
@@ -279,4 +605,45 @@ export function resetNotificationLeaderForTests(): void {
   lastFocus = null;
   lastClaims = null;
   lastBadgeCount = null;
+  peerAttentionRecords.clear();
+  peerAttentionListeners.clear();
+  publishedSelfWindowIds.clear();
+  peerAttentionVersion = 0;
+  lastSelfAttentionRecord = null;
+  if (attentionSweepTimer) {
+    clearInterval(attentionSweepTimer);
+    attentionSweepTimer = null;
+  }
+  if (attentionChannel) {
+    try {
+      attentionChannel.close();
+    } catch {
+      // Ignore close errors.
+    }
+    attentionChannel = null;
+  }
+  if (typeof window !== "undefined") {
+    if (attentionStorageHandler) {
+      window.removeEventListener("storage", attentionStorageHandler);
+      attentionStorageHandler = null;
+    }
+    if (attentionUnloadHandler) {
+      window.removeEventListener("beforeunload", attentionUnloadHandler);
+      window.removeEventListener("pagehide", attentionUnloadHandler);
+      attentionUnloadHandler = null;
+    }
+  }
+  const storage = safeStorage();
+  if (storage) {
+    try {
+      const keysToRemove: string[] = [];
+      for (let index = 0; index < storage.length; index += 1) {
+        const key = storage.key(index);
+        if (key && key.startsWith(WINDOW_ATTENTION_STORAGE_PREFIX)) keysToRemove.push(key);
+      }
+      for (const key of keysToRemove) storage.removeItem(key);
+    } catch {
+      // Ignore storage cleanup errors.
+    }
+  }
 }
