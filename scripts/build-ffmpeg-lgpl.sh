@@ -151,6 +151,12 @@ esac
 
 cd "ffmpeg-$ffmpeg_version"
 ./configure "${flags[@]}"
+if [[ $(uname -s) == Linux && -n ${FERRYX_FFMPEG_CC:-} ]]; then
+  # zig's glibc-2.28 stubs still export the long-removed sysctl() but ship no <sys/sysctl.h>,
+  # so configure's link-only probe turns HAVE_SYSCTL on and libavutil/cpu.c fails to compile.
+  # Linux never uses that path (it reads the CPU count via sched_getaffinity).
+  sed -i 's/^#define HAVE_SYSCTL 1$/#define HAVE_SYSCTL 0/' config.h
+fi
 make -j"${FERRYX_FFMPEG_JOBS:-4}"
 make install
 case "$(uname -s)" in
