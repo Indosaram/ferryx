@@ -395,14 +395,6 @@ function FileOpenQaApp(): JSX.Element {
   const [activeTabId, setActiveTabId] = useState<string>("");
 
   useEffect(() => {
-    if (new URLSearchParams(window.location.search).get("open") !== "html") return;
-    void openTerminalToken(
-      { type: "file", path: "/repo/preview.html", raw: "/repo/preview.html" },
-      { source: QA_SOURCE },
-    );
-  }, []);
-
-  useEffect(() => {
     const handler = (event: Event) => {
       const customEvent = event as CustomEvent<{
         source?: FilePreviewSource;

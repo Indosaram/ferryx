@@ -178,7 +178,16 @@ try {
       });
     })()`);
 
-  await send("Page.navigate", { url: `${baseUrl}/file-open-qa.html?open=html` }, sessionId);
+  await send("Page.navigate", { url: `${baseUrl}/file-open-qa.html` }, sessionId);
+  say(`waited for harness: ${await waitForSelector('[data-testid="qa-open-html"]')}`);
+  // Drive the real button: the harness registers its file-link listener on the
+  // same mount, so a pre-mount event would be dropped.
+  await evaluate(`(() => {
+    const button = document.querySelector('[data-testid="qa-open-html"]');
+    if (!button) throw new Error("Open preview.html button missing");
+    button.click();
+    return true;
+  })()`);
   say(`waited for pane: ${await waitForSelector('[data-testid="file-preview-html"]')}`);
   say(`waited for frame: ${await waitForSelector('[data-testid="file-preview-html-frame"]')}`);
   // The fixture's own inline script writes this stamp; seeing it in the PNG is
