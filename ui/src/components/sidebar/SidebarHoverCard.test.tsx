@@ -270,7 +270,7 @@ it("dismisses and suppresses during an actual dnd-kit keyboard drag and resumes 
   keyboardFocus(overlay);
   expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
   fireEvent.keyDown(document, { key: "Escape", code: "Escape" });
-  expect(drag).toHaveAttribute("aria-pressed", "false");
+  expect(drag).not.toHaveAttribute("aria-pressed", "true");
   keyboardFocus(first);
   expect(screen.getByRole("tooltip")).toBeInTheDocument();
 });

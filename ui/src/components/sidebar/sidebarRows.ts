@@ -263,7 +263,12 @@ export function groupWorktreesByProject(input: SidebarRowsInput) {
           hostConnectivity: isStale || row.offline ? "offline" : "ssh",
         };
       } else {
-        bucket[i] = { ...row, hostPlatform: null, hostConnectivity: null };
+        if (row.hostPlatform !== undefined || row.hostConnectivity !== undefined) {
+          const clean = { ...row };
+          delete clean.hostPlatform;
+          delete clean.hostConnectivity;
+          bucket[i] = clean;
+        }
       }
     }
   }
