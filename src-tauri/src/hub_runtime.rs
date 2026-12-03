@@ -6090,6 +6090,24 @@ fn approval_card(session_id: &str, read: &Value) -> Option<ferryx_hub::sessions:
     })
 }
 
+fn last_screen_context(text: &str) -> Option<String> {
+    let mut lines = text
+        .lines()
+        .rev()
+        .filter_map(|line| {
+            let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            (!line.is_empty()).then_some(line)
+        })
+        .take(3)
+        .collect::<Vec<_>>();
+    if lines.is_empty() {
+        return None;
+    }
+    lines.reverse();
+    let joined = lines.join(" / ");
+    Some(joined.chars().take(200).collect())
+}
+
 /// Turns one pane observation into owner notices. The hub never types into the pane here: a
 /// question or approval waits for the owner, who answers from the notice card or the terminal.
 async fn on_agent_event(
@@ -6102,6 +6120,7 @@ async fn on_agent_event(
 ) -> Result<(), HubError> {
     let session_id = observation.session_id.clone();
     let mut question = None;
+    let mut blocked_context = None;
     let mut approval = None;
     let mut name = None;
     let wants_owner = observation.prompt_id.is_some() || matches!(observation.state, AgentControlState::Blocked);
@@ -6115,9 +6134,36 @@ async fn on_agent_event(
                 .and_then(Value::as_str)
                 .and_then(|cwd| std::path::Path::new(cwd).file_name())
                 .map(|base| base.to_string_lossy().into_owned());
-            if observation.prompt_id.is_some() {
-                question = value.pointer("/session/pending/question").and_then(Value::as_str).map(str::to_owned);
-                approval = approval_card(&session_id, &value);
+            let pending_question = value
+                .pointer("/session/pending/question")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    value
+                        .pointer("/session/pending/title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_owned)
+                });
+            let reason = value
+                .pointer("/session/reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned);
+            question = pending_question.or(reason);
+            approval = approval_card(&session_id, &value);
+            // A blocked pane with no structured prompt still has the text it waits on: the
+            // last screen lines are what the owner has to answer. It rides along as context
+            // rather than as the question, so the notice keeps its stable dedupe key.
+            if question.is_none() {
+                blocked_context = value
+                    .pointer("/session/screen/text")
+                    .and_then(Value::as_str)
+                    .and_then(last_screen_context);
             }
         }
     }
@@ -6127,6 +6173,7 @@ async fn on_agent_event(
     let target = format!("local:{session_id}");
     let watched = ferryx_hub::sessions::watch::Watcher::is_watched(&hub.pool, &target).await?;
     let shown = ferryx_hub::sessions::watch::short_id(&session_id).to_owned();
+    let blocked = matches!(observation.state, AgentControlState::Blocked);
     let obs = Observation {
         target: target.clone(),
         machine: "local".into(),
@@ -6134,9 +6181,9 @@ async fn on_agent_event(
         name: name.map_or(shown.clone(), |base| format!("{base} {shown}")),
         message_count: run,
         streaming: matches!(observation.state, AgentControlState::Working),
-        blocking_question: matches!(observation.state, AgentControlState::Blocked) && question.is_none(),
+        blocking_question: blocked && question.is_none(),
         question,
-        last_assistant: String::new(),
+        last_assistant: blocked_context.unwrap_or_default(),
         watched,
         machine_failed: false,
         failed: observation.kind.as_deref().is_some_and(|kind| {

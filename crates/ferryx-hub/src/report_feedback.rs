@@ -213,6 +213,17 @@ pub async fn posted_from_outbox(
     outbox_id: i64,
     posted: &crate::chat::reply::PostedMessage,
 ) -> Result<u64> {
+    // A notice binding learns the message it was posted as even when the platform returned no
+    // ts: the owner's reply still arrives in that channel, and the row must not stay nameless.
+    sqlx::query(
+        "UPDATE watch_notice_bindings SET slack_channel = ?, slack_ts = ?
+         WHERE outbox_id = ? AND slack_ts IS NULL",
+    )
+    .bind(&posted.channel)
+    .bind(posted.ts.as_deref())
+    .bind(outbox_id)
+    .execute(pool)
+    .await?;
     let Some(ts) = posted.ts.as_deref() else {
         return Ok(0);
     };
@@ -227,6 +238,128 @@ pub async fn posted_from_outbox(
         .execute(pool)
         .await?;
     Ok(stored)
+}
+
+/// A session-watch notice the owner can answer: the pane its Slack message came from. Written
+/// in the notice's own transaction, so an owner reply always finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchBinding {
+    pub alert_ref: String,
+    pub target: String,
+    pub machine: Option<String>,
+    pub session_id: Option<String>,
+    pub kind: String,
+    pub prompt_id: Option<String>,
+    pub screen_revision: Option<String>,
+    pub options: Vec<String>,
+    pub question: Option<String>,
+}
+
+/// Remembers which pane a notice that is being posted as outbox row `outbox_id` came from.
+pub async fn bind_notice(
+    conn: &mut sqlx::SqliteConnection,
+    report: &crate::report_gate::Report,
+    outbox_id: i64,
+    notice: &crate::sessions::watch::Notice,
+) -> Result<()> {
+    let (machine, session_id) = match notice.target.split_once(':') {
+        Some((machine, session_id)) => (Some(machine.to_owned()), Some(session_id.to_owned())),
+        None => (None, None),
+    };
+    let session_id = session_id
+        .or_else(|| {
+            notice
+                .approval
+                .as_ref()
+                .map(|card| card.session_id.clone())
+                .filter(|id| !id.trim().is_empty())
+        });
+    let options = notice
+        .approval
+        .as_ref()
+        .map(|card| serde_json::to_string(&card.options))
+        .transpose()
+        .unwrap_or(None);
+    sqlx::query(
+        "INSERT INTO watch_notice_bindings(
+             alert_ref, outbox_id, target, machine, session_id, kind, dedupe_key,
+             prompt_id, screen_revision, options_json, question, body, created_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(alert_ref) DO UPDATE SET
+             outbox_id = excluded.outbox_id,
+             target = excluded.target,
+             machine = excluded.machine,
+             session_id = excluded.session_id,
+             kind = excluded.kind,
+             dedupe_key = excluded.dedupe_key,
+             prompt_id = excluded.prompt_id,
+             screen_revision = excluded.screen_revision,
+             options_json = excluded.options_json,
+             question = excluded.question,
+             body = excluded.body",
+    )
+    .bind(&report.id)
+    .bind(outbox_id)
+    .bind(&notice.target)
+    .bind(machine)
+    .bind(session_id)
+    .bind(&notice.kind)
+    .bind(&notice.dedupe_key)
+    .bind(notice.approval.as_ref().map(|card| card.prompt_id.clone()))
+    .bind(notice.approval.as_ref().map(|card| card.screen_revision.clone()))
+    .bind(options)
+    .bind(&notice.text)
+    .bind(&report.body)
+    .bind(crate::storage::now_rfc3339())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Every notice posted as the Slack message `thread_ts` in `channel`.
+pub async fn bindings_for_thread(
+    pool: &SqlitePool,
+    channel: &str,
+    thread_ts: &str,
+) -> Result<Vec<WatchBinding>> {
+    use sqlx::Row;
+    let rows = sqlx::query(
+        "SELECT alert_ref, target, machine, session_id, kind, prompt_id, screen_revision,
+                options_json, question
+         FROM watch_notice_bindings
+         WHERE slack_channel = ? AND slack_ts = ? ORDER BY id",
+    )
+    .bind(channel)
+    .bind(thread_ts)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| WatchBinding {
+            alert_ref: row.get("alert_ref"),
+            target: row.get("target"),
+            machine: row.get("machine"),
+            session_id: row.get("session_id"),
+            kind: row.get("kind"),
+            prompt_id: row.get("prompt_id"),
+            screen_revision: row.get("screen_revision"),
+            options: row
+                .get::<Option<String>, _>("options_json")
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
+            question: row.get("question"),
+        })
+        .collect())
+}
+
+/// The one notice a Slack message carried. A message that carried several binds none of them.
+pub async fn binding_for_thread(
+    pool: &SqlitePool,
+    channel: &str,
+    thread_ts: &str,
+) -> Result<Option<WatchBinding>> {
+    let mut bindings = bindings_for_thread(pool, channel, thread_ts).await?;
+    Ok((bindings.len() == 1).then(|| bindings.remove(0)))
 }
 
 type AlertRow = (String, Option<String>, Option<String>, Option<String>, String);
@@ -519,6 +652,7 @@ pub async fn handle_reaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::WriteTx;
     use crate::inbox::{Class, classify_pending};
 
     const DM: &str = "D0OWNER";
@@ -866,6 +1000,76 @@ mod tests {
                 .await.unwrap().unwrap();
             assert_eq!(queue(&pool, "owner", &next_report, false).await.unwrap().0, Decision::Sent);
         }
+    }
+
+    fn watch_notice(kind: &str, question: &str) -> crate::sessions::watch::Notice {
+        crate::sessions::watch::Notice {
+            dedupe_key: format!("q:local:pane:{kind}"),
+            target: "local:pane".into(),
+            kind: kind.into(),
+            text: question.into(),
+            approval: Some(crate::sessions::watch::ApprovalCard {
+                session_id: "pane".into(),
+                prompt_id: "prompt-1".into(),
+                screen_revision: "r9".into(),
+                options: vec!["Proceed".into(), "Stop".into()],
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_watch_notice_binds_its_pane_to_the_message_that_carried_it() {
+        use crate::report_gate::{queue, Decision};
+        let pool = crate::storage::memory().await.unwrap();
+        let notice = watch_notice("question", "❓ local · pane: Proceed?");
+        let report = crate::hub::notice_report(&notice);
+        let (decision, id) = queue(&pool, "owner", &report, false).await.unwrap();
+        assert_eq!(decision, Decision::Sent);
+        let id = id.unwrap();
+        let mut tx = pool.begin_write().await.unwrap();
+        bind_notice(&mut tx, &report, id, &notice).await.unwrap();
+        tx.commit().await.unwrap();
+
+        // Before the post is known there is no thread to look up yet.
+        assert!(binding_for_thread(&pool, DM, "100.1").await.unwrap().is_none());
+
+        posted_from_outbox(&pool, id, &crate::chat::reply::PostedMessage {
+            channel: DM.into(), ts: Some("100.1".into()),
+        }).await.unwrap();
+        let binding = binding_for_thread(&pool, DM, "100.1").await.unwrap().unwrap();
+        assert_eq!(binding.machine.as_deref(), Some("local"));
+        assert_eq!(binding.session_id.as_deref(), Some("pane"));
+        assert_eq!(binding.prompt_id.as_deref(), Some("prompt-1"));
+        assert_eq!(binding.screen_revision.as_deref(), Some("r9"));
+        assert_eq!(binding.options, vec!["Proceed".to_owned(), "Stop".to_owned()]);
+        assert_eq!(binding.question.as_deref(), Some("❓ local · pane: Proceed?"));
+        assert!(bindings_for_thread(&pool, DM, "100.1").await.unwrap().len() == 1);
+    }
+
+    #[tokio::test]
+    async fn a_message_that_carried_two_notices_names_none_of_them() {
+        use crate::report_gate::queue;
+        let pool = crate::storage::memory().await.unwrap();
+        let mut queued = Vec::new();
+        for kind in ["question", "blocked"] {
+            let notice = watch_notice(kind, "waiting");
+            let report = crate::hub::notice_report(&notice);
+            let (_, id) = queue(&pool, "owner", &report, false).await.unwrap();
+            queued.push((report, id.unwrap(), notice));
+        }
+        let mut tx = pool.begin_write().await.unwrap();
+        for (report, id, notice) in &queued {
+            bind_notice(&mut tx, report, *id, notice).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        sqlx::query("UPDATE watch_notice_bindings SET slack_channel = ?, slack_ts = ?")
+            .bind(DM)
+            .bind("100.1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(bindings_for_thread(&pool, DM, "100.1").await.unwrap().len(), 2);
+        assert!(binding_for_thread(&pool, DM, "100.1").await.unwrap().is_none());
     }
 
     #[tokio::test]
