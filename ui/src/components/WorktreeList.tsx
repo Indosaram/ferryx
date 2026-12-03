@@ -10,7 +10,7 @@ import { getPairedHostReachability, subscribePairedHostReachability } from "../l
 import type { LaneLifecycleState } from "../lib/sidebarPersistence";
 import type { LaneLifecycleAction } from "../state/workspaceStore";
 import { getHostPlatform, type HostPlatform } from "../lib/platform";
-import { resolveSshHostPlatform, subscribeSshHosts, useSshHosts, type SshHost } from "../lib/sshHosts";
+import { resolveSshHostPlatform, useSshHosts } from "../lib/sshHosts";
 import { useTailscaleTargetsByHost } from "../lib/tailscaleDiscovery";
 import { revealPath } from "../lib/tauri";
 import { useSupervisor } from "../lib/supervisor";
@@ -403,9 +403,6 @@ export function WorktreeList({
 }: WorktreeListProps) {
   const agentsByPath = useMemo(() => agentsByWorktreePath(agents), [agents]);
   const { hosts: sshHosts } = useSshHosts();
-  const [liveSshHosts, setLiveSshHosts] = useState<readonly SshHost[]>(() => sshHosts);
-  useEffect(() => setLiveSshHosts(sshHosts), [sshHosts]);
-  useEffect(() => subscribeSshHosts(setLiveSshHosts), []);
   const platforms = useSyncExternalStore(subscribePairedHostPlatforms, getPairedHostPlatforms, getPairedHostPlatforms);
   const remoteState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState, remoteHostStore.getState);
   const tailscaleTargets = useTailscaleTargetsByHost();
@@ -413,13 +410,18 @@ export function WorktreeList({
   useEffect(() => subscribePairedHostReachability(() => setReachVersion((v) => v + 1)), []);
 
   const resolveRowMeta = (worktree: Worktree): { rowHostPlatform?: HostPlatform | null; rowHostConnectivity?: HostConnectivity | null } => {
-    if (worktree.hostPlatform !== undefined) return {};
+    const needPlatform = worktree.hostPlatform === undefined;
+    const needConnectivity = worktree.hostConnectivity === undefined;
+    if (!needPlatform && !needConnectivity) return {};
     const wsId = worktree.workspaceId;
     if (!wsId) return {};
     const isStale = Boolean(worktree.stale || worktree.freshness?.stale);
     if (wsId.startsWith("ssh:")) {
-      const hostId = liveSshHosts.find((h) => wsId === `ssh:${h.id}` || wsId.startsWith(`ssh:${h.id}:`))?.id ?? wsId.slice(4).split(":")[0];
-      return { rowHostPlatform: resolveSshHostPlatform(hostId, tailscaleTargets.get(hostId), liveSshHosts), rowHostConnectivity: isStale || worktree.offline ? "offline" : "ssh" };
+      const hostId = sshHosts.find((h) => wsId === `ssh:${h.id}` || wsId.startsWith(`ssh:${h.id}:`))?.id ?? wsId.slice(4).split(":")[0];
+      return {
+        ...(needPlatform ? { rowHostPlatform: resolveSshHostPlatform(hostId, tailscaleTargets.get(hostId), sshHosts) } : {}),
+        ...(needConnectivity ? { rowHostConnectivity: isStale || worktree.offline ? "offline" : "ssh" } : {}),
+      };
     }
     if (wsId.startsWith("daemon:")) {
       const hostId = Object.keys(remoteState.hosts).find((id) => wsId === `daemon:${id}` || wsId.startsWith(`daemon:${id}:`))
@@ -428,9 +430,11 @@ export function WorktreeList({
       const host = remoteState.hosts[hostId];
       const state = getPairedHostReachability(hostId).entry?.state;
       return {
-        rowHostPlatform: resolvePairedHostPlatform(hostId, host?.generation, platforms),
-        rowHostConnectivity: isStale || worktree.offline || host?.online === false || state === "offline"
-          ? "offline" : state === "checking" ? "checking" : state === "online" || host?.online === true ? "online" : "checking",
+        ...(needPlatform ? { rowHostPlatform: resolvePairedHostPlatform(hostId, host?.generation, platforms) } : {}),
+        ...(needConnectivity ? {
+          rowHostConnectivity: isStale || worktree.offline || host?.online === false || state === "offline"
+            ? "offline" : state === "checking" ? "checking" : state === "online" || host?.online === true ? "online" : "checking",
+        } : {}),
       };
     }
     return {};

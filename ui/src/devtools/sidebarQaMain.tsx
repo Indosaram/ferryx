@@ -62,8 +62,14 @@ const omarchy: SshHost = {
 const supervisorSnapshot: SupervisorSnapshot = {
   ...EMPTY_SNAPSHOT,
   hub: { available: true, running: true },
-  lanes: [{ key: "lane-1", title: "remote-settings", status: "running", sessionId: sidebarParityFixture.supervisorLane.sessionId, cwd: sidebarParityFixture.supervisorLane.cwd, goal: null, paused: false, lastActivityAt: "" }],
-  actions: [{ deviceId: "hub", op: "type", sessionId: sidebarParityFixture.supervisorLane.sessionId, requestId: null, code: "OK", atMs: Date.now(), text: "continue" }],
+  lanes: [
+    { key: "lane-1", title: "remote-settings", status: "running", sessionId: sidebarParityFixture.supervisorLane.sessionId, cwd: sidebarParityFixture.supervisorLane.cwd, goal: null, paused: false, lastActivityAt: "" },
+    { key: "lane-2", title: "docs", status: "running", sessionId: "hub-lane-2", cwd: "/Users/fixture/code/docs", goal: null, paused: false, lastActivityAt: "" },
+  ],
+  actions: [
+    { deviceId: "hub", op: "type", sessionId: sidebarParityFixture.supervisorLane.sessionId, requestId: null, code: "OK", atMs: Date.now(), text: "continue" },
+    { deviceId: "hub", op: "type", sessionId: "hub-lane-2", requestId: null, code: "OK", atMs: Date.now(), text: "review" },
+  ],
 };
 
 mockIPC((command) => {

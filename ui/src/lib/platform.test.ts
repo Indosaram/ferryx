@@ -5,9 +5,9 @@ import { classifyNavigatorPlatform, normalizeHostPlatform } from "./platform";
 describe("normalizeHostPlatform", () => {
   it.each([
     ["darwin", "macos"], ["macos", "macos"], ["mac", "macos"],
-    ["linux", "linux"], ["freebsd", "linux"], ["openbsd", "linux"], ["netbsd", "linux"],
+    ["linux", "linux"], ["freebsd", "unknown"], ["openbsd", "unknown"], ["netbsd", "unknown"],
     ["windows", "windows"], ["win32", "windows"], ["win", "windows"],
-    ["  DaRwIn\t", "macos"], [" WINDOWS ", "windows"], [" FreeBSD ", "linux"],
+    ["  DaRwIn\t", "macos"], [" WINDOWS ", "windows"], [" FreeBSD ", "unknown"],
     ["", "unknown"], [" \t", "unknown"], [null, "unknown"], [undefined, "unknown"],
     ["unknown", "unknown"], ["MacIntel", "unknown"], ["darwin-extra", "unknown"],
   ] as const)("normalizes %s to %s", (raw, expected) => {

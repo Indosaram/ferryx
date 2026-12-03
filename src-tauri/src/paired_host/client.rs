@@ -2230,7 +2230,7 @@ impl MachineClient {
                     && caps.permission == m::Permission::Control =>
             {
                 store_cached_capabilities(capabilities_cache_key(&host), caps.clone());
-                service.record_platform(host.host_id.clone(), host.generation, caps.platform.clone()).await;
+                service.record_platform(host.host_id.clone(), host.generation, caps.platform).await;
             }
             _ => evict_capabilities_for_host(&host.host_id, host.generation),
         }

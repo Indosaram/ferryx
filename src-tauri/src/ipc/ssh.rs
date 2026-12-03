@@ -220,6 +220,27 @@ mod tailscale_sync_tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
+    #[test]
+    fn update_host_clears_os_when_endpoint_changes() {
+        for field in ["hostname", "username", "port", "jump_host"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("hosts.json");
+            let mut saved = host("box", "box", crate::ssh::SshHostSource::Manual);
+            saved.os = Some(Platform::Macos);
+            update_host_in_store(&path, saved.clone()).unwrap();
+            let mut edited = saved.clone();
+            match field {
+                "hostname" => edited.hostname = "other-box".into(),
+                "username" => edited.username = Some("other-user".into()),
+                "port" => edited.port = Some(2223),
+                "jump_host" => edited.jump_host = Some("bastion".into()),
+                _ => unreachable!(),
+            }
+            let hosts = update_host_in_store(&path, edited).unwrap();
+            assert_eq!(hosts[0].os, None, "changing {field} must clear stale os");
+        }
+    }
+
     #[tokio::test]
     async fn sync_discards_targets_edited_or_deleted_while_detection_is_pending() {
         for deleted in [false, true] {
@@ -631,6 +652,11 @@ fn save_store(path: &Path, store: &SshHostStore) -> Result<(), IpcError> {
     Ok(())
 }
 
+fn same_ssh_endpoint(a: &SshHost, b: &SshHost) -> bool {
+    (&a.hostname, &a.username, a.port, &a.jump_host)
+        == (&b.hostname, &b.username, b.port, &b.jump_host)
+}
+
 /// Fence OS results against concurrent deletion or routing changes.
 fn persist_discovered_ssh_os(
     store_path: &Path,
@@ -642,9 +668,7 @@ fn persist_discovered_ssh_os(
     let Some(stored) = store.hosts.iter_mut().find(|host| host.id == probed_host.id) else {
         return Ok(None);
     };
-    if (&stored.hostname, &stored.username, stored.port, &stored.jump_host)
-        != (&probed_host.hostname, &probed_host.username, probed_host.port, &probed_host.jump_host)
-    {
+    if !same_ssh_endpoint(stored, probed_host) {
         return Ok(None);
     }
     let changed = discovered_os.is_some() && stored.os != discovered_os;
@@ -662,7 +686,9 @@ fn update_host_in_store(path: &Path, mut host: SshHost) -> Result<Vec<SshHost>, 
     let _guard = lock_ssh_store();
     let mut store = load_store(path)?;
     if let Some(slot) = store.hosts.iter_mut().find(|existing| existing.id == host.id) {
-        if host.os.is_none() {
+        if !same_ssh_endpoint(slot, &host) {
+            host.os = None;
+        } else if host.os.is_none() {
             host.os = slot.os;
         }
         *slot = host;

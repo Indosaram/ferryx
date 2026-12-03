@@ -73,6 +73,22 @@ describe("WorktreeList actions", () => {
     expect(screen.getByText("running")).toHaveClass("sr-only");
   });
 
+  it("resolves hostConnectivity even when hostPlatform is already set on a standalone remote worktree", () => {
+    vi.useFakeTimers();
+    try {
+      render(<WorktreeList
+        worktrees={[{ ...worktree, workspaceId: "ssh:build", hostLabel: "Build machine", hostPlatform: "windows" }]}
+        activePath="" agents={[]} statuses={{}} onSelect={vi.fn()} onDelete={vi.fn()}
+      />);
+      const btn = screen.getByRole("button", { name: /feature-1/ });
+      fireEvent.pointerEnter(btn, { pointerType: "mouse" });
+      act(() => vi.advanceTimersByTime(400));
+      expect(screen.getByRole("tooltip")).toHaveTextContent("SSH");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("marks a slash-normalized worktree path active only within the selected workspace", () => {
     const row = { ...worktree, path: "C:/Repo/feature/", workspaceId: "project-a" };
     const context = {

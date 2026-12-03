@@ -61,7 +61,7 @@ describe("pairedHostPlatform store", () => {
     expect(listener).toHaveBeenCalledTimes(1);
     unsubscribe();
     fire(entry("b", "1", "freebsd"));
-    expect(m.getPairedHostPlatform("b").entry?.platform).toBe("linux");
+    expect(m.getPairedHostPlatform("b").entry?.platform).toBe("unknown");
     expect(listener).toHaveBeenCalledTimes(1);
     await m.bootstrapPairedHostPlatforms();
     expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith(m.PAIRED_HOST_PLATFORM_LIST_COMMAND);

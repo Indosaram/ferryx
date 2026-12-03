@@ -8,9 +8,6 @@ export function normalizeHostPlatform(raw: string | null | undefined): HostPlatf
     case "mac":
       return "macos";
     case "linux":
-    case "freebsd":
-    case "openbsd":
-    case "netbsd":
       return "linux";
     case "windows":
     case "win32":
