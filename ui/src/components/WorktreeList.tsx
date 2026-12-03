@@ -14,6 +14,7 @@ import { worktreeIdentity, type ActiveAgent, type DirtyState, type Worktree } fr
 import { SidebarDragRow } from "./sidebar-dnd/SidebarDragRow";
 import { worktreeRowLive, type SidebarRowLive } from "./sidebar/sidebarModel";
 import { SidebarEmptyStatus, SidebarWorktreeRow } from "./sidebar/SidebarWorktreeRow";
+import { SidebarHoverCardProvider } from "./sidebar/SidebarHoverCard";
 import { worktreeLabel, worktreeRowHost } from "./sidebar/sidebarLabels";
 import { worktreeSortableId } from "./sidebar/sidebarRows";
 import { isSameWorktreePath, normalizeWorktreePath, supervisorTypingIn } from "./sidebar/sidebarSupervisor";
@@ -42,6 +43,7 @@ type WorktreeListProps = {
 };
 
 export type WorktreeRowProps = {
+  readonly hoverCardDisabled?: boolean;
   readonly worktree: Worktree;
   readonly repoRoot?: string | null;
   readonly active: boolean;
@@ -152,6 +154,7 @@ export const WorktreeRow = memo(function WorktreeRow({
   laneState,
   onLaneAction,
   live,
+  hoverCardDisabled,
 }: WorktreeRowProps) {
   const menuUnlistenRef = useRef<(() => void) | null>(null);
 
@@ -277,6 +280,7 @@ export const WorktreeRow = memo(function WorktreeRow({
       node={{ ...worktree, label: displayName, hostLabel: hostName ?? null, stale: isStale }}
       live={rowLive}
       disabled={isDisabled}
+      hoverCardDisabled={hoverCardDisabled}
       onContextMenu={handleContextMenu}
       onSelect={() => {
         if (unavailableReason) {
@@ -286,8 +290,7 @@ export const WorktreeRow = memo(function WorktreeRow({
         onSelect(worktree);
       }}
       shortcutWorkspaceId={worktree.workspaceId ?? ""}
-      title={unavailableReason ?? (isRemote ? `Remote SSH root: ${worktree.path}${worktree.hostLabel ? ` (${worktree.hostLabel})` : ""}` : undefined)}
-      slotTitle={isRemote && rowLive.slot === null ? (worktree.hostSummary ? `${worktree.hostLabel ?? "Remote"} (${worktree.hostSummary})` : hostName) : undefined}
+      hoverDetail={unavailableReason ?? worktree.path}
       trailing={
         <>
           {worktree.locked ? <LockKeyhole className="mr-0.5 size-3 text-status-warning" /> : null}
@@ -389,7 +392,8 @@ export function WorktreeList({
   }
 
   return (
-    <div role="list" aria-label={label} className="m-0 p-0">
+    <SidebarHoverCardProvider>
+    <div role="list" data-sidebar-boundary="true" aria-label={label} className="m-0 p-0">
       {worktrees.map((worktree) => {
         const rowProps = worktreeListRowProps(worktree, {
           repoRoot, activePath, activeWorkspaceId, statuses, unreadWorktreePaths, activityByWorktreePath,
@@ -406,5 +410,6 @@ export function WorktreeList({
         );
       })}
     </div>
+    </SidebarHoverCardProvider>
   );
 }

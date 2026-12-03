@@ -29,6 +29,7 @@ vi.mock("@dnd-kit/core", () => ({
     return props.children;
   },
   DragOverlay: ({ children }: { children: ReactNode }) => children,
+  useDndMonitor: () => undefined,
   KeyboardSensor: function KeyboardSensor() {},
   PointerSensor: function PointerSensor() {},
   useSensor: (sensor: unknown, options?: unknown) => ({ sensor, options }),

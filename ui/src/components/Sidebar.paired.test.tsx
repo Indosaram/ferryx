@@ -100,9 +100,13 @@ it("labels paired worktree rows with the header's status when reachability says 
   localStorage.setItem(SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, "[]");
   renderPairedProject(true);
   expect(screen.getByRole("button", { name: "Offline: open remote settings for Gamma" })).toHaveTextContent("Offline");
-  // Rows carry no remote path line; the machine status rides on the row's host slot title.
+  // The shared hover card carries machine connectivity without a native title.
   expect(screen.queryByText("/srv/app - Offline")).not.toBeInTheDocument();
-  expect(screen.getByTestId("remote-machine-badge").getAttribute("title")).toContain("Offline");
+  const row = screen.getByTestId("remote-machine-badge").closest("button")!;
+  fireEvent.keyDown(document, { key: "Tab" });
+  fireEvent.focus(row);
+  expect(screen.getByRole("tooltip")).toHaveTextContent("Offline");
+  expect(row).not.toHaveAttribute("title");
   expect(screen.getByTestId("remote-machine-badge").querySelector("svg")).toHaveAttribute("data-platform", "macos");
   expect(screen.queryByText(/Online \(/)).not.toBeInTheDocument();
 });

@@ -1,12 +1,13 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { toast } from "sonner";
 import { Eye, LoaderCircle } from "lucide-react";
-import type { MouseEvent, ReactNode } from "react";
+import { useId, type MouseEvent, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
 import { openExternalUrl } from "../../lib/browserTauri";
 import type { SidebarRowLive, SidebarWorktreeNode } from "./sidebarModel";
 import { RemoteMachineBadge, SidebarStateSlot } from "./SidebarStateSlot";
+import { sidebarActivityLabel, useSidebarHoverCardTrigger } from "./SidebarHoverCard";
 
 /** `compact` is the desktop sidebar; `touch` is the phone drawer (44px rows, 14px labels). */
 export type SidebarDensity = "compact" | "touch";
@@ -22,8 +23,8 @@ export type SidebarWorktreeRowProps = {
   readonly statusText?: string;
   /** Touch only: the row is the one being opened; it shows a spinner and stays undimmed. */
   readonly busy?: boolean;
-  readonly title?: string;
-  readonly slotTitle?: string;
+  readonly hoverDetail?: string;
+  readonly hoverCardDisabled?: boolean;
   readonly shortcutWorkspaceId?: string;
   readonly onContextMenu?: (event: MouseEvent) => void;
   /** Hover actions on the right edge; undefined renders none and reserves no space. */
@@ -39,12 +40,18 @@ export function SidebarWorktreeRow({
   disabled = false,
   statusText,
   busy = false,
-  title,
-  slotTitle,
+  hoverDetail,
+  hoverCardDisabled,
   shortcutWorkspaceId,
   onContextMenu,
   trailing,
 }: SidebarWorktreeRowProps) {
+  const hoverId = useId();
+  const hoverProps = useSidebarHoverCardTrigger({ id: hoverId, disabled: hoverCardDisabled, payload: {
+    title: node.label, hostLabel: node.hostLabel, hostPlatform: node.hostPlatform,
+    hostConnectivity: node.hostConnectivity, stale: node.stale,
+    activityLabel: sidebarActivityLabel(live), detail: hoverDetail ?? (node.stale ? "Out of date" : node.path),
+  } });
   const touch = density === "touch";
   const pullRequest = node.pullRequest;
   const touchReason = touch && Boolean(busy || statusText);
@@ -77,12 +84,12 @@ export function SidebarWorktreeRow({
       ) : null}
       <button
         type="button"
+        {...hoverProps}
         onClick={onSelect}
         data-shortcut-worktree-path={node.path}
         data-shortcut-workspace-id={shortcutWorkspaceId}
         aria-current={live.active ? "true" : undefined}
         aria-disabled={disabled ? "true" : undefined}
-        title={title}
         className={cn(
           "flex w-full items-center gap-1.5 rounded-md px-2 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring aria-disabled:cursor-not-allowed",
           touch ? "min-h-11" : "h-7",
@@ -129,7 +136,6 @@ export function SidebarWorktreeRow({
           <SidebarStateSlot
             state={live.slot}
             hideActivityProse={Boolean(node.hostLabel)}
-            title={slotTitle}
             className={cn("min-w-0 truncate", showOutcome ? null : "ml-auto")}
             density={density}
             data-testid="worktree-status-dot"
@@ -140,7 +146,6 @@ export function SidebarWorktreeRow({
             host={node.hostLabel}
             hostPlatform={node.hostPlatform}
             density={density}
-            title={slotTitle}
             className={showOutcome || showSupervisor || showState ? undefined : "ml-auto"}
           />
         ) : null}

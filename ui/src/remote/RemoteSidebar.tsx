@@ -3,7 +3,8 @@
 // which groups this browser folded and which row is being attached right now.
 import { isTauri } from "@tauri-apps/api/core";
 import { ChevronDown, ChevronRight, Eye, GitBranch, LoaderCircle } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ComponentProps, type ReactNode } from "react";
+import { SidebarHoverCardProvider, sidebarActivityLabel, useSidebarHoverCardTrigger } from "../components/sidebar/SidebarHoverCard";
 
 import { SIDEBAR_EMPTY_TEXT } from "../components/sidebar/sidebarLabels";
 import { filterSidebarModel, sidebarLiveState } from "../components/sidebar/sidebarModel";
@@ -163,6 +164,21 @@ function touchSlotLabel(slot: SidebarRowLive["slot"]): { text: string; tone: str
   }
 }
 
+function GroupedTouchWorktreeButton({ node, live, unavailable, children, ...props }: ComponentProps<"button"> & {
+  node: SidebarWorktreeNode;
+  live: SidebarRowLive;
+  unavailable: boolean;
+}) {
+  const id = useId();
+  const hoverProps = useSidebarHoverCardTrigger({ id, payload: {
+    title: node.label, hostLabel: node.hostLabel, hostPlatform: node.hostPlatform,
+    hostConnectivity: node.hostConnectivity, stale: node.stale,
+    activityLabel: sidebarActivityLabel(live),
+    detail: node.stale ? "Out of date: this is the last list the machine sent. Reconnect to open this worktree." : unavailable ? "This worktree is unavailable right now." : node.path,
+  } });
+  return <button {...props} {...hoverProps}>{children}</button>;
+}
+
 function TouchWorktreeSection({
   section,
   sidebar,
@@ -199,6 +215,7 @@ function TouchWorktreeSection({
 
   return (
     <section
+      data-sidebar-boundary="true"
       data-testid="remote-sidebar-section"
       data-machine-id={section.machineId}
       aria-label={section.label}
@@ -279,13 +296,15 @@ function TouchWorktreeSection({
                               "relative flex items-center transition-colors",
                               rowIdx > 0 &&
                                 "before:pointer-events-none before:absolute before:left-[52px] before:right-0 before:top-0 before:h-px before:bg-chat-border/50",
-                              disabled && !(busy || statusText) && "opacity-60",
+                              disabled && !busy && "opacity-60",
                             )}
                           >
-                            <button
+                            <GroupedTouchWorktreeButton
+                              node={node}
+                              live={rowLive}
+                              unavailable={disabled}
                               type="button"
-                              disabled={disabled}
-                              onClick={() => select(project, node)}
+                              onClick={() => { if (disabled) return; select(project, node); }}
                               data-shortcut-worktree-path={node.path}
                               aria-current={rowLive.active ? "true" : undefined}
                               aria-disabled={disabled ? "true" : undefined}
@@ -353,7 +372,7 @@ function TouchWorktreeSection({
                                 </span>
                               ) : null}
                               <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-chat-foreground-tertiary" />
-                            </button>
+                            </GroupedTouchWorktreeButton>
                             {node.pullRequest?.url ? (
                               <a
                                 href={node.pullRequest.url}
@@ -414,6 +433,7 @@ function MachineSection({ section, sidebar, first, heading, sharedQuery }: Secti
     .find((node) => live?.rows[node.key]?.active)?.workspaceId;
   return (
     <section
+      data-sidebar-boundary="true"
       data-testid="remote-sidebar-section"
       data-machine-id={section.machineId}
       aria-label={section.label}
@@ -475,7 +495,8 @@ function MachineSection({ section, sidebar, first, heading, sharedQuery }: Secti
                       ...(node.stale ? { statusText: "Out of date" } : {}),
                     }
                   : {})}
-                onSelect={() => select(project, node)}
+                hoverDetail={node.stale ? "Out of date: reconnect to open this worktree." : node.path}
+                onSelect={() => { if (locked || node.stale) return; select(project, node); }}
               />
             </div>
           )}
@@ -532,9 +553,9 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
       />
     ),
   );
-  if (!touch) return <>{list}</>;
+  if (!touch) return <SidebarHoverCardProvider>{list}</SidebarHoverCardProvider>;
   return (
-    <>
+    <SidebarHoverCardProvider>
       {sidebar.view === "worktrees" ? <SidebarFilter value={query} onChange={setQuery} density="touch" /> : null}
       {showHostChips ? (
         <div
@@ -582,6 +603,6 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
       <div data-testid="remote-sidebar-scroller" className="flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden pb-4 scrollbar-sleek">
         {list}
       </div>
-    </>
+    </SidebarHoverCardProvider>
   );
 }

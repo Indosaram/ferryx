@@ -70,6 +70,7 @@ import { SidebarView, type SidebarReorder } from "./sidebar/SidebarView";
 import { InboxPopover } from "./sidebar/InboxPopover";
 import type { SidebarViewId } from "./sidebar/SidebarViewTabs";
 import { SidebarWorktreeRow } from "./sidebar/SidebarWorktreeRow";
+import { SidebarHoverCardDndMonitor, SidebarHoverCardProvider } from "./sidebar/SidebarHoverCard";
 import type { SectionId } from "./settings/types";
 import { openProjectMenu } from "./sidebarProjectMenu";
 import { agentsByWorktreePath, SortableWorktreeRow, WorktreeRow, worktreeListRowProps, worktreeSortableId, worktreeUnavailableReason } from "./WorktreeList";
@@ -498,8 +499,7 @@ export function Sidebar({
           <SidebarWorktreeRow
             node={row}
             live={rowLive}
-            title={`Remote worktree: ${project.repoRoot}${node.hostLabel ? ` (${node.hostLabel})` : ""}`}
-            slotTitle={rowLive.slot ? undefined : node.hostLabel ?? undefined}
+            hoverDetail={worktreeUnavailableReason(root) ?? row.path}
             shortcutWorkspaceId={project.workspaceId}
             onSelect={() => onSelectWorktree(root)}
           />
@@ -708,8 +708,11 @@ export function Sidebar({
 
   const hide = onToggle ?? onHide;
   return (
+    <SidebarHoverCardProvider>
     <DndContext sensors={sensors} onDragStart={handleDragStart} onDragEnd={handleDragEnd} onDragCancel={() => setActiveDrag(null)}>
+      <SidebarHoverCardDndMonitor />
       <aside
+        data-sidebar-boundary="true"
         data-slot="sidebar"
         className="relative flex h-full shrink-0 flex-col overflow-hidden bg-worktree-sidebar text-worktree-sidebar-foreground"
         style={{ width: `${width}px`, minWidth: `${widthRange.min}px`, maxWidth: `${widthRange.max}px` }}
@@ -830,6 +833,7 @@ export function Sidebar({
           <div data-testid="sidebar-drag-overlay" className="w-sidebar max-w-[calc(100vw-1rem)]">
             <SidebarDragRow kind="worktree" overlay>
               <WorktreeRow
+                hoverCardDisabled
                 worktree={activeWorktreeOverlay}
                 repoRoot={projectById.get(activeDrag.workspaceId)?.repoRoot}
                 active={live.rows[worktreeSortableId(activeDrag.workspaceId, activeWorktreeOverlay.path, activeWorktreeOverlay.workspaceId)]?.active ?? false}
@@ -845,5 +849,6 @@ export function Sidebar({
         ) : null}
       </DragOverlay>
     </DndContext>
+    </SidebarHoverCardProvider>
   );
 }
