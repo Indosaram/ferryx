@@ -81,6 +81,7 @@ import {
   type MailLifecycleSnapshot,
 } from "./mail_lifecycle";
 import {parseMailRoute} from "./mail_route";
+import { loadAccountDisplay } from "./account_display";
 
 const COLLAPSED_SIDEBAR_WIDTH = 72;
 
@@ -156,6 +157,9 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [searchRequest, setSearchRequest] = useState<{query: string} | null>(null);
   const [syntheticView, setSyntheticView] = useState<string | null>(null);
+  useEffect(() => {
+    loadAccountDisplay().catch((error: unknown) => console.warn("[mail] account display settings did not load", error));
+  }, []);
   const [syntheticEmails, setSyntheticEmails] = useState<EmailSummary[]>([]);
   const [pinnedIds, setPinnedIds] = useState<ReadonlySet<string>>(() => new Set());
   // Server-side pins are the source of truth; local toggles only patch it.
@@ -1435,6 +1439,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
                 syncBusy={mail.loading || syncing}
                 syncError={mail.error}
                 enqueueRetry={enqueueRetry}
+                mixedAccounts={syntheticView || mail.selection?.type === "aggregate" ? mail.accounts : undefined}
               />
             </section>
           )}

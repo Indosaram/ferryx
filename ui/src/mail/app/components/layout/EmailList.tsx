@@ -28,7 +28,8 @@ import { DraggableEmail } from "../common/DragDrop";
 import { AdvancedSearchPanel, type SearchFilters } from "../common/AdvancedSearchPanel";
 import { SearchAutocomplete } from "../common/SearchAutocomplete";
 import * as api from "../../api";
-import type { EmailSummary, SearchResult, SmartCategory } from "../../types";
+import type { AccountSummary, EmailSummary, SearchResult, SmartCategory } from "../../types";
+import { displayFor, useAccountDisplay } from "../../account_display";
 import { useToast } from "../ui/Toast";
 import { useConfirm } from "../ui/ConfirmDialog";
 import { Avatar } from "../ui/Avatar";
@@ -436,6 +437,8 @@ interface EmailListProps {
   syncBusy?: boolean;
   syncError?: string | null;
   enqueueRetry?: EnqueueRetry;
+  /** The connected accounts when this list mixes them (unified views); each row is marked. */
+  mixedAccounts?: readonly AccountSummary[];
 }
 
 interface EmailRowProps {
@@ -460,6 +463,8 @@ interface EmailRowProps {
   toggleSelection: (id: string) => void;
   enterSelectionMode: (id: string) => void;
   density?: 'comfortable' | 'compact';
+  /** Set in a view that mixes accounts: the row shows which account the mail is in. */
+  account?: { color: string; label: string };
 }
 
 function handleRowKeyDown(
@@ -499,6 +504,7 @@ const EmailRow = React.memo(function EmailRow({
   toggleSelection,
   enterSelectionMode,
   density = 'comfortable',
+  account,
 }: EmailRowProps) {
   const { t } = useTranslation();
   const isSelected = selectedIds.has(email.id);
@@ -561,6 +567,14 @@ const EmailRow = React.memo(function EmailRow({
                 : "hover:bg-surface-hover"
             }`}
           >
+            {account && (
+              <span
+                aria-hidden="true"
+                data-account-stripe
+                className="absolute inset-y-1 left-0 w-[3px] rounded-r-full"
+                style={{ backgroundColor: account.color }}
+              />
+            )}
             {!email.is_read && (
               <span
                 aria-hidden="true"
@@ -606,6 +620,15 @@ const EmailRow = React.memo(function EmailRow({
                     >
                       {highlightText(senderText, highlightQuery ?? "")}
                     </span>
+                    {account && (
+                      <span
+                        data-account-label
+                        className="shrink-0 truncate rounded-sm px-1 text-[10px] font-medium"
+                        style={{ color: account.color, backgroundColor: `color-mix(in srgb, ${account.color} 14%, transparent)` }}
+                      >
+                        {account.label}
+                      </span>
+                    )}
                     {isPinned && (
                       <Pin size={13} className="shrink-0 fill-primary text-primary" aria-label="Pinned" />
                     )}
@@ -817,8 +840,18 @@ export function EmailList({
   syncBusy,
   syncError,
   enqueueRetry,
+  mixedAccounts,
 }: EmailListProps) {
   const { toast } = useToast();
+  const accountDisplay = useAccountDisplay();
+  const rowAccounts = useMemo(() => {
+    if (!mixedAccounts || mixedAccounts.length < 2) return null;
+    const ids = mixedAccounts.map((account) => account.id);
+    return new Map(mixedAccounts.map((account) => {
+      const shown = displayFor(account.id, ids, accountDisplay);
+      return [account.id, { color: shown.color, label: shown.alias ?? account.email.split("@")[0] ?? account.email }];
+    }));
+  }, [mixedAccounts, accountDisplay]);
   const confirm = useConfirm();
   const { t } = useTranslation();
   const isMobile = useIsMobile();
@@ -1865,6 +1898,7 @@ export function EmailList({
                        onToggleRead={handleToggleRead}
                        toggleSelection={toggleSelection}
                         enterSelectionMode={enterSelectionMode}
+                        account={rowAccounts?.get(email.account_id)}
                      />
                    </div>
                  );

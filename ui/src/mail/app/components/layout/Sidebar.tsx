@@ -31,6 +31,7 @@ import { DropTargetFolder } from "../common/DragDrop";
 import { useConfirm } from "../ui/ConfirmDialog";
 import { useToast } from "../ui/Toast";
 import { cn, getErrorMessage } from "../../lib/utils";
+import { displayFor, orderAccounts, useAccountDisplay } from "../../account_display";
 
 const FOLDER_ENTRIES: Array<{
   id: string;
@@ -599,9 +600,14 @@ export function Sidebar({
     [authErrors],
   );
 
+  const accountDisplay = useAccountDisplay();
+  const orderedAccounts = useMemo(() => {
+    const byId = new Map(accounts.map((account) => [account.id, account]));
+    return orderAccounts(accounts.map((account) => account.id), accountDisplay).flatMap((id) => byId.get(id) ?? []);
+  }, [accounts, accountDisplay]);
   const sections = useMemo(
-    () => buildSections(folders, accounts, expandedParents),
-    [folders, accounts, expandedParents],
+    () => buildSections(folders, orderedAccounts, expandedParents),
+    [folders, orderedAccounts, expandedParents],
   );
 
   const footerSection = sections.find((section) => section.kind === "footer");
@@ -675,6 +681,7 @@ export function Sidebar({
     const hasAuthError = authErrorAccountIds.has(child.accountId);
     const isReconnecting = reconnectingAccountId === child.accountId;
     const reconnectRequiredLabel = t("auth.reconnectRequiredShort");
+    const childDisplay = displayFor(child.accountId, accounts.map((account) => account.id), accountDisplay);
 
     const rowClassName = `flex w-full items-center gap-2 rounded-xl px-2 py-1 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
       isSelected
@@ -686,9 +693,17 @@ export function Sidebar({
 
     const content = (
       <>
-        <Avatar name={child.accountEmail} size="sm" className={isSelected ? "ring-1 ring-white/10" : "opacity-90"} />
-        <span className={`min-w-0 flex-1 truncate text-[12px] ${isSelected ? "font-medium text-foreground" : "text-muted-foreground"}`}>
-          {child.accountEmail}
+        <span className="relative shrink-0">
+          <Avatar name={child.accountEmail} size="sm" className={isSelected ? "ring-1 ring-white/10" : "opacity-90"} />
+          <span
+            aria-hidden="true"
+            data-account-dot
+            className="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full ring-2 ring-sidebar"
+            style={{ backgroundColor: childDisplay.color }}
+          />
+        </span>
+        <span className={`min-w-0 flex-1 truncate text-[12px] ${isSelected ? "font-medium text-foreground" : "text-muted-foreground"}`} title={child.accountEmail}>
+          {childDisplay.alias ?? child.accountEmail}
         </span>
         {(child.unreadCount ?? 0) > 0 && (
           <span

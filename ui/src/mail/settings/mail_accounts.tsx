@@ -7,7 +7,9 @@
 
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
   Check,
   Cloud,
   Loader2,
@@ -27,6 +29,16 @@ import type {MailSettingsHandler} from './store';
 import {PaneShell, SectionCard} from './shell';
 import {classifyMailSettingsFailure, createMailSettingsContentState, type MailSettingsState} from './mail_settings_state';
 import type {MahoSettingsStore} from './store';
+import {
+  ACCOUNT_PALETTE,
+  displayFor,
+  loadAccountDisplay,
+  orderAccounts,
+  setAccountAlias,
+  setAccountColor,
+  setAccountOrder,
+  useAccountDisplay,
+} from '../app/account_display';
 
 // The connected-account rows Settings manages. `id` and `email` are the only
 // fields the mail helper guarantees; the rest enrich the management view when
@@ -138,12 +150,37 @@ export function MailAccountsPane(
   const preOAuthIds = useRef<ReadonlySet<string>>(new Set());
   const activeOAuthState = useRef<string | null>(null);
   const oauthAttempt = useRef(0);
+  const accountDisplay = useAccountDisplay();
+  const accountIds = accounts.map(account => account.id);
+  const orderedAccounts = orderAccounts(accountIds, accountDisplay)
+      .map(id => accounts.find(account => account.id === id))
+      .filter((account): account is MailAccount => account !== undefined);
 
   useEffect(() => {
     return () => {
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    loadAccountDisplay().catch((error: unknown) => {
+      if (mountedRef.current) setFeedback({kind: 'error', message: `Account colours did not load: ${String(error)}`});
+    });
+  }, []);
+
+  const runDisplayChange = (change: Promise<void>) => {
+    change.catch((error: unknown) => {
+      if (mountedRef.current) setFeedback({kind: 'error', message: `Could not save the account display: ${String(error)}`});
+    });
+  };
+
+  const moveAccount = (index: number, step: -1 | 1) => {
+    const ids = orderedAccounts.map(account => account.id);
+    const target = index + step;
+    if (target < 0 || target >= ids.length) return;
+    [ids[index], ids[target]] = [ids[target], ids[index]];
+    runDisplayChange(setAccountOrder(ids));
+  };
 
   const loadAccounts = useCallback(async (): Promise<MailAccount[] | null> => {
     setModelState({status: 'loading'});
@@ -368,7 +405,8 @@ export function MailAccountsPane(
           </div>
         ) : null}
 
-        {accounts.map(account => {
+        {orderedAccounts.map((account, index) => {
+          const shown = displayFor(account.id, accountIds, accountDisplay);
           const needsAttention = account.status !== '' && account.status !== 'connected' && account.status !== 'ok';
           const secondary = [account.displayName, account.provider].filter(Boolean).join(' · ');
           return (
@@ -381,6 +419,42 @@ export function MailAccountsPane(
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-medium text-foreground">{account.email}</p>
                 {secondary ? <p className="mt-0.5 truncate text-xs text-muted-foreground">{secondary}</p> : null}
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <div role="radiogroup" aria-label={`Colour for ${account.email}`} className="flex items-center gap-1">
+                    {ACCOUNT_PALETTE.map(color => (
+                      <button
+                        key={color}
+                        type="button"
+                        role="radio"
+                        aria-checked={shown.color === color}
+                        aria-label={color}
+                        className={cn('size-4 rounded-full ring-offset-1 ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring', shown.color === color && 'ring-2 ring-foreground')}
+                        style={{backgroundColor: color}}
+                        onClick={() => { runDisplayChange(setAccountColor(account.id, color)); }}
+                      />
+                    ))}
+                  </div>
+                  <Input
+                    key={shown.alias ?? ''}
+                    aria-label={`Short name for ${account.email}`}
+                    placeholder={account.email.split('@')[0]}
+                    defaultValue={shown.alias ?? ''}
+                    maxLength={24}
+                    className="h-7 w-32 text-xs"
+                    onBlur={event => {
+                      if (event.currentTarget.value.trim() !== (shown.alias ?? '')) runDisplayChange(setAccountAlias(account.id, event.currentTarget.value));
+                    }}
+                    onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur(); }}
+                  />
+                </div>
+              </div>
+              <div className="flex flex-col">
+                <Button type="button" size="icon" variant="ghost" className="size-6" disabled={index === 0} aria-label={`Move ${account.email} up`} onClick={() => { moveAccount(index, -1); }}>
+                  <ArrowUp aria-hidden="true" />
+                </Button>
+                <Button type="button" size="icon" variant="ghost" className="size-6" disabled={index === orderedAccounts.length - 1} aria-label={`Move ${account.email} down`} onClick={() => { moveAccount(index, 1); }}>
+                  <ArrowDown aria-hidden="true" />
+                </Button>
               </div>
               {needsAttention ? (
                 <Button type="button" size="sm" variant="outline" aria-label={`Reconnect ${account.email}`} onClick={() => { void reconnectAccount(account); }}>
