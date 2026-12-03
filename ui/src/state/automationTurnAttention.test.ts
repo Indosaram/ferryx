@@ -1,7 +1,8 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createLayoutState } from "./layout";
 import {
   markSessionEngagementForAttention,
+  ATTENTION_SUPPRESSION_WINDOW_MS,
   resetAttentionEngagementClocksForTests,
   workspaceReducer,
   type WorkspaceState,
@@ -29,19 +30,19 @@ function fixture(): WorkspaceState {
 const screen = (state: WorkspaceState, value: "working" | "blocked" | "idle") =>
   workspaceReducer(state, { type: "SESSION_SCREEN_ACTIVITY", tabId: "a", sessionId: "a", state: value, ruleId: "test", manifestId: "omo" });
 
-describe("automation turn attention quieting", () => {
+describe("automation turn attention", () => {
   beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
     resetAttentionEngagementClocksForTests();
   });
+  afterEach(() => vi.useRealTimers());
 
-  it("notifies the first completion but stores later unattended completions quietly", () => {
-    let state = fixture();
-    state = screen(state, "working");
-    state = screen(state, "idle");
+  it("keeps every fresh unattended completion unread without engagement clocks", () => {
+    let state = screen(screen(fixture(), "working"), "idle");
     expect(state.activityBySessionId?.a).toMatchObject({ state: "done", seen: false, notificationSuppressed: false });
-    state = screen(state, "working");
-    state = screen(state, "idle");
-    expect(state.activityBySessionId?.a).toMatchObject({ state: "done", seen: true, notificationSuppressed: true });
+    state = screen(screen(state, "working"), "idle");
+    expect(state.activityBySessionId?.a).toMatchObject({ state: "done", seen: false, notificationSuppressed: false, episodeAtMs: 10_000 });
   });
 
   it("replays a completion from the same reducer input without suppressing it", () => {
@@ -90,23 +91,31 @@ describe("automation turn attention quieting", () => {
     expect(state.activityBySessionId?.a).toMatchObject({ state: "waiting", seen: false, notificationSuppressed: false });
   });
 
-  it("records a fresh episode after waiting so the next unattended done is quiet", () => {
-    let state = fixture();
-    state = screen(state, "working");
-    state = screen(state, "blocked");
+  it("records a fresh unread completion after waiting", () => {
+    let state = screen(screen(fixture(), "working"), "blocked");
     expect(state.activityBySessionId?.a).toMatchObject({ state: "waiting", seen: false });
-    state = screen(state, "working");
-    state = screen(state, "idle");
-    expect(state.activityBySessionId?.a).toMatchObject({ state: "done", seen: true, notificationSuppressed: true });
+    state = screen(screen(state, "working"), "idle");
+    expect(state.activityBySessionId?.a).toMatchObject({ state: "done", seen: false, notificationSuppressed: false });
   });
 
-  it("does not let a same-state refresh erase the episode clock for an earlier engagement", () => {
-    let state = fixture();
-    state = screen(state, "working");
+  it("preserves episode time on refresh and stamps fresh episodes", () => {
+    let state = screen(screen(fixture(), "working"), "idle");
+    expect(state.activityBySessionId?.a.episodeAtMs).toBe(10_000);
+    vi.setSystemTime(11_000);
     state = screen(state, "idle");
-    markSessionEngagementForAttention("a");
-    state = screen(state, "working");
-    state = screen(state, "idle");
-    expect(state.activityBySessionId?.a).toMatchObject({ seen: false, notificationSuppressed: false });
+    expect(state.activityBySessionId?.a.episodeAtMs).toBe(10_000);
+    state = screen(screen(state, "working"), "idle");
+    expect(state.activityBySessionId?.a).toMatchObject({ seen: false, notificationSuppressed: false, episodeAtMs: 11_000 });
+  });
+
+  it("consumes only the armed reconnect blip, not subsequent unattended work", () => {
+    const working = screen(fixture(), "working");
+    const armed = workspaceReducer(working, { type: "SUPPRESS_NEXT_ATTENTION", sessionId: "a" });
+    const blip = screen(armed, "idle");
+    expect(blip.activityBySessionId?.a).toMatchObject({ seen: true, notificationSuppressed: true });
+    expect(blip.attentionSuppressions?.a).toBeUndefined();
+    expect(screen(screen(blip, "working"), "idle").activityBySessionId?.a).toMatchObject({ seen: false, notificationSuppressed: false });
+    vi.setSystemTime(10_000 + ATTENTION_SUPPRESSION_WINDOW_MS + 1);
+    expect(screen(armed, "idle").activityBySessionId?.a).toMatchObject({ seen: false, notificationSuppressed: false });
   });
 });

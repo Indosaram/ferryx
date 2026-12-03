@@ -22,7 +22,7 @@ use super::direct::offer::{DirectConnectionOffer, DirectRole};
 use super::direct::punch::execute_nonce_punch;
 use super::direct::quic::create_quic_endpoint;
 use super::direct::stun::discover_public_endpoint;
-use super::direct_route::{DirectGuard, DirectRoutes, RETRY_BASE, RETRY_MAX};
+use super::direct_route::{DirectGuard, DirectRoutes, RETRY_BASE};
 use super::direct_wire::{
     check_answer, offer_session_id, DirectAnswerEnvelope, DirectOfferEnvelope, DIRECT_OFFER_PATH,
     MAX_DIRECT_BODY_BYTES,
@@ -161,27 +161,39 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
                 routes.mark_disconnected(host_id, epoch, Instant::now());
             }
             Ok(Err(DirectConnectError::Unsupported)) => {
-                tracing::info!(host_id, "host has no direct route; staying on relay");
+                log_attempt_failure(host_id, &DirectConnectError::Unsupported, failures.saturating_add(1));
                 routes.fail(host_id, epoch, Instant::now());
                 failures = failures.max(6);
             }
             Ok(Err(err)) => {
-                tracing::info!(host_id, %err, "direct attempt failed; staying on relay");
+                log_attempt_failure(host_id, &err, failures.saturating_add(1));
                 routes.fail(host_id, epoch, Instant::now());
             }
             Err(_) => {
-                tracing::info!(host_id, "direct attempt timed out; staying on relay");
+                log_attempt_failure(host_id, &transport("whole negotiation timed out"), failures.saturating_add(1));
                 routes.fail(host_id, epoch, Instant::now());
             }
         }
         failures = failures.saturating_add(1);
-        tokio::time::sleep(worker_backoff(failures)).await;
+        // A network change (the relay link came back after a drop) ends the wait early: the
+        // failures above may have been caused by the old network, not by this host.
+        tokio::select! {
+            _ = tokio::time::sleep(worker_backoff(failures)) => {}
+            _ = super::direct_route::NETWORK_CHANGED.notified() => failures = 0,
+        }
+    }
+}
+
+fn log_attempt_failure(host_id: &str, error: &DirectConnectError, consecutive_failures: u32) {
+    if consecutive_failures == 1 {
+        tracing::info!(host_id, %error, consecutive_failures, "direct attempt failed; staying on relay");
+    } else {
+        tracing::debug!(host_id, %error, consecutive_failures, "direct attempt failed; staying on relay");
     }
 }
 
 pub(crate) fn worker_backoff(failures: u32) -> Duration {
-    let shift = failures.saturating_sub(1).min(6);
-    (RETRY_BASE * (1u32 << shift)).min(RETRY_MAX)
+    super::direct_route::backoff(failures)
 }
 
 pub(crate) fn offer_url(base_url: &str) -> Result<Url, DirectConnectError> {

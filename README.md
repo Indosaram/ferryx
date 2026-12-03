@@ -124,7 +124,7 @@ ferryx-cli --daemon
 # 3. Link machine to your account via email magic link (no open ports or GUI PIN copying needed)
 ferryx-cli account login --email you@example.com --origin https://your-account-service.example
 # Open the authorization link in your email; the command waits for approval.
-# --origin may be omitted when FERRYX_ACCOUNT_ORIGIN is set or an account origin was saved earlier.
+# --origin defaults to https://relay.ferryx.dev; environment, saved origin and enrollment overrides are preserved.
 ```
 
 ### Zero Electron overhead

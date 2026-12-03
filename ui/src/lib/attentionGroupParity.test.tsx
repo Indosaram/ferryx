@@ -19,8 +19,12 @@ import { remoteSidebarSignals, sidebarAttentionByMachine } from "../remote/remot
 import type { RemoteSessionInventory } from "../remote/remoteSessionInventory";
 import { sessionStatus, statusLine } from "../remote/supervisorPanel/panelModel";
 import { selectSessionActivity, selectTabActivitySummaries, selectWorktreeActivitySummaries, type WorkspaceState } from "../state/workspaceStore";
-import { attentionBySessionIdOf, type AttentionGroup } from "./attentionGroup";
+import { attentionBySessionIdOf, groupOf, withAttention, type AttentionGroup } from "./attentionGroup";
+import { selectUnifiedInboxItems } from "./attentionProjection";
+import { resolveActivityIndicator, summarizeActivities, type TerminalActivity } from "./activity";
+import { effectiveSessionAttentionGroup } from "./sessionStatusStore";
 import type { FleetSession, PanelSnapshot } from "./supervisorPanel/contract";
+import { emptyPanelSnapshot } from "./supervisorPanel/emptySnapshot";
 import { buildPanelView } from "./supervisorPanel/model";
 import type { LayoutState, WorkspaceTab } from "./types";
 
@@ -244,7 +248,94 @@ describe("groupOf for older peers", () => {
     expect(backendSessionIdOf("local:backend-b")).toBe("backend-b");
 
     const mapped = attentionBySessionIdOf([{ ...fleetSession(FIXTURES[0], "needsYou"), sessionRef: relayRef, hostId: "https://relay.ferryx.dev/host/peer-machine-1" }]);
-    expect(mapped["backend-a"]).toEqual({ group: "needsYou" });
+    expect(mapped["backend-a"]).toMatchObject({ group: "needsYou" });
     expect(findSessionByBackendId(relayRef, [["w", workspace()]])).toEqual({ workspaceId: "w", sessionId: "a" });
+  });
+});
+
+describe("local terminal and daemon fusion", () => {
+  it.each(["screen", "title"] as const)("keeps live %s work and input visible until the matching episode is acknowledged", (source) => {
+    for (const state of ["working", "waiting"] as const) {
+      const local: TerminalActivity = { state, source, title: "", isAgent: true, episodeId: "new", seen: false };
+      for (const daemon of [
+        { group: "seen" as const },
+        { group: "seen" as const, read: true, episodeId: "old" },
+        { group: "seen" as const, read: false, episodeId: "new" },
+      ]) {
+        expect(resolveActivityIndicator(summarizeActivities([withAttention(local, daemon)!]))).toBe(state);
+      }
+      expect(groupOf(withAttention(local, { group: "seen", read: true, episodeId: "new" })!)).toBe("seen");
+      expect(groupOf(withAttention(local, { group: "seen", exited: true })!)).toBe("seen");
+      expect(groupOf(withAttention({ ...local, episodeId: undefined }, { group: "seen", read: true, episodeId: "new" })!)).toBe(state === "working" ? "working" : "needsYou");
+    }
+  });
+
+  it("uses daemon needs-input over local work in workspace selectors and the row", () => {
+    const state = workspace();
+    state.activityBySessionId.a = { state: "working", source: "screen", title: "", isAgent: true };
+    const summary = selectWorktreeActivitySummaries(state, { "backend-a": { group: "needsYou" } })["/a"];
+    expect(resolveActivityIndicator(summary)).toBe("waiting");
+    expect(worktreeRowSlot({ activitySummary: summary, unread: false, agentState: undefined })).toBe("waiting");
+    const live = selectWorktreeActivitySummaries(state, { "backend-a": { group: "seen" } })["/a"];
+    expect(worktreeRowSlot({ activitySummary: live, unread: false, agentState: undefined })).toBe("working");
+    const mixed = summarizeActivities([state.activityBySessionId.a, { state: "done", title: "", isAgent: true }]);
+    expect(worktreeRowSlot({ activitySummary: mixed, unread: false, agentState: undefined })).toBe("working");
+    expect(mixed.doneCount).toBe(1);
+  });
+
+  it("carries failure health, error outcome and episode metadata from the feed", () => {
+    const session = { ...fleetSession(FIXTURES[0], "needsYou"), health: { type: "failed" as const, reason: "exit" }, outcome: "error" as const, episodeId: "e", completedAtMs: 20, lastSeenAtMs: 10 };
+    const activity = withAttention(undefined, attentionBySessionIdOf([session])["backend-a"])!;
+    expect(activity).toMatchObject({ failed: true, outcome: "error", episodeId: "e", completedAtMs: 20, lastSeenAtMs: 10 });
+    expect(summarizeActivities([activity])).toMatchObject({ failedCount: 1, hasFailed: true });
+    expect(resolveActivityIndicator(summarizeActivities([activity]))).toBe("failed");
+    expect(groupOf({ ...activity, attention: { group: "seen" } })).toBe("needsYou");
+  });
+
+  it("expires daemon working leases without discarding fresh local work", () => {
+    const stale = { group: "working" as const, leaseExpiresAtMs: 0 };
+    expect(groupOf({ attention: stale })).toBe("seen");
+    expect(groupOf({ attention: stale, state: "working", source: "screen" })).toBe("working");
+    expect(groupOf({ attention: { ...stale, leaseExpiresAtMs: Number.MAX_SAFE_INTEGER } })).toBe("working");
+  });
+
+  it("honors daemon-acknowledged failed/error FleetSessions as seen while preserving unacked local failures (F2-B2)", () => {
+    const acknowledgedFailed: FleetSession = {
+      ...fleetSession(FIXTURES[3], "seen"),
+      state: "idle",
+      outcome: "error",
+      health: { type: "failed", reason: "exit" },
+      episodeId: "ep-fail-1",
+      completedAtMs: 20,
+      lastSeenAtMs: null,
+      attention: {
+        axes: { demand: "error", activity: "stopped", completion: "reported", read: "read", ownership: "owner" },
+        group: "seen",
+      },
+    };
+    expect(groupOf(acknowledgedFailed)).toBe("seen");
+    expect(effectiveSessionAttentionGroup(acknowledgedFailed)).toBe("seen");
+    expect(selectUnifiedInboxItems({ snapshot: { ...emptyPanelSnapshot(), sessions: [acknowledgedFailed] } })).toEqual([]);
+    expect(withAttention(undefined, attentionBySessionIdOf([acknowledgedFailed])["backend-d"])).toBeUndefined();
+
+    // Unacknowledged local failure from a newer episode must still surface as needsYou.
+    const localNewerFailure: TerminalActivity = {
+      state: "done",
+      title: "claude",
+      isAgent: true,
+      seen: false,
+      failed: true,
+      outcome: "error",
+      episodeId: "ep-local-2",
+    };
+    const fusedMismatch = withAttention(localNewerFailure, attentionBySessionIdOf([acknowledgedFailed])["backend-d"])!;
+    expect(groupOf(fusedMismatch)).toBe("needsYou");
+
+    // Matching episodeId acknowledges the local failure cleanly to seen.
+    const fusedMatched = withAttention(
+      { ...localNewerFailure, episodeId: "ep-fail-1" },
+      attentionBySessionIdOf([acknowledgedFailed])["backend-d"],
+    )!;
+    expect(groupOf(fusedMatched)).toBe("seen");
   });
 });

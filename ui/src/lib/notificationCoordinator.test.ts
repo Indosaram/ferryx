@@ -42,6 +42,7 @@ function settings(overrides: Partial<NotificationSettings> = {}): NotificationSe
 function coordinator(options: NotificationCoordinatorOptions = {}) {
   const marks = { tabs: [] as string[], worktrees: [] as string[] };
   const instance = new NotificationCoordinator({
+    completionSettleMs: 0,
     isWindowFocused: () => false,
     getSettings: () => settings({ terminalBell: true }),
     onMarkTabUnread: (tabId) => marks.tabs.push(tabId),
@@ -65,6 +66,61 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe("completion settle grace", () => {
+  const edge = { workspaceId: "ws", sessionId: "session", tabId: "tab", previousState: "working", nextState: "done" };
+
+  it("delays only the OS banner and chime for two seconds", async () => {
+    const { instance, marks } = coordinator({ completionSettleMs: undefined });
+    instance.handleAgentStateChange(edge);
+    expect(marks.tabs).toEqual(["tab"]);
+    expect(dispatchMock).not.toHaveBeenCalled();
+    expect(soundMock).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(dispatchMock).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(dispatchMock).toHaveBeenCalledTimes(1);
+    expect(soundMock).toHaveBeenCalledTimes(1);
+    instance.dispose();
+  });
+
+  it.each(["working", "withdraw", "target"])("cancels completion on %s before settling", async (action) => {
+    const { instance } = coordinator({ completionSettleMs: undefined });
+    instance.handleAgentStateChange(edge);
+    await vi.advanceTimersByTimeAsync(500);
+    if (action === "working") instance.handleAgentStateChange({ ...edge, previousState: "done", nextState: "working" });
+    else if (action === "withdraw") instance.withdrawForSession("ws", "session");
+    else instance.withdrawForTarget({ workspaceId: "ws", sessionId: "session" });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(dispatchMock).not.toHaveBeenCalled();
+    expect(soundMock).not.toHaveBeenCalled();
+    expect(withdrawMock).toHaveBeenCalledWith({ workspaceId: "ws", sessionId: "session" });
+    instance.dispose();
+  });
+
+  it.each(["waiting", "failed"])("notifies %s immediately", (nextState) => {
+    const { instance } = coordinator({ completionSettleMs: undefined });
+    instance.handleAgentStateChange({ ...edge, nextState });
+    expect(dispatchMock).toHaveBeenCalledTimes(1);
+    expect(soundMock).toHaveBeenCalledTimes(1);
+    instance.dispose();
+  });
+
+  it("dedupes explicit bell episodes and withdraws non-agent bells even after permission denial", async () => {
+    dispatchMock.mockResolvedValue({ submitted: false, reason: "blocked-by-system" });
+    withdrawMock.mockRejectedValueOnce(new Error("permission denied"));
+    const { instance, marks } = coordinator();
+    const bell = { workspaceId: "ws", sessionId: "session", tabId: "tab", bellEpisodeId: "bell-1" };
+    expect(instance.handleTerminalBell(bell).accepted).toBe(true);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(instance.handleTerminalBell(bell).accepted).toBe(false);
+    expect(() => instance.withdrawForSession("ws", "session")).not.toThrow();
+    await flush();
+    expect(marks.tabs).toEqual(["tab"]);
+    expect(withdrawMock).toHaveBeenCalledWith({ workspaceId: "ws", sessionId: "session" });
+    instance.dispose();
+  });
 });
 
 describe("isWindowForegroundFocused", () => {
@@ -127,6 +183,7 @@ describe("terminal bell", () => {
     expect(soundMock).toHaveBeenCalledTimes(1);
     expect(dispatchMock).toHaveBeenCalledWith({
       source: "terminal-bell",
+      notificationId: expect.any(String),
       sound: "system",
       worktreeLabel: "wt-a",
       workspaceLabel: "Orca (Build machine)",

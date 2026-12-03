@@ -19,6 +19,12 @@
 #                           hard load-time dependency, and Cisco's patent licence only covers the
 #                           binary Cisco itself distributes. stage-ffmpeg.mjs refuses any
 #                           receipt with --enable-libopenh264.
+#   FERRYX_FFMPEG_CC        Linux only: C compiler command for configure (--cc). Set to
+#                           "zig cc -target x86_64-linux-gnu.2.28" to build libraries that load on
+#                           glibc 2.28 hosts; configure ignores the CC environment variable, so it
+#                           has to travel through this flag. The linker defaults to the same
+#                           command. Nothing else in the build (headers, pkg-config, dlopen'd VAAPI
+#                           and NVENC) changes.
 set -euo pipefail
 
 if [[ $# != 2 || $1 != /* || $2 != /* ]]; then
@@ -65,6 +71,36 @@ case "$(uname -s)" in
     make -C "nv-codec-headers-${nv_headers}" PREFIX="$work/codec-headers" install
     export PKG_CONFIG_PATH="$work/codec-headers/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
     flags+=(--enable-vaapi --enable-ffnvcodec --enable-nvenc)
+    # zig's glibc stubs emit versioned symbols for the requested floor, which is the only way
+    # to ship libraries that load on a host older than the release host's libc.
+    if [[ -n ${FERRYX_FFMPEG_CC:-} ]]; then
+      flags+=("--cc=$FERRYX_FFMPEG_CC")
+      # zig cc does not search the host's /usr/include or library dirs, so the VAAPI probe
+      # (va/va.h, -lva) fails with "vaapi requested but not found" although libva is installed.
+      # Expose only libva: its headers and its link stubs, copied into private dirs. Adding
+      # /usr/include or /usr/lib wholesale would mix the host's glibc headers and libc.so linker
+      # script into the zig build and defeat the glibc floor. libva itself is loaded from the
+      # destination host at runtime (the .deb depends on libva2/libva-drm2).
+      va_include=$(pkg-config --variable=includedir libva 2>/dev/null || true)
+      va_libdir=$(pkg-config --variable=libdir libva 2>/dev/null || true)
+      if [[ -n $va_include && -d $va_include/va && -n $va_libdir ]]; then
+        mkdir -p "$work/va-sdk/include" "$work/va-sdk/lib"
+        cp -R "$va_include/va" "$work/va-sdk/include/"
+        # Link against stubs, not the host's libva: the host copy was built for the host's newer
+        # glibc (e.g. dlerror@GLIBC_2.34), which lld refuses under the 2.28 target. A stub that
+        # exports the same symbols under the same SONAME links cleanly, and the real libva is
+        # still the one the destination host loads at runtime.
+        for lib in libva libva-drm; do
+          real=$(readlink -f "$va_libdir/$lib.so" 2>/dev/null || true)
+          [[ -n $real && -e $real ]] || continue
+          soname=$(objdump -p "$real" | awk '$1 == "SONAME" { print $2 }')
+          nm -D --defined-only "$real" | awk '$2 ~ /^[TWiV]$/ { print $3 }' | sed 's/@.*//' | sort -u |
+            awk '{ printf "void %s(void) {}\n", $1 }' > "$work/va-sdk/$lib-stub.c"
+          $FERRYX_FFMPEG_CC -shared -fPIC -Wl,-soname,"$soname" -o "$work/va-sdk/lib/$lib.so" "$work/va-sdk/$lib-stub.c"
+        done
+        flags+=("--extra-cflags=-I$work/va-sdk/include" "--extra-ldflags=-L$work/va-sdk/lib")
+      fi
+    fi
     case "${FERRYX_FFMPEG_OPENH264:-1}" in
       1) flags+=(--enable-libopenh264) ;;
       0) ;;
@@ -115,6 +151,12 @@ esac
 
 cd "ffmpeg-$ffmpeg_version"
 ./configure "${flags[@]}"
+if [[ $(uname -s) == Linux && -n ${FERRYX_FFMPEG_CC:-} ]]; then
+  # zig's glibc-2.28 stubs still export the long-removed sysctl() but ship no <sys/sysctl.h>,
+  # so configure's link-only probe turns HAVE_SYSCTL on and libavutil/cpu.c fails to compile.
+  # Linux never uses that path (it reads the CPU count via sched_getaffinity).
+  sed -i 's/^#define HAVE_SYSCTL 1$/#define HAVE_SYSCTL 0/' config.h
+fi
 make -j"${FERRYX_FFMPEG_JOBS:-4}"
 make install
 case "$(uname -s)" in

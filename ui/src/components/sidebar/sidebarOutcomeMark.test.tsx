@@ -130,26 +130,42 @@ describe("program outcome mark on sidebar rows", () => {
     }
   });
 
-  it.each(["done", "error"] as const)("shows %s on the idle row until the pane is focused", (outcome) => {
+  it.each([
+    { outcome: "done", slot: "done", label: "done" },
+    { outcome: "error", slot: "failed", label: "failed" },
+  ] as const)("shows $outcome once in the row's state slot until the pane is focused", ({ outcome, slot, label }) => {
     const finished = finish(outcome);
     expect(finished.activityBySessionId?.["session-a"]).toMatchObject({ state: "done", outcome, seen: false });
     renderRow(finished);
-    const mark = screen.getByTestId("worktree-outcome-mark");
-    expect(mark).toHaveAttribute("data-outcome", outcome);
-    expect(mark).toHaveTextContent(outcome);
+    const state = screen.getByTestId("worktree-status-dot");
+    expect(state).toHaveAttribute("data-slot-state", slot);
+    expect(state).toHaveAttribute("data-outcome", outcome);
+    expect(state).toHaveTextContent(new RegExp(`^${label}$`));
+    // The slot already says it: a second mark would read "done done" / "error failed".
+    expect(screen.queryByTestId("worktree-outcome-mark")).toBeNull();
     cleanup();
 
     const focused = workspaceReducer(finished, { type: "FOCUS_PANE", tabId: "tab-a", leafId: "leaf-a" });
     const live = renderRow(focused);
     expect(live.outcome).toBeUndefined();
     expect(screen.queryByTestId("worktree-outcome-mark")).toBeNull();
+    expect(screen.queryByTestId("worktree-status-dot")).toBeNull();
   });
 
-  it("renders a frame without outcome exactly as before", () => {
-    const live = renderRow(finish());
-    expect(live).toEqual({ active: false, slot: "unread", supervisorTyping: false });
+  it("keeps the outcome mark only when the slot cannot carry it", () => {
+    // An unseen completion without a reported outcome uses the explicit done slot with no outcome mark.
+    renderRow(finish());
+    const doneSlot = screen.getByTestId("worktree-status-dot");
+    expect(doneSlot).toHaveAttribute("data-slot-state", "done");
+    expect(doneSlot).not.toHaveAttribute("data-outcome");
     expect(screen.queryByTestId("worktree-outcome-mark")).toBeNull();
+    cleanup();
+
+    // A bell-only unread row keeps the unread dot and renders no outcome mark unless an outcome is attached.
+    const bellUnread = workspaceReducer(background(), { type: "MARK_TAB_UNREAD", tabId: "tab-a", observed: false });
+    renderRow(bellUnread);
     expect(screen.getByTestId("worktree-status-dot")).toHaveAttribute("data-slot-state", "unread");
+    expect(screen.queryByTestId("worktree-outcome-mark")).toBeNull();
   });
 
   it("drops the outcome when the program starts a new turn", () => {

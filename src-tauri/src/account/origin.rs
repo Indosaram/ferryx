@@ -13,6 +13,14 @@ impl std::fmt::Display for AccountOriginError {
 }
 
 pub fn account_origin() -> Result<String, AccountOriginError> {
+    match configured_account_origin() {
+        Err(error) if error.code == "ACCOUNT_ORIGIN_UNSET" => Ok(crate::remote::state::DEFAULT_RELAY_URL.to_string()),
+        result => result,
+    }
+}
+
+/// Explicit origin resolver for services, which must not silently use the hosted origin.
+pub fn configured_account_origin() -> Result<String, AccountOriginError> {
     if let Some(value) = std::env::var("FERRYX_ACCOUNT_ORIGIN")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -45,8 +53,7 @@ pub fn account_data_dir() -> Option<PathBuf> {
 /// fallback can be asserted without mutating process-wide environment state.
 ///
 /// Windows does not define `HOME`, so `USERPROFILE` has to stand in for it; without
-/// that fallback the resolver returns `None`, `account_origin()` reports
-/// `ACCOUNT_ORIGIN_UNSET`, and `ferryx-account` exits with
+/// that fallback the resolver returns `None` and `ferryx-account` exits with
 /// `ACCOUNT_DATA_DIR_UNRESOLVED`.
 fn resolve_account_data_dir(
     home: Option<std::ffi::OsString>,
@@ -287,14 +294,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn account_origin_unset_fails_closed() {
+    fn account_origin_defaults_only_for_clients() {
         let _guard = EnvGuard::new();
         std::env::remove_var("FERRYX_ACCOUNT_ORIGIN");
-        std::env::remove_var("FERRYX_ACCOUNT_DATA_DIR");
+        let staging = tempfile::tempdir().unwrap();
+        std::env::set_var("FERRYX_ACCOUNT_DATA_DIR", staging.path());
         std::env::remove_var("FERRYX_ACCOUNT_ORIGIN_ALLOW_FERRYX_DEV");
-        let missing = account_origin().expect_err("unset");
+        assert_eq!(account_origin().unwrap(), crate::remote::state::DEFAULT_RELAY_URL);
+        let missing = configured_account_origin().expect_err("unset");
         assert_eq!(missing.code, "ACCOUNT_ORIGIN_UNSET");
 
+        std::fs::write(staging.path().join("account-origin"), "http://localhost:43822").unwrap();
+        assert_eq!(account_origin().unwrap(), "http://localhost:43822");
+        assert_eq!(configured_account_origin().unwrap(), "http://localhost:43822");
         std::env::set_var("FERRYX_ACCOUNT_ORIGIN", "https://relay.ferryx.dev");
         assert_eq!(
             account_origin().expect("explicit relay").as_str(),
@@ -356,7 +368,7 @@ mod tests {
         assert_eq!(normalize_account_origin("http://127.0.0.1:18787/").unwrap(), "http://127.0.0.1:18787");
     }
 
-    struct EnvGuard;
+    struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
     #[test]
     fn paid_plans_default_closed_and_open_only_on_open() {
@@ -370,14 +382,19 @@ mod tests {
 
     impl EnvGuard {
         fn new() -> Self {
-            Self
+            Self(["FERRYX_ACCOUNT_ORIGIN", "FERRYX_ACCOUNT_DATA_DIR", "FERRYX_ACCOUNT_ORIGIN_ALLOW_FERRYX_DEV"]
+                .into_iter().map(|key| (key, std::env::var_os(key))).collect())
         }
     }
 
     impl Drop for EnvGuard {
         fn drop(&mut self) {
-            std::env::remove_var("FERRYX_ACCOUNT_ORIGIN");
-            std::env::remove_var("FERRYX_ACCOUNT_ORIGIN_ALLOW_FERRYX_DEV");
+            for (key, value) in &self.0 {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
         }
     }
 

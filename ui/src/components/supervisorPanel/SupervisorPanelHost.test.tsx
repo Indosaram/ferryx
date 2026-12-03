@@ -208,7 +208,10 @@ describe("SupervisorPanelHost", () => {
         session: { ...session, updatedAtMs: NOW, health: { type: "failed", reason: "the agent exited in the middle of a turn" } },
       }),
     );
-    expect(screen.getByRole("button", { name: /Killed agent/ }).getAttribute("data-state")).toBe("failed");
+    // The row, not the stuck-summary line that now also names the session.
+    const killedRow = screen.getAllByTestId("session-row").find((r) => r.textContent?.includes("Killed agent"));
+    expect(killedRow?.getAttribute("data-state")).toBe("failed");
+    expect(within(screen.getByTestId("supervisor-blockers")).getByTestId("blocker-line")).toHaveAttribute("data-kind", "failed");
   });
 
   // The panel lists the active project's worktrees for a PR hand-off. That read must wait for

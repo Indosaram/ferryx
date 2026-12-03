@@ -83,6 +83,10 @@ impl RemoteTerminalMirror {
         self.engine.dimensions()
     }
 
+    pub fn title(&self) -> Result<String, NativeTerminalError> {
+        self.engine.title()
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<RemoteGridFrame, NativeTerminalError> {
         self.engine
             .resize(cols, rows, REMOTE_CELL_WIDTH_PX, REMOTE_CELL_HEIGHT_PX)?;

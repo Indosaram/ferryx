@@ -1,11 +1,10 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ffmpeg_next as ffmpeg;
 use thiserror::Error;
 
 use crate::capture_macos::{CaptureFrame, LatestSlot, SurfaceFrame, Wakeup};
@@ -39,20 +38,6 @@ pub enum VtCodec {
 }
 
 impl VtCodec {
-    pub fn encoder_name(self) -> &'static str {
-        match self {
-            Self::Hevc => "hevc_videotoolbox",
-            Self::H264 => "h264_videotoolbox",
-        }
-    }
-
-    fn profile(self) -> &'static str {
-        match self {
-            Self::Hevc => "main",
-            Self::H264 => "main",
-        }
-    }
-
     fn nalu_type(self, nalu: &[u8]) -> Option<u8> {
         nalu.first().map(|byte| match self {
             Self::Hevc => (byte >> 1) & 0x3f,
@@ -322,8 +307,8 @@ pub struct EncodedFrame {
 
 #[derive(Debug, Error)]
 pub enum EncodeError {
-    #[error("FFmpeg initialization failed: {0}")]
-    Ffmpeg(#[from] ffmpeg::Error),
+    #[error("VideoToolbox call failed with OSStatus {0}")]
+    VideoToolbox(i32),
     #[error("VideoToolbox encoder is unavailable")]
     EncoderUnavailable,
     #[error("no hardware VideoToolbox encoder is available for this codec")]
@@ -463,10 +448,6 @@ impl VideoToolboxEncoder {
             return Err(EncodeError::InvalidConfiguration);
         }
         config.bitrate = clamp_bitrate(config.bitrate);
-        ffmpeg::init()?;
-        if ffmpeg::encoder::find_by_name(options.codec.encoder_name()).is_none() {
-            return Err(EncodeError::EncoderUnavailable);
-        }
         // Open on the caller's thread so an unsupported configuration is a
         // start error, not an asynchronous failure after the stream began.
         let worker_state = EncoderWorker::new(config, &options)?;
@@ -477,6 +458,8 @@ impl VideoToolboxEncoder {
             .clone()
             .unwrap_or_else(|| Arc::new(Wakeup::default()));
         let (command_tx, command_rx) = mpsc::sync_channel(ENCODE_QUEUE_DEPTH);
+        // Finished packets wake the worker as soon as VideoToolbox emits them.
+        worker_state.set_wake(command_tx.clone());
         let (output_tx, output_rx) = output_channel_with(Arc::clone(&wakeup));
         let shared = Arc::new(Shared {
             frame: LatestSlot::new(Arc::new(Wakeup::default())),
@@ -672,6 +655,9 @@ fn run_worker(
         while let Ok(command) = commands.try_recv() {
             stop |= absorb(command, shared);
         }
+        // Packets VideoToolbox finished since the last wake go out now, not
+        // when the next frame is submitted.
+        pending.extend(worker.session.state.take());
         if output.is_stopped() {
             return Ok(());
         }
@@ -775,87 +761,38 @@ fn service_controls(
     Ok(())
 }
 
-/// Device and frames contexts that let FFmpeg accept `AV_PIX_FMT_VIDEOTOOLBOX`
-/// frames wrapping our own CVPixelBuffers.
-struct HwFrames {
-    device: *mut ffmpeg::sys::AVBufferRef,
-    frames: *mut ffmpeg::sys::AVBufferRef,
+mod vt {
+    //! VideoToolbox, CoreMedia and CoreVideo items the native encoder uses.
+    pub use objc2_core_foundation::{
+        CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType,
+    };
+    pub use objc2_core_media::{
+        kCMSampleAttachmentKey_NotSync, kCMTimeIndefinite, kCMTimeInvalid, kCMVideoCodecType_H264,
+        kCMVideoCodecType_HEVC, CMFormatDescription, CMSampleBuffer, CMTime,
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
+        CMVideoFormatDescriptionGetHEVCParameterSetAtIndex,
+    };
+    pub use objc2_core_video::{
+        kCVPixelFormatType_32BGRA, CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddress,
+        CVPixelBufferGetBytesPerRow, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+        CVPixelBufferUnlockBaseAddress,
+    };
+    pub use objc2_video_toolbox::{
+        kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
+        kVTCompressionPropertyKey_DataRateLimits, kVTCompressionPropertyKey_ExpectedFrameRate,
+        kVTCompressionPropertyKey_MaxFrameDelayCount, kVTCompressionPropertyKey_MaxKeyFrameInterval,
+        kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+        kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime,
+        kVTEncodeFrameOptionKey_ForceKeyFrame, kVTProfileLevel_H264_Main_AutoLevel,
+        kVTProfileLevel_HEVC_Main_AutoLevel,
+        kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
+        kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+        kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder, VTCompressionSession,
+        VTEncodeInfoFlags, VTSessionSetProperty,
+    };
 }
 
-// SAFETY: AVBufferRef is atomically refcounted; the worker owns this value.
-unsafe impl Send for HwFrames {}
-
-impl HwFrames {
-    fn new(width: u32, height: u32) -> Result<Self, EncodeError> {
-        use ffmpeg::sys::*;
-        // SAFETY: plain FFmpeg allocation calls; every failure path releases
-        // what was created before it, and the result owns both references.
-        unsafe {
-            let mut device = std::ptr::null_mut();
-            let status = av_hwdevice_ctx_create(
-                &mut device,
-                AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                0,
-            );
-            if status < 0 {
-                return Err(EncodeError::Ffmpeg(ffmpeg::Error::from(status)));
-            }
-            let mut frames = av_hwframe_ctx_alloc(device);
-            if frames.is_null() {
-                av_buffer_unref(&mut device);
-                return Err(EncodeError::EncoderUnavailable);
-            }
-            let context = (*frames).data.cast::<AVHWFramesContext>();
-            (*context).format = AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX;
-            (*context).sw_format = AVPixelFormat::AV_PIX_FMT_NV12;
-            (*context).width = width as i32;
-            (*context).height = height as i32;
-            // AVVTFramesContext is a single `enum AVColorRange color_range`:
-            // 420f full range, matching what ScreenCaptureKit delivers.
-            *(*context).hwctx.cast::<i32>() = AVColorRange::AVCOL_RANGE_JPEG as i32;
-            let status = av_hwframe_ctx_init(frames);
-            if status < 0 {
-                av_buffer_unref(&mut frames);
-                av_buffer_unref(&mut device);
-                return Err(EncodeError::Ffmpeg(ffmpeg::Error::from(status)));
-            }
-            Ok(Self { device, frames })
-        }
-    }
-}
-
-impl Drop for HwFrames {
-    fn drop(&mut self) {
-        // SAFETY: both references are owned by this value.
-        unsafe {
-            ffmpeg::sys::av_buffer_unref(&mut self.frames);
-            ffmpeg::sys::av_buffer_unref(&mut self.device);
-        }
-    }
-}
-
-/// Free callback of the AVBuffer that owns a wrapped CVPixelBuffer.
-unsafe extern "C" fn release_pixel_buffer(_opaque: *mut std::ffi::c_void, data: *mut u8) {
-    if let Some(ptr) = std::ptr::NonNull::new(data.cast()) {
-        // SAFETY: `data` is the +1 reference handed to `av_buffer_create`.
-        drop(crate::capture_macos::PixelBuffer::from_raw(ptr));
-    }
-}
-
-struct EncoderWorker {
-    encoder: ffmpeg::encoder::Video,
-    config: EncoderConfig,
-    options: EncoderOptions,
-    info: EncoderInfo,
-    hw: Option<HwFrames>,
-    next_pts: i64,
-    force_key_frame: bool,
-    timing_by_pts: HashMap<i64, FrameTiming>,
-    parameter_sets: Vec<Vec<u8>>,
-}
-
+/// Per-picture timing carried through VideoToolbox as the source frame refcon.
 #[derive(Clone, Copy)]
 struct FrameTiming {
     captured_at: Instant,
@@ -863,9 +800,417 @@ struct FrameTiming {
     encode_started_at: Instant,
 }
 
+/// State the output callback writes into. VideoToolbox calls it on its own
+/// queue as soon as a picture is finished, so a packet never waits for the next
+/// submitted frame (FFmpeg's wrapper only returned output on the next submit).
+struct CallbackState {
+    codec: VtCodec,
+    finished: Mutex<VecDeque<Result<EncodedFrame, EncodeError>>>,
+    parameter_sets: Mutex<Vec<Vec<u8>>>,
+    wake: Mutex<Option<SyncSender<Command>>>,
+}
+
+impl CallbackState {
+    fn push(&self, frame: Result<EncodedFrame, EncodeError>) {
+        self.finished
+            .lock()
+            .expect("callback queue poisoned")
+            .push_back(frame);
+        if let Some(wake) = self.wake.lock().expect("callback wake poisoned").as_ref() {
+            let _ = wake.try_send(Command::Wake);
+        }
+    }
+
+    fn take(&self) -> Vec<Result<EncodedFrame, EncodeError>> {
+        self.finished
+            .lock()
+            .expect("callback queue poisoned")
+            .drain(..)
+            .collect()
+    }
+}
+
+unsafe extern "C-unwind" fn compression_output(
+    refcon: *mut std::ffi::c_void,
+    source: *mut std::ffi::c_void,
+    status: i32,
+    _flags: vt::VTEncodeInfoFlags,
+    sample: *mut vt::CMSampleBuffer,
+) {
+    // SAFETY: `refcon` is the CallbackState the session was created with; the
+    // session is invalidated before that Arc is released.
+    let state = unsafe { &*refcon.cast::<CallbackState>() };
+    // SAFETY: every submitted picture carries a Box<FrameTiming> leaked by
+    // `Session::encode`; VideoToolbox hands it back exactly once.
+    let timing =
+        (!source.is_null()).then(|| unsafe { *Box::from_raw(source.cast::<FrameTiming>()) });
+    if status != 0 {
+        state.push(Err(EncodeError::VideoToolbox(status)));
+        return;
+    }
+    let Some(sample) = std::ptr::NonNull::new(sample) else {
+        return;
+    };
+    // SAFETY: VideoToolbox passes a valid sample buffer for this call.
+    let sample = unsafe { sample.as_ref() };
+    let now = Instant::now();
+    let timing = timing.unwrap_or(FrameTiming {
+        captured_at: now,
+        callback_at: now,
+        encode_started_at: now,
+    });
+    let result = unsafe { sample_to_avcc(state, sample) }.map(|(data, is_key_frame)| {
+        EncodedFrame {
+            data,
+            is_key_frame,
+            capture_at: timing.captured_at,
+            callback_at: timing.callback_at,
+            encode_started_at: timing.encode_started_at,
+            encode_completed_at: now,
+        }
+    });
+    state.push(result);
+}
+
+/// Copies one compressed sample as AVCC and, on keyframes, prepends the
+/// session's parameter sets through the shared normalizer.
+unsafe fn sample_to_avcc(
+    state: &CallbackState,
+    sample: &vt::CMSampleBuffer,
+) -> Result<(Vec<u8>, bool), EncodeError> {
+    let block = unsafe { sample.data_buffer() }.ok_or(EncodeError::MalformedHevc)?;
+    let length = unsafe { block.data_length() };
+    let mut packet = vec![0_u8; length];
+    let destination =
+        std::ptr::NonNull::new(packet.as_mut_ptr().cast()).ok_or(EncodeError::MalformedHevc)?;
+    let status = unsafe { block.copy_data_bytes(0, length, destination) };
+    if status != 0 {
+        return Err(EncodeError::VideoToolbox(status));
+    }
+    let is_key_frame = unsafe { sample_is_sync(sample) };
+    if is_key_frame {
+        if let Some(format) = unsafe { sample.format_description() } {
+            let mut prefixed = Vec::with_capacity(packet.len() + 256);
+            for set in unsafe { parameter_sets(state.codec, &format) } {
+                append_length_prefixed(&mut prefixed, &set)?;
+            }
+            prefixed.extend_from_slice(&packet);
+            packet = prefixed;
+        }
+    }
+    let mut cache = state
+        .parameter_sets
+        .lock()
+        .expect("parameter set cache poisoned");
+    let data = normalize_packet(state.codec, &packet, is_key_frame, &mut cache)?;
+    Ok((data, is_key_frame))
+}
+
+unsafe fn sample_is_sync(sample: &vt::CMSampleBuffer) -> bool {
+    let Some(attachments) = (unsafe { sample.sample_attachments_array(false) }) else {
+        return true;
+    };
+    if attachments.count() == 0 {
+        return true;
+    }
+    let first = unsafe { attachments.value_at_index(0) };
+    if first.is_null() {
+        return true;
+    }
+    // SAFETY: sample attachments are an array of CFDictionary.
+    let dictionary = unsafe { &*first.cast::<vt::CFDictionary>() };
+    let key: &vt::CFString = unsafe { vt::kCMSampleAttachmentKey_NotSync };
+    let value = unsafe { dictionary.value((key as *const vt::CFString).cast()) };
+    if value.is_null() {
+        return true;
+    }
+    // SAFETY: NotSync holds a CFBoolean.
+    !unsafe { &*value.cast::<vt::CFBoolean>() }.as_bool()
+}
+
+unsafe fn parameter_sets(codec: VtCodec, format: &vt::CMFormatDescription) -> Vec<Vec<u8>> {
+    let get = match codec {
+        VtCodec::Hevc => vt::CMVideoFormatDescriptionGetHEVCParameterSetAtIndex,
+        VtCodec::H264 => vt::CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
+    };
+    let mut count = 0_usize;
+    let status = unsafe {
+        get(
+            format,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut count,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 {
+        return Vec::new();
+    }
+    (0..count)
+        .filter_map(|index| {
+            let mut pointer: *const u8 = std::ptr::null();
+            let mut size = 0_usize;
+            let status = unsafe {
+                get(
+                    format,
+                    index,
+                    &mut pointer,
+                    &mut size,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            (status == 0 && !pointer.is_null())
+                .then(|| unsafe { std::slice::from_raw_parts(pointer, size) }.to_vec())
+        })
+        .collect()
+}
+
+/// An owned compression session, invalidated before the callback state it
+/// points at can be released.
+struct Session {
+    session: vt::CFRetained<vt::VTCompressionSession>,
+    state: Arc<CallbackState>,
+}
+
+// SAFETY: VTCompressionSession is thread safe; the worker owns this value.
+unsafe impl Send for Session {}
+
+impl Session {
+    fn open(
+        config: EncoderConfig,
+        options: &EncoderOptions,
+        allow_software: bool,
+        wake: Option<SyncSender<Command>>,
+    ) -> Result<Self, EncodeError> {
+        let state = Arc::new(CallbackState {
+            codec: options.codec,
+            finished: Mutex::new(VecDeque::new()),
+            parameter_sets: Mutex::new(Vec::new()),
+            wake: Mutex::new(wake),
+        });
+        let yes: &vt::CFType = vt::CFBoolean::new(true).as_ref();
+        let (hardware_key, low_latency_key): (&vt::CFString, &vt::CFString) = unsafe {
+            (
+                if allow_software {
+                    vt::kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder
+                } else {
+                    vt::kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder
+                },
+                vt::kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+            )
+        };
+        let specification = vt::CFDictionary::<vt::CFString, vt::CFType>::from_slices(
+            &[hardware_key, low_latency_key],
+            &[yes, yes],
+        );
+        let codec_type = match options.codec {
+            VtCodec::Hevc => vt::kCMVideoCodecType_HEVC,
+            VtCodec::H264 => vt::kCMVideoCodecType_H264,
+        };
+        let mut raw: *mut vt::VTCompressionSession = std::ptr::null_mut();
+        // SAFETY: valid dictionary, callback and refcon; `raw` receives a +1
+        // session reference on success.
+        let status = unsafe {
+            vt::VTCompressionSession::create(
+                None,
+                config.width as i32,
+                config.height as i32,
+                codec_type,
+                Some(specification.as_opaque()),
+                None,
+                None,
+                Some(compression_output),
+                Arc::as_ptr(&state).cast_mut().cast(),
+                std::ptr::NonNull::from(&mut raw),
+            )
+        };
+        let session = std::ptr::NonNull::new(raw)
+            .filter(|_| status == 0)
+            .ok_or(EncodeError::VideoToolbox(status))?;
+        let session = Self {
+            // SAFETY: Create returned a +1 reference.
+            session: unsafe { vt::CFRetained::from_raw(session) },
+            state,
+        };
+        session.configure(config, options)?;
+        Ok(session)
+    }
+
+    fn set(&self, key: &vt::CFString, value: &vt::CFType) -> i32 {
+        let session: &vt::CFType = &self.session;
+        // SAFETY: a live session and CF values of the documented types.
+        unsafe { vt::VTSessionSetProperty(session, key, Some(value)) }
+    }
+
+    fn configure(&self, config: EncoderConfig, options: &EncoderOptions) -> Result<(), EncodeError> {
+        let yes: &vt::CFType = vt::CFBoolean::new(true).as_ref();
+        let no: &vt::CFType = vt::CFBoolean::new(false).as_ref();
+        let profile: &vt::CFString = unsafe {
+            match options.codec {
+                VtCodec::Hevc => vt::kVTProfileLevel_HEVC_Main_AutoLevel,
+                VtCodec::H264 => vt::kVTProfileLevel_H264_Main_AutoLevel,
+            }
+        };
+        let interval = vt::CFNumber::new_i32(config.key_frame_interval.max(1) as i32);
+        let rate = vt::CFNumber::new_i32(config.frames_per_second.max(1) as i32);
+        let zero = vt::CFNumber::new_i32(0);
+        let required: [(&vt::CFString, &vt::CFType); 5] = unsafe {
+            [
+                (vt::kVTCompressionPropertyKey_RealTime, yes),
+                (vt::kVTCompressionPropertyKey_AllowFrameReordering, no),
+                (vt::kVTCompressionPropertyKey_ProfileLevel, profile.as_ref()),
+                (vt::kVTCompressionPropertyKey_MaxKeyFrameInterval, &interval),
+                (vt::kVTCompressionPropertyKey_ExpectedFrameRate, &rate),
+            ]
+        };
+        for (key, value) in required {
+            let status = self.set(key, value);
+            if status != 0 {
+                return Err(EncodeError::VideoToolbox(status));
+            }
+        }
+        // Speed hints that older encoders do not know; never fatal.
+        unsafe {
+            self.set(vt::kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, yes);
+            self.set(vt::kVTCompressionPropertyKey_MaxFrameDelayCount, &zero);
+        }
+        self.set_bitrate(config.bitrate)
+    }
+
+    fn set_bitrate(&self, bitrate: u32) -> Result<(), EncodeError> {
+        let average = vt::CFNumber::new_i32(bitrate.min(i32::MAX as u32) as i32);
+        let bytes = vt::CFNumber::new_i64(i64::from(bitrate / 8));
+        let seconds = vt::CFNumber::new_f64(1.0);
+        let limits = vt::CFArray::<vt::CFNumber>::from_retained_objects(&[bytes, seconds]);
+        let status = unsafe {
+            self.set(
+                vt::kVTCompressionPropertyKey_AverageBitRate,
+                &average,
+            )
+        };
+        if status != 0 {
+            return Err(EncodeError::VideoToolbox(status));
+        }
+        // Some HEVC hardware encoders reject a peak limit; the average still applies.
+        unsafe {
+            self.set(vt::kVTCompressionPropertyKey_DataRateLimits, &limits);
+        }
+        Ok(())
+    }
+
+    fn encode(
+        &self,
+        image: &vt::CVPixelBuffer,
+        pts: i64,
+        fps: u32,
+        force_key_frame: bool,
+        timing: FrameTiming,
+    ) -> Result<(), EncodeError> {
+        let properties = force_key_frame.then(|| {
+            let key: &vt::CFString = unsafe { vt::kVTEncodeFrameOptionKey_ForceKeyFrame };
+            let yes: &vt::CFType = vt::CFBoolean::new(true).as_ref();
+            vt::CFDictionary::<vt::CFString, vt::CFType>::from_slices(&[key], &[yes])
+        });
+        let refcon = Box::into_raw(Box::new(timing));
+        // SAFETY: a live session and pixel buffer; the refcon Box is reclaimed
+        // by the callback, or here when the submit itself fails.
+        let status = unsafe {
+            self.session.encode_frame(
+                image,
+                vt::CMTime::new(pts, fps.max(1) as i32),
+                vt::kCMTimeInvalid,
+                properties.as_deref().map(|dictionary| dictionary.as_opaque()),
+                refcon.cast(),
+                std::ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            // SAFETY: VideoToolbox did not take the refcon.
+            drop(unsafe { Box::from_raw(refcon) });
+            return Err(EncodeError::VideoToolbox(status));
+        }
+        Ok(())
+    }
+
+    /// Blocks until every submitted picture was emitted through the callback.
+    fn complete(&self) {
+        // SAFETY: a live session.
+        unsafe {
+            self.session.complete_frames(vt::kCMTimeIndefinite);
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // SAFETY: invalidating stops further callbacks before `state` drops.
+        unsafe { self.session.invalidate() };
+    }
+}
+
+/// Copies a BGRA capture into a fresh CoreVideo buffer for VideoToolbox.
+fn bgra_pixel_buffer(
+    frame: &CaptureFrame,
+) -> Result<crate::capture_macos::PixelBuffer, EncodeError> {
+    let mut raw: *mut vt::CVPixelBuffer = std::ptr::null_mut();
+    // SAFETY: valid out-pointer; null attributes request defaults.
+    let status = unsafe {
+        vt::CVPixelBufferCreate(
+            None,
+            frame.width as usize,
+            frame.height as usize,
+            vt::kCVPixelFormatType_32BGRA,
+            None,
+            std::ptr::NonNull::from(&mut raw),
+        )
+    };
+    let raw = std::ptr::NonNull::new(raw)
+        .filter(|_| status == 0)
+        .ok_or(EncodeError::VideoToolbox(status))?;
+    // SAFETY: Create returned a +1 reference.
+    let buffer = unsafe { crate::capture_macos::PixelBuffer::from_raw(raw) };
+    let pixels = buffer.as_cv();
+    let row_bytes = frame.width as usize * 4;
+    // SAFETY: the buffer is locked while its rows are written, and every row
+    // copy stays inside both the source frame and the destination stride.
+    unsafe {
+        vt::CVPixelBufferLockBaseAddress(pixels, vt::CVPixelBufferLockFlags(0));
+        let base = vt::CVPixelBufferGetBaseAddress(pixels).cast::<u8>();
+        let stride = vt::CVPixelBufferGetBytesPerRow(pixels);
+        for row in 0..frame.height as usize {
+            std::ptr::copy_nonoverlapping(
+                frame.bgra.as_ptr().add(row * frame.bytes_per_row),
+                base.add(row * stride),
+                row_bytes,
+            );
+        }
+        vt::CVPixelBufferUnlockBaseAddress(pixels, vt::CVPixelBufferLockFlags(0));
+    }
+    Ok(buffer)
+}
+
+struct EncoderWorker {
+    session: Session,
+    config: EncoderConfig,
+    options: EncoderOptions,
+    info: EncoderInfo,
+    next_pts: i64,
+    force_key_frame: bool,
+}
+
 impl EncoderWorker {
     fn new(config: EncoderConfig, options: &EncoderOptions) -> Result<Self, EncodeError> {
-        match Self::open(config, options, false) {
+        Self::new_waking(config, options, None)
+    }
+
+    fn new_waking(
+        config: EncoderConfig,
+        options: &EncoderOptions,
+        wake: Option<SyncSender<Command>>,
+    ) -> Result<Self, EncodeError> {
+        match Self::open(config, options, false, wake.clone()) {
             Ok(worker) => Ok(worker),
             Err(error) if options.require_hardware => {
                 tracing::error!(?error, codec = ?options.codec, "hardware VideoToolbox encoder unavailable");
@@ -879,7 +1224,7 @@ impl EncoderWorker {
                     codec = ?options.codec,
                     "hardware VideoToolbox encoder unavailable; falling back to software"
                 );
-                Self::open(config, options, true)
+                Self::open(config, options, true, wake)
             }
         }
     }
@@ -888,77 +1233,24 @@ impl EncoderWorker {
         config: EncoderConfig,
         options: &EncoderOptions,
         allow_software: bool,
+        wake: Option<SyncSender<Command>>,
     ) -> Result<Self, EncodeError> {
-        let codec = ffmpeg::encoder::find_by_name(options.codec.encoder_name())
-            .ok_or(EncodeError::EncoderUnavailable)?;
-        let mut encoder = ffmpeg::codec::context::Context::new_with_codec(codec)
-            .encoder()
-            .video()?;
-        encoder.set_width(config.width);
-        encoder.set_height(config.height);
-        let hw = match options.input {
-            InputKind::Bgra => {
-                // h264_videotoolbox accepts no BGRA; it gets NV12 converted by
-                // `bgra_to_nv12_frame`. The zero-copy surface path avoids both.
-                encoder.set_format(match options.codec {
-                    VtCodec::Hevc => ffmpeg::format::Pixel::BGRA,
-                    VtCodec::H264 => ffmpeg::format::Pixel::NV12,
-                });
-                None
-            }
-            InputKind::Nv12Surface => {
-                encoder.set_format(ffmpeg::format::Pixel::VIDEOTOOLBOX);
-                let hw = HwFrames::new(config.width, config.height)?;
-                // SAFETY: the codec context takes its own reference; `hw` keeps
-                // the original until the worker drops.
-                unsafe {
-                    let context = encoder.as_mut_ptr();
-                    (*context).hw_frames_ctx = ffmpeg::sys::av_buffer_ref(hw.frames);
-                    if (*context).hw_frames_ctx.is_null() {
-                        return Err(EncodeError::EncoderUnavailable);
-                    }
-                }
-                encoder.set_colorspace(ffmpeg::color::Space::SMPTE170M);
-                Some(hw)
-            }
-        };
-        encoder.set_color_range(ffmpeg::color::Range::JPEG);
-        encoder.set_time_base((1, config.frames_per_second as i32));
-        encoder.set_frame_rate(Some((config.frames_per_second as i32, 1)));
-        encoder.set_gop(config.key_frame_interval);
-        encoder.set_max_b_frames(0);
-        encoder.set_bit_rate(config.bitrate as usize);
-        encoder.set_max_bit_rate(config.bitrate as usize);
-        encoder.set_tolerance(config.bitrate as usize);
-        encoder.set_flags(ffmpeg::codec::Flags::LOW_DELAY);
-
-        let mut dictionary = ffmpeg::Dictionary::new();
-        dictionary.set("realtime", "1");
-        // Without allow_sw FFmpeg requires a hardware encoder and the open
-        // fails when none exists, which is how hardware use is guaranteed.
-        if allow_software {
-            dictionary.set("allow_sw", "1");
-        }
-        dictionary.set("profile", options.codec.profile());
-        dictionary.set("max_ref_frames", "1");
-        dictionary.set("prio_speed", "1");
-        dictionary.set("constant_bit_rate", "0");
-        let encoder = encoder.open_as_with(codec, dictionary)?;
-
         Ok(Self {
-            encoder,
+            session: Session::open(config, options, allow_software, wake)?,
             config,
             options: options.clone(),
             info: EncoderInfo {
                 codec: options.codec,
                 hardware: !allow_software,
             },
-            hw,
             next_pts: 0,
             force_key_frame: true,
-            timing_by_pts: HashMap::new(),
-            parameter_sets: Vec::new(),
         })
+    }
+
+    /// Routes callback wake-ups to the worker's command channel.
+    fn set_wake(&self, wake: SyncSender<Command>) {
+        *self.session.state.wake.lock().expect("callback wake poisoned") = Some(wake);
     }
 
     fn encode(&mut self, input: FrameInput) -> Result<Vec<EncodedFrame>, EncodeError> {
@@ -977,231 +1269,86 @@ impl EncoderWorker {
         }
         let mut output = Vec::new();
         if width != self.config.width || height != self.config.height {
-            // Desktop resolution changed: rebuild the encoder instead of
-            // failing the worker. The fresh encoder forces a keyframe so the
+            // Desktop resolution changed: rebuild the session instead of
+            // failing the worker. The fresh session forces a keyframe so the
             // client receives parameter sets for the new size. Packets the old
-            // encoder still owes go out first, in order.
-            let fresh = EncoderWorker::new(
+            // session still owes go out first, in order.
+            let wake = self.session.state.wake.lock().expect("callback wake poisoned").clone();
+            let fresh = EncoderWorker::new_waking(
                 EncoderConfig {
                     width,
                     height,
                     ..self.config
                 },
                 &self.options,
+                wake,
             )?;
             output = self.swap_in(fresh)?;
         }
         let encode_started_at = Instant::now();
         let pts = self.next_pts;
         self.next_pts += 1;
-
-        let (captured_at, callback_at, av_frame) = match input {
-            FrameInput::Bgra(frame) if self.info.codec == VtCodec::H264 => {
-                let av_frame = self.bgra_to_nv12_frame(&frame)?;
-                (frame.captured_at, frame.captured_at, av_frame)
-            }
-            FrameInput::Bgra(frame) => {
-                let mut av_frame = ffmpeg::frame::Video::new(
-                    ffmpeg::format::Pixel::BGRA,
-                    self.config.width,
-                    self.config.height,
-                );
-                av_frame.set_color_range(ffmpeg::color::Range::JPEG);
-                let destination_stride = av_frame.stride(0);
-                for row in 0..self.config.height as usize {
-                    let source_start = row * frame.bytes_per_row;
-                    let destination_start = row * destination_stride;
-                    let row_bytes = self.config.width as usize * 4;
-                    av_frame.data_mut(0)[destination_start..destination_start + row_bytes]
-                        .copy_from_slice(&frame.bgra[source_start..source_start + row_bytes]);
-                }
-                (frame.captured_at, frame.captured_at, av_frame)
-            }
-            FrameInput::Surface(frame) => {
-                let av_frame = self.wrap_surface(frame.buffer)?;
-                (frame.captured_at, frame.callback_at, av_frame)
-            }
+        let (timing, buffer) = match input {
+            FrameInput::Bgra(frame) => (
+                FrameTiming {
+                    captured_at: frame.captured_at,
+                    callback_at: frame.captured_at,
+                    encode_started_at,
+                },
+                bgra_pixel_buffer(&frame)?,
+            ),
+            FrameInput::Surface(frame) => (
+                FrameTiming {
+                    captured_at: frame.captured_at,
+                    callback_at: frame.callback_at,
+                    encode_started_at,
+                },
+                frame.buffer,
+            ),
         };
-        let mut av_frame = av_frame;
-        av_frame.set_pts(Some(pts));
-        if self.force_key_frame {
-            av_frame.set_kind(ffmpeg::picture::Type::I);
-            self.force_key_frame = false;
-        }
-        self.timing_by_pts.insert(
-            pts,
-            FrameTiming {
-                captured_at,
-                callback_at,
-                encode_started_at,
-            },
-        );
-        match self.encoder.send_frame(&av_frame) {
-            Ok(()) => {}
-            Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {
-                output.extend(self.receive_available()?);
-                self.encoder.send_frame(&av_frame)?;
-                output.extend(self.receive_available()?);
-                return Ok(output);
-            }
-            Err(error) => return Err(EncodeError::Ffmpeg(error)),
+        let force = std::mem::take(&mut self.force_key_frame);
+        let fps = self.config.frames_per_second;
+        if let Err(error) = self.session.encode(buffer.as_cv(), pts, fps, force, timing) {
+            self.force_key_frame |= force;
+            return Err(error);
         }
         output.extend(self.receive_available()?);
         Ok(output)
     }
 
-    /// Compatibility conversion for H.264 from copied BGRA frames.
-    fn bgra_to_nv12_frame(
-        &self,
-        frame: &CaptureFrame,
-    ) -> Result<ffmpeg::frame::Video, EncodeError> {
-        let mut source = ffmpeg::frame::Video::new(
-            ffmpeg::format::Pixel::BGRA,
-            self.config.width,
-            self.config.height,
-        );
-        let stride = source.stride(0);
-        let row_bytes = self.config.width as usize * 4;
-        for row in 0..self.config.height as usize {
-            let from = row * frame.bytes_per_row;
-            source.data_mut(0)[row * stride..row * stride + row_bytes]
-                .copy_from_slice(&frame.bgra[from..from + row_bytes]);
-        }
-        let mut scaler = ffmpeg::software::scaling::Context::get(
-            ffmpeg::format::Pixel::BGRA,
-            self.config.width,
-            self.config.height,
-            ffmpeg::format::Pixel::NV12,
-            self.config.width,
-            self.config.height,
-            ffmpeg::software::scaling::Flags::BILINEAR,
-        )?;
-        let mut nv12 = ffmpeg::frame::Video::empty();
-        scaler.run(&source, &mut nv12)?;
-        nv12.set_color_range(ffmpeg::color::Range::JPEG);
-        Ok(nv12)
-    }
-
-    /// Wraps a retained CVPixelBuffer as an FFmpeg VideoToolbox frame. The
-    /// frame owns the +1 reference and releases it when FFmpeg drops it; no
-    /// pixel is read or copied.
-    fn wrap_surface(
-        &self,
-        buffer: crate::capture_macos::PixelBuffer,
-    ) -> Result<ffmpeg::frame::Video, EncodeError> {
-        use ffmpeg::sys::*;
-        let hw = self.hw.as_ref().ok_or(EncodeError::FrameKind)?;
-        let mut frame = ffmpeg::frame::Video::empty();
-        let raw = buffer.into_raw();
-        // SAFETY: `raw` is a +1 CVPixelBufferRef whose ownership moves into the
-        // AVBuffer; the free callback releases it exactly once, including on
-        // the failure paths below via the frame's own cleanup.
-        unsafe {
-            let owner = av_buffer_create(
-                raw.as_ptr().cast(),
-                1,
-                Some(release_pixel_buffer),
-                std::ptr::null_mut(),
-                0,
-            );
-            if owner.is_null() {
-                drop(crate::capture_macos::PixelBuffer::from_raw(raw));
-                return Err(EncodeError::EncoderUnavailable);
-            }
-            let target = frame.as_mut_ptr();
-            (*target).format = AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX as i32;
-            (*target).width = self.config.width as i32;
-            (*target).height = self.config.height as i32;
-            (*target).data[3] = raw.as_ptr().cast();
-            (*target).buf[0] = owner;
-            (*target).hw_frames_ctx = av_buffer_ref(hw.frames);
-            (*target).color_range = AVColorRange::AVCOL_RANGE_JPEG;
-            (*target).colorspace = AVColorSpace::AVCOL_SPC_SMPTE170M;
-            if (*target).hw_frames_ctx.is_null() {
-                return Err(EncodeError::EncoderUnavailable);
-            }
-        }
-        Ok(frame)
-    }
-
-    /// Replaces this encoder with `fresh` after draining everything the old one
+    /// Replaces this session with `fresh` after draining everything the old one
     /// still holds, so compressed order is preserved across the switch.
     fn swap_in(&mut self, mut fresh: EncoderWorker) -> Result<Vec<EncodedFrame>, EncodeError> {
-        self.encoder.send_eof()?;
+        self.session.complete();
         let drained = self.receive_available()?;
-        // The fresh encoder opens with a forced IDR and the same pts clock.
+        // The fresh session opens with a forced IDR and the same pts clock.
         fresh.next_pts = self.next_pts;
         std::mem::swap(self, &mut fresh);
         Ok(drained)
     }
 
-    /// Applies a bitrate. FFmpeg's VideoToolbox wrapper reads the rate only when
-    /// the session is created, so a live encoder cannot be retargeted; instead
-    /// the encoder is rebuilt at the new rate behind an IDR. On success the
-    /// applied rate is persisted in `config`, so later size-triggered rebuilds
-    /// keep it. On failure the running encoder and its config are untouched.
+    /// Retargets rate control on the live session; VideoToolbox applies it
+    /// without a rebuild or an IDR. On success the applied rate is persisted in
+    /// `config`, so later size-triggered rebuilds keep it.
     fn apply_bitrate(&mut self, requested: u32) -> Result<(u32, Vec<EncodedFrame>), EncodeError> {
         let applied = clamp_bitrate(requested);
         if applied == self.config.bitrate {
             return Ok((applied, Vec::new()));
         }
-        let fresh = EncoderWorker::new(
-            EncoderConfig {
-                bitrate: applied,
-                ..self.config
-            },
-            &self.options,
-        )
-        .map_err(|error| EncodeError::BitrateNotApplied(error.to_string()))?;
-        let drained = self.swap_in(fresh)?;
-        Ok((applied, drained))
+        self.session
+            .set_bitrate(applied)
+            .map_err(|error| EncodeError::BitrateNotApplied(error.to_string()))?;
+        self.config.bitrate = applied;
+        Ok((applied, Vec::new()))
     }
 
+    /// Packets VideoToolbox finished since the last call, in emit order.
     fn receive_available(&mut self) -> Result<Vec<EncodedFrame>, EncodeError> {
-        let mut output = Vec::new();
-        loop {
-            match self.receive_one() {
-                Ok(frame) => output.push(frame),
-                Err(EncodeError::Ffmpeg(ffmpeg::Error::Other { errno }))
-                    if errno == ffmpeg::error::EAGAIN =>
-                {
-                    break
-                }
-                Err(EncodeError::Ffmpeg(ffmpeg::Error::Eof)) => break,
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(output)
-    }
-
-    fn receive_one(&mut self) -> Result<EncodedFrame, EncodeError> {
-        let mut packet = ffmpeg::Packet::empty();
-        self.encoder.receive_packet(&mut packet)?;
-        let packet_pts = packet.pts().unwrap_or(self.next_pts - 1);
-        let now = Instant::now();
-        let timing = self
-            .timing_by_pts
-            .remove(&packet_pts)
-            .unwrap_or(FrameTiming {
-                captured_at: now,
-                callback_at: now,
-                encode_started_at: now,
-            });
-        let is_key_frame = packet.is_key();
-        let raw = packet.data().ok_or(EncodeError::MalformedHevc)?;
-        let data = normalize_packet(self.info.codec, raw, is_key_frame, &mut self.parameter_sets)?;
-        Ok(EncodedFrame {
-            data,
-            is_key_frame,
-            capture_at: timing.captured_at,
-            callback_at: timing.callback_at,
-            encode_started_at: timing.encode_started_at,
-            encode_completed_at: Instant::now(),
-        })
+        self.session.state.take().into_iter().collect()
     }
 
     fn flush(&mut self, output: &OutputSender) -> Result<(), EncodeError> {
-        self.encoder.send_eof()?;
+        self.session.complete();
         for frame in self.receive_available()? {
             if output.send(Ok(frame)).is_err() {
                 break;
@@ -1211,9 +1358,8 @@ impl EncoderWorker {
     }
 }
 
-/// FFmpeg's VideoToolbox encoder may expose Annex-B or 4-byte length-prefixed
-/// output depending on its build. The v3 wire always carries AVCC-style NALUs,
-/// for HEVC (VPS/SPS/PPS) and H.264 (SPS/PPS) alike.
+/// Normalizes encoder output (AVCC or Annex-B) to the v3 wire: AVCC NALUs, with
+/// the cached VPS/SPS/PPS (HEVC) or SPS/PPS (H.264) prepended to keyframes.
 fn normalize_packet(
     codec: VtCodec,
     packet: &[u8],
@@ -1639,8 +1785,6 @@ mod tests {
 
     #[test]
     fn codec_selects_the_matching_videotoolbox_encoder() {
-        assert_eq!(VtCodec::Hevc.encoder_name(), "hevc_videotoolbox");
-        assert_eq!(VtCodec::H264.encoder_name(), "h264_videotoolbox");
         assert_eq!(VtCodec::default(), VtCodec::Hevc);
     }
 
@@ -1788,6 +1932,32 @@ mod tests {
     }
 
     #[test]
+    fn one_surface_produces_a_packet_without_a_second_frame() {
+        // Given a hardware-or-software surface encoder that has emitted its first packet.
+        let options = EncoderOptions {
+            input: InputKind::Nv12Surface,
+            require_hardware: false,
+            ..EncoderOptions::default()
+        };
+        let (encoder, receiver) =
+            VideoToolboxEncoder::start_with(EncoderConfig::compatibility(640, 360, 60), options)
+                .expect("surface encoder opens");
+        encode_one(&encoder, &receiver, || FrameInput::Surface(nv12_surface(640, 360)));
+        while receiver.try_recv().is_ok() {}
+        // When exactly one more picture is submitted and nothing follows it,
+        let submitted = Instant::now();
+        encoder.submit_surface(nv12_surface(640, 360)).unwrap();
+        // then its packet arrives on its own, well inside one 60 fps interval budget.
+        let packet = receiver
+            .recv_timeout(Duration::from_millis(200))
+            .expect("packet held back until the next frame")
+            .expect("encode error");
+        assert!(!packet.data.is_empty());
+        assert!(submitted.elapsed() < Duration::from_millis(200));
+        encoder.stop();
+    }
+
+    #[test]
     fn h264_videotoolbox_produces_avcc_with_sps_pps_on_keyframes() {
         let options = EncoderOptions {
             codec: VtCodec::H264,
@@ -1857,16 +2027,10 @@ mod tests {
             .unwrap();
         assert_eq!(applied, 500_000);
         assert_eq!(encoder.applied_bitrate(), 500_000);
-        // The rebuild restarts on an IDR; packets the old encoder still owed
-        // are delivered first, in order.
-        let mut after = encode_one(&encoder, &receiver, bgra(320, 240));
-        for _ in 0..8 {
-            if after.is_key_frame {
-                break;
-            }
-            after = encode_one(&encoder, &receiver, bgra(320, 240));
-        }
-        assert!(after.is_key_frame);
+        // The live session is retargeted in place: encoding continues without
+        // a rebuild.
+        let after = encode_one(&encoder, &receiver, bgra(320, 240));
+        assert!(!after.data.is_empty());
         // A size change rebuilds again but keeps the applied rate.
         let mut resized = encode_one(&encoder, &receiver, bgra(160, 120));
         for _ in 0..8 {

@@ -26,7 +26,10 @@ import {
 } from "../lib/nativeTerminalInputQueue";
 import { registerBuiltInBrowserLinkOpener } from "../lib/linkRouting";
 import { saveBrowserSettings } from "../lib/browserSettings";
-import { NativeTerminalVisibilityProvider } from "../lib/nativeTerminalVisibility";
+import {
+  NativeTerminalVisibilityProvider,
+  resetNativeTerminalVisibilityForTests,
+} from "../lib/nativeTerminalVisibility";
 import { setSessionMouseTracking, type TerminalFileLinkActionDetail } from "../lib/terminalLinkTarget";
 
 const tauriCoreMocks = vi.hoisted(() => ({
@@ -1598,6 +1601,7 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
     toastMocks.loading.mockClear();
     toastMocks.success.mockClear();
     toastMocks.dismiss.mockClear();
+    resetNativeTerminalVisibilityForTests();
     vi.stubGlobal("ResizeObserver", MockResizeObserver);
   });
 
@@ -1606,6 +1610,7 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
     cleanup();
     resetNativeTerminalPaneForTest();
     resetNativeTerminalLifecycleForTest();
+    resetNativeTerminalVisibilityForTests();
     vi.unstubAllGlobals();
   });
 
@@ -6082,6 +6087,141 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
       "cmd_native_terminal_send_input",
       expect.anything(),
     );
+  });
+
+  it("yields document keystrokes and paste to a surface that owns input", async () => {
+    const session = createSession("term-session-rd-owner", "daemon-rd-owner");
+    const { getByTestId } = await renderNative(
+      <NativeTerminalPane sessionId="term-session-rd-owner" session={session} />,
+    );
+    const sink = getByTestId("native-terminal-focus-sink");
+    act(() => {
+      sink.focus();
+      sink.blur();
+    });
+    expect(document.activeElement).toBe(document.body);
+    // The Remote Desktop canvas marks itself here while it is on screen: the key the user
+    // typed belongs to the remote host and must never also reach this pane's local PTY.
+    const inputOwner = document.createElement("div");
+    inputOwner.dataset.nativeTerminalInputOwner = "true";
+    onTestFinished(() => inputOwner.remove());
+    await act(async () => {
+      document.body.appendChild(inputOwner);
+    });
+    expect(nativeTerminalEventMocks.pasteListeners).toHaveLength(0);
+    expect(nativeTerminalEventMocks.copyOrInterruptListeners).toHaveLength(0);
+    tauriCoreMocks.invoke.mockClear();
+
+    const keyDown = new KeyboardEvent("keydown", {
+      key: "x",
+      code: "KeyX",
+      bubbles: true,
+      cancelable: true,
+    });
+    const pasteEvent = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(pasteEvent, "clipboardData", {
+      value: { getData: () => "remote paste" },
+    });
+    act(() => {
+      document.body.dispatchEvent(keyDown);
+      document.body.dispatchEvent(pasteEvent);
+    });
+
+    expect(keyDown.defaultPrevented).toBe(false);
+    expect(pasteEvent.defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(document.body);
+    expect(tauriCoreMocks.invoke).not.toHaveBeenCalledWith(
+      "cmd_native_terminal_send_input",
+      expect.anything(),
+    );
+    expect(tauriCoreMocks.invoke).not.toHaveBeenCalledWith(
+      "cmd_native_terminal_paste",
+      expect.anything(),
+    );
+  });
+
+  it("resumes document keystroke routing once the owning surface releases input", async () => {
+    const session = createSession("term-session-rd-release", "daemon-rd-release");
+    await renderNative(
+      <NativeTerminalPane sessionId="term-session-rd-release" session={session} />,
+    );
+    const inputOwner = document.createElement("div");
+    inputOwner.dataset.nativeTerminalInputOwner = "true";
+    onTestFinished(() => inputOwner.remove());
+    await act(async () => {
+      document.body.appendChild(inputOwner);
+    });
+    tauriCoreMocks.invoke.mockClear();
+
+    act(() => {
+      document.body.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "x", code: "KeyX", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(tauriCoreMocks.invoke).not.toHaveBeenCalledWith(
+      "cmd_native_terminal_send_input",
+      expect.anything(),
+    );
+
+    await act(async () => {
+      inputOwner.remove();
+    });
+    await waitFor(() => expect(nativeTerminalEventMocks.pasteListeners).toHaveLength(1));
+
+    act(() => {
+      document.body.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "y", code: "KeyY", bubbles: true, cancelable: true }),
+      );
+    });
+    await waitFor(() => {
+      const sends = tauriCoreMocks.invoke.mock.calls.filter(
+        ([command]) => command === "cmd_native_terminal_send_input",
+      );
+      expect(sends).toHaveLength(1);
+      expect(sends[0]?.[1]).toMatchObject({
+        sessionId: "daemon-rd-release",
+        input: { text: "y" },
+      });
+    });
+  });
+
+  it("keeps focus on the surface that owns input instead of reclaiming it", async () => {
+    const session = createSession("term-session-rd-hold", "daemon-rd-hold");
+    const { getByTestId } = await renderNative(
+      <NativeTerminalPane sessionId="term-session-rd-hold" session={session} active />,
+    );
+    const sink = getByTestId("native-terminal-focus-sink");
+    expect(document.activeElement).toBe(sink);
+
+    // The Remote Desktop canvas marks itself while it owns the keys.
+    const inputOwner = document.createElement("div");
+    inputOwner.dataset.nativeTerminalInputOwner = "true";
+    onTestFinished(() => inputOwner.remove());
+    await act(async () => { document.body.appendChild(inputOwner); });
+    inputOwner.tabIndex = -1;
+    act(() => { inputOwner.focus(); });
+    expect(document.activeElement).toBe(inputOwner);
+
+    // A window focus bounce is the classic focus thief: it must leave the owner alone.
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+      window.dispatchEvent(new Event("ferryx:window-focused"));
+    });
+    await waitFor(() => expect(document.activeElement).toBe(inputOwner));
+
+    // Typing into the surface must not reach this pane's PTY through the sink handlers.
+    tauriCoreMocks.invoke.mockClear();
+    act(() => {
+      sink.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "leak" }));
+    });
+    expect(tauriCoreMocks.invoke).not.toHaveBeenCalledWith(
+      "cmd_native_terminal_send_input",
+      expect.anything(),
+    );
+
+    // Releasing ownership lets the pane reclaim its own focus.
+    await act(async () => { inputOwner.remove(); });
+    await waitFor(() => expect(document.activeElement).toBe(sink));
   });
 });
 

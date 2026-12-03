@@ -435,6 +435,33 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   const isMac = isMacShortcutPlatform();
   /** False while the tab is hidden, a drop covers the pane, or a modal owns input. */
   const paneInteractive = visible && !occluded && visibilityState.interactive && !openMenu;
+  // Claiming document keystrokes is about which surface the user is typing into, not about
+  // whether this pane is painted. A visible desktop whose canvas lost focus must leave the
+  // keys to the terminal that actually has them, or Cmd+V and plain typing go to the host.
+  const [domFocusInsidePane, setDomFocusInsidePane] = useState(true);
+  useEffect(() => {
+    const onFocusChange = (event: FocusEvent) => {
+      const root = rootRef.current;
+      const next = event.type === "focusin"
+        ? (event.target instanceof Node ? event.target : null)
+        : (event.relatedTarget instanceof Node ? event.relatedTarget : null);
+      // Losing focus to nothing (body, an alt-tab) keeps the pane's claim: those keys come back
+      // here. Only a real focus target outside this pane takes the keys away.
+      setDomFocusInsidePane(next === null ? true : root?.contains(next) === true);
+    };
+    document.addEventListener("focusin", onFocusChange, true);
+    document.addEventListener("focusout", onFocusChange, true);
+    return () => {
+      document.removeEventListener("focusin", onFocusChange, true);
+      document.removeEventListener("focusout", onFocusChange, true);
+    };
+  }, []);
+  /**
+   * Menus and toolbars live inside the pane, so an open menu never releases the keys; a modal
+   * does, and its own focus lands outside this subtree anyway.
+   */
+  const inputOwner =
+    visible && !occluded && status === "connected" && visibilityState.interactive && domFocusInsidePane;
   /**
    * macOS keeps the native view beneath the transparent WKWebView, so a modal paints over it and
    * the surface may stay up. Elsewhere the child window sits above the WebView and must hide.
@@ -1607,6 +1634,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       data-rd-presented={nativePresented ? "true" : "false"}
       data-rd-interactive={paneInteractive ? "true" : "false"}
       data-rd-surface-visible={surfaceVisible ? "true" : "false"}
+      data-native-terminal-input-owner={inputOwner ? "true" : "false"}
       data-rd-pointer-locked={pointerLocked ? "true" : "false"}
       data-rd-cursor={remoteCursor}
       onDragEnter={handlePaneDragEnter}

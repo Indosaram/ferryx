@@ -1175,6 +1175,24 @@ fn parse_instant(text: &str) -> Option<DateTime<Utc>> {
         .map(|value| value.with_timezone(&Utc))
 }
 
+fn warn_unparseable_next_run_at_once(job_id: &str, next_run_at: &str) {
+    static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, String)>>> =
+        std::sync::OnceLock::new();
+    let set = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    if let Ok(mut guard) = set.lock() {
+        if guard.len() >= 1024 {
+            guard.clear();
+        }
+        if guard.insert((job_id.to_owned(), next_run_at.to_owned())) {
+            tracing::warn!(
+                job_id = %job_id,
+                next_run_at = %next_run_at,
+                "scheduled job has unparseable next_run_at and will not fire"
+            );
+        }
+    }
+}
+
 /// Fails every `running` row whose lease expired and whose owner is gone (dead pid, or past
 /// `STALE_LEASE`), plus every expired row this process owns but is no longer driving. A daemon
 /// that died or handed over mid-batch left those rows behind with the job's `next_run_at`
@@ -1338,17 +1356,27 @@ pub async fn claim_due(
     recover_stale_runs(pool, now, process_alive).await?;
     let now_text = now.to_rfc3339();
     let lease = (now + LEASE).to_rfc3339();
-    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT id, next_run_at FROM scheduled_jobs WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ? ORDER BY next_run_at",
+    // Compare parsed UTC instants rather than raw RFC3339 strings so jobs stored with non-UTC
+    // offsets (e.g. `+09:00`) or `Z` suffixes agree with `next_wait` and never cause a 0ms spin.
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, next_run_at FROM scheduled_jobs WHERE enabled = 1 AND next_run_at IS NOT NULL",
     )
-    .bind(&now_text)
     .fetch_all(pool)
     .await?;
+    let mut due_rows: Vec<(DateTime<Utc>, String, String)> = rows
+        .into_iter()
+        .filter_map(|(id, observed)| match parse_instant(&observed) {
+            Some(at) => (at <= now).then_some((at, id, observed)),
+            None => {
+                warn_unparseable_next_run_at_once(&id, &observed);
+                None
+            }
+        })
+        .collect();
+    due_rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let mut claimed = Vec::new();
-    for (id, occurrence) in rows {
-        let Some(observed) = occurrence.clone() else {
-            continue;
-        };
+    for (_, id, observed) in due_rows {
+        let occurrence = Some(observed.clone());
         let mut tx = pool.begin_write().await?;
         let won = sqlx::query(
             "UPDATE scheduled_jobs SET next_run_at = NULL, updated_at = ? WHERE id = ? AND enabled = 1 AND next_run_at = ?",
@@ -1637,10 +1665,10 @@ pub fn poke_scheduler() {
 }
 
 pub async fn next_wait(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Duration> {
-    let next: Option<String> = sqlx::query_scalar(
-        "SELECT MIN(next_run_at) FROM scheduled_jobs WHERE enabled = 1 AND next_run_at IS NOT NULL",
+    let scheduled_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, next_run_at FROM scheduled_jobs WHERE enabled = 1 AND next_run_at IS NOT NULL",
     )
-    .fetch_one(pool)
+    .fetch_all(pool)
     .await?;
     // A running row becomes reclaimable when its lease expires (dead owner, or an expired
     // lease of our own that we are no longer driving) and, at the latest, `STALE_LEASE` after
@@ -1648,33 +1676,40 @@ pub async fn next_wait(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Duration
     // whose only jobs are stuck behind orphan runs is repaired in minutes.
     // An expired lease this process already abandoned is reclaimable this instant: sleeping
     // on it would re-create the two-hour delay the settle path exists to remove.
-    let abandoned = sqlx::query_scalar::<_, String>(
-        "SELECT id FROM cron_runs WHERE status = 'running' AND lease_until IS NOT NULL AND lease_until <= ? AND owner_pid = ?",
+    let running_leases: Vec<(String, Option<i64>, String)> = sqlx::query_as(
+        "SELECT id, owner_pid, lease_until FROM cron_runs WHERE status = 'running' AND lease_until IS NOT NULL",
     )
-    .bind(now.to_rfc3339())
-    .bind(i64::from(std::process::id()))
     .fetch_all(pool)
     .await?;
-    if abandoned.iter().any(|run_id| !in_flight(run_id)) {
-        return Ok(Duration::ZERO);
+    let self_pid = std::process::id();
+    let mut recovery: Option<DateTime<Utc>> = None;
+    for (run_id, owner_pid, lease_until) in &running_leases {
+        let Some(lease) = parse_instant(lease_until) else {
+            continue;
+        };
+        let owner = owner_pid.and_then(|pid| u32::try_from(pid).ok());
+        if owner == Some(self_pid) && !in_flight(run_id) && lease <= now {
+            return Ok(Duration::ZERO);
+        }
+        let candidate = if lease > now {
+            lease
+        } else {
+            lease + STALE_LEASE
+        };
+        recovery = Some(recovery.map_or(candidate, |cur| cur.min(candidate)));
     }
-    let leases: Vec<String> = sqlx::query_scalar(
-        "SELECT lease_until FROM cron_runs WHERE status = 'running' AND lease_until IS NOT NULL",
-    )
-    .fetch_all(pool)
-    .await?;
-    let recovery = leases
+    // Ignore unparseable `next_run_at` values (after warning once) rather than clamping them to
+    // `now`, which would spin the scheduler loop at Duration::ZERO because `claim_due` skips them.
+    let scheduled = scheduled_rows
         .iter()
-        .filter_map(|lease| parse_instant(lease))
-        .map(|lease| {
-            if lease > now {
-                lease
-            } else {
-                lease + STALE_LEASE
+        .filter_map(|(id, text)| match parse_instant(text) {
+            Some(at) => Some(at),
+            None => {
+                warn_unparseable_next_run_at_once(id, text);
+                None
             }
         })
         .min();
-    let scheduled = next.map(|next| parse_instant(&next).unwrap_or(now));
     let Some(when) = [scheduled, recovery].into_iter().flatten().min() else {
         return Ok(Duration::from_secs(24 * 60 * 60));
     };
@@ -1700,12 +1735,26 @@ fn expected_output_miss(payload: &Value, output: &str) -> Option<String> {
     (!regex.is_match(output)).then(|| format!("output did not match expected regex: {pattern}"))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveOutcome {
+    /// Number of due job occurrences claimed and executed in this pass, including silent runs
+    /// (`HEARTBEAT_OK` or `wakeAgent: false`) that produce no outbound delivery.
+    pub claimed: usize,
+    pub deliveries: Vec<DueDelivery>,
+}
+
 /// Claims every due job, runs its command, and returns the texts that should be posted.
 /// Silence and `wakeAgent: false` stay in the run row and are not delivered.
 pub async fn drive_due_now(pool: &SqlitePool) -> Result<Vec<DueDelivery>> {
+    Ok(drive_due_now_outcome(pool).await?.deliveries)
+}
+
+/// Like [`drive_due_now`], also reporting how many jobs were claimed so callers can distinguish
+/// a silent job execution from an unproductive empty pass.
+pub async fn drive_due_now_outcome(pool: &SqlitePool) -> Result<DriveOutcome> {
     let model = cron_model();
     let skills = skills_root_from_env();
-    drive_due_with(pool, Utc::now(), &model, skills.as_deref()).await
+    drive_due_outcome_with(pool, Utc::now(), &model, skills.as_deref()).await
 }
 
 fn cron_model() -> crate::meta::backend::RpcModel {
@@ -1743,9 +1792,24 @@ pub async fn drive_due_with(
     model: &dyn crate::lanes::kibitzer::ModelTurn,
     skills_root: Option<&std::path::Path>,
 ) -> Result<Vec<DueDelivery>> {
+    Ok(drive_due_outcome_with(pool, now, model, skills_root)
+        .await?
+        .deliveries)
+}
+
+pub async fn drive_due_outcome_with(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+    model: &dyn crate::lanes::kibitzer::ModelTurn,
+    skills_root: Option<&std::path::Path>,
+) -> Result<DriveOutcome> {
     let claimed = claim_due(pool, now, std::process::id()).await?;
+    let claimed_count = claimed.len();
     if claimed.is_empty() {
-        return Ok(Vec::new());
+        return Ok(DriveOutcome {
+            claimed: 0,
+            deliveries: Vec::new(),
+        });
     }
     // The batch runs its jobs one after another; meanwhile every still-running run of the
     // batch has its lease pushed forward, so a long batch never looks stale while alive.
@@ -1760,7 +1824,12 @@ pub async fn drive_due_with(
     renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            result = &mut batch => return result,
+            result = &mut batch => {
+                return Ok(DriveOutcome {
+                    claimed: claimed_count,
+                    deliveries: result?,
+                });
+            }
             _ = renew.tick() => {
                 if let Err(error) = renew_leases(pool, &run_ids, Utc::now()).await {
                     tracing::warn!(%error, "cron lease renewal failed");
@@ -4153,5 +4222,58 @@ mod tests {
                 (cron_owner_item_id("job"), "open".to_owned()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn claim_due_matches_next_wait_for_non_utc_offsets_and_ignores_unparseable_timestamps() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = at("2026-12-01T02:00:00Z");
+
+        // 2026-12-01T10:00:00+09:00 is 01:00:00Z (due 1h ago), even though its raw string
+        // sorts lexicographically after 2026-12-01T02:00:00+00:00.
+        insert_job(&pool, "kst-due", 1, Some(now - TimeDelta::hours(1))).await;
+        sqlx::query("UPDATE scheduled_jobs SET next_run_at = ? WHERE id = ?")
+            .bind("2026-12-01T10:00:00+09:00")
+            .bind("kst-due")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(next_wait(&pool, now).await.unwrap(), Duration::ZERO);
+        let claimed = claim_due(&pool, now, std::process::id()).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, "kst-due");
+
+        // An unparseable next_run_at must not pin next_wait at Duration::ZERO forever.
+        insert_job(&pool, "corrupt", 1, Some(now + TimeDelta::hours(1))).await;
+        sqlx::query("UPDATE scheduled_jobs SET next_run_at = ? WHERE id = ?")
+            .bind("not-a-timestamp")
+            .bind("corrupt")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let wait = next_wait(&pool, now).await.unwrap();
+        assert!(
+            wait > Duration::ZERO,
+            "unparseable next_run_at must not spin the cron loop: {wait:?}"
+        );
+
+        // A silent job (`HEARTBEAT_OK`) produces zero deliveries yet still counts as claimed work.
+        insert_job(&pool, "silent-due", 1, Some(now - TimeDelta::minutes(1))).await;
+        sqlx::query("UPDATE scheduled_jobs SET payload_json = ? WHERE id = ?")
+            .bind(r#"{"prompt":"check"}"#)
+            .bind("silent-due")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let outcome = drive_due_outcome_with(
+            &pool,
+            now,
+            &crate::cron_exec::StaticModel("HEARTBEAT_OK".to_owned()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.claimed, 1);
+        assert!(outcome.deliveries.is_empty());
     }
 }

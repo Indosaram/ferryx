@@ -27,9 +27,14 @@ impl LegacyPeer {
             .machine_http("GET", &["api", "v1", "sessions"], token, &[], 1024 * 1024)
             .await?;
         if status != 200 {
+            // Callers match the bare code; the answer that caused it goes to the log.
+            tracing::warn!(status, "peer machine sessions request was not answered with 200");
             return Err("HOST_UNAVAILABLE".into());
         }
-        serde_json::from_slice(&bytes).map_err(|_| "HOST_UNAVAILABLE".into())
+        serde_json::from_slice(&bytes).map_err(|error| {
+            tracing::warn!(%error, "peer machine sessions answer did not decode");
+            "HOST_UNAVAILABLE".into()
+        })
     }
 
     async fn machine_http(

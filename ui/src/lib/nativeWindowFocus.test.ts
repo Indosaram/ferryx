@@ -57,6 +57,32 @@ describe("nativeWindowFocus", () => {
     }
   });
 
+  it("publishes focus return only on gain so acknowledgment cannot run on blur", async () => {
+    let callback!: (event: { payload: boolean }) => void;
+    const subscribed = deferred<void>();
+    onFocusChangedMock.mockImplementation((cb: typeof callback) => {
+      callback = cb;
+      subscribed.resolve();
+      return Promise.resolve(() => {});
+    });
+    const focusReturn = vi.fn();
+    window.addEventListener("ferryx:window-focused", focusReturn);
+    const { startNativeWindowFocusTracking, stopNativeWindowFocusTracking } = await import("./nativeWindowFocus");
+    try {
+      startNativeWindowFocusTracking();
+      await subscribed.promise;
+      callback({ payload: false });
+      expect(focusReturn).not.toHaveBeenCalled();
+      callback({ payload: true });
+      expect(focusReturn).toHaveBeenCalledTimes(1);
+      callback({ payload: false });
+      expect(focusReturn).toHaveBeenCalledTimes(1);
+    } finally {
+      stopNativeWindowFocusTracking();
+      window.removeEventListener("ferryx:window-focused", focusReturn);
+    }
+  });
+
   it("reports native focus to the daemon when a focus event arrives", async () => {
     let focusCallback: ((event: { payload: boolean }) => void) | undefined;
     const subscribed = deferred<void>();

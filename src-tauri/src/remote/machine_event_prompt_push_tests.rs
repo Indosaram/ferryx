@@ -24,6 +24,9 @@ fn draft(session: &str, prompt: &str) -> ObservationDraft {
         kind: Some("question".into()),
         screen_revision: Some(format!("rev-{prompt}")),
         workspace_id: None,
+        outcome: None,
+        lease_expires_at_ms: None,
+        interrupted: false,
     }
 }
 

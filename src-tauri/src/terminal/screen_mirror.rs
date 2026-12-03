@@ -40,6 +40,7 @@ pub const GAP_SEAM_TEXT: &str = "[Ferryx: output stream gap - some terminal outp
 
 pub struct ScreenMirror {
     terminal: NativeTerminal,
+    title: MirrorTitle,
     /// Idle scrollback compression; output and resizes restart its delay.
     compression: CompressionScheduler,
     /// Signalled on activity and on drop, so a compression driver can wait without a timer
@@ -53,6 +54,72 @@ pub struct ScreenMirror {
     /// The revision of the newest program status update, 0 before any. Every record applied
     /// so far carries this revision or an older one.
     program_status_revision: u64,
+}
+
+/// Observe complete title commands independently of libghostty's title property: it can
+/// publish an ST-terminated title on ESC, before the final backslash, and ignore empty titles.
+#[derive(Default)]
+struct MirrorTitle {
+    value: String,
+    pending: Vec<u8>,
+    state: TitleScan,
+}
+
+#[derive(Default)]
+enum TitleScan {
+    #[default]
+    Ground,
+    Escape,
+    OscCommand,
+    OscSeparator,
+    Title,
+    TitleEscape,
+    String,
+    StringEscape,
+}
+
+impl MirrorTitle {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.state = match (&self.state, byte) {
+                // CAN and SUB cancel an unfinished control string without publishing it.
+                (_, 0x18 | 0x1a) => TitleScan::Ground,
+                (TitleScan::Ground, 0x1b) => TitleScan::Escape,
+                (TitleScan::Escape, b']') => TitleScan::OscCommand,
+                (TitleScan::Escape, b'P' | b'X' | b'^' | b'_') => TitleScan::String,
+                (TitleScan::Escape, 0x1b) => TitleScan::Escape,
+                (TitleScan::Escape, _) => TitleScan::Ground,
+                (TitleScan::OscCommand, b'0' | b'2') => TitleScan::OscSeparator,
+                (TitleScan::OscSeparator, b';') => {
+                    self.pending.clear();
+                    TitleScan::Title
+                }
+                (TitleScan::Title, 0x07) | (TitleScan::TitleEscape, b'\\') => {
+                    self.value = String::from_utf8_lossy(&self.pending).into_owned();
+                    self.pending.clear();
+                    TitleScan::Ground
+                }
+                (TitleScan::Title, 0x1b) => TitleScan::TitleEscape,
+                (TitleScan::Title, _) => {
+                    self.pending.push(byte);
+                    TitleScan::Title
+                }
+                (TitleScan::TitleEscape | TitleScan::StringEscape, b']') => TitleScan::OscCommand,
+                (TitleScan::TitleEscape | TitleScan::StringEscape, 0x1b) => TitleScan::Escape,
+                (TitleScan::TitleEscape | TitleScan::StringEscape, _) => TitleScan::Ground,
+                (TitleScan::OscCommand | TitleScan::OscSeparator | TitleScan::String, 0x07) => {
+                    TitleScan::Ground
+                }
+                (TitleScan::OscCommand | TitleScan::OscSeparator | TitleScan::String, 0x1b) => {
+                    TitleScan::StringEscape
+                }
+                (TitleScan::OscCommand | TitleScan::OscSeparator | TitleScan::String, _) => {
+                    TitleScan::String
+                }
+                (TitleScan::Ground, _) => TitleScan::Ground,
+            };
+        }
+    }
 }
 
 /// A mirror's screen in transferable form: the size it was taken at and the VT bytes that
@@ -76,6 +143,7 @@ fn decode_bytes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D
 
 /// The rows of a mirror's visible screen, copied out under its lock and not yet processed.
 pub struct VisibleRows {
+    pub title: String,
     cols: u16,
     rows: u16,
     alt_screen: bool,
@@ -87,6 +155,7 @@ pub struct VisibleRows {
 /// gap seam dropped, joined with `\n`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisibleScreen {
+    pub title: String,
     pub text: String,
     pub cols: u16,
     pub rows: u16,
@@ -122,6 +191,7 @@ impl VisibleRows {
             lines.pop();
         }
         VisibleScreen {
+            title: self.title,
             text: lines.join("\n"),
             cols: self.cols,
             rows: self.rows,
@@ -169,6 +239,7 @@ impl ScreenMirror {
         }
         Some(Self {
             terminal,
+            title: MirrorTitle::default(),
             compression: CompressionScheduler::default(),
             activity: Arc::new(Notify::new()),
             program_status: None,
@@ -209,6 +280,11 @@ impl ScreenMirror {
     pub fn feed(&mut self, bytes: &[u8]) {
         if let Err(error) = self.terminal.feed(bytes) {
             tracing::warn!(%error, "screen mirror feed failed");
+        }
+        self.title.feed(bytes);
+        // Reconstruction and visible rows must agree, even for empty titles or partial ST.
+        if let Err(error) = self.terminal.set_title(&self.title.value) {
+            tracing::warn!(%error, "screen mirror title update failed");
         }
         self.mark_activity();
     }
@@ -364,7 +440,8 @@ impl ScreenMirror {
                 Err(_) => break,
             }
         }
-        Some(VisibleRows { cols, rows, alt_screen, lines })
+        let title = self.title.value.clone();
+        Some(VisibleRows { title, cols, rows, alt_screen, lines })
     }
 
     /// The mirror's screen as a seed, or `None` when the parser cannot serialize it.
@@ -400,6 +477,47 @@ impl Drop for ScreenMirror {
 mod tests {
     use super::*;
     use crate::native_terminal::compression::COMPRESSION_IDLE_DELAY;
+
+    #[test]
+    fn osc_window_and_icon_titles_reach_the_visible_screen() {
+        let mut mirror = ScreenMirror::new(80, 24).unwrap();
+        for sequence in ["\x1b]0;⠋ Claude Code\x07", "\x1b]2;Ready\x1b\\"] {
+            mirror.feed(sequence.as_bytes());
+            let expected = if sequence.contains("Ready") { "Ready" } else { "⠋ Claude Code" };
+            assert_eq!(mirror.visible_rows().unwrap().into_screen().title, expected);
+        }
+    }
+
+    #[test]
+    fn osc_titles_survive_every_chunk_boundary() {
+        for sequence in ["\x1b]0;⠋ Claude Code\x07", "\x1b]2;Ready\x1b\\"] {
+            for split in 0..sequence.len() {
+                let mut mirror = ScreenMirror::new(80, 24).unwrap();
+                mirror.feed(&sequence.as_bytes()[..split]);
+                assert_eq!(mirror.visible_rows().unwrap().into_screen().title, "");
+                mirror.feed(&sequence.as_bytes()[split..]);
+                let expected = if sequence.contains("Ready") { "Ready" } else { "⠋ Claude Code" };
+                assert_eq!(mirror.visible_rows().unwrap().into_screen().title, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_osc_titles_clear_at_every_chunk_boundary() {
+        for sequence in ["\x1b]0;\x07", "\x1b]2;\x1b\\"] {
+            for split in 0..sequence.len() {
+                let mut mirror = ScreenMirror::new(80, 24).unwrap();
+                mirror.feed(b"\x1b]2;Ready\x07");
+                mirror.feed(&sequence.as_bytes()[..split]);
+                assert_eq!(mirror.visible_rows().unwrap().into_screen().title, "Ready");
+                mirror.feed(&sequence.as_bytes()[split..]);
+                assert_eq!(mirror.visible_rows().unwrap().into_screen().title, "");
+                let seed = mirror.seed().unwrap();
+                let rebuilt = ScreenMirror::from_seed(&seed).unwrap();
+                assert_eq!(rebuilt.visible_rows().unwrap().into_screen().title, "");
+            }
+        }
+    }
 
     /// Visible text of each grid row (scrollback first) after replaying a seed into a fresh parser.
     fn replayed_rows(seed: &ScreenSeed) -> Vec<String> {

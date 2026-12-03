@@ -8,6 +8,7 @@ use tokio::sync::Mutex;
 
 use crate::agent_control::{AgentControl, AgentOp};
 use crate::error::{HubError, Result};
+use crate::storage::WriteTx;
 use crate::supervisor::panel_contract::{
     attention_group, ActionEntry, ActionLog, Attention, AttentionOwnership, Escalation,
     FleetSession, HealthKind, PanelSnapshot, PendingPrompt, RuleStore, SessionRef, StandingRule,
@@ -50,39 +51,109 @@ impl Fleet {
     }
 }
 
+const FLEET_CACHE_HEARTBEAT: Duration = Duration::from_secs(300);
+
+/// Compares two session payloads while ignoring volatile per-poll timestamps (`observedAt`),
+/// so an unchanged host inventory does not rewrite multi-page JSON blobs on every poll.
+fn session_equivalent(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Object(a), Value::Object(b)) => {
+            let a_len = a.keys().filter(|key| key.as_str() != "observedAt").count();
+            let b_len = b.keys().filter(|key| key.as_str() != "observedAt").count();
+            if a_len != b_len {
+                return false;
+            }
+            a.iter()
+                .filter(|(key, _)| key.as_str() != "observedAt")
+                .all(|(key, val)| b.get(key).is_some_and(|other| val == other))
+        }
+        _ => left == right,
+    }
+}
+
+fn sessions_equivalent(left: &[Value], right: &[Value]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(a, b)| session_equivalent(a, b))
+}
+
 /// Lists `hosts` with the last successful lists kept in `pool`, so a host that hangs is shown
 /// stale with its last sessions even when the caller (a CLI or a new MCP process) is new.
+///
+/// Unchanged host snapshots (ignoring volatile `observedAt` timestamps) are skipped while younger
+/// than [`FLEET_CACHE_HEARTBEAT`], and changed or heartbeat-due hosts commit together in a single
+/// write transaction to avoid WAL churn.
 pub async fn list_persisted(
     control: &(impl AgentControl + ?Sized),
     pool: &sqlx::SqlitePool,
     hosts: &[String],
     timeout: Duration,
 ) -> Vec<InventoryEntry> {
+    if hosts.is_empty() {
+        return Vec::new();
+    }
     let mut cache = HashMap::new();
+    let mut stored: HashMap<String, (Vec<Value>, Option<chrono::DateTime<chrono::Utc>>)> =
+        HashMap::new();
     for host in hosts {
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT sessions FROM fleet_inventory_cache WHERE host_id = ?")
-                .bind(host)
-                .fetch_optional(pool)
-                .await
-                .unwrap_or(None);
-        if let Some(sessions) =
-            row.and_then(|(text,)| serde_json::from_str::<Vec<Value>>(&text).ok())
-        {
-            cache.insert(host.clone(), sessions);
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT sessions, updated_at FROM fleet_inventory_cache WHERE host_id = ?",
+        )
+        .bind(host)
+        .fetch_optional(pool)
+        .await
+        .unwrap_or(None);
+        if let Some((text, updated_at)) = row {
+            if let Ok(sessions) = serde_json::from_str::<Vec<Value>>(&text) {
+                let ts = chrono::DateTime::parse_from_rfc3339(&updated_at)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&chrono::Utc));
+                cache.insert(host.clone(), sessions.clone());
+                stored.insert(host.clone(), (sessions, ts));
+            }
         }
     }
     let entries = list_hosts(control, hosts, timeout, &mut cache).await;
-    for entry in entries.iter().filter(|entry| entry.error.is_none()) {
-        let _ = sqlx::query(
-            "INSERT INTO fleet_inventory_cache (host_id, sessions, updated_at) VALUES (?, ?, ?) \
-             ON CONFLICT(host_id) DO UPDATE SET sessions = excluded.sessions, updated_at = excluded.updated_at",
-        )
-        .bind(&entry.host_id)
-        .bind(Value::Array(entry.sessions.clone()).to_string())
-        .bind(crate::storage::now_rfc3339())
-        .execute(pool)
-        .await;
+    let now = chrono::Utc::now();
+    let changed: Vec<&InventoryEntry> = entries
+        .iter()
+        .filter(|entry| {
+            entry.error.is_none()
+                && !stored.get(&entry.host_id).is_some_and(|(prev, ts)| {
+                    sessions_equivalent(prev, &entry.sessions)
+                        && ts.is_some_and(|prev_ts| {
+                            now.signed_duration_since(prev_ts)
+                                .to_std()
+                                .is_ok_and(|age| age < FLEET_CACHE_HEARTBEAT)
+                        })
+                })
+        })
+        .collect();
+    if !changed.is_empty() {
+        let now_str = now.to_rfc3339();
+        if let Ok(mut tx) = pool.begin_write().await {
+            let mut ok = true;
+            for entry in changed {
+                let res = sqlx::query(
+                    "INSERT INTO fleet_inventory_cache (host_id, sessions, updated_at) VALUES (?, ?, ?) \
+                     ON CONFLICT(host_id) DO UPDATE SET sessions = excluded.sessions, updated_at = excluded.updated_at",
+                )
+                .bind(&entry.host_id)
+                .bind(Value::Array(entry.sessions.clone()).to_string())
+                .bind(&now_str)
+                .execute(&mut *tx)
+                .await;
+                if res.is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let _ = tx.commit().await;
+            }
+        }
     }
     entries
 }
@@ -225,6 +296,12 @@ fn fleet_session(
             .and_then(|attention| serde_json::from_value::<Attention>(attention.clone()).ok()),
         reason: text("reason").map(str::to_owned),
         branch: text("branch").map(str::to_owned),
+        episode_id: text("episodeId").map(str::to_owned),
+        completed_at_ms: millis("completedAtMs"),
+        last_seen_at_ms: millis("lastSeenAtMs"),
+        lease_expires_at_ms: millis("leaseExpiresAtMs"),
+        outcome: text("outcome").map(str::to_owned),
+        workspace_id: text("workspaceId").map(str::to_owned),
     })
 }
 
@@ -421,6 +498,44 @@ mod tests {
         let hung = list_persisted(control.as_ref(), &pool, &hosts, Duration::from_millis(30)).await;
         assert!(hung[0].stale);
         assert_eq!(hung[0].sessions[0]["sessionId"], "remote-pane");
+    }
+
+    #[tokio::test]
+    async fn persisted_list_skips_sqlite_write_when_only_observed_at_changes() {
+        let pool = crate::storage::memory().await.unwrap();
+        let control = Arc::new(RecordingControl::default());
+        let hosts = vec!["h1".to_string()];
+
+        *control.result.lock().unwrap() =
+            json!({"sessions": [{"sessionId": "p1", "state": "idle", "observedAt": 1000}]});
+        let _ = list_persisted(control.as_ref(), &pool, &hosts, Duration::from_millis(30)).await;
+        let first_ts: String =
+            sqlx::query_scalar("SELECT updated_at FROM fleet_inventory_cache WHERE host_id = 'h1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        *control.result.lock().unwrap() =
+            json!({"sessions": [{"sessionId": "p1", "state": "idle", "observedAt": 2000}]});
+        let second =
+            list_persisted(control.as_ref(), &pool, &hosts, Duration::from_millis(30)).await;
+        assert_eq!(second[0].sessions[0]["observedAt"], 2000);
+        let second_ts: String =
+            sqlx::query_scalar("SELECT updated_at FROM fleet_inventory_cache WHERE host_id = 'h1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(first_ts, second_ts, "only observedAt changed so SQLite row must not be rewritten");
+
+        *control.result.lock().unwrap() =
+            json!({"sessions": [{"sessionId": "p1", "state": "blocked", "observedAt": 3000}]});
+        let _ = list_persisted(control.as_ref(), &pool, &hosts, Duration::from_millis(30)).await;
+        let third_sessions: String =
+            sqlx::query_scalar("SELECT sessions FROM fleet_inventory_cache WHERE host_id = 'h1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(third_sessions.contains("blocked"), "semantic change must persist immediately");
     }
 
     fn host_entry(host: &str, sessions: Vec<Value>, error: Option<&str>, stale: bool) -> InventoryEntry {
@@ -700,6 +815,58 @@ mod tests {
         assert!(wire.get("branch").is_none(), "an absent branch stays off the wire: {wire}");
     }
 
+    #[test]
+    fn episode_metadata_is_optional_for_legacy_peers_and_preserved_for_new_peers() {
+        let entries = vec![host_entry(
+            "mac",
+            vec![
+                json!({"sessionId": "old"}),
+                json!({"sessionId": "new", "episodeId": "ep-1", "completedAtMs": 1000,
+                    "lastSeenAtMs": 2000, "leaseExpiresAtMs": 3000,
+                    "outcome": "error", "workspaceId": "ws-1"}),
+            ],
+            None,
+            false,
+        )];
+        let merged = merge_sessions(&HashMap::new(), &entries, 1);
+        let old = &merged[0];
+        assert_eq!(old.episode_id, None);
+        assert_eq!(old.completed_at_ms, None);
+        assert_eq!(old.last_seen_at_ms, None);
+        assert_eq!(old.lease_expires_at_ms, None);
+        assert_eq!(old.outcome, None);
+        assert_eq!(old.workspace_id, None);
+        let new = &merged[1];
+        assert_eq!(new.episode_id.as_deref(), Some("ep-1"));
+        assert_eq!(new.completed_at_ms, Some(1000));
+        assert_eq!(new.last_seen_at_ms, Some(2000));
+        assert_eq!(new.lease_expires_at_ms, Some(3000));
+        assert_eq!(new.outcome.as_deref(), Some("error"));
+        assert_eq!(new.workspace_id.as_deref(), Some("ws-1"));
+    }
+
+    #[test]
+    fn overlay_attention_keeps_supervisor_work_visible_but_suppresses_stopped_demands() {
+        use crate::supervisor::panel_contract::{AttentionActivity, AttentionGroup};
+        let mut session = merge_sessions(
+            &HashMap::new(),
+            &[host_entry("mac", vec![attended("s1", "error")], None, false)],
+            1,
+        ).remove(0);
+        session.attention.as_mut().unwrap().axes.activity = AttentionActivity::Working;
+        let handling = [handled("s1", true)];
+        overlay_attention(&mut session, &handling, &[]);
+        let attention = session.attention.unwrap();
+        assert_eq!(attention.axes.ownership, AttentionOwnership::Supervisor);
+        assert_eq!(attention.group, AttentionGroup::Working);
+
+        session.attention.as_mut().unwrap().axes.activity = AttentionActivity::Stopped;
+        overlay_attention(&mut session, &handling, &[]);
+        let attention = session.attention.unwrap();
+        assert_eq!(attention.axes.ownership, AttentionOwnership::Supervisor);
+        assert_eq!(attention.group, AttentionGroup::Seen);
+    }
+
     fn handled(session: &str, live: bool) -> ActionEntry {
         ActionEntry { session_ref: Some(SessionRef::new("mac", session)), ..action(9, live) }
     }
@@ -750,5 +917,104 @@ mod tests {
         assert_eq!(s1.group, AttentionGroup::NeedsYou);
         let frame = overlay_attention_from_sources(sessions().remove(0), &sources, 0).await;
         assert_eq!(frame.attention.unwrap().group, AttentionGroup::Seen, "a live frame uses the same rule");
+    }
+
+    #[tokio::test]
+    async fn persisted_list_skips_wal_writes_when_only_observed_at_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferryx-fleet-wal-unchanged-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("hub.sqlite");
+        let wal = dir.join("hub.sqlite-wal");
+        let pool = crate::storage::connect(&db).await.unwrap();
+        let control = Arc::new(RecordingControl::default());
+        let hosts = vec!["h1".to_string(), "h2".to_string()];
+
+        *control.result.lock().unwrap() = json!({
+            "sessions": [{
+                "sessionId": "s1",
+                "state": "idle",
+                "screenRevision": "v1-abc",
+                "observedAt": 1000,
+                "lastAssistantLine": "x".repeat(8192),
+            }]
+        });
+        list_persisted(control.as_ref(), &pool, &hosts, Duration::from_millis(30)).await;
+        let initial_updated: String = sqlx::query_scalar(
+            "SELECT updated_at FROM fleet_inventory_cache WHERE host_id = 'h1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let wal_after_first = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+
+        for tick in 1..=100 {
+            *control.result.lock().unwrap() = json!({
+                "sessions": [{
+                    "sessionId": "s1",
+                    "state": "idle",
+                    "screenRevision": "v1-abc",
+                    "observedAt": 1000 + tick,
+                    "lastAssistantLine": "x".repeat(8192),
+                }]
+            });
+            list_persisted(control.as_ref(), &pool, &hosts, Duration::from_millis(30)).await;
+        }
+        let updated_after_idle: String = sqlx::query_scalar(
+            "SELECT updated_at FROM fleet_inventory_cache WHERE host_id = 'h1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let wal_after_idle = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(updated_after_idle, initial_updated);
+        assert_eq!(
+            wal_after_idle, wal_after_first,
+            "100 unchanged polls with volatile observedAt must write zero WAL bytes"
+        );
+
+        // Once the cached timestamp ages past FLEET_CACHE_HEARTBEAT, updated_at refreshes.
+        let expired_ts = (chrono::Utc::now() - chrono::Duration::seconds(301)).to_rfc3339();
+        sqlx::query("UPDATE fleet_inventory_cache SET updated_at = ? WHERE host_id = 'h1'")
+            .bind(&expired_ts)
+            .execute(&pool)
+            .await
+            .unwrap();
+        list_persisted(control.as_ref(), &pool, &hosts, Duration::from_millis(30)).await;
+        let refreshed_updated: String = sqlx::query_scalar(
+            "SELECT updated_at FROM fleet_inventory_cache WHERE host_id = 'h1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_ne!(
+            refreshed_updated, expired_ts,
+            "stale cache entry past FLEET_CACHE_HEARTBEAT must refresh updated_at"
+        );
+
+        // A real state transition must persist immediately.
+        *control.result.lock().unwrap() = json!({
+            "sessions": [{
+                "sessionId": "s1",
+                "state": "working",
+                "screenRevision": "v1-def",
+                "observedAt": 9999,
+                "lastAssistantLine": "x".repeat(8192),
+            }]
+        });
+        list_persisted(control.as_ref(), &pool, &hosts, Duration::from_millis(30)).await;
+        let stored: String = sqlx::query_scalar(
+            "SELECT sessions FROM fleet_inventory_cache WHERE host_id = 'h1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(stored.contains("\"working\""), "real state change must persist: {stored}");
+
+        crate::storage::close_fully(&pool).await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

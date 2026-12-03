@@ -105,8 +105,11 @@ const ACTIVITY_FLAGS = ["hasWorking", "hasWaiting", "hasDone", "hasUnread"] as c
 
 function isActivitySummary(value: unknown): boolean {
   const a = objectOf(value);
-  return a !== null && ACTIVITY_COUNTS.every((field) => typeof a[field] === "number") &&
-    ACTIVITY_FLAGS.every((field) => typeof a[field] === "boolean") && (a.agentType === undefined || isString(a.agentType)) &&
+  if (a === null || !ACTIVITY_COUNTS.every((field) => typeof a[field] === "number") ||
+    !ACTIVITY_FLAGS.every((field) => typeof a[field] === "boolean")) return false;
+  // Failure counts arrived after schemaVersion 1 shipped: a legacy summary without them stays valid.
+  if (!isOptional(a.failedCount, isFiniteNumber) || !isOptional(a.hasFailed, (flag) => typeof flag === "boolean")) return false;
+  return (a.agentType === undefined || isString(a.agentType)) &&
     (a.outcome === undefined || a.outcome === "done" || a.outcome === "error");
 }
 

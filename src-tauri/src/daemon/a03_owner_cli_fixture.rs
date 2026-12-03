@@ -260,6 +260,7 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
             capabilities.push(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_RECEIPTS_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_ACK_CAPABILITY);
+            capabilities.push(crate::agent_control::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);
             capabilities.push(crate::hub_runtime::SUPERVISOR_DISPATCH_CAPABILITY);
             capabilities.push(crate::hub_runtime::SUPERVISOR_GOAL_CAPABILITY);
@@ -344,6 +345,7 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
             capabilities.push(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_RECEIPTS_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_ACK_CAPABILITY);
+            capabilities.push(crate::agent_control::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
             capabilities.push(crate::agent_control::fence::SUPERVISOR_FENCE_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);
             // One browser command per request, on the same backend the remote UI drives.

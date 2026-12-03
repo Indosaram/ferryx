@@ -16,6 +16,7 @@ pub const ATTACH_PROLOGUE_PREFIX: &str = "ferryx-attach-v1";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttachError {
     BadKeyEncoding,
+    KeyNotBound,
     HandshakeFailed(String),
     FrameTooLarge(usize),
     StreamClosed,
@@ -26,6 +27,7 @@ impl std::fmt::Display for AttachError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BadKeyEncoding => write!(formatter, "ATTACH_KEY_INVALID"),
+            Self::KeyNotBound => write!(formatter, "ATTACH_KEY_NOT_BOUND"),
             Self::HandshakeFailed(message) => write!(formatter, "ATTACH_HANDSHAKE_FAILED: {message}"),
             Self::FrameTooLarge(size) => write!(formatter, "ATTACH_FRAME_TOO_LARGE: {size}"),
             Self::StreamClosed => write!(formatter, "ATTACH_STREAM_CLOSED"),
@@ -33,6 +35,8 @@ impl std::fmt::Display for AttachError {
         }
     }
 }
+
+impl std::error::Error for AttachError {}
 
 fn attach_prologue(machine_id: &str, session_id: &str, enrollment_epoch: &str) -> Vec<u8> {
     format!("{ATTACH_PROLOGUE_PREFIX}:{machine_id}:{session_id}:{enrollment_epoch}").into_bytes()
@@ -96,17 +100,19 @@ impl AttachResponder {
             .get_remote_static()
             .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
             .ok_or(AttachError::BadKeyEncoding)?;
-        if !authorize(&initiator_static) {
-            return Err(AttachError::HandshakeFailed(
-                "initiator key is not bound to a device of this machine".into(),
-            ));
-        }
-
+        let authorized = authorize(&initiator_static);
+        // Carry refusal inside the authenticated Noise response, never as relay-controlled
+        // plaintext. Legacy initiators ignore the handshake payload and observe EOF; they
+        // still never reach the gateway. An accepted response retains the old empty payload.
+        let response_payload: &[u8] = if authorized { &[] } else { b"ATTACH_KEY_NOT_BOUND" };
         let mut second = vec![0u8; MAX_HANDSHAKE_MESSAGE];
         let written = handshake
-            .write_message(&[], &mut second)
+            .write_message(response_payload, &mut second)
             .map_err(|error| AttachError::HandshakeFailed(error.to_string()))?;
         write_frame(&mut stream, &second[..written]).await?;
+        if !authorized {
+            return Err(AttachError::KeyNotBound);
+        }
 
         let transport = handshake
             .into_transport_mode()
@@ -156,9 +162,12 @@ impl AttachInitiator {
 
         let second = read_frame(&mut stream, MAX_HANDSHAKE_MESSAGE).await?;
         let mut payload = vec![0u8; 65535];
-        handshake
+        let payload_len = handshake
             .read_message(&second, &mut payload)
             .map_err(|error| AttachError::HandshakeFailed(error.to_string()))?;
+        if &payload[..payload_len] == b"ATTACH_KEY_NOT_BOUND" {
+            return Err(AttachError::KeyNotBound);
+        }
         let responder_static = handshake
             .get_remote_static()
             .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
@@ -564,9 +573,10 @@ mod tests {
         let responder_task = tokio::spawn(async move {
             responder.accept(daemon_side, |_key| false).await
         });
-        let _ = initiator.connect(&mut client_side).await;
+        let outcome = initiator.connect(&mut client_side).await;
+        assert!(matches!(outcome, Err(AttachError::KeyNotBound)));
         let outcome = responder_task.await.expect("join");
-        assert!(outcome.is_err(), "an unbound device key must fail the handshake");
+        assert!(matches!(outcome, Err(AttachError::KeyNotBound)));
     }
 
     #[tokio::test]

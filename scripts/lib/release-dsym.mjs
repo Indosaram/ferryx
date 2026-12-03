@@ -78,7 +78,15 @@ export function parseDwarfdumpStatistics(text) {
 }
 
 function defaultExec(command, args) {
-  const result = spawnSync(command, args, { encoding: "utf8" });
+  // dsymutil prints one "could not find object file symbol" warning per symbol of every rlib whose
+  // temporary object is gone (over a thousand lines for the app binary). spawnSync's default 1 MiB
+  // buffer then kills it with ENOBUFS before it writes the bundle, and the gate reads a successful
+  // dsymutil as "could not produce". Measured on maho-mac 2026-12-03: the same dsymutil run by hand
+  // exits 0 with a 612 MB DWARF file.
+  const result = spawnSync(command, args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+  if (result.error) {
+    return { status: -1, stdout: result.stdout ?? "", stderr: `${result.stderr ?? ""}${result.error.message}` };
+  }
   return { status: result.status ?? -1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
 

@@ -9,6 +9,18 @@ use crate::remote::direct_lease::{
 };
 use ed25519_dalek::SigningKey;
 
+#[test]
+fn lease_retry_backs_off_from_one_minute_to_thirty_minutes() {
+    use crate::remote::direct_lease::{renewal_retry_after, RENEWAL_RETRY_INTERVAL, RENEWAL_RETRY_MAX};
+    use std::time::Duration;
+    assert_eq!(renewal_retry_after(1), RENEWAL_RETRY_INTERVAL);
+    assert_eq!(renewal_retry_after(2), RENEWAL_RETRY_INTERVAL * 2);
+    assert_eq!(renewal_retry_after(5), RENEWAL_RETRY_INTERVAL * 16);
+    assert_eq!(renewal_retry_after(6), RENEWAL_RETRY_MAX);
+    assert_eq!(renewal_retry_after(u32::MAX), RENEWAL_RETRY_MAX);
+    assert_eq!(RENEWAL_RETRY_MAX, Duration::from_secs(1800));
+}
+
 fn test_account_key() -> SigningKey {
     SigningKey::from_bytes(&[42; 32])
 }
@@ -486,6 +498,43 @@ async fn network_error_keeps_lease_until_expiry() {
     assert!(host_lease.get_valid_lease(now_secs + 3601).is_none());
 }
 
+
+/// A revoked enrollment: the account answers 404 for the machine. The host must drop its lease
+/// at once instead of serving the direct path until the 24 hour lease expires on its own.
+#[tokio::test]
+async fn revoked_enrollment_drops_the_lease_immediately() {
+    let host_lease = HostLeaseState::new();
+    let acct_key = test_account_key();
+    let account_public_key = account_public_key_b64(&acct_key);
+    let now_secs = 1000;
+    let lease = sign_lease(&acct_key, "mach-1", "user-1", now_secs + 86_400).unwrap();
+    host_lease
+        .set_lease(&account_public_key, "mach-1", &lease, now_secs)
+        .expect("valid lease");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind lease stub");
+    let addr = listener.local_addr().expect("stub address");
+    let app = axum::Router::new().route(
+        "/api/account/v1/billing/lease",
+        axum::routing::post(|| async { StatusCode::NOT_FOUND }),
+    );
+    let stub = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let context = lease_context(
+        &format!("http://{addr}"),
+        machine_identity("mach-1"),
+        &account_public_key,
+        now_secs,
+    );
+    assert_eq!(renew_host_lease(&host_lease, &context).await, LeaseAttempt::Revoked);
+    assert!(
+        host_lease.get_valid_lease(now_secs).is_none(),
+        "a machine the account no longer has must not keep its direct-path lease"
+    );
+    stub.abort();
+}
 
 /// Serves `GET /api/account/v1/public-key` with `key`, counting requests.
 async fn public_key_stub(

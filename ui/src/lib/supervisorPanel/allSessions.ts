@@ -113,10 +113,15 @@ export function buildAllSessionsList(
   });
 
   const bucketRank: Record<SessionBucket, number> = { waiting: 0, running: 1, finished: 2 };
+  // Most recent state change first within a bucket, so the session that just changed is on top.
+  const changedAtMs = new Map(
+    snapshot.sessions.map((session) => [session.sessionRef, session.stateSinceMs ?? session.updatedAtMs] as const),
+  );
   return items.sort(
     (a, b) =>
       bucketRank[a.bucket] - bucketRank[b.bucket] ||
       Number(b.retrying) - Number(a.retrying) ||
+      (changedAtMs.get(b.sessionRef) ?? 0) - (changedAtMs.get(a.sessionRef) ?? 0) ||
       a.title.localeCompare(b.title),
   );
 }

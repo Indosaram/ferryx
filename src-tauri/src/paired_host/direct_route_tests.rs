@@ -5,6 +5,51 @@ fn next(rx: &mut broadcast::Receiver<RouteEvent>) -> RouteEvent {
 }
 
 #[test]
+fn retry_schedule_is_per_host_capped_and_resets_on_success() {
+    let routes = DirectRoutes::new();
+    let mut now = Instant::now();
+    for (index, seconds) in [30, 60, 120, 240, 480, 960, 1800, 1800].into_iter().enumerate() {
+        let epoch = routes.begin_attempt("blocked", now).unwrap();
+        routes.fail("blocked", epoch, now);
+        let delay = Duration::from_secs(seconds);
+        assert_eq!(backoff(index as u32 + 1), delay);
+        assert_eq!(super::super::direct_connect::worker_backoff(index as u32 + 1), delay);
+        assert!(routes.begin_attempt("blocked", now + delay - Duration::from_nanos(1)).is_none());
+        now += delay;
+    }
+    assert!(routes.begin_attempt("other", now).is_some(), "cooldown is per host");
+    let epoch = routes.begin_attempt("blocked", now).unwrap();
+    assert!(routes.publish("blocked", epoch, "http://127.0.0.1:3".into(), DirectGuard::default()));
+    routes.mark_disconnected("blocked", epoch, now);
+    assert!(routes.begin_attempt("blocked", now + Duration::from_secs(29)).is_none());
+    assert!(routes.begin_attempt("blocked", now + Duration::from_secs(30)).is_some());
+    assert_eq!(backoff(u32::MAX), Duration::from_secs(1800));
+}
+
+#[test]
+fn a_network_change_clears_backoff_but_keeps_live_direct_routes() {
+    let routes = DirectRoutes::new();
+    let now = Instant::now();
+    for _ in 0..4 {
+        let epoch = routes.begin_attempt("flaky", now).unwrap_or_else(|| {
+            routes.clear_backoff_all();
+            routes.begin_attempt("flaky", now).unwrap()
+        });
+        routes.fail("flaky", epoch, now);
+    }
+    assert!(routes.begin_attempt("flaky", now).is_none(), "backed off before the change");
+    let live = routes.begin_attempt("live", now).unwrap();
+    assert!(routes.publish("live", live, "http://127.0.0.1:4".into(), DirectGuard::default()));
+
+    routes.clear_backoff_all();
+    assert!(routes.begin_attempt("flaky", now).is_some(), "a network change lets the host retry at once");
+    assert!(
+        routes.begin_attempt("live", now).is_none(),
+        "a host already on a direct route is left alone"
+    );
+}
+
+#[test]
 fn unknown_host_uses_relay() {
     let routes = DirectRoutes::new();
     assert_eq!(routes.state("h"), RouteState::Relay);

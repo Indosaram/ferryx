@@ -4,7 +4,7 @@ import { StatusDot } from "../ui/StatusDot";
 import { MachinePlatformMark } from "./MachinePlatformMark";
 import type { SidebarDensity } from "./SidebarWorktreeRow";
 
-export type SidebarSlotState = "waiting" | "working" | "unread" | "done" | null;
+export type SidebarSlotState = "waiting" | "working" | "failed" | "unread" | "done" | null;
 
 export type SidebarStateSlotProps = {
   state: SidebarSlotState;
@@ -23,9 +23,19 @@ export type SidebarStateSlotProps = {
   density?: SidebarDensity;
   "data-testid"?: string;
   "data-attention-state"?: string;
+  /** How the program ended, when the row knows it (`done` / `error`). */
+  "data-outcome"?: string;
 };
 
-const ACTIVITY_LABELS = { waiting: "needs input", working: "running" } as const;
+const ACTIVITY_LABELS = { waiting: "needs input", working: "running", failed: "failed", done: "done" } as const;
+
+/** The slot's text takes its state's semantic tint; the dot already carries the same colour. */
+const ACTIVITY_TONES = {
+  waiting: "text-status-warning",
+  working: "text-status-working",
+  failed: "text-destructive",
+  done: "text-status-success",
+} as const;
 
 export function RemoteMachineBadge({ host, hostPlatform, density = "compact", title, className, "data-testid": testId }: {
   readonly host: string;
@@ -47,10 +57,13 @@ export function RemoteMachineBadge({ host, hostPlatform, density = "compact", ti
 /** The single trailing status element of a sidebar row (ui/DESIGN.md section 2 and section 4 rule 7). */
 export function SidebarStateSlot({ state, label, host, hostPlatform, hideActivityProse = false, onActivate, title, ariaLabel, className, density = "compact", ...data }: SidebarStateSlotProps) {
   const touch = density === "touch";
-  const visibleText = state === "waiting" || state === "working"
-    ? (label ?? (hideActivityProse ? undefined : ACTIVITY_LABELS[state]))
+  const activity = state === "waiting" || state === "working" || state === "failed" || state === "done"
+    ? state
+    : null;
+  const visibleText = activity
+    ? (label ?? (hideActivityProse ? undefined : ACTIVITY_LABELS[activity]))
     : state === null ? label : undefined;
-  const srText = !visibleText && (state === "waiting" || state === "working") ? ACTIVITY_LABELS[state] : undefined;
+  const srText = !visibleText && activity ? ACTIVITY_LABELS[activity] : undefined;
   if (state === null && !host && !visibleText) return null;
 
   const content = (
@@ -65,6 +78,7 @@ export function SidebarStateSlot({ state, label, host, hostPlatform, hideActivit
   const stateData = state ? { "data-slot-state": state } : {};
   const classes = cn(
     "inline-flex shrink-0 items-center gap-1 leading-none text-muted-foreground",
+    activity ? ACTIVITY_TONES[activity] : null,
     touch ? "text-xs" : "text-[10px]",
     className,
   );

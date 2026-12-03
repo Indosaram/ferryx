@@ -11,12 +11,12 @@ export type SidebarStatusKind = "online" | "offline" | "checking" | "relay" | "f
 /** `title` explains the status (listing error, why a machine is offline). */
 export type SidebarStatus = { kind: SidebarStatusKind; label: string; title?: string };
 
-export type AttentionState = "waiting" | "done" | "unread" | null;
+export type AttentionState = "waiting" | "failed" | "done" | "unread" | null;
 
-/** Maps a row's activity to its slot state; idle and failed rows show nothing (ui/DESIGN.md section 4 rule 7). */
+/** Maps a row's activity to its slot state; idle rows show nothing (ui/DESIGN.md section 4 rule 7). */
 export function slotStateFor(indicator: StatusDotState | null): SidebarSlotState {
   if (indicator === "working" || indicator === "starting") return "working";
-  if (indicator === "waiting" || indicator === "unread") return indicator;
+  if (indicator === "waiting" || indicator === "unread" || indicator === "failed") return indicator;
   if (indicator === "done" || indicator === "exited") return "done";
   return null;
 }
@@ -75,8 +75,9 @@ export type ProjectSlot =
 
 /**
  * One status slot per project row (ui/DESIGN.md section 4 rule 7): listing failure > needs input >
- * unseen completion > running > unread > paired machine state. An unseen completion outranks live
- * work, as in resolveActivityIndicator, so a finished agent is never hidden behind a spinner.
+ * failed > unseen completion > running > unread > paired machine state. Needs input and a failure
+ * outrank live work, matching the row slot's urgency order, so a finished or failed agent is never
+ * hidden behind another row's spinner.
  */
 export function projectSlot(input: {
   readonly status: ProjectStatusSlot | null;
@@ -87,11 +88,13 @@ export function projectSlot(input: {
   if (status?.status.kind === "failure") {
     return { kind: "failure", state: null, label: status.status.label, title: status.title, testId: "project-worktrees-unavailable" };
   }
-  if (attentionState && (attentionState === "waiting" || activity.hasDone || !activity.hasWorking)) {
+  if (attentionState && (attentionState === "waiting" || attentionState === "failed" || activity.hasDone || !activity.hasWorking)) {
     return {
       kind: "attention",
       state: attentionState,
-      title: attentionState === "waiting" ? "Agent needs attention" : "Unread activity",
+      title: attentionState === "waiting"
+        ? "Agent needs attention"
+        : attentionState === "failed" ? "Agent failed" : "Unread activity",
       testId: "project-attention-indicator",
     };
   }
@@ -132,6 +135,7 @@ export function pairedSlotStatus(
 
 export function projectAttentionState(activity: ActivitySummary): AttentionState {
   if (activity.hasWaiting) return "waiting";
+  if (activity.hasFailed || (activity.failedCount ?? 0) > 0) return "failed";
   if (activity.hasUnread) return "unread";
   return activity.hasDone ? "done" : null;
 }

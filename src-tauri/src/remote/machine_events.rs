@@ -126,7 +126,7 @@ async fn push_text(socket: &mut axum::extract::ws::WebSocket, text: String) -> b
 /// An acknowledgement on an unchanged screen flips only `read`, and still makes one.
 #[derive(Default)]
 pub(crate) struct PanelTransitions {
-    seen: std::collections::HashMap<String, (crate::agent_control::AgentControlState, Option<String>, bool)>,
+    seen: std::collections::HashMap<String, (crate::agent_control::AgentControlState, Option<String>, bool, Option<i64>)>,
 }
 
 /// Sessions remembered at once; past it the memory restarts and one spare frame per session is sent.
@@ -134,12 +134,16 @@ const PANEL_TRANSITIONS_MAX: usize = 1024;
 
 impl PanelTransitions {
     /// Forgets every remembered reading, so the next observation of each session is a transition.
+    pub(crate) fn remove(&mut self, session_id: &str) {
+        self.seen.remove(session_id);
+    }
+
     pub(crate) fn clear(&mut self) {
         self.seen.clear();
     }
 
     pub(crate) fn moved(&mut self, observation: &crate::agent_control::events::AgentObservation) -> bool {
-        let reading = (observation.state, observation.prompt_id.clone(), observation.read);
+        let reading = (observation.state, observation.prompt_id.clone(), observation.read, observation.lease_expires_at_ms);
         if self.seen.get(&observation.session_id) == Some(&reading) {
             return false;
         }
@@ -634,6 +638,21 @@ mod panel_frame_tests {
         assert_eq!(events.initial_boundary_reason(), "restart");
     }
 
+    #[test]
+    fn working_heartbeats_and_removal_are_panel_transitions() {
+        let mut panel = PanelTransitions::default();
+        let mut reading = observation();
+        reading.state = AgentControlState::Working;
+        reading.prompt_id = None;
+        reading.lease_expires_at_ms = Some(25_000);
+        assert!(panel.moved(&reading));
+        assert!(!panel.moved(&reading));
+        reading.lease_expires_at_ms = Some(50_000);
+        assert!(panel.moved(&reading));
+        panel.remove(&reading.session_id);
+        assert!(panel.moved(&reading));
+    }
+
     fn observation() -> AgentObservation {
         AgentObservation {
             sequence: 7,
@@ -647,6 +666,9 @@ mod panel_frame_tests {
             state_since_ms: None,
             screen_changed_at_ms: None,
             read: false,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
         }
     }
 
@@ -680,6 +702,12 @@ mod panel_frame_tests {
             attention: None,
             reason: None,
             branch: None,
+            episode_id: None,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
+            outcome: None,
+            workspace_id: None,
         }
     }
 
@@ -782,6 +810,9 @@ mod panel_frame_tests {
             kind: Some("approval".into()),
             screen_revision: Some("r1".into()),
             workspace_id: None,
+            outcome: None,
+            lease_expires_at_ms: None,
+            interrupted: false,
         });
         assert!(transitions.moved(&open));
         let acked = bus.acknowledge("s1").expect("a reading exists");

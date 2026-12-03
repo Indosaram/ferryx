@@ -1135,7 +1135,12 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let now = Utc::now();
         for (id, class, source) in [("own", "owner", "mail"), ("bot", "bot", "imessage")] {
-            sqlx::query("INSERT INTO inbox_items(id, source, source_ref, author, title, snippet, received_at, raw_hash, collected_at) VALUES(?,?,?,'Ada',?,'x',?,'h',?)")
+            // The mail alert is classified by its text: keep it account-critical so this test
+            // asserts the owner DM, not the low-value digest.
+            sqlx::query(
+                "INSERT INTO inbox_items(id, source, source_ref, author, title, snippet, received_at, raw_hash, collected_at)
+                 VALUES(?,?,?,'Ada',?,'security alert',?,'h',?)",
+            )
                 .bind(id).bind(source).bind(id).bind(id).bind(now.to_rfc3339()).bind(now.to_rfc3339())
                 .execute(&pool).await.unwrap();
             sqlx::query("INSERT INTO inbox_decisions(item_id, class, reason, status, decided_at) VALUES(?, ?, 'r', 'open', ?)")

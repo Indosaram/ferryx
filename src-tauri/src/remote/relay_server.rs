@@ -4514,7 +4514,7 @@ pub fn relay_router_with_account(
         .route("/tunnel/opaque/{session_id}", get(opaque_handler))
         .route("/install.sh", get(install_script_handler))
         .route("/install.ps1", get(install_ps1_handler))
-        .route("/download/ferryx-cli", get(download_cli_handler))
+        .route("/download/version", get(download_version_handler))
         .route("/download/{artifact}", get(download_cli_artifact_handler))
         .fallback(axum::routing::get(
             crate::remote::server::serve_static_or_index,
@@ -4844,10 +4844,6 @@ async fn install_ps1_handler() -> impl axum::response::IntoResponse {
     )
 }
 
-async fn download_cli_handler() -> axum::response::Response {
-    download_cli_artifact_handler(axum::extract::Path("ferryx-cli".to_string())).await
-}
-
 /// Artifact names the unauthenticated `/download/{artifact}` route may serve.
 ///
 /// The relay proxy is reachable without authentication, so an open filename
@@ -4855,6 +4851,10 @@ async fn download_cli_handler() -> axum::response::Response {
 /// sitting in the staging directories. Only published `ferryx-cli` artifacts
 /// are addressable.
 fn is_downloadable_artifact(artifact: &str) -> bool {
+    if matches!(artifact, "SHA256SUMS" | "SHA256SUMS.txt") {
+        return true;
+    }
+    let artifact = artifact.strip_suffix(".sha256").unwrap_or(artifact);
     matches!(
         artifact,
         "ferryx-cli"
@@ -4886,25 +4886,200 @@ fn download_candidate_dirs(downloads_dir: Option<std::ffi::OsString>) -> Vec<std
 
 async fn download_cli_artifact_handler(
     axum::extract::Path(artifact): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<DownloadQuery>,
 ) -> axum::response::Response {
-    download_cli_artifact_from_candidate_dirs(
+    download_cli_artifact_with_version(
         &artifact,
+        query.version.as_deref(),
         download_candidate_dirs(std::env::var_os("FERRYX_DOWNLOADS_DIR")),
     )
     .await
 }
 
+#[derive(Default, Deserialize)]
+struct DownloadQuery {
+    version: Option<String>,
+}
+
+fn valid_download_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+async fn staged_download_version(dir: &std::path::Path) -> Option<String> {
+    let value = tokio::fs::read_to_string(dir.join("VERSION")).await.ok()?;
+    let value = value.trim();
+    valid_download_version(value).then(|| value.to_string())
+}
+
+async fn download_version_from_dirs(dirs: Vec<std::path::PathBuf>) -> axum::Json<serde_json::Value> {
+    let mut staged = None;
+    for dir in dirs {
+        staged = staged_download_version(&dir).await;
+        if staged.is_some() { break; }
+    }
+    axum::Json(serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "staged": staged}))
+}
+
+async fn download_version_handler() -> axum::Json<serde_json::Value> {
+    download_version_from_dirs(download_candidate_dirs(std::env::var_os("FERRYX_DOWNLOADS_DIR"))).await
+}
+
+/// Digests of staged artifacts keyed by path, size and modification time. The download routes are
+/// unauthenticated, so a staged binary is hashed once per version of the file, never per request:
+/// re-reading tens of megabytes on every `.sha256` or `SHA256SUMS` hit would let anyone keep
+/// the relay's disk and CPU busy.
+/// Cached digest of one staged artifact: the size and modification time it was computed for.
+type StagedDigest = (u64, std::time::SystemTime, String);
+
+static STAGED_DIGESTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, StagedDigest>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The `<sha256>  <artifact>` line a staged `SHA256SUMS` already carries for `artifact`.
+async fn staged_inventory_line(dir: &std::path::Path, artifact: &str) -> Option<String> {
+    for name in ["SHA256SUMS", "SHA256SUMS.txt"] {
+        let Ok(text) = tokio::fs::read_to_string(dir.join(name)).await else { continue };
+        let line = text.lines().find(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next().is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+                && fields.next().map(|file| file.trim_start_matches('*')) == Some(artifact)
+        });
+        if let Some(line) = line {
+            return Some(format!("{}\n", line.trim_end()));
+        }
+    }
+    None
+}
+
+// Hash large artifacts incrementally without blocking the async runtime, once per file version.
+async fn staged_artifact_checksum(dir: &std::path::Path, artifact: &str) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncReadExt;
+    let path = dir.join(artifact);
+    let metadata = tokio::fs::symlink_metadata(&path).await?;
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular artifact"));
+    }
+    let size = metadata.len();
+    let modified = metadata.modified()?;
+    if let Some((cached_size, cached_modified, digest)) = STAGED_DIGESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&path)
+        .cloned()
+    {
+        if cached_size == size && cached_modified == modified {
+            return Ok(format!("{digest}  {artifact}\n"));
+        }
+    }
+    let mut file = tokio::fs::File::open(&path).await?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).await?;
+        if count == 0 { break; }
+        hash.update(&buffer[..count]);
+    }
+    let digest = format!("{:x}", hash.finalize());
+    STAGED_DIGESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(path, (size, modified, digest.clone()));
+    Ok(format!("{digest}  {artifact}\n"))
+}
+
 /// Internal artifact download implementation searching caller-provided candidate directories.
+#[cfg(test)]
 async fn download_cli_artifact_from_candidate_dirs(
     artifact: &str,
     candidate_dirs: impl IntoIterator<Item = std::path::PathBuf>,
 ) -> axum::response::Response {
+    download_cli_artifact_with_version(artifact, None, candidate_dirs).await
+}
+
+async fn download_cli_artifact_with_version(
+    artifact: &str,
+    version: Option<&str>,
+    candidate_dirs: impl IntoIterator<Item = std::path::PathBuf>,
+) -> axum::response::Response {
     use axum::response::IntoResponse;
+    if version.is_some_and(|value| !valid_download_version(value)) {
+        return (StatusCode::BAD_REQUEST, "Invalid version").into_response();
+    }
     if !is_downloadable_artifact(artifact) {
         return (StatusCode::BAD_REQUEST, "Unknown artifact name").into_response();
     }
 
     for dir in candidate_dirs {
+        if let Some(version) = version {
+            if staged_download_version(&dir).await.as_deref() != Some(version) { continue; }
+        }
+        if let Some(binary) = artifact.strip_suffix(".sha256") {
+            // The staged inventory is authoritative and costs no hashing; derive a digest only for
+            // a legacy directory without one, and only when this directory supplies the binary.
+            if tokio::fs::symlink_metadata(dir.join(binary)).await.is_ok_and(|meta| meta.file_type().is_file()) {
+                if let Some(line) = staged_inventory_line(&dir, binary).await {
+                    return line.into_response();
+                }
+            }
+            match staged_artifact_checksum(&dir, binary).await {
+                Ok(checksum) => return checksum.into_response(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    tracing::warn!(%error, %binary, "cannot checksum staged artifact");
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "Cannot checksum staged artifact").into_response();
+                }
+            }
+        }
+        // Never send clients to GitHub for sums when this directory supplies binaries.
+        // Legacy staging directories may not yet contain an inventory.
+        if matches!(artifact, "SHA256SUMS" | "SHA256SUMS.txt") {
+            for name in ["SHA256SUMS", "SHA256SUMS.txt"] {
+                let path = dir.join(name);
+                if tokio::fs::symlink_metadata(&path).await.is_ok_and(|meta| meta.file_type().is_file()) {
+                    match tokio::fs::read_to_string(path).await {
+                        Ok(sums) => return sums.into_response(),
+                        Err(error) => {
+                            tracing::warn!(%error, "cannot read staged checksums");
+                            return (StatusCode::INTERNAL_SERVER_ERROR, "Cannot read staged checksums").into_response();
+                        }
+                    }
+                }
+            }
+            let mut sums = String::new();
+            let mut entries = match tokio::fs::read_dir(&dir).await {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    tracing::warn!(%error, "cannot read staging directory");
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "Cannot read staging directory").into_response();
+                }
+            };
+            loop {
+                let entry = match entries.next_entry().await {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => break,
+                    Err(error) => {
+                        tracing::warn!(%error, "cannot enumerate staged artifacts");
+                        return (StatusCode::INTERNAL_SERVER_ERROR, "Cannot enumerate staged artifacts").into_response();
+                    }
+                };
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue; };
+                if !is_downloadable_artifact(name) || name.ends_with(".sha256") || name.starts_with("SHA256SUMS") {
+                    continue;
+                }
+                if !entry.file_type().await.is_ok_and(|kind| kind.is_file()) { continue; }
+                match staged_artifact_checksum(&dir, name).await {
+                    Ok(checksum) => sums.push_str(&checksum),
+                    Err(error) => {
+                        tracing::warn!(%error, %name, "cannot checksum staged artifact");
+                        return (StatusCode::INTERNAL_SERVER_ERROR, "Cannot checksum staged artifact").into_response();
+                    }
+                }
+            }
+            if !sums.is_empty() { return sums.into_response(); }
+        }
         let file_path = dir.join(artifact);
         if let Ok(meta) = tokio::fs::symlink_metadata(&file_path).await {
             if meta.file_type().is_file() {
@@ -4937,7 +5112,13 @@ async fn download_cli_artifact_from_candidate_dirs(
         }
     }
 
-    let github_url = format!("https://github.com/Indosaram/ferryx/releases/latest/download/{artifact}");
+    // Stable releases publish both `SHA256SUMS` (minisign-signed) and `SHA256SUMS.txt`, so the
+    // requested name is passed through unchanged.
+    let base = match version {
+        Some(version) => format!("https://github.com/Indosaram/ferryx/releases/download/v{version}"),
+        None => "https://github.com/Indosaram/ferryx/releases/latest/download".to_string(),
+    };
+    let github_url = format!("{base}/{artifact}");
     axum::response::Redirect::temporary(&github_url).into_response()
 }
 
@@ -4946,15 +5127,19 @@ fn download_artifact_router(
     candidate_dirs: Vec<std::path::PathBuf>,
 ) -> axum::Router {
     use axum::routing::get;
-    axum::Router::new().route(
-        "/download/{artifact}",
-        get(move |axum::extract::Path(artifact): axum::extract::Path<String>| {
+    let version_dirs = candidate_dirs.clone();
+    axum::Router::new()
+        .route("/download/version", get(move || {
+            let dirs = version_dirs.clone();
+            async move { download_version_from_dirs(dirs).await }
+        }))
+        .route("/download/{artifact}", get(move |
+            axum::extract::Path(artifact): axum::extract::Path<String>,
+            axum::extract::Query(query): axum::extract::Query<DownloadQuery>,
+        | {
             let dirs = candidate_dirs.clone();
-            async move {
-                download_cli_artifact_from_candidate_dirs(&artifact, dirs).await
-            }
-        }),
-    )
+            async move { download_cli_artifact_with_version(&artifact, query.version.as_deref(), dirs).await }
+        }))
 }
 
 fn extract_bearer_token(headers: &HeaderMap, query_token: Option<&str>) -> Option<String> {
@@ -12003,6 +12188,102 @@ mod tests {
         assert_eq!(response.headers()[header::CONTENT_LENGTH], artifact.len().to_string());
         let body = axum::body::to_bytes(response.into_body(), artifact.len() + 1).await.unwrap();
         assert_eq!(body.as_ref(), artifact.as_slice());
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn staged_checksums_and_version_routes() {
+        use sha2::{Digest, Sha256};
+        let staging = tempfile::tempdir().unwrap();
+        let artifact = "ferryx-cli-linux-amd64";
+        let payload = b"staged release payload";
+        let checksum = format!("{:x}  {artifact}\n", Sha256::digest(payload));
+        std::fs::write(staging.path().join(artifact), payload).unwrap();
+        std::fs::write(staging.path().join("SHA256SUMS"), &checksum).unwrap();
+        std::fs::write(staging.path().join("VERSION"), "2026.1112.3\n").unwrap();
+        let (url, handle) = spawn_test_download_relay_with_dirs(vec![staging.path().to_path_buf()]).await;
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(5)).build().unwrap();
+        for name in ["SHA256SUMS", "SHA256SUMS.txt", "ferryx-cli-linux-amd64.sha256"] {
+            let response = client.get(format!("{url}/download/{name}")).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.text().await.unwrap(), checksum);
+        }
+        std::fs::remove_file(staging.path().join("SHA256SUMS")).unwrap();
+        let response = client.get(format!("{url}/download/SHA256SUMS")).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.text().await.unwrap(), checksum, "legacy staging must not use GitHub sums");
+        let response = client.get(format!("{url}/download/{artifact}?version=2026.1112.3")).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.bytes().await.unwrap().as_ref(), payload);
+        let response = client.get(format!("{url}/download/version")).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(value, serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "staged": "2026.1112.3"}));
+        std::fs::remove_file(staging.path().join("VERSION")).unwrap();
+        let value: serde_json::Value = client.get(format!("{url}/download/version")).send().await.unwrap().json().await.unwrap();
+        assert!(value["staged"].is_null());
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn staged_digest_is_computed_once_per_file_version() {
+        use sha2::{Digest, Sha256};
+        let staging = tempfile::tempdir().unwrap();
+        let artifact = "ferryx-cli-linux-amd64";
+        let path = staging.path().join(artifact);
+        std::fs::write(&path, b"first payload").unwrap();
+        let first = staged_artifact_checksum(staging.path(), artifact).await.unwrap();
+        assert_eq!(first, format!("{:x}  {artifact}\n", Sha256::digest(b"first payload")));
+        assert!(
+            STAGED_DIGESTS.lock().unwrap().contains_key(&path),
+            "the digest is cached after the first request"
+        );
+        // A replaced file (new size) is hashed again rather than answered from the cache.
+        std::fs::write(&path, b"a different, longer payload").unwrap();
+        let second = staged_artifact_checksum(staging.path(), artifact).await.unwrap();
+        assert_eq!(second, format!("{:x}  {artifact}\n", Sha256::digest(b"a different, longer payload")));
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn per_artifact_checksum_comes_from_the_staged_inventory() {
+        let staging = tempfile::tempdir().unwrap();
+        let artifact = "ferryx-cli-linux-amd64";
+        std::fs::write(staging.path().join(artifact), b"payload").unwrap();
+        // The inventory is authoritative: its line is served verbatim, without hashing the file.
+        let recorded = format!("{}  {artifact}\n", "a".repeat(64));
+        std::fs::write(staging.path().join("SHA256SUMS"), format!("{}  other\n{recorded}", "b".repeat(64))).unwrap();
+        assert_eq!(staged_inventory_line(staging.path(), artifact).await.as_deref(), Some(recorded.as_str()));
+        let (url, handle) = spawn_test_download_relay_with_dirs(vec![staging.path().to_path_buf()]).await;
+        let body = reqwest::get(format!("{url}/download/{artifact}.sha256")).await.unwrap().text().await.unwrap();
+        assert_eq!(body, recorded);
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn pinned_download_redirects_and_rejects_invalid_versions() {
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::write(staging.path().join("ferryx-cli-linux-amd64"), b"must not serve unversioned staging").unwrap();
+        let (url, handle) = spawn_test_download_relay_with_dirs(vec![staging.path().to_path_buf()]).await;
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(5)).build().unwrap();
+        for artifact in ["ferryx-cli-linux-amd64", "SHA256SUMS"] {
+            let response = client.get(format!("{url}/download/{artifact}?version=2026.1112.3")).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+            assert_eq!(response.headers()[header::LOCATION], format!("https://github.com/Indosaram/ferryx/releases/download/v2026.1112.3/{artifact}"));
+        }
+        for invalid in ["", "v2026.1112.3", "2026..3", ".2026", "2026.", "latest", "../secret", "2026-3", "2026%0A"] {
+            let response = client.get(format!("{url}/download/ferryx-cli-linux-amd64?version={invalid}")).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "accepted {invalid:?}");
+        }
+        std::fs::write(staging.path().join("VERSION"), "2026.1112.2").unwrap();
+        let response = client.get(format!("{url}/download/ferryx-cli-linux-amd64?version=2026.1112.3")).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
     }
 
     #[test]

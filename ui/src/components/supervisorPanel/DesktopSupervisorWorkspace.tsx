@@ -12,6 +12,7 @@ import type { UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/u
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { ProjectMemorySwitches } from "../supervisor/ProjectMemorySwitches";
 import { SupervisorCallButton } from "../supervisor/SupervisorCallButton";
+import { BlockerSummary } from "./BlockerSummary";
 import { LiveDecision } from "./LiveDecision";
 import { localTimeLabel } from "./PanelSurface";
 import { PrSection } from "./PrSection";
@@ -374,6 +375,8 @@ export function DesktopSupervisorWorkspace({
                   </button>
                 </div>
               ) : null}
+
+              <BlockerSummary blockers={view.blockers} onOpen={actions.openSession} />
 
               <section aria-label="Needs you" className="flex flex-col gap-3">
                 <div className="flex items-center justify-between px-0.5 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">

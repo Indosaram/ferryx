@@ -1449,7 +1449,28 @@ fn run_checkpoint(
         return;
     }
     let checkpoint_id = checkpoint_id_for(epoch, offset);
-    match host.install_checkpoint(session_id, epoch, &checkpoint_id, offset, &snapshot.bytes) {
+    finish_checkpoint(
+        ownership, session_id, offset, now,
+        host.install_checkpoint(session_id, epoch, &checkpoint_id, offset, &snapshot.bytes),
+    );
+}
+
+fn finish_checkpoint(
+    ownership: &KeeperOwnership,
+    session_id: &str,
+    offset: u64,
+    now: Instant,
+    result: Result<u64, KeeperSessionError>,
+) {
+    let committed = ownership.committed_offset(session_id);
+    if let Err(KeeperSessionError::Keeper(error)) = &result {
+        if let Some(committed_offset) = error.already_committed_offset(offset) {
+            ownership.checkpoint_committed(session_id, committed_offset, now);
+            tracing::debug!(session_id, offset, committed_offset, "keeper checkpoint already committed");
+            return;
+        }
+    }
+    match result {
         Ok(_) => ownership.checkpoint_committed(session_id, offset, now),
         Err(error) => {
             let retryable = error.is_transient();
@@ -3152,6 +3173,22 @@ mod tests {
     }
 
     #[test]
+    fn stale_checkpoint_advances_to_the_authoritative_committed_offset() {
+        let (_dir, store) = temp_store();
+        let ownership = KeeperOwnership::new(store, CheckpointCadence::default());
+        let now = Instant::now();
+        let refusal = |offset| Err(KeeperSessionError::Keeper(KeeperClientError::Refused {
+            code: "STALE_CHECKPOINT".into(), message: String::new(), offset,
+        }));
+        finish_checkpoint(&ownership, "s", 100, now, refusal(Some(120)));
+        assert_eq!(ownership.committed_offset("s"), 120);
+        finish_checkpoint(&ownership, "s", 130, now, refusal(Some(120)));
+        assert_eq!(ownership.committed_offset("s"), 120, "a behind refusal is not a commit");
+        finish_checkpoint(&ownership, "s", 140, now, refusal(None));
+        assert_eq!(ownership.committed_offset("s"), 120, "a missing wire offset is not proof");
+    }
+
+    #[test]
     fn the_hub_counter_maps_to_the_keeper_offset_through_its_bias() {
         // The hub had published 100 bytes when the pump started, and its next byte is keeper byte
         // 40_000: the two axes differ by a constant that the bias must preserve.
@@ -3185,6 +3222,7 @@ mod tests {
             KeeperSessionError::Keeper(KeeperClientError::Refused {
                 code: code.to_string(),
                 message: String::new(),
+                offset: None,
             })
         };
         // A vanished session will not come back, so its pump ends on the code rather than spending
@@ -3227,6 +3265,7 @@ mod tests {
             KeeperSessionError::Keeper(KeeperClientError::Refused {
                 code: code.to_string(),
                 message: "text is irrelevant to the classification".to_string(),
+                offset: None,
             })
         };
         assert!(refused("CHECKPOINT_BUDGET_EXHAUSTED").is_transient());
@@ -3237,6 +3276,7 @@ mod tests {
         assert!(KeeperSessionError::Keeper(KeeperClientError::Refused {
             code: "BUSY".to_string(),
             message: "EPOCH_MISMATCH".to_string(),
+            offset: None,
         })
         .is_transient());
     }
@@ -3260,6 +3300,7 @@ mod tests {
             KeeperClientError::Refused {
                 code: KEEPER_CODE_UNKNOWN_SESSION.to_string(),
                 message: "gone".to_string(),
+                offset: None,
             }
         ))));
         // Every other failure leaves a live child with no addressable owner if the entries were
@@ -3278,6 +3319,7 @@ mod tests {
             KeeperClientError::Refused {
                 code: "EPOCH_MISMATCH".to_string(),
                 message: "fenced".to_string(),
+                offset: None,
             }
         ))));
     }

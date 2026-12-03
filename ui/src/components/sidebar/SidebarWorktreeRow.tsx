@@ -55,7 +55,9 @@ export function SidebarWorktreeRow({
   const touch = density === "touch";
   const pullRequest = node.pullRequest;
   const touchReason = touch && Boolean(busy || statusText);
-  const showOutcome = Boolean(live.outcome) && !live.supervisorTyping && !touchReason;
+  // A finished or failed row says so in its one state slot; the extra outcome mark would repeat it.
+  const outcomeInSlot = live.outcome !== undefined && (live.slot === "done" || live.slot === "failed");
+  const showOutcome = Boolean(live.outcome) && !outcomeInSlot && !live.supervisorTyping && !touchReason;
   const showSupervisor = live.supervisorTyping && !touchReason;
   const showState = !live.supervisorTyping && !touchReason && live.slot !== null;
   return (
@@ -143,6 +145,7 @@ export function SidebarWorktreeRow({
             className={cn("min-w-0 truncate", showOutcome ? null : "ml-auto")}
             density={density}
             data-testid="worktree-status-dot"
+            {...(outcomeInSlot ? { "data-outcome": live.outcome } : {})}
           />
         ) : null}
         {node.hostLabel && !touchReason ? (

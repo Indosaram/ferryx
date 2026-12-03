@@ -20,15 +20,17 @@ describe("activity summaries", () => {
       workingCount: 2,
       waitingCount: 1,
       doneCount: 1,
+      failedCount: 0,
       runningCount: 2,
       hasWorking: true,
       hasWaiting: true,
       hasDone: true,
       hasUnread: false,
+      hasFailed: false,
     });
   });
 
-  it("uses attention-first visual precedence (unseen completion outranks live work)", () => {
+  it("uses waiting > working > failed > completion > bell precedence", () => {
     const base: ActivitySummary = {
       workingCount: 1,
       waitingCount: 1,
@@ -40,8 +42,9 @@ describe("activity summaries", () => {
       hasUnread: true,
     };
     expect(resolveActivityIndicator(base)).toBe("waiting");
-    // An unseen completion is attention: it wins over live work and bell-unread.
-    expect(resolveActivityIndicator({ ...base, waitingCount: 0, hasWaiting: false })).toBe("unread");
+    expect(resolveActivityIndicator({ ...base, waitingCount: 0, hasWaiting: false })).toBe("working");
+    expect(resolveActivityIndicator({ ...base, hasWaiting: false, hasWorking: false, hasFailed: true })).toBe("failed");
+    expect(resolveActivityIndicator({ ...base, hasWaiting: false, hasWorking: false })).toBe("done");
     // Live work with no unseen completion: spinner.
     expect(
       resolveActivityIndicator({
@@ -91,6 +94,22 @@ describe("activity summaries", () => {
     expect(combined.doneCount).toBe(1);
     expect(combined.runningCount).toBe(1);
     expect(combined.hasUnread).toBe(true);
+    expect(resolveActivityIndicator(combined)).toBe("working");
+  });
+
+  it("counts failure separately from input prompts and preserves it when combining", () => {
+    const failed = summarizeActivities([{ state: "done", title: "failed", isAgent: true, failed: true, outcome: "error" }]);
+    expect(failed).toMatchObject({ failedCount: 1, hasFailed: true, waitingCount: 0 });
+    expect(resolveActivityIndicator(failed)).toBe("failed");
+    expect(combineActivitySummaries([failed])).toMatchObject({ failedCount: 1, hasFailed: true });
+    const prompt = summarizeActivities([{ state: "waiting", title: "retry?", isAgent: true, failed: true, outcome: "error", kind: "question" }]);
+    expect(prompt).toMatchObject({ failedCount: 1, waitingCount: 1 });
+    expect(resolveActivityIndicator(prompt)).toBe("waiting");
+    const error = summarizeActivities([{ state: "done", title: "error", isAgent: true, outcome: "error", attention: { group: "needsYou" } }]);
+    expect(error).toMatchObject({ failedCount: 1, waitingCount: 0 });
+    expect(resolveActivityIndicator(error)).toBe("failed");
+    expect(summarizeActivities([])).toMatchObject({ failedCount: 0, hasFailed: false });
+    expect(combineActivitySummaries([])).toMatchObject({ failedCount: 0, hasFailed: false });
   });
 
   it("picks the highest precedence agentType (waiting > working > done) and returns undefined when none carry one", () => {

@@ -16,6 +16,7 @@ pub struct PruneReport {
     pub action_loop_seen: u64,
     pub action_loop_outcomes: u64,
     pub session_watch_notices: u64,
+    pub watch_notice_bindings: u64,
     pub chat_outbox: u64,
     pub hub_log: u64,
     pub cron_runs: u64,
@@ -26,6 +27,7 @@ impl PruneReport {
         self.action_loop_seen
             + self.action_loop_outcomes
             + self.session_watch_notices
+            + self.watch_notice_bindings
             + self.chat_outbox
             + self.hub_log
             + self.cron_runs
@@ -118,6 +120,12 @@ pub async fn prune_older_than(
         &cut,
     )
     .await?;
+    let watch_notice_bindings = delete_before(
+        pool,
+        "DELETE FROM watch_notice_bindings WHERE julianday(created_at) < julianday(?)",
+        &cut,
+    )
+    .await?;
     let chat_outbox = delete_before(
         pool,
         "DELETE FROM chat_outbox
@@ -144,6 +152,7 @@ pub async fn prune_older_than(
         action_loop_seen,
         action_loop_outcomes,
         session_watch_notices,
+        watch_notice_bindings,
         chat_outbox,
         hub_log,
         cron_runs,
@@ -266,6 +275,9 @@ mod tests {
         sqlx::query("INSERT INTO session_watch_notices(dedupe_key, target, kind, sent_at) VALUES('d1','t','k',?), ('d2','t','k',?)")
             .bind(&old).bind(&new)
             .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO watch_notice_bindings(alert_ref, target, kind, created_at) VALUES('old','t','k',?), ('new','t','k',?)")
+            .bind(&old).bind(&new)
+            .execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO chat_outbox(session_key, platform, text, created_at, delivered_at) VALUES('k','slack','sent',?,?), ('k','slack','unsent',?,NULL)")
             .bind(&old).bind(&old).bind(&old)
             .execute(&pool).await.unwrap();
@@ -285,6 +297,7 @@ mod tests {
                 action_loop_seen: 1,
                 action_loop_outcomes: 1,
                 session_watch_notices: 1,
+                watch_notice_bindings: 1,
                 chat_outbox: 1,
                 hub_log: 1,
                 cron_runs: 2,

@@ -22,6 +22,7 @@ export function sidebarActivityLabel(live: SidebarRowLive): string {
   switch (live.slot) {
     case "waiting": return "Needs input";
     case "working": return "Running";
+    case "failed": return "Failed";
     case "unread": return "Unread";
     case "done": return "Done";
     default: return "Idle";

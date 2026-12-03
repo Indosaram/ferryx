@@ -376,3 +376,89 @@ async fn an_unknown_cost_is_reported_unknown() {
     let shown = status(&rig.pool, "ledger", T0).await.unwrap().unwrap();
     assert_eq!(shown.cost_micros, CeilingView::Unknown { limit: 5_000_000 });
 }
+
+struct CountingStates {
+    calls: std::sync::atomic::AtomicUsize,
+    state: Mutex<(Backend, AgentState)>,
+}
+
+#[async_trait::async_trait]
+impl LaneStates for CountingStates {
+    async fn read(&self, lanes: &[LaneRef]) -> HashMap<String, (Backend, AgentState)> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let value = *self.state.lock().unwrap();
+        lanes.iter().map(|lane| (lane.key.clone(), value)).collect()
+    }
+}
+
+#[tokio::test]
+async fn steady_state_oversight_ticks_write_zero_wal_bytes_and_skip_empty_fleet_reads() {
+    let dir = std::env::temp_dir().join(format!(
+        "ferryx-oversight-wal-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("hub.sqlite");
+    let wal = dir.join("hub.sqlite-wal");
+    let pool = crate::storage::connect(&db).await.unwrap();
+    let clock = Arc::new(FakeClock(std::sync::atomic::AtomicI64::new(T0)));
+    let states = Arc::new(CountingStates {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        state: Mutex::new((Backend::MhcPane, AgentState::Working)),
+    });
+    let effects = Arc::new(Recorded::default());
+    let oversight = Oversight {
+        pool: pool.clone(),
+        clock: clock.clone(),
+        states: states.clone(),
+        effects,
+    };
+
+    // With zero open lanes, tick skips fleet state reads completely.
+    assert_eq!(oversight.tick().await.unwrap(), None);
+    assert_eq!(states.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Seed one working lane; the first tick initializes its row and deadline.
+    insert_lane(&pool, "steady", "Steady", "lead", "/repo", "").await.unwrap();
+    transition(&pool, "steady", LaneStatus::Working, Some("launched")).await.unwrap();
+    set_pane(&pool, "steady", "p-1").await.unwrap();
+    assert!(oversight.tick().await.unwrap().is_some());
+    let wal_after_init = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+
+    // 50 unchanged ticks within the first quiet window must produce zero additional WAL bytes.
+    for step in 1..=50 {
+        clock.0.store(T0 + step * 1000, std::sync::atomic::Ordering::SeqCst);
+        assert!(oversight.tick().await.unwrap().is_some());
+    }
+    let wal_after_steady = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(
+        wal_after_steady, wal_after_init,
+        "steady-state oversight passes must not rewrite lane_oversight"
+    );
+
+    crate::storage::close_fully(&pool).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn overdue_oversight_deadline_clamps_to_retry_floor_instead_of_minute_poll() {
+    use std::time::Duration;
+    assert_eq!(
+        super::tick::next_oversight_wait(Some(T0 - 5_000), T0),
+        Duration::from_millis(50),
+        "overdue deadline (at < now_ms) must retry in 50ms rather than sleeping 60s"
+    );
+    assert_eq!(
+        super::tick::next_oversight_wait(Some(T0), T0),
+        Duration::from_millis(50)
+    );
+    assert_eq!(
+        super::tick::next_oversight_wait(Some(T0 + 12_000), T0),
+        Duration::from_secs(12)
+    );
+    assert_eq!(
+        super::tick::next_oversight_wait(None, T0),
+        Duration::from_secs(60)
+    );
+}

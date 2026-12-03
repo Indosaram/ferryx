@@ -477,12 +477,20 @@ impl From<String> for SpawnError {
     }
 }
 
-#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
-struct DurableRemoteSession {
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct DurableRemoteSession {
     descriptor: crate::terminal::remote::RemoteSessionDescriptor,
     metadata: Option<StoredSessionMeta>,
     #[serde(default)]
     terminal: bool,
+}
+
+impl DurableRemoteSession {
+    fn checkpoint_key(&self) -> Self {
+        let mut key = self.clone();
+        key.descriptor.remote_cursor = crate::ssh::bridge::RemoteCursor(0);
+        key
+    }
 }
 
 /// Blocking cross-process guard for durable remote snapshot read-modify-write
@@ -492,14 +500,17 @@ struct RemoteSnapshotFileLock(std::fs::File);
 
 impl RemoteSnapshotFileLock {
     fn acquire(path: &std::path::Path) -> std::io::Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        let with_path = |error: std::io::Error| {
+            std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+        };
+        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(with_path)?;
         }
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(path)?;
+            .open(path).map_err(with_path)?;
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -512,7 +523,7 @@ impl RemoteSnapshotFileLock {
             // because snapshot cycles are short and contention is rare.
             let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
             if ret != 0 {
-                return Err(std::io::Error::last_os_error());
+                return Err(with_path(std::io::Error::last_os_error()));
             }
         }
         #[cfg(windows)]
@@ -547,7 +558,7 @@ impl RemoteSnapshotFileLock {
                 )
             };
             if ret == 0 {
-                return Err(std::io::Error::last_os_error());
+                return Err(with_path(std::io::Error::last_os_error()));
             }
         }
         Ok(Self(file))
@@ -708,6 +719,8 @@ pub struct DaemonSessionService {
     /// Installed once the gateway's observer exists. Sessions spawned before that are caught by
     /// `watch_live` at install time.
     pub(super) agent_watch: Mutex<Option<Arc<crate::daemon::agent_observer::AgentObserverHub>>>,
+    /// Explicit pane removal, never an agent exit inside a still-open shell.
+    pub(super) session_removed_sink: Mutex<Option<crate::agent_control::events::RemovalSink>>,
     #[cfg(test)]
     pub(super) test_shell_command: parking_lot::Mutex<Option<portable_pty::CommandBuilder>>,
 }
@@ -890,6 +903,20 @@ impl DaemonSessionService {
     pub(crate) fn unwatch_agent_session(&self, session_id: &str) {
         if let Some(hub) = self.agent_watch.lock().clone() {
             hub.unwatch(session_id);
+        }
+    }
+
+    pub(crate) fn set_session_removed_sink(&self, sink: crate::agent_control::events::RemovalSink) {
+        *self.session_removed_sink.lock() = Some(sink);
+    }
+
+    fn session_removed(&self, session_id: &str) {
+        if let Some(hub) = self.agent_watch.lock().clone() {
+            hub.unwatch(session_id);
+        }
+        let sink = self.session_removed_sink.lock().clone();
+        if let Some(sink) = sink {
+            sink(session_id);
         }
     }
 
@@ -2679,6 +2706,11 @@ impl DaemonSessionService {
                 &record.descriptor.config.project_id,
                 Some(self.ssh_store_path.clone()),
             );
+            let baseline = DurableRemoteSession {
+                descriptor: record.descriptor.clone(),
+                metadata: record.metadata.clone(),
+                terminal: false,
+            };
             if let Some(meta) = record.metadata {
                 self.session_metadata.write().insert(id.clone(), meta);
             }
@@ -2695,7 +2727,7 @@ impl DaemonSessionService {
             if restore_cols > 0 && restore_rows > 0 {
                 self.record_desktop_geometry(&id, restore_cols, restore_rows);
             }
-            self.watch_remote_session(&id)?;
+            self.watch_remote_session_with_baseline(&id, Some(baseline))?;
             self.watch_agent_session(&id);
         }
         Ok(())
@@ -2803,6 +2835,14 @@ impl DaemonSessionService {
     }
 
     pub(super) fn watch_remote_session(&self, id: &str) -> Result<(), String> {
+        self.watch_remote_session_with_baseline(id, None)
+    }
+
+    pub(super) fn watch_remote_session_with_baseline(
+        &self,
+        id: &str,
+        initial_checkpointed: Option<DurableRemoteSession>,
+    ) -> Result<(), String> {
         let mut rx = self
             .terminal_service
             .remote()
@@ -2822,7 +2862,8 @@ impl DaemonSessionService {
         #[cfg(test)]
         let barrier = SETTLEMENT_TEST_BARRIER.try_with(Arc::clone).ok();
         let mut record_removable = false;
-        let mut last_checkpointed: Option<DurableRemoteSession> = None;
+        let mut last_checkpointed: Option<DurableRemoteSession> =
+            initial_checkpointed.map(|durable| durable.checkpoint_key());
         tokio::spawn(async move {
             loop {
                 let details = rx.borrow_and_update().clone();
@@ -2926,12 +2967,13 @@ impl DaemonSessionService {
                 let Some(runtime_arc) = runtime.upgrade() else {
                     break;
                 };
-                let durable = DurableRemoteSession {
+                let durable_key = DurableRemoteSession {
                     descriptor: details.descriptor.clone(),
                     metadata: metadata.read().get(&cleanup_session_id).cloned(),
                     terminal: false,
-                };
-                if last_checkpointed.as_ref() != Some(&durable) {
+                }
+                .checkpoint_key();
+                if last_checkpointed.as_ref() != Some(&durable_key) {
                     match Self::checkpoint_remote_sessions(
                         path.clone(),
                         Arc::clone(&lock),
@@ -2940,7 +2982,7 @@ impl DaemonSessionService {
                     )
                     .await
                     {
-                        Ok(()) => last_checkpointed = Some(durable),
+                        Ok(()) => last_checkpointed = Some(durable_key),
                         Err(error) => {
                             tracing::error!(%error, "Remote session checkpoint persistence failed");
                         }
@@ -3731,7 +3773,7 @@ impl DaemonSessionService {
                         };
                         if crate::ipc::agents::resolve_binary(
                             &plan.program,
-                            &crate::ipc::agents::search_paths(),
+                            crate::ipc::agents::search_paths(),
                         )
                         .is_none()
                         {
@@ -4298,7 +4340,7 @@ impl DaemonSessionService {
             return closed;
         }
         self.release_session_ownership(session_id);
-        self.unwatch_agent_session(session_id);
+        self.session_removed(session_id);
         self.agent_states.remove(session_id);
         if remote {
             self.persist_remote_sessions_at(self.remote_sessions_path.clone())
@@ -4796,6 +4838,24 @@ fn keeper_describe_ok(
 mod tests {
     use super::*;
 
+    #[test]
+    fn remote_snapshot_lock_creates_missing_parents_and_names_failed_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing/nested/remote.lock");
+        let lock = RemoteSnapshotFileLock::acquire(&path).unwrap();
+        assert!(path.is_file());
+        drop(lock);
+        let blocked = dir.path().join("file");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let path = blocked.join("remote.lock");
+        let error = match RemoteSnapshotFileLock::acquire(&path) {
+            Ok(_) => panic!("a file cannot be a parent directory"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains(&path.display().to_string()));
+    }
+
+
     #[tokio::test]
     async fn paired_metadata_retention_ends_on_real_close_and_never_retains_an_unbacked_id() {
         use futures_util::FutureExt;
@@ -4991,5 +5051,33 @@ mod tests {
             "session worktree_path must be the workspace root, not the subdirectory"
         );
         let _ = server.handle_close(&session_id).await;
+    }
+
+    #[test]
+    fn durable_remote_session_checkpoint_key_ignores_remote_cursor_advances() {
+        let descriptor: crate::terminal::remote::RemoteSessionDescriptor = serde_json::from_value(serde_json::json!({
+            "backendSessionId": "s1",
+            "target": {"hostId": "h", "ownerId": "o", "epoch": "1", "backendSessionId": "t1"},
+            "config": {
+                "host": {"id": "h", "label": "h", "hostname": "127.0.0.1", "port": 22, "source": "manual", "authMethod": "agent"},
+                "environment": {"platform": "posix", "executor": "sh", "version": "1", "home": "/tmp", "temp": "/tmp", "git": true},
+                "helper": {"executable": "/bin/true", "root": "/tmp"},
+                "projectId": "ssh:1",
+                "projectPath": "/tmp",
+                "worktree": null,
+                "agentIdentity": null
+            },
+            "clientRequestId": "req-1",
+            "remoteCursor": "10",
+            "cols": 80,
+            "rows": 24
+        })).unwrap();
+        let a = DurableRemoteSession { descriptor: descriptor.clone(), metadata: None, terminal: false };
+        let mut moved_cursor = a.clone();
+        moved_cursor.descriptor.remote_cursor = crate::ssh::bridge::RemoteCursor(999_999);
+        assert!(a.checkpoint_key() == moved_cursor.checkpoint_key());
+        let mut resized = a.clone();
+        resized.descriptor.cols = 120;
+        assert!(a.checkpoint_key() != resized.checkpoint_key());
     }
 }

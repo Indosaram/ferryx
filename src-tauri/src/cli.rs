@@ -2495,7 +2495,9 @@ pub fn run_pair_cli(command: PairCliCommand) -> Result<PairCliOutcome, String> {
                 println!("Pairing approved for {pin}; ready for remote client exchange");
                 Ok(PairCliOutcome::Done)
             }
-            Err(error) => Err(format!("Failed to approve pairing: {error}")),
+            Err(error) => Err(format!(
+                "Failed to approve pairing: {error}; if the PIN expired, ask the other device for a new one and run `ferryx-cli pair approve <pin>` again"
+            )),
         },
     }
 }
@@ -2511,7 +2513,16 @@ pub fn print_browser_cli_error(code: &str, message: impl AsRef<str>) {
 pub enum RemoteCliCommand {
     Status { json: bool },
     Pair(PairCliCommand),
+    /// Machines this daemon has paired with, and why any of them cannot be used.
+    Hosts { json: bool },
+    /// Re-runs account reconciliation now: re-pairs every account machine whose enrollment
+    /// moved on (re-enrolled, or its attach binding dropped) instead of waiting for the next pass.
+    Repair { json: bool },
+    /// Removes one paired machine from this daemon's inventory.
+    Forget { host: String },
 }
+
+const REMOTE_USAGE: &str = "expected `ferryx remote <status|pair|hosts|repair|forget>`\n  status [--json]\n  hosts [--json]\n  repair [--json]   re-pair account machines whose enrollment changed\n  forget <host-id|machine-id>";
 
 pub fn parse_remote_cli<I, T>(args: I) -> Result<RemoteCliCommand, String>
 where
@@ -2523,26 +2534,35 @@ where
         .map(|arg| arg.as_ref().to_string())
         .collect::<Vec<_>>();
     if args.get(1).is_none_or(|arg| arg != "remote") {
-        return Err("expected `ferryx remote <status|pair>`".into());
+        return Err(REMOTE_USAGE.into());
     }
+    let json = args.iter().skip(3).any(|arg| arg == "--json");
     match args.get(2).map(String::as_str) {
-        Some("status") => {
-            let json = args.iter().skip(3).any(|arg| arg == "--json");
-            Ok(RemoteCliCommand::Status { json })
-        }
+        Some("status") => Ok(RemoteCliCommand::Status { json }),
         Some("pair") => parse_pair_subcommand(&args, 3).map(RemoteCliCommand::Pair),
-        _ => Err("expected `ferryx remote <status|pair>`".into()),
+        Some("hosts") => Ok(RemoteCliCommand::Hosts { json }),
+        Some("repair") => Ok(RemoteCliCommand::Repair { json }),
+        Some("forget") => match args.get(3) {
+            Some(host) if !host.starts_with('-') && args.len() == 4 => {
+                Ok(RemoteCliCommand::Forget { host: host.clone() })
+            }
+            _ => Err(REMOTE_USAGE.into()),
+        },
+        _ => Err(REMOTE_USAGE.into()),
     }
 }
+
+pub mod account_machines;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccountCliCommand {
     Enroll { code: String, origin: Option<String> },
     Login { email: Option<String>, origin: Option<String> },
     Plan { json: bool, origin: Option<String> },
+    Machines(account_machines::Command),
 }
 
-const ACCOUNT_USAGE: &str = "expected `ferryx account <enroll|login|plan>`\n  enroll: `ferryx account enroll (--code <code>|--code-file <path>) [--origin <url>]` (--code-file keeps the enrollment code out of argv and out of a process listing)\n  login:  `ferryx account login [--email <email>] [--origin <url>]`\n  plan:   `ferryx account plan [--json] [--origin <url>]` (reuses an existing account session: FERRYX_ACCOUNT_SESSION_TOKEN + FERRYX_ACCOUNT_SESSION_ORIGIN)";
+const ACCOUNT_USAGE: &str = "expected `ferryx account <enroll|login|plan|machines>`\n  enroll: `ferryx account enroll (--code <code>|--code-file <path>) [--origin <url>]` (--code-file keeps the enrollment code out of argv and out of a process listing)\n  login:  `ferryx account login [--email <email>] [--origin <url>]`\n  plan:   `ferryx account plan [--json] [--origin <url>]` (uses an environment/saved session, otherwise the enrolled identity)\n  machines: `ferryx-cli account machines [--json] [--origin <url>]` or `ferryx-cli account machines remove <id|--duplicates> [--yes] [--force] [--json] [--origin <url>]`";
 
 pub fn parse_account_cli<I, T>(args: I) -> Result<AccountCliCommand, String>
 where
@@ -2557,6 +2577,7 @@ where
         return Err(ACCOUNT_USAGE.into());
     }
     match args.get(2).map(String::as_str) {
+        Some("machines") => account_machines::parse(&args[3..]).map(AccountCliCommand::Machines),
         Some("enroll") => {
             let mut code = None;
             let mut code_file = None;
@@ -2688,11 +2709,22 @@ fn account_cli_origin(origin: Option<String>) -> Result<String, AccountCliError>
         // A machine that already enrolled knows the origin it enrolled to. Falling back to the
         // enrollment record keeps every later command (`up`, `account plan`) working without
         // re-exporting FERRYX_ACCOUNT_ORIGIN on each invocation.
-        None => match crate::account::origin::account_origin() {
+        None => match crate::account::origin::configured_account_origin() {
             Ok(origin) => Ok(origin),
             Err(error) => match enrolled_origin() {
                 Some(origin) => crate::account::origin::normalize_account_origin(&origin)
                     .map_err(|error| AccountCliError::usage(error.to_string())),
+                None if error.code == "ACCOUNT_ORIGIN_UNSET" => {
+                    // Nothing configured and nothing enrolled: use the hosted service, but say so
+                    // before any email, code or session goes to it. A self-hosted operator who
+                    // forgot FERRYX_ACCOUNT_ORIGIN sees where the request is headed and can stop.
+                    let origin = crate::account::origin::account_origin()
+                        .map_err(|error| AccountCliError::usage(error.to_string()))?;
+                    eprintln!(
+                        "Using the hosted account service {origin}; set FERRYX_ACCOUNT_ORIGIN or pass --origin to use your own."
+                    );
+                    Ok(origin)
+                }
                 None => Err(AccountCliError::usage(error.to_string())),
             },
         },
@@ -2793,7 +2825,7 @@ pub fn run_account_cli(command: AccountCliCommand) -> Result<(), AccountCliError
                 // Kept owner-only so the daemon can pair to the supervisor lease holder on its
                 // own; FERRYX_ACCOUNT_SESSION_TOKEN still wins when set.
                 if let Some(Err(error)) = &login.session_saved {
-                    eprintln!("warning: the account session was not saved: {error}");
+                    eprintln!("warning: the account session was not saved: {error}; run `ferryx-cli account login --email <email>` to save one");
                 }
                 let record = login.record;
                 println!("{}", record.account_id);
@@ -2826,11 +2858,14 @@ pub fn run_account_cli(command: AccountCliCommand) -> Result<(), AccountCliError
             );
             Ok(())
         }
+        AccountCliCommand::Machines(command) => {
+            let origin = account_cli_origin(command.origin())?;
+            account_cli_runtime()?.block_on(account_machines::run(command, &origin))
+        }
         AccountCliCommand::Plan { json, origin } => {
             let origin = account_cli_origin(origin)?;
-            let session_token = billing::resolve_session_token(&origin)?;
             let runtime = account_cli_runtime()?;
-            let entitlement = runtime.block_on(billing::fetch_entitlement(&origin, &session_token))?;
+            let entitlement = runtime.block_on(account_machines::plan(&origin))?;
             if json {
                 println!("{}", billing::entitlement_json(&entitlement)?);
             } else {
@@ -3177,6 +3212,10 @@ pub struct RemoteLiveStatus {
     pub mode: crate::remote::RemoteNetworkMode,
     /// `None` when no daemon answered: the tunnel state is unknown, not down.
     pub relay_connected: Option<bool>,
+    /// Control-link history since the daemon started, so a flapping tunnel is visible even when
+    /// `relayConnected` happens to read `true` at the moment of the request.
+    #[serde(flatten)]
+    pub relay_health: crate::remote::relay_client::RelayControlHealth,
     /// The relay the gateway connects to in Relay mode.
     pub relay_url: Option<String>,
     /// `config` (saved relay URL) or `default` (built-in relay); `None` outside Relay mode.
@@ -3212,6 +3251,7 @@ fn live_status_from_daemon(status: &crate::daemon::DaemonRemoteStatus) -> Remote
         daemon: "running",
         mode: status.mode,
         relay_connected: status.relay_connected,
+        relay_health: status.relay_health.clone(),
         relay_url,
         relay_url_source,
     }
@@ -3238,6 +3278,7 @@ fn live_status_from_saved(
         daemon,
         mode: saved.mode,
         relay_connected: None,
+        relay_health: Default::default(),
         relay_url,
         relay_url_source,
     }
@@ -3346,8 +3387,11 @@ pub async fn enable_relay_after_enroll(
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     };
+    // Relay mode is now configured; say "enabled" only once the tunnel actually came up, so a
+    // user is not told remote access works while every phone/remote connect would fail.
+    let connected = matches!(&latest, Ok(status) if status.relay_connected == Some(true));
     RelayActivation {
-        outcome: "enabled",
+        outcome: if connected { "enabled" } else { "pending" },
         error: None,
         remote: match latest {
             Ok(status) => live_status_from_daemon(&status),
@@ -3380,6 +3424,10 @@ fn relay_activation_message(activation: &RelayActivation, relay_origin: &str) ->
     let remote = &activation.remote;
     match (activation.outcome, &activation.error) {
         ("enabled", _) => format!("Relay enabled through {relay_origin}."),
+        ("pending", _) => format!(
+            "Relay mode is on through {relay_origin}, but the tunnel has not connected yet; \
+             check `ferryx-cli remote status` (relayLastError shows why)."
+        ),
         ("saved", _) if remote.daemon == "unreachable" => format!(
             "A daemon owns the endpoint but did not answer; relay mode through {relay_origin} was saved \
              and applies when that daemon restarts."
@@ -3513,7 +3561,7 @@ fn enroll_and_start_service(
             // An install key carries no session: such a machine needs `ferryx account login`.
             if let Some(session) = session.as_deref() {
                 if let Err(error) = crate::account::enroll_client::save_account_session(&origin, session) {
-                    eprintln!("warning: the account session was not saved: {error}");
+                    eprintln!("warning: the account session was not saved: {error}; run `ferryx-cli account login --email <email>` to save one");
                 }
             }
             Ok::<_, UpCliError>(record)
@@ -3540,6 +3588,24 @@ fn enroll_and_start_service(
     };
     let activation =
         enable_relay_on_this_machine(&runtime, &record.relay_origin, daemon_wait, RELAY_CONNECT_WAIT);
+
+    // 7. Re-pair the account's other machines now. `up` on an already-enrolled machine used to
+    // change nothing, so a peer that had re-enrolled stayed unreachable until the GUI happened to
+    // reconcile. Best effort: a missing daemon or session leaves the summary unchanged.
+    if activation.remote.daemon == "running" {
+        let client = crate::daemon::DaemonClient::existing_only(std::time::Duration::from_secs(2));
+        match runtime.block_on(client.paired_host_reconcile()) {
+            Ok(report) if !report.paired.is_empty() => {
+                eprintln!("Re-paired {} account machine(s).", report.paired.len());
+            }
+            Ok(report) => {
+                for skip in &report.skipped {
+                    eprintln!("Account machine {} is not reachable yet: {}", skip.machine_id, skip.code);
+                }
+            }
+            Err(error) => eprintln!("warning: account machines were not re-paired: {}", error.code),
+        }
+    }
 
     Ok(UpSummary {
         cli_path: std::env::current_exe()
@@ -4115,6 +4181,13 @@ fn render_remote_live_status(remote: &RemoteLiveStatus) -> String {
         Some(connected) => text.push_str(&format!(" relayConnected={connected}")),
         None => text.push_str(" relayConnected=unknown"),
     }
+    let health = &remote.relay_health;
+    if health.relay_reconnect_count > 0 {
+        text.push_str(&format!(" relayReconnects={}", health.relay_reconnect_count));
+    }
+    if let Some(error) = &health.relay_last_error {
+        text.push_str(&format!(" relayLastError={error:?}"));
+    }
     if let (Some(url), Some(source)) = (&remote.relay_url, remote.relay_url_source) {
         text.push_str(&format!(" relayUrl={url} relayUrlSource={source}"));
     }
@@ -4144,7 +4217,268 @@ pub fn run_remote_cli(command: RemoteCliCommand) -> Result<(), String> {
             Ok(())
         }
         RemoteCliCommand::Pair(pair_command) => run_pair_cli(pair_command).map(|_| ()),
+        RemoteCliCommand::Hosts { json } => {
+            let runtime = account_cli_runtime().map_err(|error| error.message)?;
+            let client = crate::daemon::DaemonClient::existing_only(std::time::Duration::from_secs(2));
+            let hosts = runtime
+                .block_on(client.paired_host_list())
+                .map_err(|error| format!("{}: {}; is the Ferryx daemon running?", error.code, error.message))?;
+            if json {
+                println!("{}", serde_json::to_string(&hosts).map_err(|error| error.to_string())?);
+            } else if hosts.is_empty() {
+                println!("No paired machines.");
+            } else {
+                for host in &hosts {
+                    println!(
+                        "{}  {}  machine={} generation={} auth={:?} online={}{}",
+                        host.host_id,
+                        host.display_label,
+                        host.machine_id,
+                        host.generation.0,
+                        host.auth_status,
+                        host.online,
+                        host.unavailable_reason
+                            .as_deref()
+                            .map(|reason| format!(" unavailable={reason}"))
+                            .unwrap_or_default(),
+                    );
+                }
+            }
+            Ok(())
+        }
+        RemoteCliCommand::Repair { json } => {
+            let runtime = account_cli_runtime().map_err(|error| error.message)?;
+            let client = crate::daemon::DaemonClient::existing_only(std::time::Duration::from_secs(2));
+            let report = runtime
+                .block_on(client.paired_host_reconcile())
+                .map_err(|error| format!("{}: {}; is the Ferryx daemon running?", error.code, error.message))?;
+            if json {
+                println!("{}", serde_json::to_string(&report).map_err(|error| error.to_string())?);
+                return Ok(());
+            }
+            if let Some(blocked) = &report.blocked {
+                return Err(match blocked.as_str() {
+                    "NOT_SIGNED_IN" => "NOT_SIGNED_IN: this daemon holds no account session; run `ferryx-cli account login --email <email>` and retry".to_string(),
+                    other => format!("{other}: account reconciliation could not run"),
+                });
+            }
+            println!(
+                "re-paired={} already-usable={} skipped={}",
+                report.paired.len(),
+                report.already_usable.len(),
+                report.skipped.len()
+            );
+            for skip in &report.skipped {
+                println!("  skipped {}: {}", skip.machine_id, skip.code);
+            }
+            Ok(())
+        }
+        RemoteCliCommand::Forget { host } => {
+            let runtime = account_cli_runtime().map_err(|error| error.message)?;
+            let client = crate::daemon::DaemonClient::existing_only(std::time::Duration::from_secs(2));
+            runtime.block_on(async {
+                let hosts = client
+                    .paired_host_list()
+                    .await
+                    .map_err(|error| format!("{}: {}; is the Ferryx daemon running?", error.code, error.message))?;
+                let target = hosts
+                    .iter()
+                    .find(|row| row.host_id == host || row.machine_id == host)
+                    .ok_or_else(|| format!("HOST_NOT_FOUND: no paired machine {host}; see `ferryx-cli remote hosts`"))?;
+                client
+                    .paired_host_forget(target.host_id.clone(), target.generation)
+                    .await
+                    .map_err(|error| format!("{}: {}", error.code, error.message))?;
+                println!("Forgot {} ({})", target.host_id, target.display_label);
+                Ok::<(), String>(())
+            })
+        }
     }
+}
+
+pub const SESSION_EXIT_INVALID_OR_UNAVAILABLE: i32 = 2;
+pub const SESSION_EXIT_OTHER: i32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionCliCommand {
+    List { json: bool },
+    Send { id: String, text: String, json: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCliError {
+    pub message: String,
+    pub exit_code: i32,
+}
+
+impl SessionCliError {
+    pub fn invalid_or_unavailable(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            exit_code: SESSION_EXIT_INVALID_OR_UNAVAILABLE,
+        }
+    }
+
+    pub fn other(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            exit_code: SESSION_EXIT_OTHER,
+        }
+    }
+}
+
+const SESSION_USAGE: &str = "expected `ferryx session <list|send --id <sessionId> <text>> [--json]`";
+
+pub fn parse_session_cli<I, T>(args: I) -> Result<SessionCliCommand, String>
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<str>,
+{
+    let args = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_string())
+        .collect::<Vec<_>>();
+    if args.get(1).is_none_or(|arg| arg != "session") {
+        return Err(SESSION_USAGE.into());
+    }
+    match args.get(2).map(String::as_str) {
+        Some("list") => {
+            let mut json = false;
+            for arg in args.iter().skip(3) {
+                match arg.as_str() {
+                    "--json" if !json => json = true,
+                    other => return Err(format!("unknown session list option `{other}`\n{SESSION_USAGE}")),
+                }
+            }
+            Ok(SessionCliCommand::List { json })
+        }
+        Some("send") => {
+            let mut id: Option<String> = None;
+            let mut json = false;
+            let mut text_parts: Vec<String> = Vec::new();
+            let mut index = 3;
+            let mut literal_only = false;
+            while index < args.len() {
+                let arg = &args[index];
+                if literal_only {
+                    text_parts.push(arg.clone());
+                    index += 1;
+                    continue;
+                }
+                match arg.as_str() {
+                    "--" => {
+                        literal_only = true;
+                        index += 1;
+                    }
+                    "--json" if !json => {
+                        json = true;
+                        index += 1;
+                    }
+                    "--id" if id.is_none() => {
+                        let value = args
+                            .get(index + 1)
+                            .ok_or_else(|| format!("missing value for --id\n{SESSION_USAGE}"))?;
+                        if value.trim().is_empty() {
+                            return Err(format!("empty value for --id\n{SESSION_USAGE}"));
+                        }
+                        id = Some(value.clone());
+                        index += 2;
+                    }
+                    other if other.starts_with("--id=") && id.is_none() => {
+                        let value = &other["--id=".len()..];
+                        if value.trim().is_empty() {
+                            return Err(format!("empty value for --id\n{SESSION_USAGE}"));
+                        }
+                        id = Some(value.to_string());
+                        index += 1;
+                    }
+                    "--id" => return Err(format!("duplicate --id flag\n{SESSION_USAGE}")),
+                    other if other.starts_with("--id=") => {
+                        return Err(format!("duplicate --id flag\n{SESSION_USAGE}"))
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown session send option `{other}`\n{SESSION_USAGE}"));
+                    }
+                    value => {
+                        text_parts.push(value.to_string());
+                        index += 1;
+                    }
+                }
+            }
+            let Some(id) = id else {
+                return Err(format!("missing required --id <sessionId>\n{SESSION_USAGE}"));
+            };
+            if text_parts.is_empty() {
+                return Err(format!("missing required <text> argument\n{SESSION_USAGE}"));
+            }
+            Ok(SessionCliCommand::Send {
+                id,
+                text: text_parts.join(" "),
+                json,
+            })
+        }
+        _ => Err(SESSION_USAGE.into()),
+    }
+}
+
+fn session_error_from_ipc(error: crate::ipc::IpcError) -> SessionCliError {
+    use crate::ipc::IpcErrorCode;
+    let message = format!("{}: {}", error.code, error.message);
+    match error.code {
+        IpcErrorCode::HostUnavailable
+        | IpcErrorCode::SessionNotFound
+        | IpcErrorCode::NotFound
+        | IpcErrorCode::InvalidArgument => SessionCliError::invalid_or_unavailable(message),
+        _ => SessionCliError::other(message),
+    }
+}
+
+async fn execute_session_cli(
+    client: &crate::daemon::DaemonClient,
+    command: &SessionCliCommand,
+) -> Result<String, SessionCliError> {
+    match command {
+        SessionCliCommand::List { json } => {
+            let sessions = client
+                .list_sessions()
+                .await
+                .map_err(session_error_from_ipc)?;
+            if *json {
+                serde_json::to_string(&sessions).map_err(|e| SessionCliError::other(e.to_string()))
+            } else {
+                Ok(sessions.join("\n"))
+            }
+        }
+        SessionCliCommand::Send { id, text, json } => {
+            let bytes = text.as_bytes().to_vec();
+            let byte_len = bytes.len();
+            client
+                .write_terminal(id, bytes)
+                .await
+                .map_err(session_error_from_ipc)?;
+            if *json {
+                serde_json::to_string(&serde_json::json!({
+                    "ok": true,
+                    "sessionId": id,
+                    "bytes": byte_len,
+                }))
+                .map_err(|e| SessionCliError::other(e.to_string()))
+            } else {
+                Ok(format!("sent {byte_len} bytes to {id}"))
+            }
+        }
+    }
+}
+
+pub fn run_session_cli(command: SessionCliCommand) -> Result<(), SessionCliError> {
+    let runtime = account_cli_runtime()
+        .map_err(|error| SessionCliError::other(error.message))?;
+    let client = crate::daemon::DaemonClient::existing_only(std::time::Duration::ZERO);
+    let output = runtime.block_on(execute_session_cli(&client, &command))?;
+    if !output.is_empty() {
+        println!("{output}");
+    }
+    Ok(())
 }
 
 fn format_browser_cli_response(
@@ -5588,6 +5922,7 @@ mod tests {
                     daemon: "running",
                     mode: crate::remote::RemoteNetworkMode::Relay,
                     relay_connected: Some(true),
+                    relay_health: Default::default(),
                     relay_url: Some("https://relay.example".into()),
                     relay_url_source: Some("config"),
                 },
@@ -5605,7 +5940,7 @@ mod tests {
                     "machineRecordId": "rec",
                     "relayOrigin": "https://relay.example",
                     "relayActivation": "enabled",
-                    "remote": {"daemon": "running", "mode": "relay", "relayConnected": true, "relayUrl": "https://relay.example", "relayUrlSource": "config"}
+                    "remote": {"daemon": "running", "mode": "relay", "relayConnected": true, "relayReconnectCount": 0, "relayLastDisconnectAt": null, "relayLastError": null, "relayConnectedSince": null, "relayUrl": "https://relay.example", "relayUrlSource": "config"}
                 },
                 "service": {"supervised": false, "backend": "detached", "installed": true, "linger": null, "pid": 42, "reason": "systemd is not the init system"}
             })
@@ -5674,7 +6009,8 @@ mod tests {
         )
         .await;
 
-        assert_eq!(activation.outcome, "enabled", "{:?}", activation.error);
+        // Nothing listens on UP_TEST_RELAY, so the mode is saved but the tunnel never connects.
+        assert_eq!(activation.outcome, "pending", "{:?}", activation.error);
         assert_eq!(activation.remote.daemon, "running");
         assert_eq!(activation.remote.mode, crate::remote::RemoteNetworkMode::Relay);
         assert_eq!(activation.remote.relay_url.as_deref(), Some(UP_TEST_RELAY));
@@ -5767,6 +6103,10 @@ mod tests {
                 "daemon": "notRunning",
                 "mode": "relay",
                 "relayConnected": null,
+                "relayReconnectCount": 0,
+                "relayLastDisconnectAt": null,
+                "relayLastError": null,
+                "relayConnectedSince": null,
                 "relayUrl": UP_TEST_RELAY,
                 "relayUrlSource": "config"
             })
@@ -5838,6 +6178,7 @@ mod tests {
                 daemon,
                 mode: crate::remote::RemoteNetworkMode::Relay,
                 relay_connected: None,
+                relay_health: Default::default(),
                 relay_url: Some(relay_url.to_string()),
                 relay_url_source: Some("config"),
             },
@@ -9067,6 +9408,28 @@ mod tests {
     }
 
     #[test]
+    fn remote_cli_parses_hosts_repair_and_forget() {
+        assert_eq!(parse_remote_cli(["ferryx", "remote", "hosts"]).unwrap(), RemoteCliCommand::Hosts { json: false });
+        assert_eq!(parse_remote_cli(["ferryx", "remote", "hosts", "--json"]).unwrap(), RemoteCliCommand::Hosts { json: true });
+        assert_eq!(parse_remote_cli(["ferryx", "remote", "repair"]).unwrap(), RemoteCliCommand::Repair { json: false });
+        assert_eq!(
+            parse_remote_cli(["ferryx", "remote", "forget", "host-1"]).unwrap(),
+            RemoteCliCommand::Forget { host: "host-1".into() }
+        );
+        assert_eq!(parse_remote_cli(["ferryx", "remote", "status", "--json"]).unwrap(), RemoteCliCommand::Status { json: true });
+        for invalid in [
+            &["ferryx", "remote"][..],
+            &["ferryx", "remote", "forget"],
+            &["ferryx", "remote", "forget", "--json"],
+            &["ferryx", "remote", "forget", "a", "b"],
+            &["ferryx", "remote", "nope"],
+        ] {
+            let error = parse_remote_cli(invalid).expect_err("invalid remote command");
+            assert!(error.contains("repair"), "usage names the repair command: {error}");
+        }
+    }
+
+    #[test]
     fn account_enroll_cli_parses_code_and_optional_origin() {
         assert_eq!(
             parse_account_cli(["ferryx", "account", "enroll", "--code", "code-1"]).expect("parse"),
@@ -10001,6 +10364,153 @@ mod tests {
         // `Some(..)` — this assertion then sees `Some("")` instead of `None` and
         // the download path would send an empty `Cookie:` header.
         assert_eq!(crate::ipc::browser::cookie_header_from_cookies(&[]), None);
+    }
+
+    #[test]
+    fn session_cli_parses_list_and_send_with_flags() {
+        assert_eq!(
+            parse_session_cli(["ferryx-cli", "session", "list"]).expect("list"),
+            SessionCliCommand::List { json: false }
+        );
+        assert_eq!(
+            parse_session_cli(["ferryx-cli", "session", "list", "--json"]).expect("list json"),
+            SessionCliCommand::List { json: true }
+        );
+        assert_eq!(
+            parse_session_cli(["ferryx-cli", "session", "send", "--id", "s1", "hello world"])
+                .expect("send"),
+            SessionCliCommand::Send {
+                id: "s1".into(),
+                text: "hello world".into(),
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_session_cli([
+                "ferryx-cli",
+                "session",
+                "send",
+                "--json",
+                "--id=s2",
+                "--",
+                "-flag-like",
+                "arg",
+            ])
+            .expect("send json"),
+            SessionCliCommand::Send {
+                id: "s2".into(),
+                text: "-flag-like arg".into(),
+                json: true,
+            }
+        );
+    }
+
+    #[test]
+    fn session_cli_rejects_invalid_arguments() {
+        for bad in [
+            vec!["ferryx-cli", "session"],
+            vec!["ferryx-cli", "session", "unknown"],
+            vec!["ferryx-cli", "session", "list", "--bogus"],
+            vec!["ferryx-cli", "session", "send", "hello"],
+            vec!["ferryx-cli", "session", "send", "--id", "s1"],
+            vec!["ferryx-cli", "session", "send", "--id", "", "hello"],
+            vec!["ferryx-cli", "session", "send", "--id", "s1", "--id", "s2", "hello"],
+            vec!["ferryx-cli", "session", "send", "--id", "s1", "--bogus", "hello"],
+        ] {
+            assert!(parse_session_cli(&bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_cli_lists_and_sends_against_running_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, server, task) = up_test_daemon(dir.path()).await;
+
+        client
+            .register_workspace("ws-session-cli", dir.path().to_string_lossy().as_ref())
+            .await
+            .expect("register workspace");
+
+        let empty_json = execute_session_cli(&client, &SessionCliCommand::List { json: true })
+            .await
+            .expect("empty list");
+        assert_eq!(empty_json, "[]");
+
+        let spawned = client
+            .spawn_terminal_with_startup(
+                "req-session-cli-1".into(),
+                "ws-session-cli".into(),
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: Some(dir.path().to_string_lossy().to_string()),
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("spawn test session");
+        let session_id = spawned.session_id.clone();
+
+        let listed_plain = execute_session_cli(&client, &SessionCliCommand::List { json: false })
+            .await
+            .expect("list plain");
+        assert!(
+            listed_plain.lines().any(|line| line == session_id),
+            "expected {session_id} in {listed_plain:?}"
+        );
+
+        let listed_json = execute_session_cli(&client, &SessionCliCommand::List { json: true })
+            .await
+            .expect("list json");
+        let ids: Vec<String> = serde_json::from_str(&listed_json).expect("json array");
+        assert!(ids.contains(&session_id));
+
+        let sent_json = execute_session_cli(
+            &client,
+            &SessionCliCommand::Send {
+                id: session_id.clone(),
+                text: "echo DRAY_SESSION_CLI_OK\n".into(),
+                json: true,
+            },
+        )
+        .await
+        .expect("send to live session");
+        let receipt: serde_json::Value = serde_json::from_str(&sent_json).expect("receipt json");
+        assert_eq!(receipt["ok"], true);
+        assert_eq!(receipt["sessionId"], session_id);
+        assert_eq!(receipt["bytes"], "echo DRAY_SESSION_CLI_OK\n".len());
+
+        let missing_err = execute_session_cli(
+            &client,
+            &SessionCliCommand::Send {
+                id: "missing-session-id".into(),
+                text: "hi".into(),
+                json: false,
+            },
+        )
+        .await
+        .expect_err("unknown session must fail");
+        assert_eq!(missing_err.exit_code, SESSION_EXIT_INVALID_OR_UNAVAILABLE);
+
+        let absent_client = crate::daemon::DaemonClient::existing_only_at(
+            dir.path().join("absent.sock"),
+            std::time::Duration::ZERO,
+        );
+        let absent_err = execute_session_cli(&absent_client, &SessionCliCommand::List { json: false })
+            .await
+            .expect_err("absent daemon must fail");
+        assert_eq!(absent_err.exit_code, SESSION_EXIT_INVALID_OR_UNAVAILABLE);
+
+        let _ = client.close_terminal(&session_id).await;
+        server
+            .handle_remote_configure(crate::remote::RemoteGatewayConfig::default())
+            .await
+            .unwrap();
+        task.abort();
     }
 }
 

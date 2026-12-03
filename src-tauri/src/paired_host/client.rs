@@ -712,7 +712,7 @@ impl Operation {
                     | crate::agent_control::AgentControlOp::Answer { session_id, .. }
                     | crate::agent_control::AgentControlOp::Stop { session_id, .. }
                     | crate::agent_control::AgentControlOp::Wait { session_id, .. }
-                    | crate::agent_control::AgentControlOp::Acknowledge { session_id } => {
+                    | crate::agent_control::AgentControlOp::Acknowledge { session_id, .. } => {
                         if !crate::agent_transcript::is_valid_session_id(session_id) {
                             return Err(ClientError::local("INVALID_REQUEST"));
                         }
@@ -742,7 +742,7 @@ impl Operation {
                 // covers the host's readiness wait, its submit deadline and the start wait.
                 // An older host without the read store is never sent an acknowledgement.
                 if matches!(op, crate::agent_control::AgentControlOp::Acknowledge { .. }) {
-                    r.capability = Some(crate::agent_control::AGENT_CONTROL_ACK_CAPABILITY);
+                    r.capability = Some(crate::agent_control::required_capability(op, None));
                     r.method = Method::POST;
                 }
                 if let crate::agent_control::AgentControlOp::Deliver { observe_ms, .. } = op {
@@ -799,7 +799,7 @@ impl Operation {
                 | crate::agent_control::AgentControlOp::Answer { session_id, .. }
                 | crate::agent_control::AgentControlOp::Stop { session_id, .. }
                 | crate::agent_control::AgentControlOp::Wait { session_id, .. }
-                | crate::agent_control::AgentControlOp::Acknowledge { session_id } => {
+                | crate::agent_control::AgentControlOp::Acknowledge { session_id, .. } => {
                     r.segments.push(session_id.clone());
                     if matches!(op, crate::agent_control::AgentControlOp::Wait { .. }) {
                         r.segments.push("wait".into());
@@ -915,6 +915,10 @@ impl Operation {
                     }))
                     .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
+            }
+            Self::AgentControl { op: crate::agent_control::AgentControlOp::Acknowledge { expected_episode: Some(episode), .. }, .. } => {
+                r.body = Some(serde_json::to_vec(&serde_json::json!({ "expectedEpisode": episode }))
+                    .map_err(|_| ClientError::local("INVALID_REQUEST"))?);
             }
             Self::AgentControl { op, fence } if op.is_input_mutation() => {
                 r.method = Method::POST;

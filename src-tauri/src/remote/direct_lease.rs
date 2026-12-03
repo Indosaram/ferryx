@@ -215,6 +215,11 @@ pub async fn request_lease_from_account(
     if status.as_u16() == 402 {
         return Ok(Err(LeaseRefusal::RemoteSuspended));
     }
+    // The account no longer has this machine: its enrollment was revoked (or the record removed).
+    // The lease it still holds must stop authorising the direct path now, not at its own expiry.
+    if status.as_u16() == 404 {
+        return Ok(Err(LeaseRefusal::NotEnrolled));
+    }
 
     if !status.is_success() {
         return Ok(Err(LeaseRefusal::ServerError(status.as_u16())));
@@ -230,6 +235,8 @@ pub async fn request_lease_from_account(
 #[derive(Debug, PartialEq, Eq)]
 pub enum LeaseRefusal {
     RemoteSuspended,
+    /// The account answered 404 for this machine: the enrollment no longer exists.
+    NotEnrolled,
     ServerError(u16),
     ClientError(String),
 }
@@ -241,7 +248,8 @@ pub enum LeaseAttempt {
     Renewed,
     /// No new lease. The current lease (if any) stays authoritative until its own expiry.
     Kept,
-    /// The account refused remote access (`402 REMOTE_SUSPENDED`): the lease was revoked.
+    /// The account refused remote access (`402 REMOTE_SUSPENDED`) or no longer has this machine
+    /// (`404`): the lease was revoked.
     Revoked,
 }
 
@@ -293,6 +301,11 @@ pub async fn renew_host_lease(state: &HostLeaseState, context: &HostLeaseContext
             state.revoke();
             LeaseAttempt::Revoked
         }
+        Ok(Err(LeaseRefusal::NotEnrolled)) => {
+            tracing::warn!("account has no enrollment for this machine; dropping the direct-path lease");
+            state.revoke();
+            LeaseAttempt::Revoked
+        }
         Ok(Err(refusal)) => {
             tracing::warn!(
                 ?refusal,
@@ -311,18 +324,38 @@ pub async fn renew_host_lease(state: &HostLeaseState, context: &HostLeaseContext
 }
 
 /// Renewal loop: acquires the first lease immediately, refreshes every
-/// [`DEFAULT_RENEWAL_INTERVAL`], and retries every [`RENEWAL_RETRY_INTERVAL`] after a refusal or
-/// a network error. A refused host keeps retrying, so resolving the account restores the direct
+/// [`DEFAULT_RENEWAL_INTERVAL`], and retries after a refusal or a network error on the
+/// [`renewal_retry_after`] schedule. A refused host keeps retrying, so resolving the account restores the direct
 /// path without restarting the daemon.
 pub async fn run_host_lease_renewal(state: Arc<HostLeaseState>, context: HostLeaseContext) {
+    let mut failures = 0u32;
     loop {
         let attempt = renew_host_lease(&state, &context).await;
         let interval = match attempt {
-            LeaseAttempt::Renewed => DEFAULT_RENEWAL_INTERVAL,
-            LeaseAttempt::Kept | LeaseAttempt::Revoked => RENEWAL_RETRY_INTERVAL,
+            LeaseAttempt::Renewed => {
+                failures = 0;
+                DEFAULT_RENEWAL_INTERVAL
+            }
+            LeaseAttempt::Kept | LeaseAttempt::Revoked => {
+                failures = failures.saturating_add(1);
+                renewal_retry_after(failures)
+            }
         };
         tokio::time::sleep(interval).await;
     }
+}
+
+/// Longest wait between renewal retries: a suspended or unreachable account keeps being
+/// retried (so resolving it restores the direct path) without a request and a warning a minute.
+pub const RENEWAL_RETRY_MAX: Duration = Duration::from_secs(30 * 60);
+
+/// Wait before the next renewal after `failures` consecutive refusals or network errors:
+/// [`RENEWAL_RETRY_INTERVAL`] doubling per failure, capped at [`RENEWAL_RETRY_MAX`].
+pub fn renewal_retry_after(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(16);
+    RENEWAL_RETRY_INTERVAL
+        .saturating_mul(1u32 << shift)
+        .min(RENEWAL_RETRY_MAX)
 }
 
 /// Turns lease revocation or real expiry into the host's stop signal for live account bridges.

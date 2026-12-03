@@ -72,7 +72,11 @@ beforeEach(() => {
   clearHmrWorkspaceState();
   vi.mocked(dispatchNotification).mockClear();
 });
-afterEach(() => { resetDaemonAttentionForTest(); clearWorkspaceSnapshot(); });
+afterEach(() => {
+  vi.useRealTimers();
+  resetDaemonAttentionForTest();
+  clearWorkspaceSnapshot();
+});
 
 describe("groupOf", () => {
   it("reads the daemon group and maps only an older peer's state", () => {
@@ -170,10 +174,12 @@ describe("desktop notifications from the attention group", () => {
     expect(dispatchNotification).toHaveBeenCalledTimes(1);
   });
 
-  it("fires once on entering needsYou or unread, never on working or seen, and again on re-entry", () => {
+  it("fires once on entering needsYou or unread, never on working or seen, and again on re-entry", async () => {
+    vi.useFakeTimers();
     const { decisions } = harness();
     act(() => { applyDaemonSessions([fleet("b2", "working", 1)]); });
     act(() => { applyDaemonSessions([fleet("b2", "unread", 2)]); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
     act(() => { applyDaemonSessions([fleet("b2", "unread", 3, "done: tests pass")]); });
     act(() => { applyDaemonSessions([fleet("b2", "seen", 4)]); });
     act(() => { applyDaemonSessions([fleet("b2", "needsYou", 5)]); });
@@ -222,7 +228,7 @@ describe("releasing unseen attention recalls its banner", () => {
   /** A real reducer edge: a background pane finishes unseen, exactly as a title report would. */
   function leaveUnseen(result: { current: ReturnType<typeof useWorkspaceStore> }, tabId: string, sessionId: string) {
     act(() => result.current.dispatchWorkspaceAction({
-      type: "SESSION_SCREEN_ACTIVITY", tabId, sessionId, state: "blocked", ruleId: "approval",
+      type: "SESSION_SCREEN_ACTIVITY", tabId, sessionId, state: "blocked", ruleId: "approval", observed: false,
     } as WorkspaceAction));
   }
 
@@ -236,10 +242,10 @@ describe("releasing unseen attention recalls its banner", () => {
 
   it("a pane interaction acknowledges the completion through the store and recalls it", () => {
     const { result, seen, recalled } = seenHarness();
-    leaveUnseen(result, "tab-2", "s2");
-    act(() => { window.dispatchEvent(new CustomEvent("ferryx:session-interacted", { detail: { sessionId: "s2" } })); });
-    expect(seen).toEqual([{ workspaceId: "ws", sessionId: "s2" }]);
-    expect(recalled).toEqual([expect.objectContaining({ workspaceId: "ws", sessionId: "s2" })]);
+    leaveUnseen(result, "tab-1", "s1");
+    act(() => { window.dispatchEvent(new CustomEvent("ferryx:session-interacted", { detail: { sessionId: "s1" } })); });
+    expect(seen).toEqual([{ workspaceId: "ws", sessionId: "s1" }]);
+    expect(recalled).toEqual([expect.objectContaining({ workspaceId: "ws", sessionId: "s1" })]);
   });
 
   it("a parked project's acknowledgment names that project, not the mounted one", () => {

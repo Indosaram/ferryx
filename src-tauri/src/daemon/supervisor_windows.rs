@@ -3,7 +3,7 @@
 //!
 //! Every generation is a staged, immutable copy of the daemon runtime
 //! ([`crate::daemon::runtime_stage`]) under `%LOCALAPPDATA%\Ferryx\daemon-runtime\<key>`, and gets
-//! its own task `Ferryx\<name>-<key>` that runs `<staged ferryx.exe> --daemon-supervisor`. A task
+//! its own task `Ferryx\<name>-<key>` that runs `<staged ferryx-daemon.exe> --daemon-supervisor`. A task
 //! never points at the GUI's executable, so replacing or removing the app leaves every running
 //! daemon's binary untouched.
 //!
@@ -614,7 +614,7 @@ pub fn task_registered(scheduler: &mut dyn TaskScheduler, name: &str) -> bool {
     !matches!(scheduler.run(&["/Query", "/TN", name]), Ok(false))
 }
 
-/// The daemon executable a watchdog spawns: its own staged runtime (`<root>/<key>/ferryx.exe`),
+/// The daemon executable a watchdog spawns: its own staged runtime (`<root>/<key>/ferryx-daemon.exe`),
 /// never the GUI's executable. `current_exe` and `runtime_root` are already resolved.
 pub fn staged_daemon_executable(current_exe: &Path, runtime_root: &Path) -> Result<PathBuf> {
     let inside = current_exe.strip_prefix(runtime_root).map_err(|_| {
@@ -1568,6 +1568,22 @@ mod tests {
                 .join("Ferryx")
                 .join("daemon-runtime")
                 .join(key)
+                .join(crate::daemon::runtime_stage::WINDOWS_DAEMON_FILE_NAME);
+            std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+            std::fs::write(&executable, key.as_bytes()).unwrap();
+            StagedRuntime {
+                key: key.to_string(),
+                executable,
+            }
+        }
+
+        /// A legacy generation staged under the pre-rename `ferryx.exe` name.
+        fn staged_legacy(&self, key: &str) -> StagedRuntime {
+            let executable = self
+                .local
+                .join("Ferryx")
+                .join("daemon-runtime")
+                .join(key)
                 .join("ferryx.exe");
             std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
             std::fs::write(&executable, key.as_bytes()).unwrap();
@@ -1691,7 +1707,7 @@ mod tests {
 
     #[test]
     fn strip_logon_trigger_removes_only_the_trigger() {
-        let xml = render_task_xml("DESKTOP-1\\sook", r"C:\rt\k\ferryx.exe", SUPERVISOR_ARG);
+        let xml = render_task_xml("DESKTOP-1\\sook", r"C:\rt\k\ferryx-daemon.exe", SUPERVISOR_ARG);
         let stripped = strip_logon_trigger(&xml);
         assert!(!has_logon_trigger(&stripped), "{stripped}");
         assert!(stripped.contains("<Triggers>\n  </Triggers>"), "{stripped}");
@@ -1755,6 +1771,27 @@ mod tests {
     }
 
     #[test]
+    fn legacy_staged_generation_with_alive_owner_loses_only_its_logon_trigger() {
+        let f = Fixture::new();
+        let old = f.staged_legacy("v1-00000001");
+        let new = f.staged("v2-00000002");
+        let old_name = "Ferryx\\Daemon-v1-00000001";
+        let new_name = "Ferryx\\Daemon-v2-00000002";
+        let old_definition = f.definition(&old);
+        write_task_xml(&f.xml_path(old_name), &old_definition).unwrap();
+        let mut scheduler = FakeScheduler::default().with_task(old_name, &old_definition);
+
+        assert_eq!(register_for_login_with(&f.env(), &new, &mut scheduler), Ok(true));
+
+        let demoted = &scheduler.registered[old_name];
+        assert!(!has_logon_trigger(demoted), "{demoted}");
+        assert_eq!(task_command(demoted).as_deref(), old.executable.to_str());
+        assert!(demoted.contains("ferryx.exe"));
+        assert!(has_logon_trigger(&scheduler.registered[new_name]));
+        assert!(scheduler.registered[new_name].contains("ferryx-daemon.exe"));
+    }
+
+    #[test]
     fn a_vanished_older_task_only_loses_its_record() {
         let f = Fixture::new();
         let old = f.staged("v1-00000001");
@@ -1780,7 +1817,7 @@ mod tests {
 
     #[test]
     fn strip_login_launch_removes_the_trigger_and_restart_on_failure_only() {
-        let xml = render_task_xml("DESKTOP-1\\sook", r"C:\rt\k\ferryx.exe", SUPERVISOR_ARG);
+        let xml = render_task_xml("DESKTOP-1\\sook", r"C:\rt\k\ferryx-daemon.exe", SUPERVISOR_ARG);
         assert!(has_login_launch(&xml));
         let stripped = strip_login_launch(&xml);
         assert!(!has_login_launch(&stripped), "{stripped}");
@@ -2024,7 +2061,7 @@ mod tests {
     #[test]
     fn registered_executables_cover_every_recorded_task() {
         let f = Fixture::new();
-        let old = f.staged("v1-00000001");
+        let old = f.staged_legacy("v1-00000001");
         let new = f.staged("v2-00000002");
         write_task_xml(&f.xml_path("Ferryx\\Daemon-v1-00000001"), &f.definition(&old)).unwrap();
         write_task_xml(&f.xml_path("Ferryx\\Daemon-v2-00000002"), &f.definition(&new)).unwrap();
@@ -2036,14 +2073,18 @@ mod tests {
     #[test]
     fn watchdog_spawns_only_its_own_staged_runtime() {
         let root = Path::new(r"C:\Users\u\AppData\Local\Ferryx\daemon-runtime");
-        let staged = root.join("v1-00000001").join("ferryx.exe");
+        let staged = root.join("v1-00000001").join("ferryx-daemon.exe");
         assert_eq!(staged_daemon_executable(&staged, root), Ok(staged.clone()));
         assert_eq!(generation_key_of(&staged).as_deref(), Some("v1-00000001"));
+        let legacy_staged = root.join("v1-00000001").join("ferryx.exe");
+        assert_eq!(staged_daemon_executable(&legacy_staged, root), Ok(legacy_staged.clone()));
+        assert_eq!(generation_key_of(&legacy_staged).as_deref(), Some("v1-00000001"));
         assert!(staged_daemon_executable(
             Path::new(r"C:\Program Files\Ferryx\ferryx.exe"),
             root
         )
         .is_err());
+        assert!(staged_daemon_executable(&root.join("ferryx-daemon.exe"), root).is_err());
         assert!(staged_daemon_executable(&root.join("ferryx.exe"), root).is_err());
     }
 

@@ -830,6 +830,72 @@ mod tests {
         )
     }
 
+    #[test]
+    fn delayed_submit_fenced_cannot_resurrect_a_withdrawn_pane() {
+        use crate::notification::service::test_support::FakePermissionProvider;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DelayedBackend {
+            fence: Arc<NotificationOrderFence>,
+            target: NotificationTarget,
+            withdraw_seq: u64,
+            recalls: Arc<FakeBackend>,
+            shown: Arc<AtomicUsize>,
+        }
+        impl NativeNotificationBackend for DelayedBackend {
+            fn submit(&self, _content: &NotificationContent) -> Result<(), String> {
+                self.shown.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn submit_fenced(
+                &self,
+                content: &NotificationContent,
+                superseded: &(dyn Fn() -> bool + Send + Sync),
+            ) -> Result<(), String> {
+                // Dispatch has claimed the fence but has not registered its OS banner yet.
+                // Settle the actual service withdrawal at that exact seam, without timing luck.
+                ipc_test_service(&self.recalls).withdraw_sequenced(
+                    &self.target,
+                    &self.fence,
+                    self.withdraw_seq,
+                )?;
+                assert!(superseded(), "withdrawal must supersede the delayed submit");
+                if !superseded() {
+                    self.submit(content)?;
+                }
+                Ok(())
+            }
+        }
+
+        let fence = Arc::new(NotificationOrderFence::default());
+        let dispatch_seq = fence.next_seq();
+        let withdraw_seq = fence.next_seq();
+        let target = ipc_test_target("delayed-submit");
+        let shown = Arc::new(AtomicUsize::new(0));
+        let recalls = Arc::new(FakeBackend::default());
+        let service = NotificationService::new(
+            Box::new(FakePermissionProvider::new(macos_status(
+                NotificationAuthorization::Authorized,
+            ))),
+            Box::new(DelayedBackend {
+                fence: Arc::clone(&fence),
+                target: target.clone(),
+                withdraw_seq,
+                recalls: Arc::clone(&recalls),
+                shown: Arc::clone(&shown),
+            }),
+        );
+        let result = service.dispatch_sequenced(&ipc_test_request(&target), &fence, dispatch_seq);
+        assert!(result.submitted, "a superseded submission is not a backend error");
+        assert_eq!(recalls.withdrawn_count(), 1);
+        assert_eq!(shown.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            service.dispatch_sequenced(&ipc_test_request(&target), &fence, dispatch_seq),
+            DispatchNotificationResult::suppressed(),
+        );
+    }
+
     #[tokio::test]
     async fn withdraw_allocates_monotonic_sequences_and_delegates_cleanly() {
         // Given: the process-wide fence the commands share and a fake backend.

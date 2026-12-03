@@ -20,7 +20,6 @@ cli = ["agent", "maho-relay", "dep:clap", "dep:tracing-subscriber"]
 ferryx-rd-proto = { path = "../ferryx-rd-proto" }
 ferryx-rd-net = { path = "../ferryx-rd-net" }
 ferryx-rd-decode = { path = "../ferryx-rd-decode", default-features = false }
-ferryx-rd-render = { path = "../ferryx-rd-render" }
 tokio.workspace = true
 anyhow.workspace = true
 tracing.workspace = true

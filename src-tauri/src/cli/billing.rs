@@ -13,10 +13,9 @@
 //! 503 BILLING_UNCONFIGURED
 //! ```
 //!
-//! The read is account-session authenticated: `Authorization: Bearer <session>`, the same credential
-//! the desktop and web clients hold (`account/service.rs` resolves it with `user_for_session`). The
-//! machine's enrolled Ed25519 identity is deliberately not sent here — that route does not accept it,
-//! and the CLI does not invent an auth scheme.
+//! Account reads prefer `Authorization: Bearer <session>`. The CLI dispatcher also accepts the
+//! enrolled Ed25519 identity through `account_machines`, using method/path-bound proofs accepted
+//! by the account service. Billing mutations remain session-only.
 //!
 //! Sibling billing routes stay off the CLI surface: `POST /api/account/v1/billing/checkout` answers
 //! `200 {"url":"https://...lemonsqueezy.com/..."}` and `POST /api/account/v1/billing/quantity`
@@ -358,11 +357,13 @@ fn explained_error(
         PLAN_LIMIT_REACHED => {
             if let Some(limit) = PlanLimitDetails::from_details(details) {
                 text.push_str(&format!(
-                    "\n  Plan {}: limit {}, used {}.",
-                    limit.plan, limit.limit, limit.used
+                    "\n  {}/{} machines used (plan {}).",
+                    limit.used, limit.limit, limit.plan
                 ));
             }
-            text.push_str(&format!("\n  Remove a computer or upgrade: {PRICING_URL}"));
+            text.push_str("\n  Run `ferryx-cli account machines` to list and `ferryx-cli account machines remove <id>` to free a slot.");
+            text.push_str("\n  Enrollment was not saved. Local machine/attach identity files may already exist; they are retained for retry, not enrolled or deleted. Existing enrollment, if any, is unchanged.");
+            text.push_str(&format!("\n  Or upgrade: {PRICING_URL}"));
         }
         REMOTE_SUSPENDED => {
             if let Some(suspension) = SuspensionDetails::from_details(details) {

@@ -1,18 +1,39 @@
 // The attention group a session is drawn under. The daemon judges it once (Rust
 // `attention_group` in crates/ferryx-hub/src/supervisor/panel_contract.rs); every surface reads it
-// through `groupOf`. The state mapping below exists only for older peers and for panes the daemon
-// sent no entry for, and it is the only state-to-group mapping in ui/src.
+// through `groupOf`, which also protects fresh local terminal evidence from an older Seen snapshot.
+// This is the only state-to-group mapping in ui/src.
 import type { TerminalActivity } from "./activity";
 import type { Attention, AttentionGroup, FleetSession } from "./supervisorPanel/contract";
 
 export type { Attention, AttentionGroup } from "./supervisorPanel/contract";
 
 /** The daemon's judgment per backend session id; a session without one is absent. */
-export type AttentionBySessionId = Readonly<Record<string, Pick<Attention, "group">>>;
+export type SessionAttention = Pick<Attention, "group"> & {
+  readonly axes?: Attention["axes"];
+  readonly episodeId?: string | null;
+  readonly completedAtMs?: number | null;
+  readonly lastSeenAtMs?: number | null;
+  readonly leaseExpiresAtMs?: number | null;
+  readonly failed?: boolean;
+  readonly outcome?: "done" | "error" | null;
+  readonly read?: boolean;
+  readonly kind?: TerminalActivity["kind"];
+  /** Positive process-exit evidence, not inferred from an idle or Seen snapshot. */
+  readonly exited?: boolean;
+};
+
+export type AttentionBySessionId = Readonly<Record<string, SessionAttention>>;
 
 export type GroupSource = {
-  /** The daemon's judgment; wins whenever present. */
-  readonly attention?: Pick<Attention, "group"> | null;
+  /** The daemon's judgment, fused with fresh local terminal evidence. */
+  readonly attention?: SessionAttention | null;
+  readonly source?: "screen" | "title";
+  readonly episodeId?: string | null;
+  readonly episodeAtMs?: number;
+  readonly completedAtMs?: number | null;
+  readonly lastSeenAtMs?: number | null;
+  readonly outcome?: "done" | "error" | null;
+  readonly health?: FleetSession["health"];
   /** Old-peer fallback: a FleetSession state or a local pane activity state. */
   readonly state?: string | null;
   /** A local pane activity the owner has already looked at. */
@@ -22,8 +43,33 @@ export type GroupSource = {
 };
 
 export function groupOf(source: GroupSource): AttentionGroup {
-  if (source.attention) return source.attention.group;
-  if (source.failed) return "needsYou";
+  const daemon = source.attention;
+  if (daemon?.group === "needsYou" || daemon?.group === "unread") return daemon.group;
+  if (daemon?.group === "working" && (daemon.leaseExpiresAtMs == null || daemon.leaseExpiresAtMs > Date.now())) return "working";
+  const hasLocalEvidence = source.source === "screen" || source.source === "title" || source.seen !== undefined;
+  const episodeMatchedRead = daemon?.read === true && daemon.episodeId != null && daemon.episodeId === source.episodeId;
+  const daemonSeen = Boolean(daemon?.axes ? (daemon.group === "seen" || daemon.axes.read === "read") : daemon?.read === true);
+  const daemonAcknowledged = !hasLocalEvidence && source.state !== "working" && daemonSeen;
+  const acknowledged = Boolean(source.seen) || episodeMatchedRead || daemonAcknowledged;
+  if (!acknowledged && (source.failed || source.health?.type === "failed" || source.outcome === "error" || daemon?.failed || daemon?.outcome === "error")) return "needsYou";
+  if (daemon) {
+    const liveLocal = (source.source === "screen" || source.source === "title")
+      && (source.state === "working" || source.state === "waiting") && !source.seen;
+    if (daemon.group === "seen" && liveLocal && !episodeMatchedRead && !daemon.exited) {
+      return source.state === "working" ? "working" : "needsYou";
+    }
+    if (daemon.group === "seen" && (daemonAcknowledged || episodeMatchedRead)) return "seen";
+    const completedAtMs = daemon.completedAtMs ?? source.completedAtMs;
+    const lastSeenAtMs = daemon.lastSeenAtMs ?? source.lastSeenAtMs;
+    if (completedAtMs != null) {
+      return lastSeenAtMs == null || completedAtMs > lastSeenAtMs ? "unread" : "seen";
+    }
+    if (daemon.group === "seen") return "seen";
+    // An expired working lease is no longer evidence of ongoing work.
+  }
+  if (source.state !== "working" && source.state !== "waiting" && source.state !== "blocked" && source.completedAtMs != null) {
+    return source.lastSeenAtMs == null || source.completedAtMs > source.lastSeenAtMs ? "unread" : "seen";
+  }
   switch (source.state) {
     case "working":
       return "working";
@@ -72,9 +118,18 @@ export function backendSessionIdOf(sessionRef: string): string {
 
 /** The judged sessions of a panel snapshot, keyed by backend session id. */
 export function attentionBySessionIdOf(sessions: readonly FleetSession[]): AttentionBySessionId {
-  const result: Record<string, Pick<Attention, "group">> = {};
+  const result: Record<string, SessionAttention> = {};
   for (const session of sessions) {
-    if (session.attention) result[backendSessionIdOf(session.sessionRef)] = { group: session.attention.group };
+    if (session.attention) {
+      const { episodeId, completedAtMs, lastSeenAtMs, leaseExpiresAtMs, outcome } = session;
+      result[backendSessionIdOf(session.sessionRef)] = {
+        group: session.attention.group,
+        episodeId, completedAtMs, lastSeenAtMs, leaseExpiresAtMs, outcome,
+        ...(session.health?.type === "failed" ? { failed: true } : {}),
+        read: session.attention.axes?.read === "read",
+        ...(session.pendingPrompt ? { kind: session.pendingPrompt.kind === "question" ? "question" : "permission" } as const : {}),
+      };
+    }
   }
   return result;
 }
@@ -86,10 +141,24 @@ export function attentionBySessionIdOf(sessions: readonly FleetSession[]): Atten
  */
 export function withAttention(
   activity: TerminalActivity | undefined,
-  attention: Pick<Attention, "group"> | undefined,
+  attention: SessionAttention | undefined,
 ): TerminalActivity | undefined {
   if (!attention) return activity;
-  if (activity) return { ...activity, attention };
-  const state = activityStateOfGroup(attention.group);
-  return state === null ? undefined : { state, title: "", isAgent: true, attention };
+  const group = groupOf({ ...activity, attention });
+  const state = activityStateOfGroup(group);
+  if (!activity && state === null) return undefined;
+  const metadata = {
+    ...(attention.failed !== undefined ? { failed: attention.failed } : {}),
+    ...(attention.outcome != null ? { outcome: attention.outcome } : {}),
+    // Never manufacture a matching local episode identity from the snapshot being compared.
+    ...(attention.episodeId !== undefined && !activity ? { episodeId: attention.episodeId } : {}),
+    ...(attention.kind !== undefined ? { kind: attention.kind } : {}),
+    ...(attention.completedAtMs !== undefined ? { completedAtMs: attention.completedAtMs } : {}),
+    ...(attention.lastSeenAtMs != null
+      ? {
+          lastSeenAtMs: activity?.lastSeenAtMs != null ? Math.max(activity.lastSeenAtMs, attention.lastSeenAtMs) : attention.lastSeenAtMs,
+        }
+      : {}),
+  };
+  return { ...(activity ?? { state: state!, title: "", isAgent: true }), ...metadata, attention };
 }

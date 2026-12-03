@@ -740,7 +740,12 @@ pub async fn billing_entitlement(
     headers: HeaderMap,
 ) -> Result<Json<EntitlementResponse>, ApiError> {
     require_billing_enabled(&state)?;
-    let user = session_user(&state, &headers).await?;
+    let auth_state = state.clone();
+    let user = crate::ipc::run_blocking(move || {
+        Ok(crate::account::service::authenticate_account_reader(
+            &auth_state, &headers, "GET", "/api/account/v1/billing/entitlement",
+        ))
+    }).await.map_err(|error| ApiError::internal(format!("account authentication failed: {error}")))??;
     let evaluation = evaluate_user(&state, &user.user_id, billing_now()).await?;
     Ok(Json(EntitlementResponse::from_evaluation(&evaluation, config.paid_plans)))
 }

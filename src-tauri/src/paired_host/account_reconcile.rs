@@ -236,7 +236,12 @@ impl PairedHostService {
             if self.reconcile_state.is_parked(&machine.machine_id).await {
                 continue;
             }
-            if self.account_machine_already_usable(&machine, &paired).await {
+            let current = machine.epoch();
+            // A matching epoch only proves the host did not re-enroll. A host that refused this
+            // client's attach key dropped the binding without changing its epoch, so it is
+            // re-paired even though the inventory row still looks current.
+            let key_refused = super::attach::attach_key_refused(&machine.machine_id);
+            if !key_refused && self.account_machine_already_usable(&machine, &paired).await {
                 report.already_usable.push(machine.machine_id);
                 continue;
             }
@@ -248,6 +253,7 @@ impl PairedHostService {
             drop(claim);
             match result {
                 Ok(host_id) => {
+                    super::attach::clear_attach_key_refused(&machine.machine_id);
                     self.seed_account_platform(&machine).await;
                     report.paired.push(host_id);
                 }

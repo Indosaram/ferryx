@@ -65,8 +65,9 @@ pub async fn cmd_agent_state_reset<R: tauri::Runtime>(
 pub async fn cmd_agent_acknowledge_outcome(
     daemon_client: tauri::State<'_, std::sync::Arc<crate::daemon::client::DaemonClient>>,
     session_id: String,
+    expected_episode: Option<String>,
 ) -> Result<(), super::IpcError> {
-    daemon_client.acknowledge_agent_outcome(&session_id).await?;
+    daemon_client.acknowledge_agent_outcome_episode(&session_id, expected_episode).await?;
     Ok(())
 }
 

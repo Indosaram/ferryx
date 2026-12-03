@@ -1363,8 +1363,50 @@ impl AuthManager {
     }
 
     pub fn authorizes_attach_key_bytes(&self, attach_public_key: &[u8]) -> bool {
-        self.device_for_attach_key_bytes(attach_public_key).is_some()
-            || self.live_pairing_capability_accepts_attach_key_bytes(attach_public_key)
+        if self.touch_attach_key(&STANDARD.encode(attach_public_key)) {
+            return true;
+        }
+        self.live_pairing_capability_accepts_attach_key_bytes(attach_public_key)
+    }
+
+    /// Accepts `attach_public_key` when a live device holds it, and counts the attach as that
+    /// device being seen. A paired machine that only ever attaches (never presents a bearer
+    /// token) otherwise ages past `DEVICE_IDLE_EXPIRY_SECS` and every later attach is refused
+    /// with ATTACH_KEY_NOT_BOUND even though nothing about the pairing changed.
+    fn touch_attach_key(&self, attach_public_key_b64: &str) -> bool {
+        let key = attach_public_key_b64.trim();
+        if key.is_empty() {
+            return false;
+        }
+        let now = unix_now();
+        let touched = {
+            let mut devices = self.devices.write();
+            match devices.values_mut().find(|device| {
+                !device.revoked
+                    && now.saturating_sub(device.last_seen_at) <= DEVICE_IDLE_EXPIRY_SECS
+                    && device.attach_public_key.as_deref() == Some(key)
+            }) {
+                Some(device) => {
+                    device.last_seen_at = now;
+                    true
+                }
+                None => false,
+            }
+        };
+        if touched && self.last_persisted_at.read().elapsed() >= LAST_SEEN_PERSIST_INTERVAL {
+            // Called from the attach handshake on an async worker: the snapshot write is
+            // synchronous disk IO, so it goes to a blocking thread instead of stalling the worker.
+            // Stamping first keeps a burst of attaches from queueing a write each.
+            *self.last_persisted_at.write() = Instant::now();
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => {
+                    let manager = self.clone();
+                    drop(runtime.spawn_blocking(move || manager.persist_best_effort()));
+                }
+                Err(_) => self.persist_best_effort(),
+            }
+        }
+        touched
     }
 
     pub fn list_devices(&self) -> Vec<DeviceInfo> {
@@ -2783,6 +2825,34 @@ mod tests {
             !manager.authorizes_attach_key_bytes(expired_key_bytes),
             "expired capability key must not authorize"
         );
+    }
+
+    #[test]
+    fn an_attach_keeps_an_attach_only_device_from_idling_out() {
+        let manager = AuthManager::new();
+        let key: &[u8] = b"attach-only-machine-key-bytes-32";
+        manager
+            .register_scoped_pairing_capability_with_attach(
+                "cap-attach-only",
+                DevicePermission::Control,
+                DeviceAccessScope::Machine,
+                Some(STANDARD.encode(key)),
+            )
+            .expect("register capability");
+        let (_token, device) = manager
+            .exchange_pairing_code("cap-attach-only", "Peer Machine")
+            .expect("exchange capability");
+        // A day short of the idle expiry: still live, and the attach must renew it.
+        let nearly_idle = unix_now().saturating_sub(DEVICE_IDLE_EXPIRY_SECS - 86_400);
+        manager.devices.write().get_mut(&device.id).expect("device").last_seen_at = nearly_idle;
+        assert!(manager.authorizes_attach_key_bytes(key));
+        let renewed = manager.devices.read().get(&device.id).expect("device").last_seen_at;
+        assert!(renewed > nearly_idle, "a successful attach must count as the device being seen");
+        // Past the expiry it stays refused: an attach never revives an idled-out device.
+        manager.devices.write().get_mut(&device.id).expect("device").last_seen_at =
+            unix_now().saturating_sub(DEVICE_IDLE_EXPIRY_SECS + 10);
+        manager.backdate_pairing_code("cap-attach-only", Duration::from_secs(601));
+        assert!(!manager.authorizes_attach_key_bytes(key));
     }
 }
 

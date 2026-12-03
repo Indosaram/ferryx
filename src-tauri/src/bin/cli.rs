@@ -2,12 +2,13 @@ use ferryx_lib::cli::{
     api_catalog::{run_api_cli, CLI_GROUPS},
     join_link::{parse_join_cli, run_join_cli},
     parse_account_cli, parse_browser_cli, parse_direct_trust_cli, parse_handover_from,
-    parse_launch_mode, parse_open_cli, parse_pair_cli, parse_remote_cli, print_browser_cli_error,
-    run_account_cli, run_browser_cli, run_daemon_headless, run_daemon_supervisor,
-    run_direct_trust_cli, run_open_cli, run_pair_cli, run_remote_cli, AccountCliError, LaunchMode,
+    parse_launch_mode, parse_open_cli, parse_pair_cli, parse_remote_cli, parse_session_cli,
+    print_browser_cli_error, run_account_cli, run_browser_cli, run_daemon_headless,
+    run_daemon_supervisor, run_direct_trust_cli, run_open_cli, run_pair_cli, run_remote_cli,
+    run_session_cli, AccountCliError, LaunchMode, SESSION_EXIT_INVALID_OR_UNAVAILABLE,
 };
 
-const USAGE: &str = "ferryx-cli <up [--key-stdin|--key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]|service <install|status|uninstall> [--json]|daemon crash-report [--ips <path>] [--dsym <dir>] [--out <dir>] [--json]|agents|supervisor goal <set|show|mode|approve|discard|accept-revision|reject-revision>|supervisor setup --owner <p> --project <name> --repo-identity <id> --host <id> --git-common-dir <dir>|mcp|hub migrate --from-omo <db>|account <enroll|login>|cloud <create|list|stop|resume|delete|socket|exec|reconcile>|pair|remote|direct-trust|browser|file cp <src> <dst> [--json]|theme <show|set|clear|guide>|api <list|describe <command>>|--daemon>";
+const USAGE: &str = "ferryx-cli <up [--key-stdin|--key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]|service <install|status|uninstall> [--json]|daemon crash-report [--ips <path>] [--dsym <dir>] [--out <dir>] [--json]|agents|supervisor goal <set|show|mode|approve|discard|accept-revision|reject-revision>|supervisor setup --owner <p> --project <name> --repo-identity <id> --host <id> --git-common-dir <dir>|mcp|hub migrate --from-omo <db>|account <enroll|login>|cloud <create|list|stop|resume|delete|socket|exec|reconcile>|pair|remote|session <list|send --id <sessionId> <text>> [--json]|direct-trust|browser|file cp <src> <dst> [--json]|theme <show|set|clear|guide>|api <list|describe <command>>|--daemon>";
 
 fn main() {
     #[cfg(unix)]
@@ -211,6 +212,22 @@ fn main() {
             Err(error) => {
                 eprintln!("{error}");
                 std::process::exit(1);
+            }
+        }
+    }
+    if group == Some("session") {
+        let command = match parse_session_cli(&args) {
+            Ok(command) => command,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(SESSION_EXIT_INVALID_OR_UNAVAILABLE);
+            }
+        };
+        match run_session_cli(command) {
+            Ok(()) => return,
+            Err(error) => {
+                eprintln!("{}", error.message);
+                std::process::exit(error.exit_code);
             }
         }
     }

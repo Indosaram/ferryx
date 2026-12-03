@@ -29,6 +29,56 @@ function renderSections(sections: readonly RemoteSidebarSection[], density: "com
 
 afterEach(cleanup);
 
+describe("remote sidebar failure rows", () => {
+  const failedSummary = {
+    workingCount: 0, waitingCount: 0, doneCount: 0, runningCount: 0, hasWorking: false, hasWaiting: false,
+    hasDone: false, hasUnread: false, failedCount: 1, hasFailed: true, outcome: "error" as const,
+  };
+
+  it.each([
+    { density: "compact", expected: "failed" },
+    { density: "touch", expected: "Failed" },
+  ] as const)("renders the failure label once for a failed row ($density)", ({ density, expected }) => {
+    const model = sidebarModelFixture(ROWS);
+    const node = model.projects[0]?.worktrees[0];
+    if (!node) throw new Error("expected worktree fixture");
+    const section: RemoteSidebarSection = {
+      machineId: "this-mac",
+      label: "this-mac",
+      state: "ok",
+      model,
+      signals: { activityByWorktreeKey: { [`${node.workspaceId}\u0000${node.path}`]: failedSummary } },
+      error: null,
+    };
+    render(<RemoteSidebar sections={[section]} density={density} groupedTouch={density === "touch"} pending={null} onSelect={() => undefined} view="worktrees" />);
+
+    const slot = screen.getByTestId("worktree-status-dot");
+    expect(slot).toHaveTextContent(new RegExp(`^${expected}$`));
+    expect(slot).toHaveClass("text-destructive");
+    expect(screen.queryByTestId("worktree-outcome-mark")).toBeNull();
+  });
+
+  it("treats a legacy summary without failedCount as a plain completion", () => {
+    const model = sidebarModelFixture(ROWS);
+    const node = model.projects[0]?.worktrees[0];
+    if (!node) throw new Error("expected worktree fixture");
+    const legacy = { workingCount: 0, waitingCount: 0, doneCount: 1, runningCount: 0, hasWorking: false, hasWaiting: false, hasDone: true, hasUnread: false };
+    const section: RemoteSidebarSection = {
+      machineId: "this-mac",
+      label: "this-mac",
+      state: "ok",
+      model,
+      signals: { activityByWorktreeKey: { [`${node.workspaceId}\u0000${node.path}`]: legacy } },
+      error: null,
+    };
+    render(<RemoteSidebar sections={[section]} density="touch" groupedTouch pending={null} onSelect={() => undefined} view="worktrees" />);
+
+    const slot = screen.getByTestId("worktree-status-dot");
+    expect(slot).toHaveTextContent(/^Done$/);
+    expect(slot).toHaveAttribute("data-slot-state", "done");
+  });
+});
+
 describe("remote sidebar section height", () => {
   it("lets the online machine fill the drawer while an offline machine with its last list sizes to content", () => {
     const classes = renderSections([section("offline-mac", "offline", true), section("online-mac", "ok", true)]);

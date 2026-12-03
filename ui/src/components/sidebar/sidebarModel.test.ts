@@ -51,11 +51,17 @@ function fixture(overrides: Partial<SidebarModelInput> = {}): SidebarModelInput 
   };
 }
 
-const activity = (state: "working" | "waiting"): ActivitySummary => ({
-  workingCount: state === "working" ? 1 : 0, waitingCount: state === "waiting" ? 1 : 0, doneCount: 0,
-  runningCount: state === "working" ? 1 : 0, hasWorking: state === "working", hasWaiting: state === "waiting",
-  hasDone: false, hasUnread: false,
-});
+const activity = (state: "working" | "waiting" | "failed"): ActivitySummary => (state === "failed"
+  ? {
+      workingCount: 0, waitingCount: 0, doneCount: 0, runningCount: 0,
+      hasWorking: false, hasWaiting: false, hasDone: false, hasUnread: false,
+      failedCount: 1, hasFailed: true, outcome: "error",
+    }
+  : {
+      workingCount: state === "working" ? 1 : 0, waitingCount: state === "waiting" ? 1 : 0, doneCount: 0,
+      runningCount: state === "working" ? 1 : 0, hasWorking: state === "working", hasWaiting: state === "waiting",
+      hasDone: false, hasUnread: false,
+    });
 
 describe("buildSidebarModel", () => {
   it("stamps each member's platform and connectivity in a mixed-host repository, not the primary machine's", () => {
@@ -299,6 +305,32 @@ describe("sidebarLiveState", () => {
       isSupervisorTyping: (path) => supervisorTypingIn(snapshot, now, path),
     }, "");
     expect(pairedRow && live.rows[pairedRow.key]).toEqual({ active: false, slot: "working", supervisorTyping: false });
+  });
+
+  it("gives a failed row its own slot and flags the collapsed project header", () => {
+    const model = buildSidebarModel(fixture());
+    const [root] = model.projects[0]?.worktrees ?? [];
+
+    const live = sidebarLiveState(model, {
+      activityByWorktreePath: { "/code/ferryx": activity("failed") },
+      activeWorkspaceId: "ferryx",
+      activePath: "/code/ferryx/.orca-worktrees/relay",
+    }, "");
+
+    expect(root && live.rows[root.key]).toEqual({ active: false, slot: "failed", supervisorTyping: false, outcome: "error" });
+    expect(live.projects.ferryx).toMatchObject({ kind: "attention", state: "failed" });
+  });
+
+  it("lets a failure outrank another row's live work in the project slot", () => {
+    const model = buildSidebarModel(fixture());
+    const live = sidebarLiveState(model, {
+      activityByWorktreePath: {
+        "/code/ferryx": activity("failed"),
+        "/code/ferryx/.orca-worktrees/relay": activity("working"),
+      },
+    }, "");
+
+    expect(live.projects.ferryx).toMatchObject({ kind: "attention", state: "failed" });
   });
 
   it("lights up a paired row from its workspace-scoped activity without leaking path-only local data", () => {

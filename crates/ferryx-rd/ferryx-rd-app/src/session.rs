@@ -165,6 +165,22 @@ pub fn should_reconnect(error: &SessionError) -> bool {
         || matches!(error, SessionError::Tls(TlsPskError::Io(e)) if e.kind() == io::ErrorKind::Other)
 }
 
+/// A UDP receive error that rejects one datagram and leaves the session intact:
+/// replays and late duplicates (routine on Wi-Fi), forged or corrupt packets.
+/// Receive loops drop the packet and keep reading instead of ending the stream.
+pub fn is_rejected_datagram(error: &SessionError) -> bool {
+    matches!(
+        error,
+        SessionError::Datagram(
+            DatagramError::Replay
+                | DatagramError::Authentication
+                | DatagramError::Truncated
+                | DatagramError::WrongDirection
+                | DatagramError::InvalidHeader(_)
+        )
+    )
+}
+
 #[derive(Debug, Error)]
 pub enum SessionError {
     #[error("session is not ready")]
@@ -4080,6 +4096,27 @@ mod cancellation_tests {
                 !should_reconnect(&error),
                 "expected no reconnect for {error:?}"
             );
+        }
+    }
+
+    #[test]
+    fn rejected_datagrams_are_dropped_without_ending_the_stream() {
+        for error in [
+            DatagramError::Replay,
+            DatagramError::Authentication,
+            DatagramError::Truncated,
+            DatagramError::WrongDirection,
+        ] {
+            assert!(is_rejected_datagram(&SessionError::Datagram(error)));
+        }
+        // Key and counter failures break every later packet; they still end the stream.
+        for error in [
+            SessionError::Datagram(DatagramError::InvalidMasterKey),
+            SessionError::Datagram(DatagramError::CounterExhausted),
+            SessionError::NotReady,
+            SessionError::Io(io::Error::other("socket closed")),
+        ] {
+            assert!(!is_rejected_datagram(&error), "{error:?}");
         }
     }
 }

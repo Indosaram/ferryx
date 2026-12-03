@@ -277,6 +277,13 @@ describe("desktop and remote sidebar parity", () => {
     expect(desktopTree.filter((line) => line.includes("aria-expanded=false")).length).toBeGreaterThanOrEqual(1);
     // A remote that lets a stale paired row be clicked must fail, so the fixture shows one.
     expect(desktopTree.filter((line) => line.includes("aria-disabled=true")).length).toBeGreaterThanOrEqual(1);
+    // Explicit finished/failed labels reach both trees from the same state, never duplicated.
+    const slots = [...trees.desktop.querySelectorAll('[data-testid="worktree-status-dot"]')].map((slot) => slot.textContent?.trim());
+    expect(slots).toContain("done");
+    expect(slots).toContain("failed");
+    expect(slots).not.toContain("done done");
+    expect(slots).not.toContain("failed error");
+    expect(trees.desktop.querySelectorAll('[data-testid="worktree-outcome-mark"]')).toHaveLength(0);
     // No Inbox tab and no view tabs: the project tree is the whole sidebar on both apps.
     expect(desktopTree.some((line) => line.startsWith("tab "))).toBe(false);
     for (const platform of ["linux", "macos", "windows"]) {

@@ -6,8 +6,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sqlx::SqlitePool;
 
-use super::store::{ensure_run_in, load_in, store_deadline_in, totals};
-use super::{decide, reminder_text, AgentState, Backend, Due};
+use super::store::{ensure_run_in, load, load_in, store_deadline_in, totals};
+use super::{deadline, decide, reminder_text, AgentState, Backend, Due};
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
 use crate::error::Result;
 use crate::storage::WriteTx;
@@ -69,6 +69,9 @@ impl Oversight {
             }
             lanes.push(LaneRef { key, lead, pane, host });
         }
+        if lanes.is_empty() {
+            return Ok(None);
+        }
         let states = self.states.read(&lanes).await;
         let mut next: Option<i64> = None;
         for lane in &lanes {
@@ -81,14 +84,20 @@ impl Oversight {
     }
 
     async fn pass(&self, lane: &LaneRef, backend: Backend, state: AgentState, now: i64) -> Result<Option<i64>> {
-        let mut tx = self.pool.begin_write().await?;
-        ensure_run_in(&mut tx, &lane.key, now).await?;
-        sqlx::query("UPDATE lane_oversight SET backend = ? WHERE lane_key = ?")
-            .bind(backend.as_str()).bind(&lane.key)
-            .execute(&mut *tx)
-            .await?;
-        let row = load_in(&mut tx, &lane.key).await?.ok_or_else(|| crate::error::HubError::message("oversight row vanished"))?;
-        tx.commit().await?;
+        let row = match load(&self.pool, &lane.key).await? {
+            Some(row) if row.backend == backend => row,
+            _ => {
+                let mut tx = self.pool.begin_write().await?;
+                ensure_run_in(&mut tx, &lane.key, now).await?;
+                sqlx::query("UPDATE lane_oversight SET backend = ? WHERE lane_key = ? AND backend IS NOT ?")
+                    .bind(backend.as_str()).bind(&lane.key).bind(backend.as_str())
+                    .execute(&mut *tx)
+                    .await?;
+                let row = load_in(&mut tx, &lane.key).await?.ok_or_else(|| crate::error::HubError::message("oversight row vanished"))?;
+                tx.commit().await?;
+                row
+            }
+        };
         if row.ended {
             return Ok(None);
         }
@@ -99,8 +108,19 @@ impl Oversight {
             return Ok(None);
         }
         let totals = totals(&self.pool, &lane.key, row.run).await?;
-        for due in decide(&row.snapshot, backend, state, &totals, now, false) {
+        let due_items = decide(&row.snapshot, backend, state, &totals, now, false);
+        let acted = !due_items.is_empty();
+        for due in due_items {
             self.act(lane, row.run, &due).await?;
+        }
+        let latest = if acted {
+            load(&self.pool, &lane.key).await?.ok_or_else(|| crate::error::HubError::message("oversight row vanished"))?
+        } else {
+            row
+        };
+        let desired = if latest.ended { None } else { deadline(&latest.snapshot, latest.backend, now) };
+        if latest.deadline_at_ms == desired {
+            return Ok(desired);
         }
         let mut tx = self.pool.begin_write().await?;
         let row = load_in(&mut tx, &lane.key).await?.ok_or_else(|| crate::error::HubError::message("oversight row vanished"))?;
@@ -165,15 +185,20 @@ impl Oversight {
                     None
                 }
             };
-            let wait = next
-                .and_then(|at| u64::try_from(at.saturating_sub(self.clock.now_ms())).ok())
-                .map_or(POLL, |ms| Duration::from_millis(ms).min(POLL));
+            let wait = next_oversight_wait(next, self.clock.now_ms());
             tokio::select! {
                 () = tokio::time::sleep(wait) => {}
                 () = super::WAKE.notified() => {}
             }
         }
     }
+}
+
+pub(super) fn next_oversight_wait(next: Option<i64>, now_ms: i64) -> Duration {
+    next.map_or(POLL, |at| {
+        let ms = at.saturating_sub(now_ms).max(0) as u64;
+        Duration::from_millis(ms.max(50)).min(POLL)
+    })
 }
 
 /// Reads backend and state from the live fleet listing.

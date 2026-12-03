@@ -32,7 +32,7 @@ It prints `FERRYX_ACCOUNT_READY <addr>` on stdout once bound.
 | `FERRYX_ACCOUNT_LOGIN_PER_HOUR` | no | Login requests per email per hour, default 5. |
 | `FERRYX_ACCOUNT_MAX_BODY_BYTES` | no | Request body limit, default 4096. |
 
-If `FERRYX_ACCOUNT_ORIGIN` is unset the service refuses to start with `ACCOUNT_ORIGIN_UNSET`.
+The service requires an explicit `FERRYX_ACCOUNT_ORIGIN` or saved `account-origin` file; without either it refuses to start with `ACCOUNT_ORIGIN_UNSET`. CLI clients instead default to `https://relay.ferryx.dev`. Use `--origin`, `FERRYX_ACCOUNT_ORIGIN`, or a saved origin to select a self-hosted service.
 
 ## Mail
 

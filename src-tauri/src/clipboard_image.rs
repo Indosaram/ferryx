@@ -484,13 +484,11 @@ pub fn write_clipboard_image_png(png: &[u8]) -> Result<(), String> {
 /// Writes PNG bytes to the Windows clipboard under the standard `"PNG"` registered format.
 #[cfg(target_os = "windows")]
 pub fn write_clipboard_image_png(png: &[u8]) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Foundation::{GlobalFree, HWND};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
-    use windows_sys::Win32::System::Memory::{
-        GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
-    };
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 
     if !png.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
         return Err("Invalid PNG image bytes".to_owned());

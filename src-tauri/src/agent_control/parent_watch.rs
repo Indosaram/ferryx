@@ -642,6 +642,9 @@ mod tests {
             kind: None,
             screen_revision: Some("rev-1".into()),
             workspace_id: None,
+            outcome: None,
+            lease_expires_at_ms: None,
+            interrupted: false,
         });
         let source = Arc::new(FixtureSource { parent: "parent-1".into(), presence: ParentPresence::Idle });
         let mut driver = ParentWatchDriver::new(ParentWatchConfig { stall_after_ms: 300_000 }, source);
@@ -668,6 +671,9 @@ mod tests {
             kind: None,
             screen_revision: Some("rev-1".into()),
             workspace_id: None,
+            outcome: None,
+            lease_expires_at_ms: None,
+            interrupted: false,
         });
         let source = Arc::new(FixtureSource { parent: "parent-1".into(), presence: ParentPresence::Working });
         let mut driver = ParentWatchDriver::new(ParentWatchConfig { stall_after_ms: 300_000 }, source);
@@ -687,6 +693,9 @@ mod tests {
             kind: None,
             screen_revision: Some("rev-1".into()),
             workspace_id: None,
+            outcome: None,
+            lease_expires_at_ms: None,
+            interrupted: false,
         });
         let source = Arc::new(FixtureSource { parent: "parent-1".into(), presence: ParentPresence::Gone });
         let mut driver = ParentWatchDriver::new(ParentWatchConfig { stall_after_ms: 300_000 }, source);

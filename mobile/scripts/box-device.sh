@@ -111,7 +111,10 @@ echo "copied to box-out/Ferryx-dev.ipa"
 echo "== publish =="
 if [ -n "${GH_TOK:-}" ]; then
   TAG="carplay-dev-$(date +%Y%m%d-%H%M%S)"
+  # A dev build must never become the repository's "Latest" release: install.sh and the relay
+  # resolve `releases/latest/download/...`, which then 404s on every product artifact.
   GH_TOKEN="$GH_TOK" gh release create "$TAG" "$IPA" --repo Indosaram/ferryx \
+    --prerelease --latest=false \
     --title "$TAG" --notes "CarPlay dev build for device install" 2>&1 | tail -2
   echo "TAG=$TAG"
 else
