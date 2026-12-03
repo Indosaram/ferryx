@@ -407,6 +407,8 @@ const SEARCH_TIPS: SearchTip[] = [
 
 interface EmailListProps {
   archiveFolders?: {id: string; account_id: string}[];
+  /** Each account's Spam folder; blocking a sender files its mail there. */
+  spamFolders?: {id: string; account_id: string; name: string}[];
   onEmailsRemoved?: (ids: string[]) => void;
   /** Applies server-confirmed read/star changes to the parent's list state. */
   onEmailsUpdated?: (ids: string[], patch: EmailStatePatch) => void;
@@ -457,6 +459,7 @@ interface EmailRowProps {
   onSnooze?: (id: string) => void;
   onReply?: (id: string) => void;
   onForward?: (id: string) => void;
+  onBlockSender?: (id: string) => void;
   onArchive: (id: string) => void;
   onDelete: (id: string) => void;
   onToggleRead: (email: EmailSummary) => void;
@@ -498,6 +501,7 @@ const EmailRow = React.memo(function EmailRow({
   onSnooze,
   onReply,
   onForward,
+  onBlockSender,
   onArchive,
   onDelete,
   onToggleRead,
@@ -535,6 +539,7 @@ const EmailRow = React.memo(function EmailRow({
         email={email}
         onReply={onReply}
         onForward={onForward}
+        onBlockSender={onBlockSender}
         onToggleStar={onToggleStar}
         onPin={onPin}
         isPinned={isPinned}
@@ -812,6 +817,7 @@ const EmailRow = React.memo(function EmailRow({
 
 export function EmailList({
   archiveFolders,
+  spamFolders,
   onEmailsRemoved,
   onEmailsUpdated,
   pinnedIds,
@@ -1089,6 +1095,44 @@ export function EmailList({
       toast("error", `Failed to archive: ${msg}`);
     }
   }, [accountId, archiveFolderId, archiveFolders, emailById, enqueueRetry, t, toast, onEmailsRemoved]);
+
+  const handleBlockSender = useCallback(async (emailId: string) => {
+    const email = emailById.get(emailId);
+    const spam = spamFolders?.find((folder) => folder.account_id === email?.account_id);
+    if (!email || !spam) return;
+    const sender = email.from_address.trim().toLowerCase();
+    const ok = await confirm({
+      title: `Block ${sender}?`,
+      message: "Mail from this sender goes to Spam from now on. Remove the rule in Mail rules to unblock.",
+      confirmLabel: "Block",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      const rules = await api.listMailRules(email.account_id);
+      const blocked = rules.some((rule) =>
+        rule.conditions.some((condition) => condition.field === "from" && condition.operator === "equals" && condition.value.toLowerCase() === sender)
+        && rule.actions.some((action) => action.type === "move_to_folder" && action.value === spam.name));
+      if (!blocked) {
+        await api.createMailRule({
+          account_id: email.account_id,
+          name: `Block ${sender}`,
+          conditions: [{ field: "from", operator: "equals", value: sender }],
+          actions: [{ type: "move_to_folder", value: spam.name }],
+          stop_processing: true,
+        });
+      }
+      const fromSender = emails.filter((item) => item.account_id === email.account_id && item.from_address.trim().toLowerCase() === sender && item.folder_id !== spam.id);
+      await Promise.all(fromSender.map((item) => api.moveEmail(item.id, spam.id)));
+      const moved = fromSender.map((item) => item.id);
+      onEmailsRemoved?.(moved);
+      moved.forEach((id) => void emitMailUpdated(id, "move"));
+      setSearchResults((current) => removeEmailsFromSearchResult(current, moved));
+      toast("success", `Blocked ${sender}`);
+    } catch (err) {
+      toast("error", getErrorMessage(err, `Failed to block ${sender}`));
+    }
+  }, [confirm, emailById, emails, onEmailsRemoved, spamFolders, toast]);
 
   const applyEmailPatch = useCallback((ids: string[], patch: EmailStatePatch, action: "markRead" | "markUnread" | "toggleStar") => {
     setSearchResults((current) => patchEmailsInSearchResult(current, ids, patch));
@@ -1893,6 +1937,7 @@ export function EmailList({
                       onSnooze={onSnooze}
                       onReply={onReply}
                       onForward={onForward}
+                      onBlockSender={spamFolders?.some(folder => folder.account_id === email.account_id) ? (id) => void handleBlockSender(id) : undefined}
                       onArchive={handleArchive}
                        onDelete={handleDelete}
                        onToggleRead={handleToggleRead}

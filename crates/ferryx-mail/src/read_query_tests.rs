@@ -301,6 +301,22 @@ fn all_inboxes_merges_accounts_newest_first_and_honors_after() {
 }
 
 #[test]
+fn an_account_kept_from_the_assistant_is_left_out_of_its_inbox_and_bodies() {
+    let ctx = fixture();
+    ctx.with_db(|conn| {
+        conn.execute("UPDATE emails SET body_text = 'private' WHERE id = 'em1'", [])?;
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, '[\"acc1\"]')",
+            [crate::read::AI_EXCLUDED_KEY],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(list_all_inboxes(&ctx, None, false, 10, 0).unwrap().iter().all(|m| m.account_id != "acc1"));
+    assert_eq!(body_text(&ctx, "em1").unwrap(), None);
+}
+
+#[test]
 fn body_text_reads_a_stored_body_or_none() {
     let ctx = fixture();
     ctx.with_db(|conn| Ok(conn.execute("UPDATE emails SET body_text = 'hello body' WHERE id = 'em1'", [])?)).unwrap();

@@ -142,6 +142,7 @@ use crate::ffi::organize_api::MahoMailListSavedSearches;
 use crate::ffi::organize_api::MahoMailListScheduledSends;
 use crate::ffi::organize_api::MahoMailListSnoozedEmails;
 use crate::ffi::organize_api::MahoMailMuteThread;
+use crate::ffi::organize_api::{MahoMailGetEmailNote, MahoMailSetEmailNote};
 use crate::ffi::organize_api::MahoMailPinEmail;
 use crate::ffi::organize_api::MahoMailRemoveLabelFromEmail;
 use crate::ffi::organize_api::MahoMailReorderMailRules;
@@ -274,6 +275,7 @@ pub const METHODS: &[&str] = &[
     "GetAutoDraftForEmail",
     "GetCalendarEvent",
     "GetEmail",
+    "GetEmailNote",
     "GetEmailSummary",
     "GetFolderCounts",
     "GetPendingMutationCount",
@@ -341,6 +343,7 @@ pub const METHODS: &[&str] = &[
     "SetCalendarVisibility",
     "SetDefaultPgpKey",
     "SetDefaultSmimeIdentity",
+    "SetEmailNote",
     "SetReminder",
     "SignEmailPgp",
     "SignEmailSmime",
@@ -935,6 +938,16 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
         "GetEmail" => {
             let email_id = cstr(args.str(0, "email_id")?)?;
             call(method, |cb, ud| MahoMailGetEmail(email_id.as_ptr(), cb, ud))
+        }
+        // Ferryx additions, not in the Maho mojom: the owner's private note on a message.
+        "GetEmailNote" => {
+            let email_id = cstr(args.str(0, "email_id")?)?;
+            call(method, |cb, ud| MahoMailGetEmailNote(email_id.as_ptr(), cb, ud))
+        }
+        "SetEmailNote" => {
+            let email_id = cstr(args.str(0, "email_id")?)?;
+            let body = cstr(args.str(1, "body")?)?;
+            call(method, |cb, ud| MahoMailSetEmailNote(email_id.as_ptr(), body.as_ptr(), cb, ud))
         }
         "GetEmailSummary" => {
             let account_id = cstr(args.str(0, "account_id")?)?;

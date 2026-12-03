@@ -287,6 +287,95 @@ pub struct MutedThread {
     pub created_at: String,
 }
 
+/// The owner's note on one message, or `null` when it has none.
+#[derive(Debug, Serialize)]
+pub struct EmailNote {
+    pub body: String,
+    pub updated_at: String,
+}
+
+fn note_key(db: &rusqlite::Connection, email_id: &str) -> Result<(String, String)> {
+    Ok(db.query_row(
+        "SELECT account_id, COALESCE(NULLIF(message_id, ''), id) FROM emails WHERE id = ?1",
+        params![email_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
+pub(crate) fn email_note(db: &rusqlite::Connection, email_id: &str) -> Result<Option<EmailNote>> {
+    let (account_id, message_id) = note_key(db, email_id)?;
+    match db.query_row(
+        "SELECT body, updated_at FROM email_notes WHERE account_id = ?1 AND message_id = ?2",
+        params![account_id, message_id],
+        |row| Ok(EmailNote { body: row.get(0)?, updated_at: row.get(1)? }),
+    ) {
+        Ok(note) => Ok(Some(note)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Stores `body` as the message's note; a blank body removes the note.
+pub(crate) fn set_email_note(db: &rusqlite::Connection, email_id: &str, body: &str) -> Result<Option<EmailNote>> {
+    let (account_id, message_id) = note_key(db, email_id)?;
+    if body.trim().is_empty() {
+        db.execute(
+            "DELETE FROM email_notes WHERE account_id = ?1 AND message_id = ?2",
+            params![account_id, message_id],
+        )?;
+        return Ok(None);
+    }
+    db.execute(
+        "INSERT INTO email_notes (account_id, message_id, body) VALUES (?1, ?2, ?3)
+         ON CONFLICT(account_id, message_id) DO UPDATE SET body = excluded.body,
+             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
+        params![account_id, message_id, body],
+    )?;
+    email_note(db, email_id)
+}
+
+#[no_mangle]
+pub extern "C" fn MahoMailGetEmailNote(
+    email_id: *const c_char,
+    callback: MahoMailReadCallback,
+    user_data: *mut c_void,
+) -> bool {
+    accept_read_call(move || {
+        let Ok(email_id) = non_empty(email_id, "email_id") else {
+            return false;
+        };
+        accept_read(callback, user_data, move |ctx| {
+            blocking_json(move || {
+                let conn = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                email_note(&conn, &email_id)
+            })
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn MahoMailSetEmailNote(
+    email_id: *const c_char,
+    body: *const c_char,
+    callback: MahoMailReadCallback,
+    user_data: *mut c_void,
+) -> bool {
+    accept_read_call(move || {
+        let Ok(email_id) = non_empty(email_id, "email_id") else {
+            return false;
+        };
+        let Ok(body) = c_string(body, "body") else {
+            return false;
+        };
+        accept_read(callback, user_data, move |ctx| {
+            blocking_json(move || {
+                let conn = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                set_email_note(&conn, &email_id, &body)
+            })
+        })
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn MahoMailMuteThread(
     account_id: *const c_char,
@@ -2002,4 +2091,32 @@ pub extern "C" fn MahoMailListBySmartCategory(
             })
         })
     })
+}
+
+#[cfg(test)]
+mod email_note_tests {
+    use super::{email_note, set_email_note};
+
+    #[test]
+    fn a_note_follows_the_message_and_a_blank_body_removes_it() {
+        let pool = crate::test_support::pool_with_seeded_data();
+        let conn = pool.get().unwrap();
+        assert!(email_note(&conn, "em1").unwrap().is_none());
+        let saved = set_email_note(&conn, "em1", "call back Tuesday").unwrap().unwrap();
+        assert_eq!(saved.body, "call back Tuesday");
+        set_email_note(&conn, "em1", "call back Wednesday").unwrap();
+        // Re-synced under a new row id, the same Message-ID still finds its note.
+        conn.execute("UPDATE emails SET id = 'em1-resynced' WHERE id = 'em1'", []).unwrap();
+        assert_eq!(email_note(&conn, "em1-resynced").unwrap().unwrap().body, "call back Wednesday");
+        assert!(email_note(&conn, "em2").unwrap().is_none());
+        assert!(set_email_note(&conn, "em1-resynced", "  ").unwrap().is_none());
+        assert!(email_note(&conn, "em1-resynced").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_note_on_an_unknown_message_is_an_error() {
+        let pool = crate::test_support::pool_with_seeded_data();
+        let conn = pool.get().unwrap();
+        assert!(set_email_note(&conn, "missing", "x").is_err());
+    }
 }

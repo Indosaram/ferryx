@@ -466,6 +466,14 @@ export const signEmailPgp = (accountId: string, message: string): Promise<string
 export const verifyEmailPgp = (senderEmail: string, message: string, signature: string): Promise<Types.PgpVerifyResult> =>
   wrapMojoCall<Types.PgpVerifyResult>(() => handler.verifyEmailPgp(JSON.stringify({ sender_email: senderEmail, message, signature })), 'verifyEmailPgp');
 
+/** The owner's private note on a message (Ferryx), or null. */
+export const getEmailNote = (emailId: string): Promise<Types.EmailNote | null> =>
+  wrapMojoCall<Types.EmailNote | null>(() => handler.getEmailNote(emailId), 'getEmailNote');
+
+/** Stores the note; a blank body removes it and answers null. */
+export const setEmailNote = (emailId: string, body: string): Promise<Types.EmailNote | null> =>
+  wrapMojoCall<Types.EmailNote | null>(() => handler.setEmailNote(emailId, body), 'setEmailNote');
+
 export const muteThread = (accountId: string, messageId: string): Promise<void> =>
   wrapMojoCall<void>(() => handler.muteThread(accountId, messageId), 'muteThread');
 

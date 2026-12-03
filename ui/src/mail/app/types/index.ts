@@ -160,6 +160,11 @@ export type FolderType =
   | "Archive"
   | "Custom";
 
+export interface EmailNote {
+  body: string;
+  updated_at: string;
+}
+
 export interface Folder {
   id: string;
   account_id: string;

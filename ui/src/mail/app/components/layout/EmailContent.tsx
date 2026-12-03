@@ -22,6 +22,7 @@ import { DelegateEmailDialog } from "../common/DelegateEmailDialog";
 import { CalendarInviteCard, hasCalendarInviteContent } from "../calendar/CalendarInviteCard";
 import { AutoDraftBanner } from "../email/AutoDraftBanner";
 import { EmailBodyView } from "./EmailBodyView";
+import { EmailNote } from "../email/EmailNote";
 import { ConversationThread } from "./ConversationThread";
 import { AIActionsMenu } from "../email/AIActionsMenu";
 import { TranslationStatusBar } from "../email/TranslationStatusBar";
@@ -1066,6 +1067,7 @@ export function EmailContent({
             />
           </div>
         )}
+        <EmailNote emailId={email.id} />
         {threadEmails.length > 1 ? (
           <ConversationThread
             threadEmails={threadEmails}

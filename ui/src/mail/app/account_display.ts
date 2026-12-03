@@ -11,13 +11,16 @@ export interface AccountDisplay {
 export const ACCOUNT_PALETTE = ["#3b82f6", "#f97316", "#10b981", "#a855f7", "#ef4444", "#eab308", "#06b6d4", "#ec4899"] as const;
 
 const SETTING_KEY = "mail.account_display";
+/** Read by the mail backend (`ferryx_mail::read::AI_EXCLUDED_KEY`): accounts the assistant never reads. */
+const AI_EXCLUDED_KEY = "mail.ai_excluded_accounts";
 
 interface Stored {
   readonly order: readonly string[];
   readonly accounts: Readonly<Record<string, AccountDisplay>>;
+  readonly aiExcluded: readonly string[];
 }
 
-const EMPTY: Stored = { order: [], accounts: {} };
+const EMPTY: Stored = { order: [], accounts: {}, aiExcluded: [] };
 let state: Stored = EMPTY;
 let loaded = false;
 const listeners = new Set<() => void>();
@@ -27,17 +30,26 @@ function publish(next: Stored): void {
   for (const listener of listeners) listener();
 }
 
-function parse(raw: string | null): Stored {
-  if (!raw) return EMPTY;
+function idList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : [];
+}
+
+function parseJson(raw: string | null): unknown {
+  if (!raw) return null;
   try {
-    const value = JSON.parse(raw) as Partial<Stored>;
-    return {
-      order: Array.isArray(value.order) ? value.order.filter((id): id is string => typeof id === "string") : [],
-      accounts: value.accounts && typeof value.accounts === "object" ? value.accounts : {},
-    };
+    return JSON.parse(raw);
   } catch {
-    return EMPTY;
+    return null;
   }
+}
+
+function parse(raw: string | null, aiExcludedRaw: string | null): Stored {
+  const value = (parseJson(raw) ?? {}) as Partial<Stored>;
+  return {
+    order: idList(value.order),
+    accounts: value.accounts && typeof value.accounts === "object" ? value.accounts : {},
+    aiExcluded: idList(parseJson(aiExcludedRaw)),
+  };
 }
 
 /** Reads the stored display settings once per window. */
@@ -45,7 +57,8 @@ export async function loadAccountDisplay(): Promise<void> {
   if (loaded) return;
   loaded = true;
   try {
-    publish(parse(await api.getAppSetting(SETTING_KEY)));
+    const [raw, aiExcluded] = await Promise.all([api.getAppSetting(SETTING_KEY), api.getAppSetting(AI_EXCLUDED_KEY)]);
+    publish(parse(raw, aiExcluded));
   } catch (error) {
     loaded = false;
     throw error;
@@ -56,7 +69,11 @@ async function save(next: Stored): Promise<void> {
   const previous = state;
   publish(next);
   try {
-    await api.setAppSetting(SETTING_KEY, JSON.stringify(next));
+    if (next.aiExcluded !== previous.aiExcluded) {
+      await api.setAppSetting(AI_EXCLUDED_KEY, JSON.stringify(next.aiExcluded));
+    } else {
+      await api.setAppSetting(SETTING_KEY, JSON.stringify({ order: next.order, accounts: next.accounts }));
+    }
   } catch (error) {
     publish(previous);
     throw error;
@@ -86,6 +103,12 @@ export function setAccountAlias(accountId: string, alias: string): Promise<void>
   if (trimmed) current.alias = trimmed;
   else delete current.alias;
   return save({ ...state, accounts: { ...state.accounts, [accountId]: current as AccountDisplay } });
+}
+
+/** Keeps the account's mail away from the assistant (hub inbox, briefs, agents), or opens it again. */
+export function setAccountAiAccess(accountId: string, allowed: boolean): Promise<void> {
+  const rest = state.aiExcluded.filter((id) => id !== accountId);
+  return save({ ...state, aiExcluded: allowed ? rest : [...rest, accountId] });
 }
 
 export function setAccountOrder(accountIds: readonly string[]): Promise<void> {

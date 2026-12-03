@@ -101,8 +101,26 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
     run_mig!(55, migrate_v55);
     run_mig!(56, migrate_v56);
     run_mig!(57, migrate_v57);
+    run_mig!(58, migrate_v58);
 
     let _ = ver;
+    Ok(())
+}
+
+/// The owner's private note on a message. Keyed by the account and the Message-ID so the note
+/// stays with the mail when it moves between folders or is re-synced under a new row id.
+fn migrate_v58(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS email_notes (
+            account_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            body TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+            PRIMARY KEY (account_id, message_id),
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+        );
+         INSERT INTO schema_version(version) VALUES(58);",
+    )?;
     Ok(())
 }
 

@@ -13,6 +13,8 @@ vi.mock("../../../api", async () => {
   naturalLanguageSearch: vi.fn().mockResolvedValue({ emails: [], total_count: 0, query: "" }),
     deleteEmail: vi.fn().mockResolvedValue(undefined),
     moveEmail: vi.fn().mockResolvedValue(undefined),
+    listMailRules: vi.fn().mockResolvedValue([]),
+    createMailRule: vi.fn().mockResolvedValue({}),
     markRead: vi.fn().mockResolvedValue(undefined),
     markUnread: vi.fn().mockResolvedValue(undefined),
     batchMarkRead: vi.fn().mockResolvedValue(undefined),
@@ -70,6 +72,61 @@ describe("EmailList", () => {
       expect(screen.getByText("Alice")).toBeInTheDocument();
       expect(screen.getByText("Snippet 1")).toBeInTheDocument();
     });
+  });
+
+  it("marks rows with their account only in a view that mixes accounts", async () => {
+    const emails = [
+      createMockEmail({ id: "e1", account_id: "a1", subject: "Work mail", from_name: "Alice" }),
+      createMockEmail({ id: "e2", account_id: "a2", subject: "Home mail", from_name: "Bob" }),
+    ];
+    const accounts = [
+      { id: "a1", email: "me@work.example", display_name: "" },
+      { id: "a2", email: "me@home.example", display_name: "" },
+    ];
+    const { rerender } = render(
+      <EmailList emails={emails} selectedEmailId={null} onSelectEmail={vi.fn()} onToggleStar={vi.fn()} loading={false} mixedAccounts={accounts} />,
+      { wrapper: TestProviders },
+    );
+    await waitFor(() => expect(document.querySelectorAll("[data-account-label]")).toHaveLength(2));
+    expect(screen.getAllByText("me").length).toBe(2);
+    rerender(<EmailList emails={emails} selectedEmailId={null} onSelectEmail={vi.fn()} onToggleStar={vi.fn()} loading={false} />);
+    await waitFor(() => expect(document.querySelectorAll("[data-account-label]")).toHaveLength(0));
+  });
+
+  it("blocks a sender with a Spam rule and files their listed mail in Spam", async () => {
+    const onEmailsRemoved = vi.fn();
+    const emails = [
+      createMockEmail({ id: "e1", account_id: "a1", folder_id: "inbox", subject: "Buy now", from_address: "Spam@Ads.example" }),
+      createMockEmail({ id: "e2", account_id: "a1", folder_id: "inbox", subject: "Again", from_address: "spam@ads.example" }),
+      createMockEmail({ id: "e3", account_id: "a1", folder_id: "inbox", subject: "Friend", from_address: "friend@example.com" }),
+    ];
+    render(
+      <EmailList
+        emails={emails}
+        selectedEmailId={null}
+        onSelectEmail={vi.fn()}
+        onToggleStar={vi.fn()}
+        loading={false}
+        spamFolders={[{ id: "spam1", account_id: "a1", name: "Junk" }]}
+        onEmailsRemoved={onEmailsRemoved}
+      />,
+      { wrapper: TestProviders },
+    );
+    const row = await screen.findByText("Buy now");
+    fireEvent.contextMenu(row.closest("[role=\"row\"]") as Element);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Block Spam@Ads.example" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Block" }));
+    await waitFor(() => expect(onEmailsRemoved).toHaveBeenCalledWith(["e1", "e2"]));
+    expect(api.createMailRule).toHaveBeenCalledWith({
+      account_id: "a1",
+      name: "Block spam@ads.example",
+      conditions: [{ field: "from", operator: "equals", value: "spam@ads.example" }],
+      actions: [{ type: "move_to_folder", value: "Junk" }],
+      stop_processing: true,
+    });
+    expect(api.moveEmail).toHaveBeenCalledWith("e1", "spam1");
+    expect(api.moveEmail).toHaveBeenCalledWith("e2", "spam1");
+    expect(api.moveEmail).not.toHaveBeenCalledWith("e3", "spam1");
   });
 
   it("highlights selected email", async () => {

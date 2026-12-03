@@ -60,8 +60,13 @@ pub struct InboxMessage {
     pub smart_category: Option<String>,
 }
 
-/// Inbox messages of every account, newest first. `after` (RFC 3339) keeps only messages dated
-/// later; `oldest_first` reverses the order, for a collector that walks forward from a cursor.
+/// The `app_settings` key holding a JSON array of account ids the owner keeps away from the
+/// assistant: the hub inbox, its briefs and agents never see their mail.
+pub const AI_EXCLUDED_KEY: &str = "mail.ai_excluded_accounts";
+
+/// Inbox messages of every account the assistant may read (see [`AI_EXCLUDED_KEY`]), newest
+/// first. `after` (RFC 3339) keeps only messages dated later; `oldest_first` reverses the
+/// order, for a collector that walks forward from a cursor.
 pub fn list_all_inboxes(
     ctx: &AppCtx,
     after: Option<&str>,
@@ -79,6 +84,8 @@ pub fn list_all_inboxes(
              JOIN folders f ON f.id = e.folder_id
              JOIN accounts a ON a.id = e.account_id
              WHERE f.folder_type = 'inbox' AND e.is_draft = 0
+               AND e.account_id NOT IN (SELECT value FROM json_each(COALESCE(
+                   (SELECT value FROM app_settings WHERE key = '{AI_EXCLUDED_KEY}'), '[]')))
                AND (e.snoozed_until IS NULL OR julianday(e.snoozed_until) <= julianday('now'))
                AND (?1 IS NULL OR julianday(e.date) > julianday(?1))
              ORDER BY julianday(e.date) {order}, e.id {order}
@@ -108,11 +115,20 @@ pub fn list_all_inboxes(
     })
 }
 
-/// The plain-text body of one stored message, when it was fetched.
+/// The plain-text body of one stored message, when it was fetched and its account is open to the
+/// assistant (see [`AI_EXCLUDED_KEY`]).
 pub fn body_text(ctx: &AppCtx, email_id: &str) -> Result<Option<String>> {
     ctx.with_db(|conn| {
         let body: Option<Option<String>> = conn
-            .query_row("SELECT body_text FROM emails WHERE id = ?1", [email_id], |row| row.get(0))
+            .query_row(
+                &format!(
+                    "SELECT body_text FROM emails WHERE id = ?1
+                       AND account_id NOT IN (SELECT value FROM json_each(COALESCE(
+                           (SELECT value FROM app_settings WHERE key = '{AI_EXCLUDED_KEY}'), '[]')))"
+                ),
+                [email_id],
+                |row| row.get(0),
+            )
             .map(Some)
             .or_else(|error| match error {
                 rusqlite::Error::QueryReturnedNoRows => Ok(None),

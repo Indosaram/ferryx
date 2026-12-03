@@ -1419,6 +1419,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
                 folderId={mail.selectedFolderId ?? undefined}
                 archiveFolderId={archiveFolder?.id}
                 archiveFolders={mail.folders.filter(folder => folder.folder_type === "Archive")}
+                spamFolders={mail.folders.filter(folder => folder.folder_type === "Spam")}
                 searchRequest={searchRequest}
                 onEmailsRemoved={handleEmailsRemoved}
                 onEmailsUpdated={handleEmailsUpdated}

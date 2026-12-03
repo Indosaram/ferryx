@@ -963,7 +963,7 @@
       "blob": "32bc8c9afd6ef14c921e6d240a3ed96e96be7f4d",
       "destination": "crates/ferryx-mail-core/src/db/migrations.rs",
       "reuseMode": "owner-granted-copy",
-      "verbatim": true
+      "verbatim": false
     },
     {
       "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
@@ -1747,7 +1747,7 @@
       "blob": "7d060ef059cdd49530e2081d24bf8fe45cd10bf7",
       "destination": "crates/ferryx-mail/src/read_query_tests.rs",
       "reuseMode": "owner-granted-copy",
-      "verbatim": true
+      "verbatim": false
     },
     {
       "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
@@ -2427,7 +2427,7 @@
       "blob": "fad108a853c0aecd96b306093aebf54b33898911",
       "destination": "ui/src/mail/app/components/common/ContextMenu.tsx",
       "reuseMode": "owner-granted-copy",
-      "verbatim": true
+      "verbatim": false
     },
     {
       "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
@@ -2915,7 +2915,7 @@
       "blob": "897a1f8440b260b332ce952ac5f9ef744f450da1",
       "destination": "ui/src/mail/app/components/layout/EmailList.tsx",
       "reuseMode": "owner-granted-copy",
-      "verbatim": true
+      "verbatim": false
     },
     {
       "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
@@ -2963,7 +2963,7 @@
       "blob": "3b49d23d9f6ad5658502e1fcd360f6469d508b73",
       "destination": "ui/src/mail/app/components/layout/__tests__/EmailList.test.tsx",
       "reuseMode": "owner-granted-copy",
-      "verbatim": true
+      "verbatim": false
     },
     {
       "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
@@ -3963,7 +3963,7 @@
       "blob": "b7faa85310cec3ede80654c59a5e89f90822dbc1",
       "destination": "ui/src/mail/app/mail_types/index.ts",
       "reuseMode": "owner-granted-copy",
-      "verbatim": true
+      "verbatim": false
     },
     {
       "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
@@ -4003,7 +4003,7 @@
       "blob": "f3f9498483e82f596b0586a9d5d4af96d1cd4e5a",
       "destination": "ui/src/mail/app/types/index.ts",
       "reuseMode": "owner-granted-copy",
-      "verbatim": true
+      "verbatim": false
     },
     {
       "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",

@@ -133,6 +133,9 @@ export declare class PageHandlerRemote {
   setReminder(email_id: string, reminder_at: string): Promise<MailHandlerResult>;
   clearReminder(email_id: string): Promise<MailHandlerResult>;
   listReminders(account_id: string): Promise<MailHandlerResult>;
+  /** Ferryx addition: the owner's private note on a message. */
+  getEmailNote(email_id: string): Promise<MailHandlerResult>;
+  setEmailNote(email_id: string, body: string): Promise<MailHandlerResult>;
   muteThread(account_id: string, message_id: string): Promise<MailHandlerResult>;
   unmuteThread(account_id: string, message_id: string): Promise<MailHandlerResult>;
   isThreadMuted(account_id: string, message_id: string): Promise<MailHandlerResult>;

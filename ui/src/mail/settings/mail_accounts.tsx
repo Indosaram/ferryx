@@ -34,6 +34,7 @@ import {
   displayFor,
   loadAccountDisplay,
   orderAccounts,
+  setAccountAiAccess,
   setAccountAlias,
   setAccountColor,
   setAccountOrder,
@@ -446,6 +447,15 @@ export function MailAccountsPane(
                     }}
                     onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur(); }}
                   />
+                  <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      className="size-3.5 accent-primary"
+                      checked={!accountDisplay.aiExcluded.includes(account.id)}
+                      onChange={event => { runDisplayChange(setAccountAiAccess(account.id, event.currentTarget.checked)); }}
+                    />
+                    Assistant can read this account
+                  </label>
                 </div>
               </div>
               <div className="flex flex-col">

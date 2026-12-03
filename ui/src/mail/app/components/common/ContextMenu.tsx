@@ -14,6 +14,7 @@ interface ContextMenuProps {
   onArchive?: (id: string) => void;
   onReply?: (id: string) => void;
   onForward?: (id: string) => void;
+  onBlockSender?: (id: string) => void;
 }
 
 interface MenuPosition {
@@ -34,6 +35,7 @@ export function ContextMenu({
   onArchive,
   onReply,
   onForward,
+  onBlockSender,
 }: ContextMenuProps) {
   const [position, setPosition] = useState<MenuPosition | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -149,6 +151,11 @@ export function ContextMenu({
             {onArchive && (
               <button type="button" onClick={() => action(onArchive)} className="context-menu-item" role="menuitem" tabIndex={-1}>
                 Archive
+              </button>
+            )}
+            {onBlockSender && (
+              <button type="button" onClick={() => action(onBlockSender)} className="context-menu-item" role="menuitem" tabIndex={-1}>
+                Block {email.from_address}
               </button>
             )}
             {onDelete && (

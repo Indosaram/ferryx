@@ -15,6 +15,7 @@ import {
   loadAccountDisplay,
   orderAccounts,
   resetAccountDisplayForTests,
+  setAccountAiAccess,
   setAccountAlias,
   setAccountColor,
   setAccountOrder,
@@ -54,6 +55,18 @@ describe("account display", () => {
     vi.mocked(api.setAppSetting).mockRejectedValueOnce(new Error("store locked"));
     await expect(setAccountColor("a", "#10b981")).rejects.toThrow("store locked");
     expect(displayFor("a", ["a"]).color).toBe(ACCOUNT_PALETTE[0]);
+  });
+
+  it("stores the accounts kept from the assistant under the key the backend reads", async () => {
+    await setAccountAiAccess("a", false);
+    await setAccountAiAccess("b", false);
+    await setAccountAiAccess("a", true);
+    expect(JSON.parse(settings.get("mail.ai_excluded_accounts") ?? "null")).toEqual(["b"]);
+    expect(settings.has("mail.account_display")).toBe(false);
+    resetAccountDisplayForTests();
+    await loadAccountDisplay();
+    await setAccountColor("a", "#10b981");
+    expect(JSON.parse(settings.get("mail.ai_excluded_accounts") ?? "null")).toEqual(["b"]);
   });
 
   it("ignores a stored value that is not JSON", async () => {
