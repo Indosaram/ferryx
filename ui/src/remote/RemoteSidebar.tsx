@@ -157,6 +157,8 @@ function touchSlotLabel(slot: SidebarRowLive["slot"]): { text: string; tone: str
       return { text: "Running", tone: "text-status-working" };
     case "done":
       return { text: "Done", tone: "text-status-success" };
+    case "failed":
+      return { text: "Failed", tone: "text-destructive" };
     default:
       return null;
   }
@@ -257,6 +259,7 @@ function TouchWorktreeSection({
                         const statusText = node.stale ? "Out of date" : undefined;
                         const disabled = locked || node.stale;
                         const slot = touchSlotLabel(rowLive.slot);
+                        const outcomeInSlot = rowLive.outcome !== undefined && (rowLive.slot === "done" || rowLive.slot === "failed");
                         const subtitleParts: string[] = [];
                         if (node.hostLabel) subtitleParts.push(node.hostLabel);
                         if (node.pullRequest && !node.pullRequest.url) {
@@ -309,7 +312,7 @@ function TouchWorktreeSection({
                                   </span>
                                 ) : null}
                               </span>
-                              {rowLive.outcome && !rowLive.supervisorTyping && !(busy || statusText) ? (
+                              {rowLive.outcome && !outcomeInSlot && !rowLive.supervisorTyping && !(busy || statusText) ? (
                                 <span
                                   data-testid="worktree-outcome-mark"
                                   data-outcome={rowLive.outcome}
@@ -340,6 +343,8 @@ function TouchWorktreeSection({
                               ) : slot ? (
                                 <span
                                   data-testid="worktree-status-dot"
+                                  data-slot-state={rowLive.slot ?? undefined}
+                                  {...(outcomeInSlot ? { "data-outcome": rowLive.outcome } : {})}
                                   className={cn("shrink-0 text-[13.5px] font-medium", slot.tone)}
                                 >
                                   {slot.text}

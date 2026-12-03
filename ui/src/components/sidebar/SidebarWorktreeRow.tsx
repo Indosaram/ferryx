@@ -47,6 +47,8 @@ export function SidebarWorktreeRow({
 }: SidebarWorktreeRowProps) {
   const touch = density === "touch";
   const pullRequest = node.pullRequest;
+  // A finished or failed row says so in its one state slot; the extra outcome mark would repeat it.
+  const outcomeInSlot = live.outcome !== undefined && (live.slot === "done" || live.slot === "failed");
   return (
     <div
       data-stale={node.stale ? "true" : undefined}
@@ -94,7 +96,7 @@ export function SidebarWorktreeRow({
         >
           {node.label}
         </span>
-        {live.outcome && !live.supervisorTyping && !(touch && (busy || statusText)) ? (
+        {live.outcome && !outcomeInSlot && !live.supervisorTyping && !(touch && (busy || statusText)) ? (
           <span
             data-testid="worktree-outcome-mark"
             data-outcome={live.outcome}
@@ -125,9 +127,10 @@ export function SidebarWorktreeRow({
             state={live.slot}
             host={node.hostLabel ?? undefined}
             title={slotTitle}
-            className={cn("min-w-0 truncate", live.outcome ? null : "ml-auto")}
+            className={cn("min-w-0 truncate", live.outcome && !outcomeInSlot ? null : "ml-auto")}
             density={density}
             data-testid={live.slot ? "worktree-status-dot" : "remote-machine-badge"}
+            {...(outcomeInSlot ? { "data-outcome": live.outcome } : {})}
           />
         )}
       </button>

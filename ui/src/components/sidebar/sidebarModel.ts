@@ -319,7 +319,7 @@ export function worktreeRowLive(
   const unread = !active && Boolean(summary?.hasUnread || lookupWorktreeUnread(node, signals));
   const slot = worktreeRowSlot({ activitySummary: summary, unread, agentState: paired ? undefined : signals.agentStateByPath?.[node.path] });
   const typing = signals.isSupervisorTyping?.(node.path) ?? false;
-  const outcome = (slot === "done" || slot === "unread") ? summary?.outcome : undefined;
+  const outcome = (slot === "done" || slot === "unread" || slot === "failed") ? summary?.outcome : undefined;
   return { active, slot, supervisorTyping: supervisorSlotWins(slot, isRemoteWorktreeRow(node), typing), ...(outcome ? { outcome } : {}) };
 }
 

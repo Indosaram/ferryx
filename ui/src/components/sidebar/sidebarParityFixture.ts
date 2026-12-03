@@ -65,6 +65,7 @@ export const sidebarParityFixture: SidebarParityFixture = {
     row(`${FERRYX}/.orca-worktrees/ferryx/remote-settings`, "orca/ferryx/remote-settings"),
     row(`${FERRYX}/.orca-worktrees/ferryx/sidebar-polish`, "orca/ferryx/sidebar-polish"),
     row(`${FERRYX}/.orca-worktrees/ferryx/sidebar-polish-2`, "orca/ferryx/sidebar-polish-2"),
+    row(`${FERRYX}/.orca-worktrees/ferryx/broken`, "orca/ferryx/broken"),
   ],
   inactiveProjectWorktrees: {
     "ssh:omarchy:ferryx": [row(FERRYX_SSH, "main", { workspaceId: "ssh:omarchy:ferryx", hostLabel: "omarchy" })],
@@ -115,6 +116,12 @@ export const sidebarParityFixture: SidebarParityFixture = {
     [SITE]: {
       workingCount: 0, waitingCount: 1, doneCount: 0, runningCount: 0,
       hasWorking: false, hasWaiting: true, hasDone: false, hasUnread: false,
+    },
+    // An agent whose last turn ended in error: the row and the project slot both say failed.
+    [`${FERRYX}/.orca-worktrees/ferryx/broken`]: {
+      workingCount: 0, waitingCount: 0, doneCount: 0, runningCount: 0,
+      hasWorking: false, hasWaiting: false, hasDone: false, hasUnread: false,
+      failedCount: 1, hasFailed: true, outcome: "error",
     },
   },
   desktopUnread: { [`${SITE}/.orca-worktrees/site/launch-page`]: true },

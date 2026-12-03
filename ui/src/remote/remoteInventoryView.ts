@@ -17,7 +17,7 @@ import {
 } from "../lib/activity";
 import type { RemoteContextOption, RemoteTerminalTabInfo } from "./RemoteSessionList";
 
-export type RemoteInventoryActivityState = "working" | "waiting" | "done";
+export type RemoteInventoryActivityState = "working" | "waiting" | "done" | "failed";
 
 const KEY_SEPARATOR = "\u0000";
 const ROOT_WORKTREE_SENTINEL = "\u0000root";
@@ -106,7 +106,7 @@ export function resolveInventoryActivity(
   ...declared: unknown[]
 ): RemoteInventoryActivityState | null {
   for (const value of declared) {
-    if (value === "working" || value === "waiting" || value === "done") return value;
+    if (value === "working" || value === "waiting" || value === "done" || value === "failed") return value;
   }
   return null;
 }
@@ -241,6 +241,8 @@ function toTerminalActivity(
   label: string,
 ): TerminalActivity | null {
   if (state === null) return null;
+  // A failed session ended its turn in error: the summary counts it as a failure, not a completion.
+  if (state === "failed") return { state: "done", title: label, isAgent: true, failed: true };
   return { state, title: label, isAgent: true };
 }
 

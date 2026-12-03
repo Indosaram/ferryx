@@ -16,10 +16,29 @@ describe("SidebarStateSlot", () => {
     expect(container.querySelector('[data-status-state="working"]')).toBeInTheDocument();
   });
 
-  it.each(["unread", "done"] as const)("renders only a dot for %s", (state) => {
+  it.each(["unread"] as const)("renders only a dot for %s", (state) => {
     const { container } = render(<SidebarStateSlot state={state} label="ignored" data-testid="slot" />);
     expect(screen.getByTestId("slot")).toHaveTextContent("");
     expect(container.querySelector(`[data-status-state="${state}"]`)).toBeInTheDocument();
+  });
+
+  it.each([
+    { state: "done", text: "done", tone: "text-status-success" },
+    { state: "failed", text: "failed", tone: "text-destructive" },
+  ] as const)("labels $state with its dot and semantic tint", ({ state, text, tone }) => {
+    const { container } = render(<SidebarStateSlot state={state} data-testid="slot" />);
+    const slot = screen.getByTestId("slot");
+    expect(slot).toHaveTextContent(new RegExp(`^${text}$`));
+    expect(slot).toHaveAttribute("data-slot-state", state);
+    expect(slot).toHaveClass(tone);
+    expect(container.querySelector(`[data-status-state="${state === "failed" ? "failed" : "done"}"]`)).toBeInTheDocument();
+  });
+
+  it("keeps the caller's label over the default and carries the outcome as data", () => {
+    render(<SidebarStateSlot state="waiting" label="waiting on review" data-outcome="error" data-testid="slot" />);
+    expect(screen.getByTestId("slot")).toHaveTextContent("waiting on review");
+    expect(screen.getByTestId("slot")).toHaveAttribute("data-outcome", "error");
+    expect(screen.getByTestId("slot")).toHaveClass("text-status-warning");
   });
 
   it("renders a truncated host with a server icon for a remote slot", () => {
