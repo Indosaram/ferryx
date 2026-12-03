@@ -1009,6 +1009,7 @@ describe("RemoteDesktopPane modal yielding", () => {
     }));
     // A child surface above the WebView would paint over the dialog.
     expect(pane).toHaveAttribute("data-rd-surface-visible", "false");
+    expect(pane).toHaveAttribute("data-native-terminal-input-owner", "false");
     expect(fireEvent.keyDown(canvas, { code: "KeyA" })).toBe(true);
     expect(invoke).not.toHaveBeenCalledWith("cmd_rd_input", expect.anything());
 
@@ -1022,6 +1023,8 @@ describe("RemoteDesktopPane modal yielding", () => {
       visible: true,
     }));
     expect(pane).toHaveAttribute("data-rd-surface-visible", "true");
+    // The surface is up, so the terminal behind it must hand over document keystrokes.
+    expect(pane).toHaveAttribute("data-native-terminal-input-owner", "true");
   });
 
   it("keeps the macOS surface beneath a modal while still suspending input", async () => {
@@ -1034,7 +1037,49 @@ describe("RemoteDesktopPane modal yielding", () => {
     await waitFor(() => expect(pane).toHaveAttribute("data-rd-interactive", "false"));
     // WKWebView paints the dialog over the native view, so the surface may stay up.
     expect(pane).toHaveAttribute("data-rd-surface-visible", "true");
+    // Staying painted is not owning input: the modal takes the keys, not this canvas.
+    expect(pane).toHaveAttribute("data-native-terminal-input-owner", "false");
     expect(invoke).not.toHaveBeenCalledWith("cmd_rd_surface_update_bounds", expect.objectContaining({ bounds: null }));
+  });
+
+  it("hands the keys to a terminal that takes focus, and keeps them while its own menu is open", async () => {
+    const { pane } = await connectedNativePane();
+    const canvas = screen.getByTestId("remote-desktop-canvas");
+    expect(pane).toHaveAttribute("data-native-terminal-input-owner", "true");
+
+    // An open menu lives inside the pane and the canvas keeps focus, so the desktop keeps the
+    // keys: the menu handles Escape itself and must not hand it to the terminal behind.
+    act(() => {
+      fireEvent.click(screen.getByTestId("rd-keys-trigger"));
+    });
+    expect(screen.getByTestId("rd-keys-menu")).toBeInTheDocument();
+    expect(pane).toHaveAttribute("data-native-terminal-input-owner", "true");
+    act(() => {
+      fireEvent.click(screen.getByTestId("rd-keys-trigger"));
+    });
+    expect(screen.queryByTestId("rd-keys-menu")).not.toBeInTheDocument();
+
+    // A terminal pane that the user clicks takes DOM focus, and with it the document keys.
+    const terminalSink = document.createElement("textarea");
+    document.body.appendChild(terminalSink);
+    act(() => { terminalSink.focus(); });
+    await waitFor(() => expect(pane).toHaveAttribute("data-native-terminal-input-owner", "false"));
+
+    // Focusing the desktop again reclaims them.
+    act(() => { canvas.focus(); });
+    await waitFor(() => expect(pane).toHaveAttribute("data-native-terminal-input-owner", "true"));
+    terminalSink.remove();
+  });
+
+  it("releases the keys until a session is connected, even with focus inside the pane", async () => {
+    surfaceBackend("wgpu", null, "rd-idle");
+    render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
+    const pane = screen.getByTestId("remote-desktop-pane");
+    await waitFor(() => expect(pane).toHaveAttribute("data-rd-native", "true"));
+    act(() => { screen.getByTestId("remote-desktop-canvas").focus(); });
+    // Nothing is streaming yet, so the canvas cannot claim keystrokes meant for the terminal.
+    expect(pane).not.toHaveAttribute("data-rd-state", "connected");
+    expect(pane).toHaveAttribute("data-native-terminal-input-owner", "false");
   });
 
   it("hides the surface on every platform when the tab is hidden or the pane is occluded", async () => {
@@ -1050,6 +1095,7 @@ describe("RemoteDesktopPane modal yielding", () => {
       visible: false,
     }));
     expect(hiddenPane).toHaveAttribute("data-rd-surface-visible", "false");
+    expect(hiddenPane).toHaveAttribute("data-native-terminal-input-owner", "false");
     hidden.unmount();
     // The session outlives the pane (GAP-7), so the second phase needs a fresh session id to
     // prove the covered pane hides its own surface rather than the one that just unmounted.
@@ -1067,6 +1113,7 @@ describe("RemoteDesktopPane modal yielding", () => {
       visible: false,
     }));
     expect(coveredPane).toHaveAttribute("data-rd-surface-visible", "false");
+    expect(coveredPane).toHaveAttribute("data-native-terminal-input-owner", "false");
   });
 });
 
