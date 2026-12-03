@@ -73,6 +73,8 @@ async function boot() {
     void bootstrapPairedHostInventory();
     const { bootstrapPairedHostReachability } = await import("./lib/pairedHostReachability");
     void bootstrapPairedHostReachability();
+    const { bootstrapPairedHostPlatforms } = await import("./lib/pairedHostPlatform");
+    void bootstrapPairedHostPlatforms();
     const { bootstrapPairedHostRoute } = await import("./lib/pairedHostRoute");
     void bootstrapPairedHostRoute();
     // Tailscale discovery publishes the app-global SSH host inventory; only the primary window
