@@ -1,16 +1,21 @@
 import { useSortable } from "@dnd-kit/sortable";
 import { GitCompare, LockKeyhole, Plus, Trash2 } from "lucide-react";
-import { memo, useEffect, useMemo, useRef, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { toast } from "sonner";
 
 import type { ActivitySummary } from "../lib/activity";
 import { openNativePopupMenu, type NativeMenuEntry } from "../lib/nativeMenu";
+import { getPairedHostPlatforms, resolvePairedHostPlatform, subscribePairedHostPlatforms } from "../lib/pairedHostPlatform";
+import { getPairedHostReachability, subscribePairedHostReachability } from "../lib/pairedHostReachability";
 import type { LaneLifecycleState } from "../lib/sidebarPersistence";
 import type { LaneLifecycleAction } from "../state/workspaceStore";
-import { getHostPlatform } from "../lib/platform";
+import { getHostPlatform, type HostPlatform } from "../lib/platform";
+import { resolveSshHostPlatform, subscribeSshHosts, useSshHosts, type SshHost } from "../lib/sshHosts";
+import { useTailscaleTargetsByHost } from "../lib/tailscaleDiscovery";
 import { revealPath } from "../lib/tauri";
 import { useSupervisor } from "../lib/supervisor";
-import { worktreeIdentity, type ActiveAgent, type DirtyState, type Worktree } from "../lib/types";
+import { worktreeIdentity, type ActiveAgent, type DirtyState, type HostConnectivity, type Worktree } from "../lib/types";
+import { remoteHostStore } from "../state/remoteHostStore";
 import { SidebarDragRow } from "./sidebar-dnd/SidebarDragRow";
 import { worktreeRowLive, type SidebarRowLive } from "./sidebar/sidebarModel";
 import { SidebarEmptyStatus, SidebarWorktreeRow } from "./sidebar/SidebarWorktreeRow";
@@ -44,6 +49,8 @@ type WorktreeListProps = {
 
 export type WorktreeRowProps = {
   readonly hoverCardDisabled?: boolean;
+  readonly rowHostPlatform?: HostPlatform | null;
+  readonly rowHostConnectivity?: HostConnectivity | null;
   readonly worktree: Worktree;
   readonly repoRoot?: string | null;
   readonly active: boolean;
@@ -155,6 +162,8 @@ export const WorktreeRow = memo(function WorktreeRow({
   onLaneAction,
   live,
   hoverCardDisabled,
+  rowHostPlatform,
+  rowHostConnectivity,
 }: WorktreeRowProps) {
   const menuUnlistenRef = useRef<(() => void) | null>(null);
 
@@ -277,7 +286,14 @@ export const WorktreeRow = memo(function WorktreeRow({
 
   return (
     <SidebarWorktreeRow
-      node={{ ...worktree, label: displayName, hostLabel: hostName ?? null, stale: isStale }}
+      node={{
+        ...worktree,
+        hostPlatform: worktree.hostPlatform ?? rowHostPlatform ?? null,
+        hostConnectivity: worktree.hostConnectivity ?? rowHostConnectivity ?? null,
+        label: displayName,
+        hostLabel: hostName ?? null,
+        stale: isStale,
+      }}
       live={rowLive}
       disabled={isDisabled}
       hoverCardDisabled={hoverCardDisabled}
@@ -386,6 +402,39 @@ export function WorktreeList({
   emptyState,
 }: WorktreeListProps) {
   const agentsByPath = useMemo(() => agentsByWorktreePath(agents), [agents]);
+  const { hosts: sshHosts } = useSshHosts();
+  const [liveSshHosts, setLiveSshHosts] = useState<readonly SshHost[]>(() => sshHosts);
+  useEffect(() => setLiveSshHosts(sshHosts), [sshHosts]);
+  useEffect(() => subscribeSshHosts(setLiveSshHosts), []);
+  const platforms = useSyncExternalStore(subscribePairedHostPlatforms, getPairedHostPlatforms, getPairedHostPlatforms);
+  const remoteState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState, remoteHostStore.getState);
+  const tailscaleTargets = useTailscaleTargetsByHost();
+  const [, setReachVersion] = useState(0);
+  useEffect(() => subscribePairedHostReachability(() => setReachVersion((v) => v + 1)), []);
+
+  const resolveRowMeta = (worktree: Worktree): { rowHostPlatform?: HostPlatform | null; rowHostConnectivity?: HostConnectivity | null } => {
+    if (worktree.hostPlatform !== undefined) return {};
+    const wsId = worktree.workspaceId;
+    if (!wsId) return {};
+    const isStale = Boolean(worktree.stale || worktree.freshness?.stale);
+    if (wsId.startsWith("ssh:")) {
+      const hostId = liveSshHosts.find((h) => wsId === `ssh:${h.id}` || wsId.startsWith(`ssh:${h.id}:`))?.id ?? wsId.slice(4).split(":")[0];
+      return { rowHostPlatform: resolveSshHostPlatform(hostId, tailscaleTargets.get(hostId), liveSshHosts), rowHostConnectivity: isStale || worktree.offline ? "offline" : "ssh" };
+    }
+    if (wsId.startsWith("daemon:")) {
+      const hostId = Object.keys(remoteState.hosts).find((id) => wsId === `daemon:${id}` || wsId.startsWith(`daemon:${id}:`))
+        ?? Object.keys(platforms.entries).find((id) => wsId === `daemon:${id}` || wsId.startsWith(`daemon:${id}:`))
+        ?? wsId.slice(7).split(":")[0];
+      const host = remoteState.hosts[hostId];
+      const state = getPairedHostReachability(hostId).entry?.state;
+      return {
+        rowHostPlatform: resolvePairedHostPlatform(hostId, host?.generation, platforms),
+        rowHostConnectivity: isStale || worktree.offline || host?.online === false || state === "offline"
+          ? "offline" : state === "checking" ? "checking" : state === "online" || host?.online === true ? "online" : "checking",
+      };
+    }
+    return {};
+  };
 
   if (worktrees.length === 0) {
     return emptyState ? <SidebarEmptyStatus>{emptyState}</SidebarEmptyStatus> : null;
@@ -399,13 +448,14 @@ export function WorktreeList({
           repoRoot, activePath, activeWorkspaceId, statuses, unreadWorktreePaths, activityByWorktreePath,
           onSelect, onCreateWorktree, onDelete, onResetAgentState, onShowChanges, sortableWorkspaceId, agentsByPath,
         });
+        const rowMeta = resolveRowMeta(worktree);
         const rowKey = worktree.workspaceId ? `${worktree.workspaceId}:${worktree.path}` : worktree.path;
 
         return sortableWorkspaceId ? (
-          <SortableWorktreeRow key={rowKey} workspaceId={sortableWorkspaceId} {...rowProps} />
+          <SortableWorktreeRow key={rowKey} workspaceId={sortableWorkspaceId} {...rowProps} {...rowMeta} />
         ) : (
           <div key={rowKey} role="listitem">
-            <WorktreeRow {...rowProps} />
+            <WorktreeRow {...rowProps} {...rowMeta} />
           </div>
         );
       })}

@@ -129,6 +129,7 @@ describe("sshHosts library and useSshHosts hook", () => {
       expect(resolveSshHostPlatform(mockHost1.id, null, [mockHost1])).toBe("unknown");
       expect(resolveSshHostPlatform(mockHost1.id, undefined, [mockHost1])).toBe("unknown");
       expect(resolveSshHostPlatform(mockHost1.id, summary({}), [mockHost1])).toBe("unknown");
+      expect(resolveSshHostPlatform(mockHost1.id, summary({ os: null, version: "FreeBSD 14.1" }), [mockHost1])).toBe("unknown");
       expect(resolveSshHostPlatform("missing", null, [{ ...mockHost1, os: "linux" }])).toBe("unknown");
     });
 

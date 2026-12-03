@@ -23,7 +23,8 @@ describe("SidebarStateSlot", () => {
     expect(slot).toHaveAttribute("data-slot-state", state);
     expect(slot.querySelector(`[data-status-state="${state}"]`)).toBeInTheDocument();
     expect(screen.getByTestId("remote-machine-badge")).toHaveTextContent("omarchy");
-    expect(slot).not.toHaveTextContent(/running|needs input/);
+    expect(slot.querySelector("span.truncate")).toBeNull();
+    expect(slot.querySelector(".sr-only")).toHaveTextContent(state === "waiting" ? "needs input" : "running");
   });
 
   it("keeps local working prose and an explicit remote label", () => {

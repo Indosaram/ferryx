@@ -129,7 +129,11 @@ export function SidebarWorktreeRow({
             className={cn("ml-auto inline-flex min-w-0 shrink-0 items-center gap-1 truncate leading-none text-foreground", touch ? "text-xs" : "text-[10px]")}
           >
             <Eye aria-hidden="true" className={cn(touch ? "size-3.5" : "size-2.5", "shrink-0")} />
-            {touch || !node.hostLabel ? <span className="truncate">{touch ? "Supervisor typing" : "supervisor typing"}</span> : null}
+            {touch || !node.hostLabel ? (
+              <span className="truncate">{touch ? "Supervisor typing" : "supervisor typing"}</span>
+            ) : (
+              <span className="sr-only">supervisor typing</span>
+            )}
           </span>
         ) : null}
         {showState ? (

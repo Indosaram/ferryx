@@ -86,10 +86,10 @@ describe("program outcome mark on sidebar rows", () => {
       live={{ active: false, slot: "working", supervisorTyping: true, outcome: "done" }}
     />);
     const supervisor = screen.getByTestId("worktree-supervisor-slot");
-    expect(supervisor.textContent).toBe("");
+    expect(supervisor.querySelector(".sr-only")).toHaveTextContent("supervisor typing");
     expect(supervisor.querySelector("svg")).toHaveClass("lucide-eye", "size-2.5");
     expect(screen.getByTestId("remote-machine-badge").querySelector("svg")).toHaveAttribute("data-platform", "linux");
-    expect(screen.getByRole("button", { name: "main omarchy" })).toHaveClass("h-7");
+    expect(screen.getByRole("button", { name: "main supervisor typing omarchy" })).toHaveClass("h-7");
     expect(screen.queryByTestId("worktree-status-dot")).not.toBeInTheDocument();
     expect(screen.queryByTestId("worktree-outcome-mark")).not.toBeInTheDocument();
     expect(supervisor).toHaveClass("ml-auto");
@@ -108,7 +108,7 @@ describe("program outcome mark on sidebar rows", () => {
     const badge = screen.getByTestId("remote-machine-badge");
     expect(badge.querySelector("svg")).toHaveAttribute("data-platform", "macos");
     expect(badge).not.toHaveClass("ml-auto");
-    expect(screen.queryByText("running")).not.toBeInTheDocument();
+    expect(screen.getByText("running")).toHaveClass("sr-only");
   });
 
   it.each(["compact", "touch"] as const)("keeps supervisor prose for a local %s row", (density) => {

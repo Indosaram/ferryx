@@ -26,6 +26,8 @@ fn book_fences_stale_generations_and_preserves_probe_over_seed() {
     assert!(!book.seed_if_absent(entry(2, Platform::Linux, 5)));
     assert_eq!(book.get("host", Epoch(2)), Some(&probe));
     assert!(book.record_probe(entry(2, Platform::Macos, 6)), "timestamp refresh is stored");
+    assert!(!book.record_probe(entry(2, Platform::Windows, 5)), "older same-generation timestamp is rejected");
+    assert_eq!(book.get("host", Epoch(2)).unwrap().platform, Platform::Macos);
     assert!(book.seed_if_absent(entry(3, Platform::Windows, 7)));
     assert!(book.get("host", Epoch(2)).is_none());
     assert!(book.record_probe(entry(4, Platform::Linux, 8)));

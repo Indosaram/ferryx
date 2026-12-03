@@ -450,7 +450,7 @@ impl PairedHostService {
         self.event_sink = Some(sink);
     }
     pub fn set_platform_sink(&self, sink: PlatformSink) {
-        *self.platform_sink.lock().expect("platform sink lock") = Some(sink);
+        *self.platform_sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sink);
     }
 
     pub async fn record_platform(&self, host_id: String, generation: Epoch, platform: Platform) -> bool {
@@ -469,7 +469,10 @@ impl PairedHostService {
             let mut book = book.lock().map_err(|_| InventoryError::Unavailable)?;
             // A repeated observation refreshes the timestamp but does not emit another event.
             let changed = book.get(&host_id, generation).is_none_or(|entry| entry.platform != platform);
-            let entry = HostPlatformView { host_id, generation, platform, updated_at_ms: now_ms() };
+            let updated_at_ms = book
+                .get(&host_id, generation)
+                .map_or_else(now_ms, |current| current.updated_at_ms.max(now_ms()));
+            let entry = HostPlatformView { host_id, generation, platform, updated_at_ms };
             let inserted = if seed { book.seed_if_absent(entry.clone()) } else { book.record_probe(entry.clone()) };
             if inserted && changed {
                 let callback = sink.lock().map_err(|_| InventoryError::Unavailable)?.clone();

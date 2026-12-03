@@ -74,7 +74,7 @@ export function resolveSshHostPlatform(
     const platform = normalizeHostPlatform(summary.environment.os);
     if (platform !== "unknown") return platform;
   }
-  if (summary?.environment?.version) {
+  if (summary?.environment?.version && !/\b(?:free|open|net)bsd\b/i.test(summary.environment.version)) {
     const platform = normalizeHostPlatform(summary.environment.version);
     if (platform !== "unknown") return platform;
   }

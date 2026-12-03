@@ -25,7 +25,10 @@ pub(crate) struct PlatformBook {
 impl PlatformBook {
     pub(crate) fn record_probe(&mut self, entry: HostPlatformView) -> bool {
         if let Some(current) = self.map.get(&entry.host_id) {
-            if entry.generation.0 < current.generation.0 || current == &entry {
+            if entry.generation.0 < current.generation.0
+                || (entry.generation == current.generation && entry.updated_at_ms < current.updated_at_ms)
+                || current == &entry
+            {
                 return false;
             }
         }

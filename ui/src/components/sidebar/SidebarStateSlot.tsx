@@ -47,15 +47,17 @@ export function RemoteMachineBadge({ host, hostPlatform, density = "compact", ti
 /** The single trailing status element of a sidebar row (ui/DESIGN.md section 2 and section 4 rule 7). */
 export function SidebarStateSlot({ state, label, host, hostPlatform, hideActivityProse = false, onActivate, title, ariaLabel, className, density = "compact", ...data }: SidebarStateSlotProps) {
   const touch = density === "touch";
-  const text = state === "waiting" || state === "working"
+  const visibleText = state === "waiting" || state === "working"
     ? (label ?? (hideActivityProse ? undefined : ACTIVITY_LABELS[state]))
     : state === null ? label : undefined;
-  if (state === null && !host && !text) return null;
+  const srText = !visibleText && (state === "waiting" || state === "working") ? ACTIVITY_LABELS[state] : undefined;
+  if (state === null && !host && !visibleText) return null;
 
   const content = (
     <>
       {host ? <RemoteMachineBadge host={host} hostPlatform={hostPlatform} density={density} title={title} /> : null}
-      {text ? <span className="truncate">{text}</span> : null}
+      {visibleText ? <span className="truncate">{visibleText}</span> : null}
+      {srText ? <span className="sr-only">{srText}</span> : null}
       {state ? <StatusDot state={state} /> : null}
     </>
   );
