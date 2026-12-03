@@ -1,6 +1,6 @@
 import { hasValidProjectTarget } from "./projectIdentity";
 import { localSplitIntent } from "./localSplitLifecycle";
-import { createLayoutState, normalizeLayout } from "../state/layout";
+import { createLayoutState, normalizeLayout, pruneTabWithoutSessions } from "../state/layout";
 import { collectLeafIds, createLeafNode, removeLeaf, type PaneNode } from "../state/paneTree";
 import type { WorkspaceState } from "../state/workspaceStore";
 import type { TerminalActivity } from "./activity";
@@ -1296,7 +1296,13 @@ export function deserializeWorkspaceState(
     });
   }
 
-  const activeLayout = deserializeLayout(ws.layout, ws.activeWorktreePath);
+  const pruneLayoutMissingSessions = (layout: LayoutState): LayoutState =>
+    layout.tabs.reduce(
+      (next, tab) => pruneTabWithoutSessions(next, tab, (sessionId) => Boolean(sessions[sessionId])),
+      layout,
+    );
+
+  const activeLayout = pruneLayoutMissingSessions(deserializeLayout(ws.layout, ws.activeWorktreePath));
   const worktreeLayouts: Record<string, LayoutState> = {};
   if (ws.worktreeLayouts) {
     for (const [wtPath, persistedWtLayout] of Object.entries(ws.worktreeLayouts)) {
@@ -1305,7 +1311,7 @@ export function deserializeWorkspaceState(
           // Stale worktree: skip layout belonging to deleted worktree
           continue;
         }
-        worktreeLayouts[wtPath] = deserializeLayout(persistedWtLayout, wtPath);
+        worktreeLayouts[wtPath] = pruneLayoutMissingSessions(deserializeLayout(persistedWtLayout, wtPath));
       }
     }
   }

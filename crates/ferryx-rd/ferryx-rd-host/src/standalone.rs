@@ -1,19 +1,34 @@
+//! Front end of the remote desktop host as an argv-driven command.
+//!
+//! It used to be the separate `ferryx-rd-host` binary. That binary carried its
+//! own code-signing identity, so macOS treated it as a second application: it
+//! needed its own Screen Recording grant, and because a locally built copy is
+//! ad-hoc signed its identity changed with every rebuild, which is how stale
+//! duplicate permission rows accumulated. The entry point now lives here and is
+//! reached only through `ferryx rd-host`, so one signed binary requests capture.
+//!
+//! Windows still needs a process outside the logged-on user session: the
+//! LocalSystem service supervises a SYSTEM worker on `WinSta0\\Winlogon` so the
+//! logon, lock and UAC screens can be captured. That is a privilege boundary,
+//! not a separate product, so both run the same `ferryx` image.
+
 use std::io::{self, BufRead, Write};
 use std::sync::mpsc;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 #[cfg(target_os = "macos")]
-use ferryx_rd_host::{accessibility_is_trusted, request_accessibility};
-use ferryx_rd_host::{random_pin, ConsentPrompt, HostConfig, HostServer, PairingStore};
+use crate::{accessibility_is_trusted, request_accessibility};
+use crate::{random_pin, ConsentPrompt, HostConfig, HostServer, PairingStore};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "ferryx-rd-host",
+    name = "ferryx",
+    bin_name = "ferryx rd-host",
     version,
-    about = "MahoRD screen streaming host for Windows, macOS, and Linux",
-    long_about = "MahoRD host daemon: captures, encodes, and streams this computer's screen to paired clients over an encrypted transport, with remote input injection and optional relay fallback.\n\nFirst run on macOS: the system prompts for Screen Recording and Accessibility. Grant both in System Settings > Privacy & Security, then relaunch the host. Screen Recording is required for capture; Accessibility is required for remote input injection."
+    about = "Ferryx screen streaming host for Windows, macOS, and Linux",
+    long_about = "Ferryx remote desktop host: captures, encodes, and streams this computer's screen to paired clients over an encrypted transport, with remote input injection and optional relay fallback.\n\nInside Ferryx the daemon owns this host and starts it at boot, so this command is for the Windows LocalSystem service and for hands-on debugging. Screen Recording is required for capture; Accessibility is required for remote input injection."
 )]
 struct Cli {
     /// Use this exact 8-digit bootstrap PIN.
@@ -117,7 +132,15 @@ fn init_windows_dpi() {
     }
 }
 
-fn main() -> Result<()> {
+/// Runs the host front end from raw arguments.
+///
+/// `args` excludes the program name and the `rd-host` subcommand, so
+/// `ferryx rd-host --pin generate` arrives as `["--pin", "generate"]`.
+pub fn run<I, S>(args: I) -> Result<()>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString> + Clone,
+{
     #[cfg(target_os = "windows")]
     init_windows_dpi();
 
@@ -125,25 +148,27 @@ fn main() -> Result<()> {
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
-        .init();
+        // The daemon already owns a subscriber; only the first caller installs one.
+        .try_init()
+        .ok();
 
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(std::iter::once(std::ffi::OsString::from("ferryx rd-host")).chain(args.into_iter().map(Into::into)));
 
     #[cfg(target_os = "windows")]
     {
         if cli.install_service {
-            ferryx_rd_host::service_windows::install(&std::env::current_exe()?)?;
+            crate::service_windows::install(&std::env::current_exe()?)?;
             println!("Installed service MahoRDHost");
             return Ok(());
         }
         if cli.uninstall_service {
-            ferryx_rd_host::service_windows::uninstall()?;
+            crate::service_windows::uninstall()?;
             println!("Removed service MahoRDHost");
             return Ok(());
         }
         if cli.service_run {
-            ferryx_rd_host::service_windows::log_to_file();
-            ferryx_rd_host::service_windows::run_service_dispatcher()?;
+            crate::service_windows::log_to_file();
+            crate::service_windows::run_service_dispatcher()?;
             return Ok(());
         }
     }
@@ -151,16 +176,19 @@ fn main() -> Result<()> {
     #[cfg(target_os = "windows")]
     {
         if cli.session_worker {
-            ferryx_rd_host::service_windows::log_to_file();
-            ferryx_rd_host::host_log("worker: process started");
-            ferryx_rd_host::service_windows::publish_input_desktop();
+            crate::service_windows::log_to_file();
+            crate::host_log("worker: process started");
+            crate::service_windows::publish_input_desktop();
         }
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        if cli.install_service || cli.uninstall_service || cli.service_run {
-            bail!("service mode is only supported on Windows");
+        // All four flags describe the LocalSystem service and its secure-desktop
+        // worker. Accepting them here would silently run an ordinary host under a
+        // name that promises a service, so they are refused instead.
+        if cli.install_service || cli.uninstall_service || cli.service_run || cli.session_worker {
+            bail!("service and session-worker modes are only supported on Windows");
         }
     }
 
@@ -227,15 +255,15 @@ fn main() -> Result<()> {
             // describe an output, so startup waits instead of exiting: exiting
             // here makes the service respawn it forever.
             if cli.session_worker {
-                ferryx_rd_host::windows_default_blocking(Some(pin.clone()), store)?
+                crate::windows_default_blocking(Some(pin.clone()), store)?
             } else {
                 HostConfig::windows_default(Some(pin.clone()), store)?
             }
         }
         #[cfg(target_os = "linux")]
         {
-            let monitors = ferryx_rd_host::probe_hyprland_monitors();
-            let output = ferryx_rd_host::resolve_output_target(
+            let monitors = crate::probe_hyprland_monitors();
+            let output = crate::resolve_output_target(
                 cli.output.clone(),
                 std::env::var("MAHO_OUTPUT").ok(),
                 monitors.as_ref(),
@@ -274,7 +302,7 @@ fn main() -> Result<()> {
         config.bitrate = mbps * 1_000_000;
     }
     if cli.session_worker {
-        ferryx_rd_host::host_log("worker: display ready; binding server");
+        crate::host_log("worker: display ready; binding server");
     }
 
     let server = HostServer::bind(config)?;
@@ -284,11 +312,23 @@ fn main() -> Result<()> {
         // discarded and the bootstrap PIN would be invisible: a first pairing
         // could never be completed remotely. Duplicate it into the service log
         // (SYSTEM/Administrators only) instead.
-        ferryx_rd_host::host_log(&format!("worker: bootstrap PIN {pin}"));
+        crate::host_log(&format!("worker: bootstrap PIN {pin}"));
     }
     println!("TCP listening on {}", server.tcp_addr()?);
     println!("UDP listening on {}", server.udp_addr()?);
+    #[cfg(feature = "maho-relay")]
     let mut relay_handle = None;
+    // Ferryx carries remote desktop over its own relay tunnel, so the MahoRD
+    // websocket bridge is not part of the app image. Keep the flag working for a
+    // standalone build that opts into `maho-relay`, and reject it clearly
+    // otherwise rather than silently ignoring a request to register.
+    #[cfg(not(feature = "maho-relay"))]
+    if cli.relay.is_some() || std::env::var("MAHO_RELAY_URL").is_ok() {
+        bail!(
+            "--relay is not compiled into this build; Ferryx reaches the host through its own relay tunnel"
+        );
+    }
+    #[cfg(feature = "maho-relay")]
     if let Some(url) = cli
         .relay
         .clone()
@@ -304,7 +344,7 @@ fn main() -> Result<()> {
                 .filter(|value| !value.is_empty())
         });
         let host_id = host_id.unwrap_or_else(|| {
-            ferryx_rd_host::relay::sanitize_host_id(
+            crate::relay::sanitize_host_id(
                 &hostname::get().unwrap_or_default().to_string_lossy(),
             )
         });
@@ -317,8 +357,8 @@ fn main() -> Result<()> {
             bail!("invalid relay connect metadata");
         }
         println!("MahoRD relay connect code (enter with PIN separately): {connect_code}");
-        relay_handle = Some(ferryx_rd_host::relay::spawn_host_relay(
-            ferryx_rd_host::relay::HostRelayConfig {
+        relay_handle = Some(crate::relay::spawn_host_relay(
+            crate::relay::HostRelayConfig {
                 url,
                 host_id,
                 secret: secret.into_bytes(),
@@ -329,7 +369,7 @@ fn main() -> Result<()> {
         println!("Relay registration enabled");
     }
     if cli.session_worker {
-        ferryx_rd_host::host_log("worker: serving");
+        crate::host_log("worker: serving");
         // Recycle watchdog: a worker spawned during desktop churn can accept
         // TCP forever while no TLS handshake ever completes (the churn wedge
         // seen at the logon screen). Retire after the startup grace so the
@@ -337,14 +377,14 @@ fn main() -> Result<()> {
         let started = std::time::Instant::now();
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
-            let (accepts, successes) = ferryx_rd_host::worker_stream_counters();
-            if ferryx_rd_host::windows_session::worker_should_recycle(
+            let (accepts, successes) = crate::worker_stream_counters();
+            if crate::windows_session::worker_should_recycle(
                 accepts,
                 successes,
                 started.elapsed(),
                 std::time::Duration::from_secs(30),
             ) {
-                ferryx_rd_host::host_log(&format!(
+                crate::host_log(&format!(
                     "worker: recycling after {accepts} accepts with no completed handshake"
                 ));
                 std::process::exit(0);
@@ -357,11 +397,11 @@ fn main() -> Result<()> {
             .name("ferryx-rd-host-serve-watchdog".into())
             .spawn(move || {
                 let limit = std::time::Duration::from_secs(30);
-                let mut last_iterations = ferryx_rd_host::server_loop_iterations();
+                let mut last_iterations = crate::server_loop_iterations();
                 let mut last_progress = std::time::Instant::now();
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(5));
-                    let current = ferryx_rd_host::server_loop_iterations();
+                    let current = crate::server_loop_iterations();
                     let now = std::time::Instant::now();
                     if current > last_iterations {
                         last_iterations = current;
@@ -373,7 +413,7 @@ fn main() -> Result<()> {
                         now,
                         limit,
                     ) {
-                        ferryx_rd_host::host_log(
+                        crate::host_log(
                             "accept loop is stalled; process is exiting so the supervisor can restart it",
                         );
                         std::process::exit(1);
@@ -384,6 +424,7 @@ fn main() -> Result<()> {
     }
     println!("Pairing approval requests will appear in this terminal.");
     server.serve()?;
+    #[cfg(feature = "maho-relay")]
     drop(relay_handle);
     Ok(())
 }
@@ -465,6 +506,34 @@ fn onboard_permissions() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The host is reached as `ferryx rd-host`, so the parser must accept the
+    /// arguments that follow the subcommand without a program name of its own.
+    #[test]
+    fn cli_parses_the_arguments_that_follow_the_subcommand() {
+        let cli = Cli::parse_from(["ferryx rd-host", "--pin", "generate"]);
+        assert_eq!(cli.pin.as_deref(), Some("generate"));
+
+        let worker = Cli::parse_from(["ferryx rd-host", "--session-worker"]);
+        assert!(worker.session_worker);
+    }
+
+    /// One image runs the app, the daemon and the host, so every service flag has
+    /// to exist on every platform even where it is refused at runtime. A flag
+    /// missing from the parser would surface as "unexpected argument" from the
+    /// app binary instead of the typed refusal below.
+    #[test]
+    fn service_flags_parse_on_every_platform() {
+        for flag in [
+            "--install-service",
+            "--uninstall-service",
+            "--service-run",
+            "--session-worker",
+        ] {
+            let cli = Cli::try_parse_from(["ferryx rd-host", flag]);
+            assert!(cli.is_ok(), "{flag} must parse: {:?}", cli.err());
+        }
+    }
 
     #[test]
     fn test_pin_default_selects_injected_generator_branch() {

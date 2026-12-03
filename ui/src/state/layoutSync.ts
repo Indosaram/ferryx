@@ -526,7 +526,14 @@ function rebuildPaneLayout(
       let frontendSessionId = backendSessionId ? resolveSession(backendSessionId) : null;
       if (!frontendSessionId && backendSessionId) unattached.add(backendSessionId);
       const reusable = frontendSessionId ? reuse.get(frontendSessionId) : undefined;
-      const sessionId = frontendSessionId ?? `shared-session:${backendSessionId || node.leafId}`;
+      // An unresolved backend keeps a pane keyed by the host identity, so a leaf that still
+      // has one mints its `shared-session:` id and attaches once the session list catches up.
+      // A leaf with no backend session at all has nothing to attach to: minting an id for it
+      // would name a frontend session that never exists, and because the id is truthy the
+      // restore path (`rawContent.sessionId || ... || primarySessionId`) would keep it forever
+      // instead of falling back to a real session - the blank pane then persists and republishes
+      // as an empty leaf that every window inherits. Keep the empty "no PTY" marker instead.
+      const sessionId = frontendSessionId ?? (backendSessionId ? `shared-session:${backendSessionId}` : "");
       sessionIdsByLeafId[node.leafId] = sessionId;
       contentsByLeafId[node.leafId] = reusable?.content ?? createTerminalPaneContent(sessionId);
       return { type: "leaf", leafId: node.leafId };

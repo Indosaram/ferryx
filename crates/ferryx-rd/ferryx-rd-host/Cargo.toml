@@ -9,11 +9,6 @@ rust-version.workspace = true
 name = "ferryx_rd_host"
 path = "src/lib.rs"
 
-[[bin]]
-name = "ferryx-rd-host"
-path = "src/main.rs"
-required-features = ["cli", "maho-relay"]
-
 [[example]]
 name = "agent_qa_host"
 required-features = ["cli"]
@@ -31,8 +26,10 @@ macos-host = []
 maho-relay = ["dep:tokio-tungstenite", "dep:futures-util"]
 # mdns-sd advertising on Linux/Windows (Apple uses Bonjour regardless).
 mdns = ["ferryx-rd-net/mdns"]
-# Command-line front end of the standalone host binary and examples.
-# The standalone host still advertises itself on the LAN.
+# Command-line front end (`ferryx rd-host`) and examples. There is no separate
+# host binary: a second signed image would be a second TCC identity on macOS.
+# LAN advertisement comes with it, exactly as it did when this front end was its
+# own binary; the daemon's embedded host uses `bind_unadvertised` instead.
 cli = ["dep:clap", "dep:tracing-subscriber", "mdns"]
 
 [dependencies]

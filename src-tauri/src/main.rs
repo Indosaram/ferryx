@@ -22,6 +22,26 @@ fn main() {
         std::process::exit(code);
     }
     let args: Vec<String> = std::env::args().collect();
+    // The remote desktop host used to be its own binary, which meant its own
+    // code signature and so its own Screen Recording grant on macOS. It runs
+    // here instead, so exactly one signed image ever asks for capture.
+    if args.get(1).is_some_and(|arg| arg == "rd-host") {
+        #[cfg(feature = "remote-desktop")]
+        {
+            match ferryx_lib::rd_host::run(std::env::args_os().skip(2)) {
+                Ok(()) => std::process::exit(0),
+                Err(error) => {
+                    eprintln!("ferryx rd-host: {error:#}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        #[cfg(not(feature = "remote-desktop"))]
+        {
+            eprintln!("RD_HOST_FEATURE_NOT_COMPILED: rd-host requires the remote-desktop feature");
+            std::process::exit(2);
+        }
+    }
     if args.get(1).is_some_and(|arg| arg == "rd-bridge") {
         std::process::exit(ferryx_lib::cli::run_rd_bridge_cli());
     }

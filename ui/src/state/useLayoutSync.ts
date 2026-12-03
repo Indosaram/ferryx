@@ -43,12 +43,13 @@ function findFrontendSessionId(sessions: WorkspaceState["sessions"], backendSess
  * host's session list fills in the rest (epoch, cwd, worktree) so the ordinary attach path can
  * admit it, and nothing is spawned: an unattachable leaf resolves to a pane that says so.
  */
-function detachedSession(workspaceId: string, backendSessionId: string): TerminalSession {
+function detachedSession(workspaceId: string, backendSessionId: string, worktreePath: string | null): TerminalSession {
   return {
     id: layoutSyncSessionId(backendSessionId),
-    cwd: "",
+    cwd: worktreePath ?? "",
     workspaceId,
     worktree: null,
+    worktreePath: worktreePath ?? undefined,
     backendSessionId,
     lifecycle: "starting",
     processState: "standby",
@@ -179,7 +180,13 @@ export function useLayoutSync({
   // The document is scoped to one worktree: a managed worktree travels as its identity slug,
   // the main checkout as `main`, an unmanaged external one as a digest. A raw path never does.
   const activeWorktree = state.worktrees.find((worktree) => isSameWorktreePath(worktree.path, state.activeWorktreePath ?? ""));
-  const wireKey = wireWorktreeKey(activeWorktree, project.repoRoot);
+  // Worktree rows hydrate after the first layout poll, so on a fresh window the active path is
+  // often the only identity available. Without it the key degrades to undefined - the
+  // workspace-level bucket, whose document is written by whichever window happened to start
+  // first and names tabs with no pane tree, which is what blanks a restored window. The active
+  // path alone is enough to derive the same bucket the hydrated row would produce.
+  const worktreeRow = activeWorktree ?? (state.activeWorktreePath ? { path: state.activeWorktreePath } : undefined);
+  const wireKey = wireWorktreeKey(worktreeRow, project.repoRoot);
   const localWorktreePath = state.activeWorktreePath ?? activeWorktree?.path ?? null;
   const wireKeyRef = useRef<string | undefined>(wireKey);
   wireKeyRef.current = wireKey;
@@ -260,7 +267,7 @@ export function useLayoutSync({
       const resolveSession = (backendSessionId: string) => {
         const known = findFrontendSessionId(current.sessions, backendSessionId);
         if (known) return known;
-        const session = detachedSession(workspaceId, backendSessionId);
+        const session = detachedSession(workspaceId, backendSessionId, localWorktreePath);
         minted.set(session.id, session);
         return session.id;
       };

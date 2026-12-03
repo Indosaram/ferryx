@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { BrowserTab, FileTab, LayoutState, TabGroupLayoutNode, TerminalTab } from "../lib/types";
 import { createTerminalPaneContent } from "../lib/types";
-import { createLayoutState, defaultContentForTab, focusedPaneSessionId, layoutReducer, normalizeLayout } from "./layout";
+import { createLayoutState, defaultContentForTab, focusedPaneSessionId, layoutReducer, normalizeLayout, pruneTabWithoutSessions } from "./layout";
 import { computeLeafRects, findLeaf, resolveSeam } from "./paneTree";
 
 function tab(id: string, sessionId: string): TerminalTab {
@@ -761,6 +761,57 @@ describe("normalizeLayout repairs a corrupted LayoutState", () => {
 });
 
 describe("CLOSE_TAB in a multi-group layout", () => {
+  it("prunes a leaf that outlived its session and keeps the live siblings", () => {
+    // Two panes side by side: the first still has its PTY, the second lost it.
+    const withStale: LayoutState = {
+      tabs: [tab("t1", "session-live")],
+      activeTabId: "t1",
+      layoutsByTabId: {
+        t1: {
+          root: {
+            type: "split", direction: "horizontal", ratio: 0.5,
+            first: { type: "leaf", leafId: "leaf-live", view: "terminal" },
+            second: { type: "leaf", leafId: "leaf-gone", view: "terminal" },
+          },
+          activeLeafId: "leaf-gone",
+          expandedLeafId: null,
+          sessionIdsByLeafId: { "leaf-live": "session-live", "leaf-gone": "session-gone" },
+          contentsByLeafId: {
+            "leaf-live": createTerminalPaneContent("session-live"),
+            "leaf-gone": createTerminalPaneContent("session-gone"),
+          },
+        },
+      },
+    };
+
+    const next = pruneTabWithoutSessions(withStale, withStale.tabs[0], (sessionId) => sessionId !== "session-gone");
+
+    expect(next.layoutsByTabId.t1.root).toEqual({ type: "leaf", leafId: "leaf-live", view: "terminal" });
+    expect(next.layoutsByTabId.t1.sessionIdsByLeafId).toEqual({ "leaf-live": "session-live" });
+    expect(next.layoutsByTabId.t1.activeLeafId).toBe("leaf-live");
+    expect(next.tabs).toHaveLength(1);
+  });
+
+  it("closes the tab once no live session is left and never rewrites the tree it cannot repair", () => {
+    const initial = createLayoutState([tab("t1", "session-gone")], "t1");
+    const next = pruneTabWithoutSessions(initial, initial.tabs[0], () => false);
+
+    expect(next.tabs).toHaveLength(0);
+    expect(next.layoutsByTabId.t1).toBeUndefined();
+  });
+
+  it("leaves a file pane alone even with no session behind it", () => {
+    const file: FileTab = {
+      kind: "file", id: "f1", label: "a.ts", path: "/repo/a.ts",
+      backendSessionId: "backend", line: null, col: null, workspaceId: null, previewId: "preview-f1",
+    };
+    const initial = createLayoutState([file], file.id);
+
+    const next = pruneTabWithoutSessions(initial, initial.tabs[0], () => false);
+
+    expect(next).toBe(initial);
+  });
+
   function multiGroupState(): LayoutState {
     const ids = ["t1", "t2", "t3", "t4", "t5"];
     const layoutsByTabId = Object.fromEntries(ids.map((id) => {
