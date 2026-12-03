@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
+import { normalizeHostPlatform, type HostPlatform } from "./platform";
 import { SSH_CONFIG_PATH_STORAGE_KEY } from "./storageKeys";
 import type { TunnelSpec } from "./sshTunnels";
 
@@ -17,6 +18,7 @@ export interface SshHost {
   jumpHost?: string | null;
   source: SshHostSource;
   authMethod: SshAuthMethod;
+  os?: "linux" | "macos" | "windows" | null;
   disabled?: boolean | null;
   /**
    * Shell a remote pane starts instead of the remote machine's own default.
@@ -36,6 +38,7 @@ export interface SshHost {
 
 export interface SshRemoteEnvironment {
   platform: "posix" | "windows";
+  os?: "linux" | "macos" | "windows" | null;
   executor: "sh" | "powershell" | "pwsh";
   version: string;
   home: string;
@@ -60,6 +63,25 @@ export interface SystemSshConfig {
   exists: boolean;
   rawText: string;
   hosts: SshHost[];
+}
+
+export function resolveSshHostPlatform(
+  hostId: string,
+  summary: SshTargetSummary | null | undefined,
+  hosts: readonly SshHost[],
+): HostPlatform {
+  if (summary?.environment?.os) {
+    const platform = normalizeHostPlatform(summary.environment.os);
+    if (platform !== "unknown") return platform;
+  }
+  if (summary?.environment?.version) {
+    const platform = normalizeHostPlatform(summary.environment.version);
+    if (platform !== "unknown") return platform;
+  }
+  const host = hosts.find((h) => h.id === hostId);
+  if (host?.os) return normalizeHostPlatform(host.os);
+  if (summary?.environment?.platform === "windows") return "windows";
+  return "unknown";
 }
 
 export function formatSshTarget(host: { username?: string | null; hostname: string }): string {
@@ -171,6 +193,7 @@ function cleanHostForIpc(host: SshHost): SshHost {
   if (typeof host.disabled === "boolean") {
     cleaned.disabled = host.disabled;
   }
+  if (host.os) cleaned.os = host.os;
   if (host.shell && host.shell.trim() !== "") {
     cleaned.shell = host.shell.trim();
   }

@@ -9,11 +9,14 @@ import {
   importSshConfig,
   listSshHosts,
   resetSshHostsCache,
+  resolveSshHostPlatform,
   subscribeSshHosts,
   testSshConnection,
   updateSshHost,
   useSshHosts,
   type SshHost,
+  type SshRemoteEnvironment,
+  type SshTargetSummary,
 } from "./sshHosts";
 
 const invokeMock = vi.fn();
@@ -86,7 +89,96 @@ describe("sshHosts library and useSshHosts hook", () => {
     });
   });
 
+  describe("resolveSshHostPlatform", () => {
+    function summary(environment: Partial<SshRemoteEnvironment>): SshTargetSummary {
+      return {
+        host: mockHost1,
+        reachable: true,
+        checkedAt: 1,
+        environment: {
+          platform: "posix",
+          executor: "sh",
+          version: "",
+          home: "/home/dev",
+          temp: "/tmp",
+          git: true,
+          ...environment,
+        },
+      };
+    }
+
+    it.each([
+      ["Darwin", "macos"],
+      ["Linux", "linux"],
+      ["Windows", "windows"],
+    ] as const)("normalizes legacy probe version %s to %s", (version, expected) => {
+      expect(resolveSshHostPlatform(mockHost1.id, summary({ version }), [])).toBe(expected);
+    });
+
+    it.each(["linux", "macos", "windows"] as const)("prefers probed OS %s over version and inventory", (os) => {
+      const hosts: readonly SshHost[] = [{ ...mockHost1, os: "windows" }];
+      expect(resolveSshHostPlatform(mockHost1.id, summary({ os, version: "Darwin" }), hosts)).toBe(os);
+    });
+
+    it.each([null, undefined])("uses pre-probe Tailscale inventory when summary is %s", (probe) => {
+      const host: SshHost = { ...mockHost1, source: "tailscale", os: "linux" };
+      expect(resolveSshHostPlatform(host.id, probe, [host])).toBe("linux");
+    });
+
+    it("returns unknown for missing OS data instead of guessing from posix", () => {
+      expect(resolveSshHostPlatform(mockHost1.id, null, [mockHost1])).toBe("unknown");
+      expect(resolveSshHostPlatform(mockHost1.id, undefined, [mockHost1])).toBe("unknown");
+      expect(resolveSshHostPlatform(mockHost1.id, summary({}), [mockHost1])).toBe("unknown");
+      expect(resolveSshHostPlatform("missing", null, [{ ...mockHost1, os: "linux" }])).toBe("unknown");
+    });
+
+    it("keeps the legacy Windows fallback when os is absent", () => {
+      expect(resolveSshHostPlatform(mockHost1.id, summary({ platform: "windows" }), [mockHost1])).toBe("windows");
+    });
+
+    it.each([null, "", "unsupported-os"])("falls through missing or malformed probe os %s", (os) => {
+      const probe = summary({ os: os as SshRemoteEnvironment["os"], version: "Linux" });
+      expect(resolveSshHostPlatform(mockHost1.id, probe, [{ ...mockHost1, os: "macos" }])).toBe("linux");
+    });
+
+    it("uses inventory when an old summary has no environment or an unrecognized version", () => {
+      const host: SshHost = { ...mockHost1, os: "macos" };
+      const stale: SshTargetSummary = { host: mockHost1, reachable: false, checkedAt: 0 };
+      expect(resolveSshHostPlatform(host.id, stale, [host])).toBe("macos");
+      expect(resolveSshHostPlatform(host.id, summary({ version: "OpenSSH_9.0" }), [host])).toBe("macos");
+    });
+
+    it("normalizes malformed inventory OS to unknown", () => {
+      const host = { ...mockHost1, os: "unsupported-os" as SshHost["os"] };
+      expect(resolveSshHostPlatform(host.id, null, [host])).toBe("unknown");
+    });
+  });
+
   describe("IPC command wrappers", () => {
+    it("retains macos through a host label edit, save, and reload", async () => {
+      let storedHost: SshHost = { ...mockHost1, os: "macos" };
+      const persistedInventory = async (command: string, payload?: { host: SshHost }) => {
+        if (command === "cmd_ssh_update_host" && payload) {
+          storedHost = JSON.parse(JSON.stringify(payload.host)) as SshHost;
+          return [storedHost];
+        }
+        if (command === "cmd_ssh_list_hosts") return [storedHost];
+        throw new Error(`Unexpected IPC command: ${command}`);
+      };
+      invokeMock.mockImplementationOnce(persistedInventory).mockImplementationOnce(persistedInventory);
+
+      const saved = await updateSshHost({ ...storedHost, label: "  Renamed Mac  " });
+
+      expect(invokeMock).toHaveBeenCalledWith("cmd_ssh_update_host", {
+        host: { ...mockHost1, label: "Renamed Mac", os: "macos" },
+      });
+      expect(saved[0].os).toBe("macos");
+      resetSshHostsCache();
+      const reloaded = await listSshHosts();
+      expect(reloaded[0]).toMatchObject({ label: "Renamed Mac", os: "macos" });
+      expect(getCachedSshHosts()).toEqual(reloaded);
+    });
+
     it("listSshHosts invokes cmd_ssh_list_hosts and returns hosts", async () => {
       invokeMock.mockResolvedValueOnce([mockHost1]);
 
