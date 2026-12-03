@@ -1347,6 +1347,9 @@ export function NativeTerminalPane({
       // Returning from an overlay is not a new pane activation. Respect the
       // overlay's restored focus, including non-editable controls such as badges.
       const focusInput = () => {
+        // A surface that owns input keeps the focus; pulling it back would route the next
+        // keystroke into this PTY even though the user is typing into the other surface.
+        if (externalInputOwned) return;
         if (previousOwner.active && previousOwner.targetSessionId === targetSessionId &&
             document.activeElement && document.activeElement !== document.body &&
             document.activeElement !== inputRef.current) return;
@@ -1360,6 +1363,7 @@ export function NativeTerminalPane({
       }
 
       const handleWindowFocus = () => {
+        if (externalInputOwned) return;
         // Regaining window focus must not steal it from a DOM editor (rename, search) that
         // owned it before the window blurred; focusInput applies the same rule.
         const focused = document.activeElement;
@@ -1396,7 +1400,7 @@ export function NativeTerminalPane({
         sendFocus(false);
       }
     }
-  }, [active, sendFocus, targetSessionId, visible]);
+  }, [active, externalInputOwned, sendFocus, targetSessionId, visible]);
 
   // A focused pane has been read: the daemon drops the program's done/error outcome. The local
   // mark is cleared by the store marking the completion seen on the same focus.
@@ -1961,7 +1965,7 @@ export function NativeTerminalPane({
     };
 
     void executeInput();
-  }, [bindingKey, paneIdentity, performAttach, remoteConnectionState, remoteGeneration, targetSessionId, visible]);
+  }, [bindingKey, paneIdentity, performAttach, remoteConnectionState, remoteGeneration, restoreFocusIfLost, targetSessionId, visible]);
 
   const sendCtrlC = useCallback(() => {
     sendInput({
@@ -3860,7 +3864,7 @@ export function NativeTerminalPane({
           reportNativeTerminalIpcFailure("cmd_native_terminal_detach", error);
         });
     };
-  }, [measureGeometry, performAttach, sessionId, paneIdentity, surfaceSessionId, surfaceVisible, bindingKey]);
+  }, [measureGeometry, performAttach, restoreFocusIfLost, sessionId, paneIdentity, surfaceSessionId, surfaceVisible, bindingKey]);
 
   const thumb = nativeScrollbarThumb(scrollbar);
   const overlayVisible = Boolean(visible && isScrollbarRevealed && thumb.visible);
@@ -4132,6 +4136,7 @@ export function NativeTerminalPane({
             sendFocus(false);
           }}
           onPaste={(event) => {
+            if (externalInputOwned) return;
             if (event.nativeEvent.defaultPrevented || event.defaultPrevented) return;
             if (suppressNextPasteRef.current) {
               suppressNextPasteRef.current = false;
@@ -4147,10 +4152,12 @@ export function NativeTerminalPane({
             }
           }}
           onCopy={(event) => {
+            if (externalInputOwned) return;
             event.preventDefault();
             copySelectionOrInterrupt();
           }}
           onKeyDown={(event) => {
+            if (externalInputOwned) return;
             if (event.defaultPrevented) {
               return;
             }
@@ -4279,6 +4286,7 @@ export function NativeTerminalPane({
             setPreedit(event.data || null);
           }}
           onCompositionEnd={(event) => {
+            if (externalInputOwned) return;
             setPreedit(null);
             isComposingRef.current = false;
             const text = event.data || event.currentTarget.value;
@@ -4294,6 +4302,7 @@ export function NativeTerminalPane({
             compositionTailArmedAtRef.current = performance.now();
           }}
           onInput={(event) => {
+            if (externalInputOwned) return;
             if (isComposingRef.current) {
               return;
             }

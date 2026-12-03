@@ -6184,6 +6184,45 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
       });
     });
   });
+
+  it("keeps focus on the surface that owns input instead of reclaiming it", async () => {
+    const session = createSession("term-session-rd-hold", "daemon-rd-hold");
+    const { getByTestId } = await renderNative(
+      <NativeTerminalPane sessionId="term-session-rd-hold" session={session} active />,
+    );
+    const sink = getByTestId("native-terminal-focus-sink");
+    expect(document.activeElement).toBe(sink);
+
+    // The Remote Desktop canvas marks itself while it owns the keys.
+    const inputOwner = document.createElement("div");
+    inputOwner.dataset.nativeTerminalInputOwner = "true";
+    onTestFinished(() => inputOwner.remove());
+    await act(async () => { document.body.appendChild(inputOwner); });
+    inputOwner.tabIndex = -1;
+    act(() => { inputOwner.focus(); });
+    expect(document.activeElement).toBe(inputOwner);
+
+    // A window focus bounce is the classic focus thief: it must leave the owner alone.
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+      window.dispatchEvent(new Event("ferryx:window-focused"));
+    });
+    await waitFor(() => expect(document.activeElement).toBe(inputOwner));
+
+    // Typing into the surface must not reach this pane's PTY through the sink handlers.
+    tauriCoreMocks.invoke.mockClear();
+    act(() => {
+      sink.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "leak" }));
+    });
+    expect(tauriCoreMocks.invoke).not.toHaveBeenCalledWith(
+      "cmd_native_terminal_send_input",
+      expect.anything(),
+    );
+
+    // Releasing ownership lets the pane reclaim its own focus.
+    await act(async () => { inputOwner.remove(); });
+    await waitFor(() => expect(document.activeElement).toBe(sink));
+  });
 });
 
 describe("active prop and pane focus event dispatch", () => {

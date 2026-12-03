@@ -584,10 +584,31 @@ describe("useExternalInputOwner", () => {
     hiddenPane.unmount();
     hiddenCanvas.remove();
 
-    // The pane is fully covered by a modal, so its own input state is already inactive.
+    // The pane is fully covered by a modal, so its own input state is already inactive. The
+    // marker stays in the DOM the whole time, which is what a live pane looks like.
+    const occludingDialog = await appendOwnerSurface({ role: "dialog" });
     const occludedPane = renderOwnerHooks({ visible: true, occluded: true });
+    expect(occludingDialog.isConnected).toBe(true);
     expect(occludedPane.result.current.state.interactive).toBe(false);
     expect(occludedPane.result.current.owned).toBe(false);
     occludedPane.unmount();
+    await act(async () => { occludingDialog.remove(); });
+  });
+
+  it("tracks a surface that flips its ownership marker in place", async () => {
+    const { result } = renderOwnerHooks();
+    const canvas = await appendOwnerSurface({ "data-native-terminal-input-owner": "false" });
+    expect(result.current.owned).toBe(false);
+
+    // The Remote Desktop pane rewrites this attribute as focus and connection state change
+    // instead of remounting, so the observer must react to the attribute alone.
+    await act(async () => { canvas.setAttribute("data-native-terminal-input-owner", "true"); });
+    expect(result.current.owned).toBe(true);
+
+    await act(async () => { canvas.setAttribute("data-native-terminal-input-owner", "false"); });
+    expect(result.current.owned).toBe(false);
+
+    await act(async () => { canvas.remove(); });
+    expect(result.current.owned).toBe(false);
   });
 });

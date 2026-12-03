@@ -1033,6 +1033,46 @@ describe("RemoteDesktopPane modal yielding", () => {
     expect(invoke).not.toHaveBeenCalledWith("cmd_rd_surface_update_bounds", expect.objectContaining({ bounds: null }));
   });
 
+  it("hands the keys to a terminal that takes focus, and keeps them while its own menu is open", async () => {
+    const { pane } = await connectedNativePane();
+    const canvas = screen.getByTestId("remote-desktop-canvas");
+    expect(pane).toHaveAttribute("data-native-terminal-input-owner", "true");
+
+    // An open menu lives inside the pane and the canvas keeps focus, so the desktop keeps the
+    // keys: the menu handles Escape itself and must not hand it to the terminal behind.
+    act(() => {
+      fireEvent.click(screen.getByTestId("rd-keys-trigger"));
+    });
+    expect(screen.getByTestId("rd-keys-menu")).toBeInTheDocument();
+    expect(pane).toHaveAttribute("data-native-terminal-input-owner", "true");
+    act(() => {
+      fireEvent.click(screen.getByTestId("rd-keys-trigger"));
+    });
+    expect(screen.queryByTestId("rd-keys-menu")).not.toBeInTheDocument();
+
+    // A terminal pane that the user clicks takes DOM focus, and with it the document keys.
+    const terminalSink = document.createElement("textarea");
+    document.body.appendChild(terminalSink);
+    act(() => { terminalSink.focus(); });
+    await waitFor(() => expect(pane).toHaveAttribute("data-native-terminal-input-owner", "false"));
+
+    // Focusing the desktop again reclaims them.
+    act(() => { canvas.focus(); });
+    await waitFor(() => expect(pane).toHaveAttribute("data-native-terminal-input-owner", "true"));
+    terminalSink.remove();
+  });
+
+  it("releases the keys when the session is not connected, even with focus inside the pane", async () => {
+    surfaceBackend("wgpu", null, "rd-idle");
+    render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
+    const pane = screen.getByTestId("remote-desktop-pane");
+    await waitFor(() => expect(pane).toHaveAttribute("data-rd-native", "true"));
+    act(() => { screen.getByTestId("remote-desktop-canvas").focus(); });
+    // Nothing is streaming yet, so the canvas cannot claim keystrokes meant for the terminal.
+    expect(pane).toHaveAttribute("data-rd-state", "idle");
+    expect(pane).toHaveAttribute("data-native-terminal-input-owner", "false");
+  });
+
   it("hides the surface on every platform when the tab is hidden or the pane is occluded", async () => {
     platform.mac = true;
     surfaceBackend("wgpu", null, "rd-1");
