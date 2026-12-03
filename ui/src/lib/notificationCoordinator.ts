@@ -32,7 +32,10 @@ export interface NotificationDecision {
   suppressed?: boolean;
 }
 
+export const DONE_SETTLE_MS = 2_000;
+
 export interface NotificationCoordinatorOptions {
+  completionSettleMs?: number;
   isWindowFocused?: () => boolean;
   /**
    * Multi-window ownership gate for OS notifications and sounds (see notificationLeader.ts): the
@@ -60,6 +63,7 @@ export interface SessionOwnershipParams {
 }
 
 export interface TerminalBellEventParams extends SessionOwnershipParams {
+  bellEpisodeId?: string;
   workspaceId?: string;
   workspaceLabel?: string;
   sessionId?: string;
@@ -92,6 +96,9 @@ export interface AgentStateChangeEventParams extends SessionOwnershipParams {
 }
 
 export class NotificationCoordinator {
+  private pendingCompletions = new Map<string, ReturnType<typeof setTimeout>>();
+  private lastBellEpisode = new Map<string, string>();
+  private bellSequence = 0;
   private lastBellTimestamp = new Map<string, number>();
   private lastAgentState = new Map<string, string>();
   private lastAgentCompletionTimestamp = new Map<string, number>();
@@ -315,6 +322,7 @@ export class NotificationCoordinator {
    */
   withdrawForTarget(target: NotificationTarget): void {
     const tKey = this.targetKey(target);
+    this.cancelCompletion(tKey);
     const entry = this.localSeqEntry(tKey);
     // Cancels this coordinator's own pending permission retry before the recall leaves.
     const withdrawAtSent = entry.sent;
@@ -361,22 +369,36 @@ export class NotificationCoordinator {
     return loadNotificationSettings();
   }
 
+  private sessionKey(params: SessionOwnershipParams & { workspaceId?: string; sessionId?: string; tabId?: string }): string {
+    return `${params.workspaceId ?? ''}\0${params.sessionId ?? params.backendSessionId ?? params.tabId ?? 'default'}`;
+  }
+
+  private cancelCompletion(key: string): void {
+    const timer = this.pendingCompletions.get(key);
+    if (timer !== undefined) clearTimeout(timer);
+    this.pendingCompletions.delete(key);
+  }
+
   handleTerminalBell(params: TerminalBellEventParams): NotificationDecision {
-    const key = params.sessionId || params.tabId || 'default';
+    const key = this.sessionKey(params);
     const settings = this.resolveSettings(params.settings);
 
+    if (params.bellEpisodeId && this.lastBellEpisode.get(key) === params.bellEpisodeId) {
+      return { accepted: false };
+    }
     const now = Date.now();
-    const lastBell = this.lastBellTimestamp.get(key) ?? 0;
+    const lastBell = this.lastBellTimestamp.get(key) ?? -Infinity;
     if (now - lastBell < this.bellThrottleMs) {
       return { accepted: false };
     }
-    this.lastBellTimestamp.set(key, now);
-
-    const lastCompletion = this.lastAgentCompletionTimestamp.get(key) ?? 0;
-    if (now - lastCompletion < this.bellAgentSuppressionMs) {
+    const lastCompletion = this.lastAgentCompletionTimestamp.get(key) ?? -Infinity;
+    if (this.pendingCompletions.has(key) || now - lastCompletion < this.bellAgentSuppressionMs) {
       return { accepted: false, suppressed: true };
     }
 
+    this.lastBellTimestamp.set(key, now);
+    const bellEpisodeId = params.bellEpisodeId ?? `${key}:bell:${++this.bellSequence}`;
+    this.lastBellEpisode.set(key, bellEpisodeId);
     const decision = { accepted: true };
     const isFocused = this.isFocused();
 
@@ -415,6 +437,7 @@ export class NotificationCoordinator {
 
         const dispatchArgs: DispatchNotificationArgs = {
           source: 'terminal-bell',
+          notificationId: bellEpisodeId,
           workspaceLabel: params.workspaceLabel,
           sound: settings.customSoundId === 'system' ? 'system' : 'silent',
           worktreeLabel: params.worktreeLabel || params.worktreeId,
@@ -428,8 +451,11 @@ export class NotificationCoordinator {
   }
 
   handleAgentStateChange(params: AgentStateChangeEventParams): NotificationDecision {
-    const key = params.sessionId || params.tabId || 'default';
+    const key = this.sessionKey(params);
     const next = params.nextState || params.newState || '';
+    if (next !== 'done' || (params.group !== undefined && params.group !== 'unread')) {
+      this.cancelCompletion(key);
+    }
     const settings = this.resolveSettings(params.settings);
 
     const effectivePrev = params.previousState ?? this.lastAgentState.get(key);
@@ -450,7 +476,7 @@ export class NotificationCoordinator {
       ? (prevGroup === 'needsYou' || prevGroup === 'unread') &&
         params.group !== 'needsYou' &&
         params.group !== 'unread'
-      : (effectivePrev === 'waiting' || effectivePrev === 'done') && !this.isAttentionWord(next);
+      : effectivePrev !== undefined && this.isAttentionWord(effectivePrev) && !this.isAttentionWord(next);
     if (leftAttention) {
       const target = params.workspaceId && params.sessionId
         ? { workspaceId: params.workspaceId, sessionId: params.sessionId }
@@ -463,11 +489,11 @@ export class NotificationCoordinator {
     // again; waiting -> done means the blocked turn finished). The store treats those the
     // same way: fresh unseen attention with highlight + unread. Only same-state repeats dedupe.
     const isAttentionState = this.isAttentionWord(next);
-    const wasAttentionState = effectivePrev === 'waiting' || effectivePrev === 'done';
+    const wasAttentionState = effectivePrev !== undefined && this.isAttentionWord(effectivePrev);
     // The daemon's group, when known, is the only judge: entering needsYou or unread (or moving
     // between them) is the edge; the same group again (a reason or screen change) never is.
     const isCompletionEdge = params.group !== undefined
-      ? (params.group === 'needsYou' || params.group === 'unread') && params.previousGroup !== params.group
+      ? (params.group === 'needsYou' || params.group === 'unread') && prevGroup !== params.group
       : isAttentionState &&
         effectivePrev !== undefined &&
         (!wasAttentionState || effectivePrev !== next);
@@ -478,6 +504,7 @@ export class NotificationCoordinator {
         : { accepted: false };
     }
 
+    this.cancelCompletion(key);
     const decision: NotificationDecision = { accepted: true };
     const now = Date.now();
     // Suppression must be SYMMETRIC. The bell handler already ignores a bell that
@@ -491,7 +518,7 @@ export class NotificationCoordinator {
     // must still be accepted so the notification center records the richer agent entry,
     // while the desktop notification (banner and sound) and unread marks are suppressed
     // to avoid duplicating what the bell already announced.
-    const lastBell = this.lastBellTimestamp.get(key) ?? 0;
+    const lastBell = this.lastBellTimestamp.get(key) ?? -Infinity;
     const bellSuppressed = now - lastBell < this.bellAgentSuppressionMs;
     this.lastAgentCompletionTimestamp.set(key, now);
     if (bellSuppressed) {
@@ -514,46 +541,59 @@ export class NotificationCoordinator {
       }
 
       if (!bellSuppressed && settings.enabled && settings.agentTaskComplete && this.isLeader(params)) {
-        Promise.resolve(
-          playNotificationSound({
-            soundId: settings.customSoundId ?? 'system',
-            customSoundPath: settings.customSoundPath,
-            volume: settings.customSoundVolume,
-          })
-        )
-          .then((result) => {
-            if (result && settings.customSoundId !== 'none' && settings.customSoundId !== 'system' && settings.customSoundPath && !result.played && result.reason !== 'deduped') {
-              this.options.onError?.(
-                new Error(`notification sound not played (${result.reason ?? 'unknown'})`),
-                'sound',
-              );
-            }
-          })
-          .catch((err) => {
-            this.options.onError?.(err, 'sound');
-          });
+        const notify = () => {
+          if (this.isFocused()) return;
+          Promise.resolve(
+            playNotificationSound({
+              soundId: settings.customSoundId ?? 'system',
+              customSoundPath: settings.customSoundPath,
+              volume: settings.customSoundVolume,
+            })
+          )
+            .then((result) => {
+              if (result && settings.customSoundId !== 'none' && settings.customSoundId !== 'system' && settings.customSoundPath && !result.played && result.reason !== 'deduped') {
+                this.options.onError?.(
+                  new Error(`notification sound not played (${result.reason ?? 'unknown'})`),
+                  'sound',
+                );
+              }
+            })
+            .catch((err) => {
+              this.options.onError?.(err, 'sound');
+            });
 
-        const dispatchArgs: DispatchNotificationArgs = {
-          source: 'agent-task-complete',
-          workspaceLabel: params.workspaceLabel,
-          attentionReason: next === 'waiting' ? 'waiting' : 'done',
-          sound: settings.customSoundId === 'system' ? 'system' : 'silent',
-          worktreeLabel: params.worktreeLabel || params.worktreeId,
-          terminalTitle: params.terminalTitle,
-          agentLabel: params.agentLabel,
-          ...this.navigationTarget(params.workspaceId, params.sessionId),
+          const dispatchArgs: DispatchNotificationArgs = {
+            source: 'agent-task-complete',
+            workspaceLabel: params.workspaceLabel,
+            attentionReason: next === 'waiting' ? 'waiting' : 'done',
+            sound: settings.customSoundId === 'system' ? 'system' : 'silent',
+            worktreeLabel: params.worktreeLabel || params.worktreeId,
+            terminalTitle: params.terminalTitle,
+            agentLabel: params.agentLabel,
+            ...this.navigationTarget(params.workspaceId, params.sessionId),
+          };
+          this.deliverDesktopNotification(dispatchArgs);
         };
-        this.deliverDesktopNotification(dispatchArgs);
+        const settleMs = this.options.completionSettleMs ?? DONE_SETTLE_MS;
+        if (next === 'done' && settleMs > 0) {
+          this.pendingCompletions.set(key, setTimeout(() => {
+            this.pendingCompletions.delete(key);
+            notify();
+          }, settleMs));
+        } else {
+          notify();
+        }
       }
     }
     return decision;
   }
 
   private isAttentionWord(state: string): boolean {
-    return state === 'waiting' || state === 'done';
+    return state === 'waiting' || state === 'done' || state === 'failed';
   }
 
   dispose(): void {
+    for (const key of this.pendingCompletions.keys()) this.cancelCompletion(key);
     if (this.cleanupListeners) {
       this.cleanupListeners();
       this.cleanupListeners = null;
@@ -561,6 +601,8 @@ export class NotificationCoordinator {
   }
 
   reset(): void {
+    for (const key of this.pendingCompletions.keys()) this.cancelCompletion(key);
+    this.lastBellEpisode.clear();
     this.lastBellTimestamp.clear();
     this.lastAgentState.clear();
     this.lastAgentCompletionTimestamp.clear();

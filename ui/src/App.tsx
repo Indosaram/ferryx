@@ -78,6 +78,7 @@ import { loadRevealOnWorktreeCreate, useGeneralSettings } from "./lib/generalSet
 import { NotificationCoordinator, isWindowForegroundFocused } from "./lib/notificationCoordinator";
 import { startSupervisorFeed } from "./lib/supervisor";
 import { startDaemonAttentionFeed } from "./lib/attentionFeed";
+import { getSessionStatusSnapshot, recordOptimisticAck } from "./lib/sessionStatusStore";
 import { usePanelDecisionCount } from "./lib/supervisorPanel/usePanelDecisionCount";
 import { getSetupStatus, setupFinished, setupProjectsFrom } from "./lib/supervisorSetup";
 import { DesktopSupervisorSetupBanner } from "./components/supervisor/DesktopSupervisorSetupBanner";
@@ -1211,6 +1212,7 @@ function WorkspaceApp({
     subscribeTerminalBell,
     subscribeActivityNotification,
     subscribeSessionActivitySeen,
+    markSessionActivitySeen,
     parkedActivityVersion,
     openTab,
     createBrowserTab,
@@ -1324,26 +1326,73 @@ function WorkspaceApp({
     });
   }), [subscribeActivityNotification]);
 
-  useEffect(
-    () =>
-      subscribeSessionActivitySeen
-        ? subscribeSessionActivitySeen((event) => {
-            coordinatorRef.current?.withdrawForSession(event.workspaceId, event.sessionId);
-            const backendSessionId = findBackendSessionId(stateRef.current, event.sessionId, event.workspaceId);
-            if (backendSessionId) {
-              try {
-                const ack = tauriApi.acknowledgeAgentOutcome;
-                if (typeof ack === "function") {
-                  void ack(backendSessionId).catch(() => undefined);
-                }
-              } catch {
-                // Partial test mocks of `./lib/tauri` may omit `acknowledgeAgentOutcome`.
-              }
-            }
-          })
-        : undefined,
-    [subscribeSessionActivitySeen],
-  );
+  const markSessionActivitySeenRef = useRef(markSessionActivitySeen);
+  markSessionActivitySeenRef.current = markSessionActivitySeen;
+
+  const acknowledgeSessionAttention = useCallback(({
+    workspaceId, sessionId, backendSessionId, sessionRef, episodeId, promptId,
+  }: {
+    workspaceId: string; sessionId: string; backendSessionId?: string | null;
+    sessionRef?: string; episodeId?: string | null; promptId?: string | null;
+  }) => {
+    const snapshot = stateRef.current.workspaceId === workspaceId
+      ? stateRef.current : getWorkspaceSnapshot(workspaceId);
+    // Store seen events also enter here. Do not re-dispatch those acknowledgments.
+    if (snapshot?.activityBySessionId?.[sessionId]?.seen === false) {
+      markSessionActivitySeenRef.current?.(sessionId, workspaceId);
+    }
+    if (sessionRef) recordOptimisticAck(sessionRef, episodeId, promptId);
+    if (backendSessionId) {
+      try {
+        void tauriApi.acknowledgeAgentOutcome(backendSessionId, episodeId).catch(() => undefined);
+      } catch {
+        // Local clearing must not depend on the native bridge or an online peer.
+      }
+    }
+    coordinatorRef.current?.withdrawForSession(workspaceId, sessionId);
+  }, []);
+
+  const acknowledgeAttentionForSession = useCallback((workspaceId: string, sessionId: string) => {
+    const backendSessionId = findBackendSessionId(stateRef.current, sessionId, workspaceId);
+    const status = backendSessionId
+      ? getSessionStatusSnapshot().sessionsByBackendId.get(backendSessionId) : undefined;
+    acknowledgeSessionAttention({ workspaceId, sessionId, backendSessionId,
+      sessionRef: status?.sessionRef, episodeId: status?.episodeId,
+      promptId: status?.pendingPrompt?.promptId });
+  }, [acknowledgeSessionAttention]);
+
+  // Pane focus, interaction and notification navigation all publish the same store seen edge.
+  useEffect(() => subscribeSessionActivitySeen?.((event) => {
+    acknowledgeAttentionForSession(event.workspaceId, event.sessionId);
+  }), [subscribeSessionActivitySeen, acknowledgeAttentionForSession]);
+
+  useEffect(() => {
+    const onFocus = () => {
+      const current = stateRef.current;
+      const group = current.layout.focusedGroupId
+        ? current.layout.tabGroups?.[current.layout.focusedGroupId] : undefined;
+      const tabId = group?.activeTabId ?? current.layout.activeTabId;
+      const tab = current.layout.tabs.find((candidate) => candidate.id === tabId);
+      if (!tab || !isTerminalTab(tab)) return;
+      const layout = current.layout.layoutsByTabId[tab.id];
+      const leafId = layout?.activeLeafId ?? (layout?.root ? collectLeafIds(layout.root)[0] : null);
+      const sessionId = (leafId && layout?.sessionIdsByLeafId[leafId]) || tab.sessionId;
+      const activity = current.activityBySessionId?.[sessionId];
+      const backendId = current.sessions[sessionId]?.backendSessionId;
+      const status = backendId ? getSessionStatusSnapshot().sessionsByBackendId.get(backendId) : undefined;
+      const unread = activity && !activity.seen && (activity.state === "done" || activity.state === "waiting");
+      if (!unread && status?.attention?.group !== "unread" && status?.attention?.group !== "needsYou") return;
+      acknowledgeAttentionForSession(current.workspaceId ?? activeProjectRef.current.workspaceId, sessionId);
+    };
+    window.addEventListener("ferryx:window-focused", onFocus);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("ferryx:window-focused", onFocus);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [acknowledgeAttentionForSession]);
+
+  useEffect(() => () => coordinatorRef.current?.dispose(), []);
 
   // The supervisor snapshot feeds the setup banner and the panes' supervision; start it once.
   useEffect(() => { void startSupervisorFeed(); }, []);
