@@ -83,7 +83,16 @@ describe("remote sidebar on a phone", () => {
     if (!row) throw new Error("expected worktree fixture");
     row.hostLabel = "remote-host";
     row.hostPlatform = platform;
-    row.pullRequest = { prNumber: 42, state: "open", url: "" };
+    row.pullRequest = {
+      laneKey: "lane-1",
+      repo: "Indosaram/ferryx",
+      prNumber: 42,
+      state: "open",
+      url: "",
+      title: "Fix platform badge",
+      headBranch: "main",
+      observedAt: "2026-12-03T00:00:00Z",
+    };
     render(<RemoteSidebar sections={[machine]} density="touch" groupedTouch pending={null} onSelect={() => undefined} view="worktrees" />);
     const button = screen.getByRole("button", { name: /main remote-host/ });
     expect(button).toHaveClass("min-h-[54px]");
@@ -143,7 +152,16 @@ describe("remote sidebar on a phone", () => {
     const machine = section("this-mac", "ok", true);
     const row = machine.model?.projects[0]?.worktrees[0];
     if (!row) throw new Error("expected worktree fixture");
-    row.pullRequest = { prNumber: 42, state: "open", url: "https://github.com/Indosaram/ferryx/pull/42" };
+    row.pullRequest = {
+      laneKey: "lane-1",
+      repo: "Indosaram/ferryx",
+      prNumber: 42,
+      state: "open",
+      url: "https://github.com/Indosaram/ferryx/pull/42",
+      title: "Fix PR link",
+      headBranch: "main",
+      observedAt: "2026-12-03T00:00:00Z",
+    };
     render(<RemoteSidebar sections={[machine]} density="touch" groupedTouch pending={null} onSelect={() => undefined} view="worktrees" />);
 
     const link = screen.getByRole("link", { name: "#42" });
