@@ -77,6 +77,20 @@ describe("remote sidebar section retry", () => {
 });
 
 describe("remote sidebar on a phone", () => {
+  it.each(["macos", "windows", "linux", "unknown"] as const)("shows the %s glyph in the grouped touch host subtitle alongside a PR", (platform) => {
+    const machine = section("remote-host", "ok", true);
+    const row = machine.model?.projects[0]?.worktrees[0];
+    if (!row) throw new Error("expected worktree fixture");
+    row.hostLabel = "remote-host";
+    row.hostPlatform = platform;
+    row.pullRequest = { prNumber: 42, state: "open", url: "" };
+    render(<RemoteSidebar sections={[machine]} density="touch" groupedTouch pending={null} onSelect={() => undefined} view="worktrees" />);
+    const button = screen.getByRole("button", { name: /main remote-host/ });
+    expect(button).toHaveClass("min-h-[54px]");
+    expect(button.querySelector("[data-platform]")).toHaveAttribute("data-platform", platform);
+    expect(button).toHaveTextContent("#42 open");
+  });
+
   it("does not select an out-of-date worktree in grouped touch mode", () => {
     const machine = section("this-mac", "ok", true);
     const model = machine.model;

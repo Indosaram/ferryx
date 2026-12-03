@@ -12,6 +12,7 @@ import { SidebarFilter } from "../components/sidebar/SidebarFilter";
 import { SidebarView } from "../components/sidebar/SidebarView";
 import type { SidebarViewId } from "../components/sidebar/SidebarViewTabs";
 import { SidebarWorktreeRow, type SidebarDensity } from "../components/sidebar/SidebarWorktreeRow";
+import { MachinePlatformMark } from "../components/sidebar/MachinePlatformMark";
 import { cn } from "../lib/cn";
 import { openExternalUrl } from "../lib/browserTauri";
 import { userFacingError } from "./userFacingError";
@@ -258,11 +259,10 @@ function TouchWorktreeSection({
                         const disabled = locked || node.stale;
                         const slot = touchSlotLabel(rowLive.slot);
                         const subtitleParts: string[] = [];
-                        if (node.hostLabel) subtitleParts.push(node.hostLabel);
                         if (node.pullRequest && !node.pullRequest.url) {
                           subtitleParts.push(`#${node.pullRequest.prNumber} ${node.pullRequest.state}`);
                         }
-                        if (rowLive.active && subtitleParts.length === 0) subtitleParts.push("Current");
+                        if (rowLive.active && !node.hostLabel && subtitleParts.length === 0) subtitleParts.push("Current");
                         const subtitle = subtitleParts.join(" · ");
 
                         return (
@@ -303,8 +303,15 @@ function TouchWorktreeSection({
                                 >
                                   {node.label}
                                 </span>
-                                {subtitle ? (
-                                  <span className="block truncate text-[13.5px] leading-[18px] text-chat-foreground-secondary">
+                                {node.hostLabel || subtitle ? (
+                                  <span className="flex min-w-0 items-center gap-1 truncate text-[13.5px] leading-[18px] text-chat-foreground-secondary">
+                                    {node.hostLabel ? (
+                                      <>
+                                        <MachinePlatformMark platform={node.hostPlatform ?? "unknown"} className="size-3 shrink-0" />
+                                        <span className="truncate">{node.hostLabel}</span>
+                                        {subtitle ? <span aria-hidden="true">·</span> : null}
+                                      </>
+                                    ) : null}
                                     {subtitle}
                                   </span>
                                 ) : null}

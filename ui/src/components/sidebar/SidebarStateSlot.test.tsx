@@ -6,6 +6,33 @@ import { SidebarStateSlot } from "./SidebarStateSlot";
 afterEach(cleanup);
 
 describe("SidebarStateSlot", () => {
+  it.each([
+    ["macos", "laptop"], ["windows", "monitor"], ["linux", "terminal"],
+    ["unknown", "server"], [null, "server"], [undefined, "server"],
+  ] as const)("maps platform %s to the %s glyph", (platform, icon) => {
+    render(<SidebarStateSlot state={null} host="omarchy" hostPlatform={platform} />);
+    const glyph = screen.getByTestId("remote-machine-badge").querySelector("svg");
+    expect(glyph).toHaveAttribute("data-platform", platform ?? "unknown");
+    expect(glyph).toHaveClass(`lucide-${icon}`);
+    expect(glyph).toHaveAttribute("aria-hidden", "true");
+  });
+
+  it.each(["waiting", "working"] as const)("keeps host identity beside a %s dot without activity prose", (state) => {
+    render(<SidebarStateSlot state={state} host="omarchy" hostPlatform="linux" hideActivityProse data-testid="slot" />);
+    const slot = screen.getByTestId("slot");
+    expect(slot).toHaveAttribute("data-slot-state", state);
+    expect(slot.querySelector(`[data-status-state="${state}"]`)).toBeInTheDocument();
+    expect(screen.getByTestId("remote-machine-badge")).toHaveTextContent("omarchy");
+    expect(slot).not.toHaveTextContent(/running|needs input/);
+  });
+
+  it("keeps local working prose and an explicit remote label", () => {
+    const { rerender } = render(<SidebarStateSlot state="working" data-testid="slot" />);
+    expect(screen.getByTestId("slot")).toHaveTextContent("running");
+    rerender(<SidebarStateSlot state="working" host="omarchy" hideActivityProse label="Connecting" data-testid="slot" />);
+    expect(screen.getByTestId("slot")).toHaveTextContent("Connecting");
+  });
+
   it("labels waiting as needs input and working as running, each with a status dot", () => {
     const { container, rerender } = render(<SidebarStateSlot state="waiting" data-testid="slot" />);
     expect(screen.getByTestId("slot")).toHaveTextContent("needs input");
