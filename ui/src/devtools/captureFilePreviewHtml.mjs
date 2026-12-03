@@ -5,6 +5,7 @@
 //
 //   bun captureFilePreviewHtml.mjs <evidenceDir> [label] [baseUrl]
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,6 +27,8 @@ const say = (line) => {
 const CHROME_CANDIDATES = [
   process.env.CHROME_BIN,
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
   "google-chrome",
   "chromium",
   "chromium-browser",
@@ -33,10 +36,7 @@ const CHROME_CANDIDATES = [
 
 function resolveChrome() {
   for (const candidate of CHROME_CANDIDATES) {
-    if (candidate.includes("/")) {
-      if (Bun.file(candidate).size > 0) return candidate;
-      continue;
-    }
+    if (existsSync(candidate)) return candidate;
     const found = Bun.which(candidate);
     if (found) return found;
   }
@@ -65,6 +65,9 @@ const chrome = spawn(
     "--remote-debugging-port=0",
     `--user-data-dir=${profileDir}`,
     "--no-sandbox",
+    // The DevTools endpoint rejects upgrades carrying an Origin header unless
+    // that origin is allowed; the capture connects from a local script.
+    "--remote-allow-origins=*",
     "--disable-gpu",
     "--hide-scrollbars",
     "--window-size=1280,900",
@@ -75,20 +78,27 @@ const chrome = spawn(
 
 let ws;
 try {
-  // With port=0 Chrome writes the chosen port into DevToolsActivePort.
+  // With port=0 Chrome writes "<port>\n<wsPath>" into DevToolsActivePort; the
+  // path carries the browser target id and is not a constant.
   const portFile = join(profileDir, "DevToolsActivePort");
   const started = Date.now();
-  let port = null;
-  while (!port) {
+  let target = null;
+  while (!target) {
     try {
-      port = (await Bun.file(portFile).text()).split("\n")[0].trim() || null;
+      const [port, wsPath] = (await Bun.file(portFile).text()).split("\n");
+      if (port?.trim() && wsPath?.trim()) {
+        target = `ws://127.0.0.1:${port.trim()}${wsPath.trim()}`;
+      }
     } catch {
+      // chrome has not written the file yet
+    }
+    if (!target) {
       if (Date.now() - started > 20000) throw new Error("Chrome never wrote DevToolsActivePort");
       await Bun.sleep(100);
     }
   }
 
-  ws = new WebSocket(`ws://127.0.0.1:${port}/devtools/browser`);
+  ws = new WebSocket(target);
   await new Promise((resolve, reject) => {
     ws.addEventListener("open", resolve, { once: true });
     ws.addEventListener("error", reject, { once: true });
