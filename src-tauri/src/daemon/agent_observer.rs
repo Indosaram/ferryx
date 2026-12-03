@@ -16,23 +16,28 @@ use parking_lot::Mutex;
 use tokio::sync::{broadcast, watch};
 
 use crate::agent_control::events::{classify_screen, AgentEventBus};
-use crate::agent_control::ProviderReport;
+use crate::agent_control::{AgentControlState, ProviderReport};
 use crate::daemon::agent_state::AgentStateHub;
 use crate::terminal::screen_mirror::VisibleScreen;
 use crate::terminal::TerminalService;
 
-/// How long output has to settle, and how long a quiet screen waits before idle.
+pub const SESSION_HEARTBEAT_MS: i64 = 25_000;
+pub const SESSION_STALE_MS: i64 = 45_000;
+
+/// Output settling, quiet fallback and verified live-session heartbeat deadlines.
 #[derive(Debug, Clone, Copy)]
 pub struct ObserverTiming {
     pub debounce: Duration,
     pub quiet: Duration,
+    pub heartbeat: Duration,
 }
 
 impl Default for ObserverTiming {
     fn default() -> Self {
         Self {
             debounce: Duration::from_millis(300),
-            quiet: Duration::from_secs(3),
+            quiet: Duration::from_secs(8),
+            heartbeat: Duration::from_millis(SESSION_HEARTBEAT_MS as u64),
         }
     }
 }
@@ -179,8 +184,17 @@ fn publish_if_changed(
     provider: Option<&ProviderReport>,
     screen: &VisibleScreen,
     quiet_elapsed: bool,
+    heartbeat: bool,
 ) {
-    let mut draft = classify_screen(provider, screen.cols, screen.rows, &screen.text, quiet_elapsed);
+    let mut draft = classify_screen(
+        provider, screen.cols, screen.rows, &screen.text, &screen.title, quiet_elapsed,
+    );
+    let is_live = matches!(draft.state, AgentControlState::Working | AgentControlState::Blocked);
+    let expires = is_live.then(|| bus.lease_deadline(SESSION_STALE_MS));
+    // No idle timer writes: remove an old lease only on the edge leaving a live state.
+    if is_live || bus.verified_lease(session_id).is_some() {
+        bus.set_verified_lease(session_id, expires);
+    }
     draft.session_id = session_id.to_string();
     // The observer sees every screen change, so it is what notices a card leave and come back:
     // an identical re-ask after an answer is a new occurrence id, and the push fires for it.
@@ -195,7 +209,7 @@ fn publish_if_changed(
         Some(previous) => !previous.same_reading(&draft),
         None => true,
     };
-    if changed {
+    if changed || (heartbeat && is_live) {
         bus.publish(draft);
     }
 }
@@ -226,8 +240,15 @@ async fn observe_session(
     let mut quiet_done = false;
     let mut debounce_at = tokio::time::Instant::now() + timing.debounce;
     let mut quiet_at = tokio::time::Instant::now() + timing.quiet;
+    let mut heartbeat_at = tokio::time::Instant::now() + timing.heartbeat;
 
     loop {
+        let is_live = bus.latest(&session_id).is_some_and(|reading| {
+            matches!(reading.state, AgentControlState::Working | AgentControlState::Blocked)
+        });
+        if !is_live {
+            heartbeat_at = tokio::time::Instant::now() + timing.heartbeat;
+        }
         let agent_wait = async {
             match agent_rx.as_mut() {
                 Some(receiver) => receiver.recv().await,
@@ -276,6 +297,7 @@ async fn observe_session(
                             Some(&provider),
                             &screen,
                             false,
+                            false,
                         );
                         quiet_done = false;
                     }
@@ -295,17 +317,26 @@ async fn observe_session(
             _ = tokio::time::sleep_until(debounce_at), if dirty => {
                 let Some(screen) = read_screen(&terminals, &session_id) else { break };
                 let provider = sources.as_ref().and_then(|states| provider_report(states, &session_id));
-                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, false);
+                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, false, false);
                 dirty = false;
             }
             _ = tokio::time::sleep_until(quiet_at), if !dirty && !quiet_done => {
                 let Some(screen) = read_screen(&terminals, &session_id) else { break };
                 let provider = sources.as_ref().and_then(|states| provider_report(states, &session_id));
-                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, true);
+                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, true, false);
                 quiet_done = true;
+            }
+            _ = tokio::time::sleep_until(heartbeat_at), if is_live => {
+                // Verify the session still exists and classify its current screen before
+                // renewing. A missing cue can settle after quiet instead of living forever.
+                let Some(screen) = read_screen(&terminals, &session_id) else { break };
+                let provider = sources.as_ref().and_then(|states| provider_report(states, &session_id));
+                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, quiet_done, true);
+                heartbeat_at = tokio::time::Instant::now() + timing.heartbeat;
             }
         }
     }
+    bus.set_verified_lease(&session_id, None);
 }
 
 #[cfg(test)]
@@ -321,7 +352,74 @@ mod tests {
         ObserverTiming {
             debounce: Duration::from_millis(20),
             quiet: Duration::from_millis(60),
+            heartbeat: Duration::from_millis(100),
         }
+    }
+
+    #[test]
+    fn osc_working_title_survives_a_quiet_classification_with_blank_rows() {
+        let hub = mirrored(80, 24, "title-only");
+        hub.publish("title-only", "\x1b]0;⠋ Claude Code\x07".as_bytes().to_vec());
+        let screen = hub.visible_screen_text("title-only").unwrap();
+        assert!(screen.text.is_empty());
+        for quiet in [false, true] {
+            let reading = classify_screen(None, screen.cols, screen.rows, &screen.text, &screen.title, quiet);
+            assert_eq!(reading.state, AgentControlState::Working);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_heartbeat_ticks_renew_an_unchanged_working_session() {
+        use std::sync::atomic::AtomicI64;
+        let now = Arc::new(AtomicI64::new(1_000));
+        let clock = Arc::clone(&now);
+        let bus = Arc::new(AgentEventBus::with_clock(32, Box::new(move || clock.load(Ordering::SeqCst))));
+        let terminals = Arc::new(TerminalService::default());
+        let observers = AgentObserverHub::with_timing(Arc::clone(&terminals), Arc::clone(&bus), timing());
+        let session = "heartbeat-working";
+        terminals.output_hub().register_session(session);
+        terminals.output_hub().publish(session, "\x1b]2;⠋ Claude Code\x07".as_bytes().to_vec());
+        let mut readings = bus.subscribe();
+        observers.watch(session);
+        let initial = next_reading(&mut readings, session, AgentControlState::Working).await;
+        assert_eq!(bus.verified_lease(session), Some(1_000 + SESSION_STALE_MS));
+        for tick in 1..=2 {
+            now.store(1_000 + tick * 100, Ordering::SeqCst);
+            let renewed = next_reading(&mut readings, session, AgentControlState::Working).await;
+            assert!(renewed.sequence > initial.sequence);
+            assert_eq!(renewed.screen_revision, initial.screen_revision);
+            assert_eq!(renewed.state_since_ms, initial.state_since_ms);
+            assert_eq!(bus.verified_lease(session), Some(1_000 + tick * 100 + SESSION_STALE_MS));
+        }
+        observers.unwatch(session);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_after_four_seconds_preserves_working_until_the_cue_disappears() {
+        let terminals = Arc::new(TerminalService::default());
+        let bus = Arc::new(AgentEventBus::new(32));
+        let observers = AgentObserverHub::with_timing(
+            Arc::clone(&terminals), Arc::clone(&bus),
+            ObserverTiming {
+                quiet: Duration::from_secs(4),
+                heartbeat: Duration::from_secs(4),
+                ..ObserverTiming::default()
+            },
+        );
+        let session = "quiet-working-title";
+        terminals.output_hub().register_session(session);
+        terminals.output_hub().publish(session, "\x1b]2;⠋ Claude Code\x07".as_bytes().to_vec());
+        let mut readings = bus.subscribe();
+        observers.watch(session);
+        next_reading(&mut readings, session, AgentControlState::Working).await;
+        // The heartbeat is after the quiet deadline and unchanged Working is only
+        // published by that arm. Await that event, not a guessed scheduling delay.
+        next_reading(&mut readings, session, AgentControlState::Working).await;
+        assert_eq!(bus.latest(session).unwrap().state, AgentControlState::Working);
+        terminals.output_hub().publish(session, b"\x1b]2;\x07$ ".to_vec());
+        next_reading(&mut readings, session, AgentControlState::Idle).await;
+        assert_eq!(bus.verified_lease(session), None);
+        observers.unwatch(session);
     }
 
     fn hub() -> (
@@ -339,21 +437,7 @@ mod tests {
         (terminals, bus, observers)
     }
 
-    async fn until_state(bus: &AgentEventBus, session: &str, state: AgentControlState) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if bus
-                .latest(session)
-                .is_some_and(|reading| reading.state == state)
-            {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        false
-    }
-
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn output_then_quiet_time_ends_idle_and_a_repeat_is_not_republished() {
         let (terminals, bus, observers) = hub();
         let session = "observer-quiet";
@@ -361,22 +445,21 @@ mod tests {
         terminals
             .output_hub()
             .publish(session, b"hello\r\n".to_vec());
+        let mut readings = bus.subscribe();
         assert!(observers.watch(session));
-        assert!(
-            until_state(&bus, session, AgentControlState::Idle).await,
-            "quiet time turns a screen-only pane idle"
-        );
+        next_reading(&mut readings, session, AgentControlState::Idle).await;
         let sequence = bus.latest(session).unwrap().sequence;
         assert_eq!(
             bus.latest(session).unwrap().state_source,
             AgentStateSource::Screen
         );
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::advance(Duration::from_secs(100)).await;
         assert_eq!(
             bus.latest(session).unwrap().sequence,
             sequence,
             "the same idle reading is not published again when the pane stays quiet"
         );
+        assert_eq!(bus.verified_lease(session), None, "idle never writes a heartbeat lease");
         observers.unwatch(session);
     }
 
@@ -400,11 +483,9 @@ mod tests {
             states,
             Arc::new(crate::remote::machine_events::MachineEvents::new(8)),
         );
+        let mut readings = bus.subscribe();
         assert!(observers.watch(session));
-        assert!(
-            until_state(&bus, session, AgentControlState::Working).await,
-            "a self-report is a reading on its own"
-        );
+        next_reading(&mut readings, session, AgentControlState::Working).await;
         let reading = bus.latest(session).unwrap();
         assert_eq!(reading.state_source, AgentStateSource::Provider);
         observers.unwatch(session);
@@ -456,6 +537,7 @@ mod tests {
             ObserverTiming {
                 debounce: Duration::from_millis(500),
                 quiet: Duration::from_secs(5),
+                heartbeat: Duration::from_millis(SESSION_HEARTBEAT_MS as u64),
             },
         ));
         let states = Arc::new(AgentStateHub::default());
@@ -578,6 +660,7 @@ mod tests {
                 lines.pop();
             }
             VisibleScreen {
+                title: self.0.title().unwrap(),
                 text: lines.join("\n"),
                 cols,
                 rows,
@@ -604,8 +687,8 @@ mod tests {
         for report in [None, Some(&provider)] {
             for quiet in [false, true] {
                 assert_eq!(
-                    classify_screen(report, mirror.cols, mirror.rows, &mirror.text, quiet),
-                    classify_screen(report, old.cols, old.rows, &old.text, quiet),
+                    classify_screen(report, mirror.cols, mirror.rows, &mirror.text, &mirror.title, quiet),
+                    classify_screen(report, old.cols, old.rows, &old.text, &old.title, quiet),
                 );
             }
         }

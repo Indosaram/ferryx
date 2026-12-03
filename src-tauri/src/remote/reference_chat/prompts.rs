@@ -1926,6 +1926,7 @@ mod tests {
     fn snapshot(text: &str) -> ReferenceScreenSnapshot {
         ReferenceScreenSnapshot {
             revision: REVISION.to_string(),
+            title: String::new(),
             text: text.to_string(),
             truncated: false,
             gap: false,

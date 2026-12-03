@@ -76,6 +76,7 @@ fn decode_bytes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D
 
 /// The rows of a mirror's visible screen, copied out under its lock and not yet processed.
 pub struct VisibleRows {
+    pub title: String,
     cols: u16,
     rows: u16,
     alt_screen: bool,
@@ -87,6 +88,7 @@ pub struct VisibleRows {
 /// gap seam dropped, joined with `\n`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisibleScreen {
+    pub title: String,
     pub text: String,
     pub cols: u16,
     pub rows: u16,
@@ -122,6 +124,7 @@ impl VisibleRows {
             lines.pop();
         }
         VisibleScreen {
+            title: self.title,
             text: lines.join("\n"),
             cols: self.cols,
             rows: self.rows,
@@ -364,7 +367,8 @@ impl ScreenMirror {
                 Err(_) => break,
             }
         }
-        Some(VisibleRows { cols, rows, alt_screen, lines })
+        let title = self.terminal.title().ok()?;
+        Some(VisibleRows { title, cols, rows, alt_screen, lines })
     }
 
     /// The mirror's screen as a seed, or `None` when the parser cannot serialize it.
@@ -400,6 +404,30 @@ impl Drop for ScreenMirror {
 mod tests {
     use super::*;
     use crate::native_terminal::compression::COMPRESSION_IDLE_DELAY;
+
+    #[test]
+    fn osc_window_and_icon_titles_reach_the_visible_screen() {
+        let mut mirror = ScreenMirror::new(80, 24).unwrap();
+        for sequence in ["\x1b]0;⠋ Claude Code\x07", "\x1b]2;Ready\x1b\\"] {
+            mirror.feed(sequence.as_bytes());
+            let expected = if sequence.contains("Ready") { "Ready" } else { "⠋ Claude Code" };
+            assert_eq!(mirror.visible_rows().unwrap().into_screen().title, expected);
+        }
+    }
+
+    #[test]
+    fn osc_titles_survive_every_chunk_boundary() {
+        for sequence in ["\x1b]0;⠋ Claude Code\x07", "\x1b]2;Ready\x1b\\"] {
+            for split in 0..sequence.len() {
+                let mut mirror = ScreenMirror::new(80, 24).unwrap();
+                mirror.feed(&sequence.as_bytes()[..split]);
+                assert_eq!(mirror.visible_rows().unwrap().into_screen().title, "");
+                mirror.feed(&sequence.as_bytes()[split..]);
+                let expected = if sequence.contains("Ready") { "Ready" } else { "⠋ Claude Code" };
+                assert_eq!(mirror.visible_rows().unwrap().into_screen().title, expected);
+            }
+        }
+    }
 
     /// Visible text of each grid row (scrollback first) after replaying a seed into a fresh parser.
     fn replayed_rows(seed: &ScreenSeed) -> Vec<String> {
