@@ -45,7 +45,9 @@ export function groupOf(source: GroupSource): AttentionGroup {
   const daemon = source.attention;
   if (daemon?.group === "needsYou" || daemon?.group === "unread") return daemon.group;
   if (daemon?.group === "working" && (daemon.leaseExpiresAtMs == null || daemon.leaseExpiresAtMs > Date.now())) return "working";
-  if (source.failed || source.health?.type === "failed" || source.outcome === "error" || daemon?.failed || daemon?.outcome === "error") return "needsYou";
+  const acknowledged = Boolean(source.seen)
+    || (daemon?.read === true && daemon.episodeId != null && daemon.episodeId === source.episodeId);
+  if (!acknowledged && (source.failed || source.health?.type === "failed" || source.outcome === "error" || daemon?.failed || daemon?.outcome === "error")) return "needsYou";
   if (daemon) {
     const liveLocal = (source.source === "screen" || source.source === "title")
       && (source.state === "working" || source.state === "waiting") && !source.seen;
@@ -120,7 +122,7 @@ export function attentionBySessionIdOf(sessions: readonly FleetSession[]): Atten
         group: session.attention.group,
         episodeId, completedAtMs, lastSeenAtMs, leaseExpiresAtMs, outcome,
         ...(session.health?.type === "failed" ? { failed: true } : {}),
-        read: session.attention.axes.read === "read",
+        read: session.attention.axes?.read === "read",
         ...(session.pendingPrompt ? { kind: session.pendingPrompt.kind === "question" ? "question" : "permission" } as const : {}),
       };
     }

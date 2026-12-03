@@ -103,8 +103,17 @@ describe("program outcome mark on sidebar rows", () => {
   });
 
   it("keeps the outcome mark only when the slot cannot carry it", () => {
-    // An unseen completion without a reported outcome keeps the bell slot and no outcome mark.
+    // An unseen completion without a reported outcome uses the explicit done slot with no outcome mark.
     renderRow(finish());
+    const doneSlot = screen.getByTestId("worktree-status-dot");
+    expect(doneSlot).toHaveAttribute("data-slot-state", "done");
+    expect(doneSlot).not.toHaveAttribute("data-outcome");
+    expect(screen.queryByTestId("worktree-outcome-mark")).toBeNull();
+    cleanup();
+
+    // A bell-only unread row keeps the unread dot and renders no outcome mark unless an outcome is attached.
+    const bellUnread = workspaceReducer(background(), { type: "MARK_TAB_UNREAD", tabId: "tab-a", observed: false });
+    renderRow(bellUnread);
     expect(screen.getByTestId("worktree-status-dot")).toHaveAttribute("data-slot-state", "unread");
     expect(screen.queryByTestId("worktree-outcome-mark")).toBeNull();
   });

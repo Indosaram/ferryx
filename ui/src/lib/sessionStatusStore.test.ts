@@ -12,6 +12,14 @@ import {
   resetSessionStatusStoreForTests, startSessionStatusStore,
 } from "./sessionStatusStore";
 
+const baseAxes = {
+  demand: "none" as const,
+  activity: "stopped" as const,
+  completion: "none" as const,
+  read: "unread" as const,
+  ownership: "owner" as const,
+};
+
 function session(ref: string, extra: Partial<FleetSession> = {}): FleetSession {
   return { ...panelSnapshotFixture.sessions[0], sessionRef: ref, updatedAtMs: 100, ...extra };
 }
@@ -39,7 +47,7 @@ describe("sessionStatusStore", () => {
     expect(transport.subscribe).toHaveBeenCalledTimes(1);
     expect(transport.reachability).toHaveBeenCalledTimes(1);
     expect(transport.load).toHaveBeenCalledTimes(1);
-    const row = session("local:s1", { attention: { ...panelSnapshotFixture.sessions[0].attention!, group: "needsYou" } });
+    const row = session("local:s1", { attention: { axes: { ...baseAxes, demand: "explicit" }, group: "needsYou" } });
     const decision = { ...panelSnapshotFixture.decisions[0], sessionRef: row.sessionRef };
     act(() => {
       transport.emit({ type: "panel.session", session: row });
@@ -64,7 +72,7 @@ describe("sessionStatusStore", () => {
     applySessionStatusEvent({ type: "panel.sessionRemoved", sessionRef: "local:s1" });
     recordOptimisticAck("local:s2", "done:100");
     resolve({ ...emptyPanelSnapshot(), sessions: [session("local:s1"), session("local:s2", {
-      episodeId: "done:100", attention: { ...panelSnapshotFixture.sessions[0].attention!, group: "unread" },
+      episodeId: "done:100", attention: { axes: { ...baseAxes, completion: "completed" }, group: "unread" },
     })] });
     await started;
     expect(getSessionStatusSnapshot().sessionsByRef.has("local:s1")).toBe(false);
@@ -95,7 +103,7 @@ describe("sessionStatusStore", () => {
     await startSessionStatusStore();
     applySessionStatusEvent({ type: "panel.session", session: session("local:s1", {
       state: "working", leaseExpiresAtMs: 2000,
-      attention: { ...panelSnapshotFixture.sessions[0].attention!, group: "working" },
+      attention: { axes: { ...baseAxes, activity: "working" }, group: "working" },
     }) });
     expect(getSessionStatusSnapshot().sessions[0].attention?.group).toBe("working");
     expect(vi.getTimerCount()).toBe(1);

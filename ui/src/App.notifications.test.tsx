@@ -399,6 +399,8 @@ vi.mock("./lib/paneFlash", async (importOriginal) => ({
 
 const { emptyPanelSnapshot } = await import("./lib/supervisorPanel/emptySnapshot");
 const { panelSnapshotFixture } = await import("./lib/supervisorPanel/fixtures");
+const { resetDaemonAttentionForTest } = await import("./lib/attentionFeed");
+const { resetNotificationLeaderForTests } = await import("./lib/notificationLeader");
 const { App } = await import("./App");
 const { getWorkspaceRestoreStatus, resetWorkspaceRestore } = await import("./state/workspaceRestore");
 const { getWorkspaceSnapshot, setWorkspaceSnapshot, clearWorkspaceSnapshot } = await import("./state/workspaceSnapshotCache");
@@ -460,6 +462,8 @@ function seedTwoProjects() {
 describe("App notification coordinator wiring", () => {
   beforeEach(() => {
     completionSettleMs = 0;
+    resetDaemonAttentionForTest();
+    resetNotificationLeaderForTests();
     native.acknowledgeAgentOutcome.mockReset().mockResolvedValue(undefined);
     flashedSessions.length = 0;
     resetWorkspaceRestore();
@@ -602,6 +606,8 @@ describe("App notification coordinator wiring", () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+    resetDaemonAttentionForTest();
+    resetNotificationLeaderForTests();
     setLaneLifecycleTransport(null);
     clearHmrWorkspaceState();
     clearWorkspaceSnapshot();
@@ -769,6 +775,7 @@ describe("App notification coordinator wiring", () => {
     nativeFocusChanged?.({ payload: false });
     const statusStore = await import("./lib/sessionStatusStore");
     statusStore.resetSessionStatusStoreForTests();
+    panel.load.mockResolvedValue({ ...emptyPanelSnapshot(), setupRequired: false });
     const hook = resetFixture(2);
     const original = storeSpy.getMockImplementation();
     storeSpy.mockImplementation((options: { workspaceId: string }) => ({

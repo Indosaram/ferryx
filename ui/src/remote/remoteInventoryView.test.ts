@@ -227,10 +227,13 @@ describe("remote inventory activity honesty", () => {
   it("rolls up worktree and project indicators with the desktop precedence: waiting over working over done", () => {
     expect(rollupActivity([])).toBeNull();
     expect(rollupActivity([null, undefined])).toBeNull();
-    expect(rollupActivity(["working", "done"])).toBe("done");
-    expect(rollupActivity(["done", "working"])).toBe("done");
+    expect(rollupActivity(["working", "done"])).toBe("working");
+    expect(rollupActivity(["done", "working"])).toBe("working");
+    expect(rollupActivity(["working", "failed"])).toBe("working");
+    expect(rollupActivity(["done", "failed"])).toBe("failed");
     expect(rollupActivity(["working", "waiting"])).toBe("waiting");
     expect(rollupActivity(["done", "waiting"])).toBe("waiting");
+    expect(rollupActivity(["failed", "waiting"])).toBe("waiting");
 
     const inventory = buildRemoteInventory({ options: fixtureOptions(), activeMachineId: MACHINE_A });
     const main = inventory.projects[0]?.worktrees.find((worktree) => worktree.slug === "main");
