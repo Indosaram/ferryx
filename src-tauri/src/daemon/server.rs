@@ -297,6 +297,9 @@ mod prompt_changed_event_tests {
             state_since_ms: None,
             screen_changed_at_ms: None,
             read: false,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
         };
         let frame = crate::agent_control::events::PromptChangeFilter::default()
             .frame(&observation)
@@ -321,6 +324,9 @@ mod prompt_changed_event_tests {
             kind: None,
             screen_revision: Some("relay-rev".into()),
             workspace_id: None,
+            outcome: None,
+            lease_expires_at_ms: None,
+            interrupted: false,
         });
         let event = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -410,6 +416,9 @@ mod prompt_changed_event_tests {
             state_since_ms: None,
             screen_changed_at_ms: None,
             read: false,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
         };
         let mut shown = HashMap::new();
         assert!(prompt_moved(&mut shown, &observation(Some("p"), "r1")), "a first prompt is news");
@@ -4472,6 +4481,7 @@ impl DaemonServer {
             remote_event_tx: remote_event_tx.clone(),
             agent_states: Arc::new(AgentStateHub::default()),
             agent_watch: parking_lot::Mutex::new(None),
+            session_removed_sink: parking_lot::Mutex::new(None),
             spawn_idempotency_cache: Arc::new(Mutex::new(HashMap::new())),
             spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
             split_admission: Mutex::new(HashMap::new()),
@@ -11516,6 +11526,9 @@ mod protocol_release_tests {
             kind: None,
             screen_revision: Some("late-rev".into()),
             workspace_id: None,
+            outcome: None,
+            lease_expires_at_ms: None,
+            interrupted: false,
         });
         let wanted = format!("{}:{id}", crate::remote::reference_chat::files::reference_host_id());
         let event = tokio::time::timeout(Duration::from_secs(10), async {

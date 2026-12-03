@@ -21,6 +21,9 @@ fn production_observation_sink_persists_published_events_and_recovers_after_rest
         kind: None,
         screen_revision: Some(format!("screen-{state:?}")),
         workspace_id: None,
+        outcome: None,
+        lease_expires_at_ms: None,
+        interrupted: false,
     };
     let published = [
         bus.publish(draft(AgentControlState::Working)),

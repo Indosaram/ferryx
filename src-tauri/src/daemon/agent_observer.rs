@@ -185,12 +185,16 @@ fn publish_if_changed(
     screen: &VisibleScreen,
     quiet_elapsed: bool,
     heartbeat: bool,
+    interrupted: bool,
 ) {
     let mut draft = classify_screen(
         provider, screen.cols, screen.rows, &screen.text, &screen.title, quiet_elapsed,
     );
     let is_live = matches!(draft.state, AgentControlState::Working | AgentControlState::Blocked);
     let expires = is_live.then(|| bus.lease_deadline(SESSION_STALE_MS));
+    draft.outcome = provider.and_then(|report| report.outcome);
+    draft.interrupted = interrupted;
+    draft.lease_expires_at_ms = expires;
     // No idle timer writes: remove an old lease only on the edge leaving a live state.
     if is_live || bus.verified_lease(session_id).is_some() {
         bus.set_verified_lease(session_id, expires);
@@ -298,6 +302,9 @@ async fn observe_session(
                             &screen,
                             false,
                             false,
+                            matches!(update.state.origin,
+                                crate::daemon::protocol::AgentStateOrigin::ManualReset
+                                | crate::daemon::protocol::AgentStateOrigin::ProcessReleased),
                         );
                         quiet_done = false;
                     }
@@ -317,13 +324,21 @@ async fn observe_session(
             _ = tokio::time::sleep_until(debounce_at), if dirty => {
                 let Some(screen) = read_screen(&terminals, &session_id) else { break };
                 let provider = sources.as_ref().and_then(|states| provider_report(states, &session_id));
-                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, false, false);
+                let interrupted = sources.as_ref().and_then(|states| states.current(&session_id))
+                    .is_some_and(|state| matches!(state.origin,
+                        crate::daemon::protocol::AgentStateOrigin::ManualReset
+                        | crate::daemon::protocol::AgentStateOrigin::ProcessReleased));
+                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, false, false, interrupted);
                 dirty = false;
             }
             _ = tokio::time::sleep_until(quiet_at), if !dirty && !quiet_done => {
                 let Some(screen) = read_screen(&terminals, &session_id) else { break };
                 let provider = sources.as_ref().and_then(|states| provider_report(states, &session_id));
-                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, true, false);
+                let interrupted = sources.as_ref().and_then(|states| states.current(&session_id))
+                    .is_some_and(|state| matches!(state.origin,
+                        crate::daemon::protocol::AgentStateOrigin::ManualReset
+                        | crate::daemon::protocol::AgentStateOrigin::ProcessReleased));
+                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, true, false, interrupted);
                 quiet_done = true;
             }
             _ = tokio::time::sleep_until(heartbeat_at), if is_live => {
@@ -331,7 +346,11 @@ async fn observe_session(
                 // renewing. A missing cue can settle after quiet instead of living forever.
                 let Some(screen) = read_screen(&terminals, &session_id) else { break };
                 let provider = sources.as_ref().and_then(|states| provider_report(states, &session_id));
-                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, quiet_done, true);
+                let interrupted = sources.as_ref().and_then(|states| states.current(&session_id))
+                    .is_some_and(|state| matches!(state.origin,
+                        crate::daemon::protocol::AgentStateOrigin::ManualReset
+                        | crate::daemon::protocol::AgentStateOrigin::ProcessReleased));
+                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, quiet_done, true, interrupted);
                 heartbeat_at = tokio::time::Instant::now() + timing.heartbeat;
             }
         }

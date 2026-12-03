@@ -647,6 +647,9 @@ mod panel_frame_tests {
             state_since_ms: None,
             screen_changed_at_ms: None,
             read: false,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
         }
     }
 
@@ -788,6 +791,9 @@ mod panel_frame_tests {
             kind: Some("approval".into()),
             screen_revision: Some("r1".into()),
             workspace_id: None,
+            outcome: None,
+            lease_expires_at_ms: None,
+            interrupted: false,
         });
         assert!(transitions.moved(&open));
         let acked = bus.acknowledge("s1").expect("a reading exists");
