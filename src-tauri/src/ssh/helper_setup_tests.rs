@@ -7,6 +7,7 @@ use std::process::Command;
 
 fn sample_host(id: &str) -> SshHost {
     SshHost {
+        os: None,
         id: id.to_string(),
         label: "test-label".to_string(),
         hostname: "127.0.0.1".to_string(),
@@ -23,6 +24,7 @@ fn sample_host(id: &str) -> SshHost {
 
 fn sample_posix_env(home: &str) -> RemoteEnvironment {
     RemoteEnvironment {
+        os: None,
         platform: RemotePlatform::Posix,
         executor: RemoteExecutor::Sh,
         version: "Linux 6.1".to_string(),
@@ -34,6 +36,7 @@ fn sample_posix_env(home: &str) -> RemoteEnvironment {
 
 fn sample_windows_env(home: &str) -> RemoteEnvironment {
     RemoteEnvironment {
+        os: None,
         platform: RemotePlatform::Windows,
         executor: RemoteExecutor::Powershell,
         version: "Windows 10.0.19045".to_string(),
@@ -432,6 +435,7 @@ fn ssh_helper_setup_posix_scripts_print_missing_sentinel_on_stdout() {
         root: "/nonexistent-ferryx/root".into(),
     };
     let env = RemoteEnvironment {
+        os: None,
         platform: RemotePlatform::Posix,
         executor: RemoteExecutor::Sh,
         version: "Linux".into(),

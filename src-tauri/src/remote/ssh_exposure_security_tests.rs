@@ -20,6 +20,7 @@ fn ssh_descriptor(project_id: &str) -> RemoteSessionDescriptor {
         },
         config: RemoteSessionConfig {
             host: crate::ssh::SshHost {
+                os: None,
                 id: "test-host".into(),
                 label: "test-host".into(),
                 hostname: "127.0.0.1".into(),
@@ -33,6 +34,7 @@ fn ssh_descriptor(project_id: &str) -> RemoteSessionDescriptor {
                 shell: None,
             },
             environment: crate::ssh::runtime::RemoteEnvironment {
+                os: None,
                 platform: crate::ssh::runtime::RemotePlatform::Posix,
                 executor: crate::ssh::runtime::RemoteExecutor::Sh,
                 version: "test".into(),

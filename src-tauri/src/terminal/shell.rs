@@ -832,6 +832,7 @@ mod tests {
     fn remote_resume_keeps_agent_arguments_out_of_shell_source() {
         use crate::ssh::runtime::{RemoteEnvironment, RemoteExecutor, RemotePlatform};
         let environment = RemoteEnvironment {
+            os: None,
             platform: RemotePlatform::Posix, executor: RemoteExecutor::Sh,
             version: String::new(), home: "/remote".into(), temp: "/tmp".into(), git: true,
         };
@@ -848,6 +849,7 @@ mod tests {
     fn remote_resume_windows_uses_remote_powershell_and_returns_to_prompt() {
         use crate::ssh::runtime::{RemoteEnvironment, RemoteExecutor, RemotePlatform};
         let environment = RemoteEnvironment {
+            os: None,
             platform: RemotePlatform::Windows, executor: RemoteExecutor::Powershell,
             version: String::new(), home: "C:/Users/test".into(), temp: "C:/Temp".into(), git: true,
         };

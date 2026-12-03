@@ -1198,6 +1198,7 @@ async fn remote_terminal_spawn_forwards_worktree_and_cwd_to_daemon() {
     std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
 
     let host = crate::ssh::SshHost {
+        os: None,
         id: "mock-host".into(),
         label: "Mock Host".into(),
         hostname: "127.0.0.1".into(),

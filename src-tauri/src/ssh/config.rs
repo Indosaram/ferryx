@@ -459,6 +459,7 @@ fn config_host_to_ssh_host(entry: &ConfigHost) -> Option<SshHost> {
         return None;
     }
     Some(SshHost {
+        os: None,
         id: uuid_like(&entry.alias),
         label: entry.alias.clone(),
         hostname: entry

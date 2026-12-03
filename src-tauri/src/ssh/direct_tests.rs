@@ -3,6 +3,7 @@ use crate::ssh::{SshAuthMethod, SshHostSource};
 
 fn key_host(hostname: &str) -> SshHost {
     SshHost {
+        os: None,
         id: "t".into(),
         label: "t".into(),
         hostname: hostname.into(),
@@ -209,6 +210,7 @@ fn host() -> SshHost {
         "/keys/key with 'quote'"
     };
     SshHost {
+        os: None,
         id: "host-one".into(),
         label: "Test host".into(),
         hostname: "example.test".into(),
@@ -683,6 +685,7 @@ fn forwarded_remote_shell_gets_herdr_env_unless_real_herdr_owns_it() {
 #[test]
 fn ssh_bridge_plan_options_disable_tty_and_enforce_strict_host_keys() {
     let env = crate::ssh::runtime::RemoteEnvironment {
+        os: None,
         platform: crate::ssh::runtime::RemotePlatform::Posix,
         executor: crate::ssh::runtime::RemoteExecutor::Sh,
         version: "Linux 6.1".into(),
@@ -723,6 +726,7 @@ fn ssh_bridge_plan_options_disable_tty_and_enforce_strict_host_keys() {
 #[test]
 fn ssh_mux_plan_keeps_bridge_options_and_runs_bridge_mux() {
     let posix = crate::ssh::runtime::RemoteEnvironment {
+        os: None,
         platform: crate::ssh::runtime::RemotePlatform::Posix,
         executor: crate::ssh::runtime::RemoteExecutor::Sh,
         version: "Linux 6.1".into(),
@@ -731,6 +735,7 @@ fn ssh_mux_plan_keeps_bridge_options_and_runs_bridge_mux() {
         git: true,
     };
     let windows = crate::ssh::runtime::RemoteEnvironment {
+        os: None,
         platform: crate::ssh::runtime::RemotePlatform::Windows,
         executor: crate::ssh::runtime::RemoteExecutor::Pwsh,
         version: "7.4".into(),
@@ -816,6 +821,7 @@ public class Recorder {
         .unwrap();
     assert!(exe.is_file());
     let env = crate::ssh::runtime::RemoteEnvironment {
+        os: None,
         platform: crate::ssh::runtime::RemotePlatform::Windows,
         executor: crate::ssh::runtime::RemoteExecutor::Powershell,
         version: "fixture".into(),
@@ -856,6 +862,7 @@ public class Recorder {
 #[test]
 fn windows_bridge_command_pwsh_leaves_root_standard() {
     let env_pwsh = crate::ssh::runtime::RemoteEnvironment {
+        os: None,
         platform: crate::ssh::runtime::RemotePlatform::Windows,
         executor: crate::ssh::runtime::RemoteExecutor::Pwsh,
         version: "fixture".into(),
@@ -876,6 +883,7 @@ fn windows_bridge_command_pwsh_leaves_root_standard() {
     );
 
     let env_ps = crate::ssh::runtime::RemoteEnvironment {
+        os: None,
         platform: crate::ssh::runtime::RemotePlatform::Windows,
         executor: crate::ssh::runtime::RemoteExecutor::Powershell,
         version: "fixture".into(),
@@ -920,6 +928,7 @@ public class Recorder {
         args: vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script],
     };
     let env = crate::ssh::runtime::RemoteEnvironment {
+        os: None,
         platform: crate::ssh::runtime::RemotePlatform::Windows,
         executor: crate::ssh::runtime::RemoteExecutor::Pwsh,
         version: "fixture".into(),
@@ -945,6 +954,7 @@ public class Recorder {
 #[test]
 fn ssh_bridge_plan_windows_uses_raw_child_stdio_forwarding() {
     let env = crate::ssh::runtime::RemoteEnvironment {
+        os: None,
         platform: crate::ssh::runtime::RemotePlatform::Windows,
         executor: crate::ssh::runtime::RemoteExecutor::Powershell,
         version: "Windows 10.0.19045".into(),
@@ -982,6 +992,7 @@ fn windows_bridge_command_quotes_spaces_and_metachars() {
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     let env = crate::ssh::runtime::RemoteEnvironment {
+        os: None,
         platform: crate::ssh::runtime::RemotePlatform::Windows,
         executor: crate::ssh::runtime::RemoteExecutor::Pwsh,
         version: "fixture".into(),

@@ -907,6 +907,7 @@ mod tests {
 
     fn host(id: &str) -> SshHost {
         SshHost {
+            os: None,
             id: id.to_string(),
             label: "db".to_string(),
             hostname: "db.internal".to_string(),

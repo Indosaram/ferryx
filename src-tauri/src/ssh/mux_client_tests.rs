@@ -182,6 +182,7 @@ async fn channel_ids_are_not_reused_while_open() {
 fn test_key(name: &str) -> MuxKey {
     MuxKey {
         connection: ConnectionKey::of(&crate::ssh::SshHost {
+            os: None,
             id: name.into(),
             label: name.into(),
             hostname: format!("{name}.test"),

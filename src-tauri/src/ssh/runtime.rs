@@ -123,6 +123,8 @@ pub enum RemoteExecutor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteEnvironment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<crate::remote::machine_protocol::Platform>,
     pub platform: RemotePlatform,
     pub executor: RemoteExecutor,
     pub version: String,
@@ -518,6 +520,14 @@ where
                     }
                 };
                 let mut environment = RemoteEnvironment {
+                    os: match platform {
+                        RemotePlatform::Windows => Some(crate::remote::machine_protocol::Platform::Windows),
+                        RemotePlatform::Posix => match fields[1] {
+                            "Darwin" => Some(crate::remote::machine_protocol::Platform::Macos),
+                            "Linux" => Some(crate::remote::machine_protocol::Platform::Linux),
+                            _ => None,
+                        },
+                    },
                     platform,
                     executor,
                     version: fields[1].into(),
@@ -555,6 +565,7 @@ where
                                                 _ => return None,
                                             };
                                             Some(RemoteEnvironment {
+                                                os: Some(crate::remote::machine_protocol::Platform::Windows),
                                                 platform: RemotePlatform::Windows,
                                                 executor: preferred,
                                                 version: fields[1].into(),
@@ -668,6 +679,7 @@ mod tests {
 
     fn probe_host() -> SshHost {
         SshHost {
+            os: None,
             id: "environment-probe-test".into(),
             label: "Probe".into(),
             hostname: "example.test".into(),
@@ -693,6 +705,30 @@ mod tests {
             Duration::from_secs(24)
         );
         assert_eq!(detection_budget(None, true), Duration::from_secs(40));
+    }
+
+    #[tokio::test]
+    async fn posix_detection_distinguishes_os_without_guessing_unknown_uname() {
+        use crate::remote::machine_protocol::Platform;
+        for (uname, os) in [("Darwin", Some(Platform::Macos)), ("Linux", Some(Platform::Linux)), ("FreeBSD", None)] {
+            let environment = detect_with(&probe_host(), Some(RemotePlatform::Posix), |executor, script, _| {
+                assert_eq!(executor, RemoteExecutor::Sh);
+                let marker = script.split("FERRYX_ENV_V1_").nth(1).unwrap().split('\\').next().unwrap();
+                std::future::ready(Ok(format!("FERRYX_ENV_V1_{marker}\0posix\0{uname}\0/home/u\0/tmp\01\0").into_bytes()))
+            }).await.unwrap();
+            assert_eq!(environment.os, os);
+            assert_eq!(environment.platform, RemotePlatform::Posix);
+        }
+    }
+
+    #[test]
+    fn legacy_environment_json_has_no_discovered_os() {
+        let environment: RemoteEnvironment = serde_json::from_value(serde_json::json!({
+            "platform": "posix", "executor": "sh", "version": "Linux",
+            "home": "/home/u", "temp": "/tmp", "git": true,
+        })).unwrap();
+        assert_eq!(environment.os, None);
+        assert!(serde_json::to_value(environment).unwrap().get("os").is_none());
     }
 
     #[tokio::test]
@@ -781,6 +817,7 @@ mod tests {
         .unwrap();
         assert_eq!(environment.platform, RemotePlatform::Windows);
         assert!(environment.git);
+        assert_eq!(environment.os, Some(crate::remote::machine_protocol::Platform::Windows));
     }
 
     #[tokio::test]

@@ -246,6 +246,14 @@ fn environment_from(executor: RemoteExecutor, output: &[u8], marker: &str) -> Re
         _ => return Err(unsupported("SSH environment does not match its executor")),
     };
     Ok(RemoteEnvironment {
+        os: match platform {
+            RemotePlatform::Windows => Some(crate::remote::machine_protocol::Platform::Windows),
+            RemotePlatform::Posix => match fields[1] {
+                "Darwin" => Some(crate::remote::machine_protocol::Platform::Macos),
+                "Linux" => Some(crate::remote::machine_protocol::Platform::Linux),
+                _ => None,
+            },
+        },
         platform,
         executor,
         version: fields[1].into(),

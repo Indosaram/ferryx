@@ -841,6 +841,7 @@ mod forwarding_tests {
 
     fn host() -> SshHost {
         SshHost {
+            os: None,
             id: "host-one".into(),
             label: "Test host".into(),
             hostname: "example.test".into(),
@@ -863,6 +864,7 @@ mod forwarding_tests {
             }
         };
         RemoteEnvironment {
+            os: None,
             platform,
             executor,
             version: "test".into(),

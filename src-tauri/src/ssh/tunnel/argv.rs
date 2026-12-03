@@ -962,6 +962,7 @@ impl Fixture {
 }
 fn host() -> SshHost {
     SshHost {
+        os: None,
         id: "argv-host".into(), label: "test".into(), hostname: "genericbox.local".into(),
         username: Some("ops".into()), port: Some(2222), identity_file: None,
         jump_host: None, source: SshHostSource::Manual, auth_method: SshAuthMethod::Agent,

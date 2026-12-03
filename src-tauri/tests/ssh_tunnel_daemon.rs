@@ -332,6 +332,7 @@ impl Fixture {
         });
 
         let host = SshHost {
+            os: None,
             id: "t15-loopback".into(),
             label: "t15 loopback sshd".into(),
             hostname: "127.0.0.1".into(),

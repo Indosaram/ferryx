@@ -6,6 +6,7 @@ use ferryx_lib::ssh::{operations, runtime, SshAuthMethod, SshHost, SshHostSource
 #[ignore = "requires FERRYX_IDENTITY_HOST and FERRYX_IDENTITY_PATH; reads an existing remote checkout"]
 async fn remote_registration_preserves_git_identity_and_execution_path() {
     let host = SshHost {
+        os: None,
         id: "identity-qa".into(),
         label: "Identity QA".into(),
         hostname: std::env::var("FERRYX_IDENTITY_HOST").unwrap(),

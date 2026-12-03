@@ -13108,6 +13108,7 @@ mod tests {
             },
             config: crate::terminal::remote::RemoteSessionConfig {
                 host: crate::ssh::SshHost {
+                    os: None,
                     id: "host".into(),
                     label: "host".into(),
                     hostname: "127.0.0.1".into(),
@@ -13121,6 +13122,7 @@ mod tests {
                     shell: None,
                 },
                 environment: crate::ssh::runtime::RemoteEnvironment {
+                    os: None,
                     platform: crate::ssh::runtime::RemotePlatform::Posix,
                     executor: crate::ssh::runtime::RemoteExecutor::Sh,
                     version: "test".into(),

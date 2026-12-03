@@ -38,6 +38,7 @@ fn helper_binary_path() -> PathBuf {
 #[cfg(not(unix))]
 fn sample_host(id: &str) -> SshHost {
     SshHost {
+        os: None,
         id: id.to_string(),
         label: "test-host".to_string(),
         hostname: "127.0.0.1".to_string(),
@@ -55,6 +56,7 @@ fn sample_host(id: &str) -> SshHost {
 #[cfg(unix)]
 fn sample_env() -> RemoteEnvironment {
     RemoteEnvironment {
+        os: None,
         platform: RemotePlatform::Posix,
         executor: RemoteExecutor::Sh,
         version: "Darwin 25.6".to_string(),
@@ -1015,6 +1017,7 @@ fn live_loopback_host(fixture: &TestFixture, root: &Path) -> SshHost {
             .expect("run id -un");
         assert!(user.status.success(), "id -un must report the fixture user");
         SshHost {
+            os: None,
             id: fixture.host_id.clone(),
             label: "test-host".to_string(),
             hostname: "127.0.0.1".to_string(),

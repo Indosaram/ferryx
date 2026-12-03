@@ -326,6 +326,7 @@ pub fn write_machine_files_in(root: &Path, machine: &MachineSsh) -> Result<Machi
 
 fn ssh_host(machine: &MachineSsh) -> SshHost {
     SshHost {
+        os: None,
         id: machine.name.clone(),
         label: machine.name.clone(),
         hostname: machine.hostname.clone(),
