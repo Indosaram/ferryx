@@ -525,6 +525,25 @@ function findBackendSessionId(mounted: WorkspaceState, sessionId: string, worksp
   return null;
 }
 
+function hostIdForProject(project: RegisteredProject | undefined): string {
+  return project?.target?.kind === "pairedDaemon"
+    ? project.target.hostId
+    : project?.target?.kind === "ssh"
+      ? `ssh:${project.target.hostId}`
+      : "local";
+}
+
+function findSessionStatusByBackendId(
+  backendSessionId: string | null | undefined,
+  project: RegisteredProject | undefined,
+) {
+  if (!backendSessionId) return undefined;
+  const snapshot = getSessionStatusSnapshot();
+  const hostId = hostIdForProject(project);
+  return snapshot.sessionsByRef.get(`${hostId}:${backendSessionId}`)
+    ?? snapshot.sessionsByBackendId.get(backendSessionId);
+}
+
 function collectBackendSessionIds(states: readonly WorkspaceState[]): Set<string> {
   const ids = new Set<string>();
   for (const candidate of states) {
@@ -1359,8 +1378,8 @@ function WorkspaceApp({
 
   const acknowledgeAttentionForSession = useCallback((workspaceId: string, sessionId: string) => {
     const backendSessionId = findBackendSessionId(stateRef.current, sessionId, workspaceId);
-    const status = backendSessionId
-      ? getSessionStatusSnapshot().sessionsByBackendId.get(backendSessionId) : undefined;
+    const project = projectsRef.current.find((candidate) => candidate.workspaceId === workspaceId);
+    const status = findSessionStatusByBackendId(backendSessionId, project);
     acknowledgeSessionAttention({ workspaceId, sessionId, backendSessionId,
       sessionRef: status?.sessionRef, episodeId: status?.episodeId,
       promptId: status?.pendingPrompt?.promptId });
@@ -1384,10 +1403,13 @@ function WorkspaceApp({
       const sessionId = (leafId && layout?.sessionIdsByLeafId[leafId]) || tab.sessionId;
       const activity = current.activityBySessionId?.[sessionId];
       const backendId = current.sessions[sessionId]?.backendSessionId;
-      const status = backendId ? getSessionStatusSnapshot().sessionsByBackendId.get(backendId) : undefined;
+      const currentWorkspaceId = current.workspaceId ?? activeProjectRef.current.workspaceId;
+      const project = projectsRef.current.find((candidate) => candidate.workspaceId === currentWorkspaceId)
+        ?? activeProjectRef.current;
+      const status = findSessionStatusByBackendId(backendId, project);
       const unread = activity && !activity.seen && (activity.state === "done" || activity.state === "waiting");
       if (!unread && status?.attention?.group !== "unread" && status?.attention?.group !== "needsYou") return;
-      acknowledgeAttentionForSession(current.workspaceId ?? activeProjectRef.current.workspaceId, sessionId);
+      acknowledgeAttentionForSession(currentWorkspaceId, sessionId);
     };
     window.addEventListener("ferryx:window-focused", onFocus);
     window.addEventListener("focus", onFocus);
@@ -2933,11 +2955,7 @@ function WorkspaceApp({
     ];
     return workspaceEntries.map(([workspaceId, wsState]) => {
       const project = projects.find((candidate) => candidate.workspaceId === workspaceId);
-      const hostId = project?.target?.kind === "pairedDaemon"
-        ? project.target.hostId
-        : project?.target?.kind === "ssh"
-          ? `ssh:${project.target.hostId}`
-          : "local";
+      const hostId = hostIdForProject(project);
       const hostLabel = project?.hostLabel ?? undefined;
       const locationLabel = selectNotificationWorkspaceLabel(wsState)
         || project?.repoRoot.split(/[\\/]/).filter(Boolean).pop()
@@ -2968,7 +2986,7 @@ function WorkspaceApp({
         const worktree = worktreePath ? worktreesByPath.get(worktreePath) : undefined;
         const backendSessionId = publishableBackendSessionId(session.backendSessionId) ?? null;
         const sessionRef = backendSessionId ? `${hostId}:${backendSessionId}` : null;
-        const title = session.title
+        const title = (wsState.activityBySessionId?.[sessionId]?.title?.trim() || undefined)
           ?? (tab?.label ? staticTabLabel(tab) : undefined)
           ?? worktree?.branch?.replace(/^refs\/heads\//, "")
           ?? "Session";
