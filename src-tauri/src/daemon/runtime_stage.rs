@@ -11,7 +11,7 @@
 //!   bundle the release ships at `<App>.app/Contents/Helpers/Ferryx Daemon.app`. The staged copy
 //!   must pass `codesign --verify --strict`; nothing here builds or edits a bundle.
 //! - Linux: `<root>/<key>/ferryx` (source: the AppImage path when running from one).
-//! - Windows: `<root>\\<key>\\ferryx.exe`.
+//! - Windows: `<root>\\<key>\\ferryx-daemon.exe`.
 //!
 //! Next to the executable, every generation also carries copies of the app's remote helper
 //! assets (`<key>/helpers`) and its bundled mhc payload (`<key>/mhc/<triple>`), so the staged
@@ -42,10 +42,12 @@ pub const HELPER_ASSETS_DIR: &str = "helpers";
 pub const KEEP_NEWEST: usize = 2;
 const TMP_MARKER: &str = ".tmp-";
 
+pub(crate) const WINDOWS_DAEMON_FILE_NAME: &str = "ferryx-daemon.exe";
+pub(crate) const LEGACY_WINDOWS_DAEMON_FILE_NAME: &str = "ferryx.exe";
 #[cfg(windows)]
-const DAEMON_FILE_NAME: &str = "ferryx.exe";
+pub(crate) const DAEMON_FILE_NAME: &str = WINDOWS_DAEMON_FILE_NAME;
 #[cfg(not(windows))]
-const DAEMON_FILE_NAME: &str = "ferryx";
+pub(crate) const DAEMON_FILE_NAME: &str = "ferryx";
 
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeStageError {
@@ -256,7 +258,7 @@ pub fn ensure_keeper_payload(generation: &Path, payload: &Path) -> Result<(), Ru
 /// Dir inside a macOS/Linux generation holding the FFmpeg shared libraries a `remote-desktop`
 /// build links. build.rs points the staged executable's rpath at it (`@executable_path/../../../
 /// ffmpeg` from the staged helper bundle, `$ORIGIN/ffmpeg` on Linux). Windows has no rpath: the
-/// DLLs go beside the staged `ferryx.exe`.
+/// DLLs go beside the staged `ferryx-daemon.exe`.
 #[cfg(feature = "remote-desktop")]
 pub const FFMPEG_DIR: &str = "ffmpeg";
 
@@ -585,6 +587,18 @@ fn reuse_existing(
     source: &StageSource,
 ) -> Result<StagedRuntime, RuntimeStageError> {
     let executable = final_dir.join(relative);
+    let executable = if executable.is_file() {
+        executable
+    } else if relative == Path::new(WINDOWS_DAEMON_FILE_NAME) {
+        let legacy = final_dir.join(LEGACY_WINDOWS_DAEMON_FILE_NAME);
+        if legacy.is_file() {
+            legacy
+        } else {
+            executable
+        }
+    } else {
+        executable
+    };
     match sha256_file(&executable) {
         Ok(hash) if &hash == source_hash => {}
         _ => {

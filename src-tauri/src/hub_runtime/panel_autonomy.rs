@@ -508,8 +508,8 @@ fn start_remote_fleet_sync(
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                _ = stop.changed() => {
-                    if *stop.borrow() {
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
                         break;
                     }
                 }

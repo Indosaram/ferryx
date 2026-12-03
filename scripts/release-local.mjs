@@ -1500,7 +1500,7 @@ export async function publishRelease({
   // left behind knows the publish did not finish.
   const editRes = spawnSync(
     ghCommand,
-    ["release", "edit", plan.tag, "--repo", plan.repo, "--draft=false"],
+    ["release", "edit", plan.tag, "--repo", plan.repo, "--draft=false", "--latest"],
     { encoding: "utf8" },
   );
   if (editRes.status !== 0) {

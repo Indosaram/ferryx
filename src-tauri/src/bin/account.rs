@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use ferryx_lib::account::mailer::FileMailer;
 use ferryx_lib::account::origin::{
-    account_data_dir, account_origin, deployment_mode, missing_lemon_squeezy_env_vars,
+    account_data_dir, configured_account_origin, deployment_mode, missing_lemon_squeezy_env_vars,
     DeploymentMode,
 };
 use ferryx_lib::account::service::{serve, AccountState};
@@ -19,7 +19,7 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    let origin = account_origin().map_err(|error| error.to_string())?;
+    let origin = configured_account_origin().map_err(|error| error.to_string())?;
     let mode = deployment_mode().map_err(|error| error.message)?;
     let data_dir = required(account_data_dir(), "ACCOUNT_DATA_DIR_UNRESOLVED")?;
     let bind = std::env::var("FERRYX_ACCOUNT_BIND")

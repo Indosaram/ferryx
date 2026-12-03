@@ -9,6 +9,14 @@ use crate::error::Result;
 /// How long a connection waits for another writer before "database is locked".
 pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// WAL auto-checkpoint threshold in pages (~16 MiB at 4 KiB pages). SQLite's 1000-page (~4 MiB)
+/// default triggers frequent checkpoint fsyncs and APFS COW write amplification during bursts.
+pub const WAL_AUTOCHECKPOINT_PAGES: u32 = 4000;
+
+/// Soft ceiling in bytes on the WAL file size after a checkpoint (32 MiB) so raising
+/// `wal_autocheckpoint` never lets the WAL grow without bound.
+pub const JOURNAL_SIZE_LIMIT_BYTES: i64 = 32 * 1024 * 1024;
+
 /// Opens the hub database and applies the embedded migrations.
 ///
 /// A memory pool uses one connection: each extra connection would be a different
@@ -37,7 +45,10 @@ pub async fn connect(path: &Path) -> Result<SqlitePool> {
         .foreign_keys(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
-        .busy_timeout(BUSY_TIMEOUT);
+        .busy_timeout(BUSY_TIMEOUT)
+        .pragma("wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES.to_string())
+        .pragma("journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES.to_string())
+        .pragma("temp_store", "MEMORY");
     let pool = SqlitePoolOptions::new()
         .max_connections(4)
         .connect_with(options)
@@ -386,6 +397,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(timeout, BUSY_TIMEOUT.as_millis() as i64);
+        let autocheckpoint: i64 = sqlx::query_scalar("PRAGMA wal_autocheckpoint")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(autocheckpoint, i64::from(WAL_AUTOCHECKPOINT_PAGES));
+        let journal_limit: i64 = sqlx::query_scalar("PRAGMA journal_size_limit")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(journal_limit, JOURNAL_SIZE_LIMIT_BYTES);
+        let temp_store: i64 = sqlx::query_scalar("PRAGMA temp_store")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(temp_store, 2, "temp_store=MEMORY");
         pool.close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -59,6 +59,23 @@ They are listed as legacy in `CHANGELOG.md`, and the version tools still parse t
 `vYYYY.MM.DD.N` form so plans and receipts of those releases keep validating. The app versions
 both forms produce are the same, so the change does not reorder updates.
 
+### Relay CLI download staging
+
+The relay serves only the directory explicitly selected by `FERRYX_DOWNLOADS_DIR`.
+After assembling a release, stage its CLI artifacts together with their checksums and version:
+
+```sh
+sh scripts/stage-relay-downloads.sh "$RUN/publish" 2026.1112.3 /srv/ferryx/downloads-2026.1112.3
+```
+
+The destination must not exist. The script copies CLI artifacts, hashes the copied bytes into
+`SHA256SUMS`, and writes `VERSION`. Only after it succeeds, configure `FERRYX_DOWNLOADS_DIR` to
+that directory and restart the relay. Do not copy binaries into a live staging directory.
+`GET /download/version` reports the relay build `version` and staged CLI `staged` version
+(or null). `/download/{artifact}?version=2026.1112.3` serves staging only for that version,
+otherwise redirecting to the corresponding `v2026.1112.3` GitHub release. Installers accept
+`FERRYX_VERSION=2026.1112.3` and fetch checksums through the same origin as each binary candidate.
+
 ### Update channels
 
 The in-app updater has two channels, chosen in Settings > General > Software Update > "Update
@@ -112,10 +129,13 @@ the permitted fields. It must contain `repository`, the standalone `ghosttyRepos
 }
 ```
 
-Windows paths in this JSON use forward slashes. Optional `path` and `expectedTools` fields are
-supported. Never put credentials, tokens, passwords, private keys, or credential-file paths in
-the config, plan, receipts, command arguments, or logs; the config parser rejects credential-like
-fields and values.
+Windows paths in this JSON use forward slashes. Optional `path`, `expectedTools`, and
+`buildTimeoutMinutes` (positive integer minutes for the host build step; defaults to `180`, i.e. 3
+hours, while script staging and bundle/artifact transfers keep short timeouts) fields are
+supported. Non-release host entries in `hosts` (such as a SaladCloud `salad` entry) are ignored
+with a stderr warning rather than aborting `prepare`. Never put credentials, tokens, passwords,
+private keys, or credential-file paths in the config, plan, receipts, command arguments, or logs;
+the config parser rejects credential-like fields and values.
 
 Preserve continuity with the updater public key already committed at
 `src-tauri/tauri.conf.json` and with the established macOS Developer ID identity. Moving releases
@@ -643,7 +663,7 @@ builds with the same version still get different keys. A generation directory is
 | --- | --- | --- | --- |
 | macOS | `~/Library/Application Support/Ferryx/daemon-runtime` | `<key>/Ferryx Daemon.app` | launchd `com.ferryx.daemon.<key>` (`~/Library/LaunchAgents/<label>.plist`) |
 | Linux | `$XDG_DATA_HOME/ferryx/daemon-runtime` (`~/.local/share`) | `<key>/ferryx` | systemd --user `ferryx-daemon-<key>.service` |
-| Windows | `%LOCALAPPDATA%\Ferryx\daemon-runtime` | `<key>\ferryx.exe` | scheduled task `Ferryx\Daemon-<key>` |
+| Windows | `%LOCALAPPDATA%\Ferryx\daemon-runtime` | `<key>\ferryx-daemon.exe` | scheduled task `Ferryx\Daemon-<key>` |
 
 With `FERRYX_DATA_DIR` set (isolated QA) the root is `$FERRYX_DATA_DIR/daemon-runtime`. Only the
 newest generation autostarts at login; older jobs lose their login trigger without being

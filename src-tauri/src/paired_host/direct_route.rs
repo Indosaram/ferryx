@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 /// Retry backoff after a failed attempt or a lost connection.
-pub const RETRY_BASE: Duration = Duration::from_secs(5);
-pub const RETRY_MAX: Duration = Duration::from_secs(300);
+pub const RETRY_BASE: Duration = Duration::from_secs(30);
+pub const RETRY_MAX: Duration = Duration::from_secs(1800);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RouteState {
@@ -123,7 +123,10 @@ impl Default for DirectRoutes {
 
 pub static GLOBAL_DIRECT_ROUTES: LazyLock<DirectRoutes> = LazyLock::new(DirectRoutes::new);
 
-fn backoff(failures: u32) -> Duration {
+/// Woken by [`DirectRoutes::clear_backoff_all`]; direct workers wait on it next to their backoff.
+pub static NETWORK_CHANGED: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+
+pub(crate) fn backoff(failures: u32) -> Duration {
     let shift = failures.saturating_sub(1).min(6);
     (RETRY_BASE * (1u32 << shift)).min(RETRY_MAX)
 }
@@ -288,6 +291,24 @@ impl DirectRoutes {
         if let Some(epoch) = emitted {
             self.emit(host_id, epoch, next);
         }
+    }
+
+    /// Forgets the retry backoff of every host that is not on a direct route, keeping the routes
+    /// themselves. Called when the network evidently changed (the relay control link came back
+    /// after a drop): a hole punch that kept failing on the old network may succeed now, and a
+    /// backoff of up to [`RETRY_MAX`] would otherwise keep the host on the relay that long.
+    pub fn clear_backoff_all(&self) {
+        {
+            let mut map = self.entries.lock();
+            for entry in map.values_mut() {
+                if !matches!(entry.state, RouteState::Direct { .. } | RouteState::Attempting) {
+                    entry.failures = 0;
+                    entry.retry_at = None;
+                }
+            }
+        }
+        // Workers sleeping out a backoff wake and retry now instead of finishing the old wait.
+        NETWORK_CHANGED.notify_waiters();
     }
 
     /// Drops any direct route (trust revoked, host forgotten, re-pair).

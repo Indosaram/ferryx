@@ -26,6 +26,7 @@ pub const CLI_GROUPS: &[&str] = &[
     "direct-trust",
     "join",
     "remote",
+    "session",
     "file",
     "theme",
     "capabilities",
@@ -512,6 +513,20 @@ pub const CATALOG: &[Command] = &[
             sub!("pair approve", &[PIN], &[]),
         ],
         exit_codes: OK_OR_FAILURE,
+    },
+    Command {
+        name: "session",
+        summary: "List live daemon terminal sessions or send input to a session",
+        output: "text or json (--json)",
+        subcommands: &[
+            sub!("list", &[], &[JSON]),
+            sub!("send", &[arg!("text", "string")], &[required!("--id"), JSON]),
+        ],
+        exit_codes: &[
+            ("0", "ok"),
+            ("1", "other failure"),
+            ("2", "invalid request, daemon unavailable, or session not found"),
+        ],
     },
     Command {
         name: "file",

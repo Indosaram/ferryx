@@ -47,6 +47,11 @@ impl DaemonSessionService {
             self.session_router.register_workspace(
                 id, &record.descriptor.config.project_id, Some(self.ssh_store_path.clone()),
             );
+            let baseline = DurableRemoteSession {
+                descriptor: record.descriptor.clone(),
+                metadata: record.metadata.clone(),
+                terminal: false,
+            };
             if let Some(metadata) = record.metadata {
                 self.session_metadata.write().insert(id.to_owned(), metadata);
             }
@@ -61,7 +66,7 @@ impl DaemonSessionService {
             if restore_cols > 0 && restore_rows > 0 {
                 self.record_desktop_geometry(id, restore_cols, restore_rows);
             }
-            self.watch_remote_session(id)?;
+            self.watch_remote_session_with_baseline(id, Some(baseline))?;
             self.watch_agent_session(id);
         }
         peer.remove_session(id);

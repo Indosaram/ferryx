@@ -17,6 +17,7 @@ vi.mock("./tauri", () => hostBridge);
 import {
   NativeTerminalVisibilityProvider,
   resetNativeTerminalVisibilityForTests,
+  useExternalInputOwner,
   useNativeTerminalVisibility,
   useNativeTerminalVisibilityState,
 } from "./nativeTerminalVisibility";
@@ -482,5 +483,132 @@ describe("useNativeTerminalVisibility", () => {
         hostBridge.setNativeTerminalDomOverlayInput.mock.calls.every(([active]) => active === false),
       ).toBe(true);
     });
+  });
+});
+
+/**
+ * The Remote Desktop canvas is not a dialog: it covers the pane, paints its own remote
+ * screen, and handles every keystroke itself. The terminal behind it must keep its PTY
+ * binding (so the session survives the switch) while giving up document-level input.
+ */
+describe("useExternalInputOwner", () => {
+  beforeEach(() => {
+    resetNativeTerminalVisibilityForTests();
+    hostBridge.setNativeTerminalDomOverlayInput.mockClear();
+    vi.mocked(isMacShortcutPlatform).mockReturnValue(false);
+  });
+
+  afterEach(() => {
+    cleanup();
+    resetNativeTerminalVisibilityForTests();
+    document.body.innerHTML = "";
+  });
+
+  function renderOwnerHooks(owner: { visible: boolean; occluded?: boolean } = { visible: true }) {
+    return renderHook(
+      () => ({
+        owned: useExternalInputOwner(),
+        state: useNativeTerminalVisibilityState(),
+      }),
+      {
+        wrapper: ({ children }: { children: React.ReactNode }) => (
+          <NativeTerminalVisibilityProvider visible={owner.visible} occluded={owner.occluded}>
+            {children}
+          </NativeTerminalVisibilityProvider>
+        ),
+      },
+    );
+  }
+
+  async function appendOwnerSurface(attributes: Record<string, string>) {
+    const surface = document.createElement("div");
+    for (const [name, value] of Object.entries(attributes)) surface.setAttribute(name, value);
+    await act(async () => {
+      document.body.appendChild(surface);
+    });
+    return surface;
+  }
+
+  it("takes the keys for an on-screen owner without hiding or detaching the terminal", async () => {
+    const { result } = renderOwnerHooks();
+    expect(result.current.owned).toBe(false);
+
+    const canvas = await appendOwnerSurface({ "data-native-terminal-input-owner": "true" });
+    expect(result.current.owned).toBe(true);
+    // A pane that stays visible keeps its attach tuple and scrollback across the switch;
+    // only input is yielded, which is why this must not read as an occluding overlay.
+    expect(result.current.state).toEqual({ visible: true, interactive: true });
+
+    await act(async () => { canvas.remove(); });
+    expect(result.current.owned).toBe(false);
+  });
+
+  it("ignores an owner that is unmounted, hidden, or opted out of yielding", async () => {
+    const { result } = renderOwnerHooks();
+    expect(result.current.owned).toBe(false);
+
+    const yielding = await appendOwnerSurface({
+      "data-native-terminal-input-owner": "true",
+      "data-native-terminal-yield": "off",
+    });
+    expect(result.current.owned).toBe(false);
+
+    const hidden = await appendOwnerSurface({
+      "data-native-terminal-input-owner": "true",
+      "aria-hidden": "true",
+    });
+    expect(result.current.owned).toBe(false);
+
+    // A live marker inside an opted-out ancestor is still an opted-out surface.
+    const nested = document.createElement("div");
+    nested.setAttribute("data-native-terminal-yield", "off");
+    nested.appendChild(document.createElement("div")).setAttribute("data-native-terminal-input-owner", "true");
+    await act(async () => {
+      document.body.appendChild(nested);
+    });
+    expect(result.current.owned).toBe(false);
+
+    await act(async () => {
+      yielding.remove();
+      hidden.remove();
+      nested.remove();
+    });
+    expect(result.current.owned).toBe(false);
+  });
+
+  it("yields nothing while the terminal owner itself is hidden or occluded", async () => {
+    const hiddenPane = renderOwnerHooks({ visible: false });
+    const hiddenCanvas = await appendOwnerSurface({ "data-native-terminal-input-owner": "true" });
+    expect(hiddenCanvas.isConnected).toBe(true);
+    expect(hiddenPane.result.current.owned).toBe(false);
+    hiddenPane.unmount();
+    hiddenCanvas.remove();
+
+    // The pane is fully covered by a modal, so its own input state is already inactive. The
+    // marker stays in the DOM the whole time, which is what a live pane looks like.
+    const occludingDialog = await appendOwnerSurface({ role: "dialog" });
+    const occludedPane = renderOwnerHooks({ visible: true, occluded: true });
+    expect(occludingDialog.isConnected).toBe(true);
+    expect(occludedPane.result.current.state.interactive).toBe(false);
+    expect(occludedPane.result.current.owned).toBe(false);
+    occludedPane.unmount();
+    await act(async () => { occludingDialog.remove(); });
+  });
+
+  it("tracks a surface that flips its ownership marker in place", async () => {
+    const { result } = renderOwnerHooks();
+    const canvas = await appendOwnerSurface({ "data-native-terminal-input-owner": "false" });
+    expect(result.current.owned).toBe(false);
+
+    // The Remote Desktop pane rewrites this attribute as focus and connection state change
+    // instead of remounting, so the observer must react to the attribute alone.
+    await act(async () => { canvas.setAttribute("data-native-terminal-input-owner", "true"); });
+    expect(result.current.owned).toBe(true);
+
+    await act(async () => { canvas.setAttribute("data-native-terminal-input-owner", "false"); });
+    expect(result.current.owned).toBe(false);
+
+    await act(async () => { canvas.remove(); });
+    expect(result.current.owned).toBe(false);
   });
 });

@@ -83,6 +83,9 @@ fn load_descriptors(
 
 static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PERSIST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(not(test))]
+const PERSIST_MIN_INTERVAL: Duration = Duration::from_secs(5);
+#[cfg(test)]
 const PERSIST_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const RETRY_ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
 

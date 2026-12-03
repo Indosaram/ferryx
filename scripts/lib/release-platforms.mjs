@@ -17,7 +17,14 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
-import { runHostScript, runProcess, quoteSh, quotePowerShell } from "./release-hosts.mjs";
+import {
+  formatStderrTail,
+  redactProcessOutput,
+  runHostScript,
+  runProcess,
+  quoteSh,
+  quotePowerShell,
+} from "./release-hosts.mjs";
 import { verifyMinisign } from "./minisign-verify.mjs";
 import {
   assertDsymGate,
@@ -704,8 +711,39 @@ export NO_STRIP=true
 rm -rf "$CARGO_TARGET_DIR/release/bundle"
 cd "$source_dir"
 ${tauriBuild}
-cargo build --manifest-path "$source_dir/src-tauri/Cargo.toml" --release --no-default-features --features remote-desktop --bin ferryx-cli
-cp "$CARGO_TARGET_DIR/release/ferryx-cli" "$out_dir/ferryx-cli-linux-amd64" || cp "$source_dir/src-tauri/target/release/ferryx-cli" "$out_dir/ferryx-cli-linux-amd64"
+# The desktop artifacts above stay native. The distributable headless CLI is cross-compiled
+# against glibc 2.28 with zig so it starts on the oldest supported servers: Ubuntu 24.04 ships
+# glibc 2.39, and a native build there died on SLES 15 / RHEL 8-9 / Debian 12 / Ubuntu 22.04
+# with "version 'GLIBC_2.39' not found". FFmpeg is built by the same compiler, in its own
+# cache prefix so the native payload above is never reused. The glibc-floor runtime prefix
+# (libpipewire, libva, libva-drm, libdrm) is named outside the subshell because the bundle step
+# below ships it.
+cli_runtime_prefix="$ffmpeg_cache/cli-runtime-$(sha256sum "$source_dir/scripts/build-cli-runtime-glibc-floor.sh" | cut -c1-16)-zig-$(zig version)-glibc2.28-x86_64"
+(
+cli_zig_cc="zig cc -target x86_64-linux-gnu.2.28"
+cli_ffmpeg_prefix="$ffmpeg_cache/lgpl-$ffmpeg_key-noopenh264-zig-$(zig version)-glibc2.28-x86_64"
+if [ ! -s "$cli_ffmpeg_prefix/build-receipt.txt" ]; then
+  rm -rf "$cli_ffmpeg_prefix" "$cli_ffmpeg_prefix.build"
+  FERRYX_FFMPEG_CC="$cli_zig_cc" FERRYX_FFMPEG_OPENH264=0 \\
+    bash "$source_dir/scripts/build-ffmpeg-lgpl.sh" "$cli_ffmpeg_prefix" "$cli_ffmpeg_prefix.build"
+  rm -rf "$cli_ffmpeg_prefix.build"
+fi
+export FFMPEG_DIR="$cli_ffmpeg_prefix"
+export LD_LIBRARY_PATH="$cli_ffmpeg_prefix/lib\${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+bun "$source_dir/scripts/stage-ffmpeg.mjs" --target x86_64-unknown-linux-gnu --prefix "$cli_ffmpeg_prefix" --prune
+bun "$source_dir/scripts/stage-ffmpeg.mjs" --target x86_64-unknown-linux-gnu --check
+# libpipewire is linked (and shipped below) from a copy built against the same floor: the release
+# host's own libpipewire needs glibc 2.34+ symbols, which lld refuses under the 2.28 target.
+if [ ! -s "$cli_runtime_prefix/build-receipt.txt" ]; then
+  rm -rf "$cli_runtime_prefix" "$cli_runtime_prefix.build"
+  FERRYX_CLI_RUNTIME_GLIBC=2.28 bash "$source_dir/scripts/build-cli-runtime-glibc-floor.sh" "$cli_runtime_prefix" "$cli_runtime_prefix.build"
+  rm -rf "$cli_runtime_prefix.build"
+fi
+export RUSTFLAGS="\${RUSTFLAGS:+$RUSTFLAGS }-L native=$cli_runtime_prefix/lib"
+export PKG_CONFIG_ALLOW_CROSS=1
+cargo zigbuild --target x86_64-unknown-linux-gnu.2.28 --manifest-path "$source_dir/src-tauri/Cargo.toml" --release --no-default-features --features remote-desktop --bin ferryx-cli
+cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ferryx-cli" "$out_dir/ferryx-cli-linux-amd64"
+)
 test -s "$out_dir/ferryx-cli-linux-amd64"
 # ferryx-cli-linux-amd64 carries remote-desktop hosting by default (FFmpeg + PipeWire) but must
 # never pull in the GUI stack (GTK, WebKitGTK, JavaScriptCore, GDK).
@@ -715,8 +753,10 @@ if [ -n "$cli_extra_needed" ]; then
   echo "ferryx-cli-linux-amd64 must link only the C runtime and remote-desktop stack; it also needs: $cli_extra_needed" >&2
   exit 1
 fi
-# Bundle ferryx-cli with its FFmpeg + PipeWire shared libraries so install.sh works on clean
-# headless servers (rpath $ORIGIN/ffmpeg).
+# Bundle FFmpeg (rpath $ORIGIN/ffmpeg) plus the glibc-floor runtime libraries. The CLI NEEDs
+# libpipewire and FFmpeg NEEDs libva/libva-drm (and through it libdrm): a headless server without
+# them, or with a libva older than FFmpeg 9 expects (Debian 10 has no vaMapBuffer2), could not
+# even start the binary (ld.so fails before main). The glibc gate below covers every copy.
 cli_bundle_dir="$workspace/cli-bundle"
 rm -rf "$cli_bundle_dir"
 mkdir -p "$cli_bundle_dir/ffmpeg"
@@ -724,11 +764,40 @@ cp "$out_dir/ferryx-cli-linux-amd64" "$cli_bundle_dir/ferryx-cli"
 if [ -d "$source_dir/${FFMPEG_PAYLOAD_REL}/x86_64-unknown-linux-gnu/runtime" ]; then
   cp -a "$source_dir/${FFMPEG_PAYLOAD_REL}/x86_64-unknown-linux-gnu/runtime/." "$cli_bundle_dir/ffmpeg/"
 fi
-pw_lib="$(ldd "$out_dir/ferryx-cli-linux-amd64" 2>/dev/null | awk '/libpipewire-0\\.3\\.so\\.0/ && $3 ~ /^\\// { print $3; exit }' || true)"
-if [ -n "$pw_lib" ] && [ -r "$pw_lib" ]; then
-  cp -L "$pw_lib" "$cli_bundle_dir/ffmpeg/libpipewire-0.3.so.0"
-fi
-tar -C "$cli_bundle_dir" -czf "$out_dir/ferryx-cli-linux-amd64.tar.gz" ferryx-cli ffmpeg
+cp -a "$source_dir/${FFMPEG_PAYLOAD_REL}/x86_64-unknown-linux-gnu/legal" "$cli_bundle_dir/ffmpeg-legal"
+for runtime_lib in libpipewire-0.3.so.0 libva.so.2 libva-drm.so.2 libdrm.so.2; do
+  if [ ! -r "$cli_runtime_prefix/lib/$runtime_lib" ]; then
+    echo "the glibc-floor runtime build has no $runtime_lib at $cli_runtime_prefix/lib" >&2
+    exit 1
+  fi
+  cp -L "$cli_runtime_prefix/lib/$runtime_lib" "$cli_bundle_dir/ffmpeg/$runtime_lib"
+  test -s "$cli_bundle_dir/ffmpeg/$runtime_lib"
+done
+# BEGIN CLI GLIBC GATE: inspect undefined dynamic symbols, fail closed on inspection errors.
+# FERRYX_CLI_GLIBC_FLOOR lowers or raises the accepted floor (default 2.28); the CLI and FFmpeg
+# are compiled for 2.28, so a lower value is the only way to tighten this into a real check.
+cli_glibc_floor="\${FERRYX_CLI_GLIBC_FLOOR:-2.28}"
+check_cli_glibc() {
+  local elf="$1" symbols max_glibc
+  symbols="$(objdump -T "$elf")" || return 1
+  max_glibc="$(printf '%s\\n' "$symbols" | awk '/\\*UND\\*/ { print }' | { grep -oE 'GLIBC_[0-9]+(\\.[0-9]+)+' || test "$?" -eq 1; } | sort -V | tail -1)"
+  if [ -n "$max_glibc" ] && [ "$(printf '%s\\n' "GLIBC_$cli_glibc_floor" "$max_glibc" | sort -V | tail -1)" != "GLIBC_$cli_glibc_floor" ]; then
+    echo "$elf requires $max_glibc; maximum permitted is GLIBC_$cli_glibc_floor" >&2
+    return 1
+  fi
+  if printf '%s\\n' "$symbols" | awk '/\\*UND\\*/ { print }' | grep -q 'GLIBC_PRIVATE'; then
+    echo "$elf requires private glibc symbols" >&2
+    return 1
+  fi
+}
+check_cli_glibc "$out_dir/ferryx-cli-linux-amd64"
+cli_libraries=()
+while IFS= read -r -d '' lib; do cli_libraries+=("$lib"); done < <(find "$cli_bundle_dir" -type f -name '*.so*' -print0)
+test "${"${#cli_libraries[@]}"}" -gt 0
+for lib in "${"${cli_libraries[@]}"}"; do check_cli_glibc "$lib"; done
+printf 'GLIBC_FLOOR=%s\\n' "$cli_glibc_floor" > "$cli_bundle_dir/build-receipt.txt"
+# END CLI GLIBC GATE
+tar -C "$cli_bundle_dir" -czf "$out_dir/ferryx-cli-linux-amd64.tar.gz" ferryx-cli ffmpeg ffmpeg-legal build-receipt.txt
 test -s "$out_dir/ferryx-cli-linux-amd64.tar.gz"
 # The remote-desktop client is a separate headless binary (crates/ferryx-rd/ferryx-rd-app,
 # required-features "cli"). Without it every remote host answered "no RD client on PATH" and the
@@ -817,8 +886,17 @@ if (-not (Test-Path -LiteralPath (Join-Path $ffmpegPrefix 'build-receipt.txt')))
   $env:MSYSTEM = 'MINGW64'
   $env:MSYS2_PATH_TYPE = 'inherit'
   $env:CHERE_INVOKING = '1'
-  $ffmpegCmd = 'set -euo pipefail; bash "$(cygpath -u "$1")" "$(cygpath -u "$2")" "$(cygpath -u "$3")"'
-  & $msysBash -lc $ffmpegCmd ferryx-ffmpeg $ffmpegScript $ffmpegPrefix "$ffmpegPrefix.build"; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  # Windows PowerShell 5.1 drops the inner double quotes of an argument it passes to a native
+  # program, so a "bash -lc '<command with quotes>'" string reaches bash truncated ("unexpected
+  # end of file while looking for ')'"). Hand bash a script file instead: its arguments are plain
+  # paths, and the script itself converts them and puts MSYS2's /usr/bin first for coreutils.
+  $ffmpegRunner = Join-Path $workspace 'ffmpeg-run.sh'
+  [System.IO.File]::WriteAllLines($ffmpegRunner, [string[]]@(
+    'set -euo pipefail',
+    'export PATH=/usr/bin:/mingw64/bin:$PATH',
+    'exec bash "$(cygpath -u "$1")" "$(cygpath -u "$2")" "$(cygpath -u "$3")"'
+  ))
+  & $msysBash -l $ffmpegRunner $ffmpegScript $ffmpegPrefix "$ffmpegPrefix.build"; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   Remove-Item -LiteralPath "$ffmpegPrefix.build" -Recurse -Force -ErrorAction SilentlyContinue
 }
 bun (Join-Path $sourceDir 'scripts/stage-ffmpeg.mjs') --target x86_64-pc-windows-msvc --prefix $ffmpegPrefix --prune; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -1537,6 +1615,21 @@ export function packageMacosCliBundle({
   }
 }
 
+export const DEFAULT_BUILD_TIMEOUT_MS = 3 * 60 * 60 * 1000;
+export const DEFAULT_TRANSFER_TIMEOUT_MS = 5 * 60 * 1000;
+export const DEFAULT_STAGING_TIMEOUT_MS = 60 * 1000;
+
+export function resolveBuildTimeouts({ hostConfig, timeoutMs, env = process.env } = {}) {
+  const envTimeoutMs = Number(env?.FERRYX_BUILD_TIMEOUT_MS);
+  const buildTimeoutMs =
+    (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : null) ??
+    (Number.isFinite(envTimeoutMs) && envTimeoutMs > 0 ? envTimeoutMs : null) ??
+    (hostConfig?.buildTimeoutMinutes ? hostConfig.buildTimeoutMinutes * 60 * 1000 : DEFAULT_BUILD_TIMEOUT_MS);
+  const transferTimeoutMs = Math.min(buildTimeoutMs, DEFAULT_TRANSFER_TIMEOUT_MS);
+  const stagingTimeoutMs = Math.min(buildTimeoutMs, DEFAULT_STAGING_TIMEOUT_MS);
+  return { buildTimeoutMs, transferTimeoutMs, stagingTimeoutMs };
+}
+
 /**
  * Orchestrates an isolated platform build for a specific host.
  */
@@ -1546,7 +1639,7 @@ export async function buildHost({
   runDir,
   approveNotarization = false,
   runner = null,
-  timeoutMs = Number(process.env.FERRYX_BUILD_TIMEOUT_MS) || 1800000,
+  timeoutMs,
 }) {
   if (!VALID_HOSTS.includes(hostName)) {
     throw new Error(`Unknown host: '${hostName}'. Valid hosts: ${VALID_HOSTS.join(", ")}`);
@@ -1556,6 +1649,14 @@ export async function buildHost({
   if (!hostConfig) {
     throw new Error(`Host '${hostName}' not defined in config`);
   }
+
+  const { buildTimeoutMs, transferTimeoutMs, stagingTimeoutMs } = resolveBuildTimeouts({
+    hostConfig,
+    timeoutMs,
+  });
+  const logsDir = join(runDir, "logs");
+  mkdirSync(logsDir, { recursive: true });
+  const buildLogPath = join(logsDir, `${hostName}-build.log`);
 
   const planPath = join(runDir, "plan.json");
   if (!existsSync(planPath)) {
@@ -1676,6 +1777,35 @@ export async function buildHost({
       mkdirSync(workspaceDir, { recursive: true });
       const isolatedSource = join(workspaceDir, "source");
       const isolatedGhostty = join(workspaceDir, "ghostty");
+      const macLogSections = [];
+      const runMacExec = (cmd, args, opts = {}) => {
+        try {
+          const out = execFileSync(cmd, args, opts);
+          const text = out ? out.toString("utf8") : "";
+          macLogSections.push(
+            `=== ${cmd} ${args.join(" ")} ===\n${redactProcessOutput(text, opts.env ?? process.env)}`,
+          );
+          return out;
+        } catch (err) {
+          const envForRedact = opts.env ?? process.env;
+          const stdoutText = redactProcessOutput(err?.stdout ? err.stdout.toString("utf8") : "", envForRedact);
+          const stderrText = redactProcessOutput(err?.stderr ? err.stderr.toString("utf8") : "", envForRedact);
+          macLogSections.push(
+            `=== FAILED: ${cmd} ${args.join(" ")} ===`,
+            "--- stdout ---",
+            stdoutText,
+            "--- stderr ---",
+            stderrText,
+          );
+          try {
+            writeFileSync(buildLogPath, `${macLogSections.join("\n")}\n`, "utf8");
+          } catch {}
+          const stderrTail = formatStderrTail(stderrText);
+          err.logFile = buildLogPath;
+          err.message = `${err.message}\nFull build log: ${buildLogPath}${stderrTail}`;
+          throw err;
+        }
+      };
 
       // Clone source & ghostty
       execFileSync("git", ["clone", sourceBundlePath, isolatedSource], { stdio: "pipe" });
@@ -1744,48 +1874,48 @@ export async function buildHost({
       // Build Darwin arm64 binaries first (skip bundle)
       const aarch64Rel = join(cargoTargetDir, "aarch64-apple-darwin", "release");
 
-      execFileSync(
+      runMacExec(
         "bun",
         ["tauri", "build", "--target", "aarch64-apple-darwin", "--no-bundle"],
         {
           cwd: isolatedSource,
           env: buildEnv,
           stdio: "pipe",
-          timeout: timeoutMs,
+          timeout: buildTimeoutMs,
         },
       );
 
       // ferryx-cli includes remote-desktop hosting by default (no GUI/Tauri stack); server-only
       // binaries (ferryx-account, ferryx-relay) build without default features.
       for (const triple of ["aarch64-apple-darwin"]) {
-        execFileSync(
+        runMacExec(
           "cargo",
           [
             "build", "--manifest-path", join(isolatedSource, "src-tauri", "Cargo.toml"), "--release",
             "--no-default-features", "--features", "remote-desktop", "--target", triple,
             "--bin", "ferryx-cli",
           ],
-          { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: timeoutMs },
+          { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: buildTimeoutMs },
         );
-        execFileSync(
+        runMacExec(
           "cargo",
           [
             "build", "--manifest-path", join(isolatedSource, "src-tauri", "Cargo.toml"), "--release",
             "--no-default-features", "--target", triple,
             "--bin", "ferryx-account", "--bin", "ferryx-relay",
           ],
-          { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: timeoutMs },
+          { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: buildTimeoutMs },
         );
         // The remote-desktop client lives in its own workspace (crates/ferryx-rd) and needs the
         // "cli" feature. Remote hosts cannot drive the daemon-lifetime GUI lanes without it.
-        execFileSync(
+        runMacExec(
           "cargo",
           [
             "build", "--manifest-path", join(isolatedSource, "crates", "ferryx-rd", "Cargo.toml"),
             "--release", "-p", "ferryx-rd-app", "--features", "cli", "--target", triple,
             "--bin", "ferryx-rd-client",
           ],
-          { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: timeoutMs },
+          { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: buildTimeoutMs },
         );
       }
 
@@ -1810,7 +1940,7 @@ export async function buildHost({
       // window and fails outright over SSH with no GUI session:
       //   Error failed to bundle project error running bundle_dmg.sh
       // That killed the whole Darwin build after a 20-minute compile.
-      execFileSync(
+      runMacExec(
         "bun",
         [
           "tauri", "build", "--target", "aarch64-apple-darwin", "--bundles", "app",
@@ -1820,9 +1950,12 @@ export async function buildHost({
           cwd: isolatedSource,
           env: buildEnv,
           stdio: "pipe",
-          timeout: timeoutMs,
+          timeout: buildTimeoutMs,
         },
       );
+      try {
+        writeFileSync(buildLogPath, `${macLogSections.join("\n")}\n`, "utf8");
+      } catch {}
 
       // Collect and verify macOS bundle artifacts
       const bundleDir = join(
@@ -2093,14 +2226,22 @@ export async function buildHost({
           powershell: `$ErrorActionPreference = 'Stop'\nif (-not (Test-Path ${quotePowerShell(hostConfig.root)})) { New-Item -ItemType Directory -Path ${quotePowerShell(hostConfig.root)} -Force | Out-Null }\nNew-Item -ItemType Directory -Path ${quotePowerShell(workspaceDir)} | Out-Null`,
         }, { timeoutMs: 10000 });
       }
-      await runProcess(scpCommand, [...sshArgs, sourceBundlePath, ghosttyBundlePath, bundleTarget], { timeoutMs });
+      await runProcess(scpCommand, [...sshArgs, sourceBundlePath, ghosttyBundlePath, bundleTarget], {
+        timeoutMs: transferTimeoutMs,
+      });
 
       if (hostConfig.platform === "linux") {
         const script = createLinuxBuildScript({ workspaceDir, plan, hostConfig });
-        const result = await runHostScript(hostConfig, { posix: script }, { timeoutMs });
+        const result = await runHostScript(
+          hostConfig,
+          { posix: script },
+          { timeoutMs: buildTimeoutMs, logFile: buildLogPath },
+        );
         toolchains = parseBuildResult(result.stdout);
         for (const name of ["Ferryx_amd64.AppImage", "Ferryx_amd64.deb", "ferryx-cli-linux-amd64", "ferryx-cli-linux-amd64.tar.gz", "ferryx-rd-client-linux-amd64"]) {
-          await runProcess(scpCommand, [...sshArgs, `${hostConfig.ssh}:${workspaceDir}/out/${name}`, artifactsOutDir], { timeoutMs });
+          await runProcess(scpCommand, [...sshArgs, `${hostConfig.ssh}:${workspaceDir}/out/${name}`, artifactsOutDir], {
+            timeoutMs: transferTimeoutMs,
+          });
         }
       } else {
         const signingKey = process.env.TAURI_SIGNING_PRIVATE_KEY;
@@ -2112,7 +2253,9 @@ export async function buildHost({
             writeFileSync(secretPath, JSON.stringify({ key: signingKey, password: signingPassword ?? "" }), {
               mode: 0o600,
             });
-            await runProcess(scpCommand, [...sshArgs, secretPath, `${bundleTarget}tauri-signing-secret.json`], { timeoutMs });
+            await runProcess(scpCommand, [...sshArgs, secretPath, `${bundleTarget}tauri-signing-secret.json`], {
+              timeoutMs: stagingTimeoutMs,
+            });
           }
           const script = createWindowsBuildScript({
             workspaceDir,
@@ -2120,12 +2263,18 @@ export async function buildHost({
             hostConfig,
             signingSecretFile: signingKey ? "tauri-signing-secret.json" : null,
           });
-          const result = await runHostScript(hostConfig, { powershell: script }, { timeoutMs });
+          const result = await runHostScript(
+            hostConfig,
+            { powershell: script },
+            { timeoutMs: buildTimeoutMs, stagingTimeoutMs, logFile: buildLogPath },
+          );
           toolchains = parseBuildResult(result.stdout);
           const names = ["Ferryx_x64.msix", "ferryx-rd-client-windows-amd64.zip"];
           if (plan.channels.nsisMigration) names.push("Ferryx_x64-setup.exe");
           for (const name of names) {
-            await runProcess(scpCommand, [...sshArgs, `${hostConfig.ssh}:${workspaceDir.replaceAll("\\", "/")}/out/${name}`, artifactsOutDir], { timeoutMs });
+            await runProcess(scpCommand, [...sshArgs, `${hostConfig.ssh}:${workspaceDir.replaceAll("\\", "/")}/out/${name}`, artifactsOutDir], {
+              timeoutMs: transferTimeoutMs,
+            });
           }
         } finally {
           rmSync(secretDir, { recursive: true, force: true });

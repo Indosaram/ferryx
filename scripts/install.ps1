@@ -18,11 +18,11 @@
 #   FERRYX_ORIGIN      : custom relay/download origin (default: https://relay.ferryx.dev,
 #                        must be https or http on loopback)
 #   FERRYX_VERSION     : specific tag version or 'latest'
-#                        (default: latest, must match ^[A-Za-z0-9._-]+$)
+#                        (default: latest, digits separated by dots)
 #   FERRYX_INSTALL_KEY : install key (same as -Key)
 #
-# Every downloaded binary is checked against the SHA256SUMS of the same GitHub release
-# (FERRYX_VERSION, or the latest release); a source whose bytes do not match is skipped, and
+# Every downloaded binary is checked against SHA256SUMS from the same download origin;
+# a source whose bytes do not match is skipped, and
 # the install fails when no source matches.
 #
 # Exit codes: 0 installed, 1 install failure, 2 usage error or unsupported architecture
@@ -244,9 +244,9 @@ if (-not (Test-FerryxOrigin -Origin $FerryxOrigin)) {
     exit 1
 }
 
-# Validate FERRYX_VERSION: must match ^[A-Za-z0-9._-]+$.
-if ($FerryxVersion -notmatch '^[A-Za-z0-9._-]+$') {
-    Write-FerryxError ('Invalid FERRYX_VERSION ''{0}''. Must match ^[A-Za-z0-9._-]+$.' -f $FerryxVersion)
+# Validate the same numeric dotted version grammar as the relay.
+if ($FerryxVersion -ne 'latest' -and $FerryxVersion -notmatch '^[0-9]+(\.[0-9]+)*$') {
+    Write-FerryxError ('Invalid FERRYX_VERSION ''{0}''. Use digits separated by dots.' -f $FerryxVersion)
     exit 1
 }
 
@@ -274,12 +274,18 @@ $platformArch = "amd64"
 $artifactName = "ferryx-cli-windows-amd64.exe"
 
 # 3. Resolve the download URLs.
-$primaryUrl = $FerryxOrigin + "/download/" + $artifactName
-$secondaryUrl = $FerryxOrigin + "/download/ferryx-cli"
+$versionQuery = ""
+if ($FerryxVersion -ne "latest") { $versionQuery = "?version=" + $FerryxVersion }
+$primaryUrl = $FerryxOrigin + "/download/" + $artifactName + $versionQuery
+$secondaryUrl = $FerryxOrigin + "/download/ferryx-cli" + $versionQuery
 if ($FerryxVersion -eq "latest") {
     $releaseBaseUrl = "https://github.com/Indosaram/ferryx/releases/latest/download"
+    # GitHub's "latest" release is whatever was marked latest last; a non-product release (a
+    # dev build, an SDK) can take it over and then carries no CLI or SHA256SUMS. The checksum step
+    # below switches to the newest stable v* release only when the latest one has none, so a
+    # healthy install makes no extra request.
 } else {
-    $releaseBaseUrl = "https://github.com/Indosaram/ferryx/releases/download/" + $FerryxVersion
+    $releaseBaseUrl = "https://github.com/Indosaram/ferryx/releases/download/v" + $FerryxVersion
 }
 $githubUrl = $releaseBaseUrl + "/" + $artifactName
 
@@ -296,19 +302,34 @@ try {
         exit 1
     }
 
+    function Get-FerryxChecksums {
+        param([string]$BaseUrl, [string]$Query)
+        foreach ($name in @("SHA256SUMS", "SHA256SUMS.txt")) {
+            try {
+                Invoke-FerryxDownload -Url ($BaseUrl + "/" + $name + $Query) -Destination $tempSums
+                if ((Get-Item -LiteralPath $tempSums).Length -gt 0) { return $true }
+            } catch {
+                Remove-Item -LiteralPath $tempSums -Force -ErrorAction SilentlyContinue
+            }
+        }
+        return $false
+    }
     # 4a. Fetch the release checksums. Releases publish SHA256SUMS; older ones SHA256SUMS.txt.
     Write-Host ("--> Downloading SHA256SUMS from " + $releaseBaseUrl + " ...")
-    $sumsFound = $false
-    foreach ($sumsName in @("SHA256SUMS", "SHA256SUMS.txt")) {
+    $sumsFound = Get-FerryxChecksums -BaseUrl ($FerryxOrigin + "/download") -Query $versionQuery
+    if (-not $sumsFound) { $sumsFound = Get-FerryxChecksums -BaseUrl $releaseBaseUrl -Query "" }
+    if ((-not $sumsFound) -and $FerryxVersion -eq "latest") {
         try {
-            Invoke-FerryxDownload -Url ($releaseBaseUrl + "/" + $sumsName) -Destination $tempSums
+            $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/Indosaram/ferryx/releases?per_page=30" -UseBasicParsing -ErrorAction Stop
+            $stable = $releases | Where-Object { -not $_.draft -and -not $_.prerelease -and $_.tag_name -match '^v[0-9][0-9.]*$' } | Select-Object -First 1
+            if ($stable) {
+                Write-Host ("--> GitHub's latest release has no SHA256SUMS; using the newest stable release " + $stable.tag_name)
+                $releaseBaseUrl = "https://github.com/Indosaram/ferryx/releases/download/" + $stable.tag_name
+                $githubUrl = $releaseBaseUrl + "/" + $artifactName
+                $sumsFound = Get-FerryxChecksums -BaseUrl $releaseBaseUrl -Query ""
+            }
         } catch {
-            Remove-Item -LiteralPath $tempSums -Force -ErrorAction SilentlyContinue
-            continue
-        }
-        if ((Test-Path -LiteralPath $tempSums -PathType Leaf) -and ((Get-Item -LiteralPath $tempSums).Length -gt 0)) {
-            $sumsFound = $true
-            break
+            # Keep the latest URL; the checks below fail closed with a clear message.
         }
     }
     if (-not $sumsFound) {
@@ -334,6 +355,19 @@ try {
     $checksumMismatch = $false
     foreach ($url in @($primaryUrl, $secondaryUrl, $githubUrl)) {
         Write-Host ("    Trying " + $url + " ...")
+        $base = $FerryxOrigin + "/download"
+        $query = $versionQuery
+        if ($url -eq $githubUrl) { $base = $releaseBaseUrl; $query = "" }
+        if (-not (Get-FerryxChecksums -BaseUrl $base -Query $query)) { continue }
+        $expectedSha256 = $null
+        foreach ($line in (Get-Content -LiteralPath $tempSums)) {
+            $fields = $line.Trim() -split '\s+'
+            if ($fields.Count -ge 2 -and ($fields[1] -eq $artifactName -or $fields[1] -eq ("*" + $artifactName))) {
+                $expectedSha256 = $fields[0].ToLowerInvariant()
+                break
+            }
+        }
+        if ($null -eq $expectedSha256 -or $expectedSha256 -notmatch '^[0-9a-f]{64}$') { continue }
         try {
             Invoke-FerryxDownload -Url $url -Destination $tempExe
         } catch {
@@ -368,7 +402,7 @@ try {
             Write-FerryxError ("no downloaded ferryx-cli matched the SHA256SUMS of the release (" + $artifactName + ").")
             exit 1
         }
-        Write-FerryxError "Failed to download ferryx-cli from available endpoints."
+        Write-FerryxError ("Failed to download ferryx-cli ({0}) from {1}, {2} or {3}. Set FERRYX_ORIGIN or FERRYX_VERSION and retry." -f $artifactName, $primaryUrl, $secondaryUrl, $githubUrl)
         exit 1
     }
 

@@ -127,7 +127,7 @@ pub enum KeeperClientError {
     Protocol(String),
     /// The keeper refused the request. `code` is the keeper's wire string verbatim, so a code this
     /// daemon does not know still reaches the log as the keeper wrote it.
-    Refused { code: String, message: String },
+    Refused { code: String, message: String, offset: Option<u64> },
 }
 
 impl std::fmt::Display for KeeperClientError {
@@ -135,7 +135,7 @@ impl std::fmt::Display for KeeperClientError {
         match self {
             Self::Io(error) => write!(f, "keeper client io error: {error}"),
             Self::Protocol(detail) => write!(f, "keeper protocol error: {detail}"),
-            Self::Refused { code, message } => write!(f, "keeper refused: {code}: {message}"),
+            Self::Refused { code, message, .. } => write!(f, "keeper refused: {code}: {message}"),
         }
     }
 }
@@ -170,6 +170,15 @@ impl KeeperClientError {
 
     pub fn is_stale_checkpoint(&self) -> bool {
         self.wire_code() == Some("STALE_CHECKPOINT")
+    }
+
+    /// Only a wire offset at or ahead of the attempted checkpoint proves it is committed.
+    pub fn already_committed_offset(&self, attempted: u64) -> Option<u64> {
+        match self {
+            Self::Refused { code, offset: Some(offset), .. }
+                if code == "STALE_CHECKPOINT" && *offset >= attempted => Some(*offset),
+            _ => None,
+        }
     }
 }
 
@@ -342,6 +351,7 @@ fn refusal(payload: &Value) -> KeeperClientError {
     KeeperClientError::Refused {
         code: str_of(payload, "code"),
         message: str_of(payload, "message"),
+        offset: payload.get("offset").and_then(Value::as_u64),
     }
 }
 
@@ -1245,7 +1255,7 @@ mod tests {
         let decoded = KeeperFrame::decode(&frame(KeeperKind::Error, payload.clone()).encode());
         assert_eq!(decoded.expect("decode").kind, KeeperKind::Error);
         match refusal(&payload) {
-            KeeperClientError::Refused { code, message } => {
+            KeeperClientError::Refused { code, message, .. } => {
                 assert_eq!(code, "EPOCH_MISMATCH");
                 assert_eq!(message, "epoch 2 is older than 5");
             }
@@ -1660,6 +1670,7 @@ mod tests {
         let epoch = KeeperClientError::Refused {
             code: "EPOCH_MISMATCH".to_string(),
             message: "epoch 2 is older than 5".to_string(),
+            offset: None,
         };
         assert!(epoch.is_epoch_mismatch());
         assert!(!epoch.is_stale_checkpoint());
@@ -1668,11 +1679,22 @@ mod tests {
         let stale = KeeperClientError::Refused {
             code: "STALE_CHECKPOINT".to_string(),
             message: "cp-1 at 4096 is not the committed one".to_string(),
+            offset: None,
         };
         assert!(stale.is_stale_checkpoint());
         assert!(!stale.is_epoch_mismatch());
 
         assert_eq!(protocol_error("bad frame").wire_code(), None);
+    }
+
+    #[test]
+    fn stale_refusal_proves_commit_only_with_an_authoritative_offset() {
+        let error = |code, offset| refusal(&json!({"code": code, "offset": offset}));
+        assert_eq!(error("STALE_CHECKPOINT", 100).already_committed_offset(100), Some(100));
+        assert_eq!(error("STALE_CHECKPOINT", 120).already_committed_offset(100), Some(120));
+        assert_eq!(error("STALE_CHECKPOINT", 99).already_committed_offset(100), None);
+        assert_eq!(error("BUSY", 120).already_committed_offset(100), None);
+        assert_eq!(refusal(&json!({"code": "STALE_CHECKPOINT"})).already_committed_offset(100), None);
     }
 
     fn client_with(capabilities: &[&str]) -> KeeperClient {

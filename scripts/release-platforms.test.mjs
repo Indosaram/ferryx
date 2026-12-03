@@ -16,6 +16,10 @@ import {
   createLinuxBuildScript,
   createWindowsBuildScript,
   buildHost,
+  resolveBuildTimeouts,
+  DEFAULT_BUILD_TIMEOUT_MS,
+  DEFAULT_TRANSFER_TIMEOUT_MS,
+  DEFAULT_STAGING_TIMEOUT_MS,
   signUpdaterArtifact,
   submitForNotarization,
   recreateDmgFromApp,
@@ -795,6 +799,70 @@ test("createLinuxBuildScript: refuses a ferryx-cli-linux-amd64 that links deskto
   }
 });
 
+test("createLinuxBuildScript: the CLI GLIBC gate accepts a 2.28 payload and fails closed otherwise", () => {
+  const linux = createLinuxBuildScript({
+    workspaceDir: "/tmp/release",
+    plan: { commitSha: "5d5499806a1b207849778f488b4e3e7b821a751b", tag: "v2026.09.08.1", sourceDateEpoch: 1 },
+    hostConfig: {},
+  });
+  const start = linux.indexOf("# BEGIN CLI GLIBC GATE");
+  const end = linux.indexOf("# END CLI GLIBC GATE");
+  assert.ok(start > 0 && end > start, "the linux build script must carry the CLI GLIBC gate");
+  const gate = linux.slice(start, end);
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-test-cli-glibc-"));
+  try {
+    const outDir = join(tmp, "out");
+    const bundleDir = join(tmp, "bundle");
+    mkdirSync(outDir);
+    mkdirSync(join(bundleDir, "ffmpeg"), { recursive: true });
+    writeFileSync(join(outDir, "ferryx-cli-linux-amd64"), "ELF_MOCK_CLI");
+    writeFileSync(join(bundleDir, "ffmpeg", "libavcodec.so.63"), "ELF_MOCK_AVCODEC");
+
+    const undLine = (version, symbol) => `0000000000000000      DF *UND*  0000000000000000 (${version}) ${symbol}`;
+    // The mock answers per inspected ELF: the CLI gets `lines`, any bundled library `perLibrary`.
+    const runGate = ({ lines, objdumpStatus = 0, perLibrary = null, env = {} }) => {
+      const print = (table) => `printf '%s\\n' ${table.map((line) => `'${line}'`).join(" ")}`;
+      const body = perLibrary
+        ? `case "$2" in\n  *libavcodec*) ${print(perLibrary)} ;;\n  *) ${print(lines)} ;;\nesac`
+        : print(lines);
+      writeFileSync(join(tmp, "objdump"), `#!/usr/bin/env bash\n${body}\nexit ${objdumpStatus}\n`);
+      chmodSync(join(tmp, "objdump"), 0o755);
+      return spawnSync("bash", ["-c", `set -euo pipefail\nout_dir=${outDir}\ncli_bundle_dir=${bundleDir}\n${gate}`], {
+        env: { ...process.env, PATH: `${tmp}:${process.env.PATH}`, ...env },
+        encoding: "utf8",
+      });
+    };
+
+    const floor = runGate({ lines: [undLine("GLIBC_2.17", "memcpy"), undLine("GLIBC_2.28", "statx")] });
+    assert.equal(floor.status, 0, floor.stderr);
+    assert.equal(readFileSync(join(bundleDir, "build-receipt.txt"), "utf8"), "GLIBC_FLOOR=2.28\n");
+
+    const tooNew = runGate({ lines: [undLine("GLIBC_2.17", "memcpy"), undLine("GLIBC_2.34", "pthread_kill")] });
+    assert.equal(tooNew.status, 1, "a binary needing GLIBC_2.34 must fail the gate");
+    assert.match(tooNew.stderr, /GLIBC_2\.34/);
+
+    const privateSymbols = runGate({ lines: [undLine("GLIBC_2.17", "memcpy"), undLine("GLIBC_PRIVATE", "__libc_dlopen_mode")] });
+    assert.equal(privateSymbols.status, 1, "GLIBC_PRIVATE must fail the gate");
+    assert.match(privateSymbols.stderr, /private glibc/);
+
+    const unreadable = runGate({ lines: [undLine("GLIBC_2.17", "memcpy")], objdumpStatus: 1 });
+    assert.equal(unreadable.status, 1, "a failed objdump must fail closed, not pass by default");
+
+    // The gate covers every shared library in the bundle, not just the CLI executable.
+    const bundledLibrary = runGate({ lines: [undLine("GLIBC_2.17", "memcpy")], perLibrary: [undLine("GLIBC_2.39", "__isoc23_strtol")] });
+    assert.equal(bundledLibrary.status, 1, "a bundled library newer than the floor must fail the gate");
+    assert.match(bundledLibrary.stderr, /libavcodec\.so\.63/);
+    assert.match(bundledLibrary.stderr, /GLIBC_2\.39/);
+
+    // The floor is configurable so the same gate can hold a stricter line.
+    const tightened = runGate({ lines: [undLine("GLIBC_2.28", "statx")], env: { FERRYX_CLI_GLIBC_FLOOR: "2.17" } });
+    assert.equal(tightened.status, 1, "FERRYX_CLI_GLIBC_FLOOR must replace the default 2.28 floor");
+    assert.match(tightened.stderr, /GLIBC_2\.17/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("createLinuxBuildScript: executes end-to-end against isolated git bundles and produces raw AppImage", () => {
   const tmp = mkdtempSync(join(tmpdir(), "ferryx-test-linux-script-"));
   try {
@@ -825,10 +893,17 @@ test("createLinuxBuildScript: executes end-to-end against isolated git bundles a
       join(repoA, "scripts", "sync-version.mjs"),
       "console.log('stamped');\n",
     );
-    // Every release builds FFmpeg first; the stub records its arguments and writes a receipt.
+    // Every release builds FFmpeg first; the stub records the env it was given and writes a
+    // receipt. Two prefixes get built: the native one for the desktop bundles and the zig one
+    // for the glibc-2.28 CLI, so the declared compiler is part of the recorded receipt.
     writeFileSync(
       join(repoA, "scripts", "build-ffmpeg-lgpl.sh"),
-      'mkdir -p "$1" && printf "OPENH264=%s\\n" "$FERRYX_FFMPEG_OPENH264" > "$1/build-receipt.txt"\n',
+      'mkdir -p "$1" && printf "OPENH264=%s\\nFFMPEG_CC=%s\\n" "$FERRYX_FFMPEG_OPENH264" "${FERRYX_FFMPEG_CC:-}" > "$1/build-receipt.txt"\n',
+    );
+    // The CLI links and ships libpipewire, libva, libva-drm and libdrm built against the same glibc floor.
+    writeFileSync(
+      join(repoA, "scripts", "build-cli-runtime-glibc-floor.sh"),
+      'mkdir -p "$1/lib" && for l in libpipewire-0.3.so.0 libva.so.2 libva-drm.so.2 libdrm.so.2; do printf "ELF_MOCK_%s" "$l" > "$1/lib/$l"; done && printf "GLIBC_FLOOR=%s\\n" "$FERRYX_CLI_RUNTIME_GLIBC" > "$1/build-receipt.txt"\n',
     );
     mkdirSync(join(repoA, "ui"));
     writeFileSync(join(repoA, "ui", "package.json"), "{}");
@@ -851,8 +926,24 @@ test("createLinuxBuildScript: executes end-to-end against isolated git bundles a
     const binDir = join(tmp, "bin");
     mkdirSync(binDir);
 
-    // Mock bun
+    // Mock bun. stage-ffmpeg.mjs is stubbed by staging the payload the CLI bundle copies: the
+    // runtime .so is what the CLII GLIBC gate must accept, legal/ is what the tarball ships.
     const bunScript = `#!/usr/bin/env bash
+case "$*" in
+  *stage-ffmpeg.mjs*)
+    source_dir="$(cd "$(dirname "$1")/.." && pwd)"
+    triple=""
+    for arg in "$@"; do
+      case "\${prev:-}" in --target) triple="$arg" ;; esac
+      prev="$arg"
+    done
+    payload="$source_dir/src-tauri/resources/ffmpeg/payload/$triple"
+    mkdir -p "$payload/runtime" "$payload/legal"
+    printf 'ELF_MOCK_AVCODEC' > "$payload/runtime/libavcodec.so.63"
+    printf 'MOCK_FFMPEG_LEGAL' > "$payload/legal/build-receipt.txt"
+    exit 0
+    ;;
+esac
 if [ "$1" = "--version" ]; then
   echo "1.4.0"
 elif [ "$1" = "install" ]; then
@@ -885,19 +976,31 @@ fi
     );
     chmodSync(join(binDir, "dpkg-deb"), 0o755);
 
-    // Mock objdump: the mock CLI links only the C runtime, like a real headless build.
+    // Mock objdump: the mock CLI links only the C runtime plus PipeWire, like a real headless
+    // build. -p answers NEEDED; -T answers the dynamic symbol table the GLIBC gate reads.
     writeFileSync(
       join(binDir, "objdump"),
-      "#!/usr/bin/env bash\nprintf '  NEEDED               %s\\n' libgcc_s.so.1 libm.so.6 libc.so.6 ld-linux-x86-64.so.2\n",
+      `#!/usr/bin/env bash
+case "$1" in
+  -p) printf '  NEEDED               %s\\n' libgcc_s.so.1 libm.so.6 libc.so.6 ld-linux-x86-64.so.2 libpipewire-0.3.so.0 ;;
+  -T) printf '0000000000000000      DF *UND*  0000000000000000 (GLIBC_2.17) memcpy\\n' ;;
+  *) exit 1 ;;
+esac
+`,
     );
     chmodSync(join(binDir, "objdump"), 0o755);
 
-    // Mock cargo
+    // Mock cargo, including the zigbuild subcommand that emits the glibc-2.28 CLI.
     const cargoScript = `#!/usr/bin/env bash
 if [ "$1" = "--version" ]; then
   echo "cargo 1.92.0 (mock)"
-elif [ "$1" = "build" ]; then
+elif [ "$1" = "zigbuild" ] || [ "$1" = "build" ]; then
   printf "%s\n" "$*" >> "$CARGO_TARGET_DIR/cargo-build-args.log"
+  if [ "$1" = "zigbuild" ]; then
+    mkdir -p "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release"
+    printf 'ELF_MOCK_CLI_BYTES' > "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ferryx-cli"
+    exit 0
+  fi
   mkdir -p "$CARGO_TARGET_DIR/release"
   case "$*" in
     *'--bin ferryx-cli') printf 'ELF_MOCK_CLI_BYTES' > "$CARGO_TARGET_DIR/release/ferryx-cli" ;;
@@ -941,12 +1044,29 @@ fi
     assert.equal(readFileSync(cliFile, "utf8"), "ELF_MOCK_CLI_BYTES");
     assert.equal(readFileSync(join(workspaceDir, "out", "ferryx-rd-client-linux-amd64"), "utf8"), "ELF_MOCK_RD_BYTES");
     assert.equal(existsSync(tarGzFile), false, "AppImage.tar.gz must NOT be created");
-    // The Linux CLI builds with remote-desktop hosting by default, without the desktop GUI stack (GTK/WebKit).
+    // The Linux CLI builds with remote-desktop hosting by default, without the desktop GUI stack (GTK/WebKit),
+    // and it is cross-compiled against glibc 2.28 instead of the release host's libc.
     const cargoBuildArgs = readFileSync(join(workspaceDir, "cargo-target", "cargo-build-args.log"), "utf8");
     assert.match(cargoBuildArgs, /--release --no-default-features --features remote-desktop --bin ferryx-cli/);
-    // The FFmpeg prefix is built without OpenH264 and cached under the workspace.
-    const receipt = readFileSync(join(workspaceDir, "ffmpeg-cache", "lgpl-0123456789abcdef-noopenh264-" + execFileSync("uname", ["-m"], { encoding: "utf8" }).trim(), "build-receipt.txt"), "utf8");
-    assert.equal(receipt, "OPENH264=0\n");
+    assert.match(cargoBuildArgs, /^zigbuild --target x86_64-unknown-linux-gnu\.2\.28 /m);
+    // Two FFmpeg prefixes: the native one for the desktop bundles and a zig/glibc-2.28 one for the CLI.
+    const uname = execFileSync("uname", ["-m"], { encoding: "utf8" }).trim();
+    const nativeReceipt = readFileSync(join(workspaceDir, "ffmpeg-cache", `lgpl-0123456789abcdef-noopenh264-${uname}`, "build-receipt.txt"), "utf8");
+    assert.equal(nativeReceipt, "OPENH264=0\nFFMPEG_CC=\n");
+    const cliReceipt = readFileSync(join(workspaceDir, "ffmpeg-cache", "lgpl-0123456789abcdef-noopenh264-zig-0.17.0-glibc2.28-x86_64", "build-receipt.txt"), "utf8");
+    assert.equal(cliReceipt, "OPENH264=0\nFFMPEG_CC=zig cc -target x86_64-linux-gnu.2.28\n");
+    // The published CLI bundle carries the binary, FFmpeg, the glibc-floor runtime libraries and the floor receipt.
+    const cliBundle = join(workspaceDir, "out", "ferryx-cli-linux-amd64.tar.gz");
+    assert.ok(existsSync(cliBundle), "the CLI bundle tarball must be published");
+    const bundleEntries = execFileSync("tar", ["-tzf", cliBundle], { encoding: "utf8" });
+    for (const entry of ["ferryx-cli", "ffmpeg/libavcodec.so.63", "ffmpeg/libpipewire-0.3.so.0", "ffmpeg/libva.so.2", "ffmpeg/libva-drm.so.2", "ffmpeg/libdrm.so.2", "ffmpeg-legal/build-receipt.txt", "build-receipt.txt"]) {
+      assert.match(bundleEntries, new RegExp(`^${entry.replace(/\./g, "\\.")}$`, "m"), `the CLI bundle must contain ${entry}`);
+    }
+    assert.equal(
+      execFileSync("tar", ["-xzOf", cliBundle, "build-receipt.txt"], { encoding: "utf8" }),
+      "GLIBC_FLOOR=2.28\n",
+    );
+    assert.equal(execFileSync("tar", ["-xzOf", cliBundle, "ffmpeg/libva.so.2"], { encoding: "utf8" }), "ELF_MOCK_libva.so.2");
     assert.match(runRes, /---BUILD_RESULT---/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
@@ -1700,7 +1820,8 @@ test("remote builders: every release builds, stages and checks the LGPL FFmpeg p
 
   const windows = createWindowsBuildScript(args);
   assert.match(windows, /\$ffmpegScript = Join-Path \$sourceDir 'scripts\/build-ffmpeg-lgpl\.sh'/);
-  assert.match(windows, /& \$msysBash -lc \$ffmpegCmd ferryx-ffmpeg \$ffmpegScript \$ffmpegPrefix/);
+  assert.match(windows, /& \$msysBash -l \$ffmpegRunner \$ffmpegScript \$ffmpegPrefix/);
+  assert.doesNotMatch(windows, /msysBash -lc/, "a quoted bash -lc string loses its inner quotes in PowerShell 5.1");
   assert.match(windows, /vcvars64\.bat/);
   assert.match(windows, /stage-ffmpeg\.mjs'\) --target x86_64-pc-windows-msvc --prefix \$ffmpegPrefix --prune;/);
   assert.doesNotMatch(windows, /BtbN|openh264/i, "Windows FFmpeg comes from the pinned source build only");
@@ -2099,6 +2220,149 @@ test("packageMacosCliBundle: signs bundled FFmpeg dylibs and ferryx-cli before a
       /has no dylibs/,
     );
   } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("resolveBuildTimeouts: defaults build timeout to 3 hours, honours host buildTimeoutMinutes and env override, and keeps transfer/staging short", () => {
+  assert.equal(DEFAULT_BUILD_TIMEOUT_MS, 3 * 60 * 60 * 1000);
+  assert.equal(DEFAULT_TRANSFER_TIMEOUT_MS, 5 * 60 * 1000);
+  assert.equal(DEFAULT_STAGING_TIMEOUT_MS, 60 * 1000);
+
+  assert.deepEqual(
+    resolveBuildTimeouts({ hostConfig: { platform: "win32" }, env: {} }),
+    {
+      buildTimeoutMs: 10800000,
+      transferTimeoutMs: 300000,
+      stagingTimeoutMs: 60000,
+    }
+  );
+
+  assert.deepEqual(
+    resolveBuildTimeouts({ hostConfig: { platform: "win32", buildTimeoutMinutes: 240 }, env: {} }),
+    {
+      buildTimeoutMs: 14400000,
+      transferTimeoutMs: 300000,
+      stagingTimeoutMs: 60000,
+    }
+  );
+
+  assert.deepEqual(
+    resolveBuildTimeouts({
+      hostConfig: { platform: "win32", buildTimeoutMinutes: 240 },
+      env: { FERRYX_BUILD_TIMEOUT_MS: "5400000" },
+    }),
+    {
+      buildTimeoutMs: 5400000,
+      transferTimeoutMs: 300000,
+      stagingTimeoutMs: 60000,
+    }
+  );
+
+  assert.deepEqual(
+    resolveBuildTimeouts({
+      hostConfig: { platform: "win32", buildTimeoutMinutes: 240 },
+      timeoutMs: 15000,
+      env: { FERRYX_BUILD_TIMEOUT_MS: "5400000" },
+    }),
+    {
+      buildTimeoutMs: 15000,
+      transferTimeoutMs: 15000,
+      stagingTimeoutMs: 15000,
+    }
+  );
+});
+
+test("buildHost: writes $RUN/logs/maho-win-build.log and keeps remote stderr tail when maho-win build fails", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-buildhost-win-log-"));
+  const savedSsh = process.env.FERRYX_SSH_COMMAND;
+  const savedScp = process.env.FERRYX_SCP_COMMAND;
+  try {
+    const runDir = join(tmp, "run");
+    mkdirSync(join(runDir, "bundles"), { recursive: true });
+    writeFileSync(join(runDir, "bundles", "source.bundle"), "FIXTURE_SOURCE");
+    writeFileSync(join(runDir, "bundles", "ghostty.bundle"), "FIXTURE_GHOSTTY");
+    writeFileSync(
+      join(runDir, "plan.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        runId: "rel-run-win-log-1",
+        repo: "Indosaram/ferryx",
+        commitSha: "5d5499806a1b207849778f488b4e3e7b821a751b",
+        tag: "v2026.09.08.1",
+        appVersion: "2026.908.1",
+        msixVersion: "2026.908.1.0",
+        channels: { store: true, nsisMigration: false },
+        requiredTargets: ["darwin-aarch64", "linux-x86_64"],
+        toolchains: { node: ">=22.0.0", bun: ">=1.4.0", zig: "0.17.0" },
+        sourceDateEpoch: 1788868800,
+        createdAt: "2026-09-08T12:00:00.000Z",
+      })
+    );
+
+    const countFile = join(tmp, "ssh-count.txt");
+    const fakeScp = join(tmp, "scp");
+    const fakeSsh = join(tmp, "ssh");
+    writeFileSync(fakeScp, "#!/usr/bin/env node\nprocess.exit(0);\n", "utf8");
+    chmodSync(fakeScp, 0o755);
+    writeFileSync(
+      fakeSsh,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const countFile = ${JSON.stringify(countFile)};
+const count = fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, "utf8")) + 1 : 1;
+fs.writeFileSync(countFile, String(count));
+// Call 1: workspace existence check; Call 2: mkdir workspace; Call 3: build script
+if (count < 3) process.exit(0);
+process.stdout.write("WIN_BUILD_STDOUT_MARKER\\n");
+process.stderr.write("error[E0308]: mismatched types in windows build\\n");
+process.exit(1);
+`,
+      "utf8"
+    );
+    chmodSync(fakeSsh, 0o755);
+
+    process.env.FERRYX_SSH_COMMAND = fakeSsh;
+    process.env.FERRYX_SCP_COMMAND = fakeScp;
+
+    const config = {
+      schemaVersion: 1,
+      repository: tmp,
+      ghosttyRepository: tmp,
+      repo: "Indosaram/ferryx",
+      hosts: {
+        "maho-win": {
+          platform: "win32",
+          ssh: "maho-win",
+          root: "C:/Users/sook/ferryx-releases",
+          minFreeBytes: 1024,
+          buildTimeoutMinutes: 180,
+        },
+      },
+    };
+
+    let caught = null;
+    try {
+      await buildHost({ hostName: "maho-win", config, runDir });
+    } catch (err) {
+      caught = err;
+    }
+
+    assert.ok(caught, "Expected maho-win build failure to reject");
+    assert.equal(caught.name, "ProcessExecutionError");
+    assert.doesNotMatch(caught.message, /Failed to stage the host script/);
+    assert.match(caught.message, /error\[E0308\]: mismatched types in windows build/);
+    const expectedLog = join(runDir, "logs", "maho-win-build.log");
+    assert.ok(caught.message.includes(expectedLog));
+    assert.ok(existsSync(expectedLog), "build log file must exist under $RUN/logs/");
+    const logText = readFileSync(expectedLog, "utf8");
+    assert.match(logText, /WIN_BUILD_STDOUT_MARKER/);
+    assert.match(logText, /error\[E0308\]: mismatched types in windows build/);
+  } finally {
+    if (savedSsh === undefined) delete process.env.FERRYX_SSH_COMMAND;
+    else process.env.FERRYX_SSH_COMMAND = savedSsh;
+    if (savedScp === undefined) delete process.env.FERRYX_SCP_COMMAND;
+    else process.env.FERRYX_SCP_COMMAND = savedScp;
     rmSync(tmp, { recursive: true, force: true });
   }
 });

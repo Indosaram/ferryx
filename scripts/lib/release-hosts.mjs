@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, normalize } from "node:path";
+import { dirname, join, normalize } from "node:path";
 
 export const ALLOWED_ROOT_KEYS = Object.freeze([
   "schemaVersion",
@@ -20,6 +20,7 @@ export const ALLOWED_HOST_KEYS = Object.freeze([
   "expectedTools",
   "notaryProfile",
   "signingIdentity",
+  "buildTimeoutMinutes",
 ]);
 
 export const ALLOWED_TOOL_KEYS = Object.freeze([
@@ -120,11 +121,14 @@ export function validateHostConfig(value) {
     }
   }
 
-  // Check unknown hosts
-  for (const hostName of Object.keys(value.hosts)) {
-    if (!REQUIRED_HOSTS.includes(hostName)) {
-      throw new Error(`Unknown host in config: '${hostName}'`);
-    }
+  // Ignore non-release hosts (e.g. SaladCloud entries) with one stderr warning
+  const extraHosts = Object.keys(value.hosts).filter(
+    (hostName) => !REQUIRED_HOSTS.includes(hostName)
+  );
+  if (extraHosts.length > 0) {
+    process.stderr.write(
+      `Warning: ignoring non-release host(s) in config: ${extraHosts.join(", ")}\n`
+    );
   }
 
   const normalizedHosts = {};
@@ -253,6 +257,19 @@ export function validateHostConfig(value) {
       }
     }
 
+    // Optional buildTimeoutMinutes
+    if (host.buildTimeoutMinutes !== undefined) {
+      if (
+        typeof host.buildTimeoutMinutes !== "number" ||
+        !Number.isInteger(host.buildTimeoutMinutes) ||
+        host.buildTimeoutMinutes <= 0
+      ) {
+        throw new Error(
+          `buildTimeoutMinutes must be a positive integer for host '${hostName}', got ${host.buildTimeoutMinutes}`
+        );
+      }
+    }
+
     normalizedHosts[hostName] = Object.freeze({
       ssh: host.ssh,
       platform: host.platform,
@@ -262,6 +279,7 @@ export function validateHostConfig(value) {
       ...(host.expectedTools !== undefined ? { expectedTools: Object.freeze({ ...host.expectedTools }) } : {}),
       ...(host.notaryProfile !== undefined ? { notaryProfile: host.notaryProfile } : {}),
       ...(host.signingIdentity !== undefined ? { signingIdentity: host.signingIdentity } : {}),
+      ...(host.buildTimeoutMinutes !== undefined ? { buildTimeoutMinutes: host.buildTimeoutMinutes } : {}),
     });
   }
 
@@ -309,7 +327,7 @@ export function quotePowerShell(value) {
 }
 
 export class ProcessExecutionError extends Error {
-  constructor(message, { exitCode, stdout, stderr, command, signal } = {}) {
+  constructor(message, { exitCode, stdout, stderr, command, signal, logFile } = {}) {
     super(message);
     this.name = "ProcessExecutionError";
     this.exitCode = exitCode ?? null;
@@ -317,11 +335,12 @@ export class ProcessExecutionError extends Error {
     this.stdout = stdout ?? "";
     this.stderr = stderr ?? "";
     this.command = command;
+    if (logFile) this.logFile = logFile;
   }
 }
 
 export class ProcessTimeoutError extends Error {
-  constructor(message, { timeoutMs, stdout, stderr, command } = {}) {
+  constructor(message, { timeoutMs, stdout, stderr, command, logFile } = {}) {
     super(message);
     this.name = "ProcessTimeoutError";
     this.timedOut = true;
@@ -331,6 +350,7 @@ export class ProcessTimeoutError extends Error {
     this.stdout = stdout ?? "";
     this.stderr = stderr ?? "";
     this.command = command;
+    if (logFile) this.logFile = logFile;
   }
 }
 
@@ -349,6 +369,45 @@ export function redactProcessOutput(text, effectiveEnv = process.env) {
   return result;
 }
 
+export function formatStderrTail(stderr, maxLines = 40) {
+  const trimmed = String(stderr ?? "").trimEnd();
+  if (trimmed === "") return "";
+  const lines = trimmed.split(/\r?\n/);
+  const omitted = Math.max(0, lines.length - maxLines);
+  const tail = lines.slice(-maxLines).join("\n");
+  return omitted > 0
+    ? `\n--- stderr (last ${maxLines} of ${lines.length} lines) ---\n${tail}`
+    : `\n--- stderr ---\n${tail}`;
+}
+
+export function writeProcessLog(
+  logFile,
+  { command, exitCode, signal, timedOut = false, timeoutMs, stdout = "", stderr = "" }
+) {
+  if (!logFile) return;
+  mkdirSync(dirname(logFile), { recursive: true });
+  const statusLine = timedOut
+    ? `timedOut after ${timeoutMs}ms`
+    : exitCode !== null && exitCode !== undefined
+      ? `exitCode=${exitCode}`
+      : `signal=${signal ?? "unknown"}`;
+  writeFileSync(
+    logFile,
+    [
+      `=== command: ${command ?? ""} ===`,
+      `=== status: ${statusLine} ===`,
+      "",
+      "--- stdout ---",
+      stdout,
+      "",
+      "--- stderr ---",
+      stderr,
+      "",
+    ].join("\n"),
+    "utf8"
+  );
+}
+
 /**
  * Executes a subprocess with argv isolation, stdout/stderr buffering, and process group lifecycle control.
  */
@@ -359,6 +418,7 @@ export function runProcess(command, args = [], options = {}) {
       env,
       input,
       timeoutMs = 60000,
+      logFile,
       spawnProcess = spawn,
     } = options;
     const effectiveEnv = { ...(env ?? process.env) };
@@ -446,10 +506,29 @@ export function runProcess(command, args = [], options = {}) {
       const stdout = redact(Buffer.concat(stdoutChunks).toString("utf8"));
       const stderr = redact(Buffer.concat(stderrChunks).toString("utf8"));
 
+      if (logFile) {
+        try {
+          writeProcessLog(logFile, {
+            command: displayCommand,
+            exitCode: code,
+            signal,
+            timedOut: didTimeout,
+            timeoutMs,
+            stdout,
+            stderr,
+          });
+        } catch {
+          // Keep the underlying process outcome if writing the log fails
+        }
+      }
+
+      const logSuffix = logFile ? `\nFull build log: ${logFile}` : "";
+      const stderrSuffix = formatStderrTail(redact(stderr));
+
       if (inputError) {
         const failure = new ProcessExecutionError(
-          `Command input failed: ${redact(inputError.message)}`,
-          { exitCode: code, signal, stdout, stderr, command: displayCommand },
+          `Command input failed: ${redact(inputError.message)}${logSuffix}${stderrSuffix}`,
+          { exitCode: code, signal, stdout, stderr, command: displayCommand, logFile },
         );
         failure.code = inputError.code;
         return rejectPromise(failure);
@@ -458,8 +537,8 @@ export function runProcess(command, args = [], options = {}) {
       if (didTimeout) {
         return rejectPromise(
           new ProcessTimeoutError(
-            `Command timed out after ${timeoutMs}ms: ${displayCommand}`,
-            { timeoutMs, stdout, stderr, command: displayCommand }
+            `Command timed out after ${timeoutMs}ms: ${displayCommand}${logSuffix}${stderrSuffix}`,
+            { timeoutMs, stdout, stderr, command: displayCommand, logFile }
           )
         );
       }
@@ -469,12 +548,13 @@ export function runProcess(command, args = [], options = {}) {
           ? `Command failed with exit code ${code}: ${displayCommand}`
           : `Command terminated by signal ${signal}: ${displayCommand}`;
         return rejectPromise(
-          new ProcessExecutionError(exitMsg, {
+          new ProcessExecutionError(`${exitMsg}${logSuffix}${stderrSuffix}`, {
             exitCode: code,
             signal,
             stdout,
             stderr,
             command: displayCommand,
+            logFile,
           })
         );
       }
@@ -523,7 +603,7 @@ export function runHostScript(host, scripts = {}, options = {}) {
   }
 
   const { posix, powershell } = scripts;
-  const { timeoutMs, input } = options;
+  const { timeoutMs, stagingTimeoutMs, input, logFile } = options;
   const sshCommand = options.sshCommand || process.env.FERRYX_SSH_COMMAND || "ssh";
   const scpCommand = options.scpCommand || process.env.FERRYX_SCP_COMMAND || "scp";
 
@@ -531,7 +611,7 @@ export function runHostScript(host, scripts = {}, options = {}) {
     if (typeof posix !== "string" || posix.trim() === "") {
       throw new Error("POSIX script required for darwin host");
     }
-    return runProcess("bash", ["-s"], { input: posix, timeoutMs });
+    return runProcess("bash", ["-s"], { input: posix, timeoutMs, logFile });
   }
 
   if (host.platform === "linux") {
@@ -552,7 +632,7 @@ export function runHostScript(host, scripts = {}, options = {}) {
       "-s",
     ];
 
-    return runProcess(sshCommand, args, { input: posix, timeoutMs });
+    return runProcess(sshCommand, args, { input: posix, timeoutMs, logFile });
   }
 
   if (host.platform === "win32") {
@@ -610,18 +690,26 @@ export function runHostScript(host, scripts = {}, options = {}) {
     const localScript = join(staging, "stage.ps1");
     // A UTF-8 BOM makes PowerShell 5.1 read the file as UTF-8 instead of ANSI.
     writeFileSync(localScript, `\uFEFF${wrappedScript}\r\n`, "utf8");
+    const effectiveStagingTimeoutMs = stagingTimeoutMs ??
+      (typeof timeoutMs === "number" && timeoutMs > 0 ? Math.min(timeoutMs, 60000) : 60000);
 
     return runProcess(
       scpCommand,
       [...scpPrefix, "-q", localScript, `${host.ssh}:${remoteScript}`],
-      { timeoutMs },
-    ).then(() => runProcess(
+      { timeoutMs: effectiveStagingTimeoutMs },
+    ).catch((error) => {
+      const detail = error instanceof Error ? error.message : String(error);
+      const message = `Failed to stage the host script on '${host.ssh}': ${detail}`;
+      if (error instanceof ProcessExecutionError || error instanceof ProcessTimeoutError) {
+        error.message = message;
+        throw error;
+      }
+      throw new Error(message, { cause: error });
+    }).then(() => runProcess(
       sshCommand,
       [...sshPrefix, "powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", remoteScript],
-      { timeoutMs },
-    )).catch((error) => {
-      throw new Error(`Failed to stage the host script on '${host.ssh}': ${error instanceof Error ? error.message : String(error)}`, { cause: error });
-    }).finally(() => {
+      { timeoutMs, logFile },
+    )).finally(() => {
       rmSync(staging, { recursive: true, force: true });
     });
   }

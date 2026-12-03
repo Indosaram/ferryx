@@ -412,12 +412,20 @@ where
     T: FnMut() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
 {
     let mut attempts = 0u32;
+    let mut last_error: Option<String> = None;
     loop {
         attempts += 1;
         match publish().await {
             Ok(()) => return attempts,
             Err(error) => {
-                tracing::warn!(attempts, %error, "Could not publish the daemon owner record; retrying");
+                // The retry stays fast because starts wait on it, but an unchanged failure is
+                // logged once at warn instead of once a second for as long as it lasts.
+                if last_error.as_deref() == Some(error.as_str()) {
+                    tracing::debug!(attempts, %error, "Could not publish the daemon owner record; retrying");
+                } else {
+                    tracing::warn!(attempts, %error, "Could not publish the daemon owner record; retrying");
+                    last_error = Some(error);
+                }
             }
         }
         tick().await;

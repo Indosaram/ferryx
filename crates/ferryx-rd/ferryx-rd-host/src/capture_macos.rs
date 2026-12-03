@@ -374,6 +374,11 @@ impl PixelBuffer {
         objc2_core_video::CVPixelBufferGetWidth(&self.0) as u32
     }
 
+    /// Borrows the CoreVideo buffer for APIs that take it by reference.
+    pub fn as_cv(&self) -> &objc2_core_video::CVPixelBuffer {
+        &self.0
+    }
+
     pub fn height(&self) -> u32 {
         objc2_core_video::CVPixelBufferGetHeight(&self.0) as u32
     }

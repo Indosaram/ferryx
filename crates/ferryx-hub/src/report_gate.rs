@@ -947,7 +947,11 @@ async fn queue_content_in(
         // bare 'pending' (no outbox part for its report) into 'suppressed'. A pending obligation
         // with its outbox row, or one attempting or delivered, keeps its state, so re-running the
         // same notice is idempotent.
-        let state = if decision == Decision::Sent { "pending" } else { "suppressed" };
+        // A digest verdict is a delivery, not a refusal: the report is owed a line in the digest,
+        // and its obligation stays 'pending' until that line goes out. Without it the obligation
+        // would be 'suppressed' while the report still waits in report_digest_pending, and the
+        // item would read as never delivered.
+        let state = if matches!(decision, Decision::Sent | Decision::Digest) { "pending" } else { "suppressed" };
         sqlx::query("INSERT INTO delivery_obligations(id, state, body, updated_at, report_id, version)
             VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state, body = excluded.body,
                 updated_at = excluded.updated_at, report_id = excluded.report_id, version = excluded.version

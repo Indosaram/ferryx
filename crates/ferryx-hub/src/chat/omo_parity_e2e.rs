@@ -780,6 +780,32 @@ async fn e2e_a_reply_claim_is_stripped_then_remeasured_and_corrected() {
     assert!(!stored.contains("[[measure"), "{stored}");
 }
 
+/// The model sequence a failing turn really runs: the primary, each of `fallback_models`, and —
+/// when none of them recovered — the hub's own single retry on the first fallback. Derived from
+/// the production chain so a host with no `OMON_BACKGROUND_MODEL` cannot desync it.
+fn expected_models(primary: &str) -> (Vec<String>, bool) {
+    // Keep in step with the recovery rule in `meta::rpc_mock` (`__provider503__`).
+    let recovers_on =
+        |model: &str| model.ends_with("/gpt-6-luna") || model.ends_with("/gemini-4-argon-high");
+    let fallbacks = crate::meta::omo_client::fallback_models(primary);
+    let mut models = vec![primary.to_owned()];
+    match fallbacks.iter().position(|model| recovers_on(model)) {
+        Some(index) => {
+            models.extend(fallbacks[..=index].iter().cloned());
+            (models, true)
+        }
+        None => {
+            models.extend(fallbacks.iter().cloned());
+            let hub_retry = fallbacks
+                .first()
+                .cloned()
+                .unwrap_or_else(|| primary.to_owned());
+            models.push(hub_retry);
+            (models, false)
+        }
+    }
+}
+
 #[tokio::test]
 async fn provider_503_retries_once_on_the_background_or_session_model() {
     let (binary, log) = serve(script(&["__provider503__"], false)).await;
@@ -788,7 +814,6 @@ async fn provider_503_retries_once_on_the_background_or_session_model() {
     let pool = crate::storage::memory().await.unwrap();
     let mut turn = slack_turn("hello");
     turn.reply_channel = None;
-    let background = crate::model_policy::background_model();
     let result = run_session_turn(&config, &pool, turn).await;
     let frames = log.frames.lock().unwrap();
     let models: Vec<_> = frames
@@ -800,18 +825,10 @@ async fn provider_503_retries_once_on_the_background_or_session_model() {
             args[flag + 1].as_str().unwrap().to_owned()
         })
         .collect();
-    // A non-opus turn's fallback chain is the background model when one is configured; the
-    // hub's own retry then runs once more (on the background model, else the session model)
-    // unless the chain recovered. There is no built-in fallback model.
-    let recovers = background.as_deref().is_some_and(|model| model.ends_with("/gpt-6-luna"));
-    let mut expected = vec!["mahoquot/gpt-6-astra".to_owned()];
-    expected.extend(background.clone());
-    if !recovers {
-        expected.push(background.clone().unwrap_or_else(|| "mahoquot/gpt-6-astra".to_owned()));
-    }
+    let (expected, recovers) = expected_models("mahoquot/gpt-6-astra");
     assert_eq!(models, expected);
     assert_eq!(frames.iter().filter(|f| f["type"] == "prompt").count(), expected.len());
-    // The mock recovers only on the luna model name.
+    // The mock recovers only on the luna and argon model names.
     if recovers {
         assert_eq!(result.as_deref(), Some("recovered"));
     } else {
@@ -833,16 +850,11 @@ async fn an_opus_quota_failure_falls_back_to_astra_then_argon() {
     let models: Vec<_> = frames
         .iter()
         .filter(|f| f["type"] == "fixture_launch")
-        .map(|f| f["model"].as_str().unwrap())
+        .map(|f| f["model"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(
-        models,
-        vec![
-            "mahoquot/claude-opus-5-5",
-            "mahoquot/gpt-6-astra",
-            "mahoquot/gemini-4-argon-high"
-        ]
-    );
+    let (expected, recovered) = expected_models("mahoquot/claude-opus-5-5");
+    assert!(recovered, "the opus chain has to end on a model the mock recovers on");
+    assert_eq!(models, expected);
 }
 
 /// A supervisor conversation whose turn runs until the test releases it.

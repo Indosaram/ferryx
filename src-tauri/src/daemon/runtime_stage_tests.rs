@@ -302,8 +302,10 @@ fn helper_assets_are_found_next_to_every_install_and_staged_layout() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let layouts = [
-        // Windows install and Windows/Linux staged generation: `<dir>/helpers`.
+        // Windows install: `<install dir>/helpers`.
         ("win/ferryx.exe", "win/helpers"),
+        // Windows staged generation: `<key>/helpers` beside `ferryx-daemon.exe`.
+        ("win-gen/ferryx-daemon.exe", "win-gen/helpers"),
         // macOS app bundle.
         ("Ferryx.app/Contents/MacOS/ferryx", "Ferryx.app/Contents/Resources/helpers"),
         // Linux deb or mounted AppImage.
@@ -578,7 +580,7 @@ fn ffmpeg_copy_set_selects_only_ffmpeg_libraries_per_platform() {
     for name in ["avcodec-62.dll", "AVFORMAT-62.DLL", "swscale-9.dll", "swresample-6.dll", "avutil.dll"] {
         assert!(is_ffmpeg_library(name, "windows"), "{name}");
     }
-    for name in ["WebView2Loader.dll", "ferryx.exe", "avcodec-62.lib", "opus.dll"] {
+    for name in ["WebView2Loader.dll", "ferryx.exe", "ferryx-daemon.exe", "avcodec-62.lib", "opus.dll"] {
         assert!(!is_ffmpeg_library(name, "windows"), "{name}");
     }
     assert!(!is_ffmpeg_library("libavcodec.62.dylib", "freebsd"));
@@ -594,6 +596,8 @@ fn ffmpeg_sources_follow_the_install_and_staged_layouts() {
     // Forward slashes parse on every host, so this runs on Unix too.
     let windows = ffmpeg_source_candidates(Path::new("C:/Ferryx/ferryx.exe"), "windows");
     assert_eq!(windows, vec![PathBuf::from("C:/Ferryx")]);
+    let windows_staged = ffmpeg_source_candidates(Path::new("C:/rt/k/ferryx-daemon.exe"), "windows");
+    assert_eq!(windows_staged, vec![PathBuf::from("C:/rt/k")]);
 }
 
 #[cfg(feature = "remote-desktop")]
@@ -701,4 +705,100 @@ fn staged_keeper_stays_executable() {
         .permissions()
         .mode();
     assert_ne!(mode & 0o111, 0, "staged keeper lost its execute bits: {mode:o}");
+}
+
+#[test]
+fn windows_generation_key_is_unchanged_when_renamed_to_ferryx_daemon_exe() {
+    let temp = tempfile::tempdir().unwrap();
+    let legacy_source = temp.path().join("legacy").join(LEGACY_WINDOWS_DAEMON_FILE_NAME);
+    let current_source = temp.path().join("current").join(WINDOWS_DAEMON_FILE_NAME);
+    write_exe(&legacy_source, b"identical windows daemon bytes");
+    write_exe(&current_source, b"identical windows daemon bytes");
+
+    let legacy = stage_from(
+        &temp.path().join("rt-legacy"),
+        &StageSource::File {
+            executable: legacy_source,
+            file_name: LEGACY_WINDOWS_DAEMON_FILE_NAME.to_string(),
+        },
+        "2026.1202.1",
+    )
+    .unwrap();
+    let current = stage_from(
+        &temp.path().join("rt-current"),
+        &StageSource::File {
+            executable: current_source,
+            file_name: WINDOWS_DAEMON_FILE_NAME.to_string(),
+        },
+        "2026.1202.1",
+    )
+    .unwrap();
+
+    assert_eq!(legacy.key, current.key);
+    assert!(legacy.executable.ends_with(LEGACY_WINDOWS_DAEMON_FILE_NAME));
+    assert!(current.executable.ends_with(WINDOWS_DAEMON_FILE_NAME));
+}
+
+#[test]
+fn staging_windows_daemon_reuses_existing_legacy_ferryx_exe_generation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("runtime");
+    let source = temp.path().join("app").join(LEGACY_WINDOWS_DAEMON_FILE_NAME);
+    write_exe(&source, b"same windows build");
+    let key = generation_key("2026.1202.1", &sha256_file(&source).unwrap());
+    let legacy_staged = root.join(&key).join(LEGACY_WINDOWS_DAEMON_FILE_NAME);
+    write_exe(&legacy_staged, b"same windows build");
+    fs::write(root.join(&key).join(STAGED_AT_FILE), "1").unwrap();
+
+    let reused = stage_from(
+        &root,
+        &StageSource::File {
+            executable: source.clone(),
+            file_name: WINDOWS_DAEMON_FILE_NAME.to_string(),
+        },
+        "2026.1202.1",
+    )
+    .unwrap();
+    assert_eq!(reused.key, key);
+    assert_eq!(reused.executable, legacy_staged);
+    assert!(!root.join(&key).join(WINDOWS_DAEMON_FILE_NAME).exists());
+
+    write_exe(&legacy_staged, b"tampered legacy build");
+    let error = stage_from(
+        &root,
+        &StageSource::File {
+            executable: source,
+            file_name: WINDOWS_DAEMON_FILE_NAME.to_string(),
+        },
+        "2026.1202.1",
+    )
+    .unwrap_err();
+    assert!(matches!(error, RuntimeStageError::ExistingGenerationDiffers { key: ref k } if *k == key));
+}
+
+#[test]
+fn gc_keeps_legacy_windows_ferryx_exe_generation_used_by_process_or_task() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let make_gen = |key: &str, exe_name: &str, staged_at: u128| -> PathBuf {
+        let dir = root.join(key);
+        write_exe(&dir.join(exe_name), key.as_bytes());
+        fs::write(dir.join(STAGED_AT_FILE), staged_at.to_string()).unwrap();
+        dir
+    };
+    let running = make_gen("1.0.0-00000001", LEGACY_WINDOWS_DAEMON_FILE_NAME, 1);
+    let registered = make_gen("1.0.0-00000002", LEGACY_WINDOWS_DAEMON_FILE_NAME, 2);
+    let unused = make_gen("1.0.0-00000003", LEGACY_WINDOWS_DAEMON_FILE_NAME, 3);
+    make_gen("1.0.0-00000004", WINDOWS_DAEMON_FILE_NAME, 4);
+    make_gen("1.0.0-00000005", WINDOWS_DAEMON_FILE_NAME, 5);
+
+    let usage = FakeUsage::new(
+        Some(vec![running.join(LEGACY_WINDOWS_DAEMON_FILE_NAME)]),
+        vec![registered.join(LEGACY_WINDOWS_DAEMON_FILE_NAME)],
+    );
+    let removed = collect_garbage(root, &usage).unwrap();
+
+    assert_eq!(removed, vec!["1.0.0-00000003".to_string()]);
+    assert!(running.is_dir() && registered.is_dir());
+    assert!(!unused.exists());
 }
