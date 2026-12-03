@@ -4,7 +4,7 @@ import { cn } from "../../lib/cn";
 import { StatusDot } from "../ui/StatusDot";
 import type { SidebarDensity } from "./SidebarWorktreeRow";
 
-export type SidebarSlotState = "waiting" | "working" | "unread" | "done" | null;
+export type SidebarSlotState = "waiting" | "working" | "failed" | "unread" | "done" | null;
 
 export type SidebarStateSlotProps = {
   state: SidebarSlotState;
@@ -21,17 +21,28 @@ export type SidebarStateSlotProps = {
   density?: SidebarDensity;
   "data-testid"?: string;
   "data-attention-state"?: string;
+  /** How the program ended, when the row knows it (`done` / `error`). */
+  "data-outcome"?: string;
 };
 
-const ACTIVITY_LABELS = { waiting: "needs input", working: "running" } as const;
+const ACTIVITY_LABELS = { waiting: "needs input", working: "running", failed: "failed", done: "done" } as const;
+
+/** The slot's text takes its state's semantic tint; the dot already carries the same colour. */
+const ACTIVITY_TONES = {
+  waiting: "text-status-warning",
+  working: "text-status-working",
+  failed: "text-destructive",
+  done: "text-status-success",
+} as const;
 
 /** The single trailing status element of a sidebar row (ui/DESIGN.md section 2 and section 4 rule 7). */
 export function SidebarStateSlot({ state, label, host, onActivate, title, ariaLabel, className, density = "compact", ...data }: SidebarStateSlotProps) {
   const touch = density === "touch";
   const showHost = state === null && Boolean(host);
-  const text = state === "waiting" || state === "working"
-    ? (label ?? ACTIVITY_LABELS[state])
-    : state === null && !showHost ? label : undefined;
+  const activity = state === "waiting" || state === "working" || state === "failed" || state === "done"
+    ? state
+    : null;
+  const text = activity ? (label ?? ACTIVITY_LABELS[activity]) : state === null && !showHost ? label : undefined;
   if (state === null && !showHost && !text) return null;
 
   const content = (
@@ -46,6 +57,7 @@ export function SidebarStateSlot({ state, label, host, onActivate, title, ariaLa
   const stateData = state ? { "data-slot-state": state } : {};
   const classes = cn(
     "inline-flex shrink-0 items-center gap-1 leading-none text-muted-foreground",
+    activity ? ACTIVITY_TONES[activity] : null,
     touch ? "text-xs" : "text-[10px]",
     className,
   );

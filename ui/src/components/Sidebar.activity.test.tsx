@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ActivitySummary } from "../lib/activity";
+import { SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY } from "../lib/storageKeys";
 import type { Worktree } from "../lib/types";
 import { Sidebar } from "./Sidebar";
 
@@ -51,6 +52,20 @@ describe("Sidebar project activity", () => {
       onSelectWorktree={vi.fn()} onCreateWorktree={vi.fn()} onOpenCommandPalette={vi.fn()} />);
     const project = screen.getByRole("button", { name: "default" });
     expect(within(project).getByTestId("project-attention-indicator")).toHaveAttribute("data-attention-state", "done");
+  });
+
+  it("flags a collapsed project whose worktree failed", () => {
+    // The header's one slot is what a folded group shows, so it carries the failure state.
+    localStorage.setItem(SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, JSON.stringify(["default"]));
+    render(<Sidebar projects={projects} activeProjectId="default"
+      worktrees={[defaultWorktree]} agents={[]} activePath={defaultWorktree.path}
+      activityByWorktreePath={{ [defaultWorktree.path]: summary({ failedCount: 1, hasFailed: true, outcome: "error" }) }}
+      onSelectWorktree={vi.fn()} onCreateWorktree={vi.fn()} onOpenCommandPalette={vi.fn()} />);
+    expect(screen.queryByTestId("worktree-status-dot")).toBeNull();
+    const project = screen.getByRole("button", { name: "default" });
+    const indicator = within(project).getByTestId("project-attention-indicator");
+    expect(indicator).toHaveAttribute("data-attention-state", "failed");
+    expect(indicator).toHaveTextContent("failed");
   });
 
   it("shows one state slot per project header: needs input beats running, unread stands alone", () => {

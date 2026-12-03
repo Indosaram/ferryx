@@ -104,6 +104,14 @@ function ActivityGlyph({ activity }: { readonly activity: RemoteInventoryActivit
       </span>
     );
   }
+  if (activity === "failed") {
+    return (
+      <span aria-hidden="true" data-testid="tab-failed-indicator" className="flex shrink-0 items-center gap-1 text-destructive">
+        <span className="size-2 rounded-full bg-current" />
+        <span className="hidden text-xs [@media(pointer:coarse)]:inline">Failed</span>
+      </span>
+    );
+  }
   return null;
 }
 

@@ -36,4 +36,34 @@ describe("published attention rows on the wire", () => {
     // A malformed published model is replaced by the machine's own inventory model.
     expect(res.kind === "ok" && res.model.source).not.toBe("desktop");
   });
+
+  it("accepts the failure counts a current desktop publishes", async () => {
+    const built = sidebarModelFixture(ROWS);
+    const summary = { workingCount: 0, waitingCount: 0, doneCount: 0, runningCount: 0, hasWorking: false, hasWaiting: false, hasDone: false, hasUnread: false, failedCount: 1, hasFailed: true, outcome: "error" as const };
+    const res = await load({ ...built, signals: { ...built.signals, activityByWorktreePath: { [built.projects[0]!.worktrees[0]!.path]: summary } } });
+
+    expect(res.kind).toBe("ok");
+    expect(res.kind === "ok" ? res.model.signals?.activityByWorktreePath : undefined).toEqual({ [built.projects[0]!.worktrees[0]!.path]: summary });
+  });
+
+  it.each([
+    { label: "without either field", extra: {} },
+    { label: "with only failedCount", extra: { failedCount: 0 } },
+    { label: "with only hasFailed", extra: { hasFailed: false } },
+  ])("accepts a legacy activity summary %s", async ({ extra }) => {
+    const built = sidebarModelFixture(ROWS);
+    const legacy = { workingCount: 0, waitingCount: 0, doneCount: 1, runningCount: 0, hasWorking: false, hasWaiting: false, hasDone: true, hasUnread: false, ...extra };
+    const res = await load({ ...built, signals: { ...built.signals, activityByWorktreePath: { [built.projects[0]!.worktrees[0]!.path]: legacy } } });
+
+    expect(res.kind).toBe("ok");
+    expect(res.kind === "ok" && res.model.source).toBe("desktop");
+  });
+
+  it("still rejects a summary whose failure count is not a number", async () => {
+    const built = sidebarModelFixture(ROWS);
+    const broken = { workingCount: 0, waitingCount: 0, doneCount: 0, runningCount: 0, hasWorking: false, hasWaiting: false, hasDone: false, hasUnread: false, failedCount: "one" };
+    const res = await load({ ...built, signals: { ...built.signals, activityByWorktreePath: { [built.projects[0]!.worktrees[0]!.path]: broken } } });
+
+    expect(res.kind === "ok" && res.model.source).not.toBe("desktop");
+  });
 });
