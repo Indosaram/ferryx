@@ -5,6 +5,7 @@ import { toast } from "./ui/sonner";
 
 import { FilePreviewAudio } from "./FilePreviewAudio";
 import { FilePreviewCsv } from "./FilePreviewCsv";
+import { FilePreviewHtml } from "./FilePreviewHtml";
 import { FilePreviewImage } from "./FilePreviewImage";
 import { FilePreviewNotebook } from "./FilePreviewNotebook";
 import { FilePreviewPdf } from "./FilePreviewPdf";
@@ -491,6 +492,16 @@ function ReadyPreview({
       );
     }
     return preview;
+  }
+  if (payload.kind === "html") {
+    return (
+      <FilePreviewHtml
+        {...rendererProps}
+        payload={payload}
+        sourceMode={sourceMode}
+        onSourceModeChange={onSourceModeChange}
+      />
+    );
   }
   if (payload.kind === "image") return <FilePreviewImage {...rendererProps} payload={payload} />;
   if (payload.kind === "audio") return <FilePreviewAudio {...rendererProps} payload={payload} />;
