@@ -5,7 +5,8 @@ import type { HostEndpoint } from "../../state/remoteHostStore";
 import type { RegisteredProject } from "../../lib/tauri";
 import type { ActiveAgent, Worktree } from "../../lib/types";
 import type { WorktreeOrder } from "../../lib/sidebarPersistence";
-import type { SidebarHost } from "./sidebarLabels";
+import type { PairedHostPlatformEntry } from "../../lib/pairedHostPlatform";
+import type { SshHost } from "../../lib/sshHosts";
 
 const FERRYX = "/fixture/code/ferryx";
 const FERRYX_SSH = "/home/fixture/ferryx";
@@ -26,8 +27,9 @@ export type SidebarParityFixture = {
   /** The active project's worktrees. */
   readonly worktrees: Worktree[];
   readonly inactiveProjectWorktrees: Record<string, Worktree[]>;
-  readonly sshHosts: readonly SidebarHost[];
+  readonly sshHosts: readonly SshHost[];
   readonly pairedHosts: Readonly<Record<string, HostEndpoint>>;
+  readonly pairedHostPlatforms: readonly PairedHostPlatformEntry[];
   readonly listingFailures: Readonly<Record<string, string>>;
   readonly collapsedGroupIds: readonly string[];
   readonly worktreeOrder: WorktreeOrder;
@@ -39,14 +41,13 @@ export type SidebarParityFixture = {
   readonly desktopAgents: readonly ActiveAgent[];
   /** The hub supervisor lane typing into one worktree right now (relative to the render clock). */
   readonly supervisorLane: { readonly sessionId: string; readonly cwd: string };
-  /** The desktop notification centre's attention rows: its Inbox tab counts these. */
 };
 
 /**
  * A local + SSH member of one repo with a custom row order, a standalone SSH project whose
  * listing fails, a local project with a waiting agent and a bell-marked idle row, an offline and an online paired
  * project (its last list shown as a stale, disabled row), an unseen finished agent, the hub
- * supervisor typing into the active row, a bell mark on an idle row and an agent known only by its
+ * supervisor typing into the active local row, a long-host online Windows row, a bell mark on an idle row and an agent known only by its
  * bare state.
  */
 export const sidebarParityFixture: SidebarParityFixture = {
@@ -76,15 +77,24 @@ export const sidebarParityFixture: SidebarParityFixture = {
       workspaceId: API_ID, hostLabel: "Studio Mac", stale: true, offline: true, disabled: true, hostSummary: "Offline (stale)",
       freshness: { stale: true, offline: true, generation: "1", cachedAt: 1 },
     })],
+    [DOCS_ID]: [row("/Users/fixture/code/docs", "main", { workspaceId: DOCS_ID })],
   },
-  sshHosts: [{ id: "omarchy", label: "omarchy" }],
+  sshHosts: [
+    { id: "omarchy", label: "omarchy", hostname: "omarchy.fixture", source: "manual", authMethod: "agent", os: "linux" },
+    { id: "studio", label: "Studio Mac", hostname: "studio.fixture", source: "manual", authMethod: "agent", os: "macos" },
+    { id: "laptop", label: "Laptop Windows Documentation Workstation", hostname: "laptop.fixture", source: "manual", authMethod: "agent", os: "windows" },
+  ],
+  pairedHostPlatforms: [
+    { hostId: "studio", generation: "1", platform: "macos", updatedAtMs: 1 },
+    { hostId: "laptop", generation: "1", platform: "windows", updatedAtMs: 1 },
+  ],
   pairedHosts: {
     studio: {
       hostId: "studio", name: "Studio Mac", displayName: "Studio Mac", address: "", transport: "relay",
       online: false, authStatus: "paired", grantScope: "machine", generation: "1", machineId: "machine-studio",
     },
     laptop: {
-      hostId: "laptop", name: "Laptop", displayName: "Laptop", address: "", transport: "relay",
+      hostId: "laptop", name: "Laptop Windows Documentation Workstation", displayName: "Laptop Windows Documentation Workstation", address: "", transport: "relay",
       online: true, authStatus: "paired", grantScope: "machine", generation: "1", machineId: "machine-laptop",
     },
   },
@@ -102,6 +112,10 @@ export const sidebarParityFixture: SidebarParityFixture = {
     ],
   },
   desktopActivity: {
+    [FERRYX_SSH]: {
+      workingCount: 1, waitingCount: 0, doneCount: 0, runningCount: 1,
+      hasWorking: true, hasWaiting: false, hasDone: false, hasUnread: false,
+    },
     [`${FERRYX}/.orca-worktrees/ferryx/sidebar-polish`]: {
       workingCount: 1, waitingCount: 0, doneCount: 0, runningCount: 1,
       hasWorking: true, hasWaiting: false, hasDone: false, hasUnread: false,

@@ -100,7 +100,7 @@ Reusable, already shipped. Compose these; don't hand-roll equivalents.
 - `ui/SectionHeader` (`ui/src/components/ui/SectionHeader.tsx`): `h-8` section title with optional count pill and trailing actions.
 - `ui/StatusDot` (`ui/src/components/ui/StatusDot.tsx`): Maps `AgentState` to a status glyph; `working` pulses, `motion-reduce` safe.
 - `ui/SegmentedControl` (`ui/src/components/ui/SegmentedControl.tsx`): `role="tablist"` of equal-width `role="tab"` buttons with `aria-selected` and arrow-key roving. Track `bg-card rounded-md p-0.5`; segment `text-[11px] rounded-sm text-muted-foreground`; selected segment `bg-worktree-sidebar-accent text-foreground`. An optional count renders `text-status-warning` beside the label. Selection is a fill, never a border.
-- `sidebar/SidebarStateSlot` (`ui/src/components/sidebar/SidebarStateSlot.tsx`): The single trailing status element of a sidebar row. `waiting` renders "needs input" + `StatusDot`; `working` renders "running" (or "N running") + `StatusDot`; `unread` and `done` render a `StatusDot` only; remote renders lucide `Server` `size-2.5` + host text truncated at `max-w-[88px]`. `text-[10px] text-muted-foreground shrink-0`. A `button` only when it has an action, otherwise a non-interactive `span`. Renders nothing for idle.
+- `sidebar/SidebarStateSlot` (`ui/src/components/sidebar/SidebarStateSlot.tsx`): The single trailing status region of a sidebar row. Local `waiting` renders "needs input" + `StatusDot`; local `working` renders "running" (or "N running") + `StatusDot`; `unread` and `done` render a dot or outcome. Remote rows retain `RemoteMachineBadge` beside the activity glyph, outcome, or icon-only `supervisorTyping`, omitting busy-state prose to fit the 220px floor. The badge uses `MachinePlatformMark` (`Laptop` for macOS, `Monitor` for Windows, `Terminal` for Linux, `Server` for unknown; `data-platform`) and host text truncated at `max-w-[88px]`. `text-[10px] text-muted-foreground shrink-0`. A `button` only when it has an action, otherwise a non-interactive `span`. Idle local rows render nothing. `SidebarHoverCard` replaces native `title`: a `role="tooltip"`, `pointer-events-none` card clamped inside `[data-sidebar-boundary="true"]`, showing full worktree name, OS + full machine name + connectivity, explicit activity state, and full path / stale reason.
 - `lib/cn` (`ui/src/lib/cn.ts`): `twMerge(clsx(...))` for conditional classes. All conditional styling goes through it.
 
 ### shadcn Base Primitives (`ui/src/components/ui/`)
@@ -221,11 +221,18 @@ Rules:
 6. **A worktree row is one `h-7` (28px) line**: name (`text-[12px] font-semibold truncate`), then
    at most one `SidebarStateSlot`. No git data: no branch, dirty count, `primary` badge, or remote
    path line. Root-worktree status is logic only (no delete action), never display.
-7. **State-slot priority** (one slot per row, highest wins): needs input > running > unread >
-   remote host. Idle shows nothing; no grey idle dot. A project row uses the same slot; a listing
-   failure ("Unavailable", reason in `title`) outranks all, and paired machine state ranks last,
-   with text from the shared remote status vocabulary (see Remote settings). A not-connected
-   paired slot is a button that opens Settings > Remote on that machine.
+7. **State-slot priority** (one trailing region per row, highest activity wins): needs input >
+   running > unread > done. Idle local rows show nothing; no grey idle dot. Remote rows always
+   keep `RemoteMachineBadge` visible beside `StatusDot`, outcome, or icon-only `supervisorTyping`.
+   Busy remote compact rows omit "running", "needs input", and "supervisor typing" prose so the
+   220px floor holds; local rows keep prose. The badge uses `MachinePlatformMark` (`Laptop` /
+   `Monitor` / `Terminal` / `Server`, with `data-platform`) and `max-w-[88px]` truncated host text.
+   A project row uses the same slot; a listing failure ("Unavailable") outranks activity, and
+   paired machine state ranks last, with text from the shared remote status vocabulary (see
+   Remote settings). A not-connected paired slot opens Settings > Remote on that machine.
+   `SidebarHoverCard` replaces native `title`, showing full worktree name, OS + full machine name
+   + connectivity, explicit activity state, and full path / stale reason. It has `role="tooltip"`,
+   `pointer-events-none`, and is clamped inside `[data-sidebar-boundary="true"]`.
 8. **Project name click selects and expands; it never collapses.** Only the chevron collapses.
 9. **Project hover actions are exactly `+` and `...`** (`IconButton` sm). `...` opens the native
    project menu (Past conversations, Remove Project); no DOM dropdown in the sidebar.
