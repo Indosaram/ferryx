@@ -163,9 +163,14 @@ export function InboxPopover({
                   <time className="text-[10px] text-muted-foreground">{formatAttentionTime(item.returnAtMs, tick)}</time>
                   <button type="button" aria-label={`Dismiss ${item.title}`} onClick={() => acknowledge(item)}>×</button>
                 </div>
-                <button type="button" className="block w-full text-left" onClick={() => focus(item)}>
+                <button
+                  type="button"
+                  aria-label={item.decision ? (item.locationLabel ? `${item.title} · ${item.locationLabel}` : item.title) : undefined}
+                  className="block w-full text-left"
+                  onClick={() => focus(item)}
+                >
                   {!item.decision ? <span className="block font-medium">{item.title}</span> : null}
-                  <span className="block truncate text-muted-foreground">{item.locationLabel}</span>
+                  {item.locationLabel ? <span className="block truncate text-muted-foreground">{item.locationLabel}</span> : null}
                   {!item.decision && item.hostLabel ? <span className="rounded bg-muted px-1 text-[10px]">{item.hostLabel}</span> : null}
                   {!item.decision && item.reason ? <span className="block truncate">{item.reason}</span> : null}
                 </button>
