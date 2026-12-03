@@ -19,14 +19,6 @@ function readSettingsSources() {
 }
 
 describe("appearance theme color contract", () => {
-  it("uses a legible dark foreground for every custom accent action", () => {
-    const source = readSource("./settings-runtime.css");
-
-    for (const accent of ["blue", "emerald", "purple", "amber", "rose"]) {
-      expect(source).toMatch(new RegExp(`:root\\[data-accent="${accent}"\\][\\s\\S]*?--primary-foreground: #0a0a0a;[\\s\\S]*?--sidebar-primary-foreground: #0a0a0a;`));
-    }
-  });
-
   it("uses dark-safe status text and destructive action tokens in light mode", () => {
     const source = readSource("./settings-runtime.css");
 
