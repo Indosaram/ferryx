@@ -80,7 +80,7 @@ describe("WorktreeList actions", () => {
         worktrees={[{ ...worktree, workspaceId: "ssh:build", hostLabel: "Build machine", hostPlatform: "windows" }]}
         activePath="" agents={[]} statuses={{}} onSelect={vi.fn()} onDelete={vi.fn()}
       />);
-      const btn = screen.getByRole("button", { name: /feature-1/ });
+      const btn = screen.getByRole("button", { name: /feature/ });
       fireEvent.pointerEnter(btn, { pointerType: "mouse" });
       act(() => vi.advanceTimersByTime(400));
       expect(screen.getByRole("tooltip")).toHaveTextContent("SSH");
