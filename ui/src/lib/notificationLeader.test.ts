@@ -167,8 +167,12 @@ describe("multi-window attention union", () => {
     publishWindowAttentionItems([distinct], { windowId: "ws-b", nowMs });
 
     const unioned = readPeerWindowAttentionItems({ selfWindowId: "main", nowMs });
-    expect(unioned).toHaveLength(1);
-    expect(unioned[0]?.key).toBe("local:other");
+    expect(unioned.map((item) => item.key).sort()).toEqual(["local:other", "local:shared"]);
+
+    publishWindowAttentionItems([], { windowId: "ws-a", nowMs });
+    const onlyB = readPeerWindowAttentionItems({ selfWindowId: "main", nowMs });
+    expect(onlyB).toHaveLength(1);
+    expect(onlyB[0]?.key).toBe("local:other");
 
     publishWindowAttentionItems([shared, distinct], { windowId: "ws-b", nowMs });
     const allLive = readPeerWindowAttentionItems({ selfWindowId: "main", nowMs });

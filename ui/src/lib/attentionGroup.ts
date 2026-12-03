@@ -58,7 +58,7 @@ export function groupOf(source: GroupSource): AttentionGroup {
     if (daemon.group === "seen" && liveLocal && !episodeMatchedRead && !daemon.exited) {
       return source.state === "working" ? "working" : "needsYou";
     }
-    if (daemon.group === "seen" && daemonAcknowledged) return "seen";
+    if (daemon.group === "seen" && (daemonAcknowledged || episodeMatchedRead)) return "seen";
     const completedAtMs = daemon.completedAtMs ?? source.completedAtMs;
     const lastSeenAtMs = daemon.lastSeenAtMs ?? source.lastSeenAtMs;
     if (completedAtMs != null) {

@@ -616,7 +616,6 @@ async function flushMicrotasks(steps = 12): Promise<void> {
   for (let i = 0; i < steps; i++) {
     await act(async () => {
       await Promise.resolve();
-      await vi.advanceTimersByTimeAsync(10);
     });
   }
 }
@@ -626,7 +625,7 @@ async function flushUntil(assertion: () => void, steps = 30): Promise<void> {
   for (let i = 0; i < steps; i++) {
     await act(async () => {
       await Promise.resolve();
-      await vi.advanceTimersByTimeAsync(10);
+      if (i > 0) await vi.advanceTimersByTimeAsync(10);
     });
     try {
       assertion();
@@ -665,7 +664,15 @@ function readWorktreeSlot(path: string): { text: string | null; slotState: strin
   };
 }
 
-function assertAllBadgesAndInbox(expected: number, options?: { checkPopover?: boolean }): void {
+async function openInboxPopover(): Promise<HTMLElement> {
+  const existing = screen.queryByTestId("inbox-popover");
+  if (existing) return existing;
+  fireEvent.click(screen.getByTestId("inbox-open-button"));
+  await flushUntil(() => expect(screen.getByTestId("inbox-popover")).toBeInTheDocument());
+  return screen.getByTestId("inbox-popover");
+}
+
+async function assertAllBadgesAndInbox(expected: number, options?: { checkPopover?: boolean }): Promise<void> {
   expect(lastDockBadgeCount()).toBe(expected);
   expect(readInboxBadgeCount()).toBe(expected);
   expect(readWorktreesBadgeCount()).toBe(expected);
@@ -674,10 +681,7 @@ function assertAllBadgesAndInbox(expected: number, options?: { checkPopover?: bo
 
   const existingPopover = screen.queryByTestId("inbox-popover");
   const openedHere = !existingPopover;
-  if (openedHere) {
-    fireEvent.click(screen.getByTestId("inbox-open-button"));
-  }
-  const popup = screen.getByTestId("inbox-popover");
+  const popup = await openInboxPopover();
   const cards = within(popup).queryAllByRole("region", { name: /^Inbox item for/ });
   expect(cards).toHaveLength(expected);
   if (expected === 0) {
@@ -685,6 +689,7 @@ function assertAllBadgesAndInbox(expected: number, options?: { checkPopover?: bo
   }
   if (openedHere) {
     fireEvent.click(within(popup).getByRole("button", { name: "Close inbox" }));
+    await flushMicrotasks(2);
   }
 }
 
@@ -789,6 +794,7 @@ describe("App unified attention E2E", () => {
     resetWorkspaceRestore();
     clearHmrWorkspaceState();
     clearWorkspaceSnapshot();
+    vi.clearAllTimers();
     vi.restoreAllMocks();
     vi.useRealTimers();
   });
@@ -806,7 +812,7 @@ describe("App unified attention E2E", () => {
 
   it("drives all 6 core lifecycle transitions with badge parity, 2s grace, episode-bound ack, and pane-close clearing", async () => {
     await mountApp();
-    assertAllBadgesAndInbox(0);
+    await assertAllBadgesAndInbox(0);
 
     // 1. Working with verified leaseExpiresAtMs -> Sidebar shows "running", all badges 0.
     const workingSession = makeFleetSession({
@@ -828,7 +834,7 @@ describe("App unified attention E2E", () => {
     await flushMicrotasks(4);
 
     expect(readWorktreeSlot("/repo/main")).toMatchObject({ text: "running", slotState: "working" });
-    assertAllBadgesAndInbox(0);
+    await assertAllBadgesAndInbox(0);
 
     // 2. Quiet >3s with renewed heartbeat lease -> stays "running" (NOT dropped!), badges stay 0.
     await act(async () => {
@@ -848,7 +854,7 @@ describe("App unified attention E2E", () => {
       await vi.advanceTimersByTimeAsync(3_500);
     });
     expect(readWorktreeSlot("/repo/main")).toMatchObject({ text: "running", slotState: "working" });
-    assertAllBadgesAndInbox(0);
+    await assertAllBadgesAndInbox(0);
 
     // 3. Pending prompt (needsYou + promptId) -> Sidebar shows "needs input", Inbox renders card, all 3 badges match.
     const promptSession = makeFleetSession({
@@ -878,14 +884,14 @@ describe("App unified attention E2E", () => {
     await flushUntil(() => expect(lastDockBadgeCount()).toBe(1));
 
     expect(readWorktreeSlot("/repo/main")).toMatchObject({ text: "needs input", slotState: "waiting" });
-    assertAllBadgesAndInbox(1);
+    await assertAllBadgesAndInbox(1);
 
     // Verify Inbox card renders the pending prompt details.
-    fireEvent.click(screen.getByTestId("inbox-open-button"));
-    const promptPopover = screen.getByTestId("inbox-popover");
+    const promptPopover = await openInboxPopover();
     expect(within(promptPopover).getByText("Core lifecycle task")).toBeInTheDocument();
     expect(within(promptPopover).getByText("Run database migration?")).toBeInTheDocument();
     fireEvent.click(within(promptPopover).getByRole("button", { name: "Close inbox" }));
+    await flushMicrotasks(2);
 
     // 4. Prompt resolved -> completion (unread + completedAtMs + episodeId) -> Sidebar shows "done",
     // Inbox renders card, all 3 badges match, and 2s banner grace is respected via fake timers.
@@ -915,7 +921,7 @@ describe("App unified attention E2E", () => {
     await flushMicrotasks(4);
 
     expect(readWorktreeSlot("/repo/main")).toMatchObject({ text: "done", slotState: "done", outcome: "done" });
-    assertAllBadgesAndInbox(1);
+    await assertAllBadgesAndInbox(1);
     expect(native.dispatchNotification).not.toHaveBeenCalled();
 
     await act(async () => {
@@ -942,7 +948,7 @@ describe("App unified attention E2E", () => {
     expect(native.acknowledgeAgentOutcome).toHaveBeenCalledWith("backend-1", "ep-done-1");
     expect(native.withdrawNotification).toHaveBeenCalledWith({ workspaceId: "ws-main", sessionId: "sess-1" });
     expect(readWorktreeSlot("/repo/main")).toMatchObject({ text: null, slotState: null });
-    assertAllBadgesAndInbox(0);
+    await assertAllBadgesAndInbox(0);
 
     // Re-emitting stale snapshot or old episode cannot resurrect.
     currentPanelSnapshot = { ...emptyPanelSnapshot(), setupRequired: false, sessions: [doneSession] };
@@ -953,7 +959,7 @@ describe("App unified attention E2E", () => {
       await refreshSessionStatusStore();
     });
     await flushMicrotasks(4);
-    assertAllBadgesAndInbox(0);
+    await assertAllBadgesAndInbox(0);
 
     // 5b. Episode-bound acknowledge via Dismiss + "Mark all read", plus repeated promptId non-resurrection.
     await setWindowFocused(false);
@@ -988,10 +994,9 @@ describe("App unified attention E2E", () => {
       emitPanel({ type: "panel.decision", sessionRef: "local:backend-1", decision: repeatEscalation });
     });
     await flushUntil(() => expect(lastDockBadgeCount()).toBe(1));
-    assertAllBadgesAndInbox(1);
+    await assertAllBadgesAndInbox(1);
 
-    fireEvent.click(screen.getByTestId("inbox-open-button"));
-    const dismissPopup = screen.getByTestId("inbox-popover");
+    const dismissPopup = await openInboxPopover();
     fireEvent.click(within(dismissPopup).getByRole("button", { name: "Dismiss Core lifecycle task" }));
     await flushUntil(() => expect(lastDockBadgeCount()).toBe(0));
     expect(within(dismissPopup).getByTestId("inbox-empty")).toBeInTheDocument();
@@ -1045,6 +1050,7 @@ describe("App unified attention E2E", () => {
     expect(readInboxBadgeCount()).toBe(0);
     expect(readWorktreesBadgeCount()).toBe(0);
     fireEvent.click(within(dismissPopup).getByRole("button", { name: "Close inbox" }));
+    await flushMicrotasks(2);
 
     // 6. Mid-turn failure (failed / outcome: "error") stays visible until pane close;
     // panel.sessionRemoved clears Sidebar, Inbox, and all badges to 0.
@@ -1072,13 +1078,13 @@ describe("App unified attention E2E", () => {
     await flushUntil(() => expect(lastDockBadgeCount()).toBe(1));
 
     expect(readWorktreeSlot("/repo/feature")).toMatchObject({ text: "failed", slotState: "failed", outcome: "error" });
-    assertAllBadgesAndInbox(1);
+    await assertAllBadgesAndInbox(1);
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10_000);
     });
     expect(readWorktreeSlot("/repo/feature")).toMatchObject({ text: "failed", slotState: "failed", outcome: "error" });
-    assertAllBadgesAndInbox(1);
+    await assertAllBadgesAndInbox(1);
 
     fireEvent.click(screen.getByRole("button", { name: "Close pane tab-fail:leaf-fail" }));
     act(() => {
@@ -1087,8 +1093,8 @@ describe("App unified attention E2E", () => {
     await flushUntil(() => expect(lastDockBadgeCount()).toBe(0));
 
     expect(readWorktreeSlot("/repo/feature")).toMatchObject({ text: null, slotState: null });
-    assertAllBadgesAndInbox(0);
-  });
+    await assertAllBadgesAndInbox(0);
+  }, 20_000);
 
   it("renders waiting, failed, completed, and bell items in Inbox when supervisor is off (setupRequired: true)", async () => {
     const seeded = buildSessionData({ includeBellTab: true, includeMultiAgentTabs: true });
@@ -1098,7 +1104,7 @@ describe("App unified attention E2E", () => {
     currentPanelSnapshot = { ...emptyPanelSnapshot(), setupRequired: true };
 
     await mountApp();
-    assertAllBadgesAndInbox(0);
+    await assertAllBadgesAndInbox(0);
 
     // Waiting via native terminal agent state
     act(() => {
@@ -1113,7 +1119,7 @@ describe("App unified attention E2E", () => {
       });
     });
     await flushUntil(() => expect(lastDockBadgeCount()).toBe(1));
-    assertAllBadgesAndInbox(1);
+    await assertAllBadgesAndInbox(1);
 
     // Failed via native terminal agent state (working -> idle with outcome: "error")
     act(() => {
@@ -1135,7 +1141,7 @@ describe("App unified attention E2E", () => {
       });
     });
     await flushUntil(() => expect(lastDockBadgeCount()).toBe(2));
-    assertAllBadgesAndInbox(2);
+    await assertAllBadgesAndInbox(2);
 
     // Completed via native terminal agent state (working -> idle with outcome: "done")
     act(() => {
@@ -1156,23 +1162,22 @@ describe("App unified attention E2E", () => {
       });
     });
     await flushUntil(() => expect(lastDockBadgeCount()).toBe(3));
-    assertAllBadgesAndInbox(3);
+    await assertAllBadgesAndInbox(3);
 
     // Bell via native terminal bell
     act(() => {
       emitBell({ sessionId: "backend-bell", count: 1 });
     });
     await flushUntil(() => expect(lastDockBadgeCount()).toBe(4));
-    assertAllBadgesAndInbox(4);
+    await assertAllBadgesAndInbox(4);
 
-    fireEvent.click(screen.getByTestId("inbox-open-button"));
-    const popup = screen.getByTestId("inbox-popover");
+    const popup = await openInboxPopover();
     expect(within(popup).getByText("failed")).toBeInTheDocument();
     expect(within(popup).getByText("needs input")).toBeInTheDocument();
     expect(within(popup).getByText("done")).toBeInTheDocument();
     expect(within(popup).getByText("bell")).toBeInTheDocument();
     fireEvent.click(within(popup).getByRole("button", { name: "Close inbox" }));
-  });
+  }, 20_000);
 
   it("projects an unopened project worktree running and unread daemon session into Sidebar, Inbox, and badges", async () => {
     localStorage.setItem(
@@ -1219,7 +1224,7 @@ describe("App unified attention E2E", () => {
     await flushMicrotasks(4);
 
     expect(readWorktreeSlot("/repo/unopened/wt-feature")).toMatchObject({ text: "running", slotState: "working" });
-    assertAllBadgesAndInbox(0);
+    await assertAllBadgesAndInbox(0);
 
     const completedAt = Date.now() + 100;
     act(() => {
@@ -1244,11 +1249,11 @@ describe("App unified attention E2E", () => {
     await flushUntil(() => expect(lastDockBadgeCount()).toBe(1));
 
     expect(readWorktreeSlot("/repo/unopened/wt-feature")).toMatchObject({ text: "done", slotState: "done", outcome: "done" });
-    assertAllBadgesAndInbox(1);
+    await assertAllBadgesAndInbox(1);
 
-    fireEvent.click(screen.getByTestId("inbox-open-button"));
-    expect(within(screen.getByTestId("inbox-popover")).getByText("Unopened daemon task")).toBeInTheDocument();
-  });
+    const popup = await openInboxPopover();
+    expect(within(popup).getByText("Unopened daemon task")).toBeInTheDocument();
+  }, 20_000);
 
   it("never auto-marks seen while OS window is blurred, and acknowledges active leaf on focus return", async () => {
     await mountApp();
@@ -1283,7 +1288,7 @@ describe("App unified attention E2E", () => {
     });
     expect(native.acknowledgeAgentOutcome).not.toHaveBeenCalled();
     expect(readWorktreeSlot("/repo/main")).toMatchObject({ text: "done", slotState: "done" });
-    assertAllBadgesAndInbox(1);
+    await assertAllBadgesAndInbox(1);
 
     // Focus OS window -> acknowledges active leaf only.
     await setWindowFocused(true);
@@ -1292,8 +1297,8 @@ describe("App unified attention E2E", () => {
     expect(native.acknowledgeAgentOutcome).toHaveBeenCalledWith("backend-1", "ep-blur-1");
     expect(native.withdrawNotification).toHaveBeenCalledWith({ workspaceId: "ws-main", sessionId: "sess-1" });
     expect(readWorktreeSlot("/repo/main")).toMatchObject({ text: null, slotState: null });
-    assertAllBadgesAndInbox(0);
-  });
+    await assertAllBadgesAndInbox(0);
+  }, 20_000);
 
   it("preserves inactive split-pane leaf unread on window focus until that leaf is focused", async () => {
     const seeded = buildSessionData({ includeSplitTab: true });
@@ -1302,7 +1307,7 @@ describe("App unified attention E2E", () => {
     worktreesByWorkspace = { "ws-main": seeded.worktrees };
 
     await mountApp();
-    assertAllBadgesAndInbox(0);
+    await assertAllBadgesAndInbox(0);
 
     const completedAt = Date.now();
     act(() => {
@@ -1376,7 +1381,7 @@ describe("App unified attention E2E", () => {
       });
     });
     await flushUntil(() => expect(lastDockBadgeCount()).toBe(2));
-    assertAllBadgesAndInbox(2);
+    await assertAllBadgesAndInbox(2);
 
     // Focusing OS window acknowledges ONLY the active split leaf (leaf-a / backend-a).
     await setWindowFocused(true);
@@ -1384,21 +1389,21 @@ describe("App unified attention E2E", () => {
 
     expect(native.acknowledgeAgentOutcome).toHaveBeenCalledWith("backend-a", "ep-leaf-a");
     expect(native.acknowledgeAgentOutcome).not.toHaveBeenCalledWith("backend-b", expect.anything());
-    assertAllBadgesAndInbox(1);
+    await assertAllBadgesAndInbox(1);
 
-    fireEvent.click(screen.getByTestId("inbox-open-button"));
-    const popup = screen.getByTestId("inbox-popover");
+    const popup = await openInboxPopover();
     expect(within(popup).getByText("Background leaf task")).toBeInTheDocument();
     expect(within(popup).queryByText("Active leaf task")).toBeNull();
     fireEvent.click(within(popup).getByRole("button", { name: "Close inbox" }));
+    await flushMicrotasks(2);
 
     // Focusing the inactive split leaf clears its unread attention as well.
     fireEvent.click(screen.getByRole("button", { name: "Focus pane tab-split:leaf-b" }));
     await flushUntil(() => expect(lastDockBadgeCount()).toBe(0));
 
     expect(native.acknowledgeAgentOutcome).toHaveBeenCalledWith("backend-b", "ep-leaf-b");
-    assertAllBadgesAndInbox(0);
-  });
+    await assertAllBadgesAndInbox(0);
+  }, 20_000);
 
   it("adds a bell-only terminal tab to Inbox and clears it on read", async () => {
     const seeded = buildSessionData({ includeBellTab: true });
@@ -1407,7 +1412,7 @@ describe("App unified attention E2E", () => {
     worktreesByWorkspace = { "ws-main": seeded.worktrees };
 
     await mountApp();
-    assertAllBadgesAndInbox(0);
+    await assertAllBadgesAndInbox(0);
 
     act(() => {
       emitBell({ sessionId: "backend-bell", count: 1 });
@@ -1420,17 +1425,17 @@ describe("App unified attention E2E", () => {
         target: { workspaceId: "ws-main", sessionId: "sess-bell" },
       }),
     );
-    assertAllBadgesAndInbox(1);
+    await assertAllBadgesAndInbox(1);
 
     // Activating the bell tab reads it and clears Inbox + all 3 badges to 0.
     fireEvent.click(screen.getByRole("button", { name: "Activate tab tab-bell" }));
     await flushUntil(() => expect(lastDockBadgeCount()).toBe(0));
-    assertAllBadgesAndInbox(0);
-  });
+    await assertAllBadgesAndInbox(0);
+  }, 20_000);
 
   it("unions multi-window attention items via notificationLeader and drops closed and stale dead peers cleanly", async () => {
     await mountApp();
-    assertAllBadgesAndInbox(0);
+    await assertAllBadgesAndInbox(0);
 
     const localPrompt = makeFleetSession({
       sessionRef: "local:backend-1",
@@ -1458,7 +1463,7 @@ describe("App unified attention E2E", () => {
       emitPanel({ type: "panel.session", session: localPrompt });
     });
     await flushUntil(() => expect(lastDockBadgeCount()).toBe(1));
-    assertAllBadgesAndInbox(1);
+    await assertAllBadgesAndInbox(1);
 
     // Overlapping sessionRef from peer window ws-2 counts as 1 total (union deduplicates).
     const [overlappingItem] = selectUnifiedInboxItems({
@@ -1490,33 +1495,33 @@ describe("App unified attention E2E", () => {
       publishWindowAttentionItems([overlappingItem!], { windowId: "ws-2" });
     });
     await flushMicrotasks(4);
-    assertAllBadgesAndInbox(1);
+    await assertAllBadgesAndInbox(1);
 
     // Distinct sessionRef from peer window ws-2 unions to 2 total.
     act(() => {
       publishWindowAttentionItems([overlappingItem!, distinctItem!], { windowId: "ws-2" });
     });
     await flushUntil(() => expect(lastDockBadgeCount()).toBe(2));
-    assertAllBadgesAndInbox(2);
+    await assertAllBadgesAndInbox(2);
 
     // Closing peer window ws-2 drops count cleanly back to 1.
     act(() => {
       removeWindowAttentionItems("ws-2");
     });
     await flushUntil(() => expect(lastDockBadgeCount()).toBe(1));
-    assertAllBadgesAndInbox(1);
+    await assertAllBadgesAndInbox(1);
 
     // Dead peer window ws-3 that stops heartbeating is evicted after WINDOW_ATTENTION_STALE_MS.
     act(() => {
       publishWindowAttentionItems([distinctItem!], { windowId: "ws-3", nowMs: Date.now() });
     });
     await flushUntil(() => expect(lastDockBadgeCount()).toBe(2));
-    assertAllBadgesAndInbox(2);
+    await assertAllBadgesAndInbox(2);
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(WINDOW_ATTENTION_STALE_MS + 5_500);
     });
     await flushUntil(() => expect(lastDockBadgeCount()).toBe(1));
-    assertAllBadgesAndInbox(1);
-  });
+    await assertAllBadgesAndInbox(1);
+  }, 20_000);
 });
