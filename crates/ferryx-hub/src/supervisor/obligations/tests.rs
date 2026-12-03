@@ -212,15 +212,18 @@ async fn overlapping_timers_post_one_holding_line() {
     let second = tokio::spawn(run_obligation_timer(pool.clone(), id, recorder.clone()));
     recorder.release_after_waits(2).await;
     recorder.holding.notified().await;
-    // The timer that lost the claim exits without posting; the winner sleeps for its next line.
-    let mut first = first;
-    let mut second = second;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::select! { _ = &mut first => {}, _ = &mut second => {} }
-    })
+    // The claim is atomic in SQL, so exactly one timer posts and the other's update matches no
+    // row. Both are aborted here instead of awaited: the winner loops back and sleeps for its
+    // next reminder line, so waiting for it to exit would only measure the clock.
+    assert_eq!(recorder.count.load(Ordering::SeqCst), 1);
+    let reminded: i64 = sqlx::query_scalar(
+        "SELECT reminded_count FROM owner_answer_obligations WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(recorder.count.load(Ordering::SeqCst), 1);
+    assert_eq!(reminded, 1);
     first.abort();
     second.abort();
 }
