@@ -1,4 +1,31 @@
+import { parseT3ThemeFile, type ThemeAppearance, type ThemeColorOverrides, type ThemeCollection } from "./themePalettes";
+
+/** Canonical pinned T3 ThemeFile v1; authored role maps never contain Ferryx tokens. */
+export type T3ThemeDocument = {
+  version: 1;
+  id: string;
+  name: string;
+  appearance: ThemeAppearance;
+  colors: ThemeColorOverrides;
+  variants?: Partial<Record<ThemeAppearance, ThemeColorOverrides>>;
+  css?: string;
+  collection?: ThemeCollection;
+  author?: string;
+  description?: string;
+  seed?: { canvas: string; accent: string };
+};
+
+/** Wave 1-3 compatibility: variants remain token maps; variantRoles retains T3 roles. */
+export type T3ThemeBridgeDocument = ThemeDocumentV1 & {
+  appearance: ThemeAppearance;
+  colors: ThemeColorOverrides;
+};
+
 export type ThemeDocumentV1 = {
+  appearance?: ThemeAppearance;
+  colors?: ThemeColorOverrides;
+  author?: string;
+  description?: string;
   version: 1;
   id: string;
   name: string;
@@ -62,116 +89,257 @@ function hue(value: string): number | null {
   return Number.isFinite(degrees) ? ((degrees % 360) + 360) % 360 : null;
 }
 
-/** Strict supported CSS colour syntax, independent of browser CSS parsers; RGB is rounded/clamped to sRGB. */
-export function parseThemeColor(raw: string): ThemeColor | null {
+// CSS Color 4 conversion uses D50 Lab adapted to D65, then linear sRGB.
+const NAMED_COLORS: Record<string, number[]> = {
+	aliceblue: [240, 248, 255],
+	antiquewhite: [250, 235, 215],
+	aqua: [0, 255, 255],
+	aquamarine: [127, 255, 212],
+	azure: [240, 255, 255],
+	beige: [245, 245, 220],
+	bisque: [255, 228, 196],
+	black: [0, 0, 0],
+	blanchedalmond: [255, 235, 205],
+	blue: [0, 0, 255],
+	blueviolet: [138, 43, 226],
+	brown: [165, 42, 42],
+	burlywood: [222, 184, 135],
+	cadetblue: [95, 158, 160],
+	chartreuse: [127, 255, 0],
+	chocolate: [210, 105, 30],
+	coral: [255, 127, 80],
+	cornflowerblue: [100, 149, 237],
+	cornsilk: [255, 248, 220],
+	crimson: [220, 20, 60],
+	cyan: [0, 255, 255],
+	darkblue: [0, 0, 139],
+	darkcyan: [0, 139, 139],
+	darkgoldenrod: [184, 134, 11],
+	darkgray: [169, 169, 169],
+	darkgreen: [0, 100, 0],
+	darkgrey: [169, 169, 169],
+	darkkhaki: [189, 183, 107],
+	darkmagenta: [139, 0, 139],
+	darkolivegreen: [85, 107, 47],
+	darkorange: [255, 140, 0],
+	darkorchid: [153, 50, 204],
+	darkred: [139, 0, 0],
+	darksalmon: [233, 150, 122],
+	darkseagreen: [143, 188, 143],
+	darkslateblue: [72, 61, 139],
+	darkslategray: [47, 79, 79],
+	darkslategrey: [47, 79, 79],
+	darkturquoise: [0, 206, 209],
+	darkviolet: [148, 0, 211],
+	deeppink: [255, 20, 147],
+	deepskyblue: [0, 191, 255],
+	dimgray: [105, 105, 105],
+	dimgrey: [105, 105, 105],
+	dodgerblue: [30, 144, 255],
+	firebrick: [178, 34, 34],
+	floralwhite: [255, 250, 240],
+	forestgreen: [34, 139, 34],
+	fuchsia: [255, 0, 255],
+	gainsboro: [220, 220, 220],
+	ghostwhite: [248, 248, 255],
+	gold: [255, 215, 0],
+	goldenrod: [218, 165, 32],
+	gray: [128, 128, 128],
+	green: [0, 128, 0],
+	greenyellow: [173, 255, 47],
+	grey: [128, 128, 128],
+	honeydew: [240, 255, 240],
+	hotpink: [255, 105, 180],
+	indianred: [205, 92, 92],
+	indigo: [75, 0, 130],
+	ivory: [255, 255, 240],
+	khaki: [240, 230, 140],
+	lavender: [230, 230, 250],
+	lavenderblush: [255, 240, 245],
+	lawngreen: [124, 252, 0],
+	lemonchiffon: [255, 250, 205],
+	lightblue: [173, 216, 230],
+	lightcoral: [240, 128, 128],
+	lightcyan: [224, 255, 255],
+	lightgoldenrodyellow: [250, 250, 210],
+	lightgray: [211, 211, 211],
+	lightgreen: [144, 238, 144],
+	lightgrey: [211, 211, 211],
+	lightpink: [255, 182, 193],
+	lightsalmon: [255, 160, 122],
+	lightseagreen: [32, 178, 170],
+	lightskyblue: [135, 206, 250],
+	lightslategray: [119, 136, 153],
+	lightslategrey: [119, 136, 153],
+	lightsteelblue: [176, 196, 222],
+	lightyellow: [255, 255, 224],
+	lime: [0, 255, 0],
+	limegreen: [50, 205, 50],
+	linen: [250, 240, 230],
+	magenta: [255, 0, 255],
+	maroon: [128, 0, 0],
+	mediumaquamarine: [102, 205, 170],
+	mediumblue: [0, 0, 205],
+	mediumorchid: [186, 85, 211],
+	mediumpurple: [147, 112, 219],
+	mediumseagreen: [60, 179, 113],
+	mediumslateblue: [123, 104, 238],
+	mediumspringgreen: [0, 250, 154],
+	mediumturquoise: [72, 209, 204],
+	mediumvioletred: [199, 21, 133],
+	midnightblue: [25, 25, 112],
+	mintcream: [245, 255, 250],
+	mistyrose: [255, 228, 225],
+	moccasin: [255, 228, 181],
+	navajowhite: [255, 222, 173],
+	navy: [0, 0, 128],
+	oldlace: [253, 245, 230],
+	olive: [128, 128, 0],
+	olivedrab: [107, 142, 35],
+	orange: [255, 165, 0],
+	orangered: [255, 69, 0],
+	orchid: [218, 112, 214],
+	palegoldenrod: [238, 232, 170],
+	palegreen: [152, 251, 152],
+	paleturquoise: [175, 238, 238],
+	palevioletred: [219, 112, 147],
+	papayawhip: [255, 239, 213],
+	peachpuff: [255, 218, 185],
+	peru: [205, 133, 63],
+	pink: [255, 192, 203],
+	plum: [221, 160, 221],
+	powderblue: [176, 224, 230],
+	purple: [128, 0, 128],
+	rebeccapurple: [102, 51, 153],
+	red: [255, 0, 0],
+	rosybrown: [188, 143, 143],
+	royalblue: [65, 105, 225],
+	saddlebrown: [139, 69, 19],
+	salmon: [250, 128, 114],
+	sandybrown: [244, 164, 96],
+	seagreen: [46, 139, 87],
+	seashell: [255, 245, 238],
+	sienna: [160, 82, 45],
+	silver: [192, 192, 192],
+	skyblue: [135, 206, 235],
+	slateblue: [106, 90, 205],
+	slategray: [112, 128, 144],
+	slategrey: [112, 128, 144],
+	snow: [255, 250, 250],
+	springgreen: [0, 255, 127],
+	steelblue: [70, 130, 180],
+	tan: [210, 180, 140],
+	teal: [0, 128, 128],
+	thistle: [216, 191, 216],
+	tomato: [255, 99, 71],
+	turquoise: [64, 224, 208],
+	violet: [238, 130, 238],
+	wheat: [245, 222, 179],
+	white: [255, 255, 255],
+	whitesmoke: [245, 245, 245],
+	yellow: [255, 255, 0],
+	yellowgreen: [154, 205, 50],
+};
+const decode = (c: number) => Math.abs(c) <= .04045 ? c / 12.92 : Math.sign(c) * ((Math.abs(c) + .055) / 1.055) ** 2.4;
+const encode = (c: number) => Math.abs(c) <= .0031308 ? c * 12.92 : Math.sign(c) * (1.055 * Math.abs(c) ** (1 / 2.4) - .055);
+const matrix = (m: number[][], v: number[]) => m.map(row => row.reduce((sum, c, i) => sum + c * v[i], 0));
+
+/** Unclipped sRGB channels preserve wide-gamut color for canonical OKLCH conversion. */
+export function parseThemeColorUnclipped(raw: string): ThemeColor | null {
   const value = raw.trim().toLowerCase();
+  if (value === "transparent") return [0, 0, 0, 0];
+  if (Object.prototype.hasOwnProperty.call(NAMED_COLORS, value)) return [...NAMED_COLORS[value], 1] as ThemeColor;
   if (/^#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$/.test(value)) {
     let hex = value.slice(1);
-    if (hex.length <= 4) hex = [...hex].map((char) => char + char).join("");
-    return [parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16), parseInt(hex.slice(4, 6), 16),
-      hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1];
+    if (hex.length <= 4) hex = [...hex].map(c => c + c).join("");
+    return [parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16), parseInt(hex.slice(4, 6), 16), hex.length === 8 ? parseInt(hex.slice(6), 16) / 255 : 1];
   }
-  const match = /^(rgb|rgba|hsl|hsla|oklch)\(([^()]*)\)$/.exec(value);
+  const match = /^(rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color)\(([^()]*)\)$/.exec(value);
   if (!match) return null;
   const [, kind, body] = match;
-  const comma = body.includes(",");
-  if (comma && (kind === "oklch" || body.includes("/"))) return null;
   let channels: string[];
   let alphaText: string | undefined;
-  if (comma) {
-    const parts = body.split(",").map((part) => part.trim());
-    if (parts.length !== (kind.endsWith("a") ? 4 : 3)) return null;
-    channels = parts.slice(0, 3);
-    alphaText = parts[3];
-    // Legacy RGB does not mix percentage and number channels.
-    if (kind.startsWith("rgb") && channels.some((part) => part.endsWith("%")) && !channels.every((part) => part.endsWith("%"))) return null;
+  if (body.includes(",")) {
+    if (!["rgb", "rgba", "hsl", "hsla"].includes(kind) || body.includes("/")) return null;
+    const parts = body.split(",").map(p => p.trim());
+    if ((parts.length !== 3 && parts.length !== 4) || parts.includes("none")) return null;
+    channels = parts.slice(0, 3); alphaText = parts[3];
+    if (kind.startsWith("rgb") && channels.some(c => c.endsWith("%")) && !channels.every(c => c.endsWith("%"))) return null;
   } else {
     const parts = body.split("/");
     if (parts.length > 2) return null;
-    channels = parts[0].trim().split(/\s+/);
-    alphaText = parts[1]?.trim();
-    if (channels.length !== 3 || alphaText === "") return null;
+    channels = parts[0].trim().split(/\s+/); alphaText = parts[1]?.trim();
+    if (alphaText === "") return null;
   }
-  const alpha = alphaText === undefined ? 1 : numeric(alphaText, 1);
+  const space = kind === "color" ? channels.shift() : undefined;
+  if (channels.length !== 3) return null;
+  const alpha = alphaText === undefined ? 1 : alphaText === "none" ? 0 : numeric(alphaText, 1);
   if (alpha === null) return null;
+  channels = channels.map(c => c === "none" ? "0" : c);
   let rgb: number[];
   if (kind.startsWith("rgb")) {
-    const values = channels.map((channel) => numeric(channel, 255));
-    if (values.some((channel) => channel === null)) return null;
-    rgb = values as number[];
-  } else if (kind.startsWith("hsl")) {
+    const v = channels.map(c => numeric(c, 255));
+    if (v.some(c => c === null)) return null;
+    rgb = (v as number[]).map(c => clamp(c, 255));
+  } else if (kind.startsWith("hsl") || kind === "hwb") {
     const h = hue(channels[0]);
-    if (h === null || !channels[1].endsWith("%") || !channels[2].endsWith("%")) return null;
-    const s = numeric(channels[1], 1);
-    const l = numeric(channels[2], 1);
-    if (s === null || l === null) return null;
-    const saturation = clamp(s);
-    const lightness = clamp(l);
-    const a = saturation * Math.min(lightness, 1 - lightness);
-    rgb = [0, 8, 4].map((offset) => {
-      const k = (offset + h / 30) % 12;
-      return 255 * (lightness - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)));
-    });
+    if (h === null || !channels.slice(1).every(c => c.endsWith("%") || c === "0")) return null;
+    const v = channels.slice(1).map(c => numeric(c, 1));
+    if (v.some(c => c === null)) return null;
+    const [x, y] = (v as number[]).map(c => clamp(c));
+    const pure = [0, 8, 4].map(offset => { const k = (offset + h / 30) % 12; return .5 - .5 * Math.max(-1, Math.min(k - 3, 9 - k, 1)); });
+    rgb = kind === "hwb" ? pure.map(c => 255 * (x + y >= 1 ? x / (x + y) : c * (1 - x - y) + x))
+      : pure.map(c => 255 * (y + (2 * c - 1) * x * Math.min(y, 1 - y)));
+  } else if (kind === "color") {
+    if (space !== "srgb" && space !== "display-p3") return null;
+    const v = channels.map(c => numeric(c, 1));
+    if (v.some(c => c === null)) return null;
+    rgb = space === "srgb" ? (v as number[]).map(c => c * 255)
+      : matrix([[1.2249401763, -.2249401763, 0], [-.0420569547, 1.0420569547, 0], [-.0196375546, -.0786360456, 1.0982736002]], (v as number[]).map(decode)).map(c => encode(c) * 255);
   } else {
-    const l = numeric(channels[0], 1);
-    const c = numeric(channels[1], .4);
-    const h = hue(channels[2]);
-    if (l === null || c === null || h === null) return null;
-    const a = Math.max(0, c) * Math.cos(h * Math.PI / 180);
-    const b = Math.max(0, c) * Math.sin(h * Math.PI / 180);
-    const lightness = clamp(l);
-    const ll = (lightness + .3963377774 * a + .2158037573 * b) ** 3;
-    const mm = (lightness - .1055613458 * a - .0638541728 * b) ** 3;
-    const ss = (lightness - .0894841775 * a - 1.291485548 * b) ** 3;
-    rgb = [4.0767416621 * ll - 3.3077115913 * mm + .2309699292 * ss,
-      -1.2684380046 * ll + 2.6097574011 * mm - .3413193965 * ss,
-      -.0041960863 * ll - .7034186147 * mm + 1.707614701 * ss]
-      .map((linear) => 255 * (linear <= .0031308 ? 12.92 * linear : 1.055 * linear ** (1 / 2.4) - .055));
+    const ok = kind.startsWith("ok");
+    const polar = kind.endsWith("lch");
+    const L = numeric(channels[0], ok ? 1 : 100);
+    const c1 = numeric(channels[1], ok ? .4 : polar ? 150 : 125);
+    const c2 = polar ? hue(channels[2]) : numeric(channels[2], ok ? .4 : 125);
+    if (L === null || c1 === null || c2 === null) return null;
+    const a = polar ? Math.max(0, c1) * Math.cos(c2 * Math.PI / 180) : c1;
+    const b = polar ? Math.max(0, c1) * Math.sin(c2 * Math.PI / 180) : c2;
+    let linear: number[];
+    if (ok) {
+      const l = clamp(L);
+      linear = matrix([[4.0767416621, -3.3077115913, .2309699292], [-1.2684380046, 2.6097574011, -.3413193965], [-.0041960863, -.7034186147, 1.707614701]], [(l + .3963377774*a + .2158037573*b)**3, (l - .1055613458*a - .0638541728*b)**3, (l - .0894841775*a - 1.291485548*b)**3]);
+    } else {
+      const fy = (clamp(L, 100) + 16) / 116;
+      const f = (t: number) => t > 6/29 ? t**3 : 3*(6/29)**2*(t - 4/29);
+      const xyz50 = [f(fy + a/500)*.9642956764, f(fy), f(fy - b/200)*.8251046025];
+      const xyz65 = matrix([[.9554734215, -.0230984549, .0632592432], [-.0283697093, 1.0099953981, .0210414412], [.0123140149, -.0205076493, 1.3303659262]], xyz50);
+      linear = matrix([[3.2409699419, -1.5373831776, -.4986107603], [-.9692436363, 1.8759675015, .0415550574], [.0556300797, -.2039769589, 1.0569715142]], xyz65);
+    }
+    rgb = linear.map(c => encode(c) * 255);
   }
-  return [Math.round(clamp(rgb[0], 255)), Math.round(clamp(rgb[1], 255)), Math.round(clamp(rgb[2], 255)), clamp(alpha)];
+  if (!rgb.every(Number.isFinite)) return null;
+  return [...rgb, clamp(alpha)] as ThemeColor;
 }
 
-function over(foreground: ThemeColor, background: ThemeColor): ThemeColor {
-  const alpha = foreground[3] + background[3] * (1 - foreground[3]);
-  if (!alpha) return [0, 0, 0, 0];
-  return [0, 1, 2].map((i) =>
-    (foreground[i] * foreground[3] + background[i] * background[3] * (1 - foreground[3])) / alpha)
-    .concat(alpha) as ThemeColor;
-}
-
-function luminance(color: ThemeColor): number {
-  const values = color.slice(0, 3).map((channel) => {
-    const value = channel / 255;
-    return value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4;
-  });
-  return .2126 * values[0] + .7152 * values[1] + .0722 * values[2];
-}
-
-function contrastErrors(base: "dark" | "light", colors: Map<string, ThemeColor>): ThemeValidationError[] {
-  // --chat-screen is the existing chat canvas (there is no --chat-background token).
-  const defaults: Record<string, string> = base === "dark"
-    ? { "--chat-screen": "#0a0a0a", "--chat-surface": "#111111", "--chat-foreground": "#f5f5f5", "--chat-primary": "#346bf1", "--chat-primary-foreground": "#ffffff" }
-    : { "--chat-screen": "#ffffff", "--chat-surface": "#f4f4f5", "--chat-foreground": "#0a0a0a", "--chat-primary": "#1d4ed8", "--chat-primary-foreground": "#ffffff" };
-  const color = (token: string): ThemeColor => colors.get(token) ?? parseThemeColor(defaults[token])!;
-  const canvas: ThemeColor = base === "dark" ? [10, 10, 10, 1] : [255, 255, 255, 1];
-  const screen = over(color("--chat-screen"), canvas);
-  const errors: ThemeValidationError[] = [];
-  for (const [foreground, background] of [
-    ["--chat-foreground", "--chat-surface"], ["--chat-foreground", "--chat-screen"],
-    ["--chat-primary-foreground", "--chat-primary"],
-  ]) {
-    const bg = over(color(background), screen);
-    const fg = over(color(foreground), bg);
-    const a = luminance(fg);
-    const b = luminance(bg);
-    const ratio = (Math.max(a, b) + .05) / (Math.min(a, b) + .05);
-    if (ratio < 4.5) errors.push({ path: `tokens.${foreground}`, message: `${foreground} on ${background} must reach 4.5:1 contrast (received ${ratio.toFixed(2)}:1).` });
-  }
-  return errors;
+export function parseThemeColor(raw: string): ThemeColor | null {
+  const color = parseThemeColorUnclipped(raw);
+  return color ? [Math.round(clamp(color[0], 255)), Math.round(clamp(color[1], 255)), Math.round(clamp(color[2], 255)), color[3]] : null;
 }
 
 /** Validates untrusted JSON values atomically: no throwing or dropping invalid fields. CSS scoping belongs to the applier. */
 export function parseThemeDocument(raw: unknown): ThemeDocumentResult {
+  if (raw && typeof raw === "object" && "appearance" in raw) {
+    // Curated bridges may use reserved ids; only user-published parsing forbids them.
+    const source = raw as Record<string, unknown>;
+    const canonical = "tokens" in source ? { ...source, variants: source.variantRoles } : source;
+    const result = parseT3ThemeFile(canonical, { allowReservedId: true });
+    return result.ok ? { ok: true, doc: result.doc } : result;
+  }
+  return parseLegacyThemeDocument(raw);
+}
+
+export function parseLegacyThemeDocument(raw: unknown): ThemeDocumentResult {
   const errors: ThemeValidationError[] = [];
   const error = (path: string, message: string) => { errors.push({ path, message }); };
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -187,10 +355,9 @@ export function parseThemeDocument(raw: unknown): ThemeDocumentResult {
   }
   if (source.version !== 1) error("version", "Expected theme document version 1.");
   if (typeof source.id !== "string" || !/^[a-z0-9][a-z0-9-]{1,63}$/.test(source.id)) error("id", "Use 2-64 lowercase letters, digits or hyphens, starting with a letter or digit.");
-  if (typeof source.name !== "string" || !source.name.trim() || source.name.length > 64) error("name", "Expected a nonblank name of at most 64 characters.");
+  if (typeof source.name !== "string" || source.name.trim().length < 2 || source.name.length > 64) error("name", "Expected a nonblank name of at most 64 characters.");
   if (source.base !== "dark" && source.base !== "light") error("base", "Expected dark or light.");
   const tokens: Record<string, string> = {};
-  const colors = new Map<string, ThemeColor>();
   if (!source.tokens || typeof source.tokens !== "object" || Array.isArray(source.tokens)) error("tokens", "Expected a colour token object.");
   else {
     const entries = Object.entries(source.tokens);
@@ -203,7 +370,7 @@ export function parseThemeDocument(raw: unknown): ThemeDocumentResult {
       } else {
         const parsed = typeof value === "string" ? parseThemeColor(value) : null;
         if (!parsed) error(`tokens.${key}`, "Expected a hex, rgb()/rgba(), hsl()/hsla() or oklch() colour; references and other values are not allowed.");
-        else { tokens[key] = value as string; colors.set(key, parsed); }
+        else { tokens[key] = value as string; }
       }
     }
   }
@@ -272,7 +439,7 @@ export function parseThemeDocument(raw: unknown): ThemeDocumentResult {
       collection = { id: c.id, label: c.label };
     }
   }
-  if (errors.length === 0 && (source.base === "dark" || source.base === "light")) errors.push(...contrastErrors(source.base, colors));
+
   if (errors.length) return { ok: false, errors };
   return { ok: true, doc: {
     version: 1, id: source.id as string, name: source.name as string, base: source.base as "dark" | "light", tokens,

@@ -10,6 +10,7 @@ import {
   useApplyAppearanceSettings,
 } from "../lib/appearanceSettings";
 import { APPEARANCE_SETTINGS_STORAGE_KEY } from "../lib/storageKeys";
+import { parseThemeColor } from "../lib/themeDocument";
 import { RemoteAppearanceButton, RemoteAppearanceSheet } from "./appearance/RemoteAppearanceSheet";
 import { RemoteApp } from "./RemoteApp";
 
@@ -104,21 +105,21 @@ describe("RemoteApp appearance", () => {
     openAppearance();
     fireEvent.change(screen.getByRole("combobox", { name: "Theme" }), { target: { value: "custom:remote-light" } });
     const remoteBackground = document.documentElement.style.getPropertyValue("--background");
-    expect(remoteBackground).toBe("#ffffff");
+    expect(parseThemeColor(remoteBackground)).toEqual([255, 255, 255, 1]);
     expect(document.documentElement.dataset.theme).toBe("light");
     const desktopRoot = document.createElement("div");
     applyAppearanceSettings(loadAppearanceSettings(), desktopRoot);
     expect(desktopRoot.style.getPropertyValue("--background")).toBe(remoteBackground);
     fireEvent.click(screen.getByRole("button", { name: "Cycle theme" }));
     expect(loadAppearanceSettings().activeCustomThemeId).toBeNull();
-    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.documentElement.dataset.theme).toBe("light");
     expect(document.documentElement.style.getPropertyValue("--background")).toBe("");
   });
 
   it("shows retained corrupt-storage diagnostics while booting into charcoal", () => {
     localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, "{broken");
     render(<Surface />);
-    expect(document.documentElement.dataset.theme).toBe("charcoal");
+    expect(document.documentElement.dataset.theme).toBe("dark");
     openAppearance();
     expect(screen.getByRole("alert")).toBeInTheDocument();
     expect(localStorage.getItem(APPEARANCE_SETTINGS_STORAGE_KEY)).toBe("{broken");

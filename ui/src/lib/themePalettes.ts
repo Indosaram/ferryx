@@ -2,7 +2,7 @@
 // packages/shared/src/themePreview.ts, and apps/web/src/themePalette.ts.
 // Pure zero-dependency OKLCH palette derivation, curated T3 Code presets, and Ferryx token mapping.
 
-import { parseThemeColor, THEME_TOKEN_ALLOWLIST, type ThemeDocumentV1 } from "./themeDocument";
+import { parseThemeColor, parseThemeColorUnclipped, THEME_TOKEN_ALLOWLIST, type ThemeDocumentV1, type T3ThemeBridgeDocument } from "./themeDocument";
 
 export const CURATED_THEME_IDS = ["t3-chat", "grove", "ocean", "ember", "iris"] as const;
 export type CuratedThemeId = (typeof CURATED_THEME_IDS)[number];
@@ -105,6 +105,8 @@ export type ThemeDefinition = Readonly<{
   collection?: Readonly<{ id: string; label: string }>;
   sidebarArtwork?: boolean;
   managed?: boolean;
+  author?: string;
+  description?: string;
   /** Custom styles for web and desktop. */
   css?: string;
 }>;
@@ -934,6 +936,11 @@ export function getCuratedTheme(id: string): ThemeDefinition | null {
   return CURATED_THEME_MAP.get(id) ?? null;
 }
 
+/** Pinned T3 defaults are the T3 Chat palette, not the standard T3 Code palette. */
+export function getDefaultThemeColors(appearance: ThemeAppearance): ThemeColors {
+  return appearance === "light" ? T3_CHAT_THEME.colors : T3_CHAT_THEME.variants!.dark!;
+}
+
 export function getStandardThemeColors(appearance: ThemeAppearance): ThemeColors {
   return appearance === "light" ? T3_CODE_LIGHT_THEME_COLORS : T3_CODE_DARK_THEME_COLORS;
 }
@@ -945,9 +952,9 @@ export function getThemeModes(theme: Pick<ThemeDefinition, "appearance" | "varia
   return modes;
 }
 
-export function getThemeColorsForMode(theme: ThemeDefinition, appearance: ThemeAppearance): ThemeColors {
+export function getThemeColorsForMode(theme: ThemeDefinition, appearance: ThemeAppearance): ThemeColors | null {
   if (theme.appearance === appearance) return theme.colors;
-  return theme.variants?.[appearance] ?? theme.colors;
+  return theme.variants?.[appearance] ?? null;
 }
 
 export type ThemeRgbColor = Readonly<{ r: number; g: number; b: number }>;
@@ -964,7 +971,7 @@ function clamp(v: number, min = 0, max = 1): number {
 
 function srgbToLinear(c: number): number {
   const v = c / 255;
-  return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  return Math.abs(v) <= 0.04045 ? v / 12.92 : Math.sign(v) * ((Math.abs(v) + 0.055) / 1.055) ** 2.4;
 }
 
 function linearToSrgb(v: number): number {
@@ -1043,16 +1050,20 @@ export function parseColorToRgb(value: string): ThemeRgbColor | null {
 }
 
 export function themeColorToHex(value: string): string | null {
-  const rgb = parseColorToRgb(value);
-  return rgb ? rgbToHex(rgb) : null;
+  const parsed = parseThemeColor(value);
+  if (!parsed) return null;
+  const hex = rgbToHex({ r: parsed[0], g: parsed[1], b: parsed[2] });
+  return parsed[3] < 1 ? hex + Math.round(parsed[3] * 255).toString(16).padStart(2, "0") : hex;
 }
 
+/** Normalize without clipping P3/OKLCH to the sRGB gamut or discarding alpha. */
 export function toCanonicalThemeColor(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  const parsed = parseThemeColor(trimmed);
+  const parsed = parseThemeColorUnclipped(value);
   if (!parsed) return null;
-  return trimmed;
+  const color = rgbToOklch({ r: parsed[0], g: parsed[1], b: parsed[2] });
+  const css = oklchToCss(color);
+  return parsed[3] < 1 ? `${css.slice(0, -1)} / ${formatNum(parsed[3], 6)})` : css;
 }
 
 export function solveOklchLightness(
@@ -1319,18 +1330,14 @@ export function createVividThemeColors(
 
 /** Maps a 61-role T3 Code ThemeColors object into Ferryx's allowlisted CSS token map. */
 export function themeColorsToFerryxTokens(colors: ThemeColors): Record<string, string> {
-  const hex = (v: string) => themeColorToHex(v) ?? v;
+  const hex = (v: string) => v;
   const chatScreen = hex(colors.canvas);
   const chatSurface = hex(colors.surface);
-  const chatForeground = readableThemeColorOn(
-    readableThemeColorOn(hex(colors.text), chatScreen, 4.6),
-    chatSurface,
-    4.6,
-  );
-  const chatPrimary = hex(colors.accent);
-  const chatPrimaryForeground = readableThemeColorOn(hex(colors.accentForeground), chatPrimary, 4.6);
-  const chatLink = readableThemeColorOn(hex(colors.messageAction), chatScreen, 4.5);
-  const chatCode = readableThemeColorOn(hex(colors.codeForeground), hex(colors.codeBackground), 4.5);
+  const chatForeground = colors.text;
+  const chatPrimary = colors.accent;
+  const chatPrimaryForeground = colors.accentForeground;
+  const chatLink = colors.messageAction;
+  const chatCode = colors.codeForeground;
   const workingSolid = hex(colors.update);
   const workingContainer = hex(colors.updateSurface);
   const warningSolid = hex(colors.warning);
@@ -1361,7 +1368,7 @@ export function themeColorsToFerryxTokens(colors: ThemeColors): Record<string, s
     "--accent-foreground": hex(colors.accentSurfaceForeground),
     "--surface-hover": hex(colors.toolbarControlHover),
     "--destructive": errorSolid,
-    "--destructive-foreground": readableThemeColorOn(hex(colors.errorForeground), errorSolid, 4.5),
+    "--destructive-foreground": colors.errorForeground,
     "--border": hex(colors.border),
     "--input": hex(colors.input),
     "--ring": hex(colors.focus),
@@ -1385,22 +1392,22 @@ export function themeColorsToFerryxTokens(colors: ThemeColors): Record<string, s
     "--status-working-solid": workingSolid,
     "--status-working-container": workingContainer,
     "--status-working-border": workingSolid,
-    "--status-working-on-container": readableThemeColorOn(hex(colors.updateForeground), workingContainer, 4.6),
+    "--status-working-on-container": colors.updateForeground,
     "--status-warning": warningSolid,
     "--status-warning-solid": warningSolid,
     "--status-warning-container": warningContainer,
     "--status-warning-border": warningSolid,
-    "--status-warning-on-container": readableThemeColorOn(hex(colors.warningForeground), warningContainer, 4.6),
+    "--status-warning-on-container": colors.warningForeground,
     "--status-success": successSolid,
     "--status-success-solid": successSolid,
     "--status-success-container": successContainer,
     "--status-success-border": successSolid,
-    "--status-success-on-container": readableThemeColorOn(successSolid, successContainer, 4.6),
+    "--status-success-on-container": successSolid,
     "--status-idle": idleSolid,
     "--status-idle-solid": idleSolid,
     "--status-idle-container": idleContainer,
     "--status-idle-border": idleSolid,
-    "--status-idle-on-container": readableThemeColorOn(idleSolid, idleContainer, 4.6),
+    "--status-idle-on-container": idleSolid,
     "--chat-screen": chatScreen,
     "--chat-surface": chatSurface,
     "--chat-surface-raised": hex(colors.surfaceRaised),
@@ -1439,13 +1446,36 @@ export type TerminalThemePalette = Readonly<{
   selectionBackground: string;
 }>;
 
+/** Native terminal colors must be opaque: composite every authored alpha onto canvas. */
 export function themeColorsToTerminalPalette(colors: ThemeColors): TerminalThemePalette {
-  return {
-    background: themeColorToHex(colors.terminalBackground) ?? "#282c34",
-    foreground: themeColorToHex(colors.terminalForeground) ?? "#fafafa",
-    cursor: themeColorToHex(colors.terminalCursor) ?? "#e5e5e5",
-    selectionBackground: themeColorToHex(colors.terminalSelection) ?? "#40454f",
+  const canvas = parseThemeColor(colors.canvas)!;
+  const solid = (value: string) => {
+    const color = parseThemeColor(value)!;
+    return rgbToHex({
+      r: color[0] * color[3] + canvas[0] * (1 - color[3]),
+      g: color[1] * color[3] + canvas[1] * (1 - color[3]),
+      b: color[2] * color[3] + canvas[2] * (1 - color[3]),
+    });
   };
+  return {
+    background: solid(colors.terminalBackground),
+    foreground: solid(colors.terminalForeground),
+    cursor: solid(colors.terminalCursor),
+    selectionBackground: solid(colors.terminalSelection),
+  };
+}
+
+/** Derived companions are separate from the authorable token map. */
+export function themeTokensWithCompanions(tokens: Readonly<Record<string, string>>): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(tokens)) {
+    const color = parseThemeColor(value);
+    if (!color || !THEME_TOKEN_ALLOWLIST.has(key)) continue;
+    result[key] = value;
+    result[`${key}-rgb`] = color.slice(0, 3).join(", ");
+    result[`${key}-alpha`] = String(color[3]);
+  }
+  return result;
 }
 
 export function themeIdFromName(name: string): string {
@@ -1455,18 +1485,18 @@ export function themeIdFromName(name: string): string {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 48);
-  return slug.length >= 2 ? slug : `theme-${slug || "custom"}`;
+  return slug || "custom-theme";
 }
 
 export function isValidThemeId(id: unknown): id is string {
-  return typeof id === "string" && /^[a-z0-9][a-z0-9-]{1,63}$/.test(id);
+  return typeof id === "string" && /^[a-z0-9][a-z0-9-]{0,47}$/.test(id);
 }
 
 /** Converts a curated or imported ThemeDefinition into a Ferryx ThemeDocumentV1. */
 export function themeDefinitionToDocument(
   def: ThemeDefinition,
   seed?: { canvas: string; accent: string },
-): ThemeDocumentV1 {
+): T3ThemeBridgeDocument {
   const baseTokens = themeColorsToFerryxTokens(def.colors);
   const variants: Partial<Record<ThemeAppearance, Record<string, string>>> = {};
   const variantRoles: Partial<Record<ThemeAppearance, Partial<Record<ThemeColorRole, string>>>> = {};
@@ -1483,13 +1513,18 @@ export function themeDefinitionToDocument(
     version: 1,
     id: def.id,
     name: def.label,
+    appearance: def.appearance,
+    colors: { ...def.colors },
     base: def.appearance,
     tokens: baseTokens,
     roles: { ...def.colors },
     ...(Object.keys(variants).length > 0 ? { variants, variantRoles } : {}),
     ...(def.collection ? { collection: def.collection } : {}),
+    ...(def.author !== undefined ? { author: def.author } : {}),
+    ...(def.description !== undefined ? { description: def.description } : {}),
     ...(seed ? { seed } : {}),
-    ...(def.css ? { css: def.css, cssScope: "app" as const } : {}),
+    ...(def.css !== undefined ? { css: def.css } : {}),
+    cssScope: "app",
   };
 }
 
@@ -1498,8 +1533,9 @@ export function resolveDocumentRoles(
   doc: ThemeDocumentV1,
   targetAppearance?: ThemeAppearance,
 ): ThemeColors {
-  const appearance = targetAppearance ?? doc.base;
-  const fallback = getStandardThemeColors(appearance);
+  const requested = targetAppearance ?? doc.base;
+  const appearance = requested === doc.base || doc.variantRoles?.[requested] || doc.variants?.[requested] ? requested : doc.base;
+  const fallback = getDefaultThemeColors(appearance);
   const rawRoles =
     appearance !== doc.base && doc.variantRoles?.[appearance]
       ? doc.variantRoles[appearance]
@@ -1530,7 +1566,7 @@ export function resolveDocumentRoles(
 }
 
 export type T3ThemeParseResult =
-  | { ok: true; doc: ThemeDocumentV1; definition: ThemeDefinition }
+  | { ok: true; doc: T3ThemeBridgeDocument; definition: ThemeDefinition }
   | { ok: false; errors: Array<{ path: string; message: string }> };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1548,7 +1584,10 @@ function parseRoleOverrides(
   }
   const result: Partial<Record<ThemeColorRole, string>> = {};
   for (const [key, value] of Object.entries(raw)) {
-    if (!THEME_COLOR_ROLE_SET.has(key)) continue; // tolerate forward-compatible T3 roles gracefully
+    if (!THEME_COLOR_ROLE_SET.has(key)) {
+      errors.push({ path: `${pathPrefix}.${key}`, message: "Unknown theme color role." });
+      continue;
+    }
     const canonical = toCanonicalThemeColor(value);
     if (!canonical) {
       errors.push({ path: `${pathPrefix}.${key}`, message: `Invalid color value for ${key}.` });
@@ -1563,28 +1602,28 @@ function parseRoleOverrides(
  * Parses T3 Code full v1 JSON ({ version: 1, id?, name, appearance, colors, variants?, css? })
  * AND T3 Code shorthand JSON ({ name, appearance, canvas, accent, colors?, variants?, css? }).
  */
-export function parseT3ThemeFile(raw: unknown): T3ThemeParseResult {
+export function parseT3ThemeFile(raw: unknown, options: { allowReservedId?: boolean } = {}): T3ThemeParseResult {
   const errors: Array<{ path: string; message: string }> = [];
   if (!isRecord(raw)) {
     return { ok: false, errors: [{ path: "$", message: "Theme files must contain a JSON object." }] };
   }
   const hasVersion = raw.version !== undefined;
   const isShorthand = !hasVersion && typeof raw.canvas === "string" && typeof raw.accent === "string";
-  if (hasVersion && raw.version !== THEME_FILE_VERSION) {
+  if ((!hasVersion && !isShorthand) || (hasVersion && raw.version !== THEME_FILE_VERSION)) {
     errors.push({ path: "version", message: `Expected theme file version ${THEME_FILE_VERSION}.` });
   }
   const name = typeof raw.name === "string" ? raw.name.trim() : "";
-  if (!name || name.length > 64) {
-    errors.push({ path: "name", message: "Theme files need a name (1-64 characters)." });
+  if (!name || name.length > 48) {
+    errors.push({ path: "name", message: "Theme files need a name (1-48 characters)." });
   }
   const appearance = raw.appearance;
   if (appearance !== "light" && appearance !== "dark") {
     errors.push({ path: "appearance", message: 'Theme files need an appearance of "light" or "dark".' });
   }
-  const id = raw.id === undefined ? (name ? themeIdFromName(name) : "") : raw.id;
+  const id = raw.id === undefined && isShorthand ? (name ? themeIdFromName(name) : "") : raw.id;
   if (!isValidThemeId(id)) {
-    errors.push({ path: "id", message: "Theme ids may only contain 2-64 lowercase letters, numbers, and hyphens." });
-  } else if (RESERVED_THEME_IDS.has(id)) {
+    errors.push({ path: "id", message: "Theme ids may only contain 1-48 lowercase letters, numbers, and hyphens." });
+  } else if (!options.allowReservedId && RESERVED_THEME_IDS.has(id)) {
     errors.push({ path: "id", message: `The theme id "${id}" is reserved.` });
   }
   if (!isShorthand && raw.colors === undefined) {
@@ -1601,11 +1640,19 @@ export function parseT3ThemeFile(raw: unknown): T3ThemeParseResult {
     if (!accent) errors.push({ path: "accent", message: "Invalid accent seed color." });
     if (canvas && accent) seed = { canvas, accent };
   }
+  if (raw.seed !== undefined) {
+    if (!isRecord(raw.seed) || !toCanonicalThemeColor(raw.seed.canvas) || !toCanonicalThemeColor(raw.seed.accent)) {
+      errors.push({ path: "seed", message: "Expected valid canvas and accent seed colors." });
+    } else {
+      seed = { canvas: toCanonicalThemeColor(raw.seed.canvas)!, accent: toCanonicalThemeColor(raw.seed.accent)! };
+    }
+  }
   const overrides = raw.colors !== undefined ? parseRoleOverrides(raw.colors, "colors", errors) : {};
+  if (!isShorthand && Object.keys(overrides).length === 0) errors.push({ path: "colors", message: "Expected at least one valid color role." });
   const validAppearance: ThemeAppearance = appearance === "light" ? "light" : "dark";
-  const baseColors = seed
+  const baseColors = seed && raw.canvas !== undefined && raw.accent !== undefined
     ? createVividThemeColors(validAppearance, seed.canvas, seed.accent)
-    : getStandardThemeColors(validAppearance);
+    : getDefaultThemeColors(validAppearance);
   const resolvedColors: ThemeColors = { ...baseColors, ...overrides };
 
   const variants: Partial<Record<ThemeAppearance, ThemeColors>> = {};
@@ -1620,10 +1667,7 @@ export function parseT3ThemeFile(raw: unknown): T3ThemeParseResult {
           errors.push({ path: `variants.${mode}`, message: `Variant must not repeat base appearance "${mode}".` });
         } else {
           const vOverrides = parseRoleOverrides(vColors, `variants.${mode}`, errors);
-          const vBase =
-            vOverrides.canvas && vOverrides.accent
-              ? createVividThemeColors(mode, vOverrides.canvas, vOverrides.accent)
-              : getStandardThemeColors(mode);
+          const vBase = getDefaultThemeColors(mode);
           variants[mode] = { ...vBase, ...vOverrides };
         }
       }
@@ -1632,19 +1676,24 @@ export function parseT3ThemeFile(raw: unknown): T3ThemeParseResult {
 
   let collection: ThemeCollection | undefined;
   if (raw.collection !== undefined) {
-    if (isRecord(raw.collection) && typeof raw.collection.id === "string" && typeof raw.collection.label === "string") {
-      collection = { id: raw.collection.id, label: raw.collection.label };
+    if (isRecord(raw.collection) && typeof raw.collection.id === "string" && /^[a-z0-9][a-z0-9.:-]{0,127}$/i.test(raw.collection.id) && typeof raw.collection.label === "string" && raw.collection.label.trim().length > 0 && raw.collection.label.trim().length <= 48) {
+      collection = { id: raw.collection.id, label: raw.collection.label.trim() };
     } else {
       errors.push({ path: "collection", message: "Theme collection requires id and label strings." });
     }
   }
 
+  for (const key of ["author", "description"] as const) {
+    if (raw[key] !== undefined && typeof raw[key] !== "string") errors.push({ path: key, message: "Expected text." });
+  }
   if (errors.length > 0) return { ok: false, errors };
   const definition: ThemeDefinition = {
     id: id as string,
     label: name,
     appearance: validAppearance,
     colors: resolvedColors,
+    ...(typeof raw.author === "string" ? { author: raw.author } : {}),
+    ...(typeof raw.description === "string" ? { description: raw.description } : {}),
     ...(Object.keys(variants).length > 0 ? { variants } : {}),
     ...(collection ? { collection } : {}),
     ...(typeof raw.css === "string" && raw.css.length > 0 ? { css: raw.css } : {}),
@@ -1669,6 +1718,9 @@ export function serializeToT3ThemeFile(doc: ThemeDocumentV1): string {
     colors,
     ...(hasOther ? { variants: { [other]: resolveDocumentRoles(doc, other) } } : {}),
     ...(doc.collection ? { collection: doc.collection } : {}),
+    ...(doc.author !== undefined ? { author: doc.author } : {}),
+    ...(doc.description !== undefined ? { description: doc.description } : {}),
+    ...(doc.seed ? { seed: doc.seed } : {}),
     ...(doc.css ? { css: doc.css } : {}),
   };
   return JSON.stringify(payload, null, 2);

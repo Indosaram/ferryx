@@ -23,6 +23,7 @@ import {
   APPEARANCE_SETTINGS_EVENT,
   applyAppearanceSettings,
   loadAppearanceSettings,
+  loadAppearanceSettingsState,
   resetAppearanceSettings,
   saveAppearanceSettings,
   useApplyAppearanceSettings,
@@ -39,6 +40,93 @@ import {
   installSettingsRuntimeBridge,
 } from "./settingsRuntimeBridge";
 import { TERMINAL_BACKGROUND_STORAGE_KEY } from "./terminalSettings";
+import { APPEARANCE_SETTINGS_STORAGE_KEY, APPEARANCE_SETTINGS_LEGACY_BACKUP_KEY } from "./storageKeys";
+import { loadRenderMath, PANE_CHAT_RENDER_MATH_STORAGE_KEY } from "./paneChatPreferences";
+import { parseT3ThemeFile } from "./themePalettes";
+import { parseThemeColor } from "./themeDocument";
+
+describe("appearance storage migration", () => {
+  it("saves, loads and applies a canonical one-character theme id", () => {
+    const parsed = parseT3ThemeFile({ version: 1, id: "x", name: "Short", appearance: "dark", colors: { canvas: "#123456" } });
+    if (!parsed.ok) throw new Error(JSON.stringify(parsed.errors));
+    saveAppearanceSettings({ customThemes: [parsed.doc], activeCustomThemeId: "x" });
+    const loaded = loadAppearanceSettingsState();
+    expect(loaded.invalidThemes).toEqual([]);
+    expect(loaded.settings.activeCustomThemeId).toBe("x");
+    applyAppearanceSettings(loaded.settings);
+    expect(parseThemeColor(document.documentElement.style.getPropertyValue("--background"))).toEqual([18, 52, 86, 1]);
+    applyAppearanceSettings(resetAppearanceSettings());
+  });
+
+  it("applies a migrated 64-character legacy theme without promoting chat CSS", () => {
+    const id = "a".repeat(64);
+    localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, JSON.stringify({ activeCustomThemeId: id, customThemes: [{ version: 1, id, name: "Long legacy", base: "dark", tokens: { "--background": "#123456" }, css: ".msg{}" }] }));
+    const loaded = loadAppearanceSettingsState();
+    expect(loaded.invalidThemes).toEqual([]);
+    expect(loaded.settings.legacyCssDropped).toBe(true);
+    expect(loaded.settings.customThemes[0].css).toBeUndefined();
+    applyAppearanceSettings(loaded.settings);
+    expect(document.documentElement.style.getPropertyValue("--background")).toBe("#123456");
+    expect(document.querySelector("style[data-custom-theme-css]")).toBeNull();
+    applyAppearanceSettings(resetAppearanceSettings());
+  });
+
+  const legacy64CharWithChatCss = { version: 1, id: "a".repeat(64), name: "Legacy theme", base: "dark", tokens: { "--background": "#123456" }, css: ".msg{}", cssScope: "chat" };
+  const invalidV2Theme = { version: 2, id: "invalid", appearance: "dark", colors: { canvas: "red" } };
+  const legacyJson = JSON.stringify({ theme: "charcoal", accentColor: "rose", density: "comfortable", renderMath: false, customCss: ".msg{}", themeHalves: { dark: "charcoal", light: "t3-chat" }, customThemes: [legacy64CharWithChatCss, invalidV2Theme] }, null, 2);
+
+  it("backs up verbatim, migrates math first, drops chat CSS and preserves invalid entries idempotently", () => {
+    localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, legacyJson);
+    const first = loadAppearanceSettingsState();
+    expect(first.settings).toMatchObject({ theme: "dark", themeHalves: { dark: "dark", light: "t3-chat" }, legacyCssDropped: true });
+    expect(first.settings.customThemes[0]).toMatchObject({ id: "a".repeat(64), appearance: "dark", tokens: { "--background": "#123456" } });
+    expect(first.settings.customThemes[0].css).toBeUndefined();
+    expect(first.invalidThemes[0].raw).toEqual(invalidV2Theme);
+    expect(localStorage.getItem(APPEARANCE_SETTINGS_LEGACY_BACKUP_KEY)).toBe(legacyJson);
+    expect(loadRenderMath()).toBe(false);
+    const stored = localStorage.getItem(APPEARANCE_SETTINGS_STORAGE_KEY);
+    expect(JSON.parse(stored!)).not.toHaveProperty("renderMath");
+    const second = loadAppearanceSettingsState();
+    expect(second.settings.customThemes).toEqual(first.settings.customThemes);
+    expect(second.invalidThemes).toEqual(first.invalidThemes);
+    expect(second.settings.legacyCssDropped).toBe(true);
+    expect(localStorage.getItem(APPEARANCE_SETTINGS_STORAGE_KEY)).toBe(stored);
+    saveAppearanceSettings({ theme: "light" });
+    expect(localStorage.getItem(APPEARANCE_SETTINGS_LEGACY_BACKUP_KEY)).toBe(legacyJson);
+  });
+
+  it("gives the new math key precedence and retains app CSS", () => {
+    localStorage.setItem(PANE_CHAT_RENDER_MATH_STORAGE_KEY, "true");
+    localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, JSON.stringify({ renderMath: false, customThemes: [{ ...legacy64CharWithChatCss, cssScope: "app" }] }));
+    expect(loadAppearanceSettings().customThemes[0].css).toBe(".msg{}");
+    expect(loadRenderMath()).toBe(true);
+  });
+
+  it.each(["t3-chat", "grove", "ocean", "ember", "iris"])("resolves curated %s without allowing user shadowing", id => {
+    localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, JSON.stringify({ activeCustomThemeId: id, customThemes: [{ ...legacy64CharWithChatCss, id }] }));
+    const loaded = loadAppearanceSettingsState();
+    expect(loaded.settings.activeCustomThemeId).toBe(id);
+    expect(loaded.settings.customThemes).toEqual([]);
+    expect(loaded.invalidThemes).toHaveLength(1);
+  });
+
+  it("leaves malformed input intact", () => {
+    localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, "{broken");
+    expect(loadAppearanceSettingsState()).toMatchObject({ settings: { theme: "dark" }, invalidThemes: [{ raw: "{broken" }] });
+    expect(localStorage.getItem(APPEARANCE_SETTINGS_STORAGE_KEY)).toBe("{broken");
+  });
+
+  it("does not rewrite when backup fails under quota or read-only storage", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const store = { getItem: (key: string) => key === APPEARANCE_SETTINGS_STORAGE_KEY ? legacyJson : null, setItem: vi.fn(() => { throw new Error("quota"); }) } as unknown as Storage;
+    expect(loadAppearanceSettingsState(store).settings.customThemes).toHaveLength(1);
+    expect(loadRenderMath(store)).toBe(false);
+    expect(store.setItem).not.toHaveBeenCalledWith(APPEARANCE_SETTINGS_STORAGE_KEY, expect.anything());
+    const unreadable = { getItem: () => { throw new Error("read-only"); } } as unknown as Storage;
+    expect(loadAppearanceSettingsState(unreadable).settings.theme).toBe("dark");
+    warn.mockRestore();
+  });
+});
 
 beforeEach(() => {
   localStorage.clear();
@@ -64,7 +152,7 @@ describe("settings runtime contracts", () => {
     expect(document.documentElement.style.colorScheme).toBe("light");
 
     resetAppearanceSettings();
-    expect(loadAppearanceSettings()).toMatchObject({ theme: "charcoal", accentColor: "default", density: "compact" });
+    expect(loadAppearanceSettings()).toMatchObject({ theme: "dark", accentColor: "default", density: "compact" });
   });
 
   it("applies live appearance updates when useApplyAppearanceSettings is mounted", () => {

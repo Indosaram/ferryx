@@ -1,7 +1,9 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { themeColorToHex } from "./themePalettes";
 
 import {
   filterT3StoreThemes,
+  getT3StoreThemeStatus,
   loadT3StoreCatalog,
   resetT3StoreCache,
   type T3StoreFetch,
@@ -82,6 +84,13 @@ function t3File(id: string, overrides: Record<string, unknown> = {}): Record<str
   };
 }
 
+/** A CSS string of exactly `length` JS UTF-16 code units, made of multi-byte CJK + emoji. */
+function multiByteCss(length: number): string {
+  const unit = "/* 配色 🎨 */";
+  const repeated = unit.repeat(Math.ceil(length / unit.length)).slice(0, length);
+  return repeated;
+}
+
 /** Serves `theme-dates.json` plus one raw file per id; unknown URLs 404. */
 function storeFetch(themes: Record<string, Record<string, unknown>>, options?: {
   dates?: unknown;
@@ -131,7 +140,7 @@ describe("loadT3StoreCatalog", () => {
     expect(first.description).toBe("Cold slate");
     expect(first.base).toBe("dark");
     expect(first.swatches[0]).toBe("#181c1e");
-    expect(first.doc.tokens["--background"]).toBe("#181c1e");
+    expect(themeColorToHex(first.doc.tokens["--background"])).toBe("#181c1e");
   });
 
   it("keeps every t3 color role and theme css in the produced document", async () => {
@@ -144,9 +153,101 @@ describe("loadT3StoreCatalog", () => {
     if (!result.ok) return;
     const doc = result.themes[0].doc;
     expect(Object.keys(doc.roles ?? {})).toEqual(expect.arrayContaining(Object.keys(DARK_COLORS)));
-    expect(doc.roles?.canvas).toBe("#181c1e");
+    expect(themeColorToHex(doc.roles?.canvas ?? "")).toBe("#181c1e");
     expect(doc.css).toBe(".card { opacity: 0.9; }");
     expect(doc.cssScope).toBe("app");
+  });
+
+  it("keeps author and description as document provenance", async () => {
+    const { fetchImpl } = storeFetch({
+      "moon-haze": t3File("moon-haze", { author: "ada", description: "CJK-friendly haze" }),
+    });
+    const result = await loadT3StoreCatalog({ fetchImpl });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const theme = result.themes[0];
+    expect(theme.author).toBe("ada");
+    expect(theme.description).toBe("CJK-friendly haze");
+    expect(theme.doc.author).toBe("ada");
+    expect(theme.doc.description).toBe("CJK-friendly haze");
+    expect(theme.doc.id).toBe("moon-haze");
+  });
+
+  it("retains an opposite-appearance variant in the produced document", async () => {
+    const { fetchImpl } = storeFetch({
+      "moon-haze": t3File("moon-haze", {
+        collection: { id: "community", label: "Community" },
+        variants: { light: { canvas: "#f7fbfa", accent: "#0f766e" } },
+      }),
+    });
+    const result = await loadT3StoreCatalog({ fetchImpl });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const doc = result.themes[0].doc;
+    expect(doc.base).toBe("dark");
+    expect(doc.variants?.light?.["--background"]).toBeDefined();
+    expect(doc.variantRoles?.light?.canvas).toBeDefined();
+    expect(doc.variantRoles?.light?.accent).toBeDefined();
+    expect(doc.collection).toEqual({ id: "community", label: "Community" });
+  });
+
+  it("accepts a 100_000 code unit CSS string made of CJK and emoji", async () => {
+    const css = multiByteCss(100_000);
+    expect(css.length).toBe(100_000);
+    const { fetchImpl } = storeFetch({ "moon-haze": t3File("moon-haze", { css }) });
+    const result = await loadT3StoreCatalog({ fetchImpl });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.skipped).toBe(0);
+    expect(result.themes[0].doc.css?.length).toBe(100_000);
+    expect(result.themes[0].doc.css).toBe(css);
+  });
+
+  it("skips a theme whose CSS reaches 100_001 code units", async () => {
+    const css = multiByteCss(100_001);
+    expect(css.length).toBe(100_001);
+    const { fetchImpl } = storeFetch({
+      "moon-haze": t3File("moon-haze", { css }),
+      "basalt-shore": t3File("basalt-shore"),
+    });
+    const result = await loadT3StoreCatalog({ fetchImpl });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.themes.map((theme) => theme.id)).toEqual(["basalt-shore"]);
+    expect(result.skipped).toBe(1);
+  });
+
+  it("trusts the validated document id and keeps the store path as provenance", async () => {
+    const { fetchImpl } = storeFetch({
+      "store-slug": t3File("canonical-id", { name: "Canonical Id" }),
+    });
+    const result = await loadT3StoreCatalog({ fetchImpl });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const theme = result.themes[0];
+    expect(theme.id).toBe("canonical-id");
+    expect(theme.doc.id).toBe("canonical-id");
+    expect(theme.sourcePath).toBe("store-slug");
+    expect(theme.name).toBe("Canonical Id");
+  });
+
+  it("drops duplicate document ids instead of listing the same theme twice", async () => {
+    const { fetchImpl } = storeFetch({
+      "first-slug": t3File("shared-id", { name: "Shared" }),
+      "second-slug": t3File("shared-id", { name: "Shared" }),
+    });
+    const result = await loadT3StoreCatalog({ fetchImpl });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.themes).toHaveLength(1);
+    expect(result.themes[0].sourcePath).toBe("first-slug");
+    expect(result.skipped).toBe(1);
   });
 
   it("shares one in-flight request and caches the catalog afterwards", async () => {
@@ -163,22 +264,71 @@ describe("loadT3StoreCatalog", () => {
     expect(calls.filter((url) => url.includes("/themes/"))).toHaveLength(1);
   });
 
+  it.each(["stale-first", "fresh-first"] as const)("isolates reset loads when completion order is %s", async (order) => {
+    function deferredCatalog(id: string) {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const { fetchImpl: store, calls } = storeFetch({ [id]: t3File(id) });
+      const fetchImpl: T3StoreFetch = async (url) => {
+        await gate;
+        return store(url);
+      };
+      return { fetchImpl, release, calls };
+    }
+    const stale = deferredCatalog("stale-theme");
+    const fresh = deferredCatalog("fresh-theme");
+    const staleLoad = loadT3StoreCatalog({ fetchImpl: stale.fetchImpl });
+    resetT3StoreCache();
+    const freshLoad = loadT3StoreCatalog({ fetchImpl: fresh.fetchImpl });
+    const unexpectedFetch = vi.fn<T3StoreFetch>(() => { throw new Error("Must reuse fresh catalog"); });
+
+    if (order === "fresh-first") {
+      fresh.release();
+      await freshLoad;
+      stale.release();
+      await staleLoad;
+    } else {
+      stale.release();
+      await staleLoad;
+      // The stale load's finally must not clear the newer in-flight promise.
+      const sharedLoad = loadT3StoreCatalog({ fetchImpl: unexpectedFetch });
+      fresh.release();
+      expect(await sharedLoad).toBe(await freshLoad);
+    }
+
+    const freshResult = await freshLoad;
+    const cached = await loadT3StoreCatalog({ fetchImpl: unexpectedFetch });
+    expect(cached.ok && cached.themes[0].id).toBe("fresh-theme");
+    expect(cached.ok && freshResult.ok && cached.themes === freshResult.themes).toBe(true);
+    expect(unexpectedFetch).not.toHaveBeenCalled();
+    expect(fresh.calls.filter((url) => url.endsWith("/theme-dates.json"))).toHaveLength(1);
+  });
+
   it("keeps at most eight theme downloads in flight", async () => {
     const ids = Array.from({ length: 20 }, (_, index) => `theme-${index}`);
     const themes = Object.fromEntries(ids.map((id) => [id, t3File(id)]));
     const { fetchImpl: store } = storeFetch(themes);
     let active = 0;
     let peak = 0;
+    let release!: () => void;
+    let saturated!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const eightStarted = new Promise<void>((resolve) => { saturated = resolve; });
     const fetchImpl: T3StoreFetch = async (url) => {
       if (!url.includes("/themes/")) return store(url);
       active += 1;
       peak = Math.max(peak, active);
-      await new Promise((resolve) => setTimeout(resolve, 1));
+      if (active === 8) saturated();
+      await gate;
       active -= 1;
       return store(url);
     };
 
-    const result = await loadT3StoreCatalog({ fetchImpl });
+    const loading = loadT3StoreCatalog({ fetchImpl });
+    await eightStarted;
+    expect(active).toBe(8);
+    release();
+    const result = await loading;
     expect(result.ok && result.themes).toHaveLength(20);
     expect(peak).toBe(8);
   });
@@ -187,13 +337,15 @@ describe("loadT3StoreCatalog", () => {
     const { fetchImpl } = storeFetch({
       "basalt-shore": t3File("basalt-shore"),
       broken: t3File("broken", { colors: { canvas: "var(--nope)" } }),
+      "unknown-role": t3File("unknown-role", { colors: { canvas: "#181c1e", foo: "#123456" } }),
+      "no-version": { id: "no-version", name: "No Version", appearance: "dark", colors: DARK_COLORS },
     });
     const result = await loadT3StoreCatalog({ fetchImpl });
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.themes.map((theme) => theme.id)).toEqual(["basalt-shore"]);
-    expect(result.skipped).toBe(1);
+    expect(result.skipped).toBe(3);
   });
 
   it("falls back to the repository tree when the dated index fails", async () => {
@@ -275,12 +427,35 @@ describe("loadT3StoreCatalog", () => {
 
     expect(cached.ok && cached.skipped).toBe(1);
   });
+
+  it("aborts a stalled index after the timeout and falls back to main", async () => {
+    vi.useFakeTimers();
+    try {
+      const { fetchImpl: store, calls } = storeFetch({ "moon-haze": t3File("moon-haze") });
+      let indexSignal: AbortSignal | undefined;
+      const fetchImpl: T3StoreFetch = (url, init) => {
+        if (!url.endsWith("/theme-dates.json")) return store(url);
+        indexSignal = init?.signal;
+        return new Promise((_, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+      };
+      const loading = loadT3StoreCatalog({ fetchImpl });
+      await vi.advanceTimersByTimeAsync(10_000);
+      const result = await loading;
+      expect(indexSignal?.aborted).toBe(true);
+      expect(result.ok && result.themes[0].id).toBe("moon-haze");
+      expect(calls.some((url) => url.includes("/git/trees/main?recursive=1"))).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("filterT3StoreThemes", () => {
   const themes = [
-    { id: "basalt-shore", name: "Basalt Shore", author: "ada", description: "Cold slate" },
-    { id: "ember-ash", name: "Ember Ash", author: "bo", description: "Warm cinder" },
+    { id: "basalt-shore", sourcePath: "basalt-shore", name: "Basalt Shore", author: "ada", description: "Cold slate" },
+    { id: "ember-ash", sourcePath: "ember-ash-key", name: "Ember Ash", author: "bo", description: "Warm cinder" },
   ] as unknown as T3StoreTheme[];
 
   it("matches name, author, description and id case-insensitively", () => {
@@ -288,10 +463,41 @@ describe("filterT3StoreThemes", () => {
     expect(filterT3StoreThemes(themes, "ADA").map((theme) => theme.id)).toEqual(["basalt-shore"]);
     expect(filterT3StoreThemes(themes, "cinder").map((theme) => theme.id)).toEqual(["ember-ash"]);
     expect(filterT3StoreThemes(themes, "basalt-sh").map((theme) => theme.id)).toEqual(["basalt-shore"]);
+    expect(filterT3StoreThemes(themes, "ember-ash-key").map((theme) => theme.id)).toEqual(["ember-ash"]);
   });
 
   it("returns every theme for a blank query and nothing for a miss", () => {
     expect(filterT3StoreThemes(themes, "   ")).toHaveLength(2);
     expect(filterT3StoreThemes(themes, "zzz")).toEqual([]);
+  });
+});
+
+describe("getT3StoreThemeStatus", () => {
+  const installed = [{ id: "basalt-shore" }, { id: "ember-ash" }];
+
+  it("recomputes badges from current settings without retaining stale state", () => {
+    const settings = { activeCustomThemeId: "moon-haze" as string | null, customThemes: [{ id: "moon-haze" }] };
+    expect(getT3StoreThemeStatus("moon-haze", settings)).toBe("active");
+    settings.activeCustomThemeId = null;
+    expect(getT3StoreThemeStatus("moon-haze", settings)).toBe("installed");
+    settings.customThemes = [];
+    expect(getT3StoreThemeStatus("moon-haze", settings)).toBe("available");
+  });
+
+  it("reports the active theme as active even when it is also installed", () => {
+    expect(getT3StoreThemeStatus("basalt-shore", { activeCustomThemeId: "basalt-shore", customThemes: installed }))
+      .toBe("active");
+  });
+
+  it("reports an installed but inactive theme as installed", () => {
+    expect(getT3StoreThemeStatus("ember-ash", { activeCustomThemeId: "basalt-shore", customThemes: installed }))
+      .toBe("installed");
+  });
+
+  it("reports an unknown theme as available", () => {
+    expect(getT3StoreThemeStatus("moon-haze", { activeCustomThemeId: "basalt-shore", customThemes: installed }))
+      .toBe("available");
+    expect(getT3StoreThemeStatus("basalt-shore", { activeCustomThemeId: null, customThemes: [] }))
+      .toBe("available");
   });
 });

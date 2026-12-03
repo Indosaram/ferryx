@@ -1,4 +1,4 @@
-import { parseThemeDocument, type ThemeDocumentV1, type ThemeValidationError } from "./themeDocument";
+import { parseThemeColor, parseThemeDocument, type ThemeDocumentV1, type ThemeValidationError } from "./themeDocument";
 import {
   createVividThemeColors,
   getStandardThemeColors,
@@ -91,69 +91,9 @@ export function parseJsonc(source: string): unknown {
   return JSON.parse(stripJsonc(source));
 }
 
-function decodeGamma(value: number): number {
-  return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
-}
-
-function encodeGamma(value: number): number {
-  const clamped = Math.max(0, Math.min(1, value));
-  return clamped <= 0.0031308 ? clamped * 12.92 : 1.055 * clamped ** (1 / 2.4) - 0.055;
-}
-
-function parseColorFunction(value: string): VsCodeRgba | null {
-  const match = /^color\(\s*(display-p3|srgb)\s+([^)]+)\)$/i.exec(value);
-  if (!match) return null;
-  const [space, body] = [match[1].toLowerCase(), match[2]];
-  const [channelPart, alphaPart] = body.split("/");
-  const channels = channelPart
-    .trim()
-    .split(/\s+/)
-    .map((part) => (part.endsWith("%") ? Number.parseFloat(part) / 100 : Number.parseFloat(part)));
-  if (channels.length !== 3 || channels.some((channel) => !Number.isFinite(channel))) return null;
-  const alphaRaw = alphaPart?.trim();
-  const alpha =
-    alphaRaw === undefined
-      ? 1
-      : alphaRaw.endsWith("%")
-        ? Number.parseFloat(alphaRaw) / 100
-        : Number.parseFloat(alphaRaw);
-  if (!Number.isFinite(alpha)) return null;
-
-  const [red, green, blue] = channels as [number, number, number];
-  if (space === "srgb") {
-    return { r: red * 255, g: green * 255, b: blue * 255, a: Math.max(0, Math.min(1, alpha)) };
-  }
-  const [lr, lg, lb] = [red, green, blue].map(decodeGamma) as [number, number, number];
-  const srgb = [
-    1.2249401762805 * lr - 0.2249401762805 * lg,
-    -0.042056961239 * lr + 1.042056961239 * lg,
-    -0.0196375547643 * lr - 0.0786360655012 * lg + 1.0982736202656 * lb,
-  ].map((channel) => encodeGamma(channel) * 255) as [number, number, number];
-  return { r: srgb[0], g: srgb[1], b: srgb[2], a: Math.max(0, Math.min(1, alpha)) };
-}
-
 function parseVsCodeColor(value: unknown): VsCodeRgba | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  if (trimmed.startsWith("color(")) return parseColorFunction(trimmed);
-  const hex = trimmed.replace(/^#/, "");
-  if (!/^(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(hex)) return null;
-  const expand = (part: string) =>
-    part.length === 1 ? Number.parseInt(part + part, 16) : Number.parseInt(part, 16);
-  if (hex.length <= 4) {
-    return {
-      r: expand(hex[0]),
-      g: expand(hex[1]),
-      b: expand(hex[2]),
-      a: hex.length === 4 ? expand(hex[3]) / 255 : 1,
-    };
-  }
-  return {
-    r: Number.parseInt(hex.slice(0, 2), 16),
-    g: Number.parseInt(hex.slice(2, 4), 16),
-    b: Number.parseInt(hex.slice(4, 6), 16),
-    a: hex.length === 8 ? Number.parseInt(hex.slice(6, 8), 16) / 255 : 1,
-  };
+  const parsed = typeof value === "string" ? parseThemeColor(value) : null;
+  return parsed ? { r: parsed[0], g: parsed[1], b: parsed[2], a: parsed[3] } : null;
 }
 
 function toHex(color: VsCodeRgb): string {
