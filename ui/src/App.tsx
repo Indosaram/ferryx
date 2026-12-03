@@ -3062,7 +3062,9 @@ function WorkspaceApp({
         const worktree = worktreePath ? worktreesByPath.get(worktreePath) : undefined;
         const backendSessionId = publishableBackendSessionId(session.backendSessionId) ?? null;
         const sessionRef = backendSessionId ? `${hostId}:${backendSessionId}` : null;
+        const daemonTitle = sessionRef ? sessionStatusSnapshot.sessionsByRef.get(sessionRef)?.title?.trim() || undefined : undefined;
         const title = (wsState.activityBySessionId?.[sessionId]?.title?.trim() || undefined)
+          ?? daemonTitle
           ?? (tab?.label ? staticTabLabel(tab) : undefined)
           ?? worktree?.branch?.replace(/^refs\/heads\//, "")
           ?? "Session";
