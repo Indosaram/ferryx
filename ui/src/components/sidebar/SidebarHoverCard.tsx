@@ -138,7 +138,7 @@ function HoverCardRoot({ children, disabled }: { children: ReactNode; disabled: 
     const preferredTop = below + cardHeight > window.innerHeight - 8 ? triggerRect.top - cardHeight - 4 : below;
     const top = Math.max(8, Math.min(preferredTop, Math.max(8, window.innerHeight - 8 - cardHeight)));
     setPosition({ left, top, width });
-  }, [card, dismiss]);
+  }, [card]);
   const value = useMemo(() => ({ openId: card?.id, tooltipId, keyboard, enter, dismiss, setDragging }), [card?.id, tooltipId, enter, dismiss, setDragging]);
   const connectivity = card?.payload.hostConnectivity;
   return <Context.Provider value={value}>

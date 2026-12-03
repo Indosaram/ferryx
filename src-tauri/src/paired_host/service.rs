@@ -760,7 +760,6 @@ impl PairedHostService {
         stop_direct(&GLOBAL_DIRECT_ROUTES, &host_id_clone, expected.0);
         super::relay_mux::evict_host(&host_id_clone);
         self.drop_reachability(&host_id_clone);
-
         self.authority_changed(&host_id_clone);
         if let Some(sink) = &self.event_sink {
             sink(InventoryChangeEvent {
@@ -816,7 +815,6 @@ impl PairedHostService {
                 "paired host revoked after a confirmed auth failure; device token cleared"
             );
             self.drop_reachability(&host_id);
-
             self.authority_changed(&host_id);
             // Only the revoked (captured) generation is stopped; a newer worker survives.
             stop_direct(&GLOBAL_DIRECT_ROUTES, &host_id, generation.0);

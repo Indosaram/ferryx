@@ -296,7 +296,7 @@ function TouchWorktreeSection({
                               "relative flex items-center transition-colors",
                               rowIdx > 0 &&
                                 "before:pointer-events-none before:absolute before:left-[52px] before:right-0 before:top-0 before:h-px before:bg-chat-border/50",
-                              disabled && !busy && "opacity-60",
+                              disabled && !(busy || statusText) && "opacity-60",
                             )}
                           >
                             <GroupedTouchWorktreeButton

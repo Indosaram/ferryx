@@ -7,6 +7,8 @@ import type { Worktree } from "../../lib/types";
 import type { RemoteHostState } from "../../state/remoteHostStore";
 import { buildSidebarModel, filterSidebarModel, sidebarLiveState, worktreeActivityKey, type SidebarModelInput } from "./sidebarModel";
 import { initialCollapsedProjects } from "./sidebarRows";
+import { supervisorTypingIn } from "./sidebarSupervisor";
+import { EMPTY_SNAPSHOT, type SupervisorSnapshot } from "../../lib/supervisorModel";
 import { worktreeLifecycleIdentity } from "../../lib/sidebarPersistence";
 
 const REMOTE = "git@github.com:indo/ferryx.git";
@@ -282,14 +284,21 @@ describe("sidebarLiveState", () => {
     expect(relay && live.rows[relay.key]).toEqual({ active: false, slot: "waiting", supervisorTyping: false });
   });
 
-  it("lets supervisor typing surface on a remote row when not waiting", () => {
+  it("does not leak a local supervisor lane onto a remote row sharing the same path", () => {
+    const now = 10_000;
+    const snapshot: SupervisorSnapshot = {
+      ...EMPTY_SNAPSHOT,
+      hub: { available: true, running: true },
+      lanes: [{ key: "l1", title: "site", status: "running", sessionId: "s1", cwd: "/work/site", goal: null, paused: false, lastActivityAt: "" }],
+      actions: [{ deviceId: "hub", op: "type", sessionId: "s1", requestId: null, code: "OK", atMs: now, text: "go" }],
+    };
     const model = buildSidebarModel(fixture());
     const pairedRow = model.projects.find((p) => p.groupId === "daemon:site")?.worktrees[0];
     const live = sidebarLiveState(model, {
       activityByWorktreeKey: { [worktreeActivityKey("daemon:site", "/work/site")]: activity("working") },
-      isSupervisorTyping: () => true,
+      isSupervisorTyping: (path) => supervisorTypingIn(snapshot, now, path),
     }, "");
-    expect(pairedRow && live.rows[pairedRow.key]).toEqual({ active: false, slot: "working", supervisorTyping: true });
+    expect(pairedRow && live.rows[pairedRow.key]).toEqual({ active: false, slot: "working", supervisorTyping: false });
   });
 
   it("lights up a paired row from its workspace-scoped activity without leaking path-only local data", () => {

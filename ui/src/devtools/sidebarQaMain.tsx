@@ -1,3 +1,4 @@
+import { Trash2 } from "lucide-react";
 import ReactDOM from "react-dom/client";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import type { ActivitySummary } from "../lib/activity";
@@ -12,6 +13,9 @@ import {
 import type { RegisteredProject } from "../lib/tauri";
 import type { ActiveAgent, DirtyState, Worktree } from "../lib/types";
 import { sidebarParityFixture } from "../components/sidebar/sidebarParityFixture";
+import { SidebarHoverCardProvider } from "../components/sidebar/SidebarHoverCard";
+import { SidebarWorktreeRow } from "../components/sidebar/SidebarWorktreeRow";
+import { IconButton } from "../components/ui/IconButton";
 import { panelSnapshotFixture } from "../lib/supervisorPanel/fixtures";
 import "../index.css";
 import "../settings-runtime.css";
@@ -25,6 +29,7 @@ import "../settings-runtime.css";
 // `inbox=1` opens the Supervisor panel with the Inbox popup already showing its fixture decisions.
 const params = new URLSearchParams(location.search);
 const parity = params.get("fixture") === "parity";
+const remoteSupv = params.get("fixture") === "remote-supv";
 const inbox = params.get("inbox") === "1";
 const parsedWidth = Number(params.get("width"));
 const width = Number.isFinite(parsedWidth) && parsedWidth > 0 ? Math.round(parsedWidth) : 236;
@@ -62,14 +67,8 @@ const omarchy: SshHost = {
 const supervisorSnapshot: SupervisorSnapshot = {
   ...EMPTY_SNAPSHOT,
   hub: { available: true, running: true },
-  lanes: [
-    { key: "lane-1", title: "remote-settings", status: "running", sessionId: sidebarParityFixture.supervisorLane.sessionId, cwd: sidebarParityFixture.supervisorLane.cwd, goal: null, paused: false, lastActivityAt: "" },
-    { key: "lane-2", title: "docs", status: "running", sessionId: "hub-lane-2", cwd: "/Users/fixture/code/docs", goal: null, paused: false, lastActivityAt: "" },
-  ],
-  actions: [
-    { deviceId: "hub", op: "type", sessionId: sidebarParityFixture.supervisorLane.sessionId, requestId: null, code: "OK", atMs: Date.now(), text: "continue" },
-    { deviceId: "hub", op: "type", sessionId: "hub-lane-2", requestId: null, code: "OK", atMs: Date.now(), text: "review" },
-  ],
+  lanes: [{ key: "lane-1", title: "remote-settings", status: "running", sessionId: sidebarParityFixture.supervisorLane.sessionId, cwd: sidebarParityFixture.supervisorLane.cwd, goal: null, paused: false, lastActivityAt: "" }],
+  actions: [{ deviceId: "hub", op: "type", sessionId: sidebarParityFixture.supervisorLane.sessionId, requestId: null, code: "OK", atMs: Date.now(), text: "continue" }],
 };
 
 mockIPC((command) => {
@@ -237,6 +236,28 @@ if (root && inbox) {
         onCreateWorktree={markFixture("fixtureCreateWorktree")}
         onOpenSettings={() => markFixture("fixtureOpenSettings")()}
       />
+    </div>,
+  );
+  document.documentElement.dataset.qaReady = "true";
+} else if (root && remoteSupv) {
+  ReactDOM.createRoot(root).render(
+    <div data-testid="sidebar-qa-root" className="flex overflow-hidden bg-background" style={{ width: `${width}px`, height: "100vh" }}>
+      <SidebarHoverCardProvider>
+        <div data-sidebar-boundary="true" className="flex min-h-0 w-full flex-col bg-worktree-sidebar px-2 py-2 text-worktree-sidebar-foreground">
+          <SidebarWorktreeRow
+            node={{
+              path: "/Users/fixture/code/docs",
+              label: "main",
+              hostLabel: "Laptop Windows Documentation Workstation",
+              hostPlatform: "windows",
+              hostConnectivity: "online",
+              stale: false,
+            }}
+            live={{ active: false, slot: "working", supervisorTyping: true }}
+            trailing={<IconButton label="Delete worktree" size="sm" className="size-5"><Trash2 className="size-3" /></IconButton>}
+          />
+        </div>
+      </SidebarHoverCardProvider>
     </div>,
   );
   document.documentElement.dataset.qaReady = "true";
