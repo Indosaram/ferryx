@@ -34,6 +34,61 @@ pub async fn cmd_mail_call(
     }
 }
 
+/// The folder the mail backend writes fetched attachments to (`<data>/mail/AttachmentCache`).
+fn attachment_cache() -> Result<std::path::PathBuf, IpcError> {
+    crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
+        .map(|dir| dir.join("mail").join("AttachmentCache"))
+        .ok_or_else(|| IpcError::new(IpcErrorCode::IoError, "no Ferryx data directory"))
+}
+
+/// `path` (an answer of the backend's `DownloadAttachment`) if it is a file inside the
+/// attachment cache; the webview never hands an arbitrary path to the system opener.
+fn cached_attachment(path: &str) -> Result<std::path::PathBuf, IpcError> {
+    let invalid = || IpcError::new(IpcErrorCode::InvalidArgument, "not a fetched mail attachment");
+    let cache = attachment_cache()?.canonicalize().map_err(|_| invalid())?;
+    let file = std::path::Path::new(path).canonicalize().map_err(|_| invalid())?;
+    if file.starts_with(&cache) && file.is_file() {
+        Ok(file)
+    } else {
+        Err(invalid())
+    }
+}
+
+/// Opens a fetched attachment in the system's default app.
+#[tauri::command]
+pub async fn cmd_mail_open_attachment(path: String) -> Result<(), IpcError> {
+    crate::ipc::run_blocking(move || {
+        let file = cached_attachment(&path)?;
+        crate::ipc::browser::open_system_target(file.as_os_str())
+    })
+    .await
+}
+
+/// Copies a fetched attachment into the Downloads folder under a free name and returns where.
+#[tauri::command]
+pub async fn cmd_mail_save_attachment<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    path: String,
+    filename: String,
+) -> Result<String, IpcError> {
+    use tauri::Manager;
+    let downloads = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().home_dir())
+        .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
+    crate::ipc::run_blocking(move || {
+        let file = cached_attachment(&path)?;
+        std::fs::create_dir_all(&downloads)
+            .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
+        let target = crate::browser::system::unique_download_path(&downloads, &filename, |p| p.exists());
+        std::fs::copy(&file, &target)
+            .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
+        Ok(target.to_string_lossy().into_owned())
+    })
+    .await
+}
+
 /// Starts forwarding the daemon's mail events to every window as `mail://event`. Idempotent:
 /// one forwarder runs per app, and it restarts after the daemon connection drops (handover,
 /// daemon restart) once a window calls this again.

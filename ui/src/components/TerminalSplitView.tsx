@@ -60,6 +60,7 @@ import { BrowserPane } from "./BrowserPane";
 import { FilePreviewPane } from "./FilePreviewPane";
 import { ChangesPanel } from "./ChangesPanel";
 import { RemoteDesktopPane } from "./RemoteDesktopPane";
+import { MailPane } from "./MailPane";
 import { DagGraphView } from "./dag/DagGraphView";
 import { TabBar } from "./TabBar";
 import type { TabConnectionState } from "./tab-dnd/SortableTab";
@@ -1312,6 +1313,8 @@ function paneContentEqual(a: PaneContent, b: PaneContent): boolean {
       return b.kind === "terminal" && a.sessionId === b.sessionId;
     case "remoteDesktop":
       return b.kind === "remoteDesktop" && a.hostId === b.hostId;
+    case "mail":
+      return b.kind === "mail";
     case "dag":
       return b.kind === "dag" && a.runId === b.runId && a.dag?.runId === b.dag?.runId;
     case "changes":
@@ -2245,6 +2248,8 @@ const PaneLeafView = React.memo(function PaneLeafView({
             case "dag": {
               return <DagGraphView runId={content.runId ?? undefined} />;
             }
+            case "mail":
+              return <MailPane visible={tabVisible} />;
           }
         })()}
       </div>

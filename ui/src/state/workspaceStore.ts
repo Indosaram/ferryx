@@ -77,6 +77,7 @@ import type {
   ChangesTab,
   FileTab,
   RemoteDesktopTab,
+  MailTab,
   SessionRecoveryState,
   TerminalSession,
   TerminalSessionSummary,
@@ -3171,6 +3172,19 @@ export function useWorkspaceStore({
     [dispatch],
   );
 
+  /** Opens (or focuses) the mail client. One mail tab per window: every account lives in it. */
+  const openMailTab = useCallback((): string => {
+    const existing = stateRef.current.layout.tabs.find((tab) => tab.kind === "mail");
+    if (existing) {
+      dispatch({ type: "ACTIVATE_TAB", tabId: existing.id });
+      return existing.id;
+    }
+    const tabId = createId("tab");
+    const tab: MailTab = { kind: "mail", id: tabId, label: "Mail", sessionId: "" };
+    dispatch({ type: "ADD_TAB_WITH_SESSION", tab });
+    return tabId;
+  }, [dispatch]);
+
   /** Opens (or focuses) the remote desktop viewer of a paired host in the active layout. */
   const openRemoteDesktopTab = useCallback(
     (hostId: string, label: string): string => {
@@ -3455,6 +3469,7 @@ export function useWorkspaceStore({
     openFilePreviewTab,
     openChangesTab,
     openRemoteDesktopTab,
+    openMailTab,
     openBrowserPane,
     adoptBrowserSession,
     adoptBackendSession,

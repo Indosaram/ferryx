@@ -362,6 +362,7 @@ pub const METHODS: &[&str] = &[
     "UnsnoozeEmail",
     "UpdateAccount",
     "UpdateAutoDraftStatus",
+    "UpdateBehaviorSetting",
     "UpdateCalendarCategory",
     "UpdateCalendarEvent",
     "UpdateContactGroup",
@@ -1610,6 +1611,22 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
             } else {
                 Err(DispatchError::Rejected(method.to_string()))
             };
+        }
+        // The Settings surface's behavior-pref compare-and-set (Maho's settings page handler
+        // called it on the helper directly).
+        "UpdateBehaviorSetting" => {
+            let expected_revision = args.i64(0, "expected_revision")?.max(0) as u64;
+            let key = cstr(args.str(1, "key")?)?;
+            let value_json = cstr(args.str(2, "value_json")?)?;
+            call(method, |cb, ud| {
+                crate::ffi::io_api::MahoMailUpdateBehaviorSetting(
+                    expected_revision,
+                    key.as_ptr(),
+                    value_json.as_ptr(),
+                    cb,
+                    ud,
+                )
+            })
         }
         "StartAllAccountSync" => {
             return if crate::ffi::MahoMailStartAllAccountSync() {
