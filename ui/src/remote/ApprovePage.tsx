@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { LoaderCircle } from "lucide-react";
+import { Check, LoaderCircle, Terminal } from "lucide-react";
 import { AccountLoginPage } from "./AccountLoginPage";
 import {
   AccountSessionError,
@@ -181,12 +181,16 @@ export const ApprovePage: React.FC<ApprovePageProps> = ({ relayUrl }) => {
   return (
     <main className="remote-app-root flex min-h-dvh items-start justify-center bg-background px-4 pt-[max(env(safe-area-inset-top),1rem)] pb-[max(env(safe-area-inset-bottom),1rem)] text-foreground sm:items-center sm:p-6">
       <div className="w-full max-w-sm space-y-4">
-        <div className="space-y-1">
-          <h1 className="text-xl font-semibold">Approve a computer</h1>
-          <p className="text-sm text-muted-foreground">
+        <header className="space-y-2 pb-1">
+          <p className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.11em] text-muted-foreground">
+            <span className="size-1.5 rounded-[2px] bg-primary" aria-hidden="true" />
+            Ferryx
+          </p>
+          <h1 className="text-[22px] font-semibold leading-tight tracking-tight">Approve a computer</h1>
+          <p className="text-sm leading-relaxed text-muted-foreground">
             A computer asked to join your Ferryx account. Check its details before you decide.
           </p>
-        </div>
+        </header>
 
         {request ? (
           <>
@@ -200,9 +204,20 @@ export const ApprovePage: React.FC<ApprovePageProps> = ({ relayUrl }) => {
               }}
             />
             {completion ? (
-              <a href="/" className="flex h-11 w-full items-center justify-center rounded-lg text-sm font-medium text-primary underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">
-                Open Ferryx
-              </a>
+              <div data-testid="approve-page-done" className="space-y-2 rounded-xl border border-border bg-muted/20 p-4">
+                <p className="flex items-center gap-2 text-sm font-medium text-foreground">
+                  <Check className="size-4 text-status-success" aria-hidden="true" />
+                  {completion === "approved" ? "Computer approved" : "Request denied"}
+                </p>
+                <p className="flex items-start gap-2 text-[13px] leading-relaxed text-muted-foreground">
+                  <Terminal className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    {completion === "approved"
+                      ? "You are not signed in here. Go back to the terminal on that computer — it finishes enrolling on its own, and you can close this tab."
+                      : "That computer was not added to your account. It can request access again from its terminal."}
+                  </span>
+                </p>
+              </div>
             ) : null}
             <Button type="button" variant="outline" className="h-11 w-full text-sm" onClick={clearPendingCode}>
               {completion ? "Approve another computer" : "Enter a different code"}

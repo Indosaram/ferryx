@@ -67,6 +67,13 @@ pub struct BillingMessage {
 pub trait Mailer: Send + Sync {
     fn send_magic_link(&self, to: &str, url: &str) -> Result<(), MailerError>;
 
+    /// Sends the machine-approval link. Following this link authorizes a computer; it never
+    /// creates a browser session, so it must not be worded as a sign-in. Mailers that only
+    /// transport a URL keep the default delegation.
+    fn send_approval_link(&self, to: &str, url: &str) -> Result<(), MailerError> {
+        self.send_magic_link(to, url)
+    }
+
     fn send_billing_notice(&self, message: &BillingMessage) -> Result<(), MailerError> {
         let _ = message;
         Ok(())
@@ -271,6 +278,26 @@ fn resend_payload(from_address: &str, to: &str, url: &str) -> serde_json::Value 
     })
 }
 
+fn resend_approval_payload(from_address: &str, to: &str, url: &str) -> serde_json::Value {
+    let html = format!(
+        r#"<div style="background:#f6f7f9;padding:32px 16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+<div style="max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #e5e7eb;border-radius:14px;padding:28px;">
+<p style="margin:0 0 20px;font-size:12px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:#10b981;">Ferryx</p>
+<h1 style="margin:0 0 10px;font-size:21px;line-height:1.3;color:#111827;">Approve this computer</h1>
+<p style="margin:0 0 22px;font-size:14px;line-height:1.6;color:#4b5563;">A computer is asking to join your Ferryx account. Approve it only if you just started this yourself and the code on its screen matches.</p>
+<p style="margin:0 0 24px;"><a href="{url}" style="display:inline-block;padding:13px 26px;background:#10b981;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;font-size:15px;">Approve this computer</a></p>
+<p style="margin:0;font-size:13px;line-height:1.6;color:#4b5563;">Approving does not sign you in to Ferryx here. Open the link, confirm, then go back to your terminal — the computer finishes enrolling on its own.</p>
+<p style="margin:20px 0 0;padding-top:16px;border-top:1px solid #eef0f3;font-size:12px;line-height:1.6;color:#9ca3af;">If you did not request this, ignore this email and the code expires in 15 minutes.<br/><a href="{url}" style="color:#9ca3af;">{url}</a></p>
+</div></div>"#
+    );
+    serde_json::json!({
+        "from": from_address,
+        "to": [to],
+        "subject": "Approve this computer for Ferryx",
+        "html": html,
+    })
+}
+
 fn resend_billing_payload(from_address: &str, message: &BillingMessage) -> serde_json::Value {
     serde_json::json!({
         "from": from_address,
@@ -283,6 +310,12 @@ fn resend_billing_payload(from_address: &str, message: &BillingMessage) -> serde
 
 fn webhook_payload(to: &str, url: &str) -> serde_json::Value {
     serde_json::json!({ "to": to, "url": url })
+}
+
+/// The approval kind travels with the URL so a self-hosted webhook sends approval wording instead
+/// of reusing its sign-in template: following an approval link never signs the browser in.
+fn webhook_approval_payload(to: &str, url: &str) -> serde_json::Value {
+    serde_json::json!({ "to": to, "url": url, "kind": "approval" })
 }
 
 fn webhook_billing_payload(message: &BillingMessage) -> serde_json::Value {
@@ -313,11 +346,8 @@ impl ResendMailer {
             client: make_http_client(),
         }
     }
-}
 
-impl Mailer for ResendMailer {
-    fn send_magic_link(&self, to: &str, url: &str) -> Result<(), MailerError> {
-        let payload = resend_payload(&self.from_address, to, url);
+    fn post_email(&self, payload: serde_json::Value) -> Result<(), MailerError> {
         let fut = async {
             let resp = self
                 .client
@@ -338,28 +368,19 @@ impl Mailer for ResendMailer {
         };
         block_on_send(fut)
     }
+}
+
+impl Mailer for ResendMailer {
+    fn send_magic_link(&self, to: &str, url: &str) -> Result<(), MailerError> {
+        self.post_email(resend_payload(&self.from_address, to, url))
+    }
+
+    fn send_approval_link(&self, to: &str, url: &str) -> Result<(), MailerError> {
+        self.post_email(resend_approval_payload(&self.from_address, to, url))
+    }
 
     fn send_billing_notice(&self, message: &BillingMessage) -> Result<(), MailerError> {
-        let payload = resend_billing_payload(&self.from_address, message);
-        let fut = async {
-            let resp = self
-                .client
-                .post("https://api.resend.com/emails")
-                .bearer_auth(&self.api_key)
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|e| MailerError::mail_failed(e.to_string()))?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(MailerError::mail_failed(format!(
-                    "Resend API error {status}: {body}"
-                )));
-            }
-            Ok(())
-        };
-        block_on_send(fut)
+        self.post_email(resend_billing_payload(&self.from_address, message))
     }
 }
 
@@ -382,30 +403,20 @@ impl WebhookMailer {
 
 impl Mailer for WebhookMailer {
     fn send_magic_link(&self, to: &str, url: &str) -> Result<(), MailerError> {
-        let payload = webhook_payload(to, url);
-        let fut = async {
-            let mut req = self.client.post(&self.url).json(&payload);
-            if let Some(token) = &self.token {
-                req = req.bearer_auth(token);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| MailerError::mail_failed(e.to_string()))?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(MailerError::mail_failed(format!(
-                    "Webhook API error {status}: {body}"
-                )));
-            }
-            Ok(())
-        };
-        block_on_send(fut)
+        self.post(webhook_payload(to, url))
+    }
+
+    fn send_approval_link(&self, to: &str, url: &str) -> Result<(), MailerError> {
+        self.post(webhook_approval_payload(to, url))
     }
 
     fn send_billing_notice(&self, message: &BillingMessage) -> Result<(), MailerError> {
-        let payload = webhook_billing_payload(message);
+        self.post(webhook_billing_payload(message))
+    }
+}
+
+impl WebhookMailer {
+    fn post(&self, payload: serde_json::Value) -> Result<(), MailerError> {
         let fut = async {
             let mut req = self.client.post(&self.url).json(&payload);
             if let Some(token) = &self.token {
@@ -641,6 +652,33 @@ mod tests {
             html.contains("background:#10b981"),
             "html must contain the button styling"
         );
+    }
+
+    #[test]
+    fn resend_approval_payload_is_not_sign_in_copy() {
+        let url = "https://relay.ferryx.dev/api/account/v1/device/approve?code=ABCD-EFGH&token=deadbeef";
+        let payload = resend_approval_payload("Ferryx <login@ferryx.dev>", "alice@example.com", url);
+
+        // Approving a machine never signs the browser in, so the copy must not promise a sign-in.
+        assert_eq!(payload["subject"], "Approve this computer for Ferryx");
+        let html = payload["html"].as_str().expect("html must be a string");
+        assert!(html.contains(url), "html must embed the approval URL");
+        assert!(html.contains("Approve this computer"), "the button names the real action");
+        assert!(
+            html.contains("does not sign you in"),
+            "the copy must say approving is not signing in"
+        );
+        assert!(
+            !html.contains("Sign in to Ferryx"),
+            "the approval email must not reuse the sign-in heading"
+        );
+    }
+
+    #[test]
+    fn webhook_approval_payload_is_tagged_as_approval() {
+        let payload = webhook_approval_payload("bob@example.com", "https://relay.test/approve?code=ABCD-EFGH");
+        assert_eq!(payload["kind"], "approval");
+        assert_eq!(payload["to"], "bob@example.com");
     }
 
     #[test]

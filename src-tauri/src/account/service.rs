@@ -713,14 +713,18 @@ pub async fn device_request(
     }
     let user_code = format!("{part1}-{part2}");
     let origin = state.origin.trim_end_matches('/');
-    let verification_uri = format!("{origin}/device");
+    // `/approve` is the SPA's approval route. `/device` had no route at all, so it fell through
+    // to the remote web client's index.html: a phone opening it loaded the whole remote app
+    // (measured on the live relay: 200 text/html, byte-identical to `/login`) instead of an
+    // approval surface.
+    let verification_uri = format!("{origin}/approve");
     let email_token = random_token();
     let email_token_hash = token_hash(&email_token);
     let email_approve_url =
         format!("{origin}/api/account/v1/device/approve?code={user_code}&token={email_token}");
     state
         .mailer
-        .send_magic_link(&email, &email_approve_url)
+        .send_approval_link(&email, &email_approve_url)
         .map_err(|e| {
             ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -820,10 +824,31 @@ pub async fn device_poll(
     })
 }
 
+/// Handler for the emailed approval link. A browser navigation gets a branded page that never
+/// signs the browser in (this link only stamps the enrollment code the polling CLI collects); an
+/// API client keeps the structured `{ code, message }` body it parses.
+pub async fn device_approve_page(
+    State(state): State<Arc<AccountState>>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<DeviceApproveQuery>,
+) -> Response {
+    let wants_html = headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("text/html"));
+    match device_approve_get(State(state), query).await {
+        Ok(page) => axum::response::Html(page).into_response(),
+        Err(error) if wants_html => {
+            (error.status, axum::response::Html(approval_error_page(&error))).into_response()
+        }
+        Err(error) => error.into_response(),
+    }
+}
+
 pub async fn device_approve_get(
     State(state): State<Arc<AccountState>>,
-    axum::extract::Query(query): axum::extract::Query<DeviceApproveQuery>,
-) -> Result<axum::response::Html<&'static str>, ApiError> {
+    query: DeviceApproveQuery,
+) -> Result<String, ApiError> {
     let now = now_secs();
     let code_clean = query.code.trim().to_uppercase();
     let token_clean = query.token.trim();
@@ -887,12 +912,78 @@ pub async fn device_approve_get(
         Ok(())
     })?;
 
-    Ok(axum::response::Html(
-        "<!DOCTYPE html><html><body style=\"font-family: sans-serif; text-align: center; padding: 40px;\">\
-        <h2 style=\"color: #10b981;\">&#10003; Ferryx Machine Approved!</h2>\
-        <p>You can return to your terminal. This browser window can now be closed.</p>\
-        </body></html>",
-    ))
+    Ok(approval_success_page())
+}
+
+/// Shared shell for the two pages a browser can land on from the emailed link. Self-contained and
+/// mobile-first: this is opened from a phone mail client, with no session and no app shell around
+/// it. Dark-mode aware and centre-anchored with a short measure so long lines never stretch.
+fn approval_document(title: &str, accent: &str, badge: &str, body: &str) -> String {
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
+<meta name="color-scheme" content="light dark"/>
+<meta name="robots" content="noindex,nofollow"/>
+<title>{title} · Ferryx</title>
+<style>
+:root{{--bg:#f6f7f9;--card:#fff;--fg:#111827;--muted:#5b6472;--line:#e8eaee;--accent:{accent};--badge:{accent}}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#0c0e12;--card:#15181e;--fg:#f3f4f6;--muted:#98a1af;--line:#252a33}}}}
+*{{box-sizing:border-box}}
+html,body{{margin:0;min-height:100%}}
+body{{background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;line-height:1.6;display:flex;align-items:center;justify-content:center;padding:24px 18px calc(24px + env(safe-area-inset-bottom))}}
+main{{width:100%;max-width:27rem;background:var(--card);border:1px solid var(--line);border-radius:18px;padding:30px 24px;text-align:center;box-shadow:0 1px 2px rgba(16,24,40,.04),0 12px 32px -12px rgba(16,24,40,.16)}}
+.mark{{display:inline-flex;align-items:center;gap:7px;margin:0 0 22px;font-size:12px;font-weight:600;letter-spacing:.11em;text-transform:uppercase;color:var(--muted)}}
+.dot{{width:7px;height:7px;border-radius:2px;background:var(--accent)}}
+.badge{{width:52px;height:52px;margin:0 auto 18px;display:grid;place-items:center;border-radius:16px;background:color-mix(in srgb,var(--badge) 14%,transparent);color:var(--badge)}}
+h1{{margin:0 0 10px;font-size:22px;line-height:1.25;letter-spacing:-.01em}}
+p{{margin:0;font-size:14.5px;color:var(--muted)}}
+p+p{{margin-top:12px}}
+.hint{{margin-top:22px;padding-top:18px;border-top:1px solid var(--line);font-size:13px}}
+kbd{{font:inherit;font-weight:600;color:var(--fg);background:color-mix(in srgb,var(--fg) 7%,transparent);border-radius:6px;padding:1px 6px}}
+</style>
+</head>
+<body>
+<main>
+<p class="mark"><span class="dot"></span>Ferryx</p>
+<div class="badge" aria-hidden="true">{badge}</div>
+<h1>{title}</h1>
+{body}
+</main>
+</body>
+</html>"#
+    )
+}
+
+/// Success page for the emailed approval link. It deliberately offers no link onward into the web
+/// app: this endpoint approves a machine and mints nothing for the browser, so any route out of
+/// here would only land the owner in a remote session they never asked for.
+fn approval_success_page() -> String {
+    let check = r#"<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>"#;
+    let body = r#"<p>This computer is now authorized for your Ferryx account. You do not need to sign in here.</p>
+<p class="hint">Go back to your terminal - the machine finishes enrolling on its own. You can close this tab.</p>"#;
+    approval_document("Computer approved", "#10b981", check, body)
+}
+
+fn approval_error_page(error: &ApiError) -> String {
+    let (heading, body) = match error.code {
+        "EMAIL_TOKEN_REQUIRED" => (
+            "This link is incomplete",
+            "Open the approval link straight from the email - the code and token have to come together.",
+        ),
+        _ => (
+            "This link has expired",
+            "Approval links work once and expire after 15 minutes. Start the request again on the computer and use the new email.",
+        ),
+    };
+    let cross = r#"<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>"#;
+    let detail = format!(
+        r#"<p>{body}</p><p class="hint">Run <kbd>ferryx-cli up</kbd> on the computer to request a fresh link.</p>"#,
+        body = body
+    );
+    approval_document(heading, "#f59e0b", cross, &detail)
 }
 
 pub async fn login_request(
@@ -2085,7 +2176,7 @@ pub fn router(state: Arc<AccountState>) -> Router {
         .route("/api/account/v1/login/consume", post(login_consume))
         .route("/api/account/v1/device/request", post(device_request))
         .route("/api/account/v1/device/poll", post(device_poll))
-        .route("/api/account/v1/device/approve", get(device_approve_get))
+        .route("/api/account/v1/device/approve", get(device_approve_page))
         .route("/api/account/v1/logout", post(logout))
         .route(
             "/api/account/v1/account/delete",
@@ -2246,7 +2337,7 @@ mod tests {
             .0;
         assert_eq!(resp.interval, 2);
         assert!(!resp.user_code.is_empty());
-        assert_eq!(resp.verification_uri, "https://relay.test/device");
+        assert_eq!(resp.verification_uri, "https://relay.test/approve");
 
         let wire = serde_json::to_value(&resp).expect("serialize response");
         assert!(
@@ -2274,10 +2365,10 @@ mod tests {
 
         let rejected = device_approve_get(
             State(state.clone()),
-            axum::extract::Query(DeviceApproveQuery {
+            DeviceApproveQuery {
                 code: resp.user_code.clone(),
                 token: "wrong_token".into(),
-            }),
+            },
         )
         .await;
         let error = match rejected {
@@ -2296,13 +2387,21 @@ mod tests {
 
         let approve_res = device_approve_get(
             State(state.clone()),
-            axum::extract::Query(DeviceApproveQuery {
+            DeviceApproveQuery {
                 code: resp.user_code.clone(),
                 token: valid_token,
-            }),
+            },
         )
         .await;
-        assert!(approve_res.is_ok());
+        let page = approve_res.expect("the emailed token approves the machine");
+        assert!(
+            page.contains("Computer approved"),
+            "the browser sees a branded confirmation, not raw JSON"
+        );
+        assert!(
+            !page.contains("href=\"/\""),
+            "the approval page must not funnel the browser into the web app"
+        );
 
         let approved = device_poll(State(state.clone()), Bytes::from(poll_body))
             .await
@@ -2316,6 +2415,87 @@ mod tests {
             .unwrap()
             .expect("the minted session resolves to the approving user");
         assert_eq!(user.email, "headless@test.local");
+    }
+
+    /// The emailed approval link is opened by a browser, so a bad or missing token must render a
+    /// page a person can read - not the JSON an API client parses. The two branches decide whether
+    /// the owner sees "This link is incomplete" or a raw \`{"code":...}\` body.
+    #[tokio::test]
+    async fn device_approve_page_renders_html_for_browsers_and_json_for_clients() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mail_dir = tmp.path().join("mail");
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            mail_dir.clone(),
+        ));
+        let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
+
+        let browser = |accept: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(axum::http::header::ACCEPT, accept.parse().unwrap());
+            headers
+        };
+        let missing_token = || DeviceApproveQuery {
+            code: "ABCD-1234".into(),
+            token: String::new(),
+        };
+        let html_accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+
+        let response = device_approve_page(
+            State(state.clone()),
+            browser(html_accept),
+            axum::extract::Query(missing_token()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let content_type = response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            content_type.starts_with("text/html"),
+            "a browser navigation must get a page, got {content_type}"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            html.contains("This link is incomplete"),
+            "the browser sees a human-readable reason, not a JSON code"
+        );
+        assert!(
+            !html.contains("\"EMAIL_TOKEN_REQUIRED\""),
+            "the browser page must not leak the machine-readable error envelope"
+        );
+        assert!(
+            !html.contains("href=\"/\""),
+            "the failure page must not funnel the browser into the web app"
+        );
+
+        let response = device_approve_page(
+            State(state),
+            browser("application/json"),
+            axum::extract::Query(missing_token()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let content_type = response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            content_type.starts_with("application/json"),
+            "an API client keeps the structured body, got {content_type}"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["code"], "EMAIL_TOKEN_REQUIRED");
     }
 
     #[tokio::test]
