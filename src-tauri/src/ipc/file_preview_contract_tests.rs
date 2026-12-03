@@ -93,6 +93,7 @@ fn every_kind_has_a_lowercase_wire_value() {
     let values: Vec<serde_json::Value> = [
         FilePreviewKind::Text,
         FilePreviewKind::Markdown,
+        FilePreviewKind::Html,
         FilePreviewKind::Image,
         FilePreviewKind::Video,
         FilePreviewKind::Audio,
@@ -106,6 +107,7 @@ fn every_kind_has_a_lowercase_wire_value() {
         vec![
             json!("text"),
             json!("markdown"),
+            json!("html"),
             json!("image"),
             json!("video"),
             json!("audio"),
@@ -436,6 +438,8 @@ fn interpreter_run_script_types_are_not_passive_documents() {
         "evil.py", "EVIL.PY", "x.rb", "x.lua", "x.jsx", "x.mjs", "x.cjs", "x.r", "x.ex", "x.exs",
         "x.hs", "x.scala", "x.kt", "x.swift", "x.xml", "x.bat", "x.command", "x.terminal",
         "x.exe", "x.png.exe", "x.jar", "x.svg", "noext",
+        // Active documents render in a sandboxed frame; they are never handed to the OS opener.
+        "x.html", "x.htm", "X.HTML", "x.xhtml",
     ] {
         assert!(!is_passive_document(Path::new(name)), "{name} must not be launchable");
     }

@@ -330,11 +330,17 @@ function createSyntheticReleaseFixture({
   };
   writeFileSync(join(receiptsDir, "build-receipt-maho-win.json"), JSON.stringify(winReceipt, null, 2) + "\n");
 
+  // Its own empty keeper ledger: the checked-in one records real releases, and a fixture's
+  // 2026.908.1 would be refused as older than them ("cannot be re-cut").
+  const keeperLedgerPath = join(rootDir, "keeper-releases.json");
+  writeFileSync(keeperLedgerPath, JSON.stringify({ schemaVersion: 1, keeperReleases: [] }, null, 2) + "\n");
+
   return {
     rootDir,
     planPath,
     receiptsDir,
     artifactsDir,
+    keeperLedgerPath,
     keys,
     cleanup() {
       rmSync(rootDir, { recursive: true, force: true });
@@ -379,6 +385,7 @@ test("assembleRelease creates complete release inventory, latest.json first, sta
       artifactsDir: fixture.artifactsDir,
       outDir,
       publicKey: fixture.keys.publicKeyWrapped,
+      keeperLedgerPath: fixture.keeperLedgerPath,
     });
 
     assert.equal(existsSync(outDir), true);
@@ -441,6 +448,7 @@ test("assembleRelease supports NSIS migration channel with windows updater targe
       artifactsDir: fixture.artifactsDir,
       outDir,
       publicKey: fixture.keys.publicKeyWrapped,
+      keeperLedgerPath: fixture.keeperLedgerPath,
     });
 
     const manifest = JSON.parse(readFileSync(join(outDir, "latest.json"), "utf8"));
@@ -469,6 +477,7 @@ test("assembleRelease fails closed if outDir already exists", () => {
           artifactsDir: fixture.artifactsDir,
           outDir,
           publicKey: fixture.keys.publicKeyWrapped,
+      keeperLedgerPath: fixture.keeperLedgerPath,
         }),
       /output directory already exists/i,
     );
@@ -494,6 +503,7 @@ test("assembleRelease fails closed and leaves no partial output on signature ver
           artifactsDir: fixture.artifactsDir,
           outDir,
           publicKey: fixture.keys.publicKeyWrapped,
+      keeperLedgerPath: fixture.keeperLedgerPath,
         }),
       /minisign/i,
     );
@@ -522,6 +532,7 @@ test("assembleRelease fails closed and leaves no partial output on artifact cont
           artifactsDir: fixture.artifactsDir,
           outDir,
           publicKey: fixture.keys.publicKeyWrapped,
+      keeperLedgerPath: fixture.keeperLedgerPath,
         }),
       /mismatch/i,
     );
@@ -551,6 +562,7 @@ test("assembleRelease fails closed if a receipt has mismatched commitSha or appV
           artifactsDir: fixture.artifactsDir,
           outDir,
           publicKey: fixture.keys.publicKeyWrapped,
+      keeperLedgerPath: fixture.keeperLedgerPath,
         }),
       /commitSha mismatch/i,
     );
@@ -576,6 +588,7 @@ test("assembleRelease fails closed if receipts directory contains unexpected fil
           artifactsDir: fixture.artifactsDir,
           outDir,
           publicKey: fixture.keys.publicKeyWrapped,
+      keeperLedgerPath: fixture.keeperLedgerPath,
         }),
       /unexpected file in receipts directory/i,
     );
@@ -618,6 +631,7 @@ test("assembleRelease rejects path traversal and symlink escape outside artifact
             artifactsDir: fixture.artifactsDir,
             outDir,
             publicKey: fixture.keys.publicKeyWrapped,
+      keeperLedgerPath: fixture.keeperLedgerPath,
           }),
         /escapes artifacts directory/i,
       );
@@ -655,6 +669,7 @@ test("assembleRelease fails closed if macos-updater archive layout is invalid", 
           artifactsDir: fixture.artifactsDir,
           outDir,
           publicKey: fixture.keys.publicKeyWrapped,
+      keeperLedgerPath: fixture.keeperLedgerPath,
         }),
       /macOS updater archive layout validation failed/i,
     );
@@ -685,6 +700,7 @@ test("assembleRelease fails closed and leaves no publishable output if data chan
           artifactsDir: fixture.artifactsDir,
           outDir,
           publicKey: fixture.keys.publicKeyWrapped,
+      keeperLedgerPath: fixture.keeperLedgerPath,
         }),
       /Post-copy checksum verification failed/i,
     );
@@ -713,6 +729,8 @@ test("assembleRelease CLI execution works end-to-end via subprocess", () => {
         outDir,
         "--pubkey",
         fixture.keys.publicKeyWrapped,
+        "--keeper-ledger",
+        fixture.keeperLedgerPath,
       ],
       { encoding: "utf8" },
     );
@@ -767,6 +785,7 @@ test("signature mutation during staging cannot publish a mismatched signature fi
         artifactsDir: fixture.artifactsDir,
         outDir,
         publicKey: fixture.keys.publicKeyWrapped,
+      keeperLedgerPath: fixture.keeperLedgerPath,
       }),
       /Post-copy checksum verification failed for staged file 'Ferryx\.app\.tar\.gz\.sig'/,
     );
@@ -816,6 +835,7 @@ test("archive layout is checked against staged bytes rather than a mutable sourc
         artifactsDir: fixture.artifactsDir,
         outDir,
         publicKey: fixture.keys.publicKeyWrapped,
+      keeperLedgerPath: fixture.keeperLedgerPath,
         spawnProcess,
       }),
       /archive layout/i,

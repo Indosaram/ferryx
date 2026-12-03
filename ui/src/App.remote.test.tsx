@@ -921,6 +921,63 @@ describe("App SSH project lifecycle", () => {
     expect(native.registerProject).not.toHaveBeenCalled();
   });
 
+  it("dismisses the saved-tab SSH banner and stops focus retries until workspace re-entry", async () => {
+    seed([remote, { workspaceId: "local", repoRoot: "/local", gitRoot: null }]);
+    await mount();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "New Terminal" })); });
+    await act(async () => { native.remoteSelection?.({ workspaceId: "local" }); });
+    native.registerRemoteProject.mockRejectedValue({ code: "IO_ERROR", message: "SSH operation timed out" });
+    await act(async () => { native.remoteSelection?.({ workspaceId: remote.workspaceId }); });
+    const banner = screen.getByTestId("remote-registration-error");
+    const attemptsAfterFail = native.registerRemoteProject.mock.calls.length;
+
+    await act(async () => {
+      fireEvent.click(within(banner).getByRole("button", { name: "Dismiss" }));
+    });
+    expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument();
+
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(native.registerRemoteProject).toHaveBeenCalledTimes(attemptsAfterFail);
+
+    native.registerRemoteProject.mockResolvedValue(registered);
+    await act(async () => { native.remoteSelection?.({ workspaceId: "local" }); });
+    await act(async () => { native.remoteSelection?.({ workspaceId: remote.workspaceId }); });
+    expect(native.registerRemoteProject).toHaveBeenCalledTimes(attemptsAfterFail + 1);
+  });
+
+  it("backs off repeated focus retries after consecutive failures and ignores focus while in flight", async () => {
+    seed([remote]);
+    const inflight = deferred<RegisteredRemoteProject>();
+    native.registerRemoteProject.mockReturnValueOnce(inflight.promise);
+    await mount();
+    expect(native.registerRemoteProject).toHaveBeenCalledTimes(1);
+
+    // Focus while registration is in flight must not abort and restart it.
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(native.registerRemoteProject).toHaveBeenCalledTimes(1);
+
+    native.registerRemoteProject.mockRejectedValue({ code: "IO_ERROR", message: "SSH operation timed out" });
+    await act(async () => {
+      inflight.reject({ code: "IO_ERROR", message: "SSH operation timed out" });
+      await inflight.promise.catch(() => undefined);
+    });
+
+    // First focus retry after single failure runs immediately.
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(native.registerRemoteProject).toHaveBeenCalledTimes(2);
+
+    // Subsequent immediate focus events are throttled by cooldown.
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(native.registerRemoteProject).toHaveBeenCalledTimes(2);
+
+    // Explicit Retry bypasses cooldown.
+    native.registerRemoteProject.mockResolvedValueOnce(registered);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry connection" }));
+    });
+    expect(native.registerRemoteProject).toHaveBeenCalledTimes(3);
+  });
+
   it("ignores remote registration that resolves after switching to a local project", async () => {
     seed([remote, { workspaceId: "local", repoRoot: "/local", gitRoot: null }]);
     const registration = deferred<RegisteredRemoteProject>();

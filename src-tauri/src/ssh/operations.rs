@@ -38,8 +38,13 @@ pub async fn probe(
         direct::use_master(&mut plan, lease.socket());
     }
     super::master::note_path("project_probe", master.is_some());
-    let output = direct::bounded_output(&plan, Duration::from_secs(12))
+    let output = direct::bounded_output(&plan, Duration::from_secs(20))
         .await
+        .inspect_err(|err| {
+            if err.code == IpcErrorCode::IoError {
+                super::master::forget(host);
+            }
+        })
         .map_err(|mut err| {
             if let Some(details) = err.details.as_mut() {
                 details["stage"] = "directory".into();
@@ -68,14 +73,26 @@ pub async fn probe(
 fn project_probe_script(platform: RemotePlatform, path: &str, marker: &str) -> String {
     match platform {
         RemotePlatform::Posix => format!(
-            "cd {} || exit; root=$(pwd -P) || exit; \
-             gitroot=$(git rev-parse --show-toplevel 2>/dev/null) || gitroot=; \
-             remotes=$(git remote -v 2>/dev/null) || remotes=; \
-             common=$(git rev-parse --git-common-dir 2>/dev/null) || common=; \
-             if [ -n \"$common\" ]; then common=$(cd \"$common\" && pwd -P) || common=; fi; \
-             branch=$(git branch --show-current 2>/dev/null) || branch=; \
-             if [ -z \"$branch\" ]; then branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null) || branch=; fi; \
-             head=$(git rev-parse --verify HEAD 2>/dev/null) || head=; \
+            "p={}; [ -d \"$p\" ] || exit 1; \
+             root=$(readlink -f \"$p\" 2>/dev/null) || root=$(cd \"$p\" && pwd -P) || exit 1; \
+             cd / 2>/dev/null || true; \
+             _fg() {{ _r=$1; shift; _n=0; while :; do _o=$(git -C \"$_r\" \"$@\" 2>&1); _rc=$?; \
+             if [ $_rc -eq 0 ]; then printf '%s' \"$_o\"; return 0; fi; \
+             case \"$_o\" in *\"Unable to read current working directory\"*|*\"Interrupted system call\"*) \
+             _n=$((_n+1)); [ $_n -lt 4 ] || return $_rc; sleep 0.2 ;; *) return $_rc ;; esac; done; }}; \
+             gitroot=$(_fg \"$root\" rev-parse --show-toplevel) || gitroot=; \
+             remotes=; common=; branch=; head=; \
+             if [ -n \"$gitroot\" ]; then \
+                 remotes=$(_fg \"$root\" remote -v) || remotes=; \
+                 common=$(_fg \"$root\" rev-parse --git-common-dir) || common=; \
+                 if [ -n \"$common\" ]; then \
+                     case \"$common\" in /*) ;; *) common=\"$root/$common\" ;; esac; \
+                     common=$(readlink -f \"$common\" 2>/dev/null) || common=$(cd \"$common\" && pwd -P) || common=; \
+                 fi; \
+                 branch=$(_fg \"$root\" branch --show-current) || branch=; \
+                 if [ -z \"$branch\" ]; then branch=$(_fg \"$root\" symbolic-ref --quiet --short HEAD) || branch=; fi; \
+                 head=$(_fg \"$root\" rev-parse --verify HEAD) || head=; \
+             fi; \
              printf '{marker}\\000%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000' \"$root\" \"$gitroot\" \"$remotes\" \"$common\" \"$branch\" \"$head\"",
             direct::quote_posix(path)
         ),
@@ -1389,6 +1406,72 @@ mod installer_tests {
         assert_eq!(remove(home, ".pi", "pi"), "absent pi\n");
         assert!(!home.join(".omo").exists(), "removal never creates directories");
         assert_no_staging_left(home);
+    }
+
+    #[test]
+    fn posix_project_probe_canonicalizes_symlink_and_reads_git_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_repo = dir.path().join("real repo");
+        std::fs::create_dir_all(&real_repo).unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("init")
+            .arg("-b")
+            .arg("main")
+            .arg(&real_repo)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["-C", real_repo.to_str().unwrap(), "config", "user.name", "Probe Test"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["-C", real_repo.to_str().unwrap(), "config", "user.email", "probe@example.test"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        std::fs::write(real_repo.join("README.md"), "hi\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["-C", real_repo.to_str().unwrap(), "add", "README.md"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["-C", real_repo.to_str().unwrap(), "commit", "-m", "init"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["-C", real_repo.to_str().unwrap(), "remote", "add", "origin", "https://github.com/example/probe.git"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+
+        let link_repo = dir.path().join("link repo");
+        std::os::unix::fs::symlink(&real_repo, &link_repo).unwrap();
+
+        let marker = "FERRYX_DIR_V2_TEST";
+        let script = super::project_probe_script(super::RemotePlatform::Posix, link_repo.to_str().unwrap(), marker);
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let fields = super::parse_fields(&output.stdout, marker, 6).unwrap();
+        let expected_root = real_repo.canonicalize().unwrap().to_str().unwrap().to_string();
+        assert_eq!(fields[0], expected_root);
+        assert_eq!(fields[1], expected_root);
+        assert!(fields[2].contains("https://github.com/example/probe.git"));
+        assert_eq!(fields[3], format!("{expected_root}/.git"));
+        assert_eq!(fields[4], "main");
+        assert!(!fields[5].is_empty());
     }
 }
 

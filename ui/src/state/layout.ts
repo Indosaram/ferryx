@@ -3,6 +3,7 @@ import {
   createChangesPaneContent,
   createDagPaneContent,
   createFilePaneContent,
+  createMailPaneContent,
   createRemoteDesktopPaneContent,
   createTerminalPaneContent,
   isTerminalTab,
@@ -176,7 +177,7 @@ export function layoutReducer(inputState: LayoutState, action: LayoutAction): La
           tabs,
           activeTabId: action.activate === false ? state.activeTabId : action.tab.id,
           returnTabIdByTabId:
-            !exists && action.activate !== false && (action.tab.kind === "file" || action.tab.kind === "browser" || action.tab.kind === "changes" || action.tab.kind === "remoteDesktop") && state.activeTabId
+            !exists && action.activate !== false && (action.tab.kind === "file" || action.tab.kind === "browser" || action.tab.kind === "changes" || action.tab.kind === "remoteDesktop" || action.tab.kind === "mail") && state.activeTabId
               ? { ...state.returnTabIdByTabId, [action.tab.id]: state.activeTabId }
               : state.returnTabIdByTabId,
           layoutsByTabId,
@@ -953,6 +954,7 @@ export function toPaneContent(raw: unknown, fallbackSessionId = ""): PaneContent
       const hostId = (item as { hostId?: unknown }).hostId;
       if (typeof hostId === "string" && hostId) return createRemoteDesktopPaneContent(hostId);
     }
+    if (item.kind === "mail") return createMailPaneContent();
     if (item.kind === "dag") {
       const dagState: DagPaneState = (item as { dag?: DagPaneState }).dag
         ? { runId: (item as { dag?: DagPaneState }).dag?.runId ?? (item as { runId?: string | null }).runId ?? null }
@@ -994,6 +996,9 @@ export function defaultContentForTab(tab: WorkspaceTab, sessionIdOverride?: stri
   }
   if (tab.kind === "remoteDesktop") {
     return createRemoteDesktopPaneContent(tab.hostId);
+  }
+  if (tab.kind === "mail") {
+    return createMailPaneContent();
   }
   return createTerminalPaneContent(sessionIdOverride ?? tab.sessionId);
 }
@@ -1103,6 +1108,8 @@ export function createTabForPaneContent(
       };
     case "remoteDesktop":
       return { kind: "remoteDesktop", ...base, hostId: content.hostId, sessionId: "" };
+    case "mail":
+      return { kind: "mail", ...base, sessionId: "" };
     default:
       return null;
   }

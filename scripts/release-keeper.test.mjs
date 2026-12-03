@@ -16,10 +16,19 @@ import {
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const LEDGER_PATH = join(REPO_ROOT, "packaging", "keeper", "releases.json");
 
-test("the checked-in ledger is valid and starts with no keeper release", () => {
+test("the checked-in ledger is valid and records keeper releases oldest first", () => {
   const ledger = parseKeeperLedger(readFileSync(LEDGER_PATH, "utf8"));
   assert.equal(ledger.schemaVersion, 1);
-  assert.deepEqual(ledger.keeperReleases, [], "no release has shipped a keeper yet");
+  // v2026.1203.1 was the first release to ship a keeper; its floor pins every later rollback.
+  assert.equal(ledger.keeperReleases[0]?.appVersion, "2026.1203.1");
+  assert.equal(ledger.keeperReleases[0]?.oldestSafeRollbackVersion, "2026.1203.1");
+  for (let index = 1; index < ledger.keeperReleases.length; index += 1) {
+    assert.equal(
+      compareKeeperVersions(ledger.keeperReleases[index - 1].appVersion, ledger.keeperReleases[index].appVersion),
+      -1,
+      "ledger entries are strictly increasing",
+    );
+  }
 });
 
 test("versions compare numerically and only three-component names are generations", () => {

@@ -119,7 +119,7 @@ describe("ApprovePage", () => {
     expect(lookup).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["Approve", "Deny"] as const)("offers home navigation when %s completes", async (decision) => {
+  it.each(["Approve", "Deny"] as const)("confirms the terminal continues when %s completes", async (decision) => {
     // Given: a loaded request with successful decision endpoints.
     vi.spyOn(accountSessionModule, "getStoredAccountSessionToken").mockReturnValue("tok");
     vi.spyOn(accountSessionModule, "lookupMachineRequest").mockResolvedValue(request);
@@ -131,10 +131,14 @@ describe("ApprovePage", () => {
     // When: the user completes the selected decision.
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: decision })); });
 
-    // Then: confirmation and navigation replace the decision actions.
+    // Then: confirmation replaces the decision actions and never funnels into the web app.
     expect({ Approve: approve, Deny: deny }[decision]).toHaveBeenCalledWith(relayUrl, "tok", "req-1", "ABCD-EFGH");
     expect(screen.getByRole("status")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Open Ferryx" })).toHaveAttribute("href", "/");
+    // Only an approval promises that the terminal takes over; a denial says the opposite.
+    expect(screen.getByTestId("approve-page-done")).toHaveTextContent(
+      { Approve: "You are not signed in here", Deny: "was not added to your account" }[decision],
+    );
+    expect(screen.queryByRole("link", { name: "Open Ferryx" })).toBeNull();
     expect(screen.getByRole("button", { name: "Approve another computer" })).toBeEnabled();
     expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Deny" })).toBeNull();
@@ -156,7 +160,7 @@ describe("ApprovePage", () => {
     // Then: empty code entry replaces the completed request.
     expect(screen.getByLabelText("Approval code")).toHaveValue("");
     expect(screen.queryByTestId("machine-approval-card")).toBeNull();
-    expect(screen.queryByRole("link", { name: "Open Ferryx" })).toBeNull();
+    expect(screen.queryByTestId("approve-page-done")).toBeNull();
   });
 
   it("signs in, then continues to the lookup with the remembered code", async () => {

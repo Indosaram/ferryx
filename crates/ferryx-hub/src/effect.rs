@@ -795,19 +795,32 @@ fn classify_tokens(tokens: &[String], cwd: Option<&str>, summary: &str) -> Class
             Classification::new(Effect::ExternalSend, prog, recipient, summary)
         }
         "zele" => {
-            let sends = args
-                .iter()
-                .any(|a| matches!(a.as_str(), "send" | "reply" | "forward"));
+            let words: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
+            let sends = words.iter().any(|a| matches!(*a, "send" | "reply" | "forward" | "unsubscribe"));
+            // Only listing and reading leave the mailbox as it was. Everything else (trash, archive,
+            // spam, labels, read marks, draft deletion, logins, calendar writes) changes the
+            // owner's mail or account and needs approval.
+            let reads = matches!(
+                words.as_slice(),
+                [] | ["whoami" | "profile" | "--help" | "help", ..]
+                    | ["mail", "list" | "search" | "read" | "watch", ..]
+                    | ["mail", "filter", "list", ..]
+                    | ["draft", "list" | "get" | "create" | "update", ..]
+                    | ["label", "list", ..]
+                    | ["cal" | "calendar", "list" | "events" | "get" | "free" | "freebusy", ..]
+            );
             if sends {
                 let recipient = extract_recipient(args).unwrap_or_else(|| "mail".to_string());
                 Classification::new(Effect::ExternalSend, "zele mail send", recipient, summary)
-            } else {
+            } else if reads {
                 Classification::new(
                     Effect::Read,
                     "zele",
                     resolve_target_scope(None, cwd),
                     summary,
                 )
+            } else {
+                Classification::new(Effect::Unknown, "zele", "mail".to_string(), summary)
             }
         }
         "cargo" => {
@@ -1854,6 +1867,18 @@ mod tests {
 
     fn effect(command: &str) -> Effect {
         classify_command(command, REPO).effect
+    }
+
+    #[test]
+    fn zele_runs_only_reads_without_approval() {
+        assert_eq!(effect("zele mail list --folder inbox"), Effect::Read);
+        assert_eq!(effect("zele mail read t1 --account a@example.com"), Effect::Read);
+        assert_eq!(effect("zele draft create --to a@b.c --subject s --body b"), Effect::Read);
+        assert_eq!(effect("zele mail send --to a@b.c --subject s --body b"), Effect::ExternalSend);
+        assert_eq!(effect("zele mail unsubscribe t1"), Effect::ExternalSend);
+        for change in ["zele mail trash t1", "zele mail trash-spam", "zele mail archive t1", "zele mail label t1 --add x", "zele draft delete d1", "zele logout a@b.c --force"] {
+            assert_eq!(effect(change), Effect::Unknown, "{change}");
+        }
     }
 
     #[test]

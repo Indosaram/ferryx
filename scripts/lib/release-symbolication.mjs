@@ -39,7 +39,7 @@ export const DSYM_ARCHIVE_SCHEMA = "ferryx-dsym-archive/v1";
  * member to run the acceptance harness. Binding the evidence to these bytes is what makes the gate
  * about the SHIPPED binary rather than about whatever binary happened to be under acceptance.
  */
-export const PACKAGED_APP_ARTIFACT = join("artifacts", "darwin", "Ferryx.app.tar.gz");
+export const PACKAGED_APP_ARTIFACT = join("artifacts", "darwin", "Ferryx_aarch64.app.tar.gz");
 export const PACKAGED_APP_MEMBER = "Ferryx.app/Contents/MacOS/ferryx";
 
 /** The only signal that proves a crash: anything else is a clean exit wearing a crash's name. */
@@ -359,7 +359,7 @@ export function evaluateSymbolicationEvidence({ releaseDir, readMember = readPac
 
   // --- Check 2: the accepted binary must be the SHIPPED binary, by bytes -----------------------
   // A UUID match only proves the dSYM came from some link of that UUID. It does not prove the bytes
-  // under acceptance are the bytes inside `artifacts/darwin/Ferryx.app.tar.gz`, so a debug build
+  // under acceptance are the bytes inside `artifacts/darwin/Ferryx_aarch64.app.tar.gz`, so a debug build
   // symbolicated locally could satisfy the archive match while the shipped bytes stay unproven.
   //
   // The hash must be the one the harness captured at acceptance time, from `binary.sha256`.

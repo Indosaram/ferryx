@@ -27,6 +27,7 @@ import {
   createBrowserPaneContent,
   createChangesPaneContent,
   createDagPaneContent,
+  createMailPaneContent,
   createRemoteDesktopPaneContent,
   createTerminalPaneContent,
   isTerminalTab,
@@ -210,7 +211,7 @@ export function serializeWorkspaceState(
               runId: rawDag.runId ?? null,
             });
             sessionIdsByLeafId[leafId] = "";
-          } else if (content.kind === "file" || content.kind === "changes" || content.kind === "remoteDesktop") {
+          } else if (content.kind === "file" || content.kind === "changes" || content.kind === "remoteDesktop" || content.kind === "mail") {
             contentsByLeafId[leafId] = content;
             sessionIdsByLeafId[leafId] = "";
           } else {
@@ -294,6 +295,17 @@ export function serializeWorkspaceState(
           label: tab.label,
           pinned: Boolean(tab.pinned),
           remoteDesktop: { hostId: tab.hostId },
+          ...serializeMixedPaneFields(tab),
+        });
+        continue;
+      }
+
+      if (tab.kind === "mail") {
+        persistedTabs.push({
+          id: tab.id,
+          kind: "mail",
+          label: tab.label,
+          pinned: Boolean(tab.pinned),
           ...serializeMixedPaneFields(tab),
         });
         continue;
@@ -967,6 +979,11 @@ export function deserializeWorkspaceState(
         continue;
       }
 
+      if (persistedTab.kind === "mail") {
+        tabs.push({ id: persistedTab.id, kind: "mail", label: persistedTab.label, sessionId: "", pinned: Boolean(persistedTab.pinned) });
+        continue;
+      }
+
       if (persistedTab.kind === "remoteDesktop" || persistedTab.remoteDesktop) {
         const hostId = persistedTab.remoteDesktop?.hostId;
         if (!hostId) continue;
@@ -1134,7 +1151,7 @@ export function deserializeWorkspaceState(
               runId: rawDag.runId ?? null,
             });
             sessionIdsByLeafId[leafId] = "";
-          } else if (rawContent.kind === "file" || rawContent.kind === "changes" || rawContent.kind === "remoteDesktop") {
+          } else if (rawContent.kind === "file" || rawContent.kind === "changes" || rawContent.kind === "remoteDesktop" || rawContent.kind === "mail") {
             contentsByLeafId[leafId] = rawContent;
             sessionIdsByLeafId[leafId] = "";
           } else {
@@ -1206,6 +1223,19 @@ export function deserializeWorkspaceState(
           sessionIdsByLeafId: { [leafId]: "" },
           contentsByLeafId: { [leafId]: createBrowserPaneContent(browserState) },
         };
+        continue;
+      }
+
+      if (persistedTab.kind === "mail") {
+        const leafId = `leaf-mail:${persistedTab.id}`;
+        layoutsByTabId[persistedTab.id] =
+          (hasPersistedPaneTree(persistedTab) ? restorePaneTreeLayout(persistedTab, "") : null) ?? {
+            root: createLeafNode(leafId),
+            activeLeafId: leafId,
+            expandedLeafId: null,
+            sessionIdsByLeafId: { [leafId]: "" },
+            contentsByLeafId: { [leafId]: createMailPaneContent() },
+          };
         continue;
       }
 

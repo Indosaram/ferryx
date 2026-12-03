@@ -5718,7 +5718,8 @@ impl NativeTerminalSurfaceHostState {
                         }
                     }
                     DaemonStreamMessage::DagRunUpdated { .. }
-                    | DaemonStreamMessage::DagInventory { .. } => {}
+                    | DaemonStreamMessage::DagInventory { .. }
+                    | DaemonStreamMessage::Mail { .. } => {}
                     DaemonStreamMessage::Exit { .. } => {
                         let owned_stream_ended = with_session_owned_by(&sessions, &session_id_owned, (pump_generation, &slot), |session| {
                             if let Err(error) = session.terminal.finish_synchronized_output() {

@@ -14,7 +14,7 @@
  */
 
 /** Content classes the modal can render. Nothing else is previewable. */
-export const FILE_PREVIEW_KINDS = ["text", "markdown", "image", "video", "audio", "pdf"] as const;
+export const FILE_PREVIEW_KINDS = ["text", "markdown", "html", "image", "video", "audio", "pdf"] as const;
 export type FilePreviewKind = (typeof FILE_PREVIEW_KINDS)[number];
 
 /**
@@ -70,6 +70,8 @@ export const FILE_PREVIEW_ZOOM = { min: 0.1, max: 8, step: 0.1 } as const;
 /** Container extensions recognised per kind. Recognition is not a codec guarantee. */
 export const FILE_PREVIEW_EXTENSIONS = {
   markdown: [".md", ".markdown"],
+  /** Active documents: rendered only inside the sandboxed frame, never via the OS opener. */
+  html: [".html", ".htm", ".xhtml"],
   image: [".png", ".jpg", ".jpeg", ".gif", ".webp"],
   video: [".mp4", ".m4v", ".mov", ".webm", ".ogv"],
 } as const;
@@ -253,6 +255,17 @@ export type FilePreviewTextProps = FilePreviewRendererProps & {
   readonly onSourceModeChange: (sourceMode: boolean) => void;
   /** Present for `kind === "markdown"` only. */
   readonly markdown: FilePreviewMarkdownCapability | null;
+};
+
+/**
+ * HTML props: the sandboxed rendered page plus an explicit source view.
+ *
+ * `sourceMode` starts false so an HTML file opens rendered, which is the whole
+ * point of the kind; the source view is the escape hatch when a page is broken.
+ */
+export type FilePreviewHtmlProps = FilePreviewRendererProps & {
+  readonly sourceMode: boolean;
+  readonly onSourceModeChange: (sourceMode: boolean) => void;
 };
 
 /** Task 4 props: bounded image viewport. */

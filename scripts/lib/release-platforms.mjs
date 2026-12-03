@@ -31,6 +31,8 @@ import {
   isFile,
   produceDsymFromSlices,
   strippedForShipping,
+  symbolCounts,
+  uuidsOf,
 } from "./release-dsym.mjs";
 import { readTarGzMember } from "./dsym-symbolication.mjs";
 import {
@@ -41,7 +43,10 @@ import {
   KEEPER_MANIFEST_NAME,
   KEEPER_RESOURCE_DIR,
   keeperExpectations,
+  keeperCrateVersion,
+  keeperProtocol,
   refreshKeeperDigest,
+  stageKeeper,
 } from "./keeper-bundle.mjs";
 import {
   assertKeeperRollbackManifest,
@@ -680,6 +685,11 @@ grep 'usr/lib/Ferryx/ffmpeg-legal/build-receipt\\.txt' <<<"$deb_listing" >/dev/n
   return `set -euo pipefail
 umask 077
 ${pathPrefix}workspace=${quoteSh(workspaceDir)}
+# Compilers, cargo and FFmpeg's configure write their scratch files under TMPDIR. A shared /tmp
+# (a quota'd tmpfs on the omarchy hosts) can fill up with other users' files and fail the build
+# mid-way, so scratch space lives in the release workspace and goes away with it.
+export TMPDIR="$workspace/tmp"
+mkdir -p "$TMPDIR"
 ${signingEnv}
 source_dir="$workspace/source"
 ghostty_dir="$workspace/ghostty"
@@ -708,9 +718,21 @@ ${ffmpegPrelude}mkdir "$out_dir"
 ${targetDirCode}
 export SOURCE_DATE_EPOCH=${quoteSh(String(plan.sourceDateEpoch))}
 export NO_STRIP=true
+# The AppDir carries the remote helpers for every SSH target (aarch64 among them), so
+# linuxdeploy-plugin-appimage sees more than one architecture and refuses to guess. The
+# AppImage itself is x86_64.
+export ARCH=x86_64
 rm -rf "$CARGO_TARGET_DIR/release/bundle"
 cd "$source_dir"
-${tauriBuild}
+# umask 077 above leaves the clone, the cargo outputs and tauri's cached AppRun 0600/0700, and
+# the bundler copies them into the AppDir with those modes; linuxdeploy-plugin-appimage then refuses
+# to pack an AppImage other users cannot read or execute. Open read/execute on what feeds the
+# AppDir only: the release root above them stays 0700, so nothing becomes readable on the host.
+chmod -R a+rX "$source_dir"
+for dir in "$CARGO_TARGET_DIR" "$HOME/.cache/tauri"; do
+  if [ -d "$dir" ]; then chmod -R a+rX "$dir"; fi
+done
+(umask 022 && ${tauriBuild})
 # The desktop artifacts above stay native. The distributable headless CLI is cross-compiled
 # against glibc 2.28 with zig so it starts on the oldest supported servers: Ubuntu 24.04 ships
 # glibc 2.39, and a native build there died on SLES 15 / RHEL 8-9 / Debian 12 / Ubuntu 22.04
@@ -736,7 +758,12 @@ bun "$source_dir/scripts/stage-ffmpeg.mjs" --target x86_64-unknown-linux-gnu --c
 # host's own libpipewire needs glibc 2.34+ symbols, which lld refuses under the 2.28 target.
 if [ ! -s "$cli_runtime_prefix/build-receipt.txt" ]; then
   rm -rf "$cli_runtime_prefix" "$cli_runtime_prefix.build"
-  FERRYX_CLI_RUNTIME_GLIBC=2.28 bash "$source_dir/scripts/build-cli-runtime-glibc-floor.sh" "$cli_runtime_prefix" "$cli_runtime_prefix.build"
+  # Its meson/ninja output goes to a log, not the SSH pipe: meson's Python gets EAGAIN on a
+  # non-blocking pipe partway through thousands of "Installing ..." lines and aborts the install.
+  if ! FERRYX_CLI_RUNTIME_GLIBC=2.28 bash "$source_dir/scripts/build-cli-runtime-glibc-floor.sh" "$cli_runtime_prefix" "$cli_runtime_prefix.build" >"$workspace/cli-runtime-build.log" 2>&1 </dev/null; then
+    tail -60 "$workspace/cli-runtime-build.log" >&2
+    exit 1
+  fi
   rm -rf "$cli_runtime_prefix.build"
 fi
 export RUSTFLAGS="\${RUSTFLAGS:+$RUSTFLAGS }-L native=$cli_runtime_prefix/lib"
@@ -1630,6 +1657,69 @@ export function resolveBuildTimeouts({ hostConfig, timeoutMs, env = process.env 
   return { buildTimeoutMs, transferTimeoutMs, stagingTimeoutMs };
 }
 
+/** Copies the dSYM the build host extracted for `name` and reads its UUIDs and function table. */
+function importPrebuiltDsym({ prebuiltDir, name, outPath }) {
+  const from = join(prebuiltDir, "dsyms", `${name}.dSYM`);
+  if (!existsSync(from)) throw new Error(`macOS prebuilt dSYM missing: ${from}`);
+  rmSync(outPath, { recursive: true, force: true });
+  mkdirSync(dirname(outPath), { recursive: true });
+  execFileSync("cp", ["-R", from, outPath]);
+  return { bundle: outPath, uuids: uuidsOf(outPath), functions: symbolCounts(outPath) };
+}
+
+/**
+ * Brings a macOS build compiled on a separate Darwin build host into the coordinator's isolated
+ * source tree, so the macbook stage can sign, notarize and package it without compiling here.
+ *
+ * `prebuiltDir` is the unpacked output of scripts/release-macos-prebuilt.sh: `release/` holds the
+ * unstripped arm64 executables (ferryx, ferryx-cli, ferryx-rd-client, ferryx-ptykeeper), `dsyms/`
+ * their dSYMs (extracted on the build host, where the debug maps' object files exist), `bundle/macos/Ferryx.app` the unsigned app, `ffmpeg-payload/aarch64-apple-darwin` the
+ * staged LGPL payload it links, and `prebuilt-receipt.json` the identity it was built from. The
+ * receipt must repeat this plan's commit, tag, version and SOURCE_DATE_EPOCH; anything else is
+ * refused, because signing another tree's bytes under this release's name is exactly what the plan
+ * identity exists to prevent.
+ */
+export function importMacosPrebuilt({ prebuiltDir, plan, isolatedSource, aarch64Rel }) {
+  const receiptPath = join(prebuiltDir, "prebuilt-receipt.json");
+  if (!existsSync(receiptPath)) throw new Error(`macOS prebuilt receipt missing: ${receiptPath}`);
+  const receipt = JSON.parse(readFileSync(receiptPath, "utf8"));
+  const expected = {
+    commit: plan.commitSha,
+    tag: plan.tag,
+    appVersion: plan.appVersion,
+    sourceDateEpoch: plan.sourceDateEpoch,
+  };
+  for (const [key, value] of Object.entries(expected)) {
+    if (receipt[key] !== value) {
+      throw new Error(`macOS prebuilt ${key} is ${JSON.stringify(receipt[key])}, plan expects ${JSON.stringify(value)}`);
+    }
+  }
+  const binaries = ["ferryx", "ferryx-cli", "ferryx-rd-client", "ferryx-ptykeeper"];
+  mkdirSync(aarch64Rel, { recursive: true });
+  for (const name of binaries) {
+    const from = join(prebuiltDir, "release", name);
+    if (!isFile(from)) throw new Error(`macOS prebuilt binary missing: ${from}`);
+    if (!existsSync(join(prebuiltDir, "dsyms", `${name}.dSYM`))) {
+      throw new Error(`macOS prebuilt dSYM missing for ${name}: ${join(prebuiltDir, "dsyms")}`);
+    }
+    assertMacosArm64(from);
+    cpSync(from, join(aarch64Rel, name));
+  }
+  const app = join(prebuiltDir, "bundle", "macos", "Ferryx.app");
+  if (!existsSync(join(app, "Contents", "MacOS", "ferryx"))) throw new Error(`macOS prebuilt app missing: ${app}`);
+  const macosDir = join(aarch64Rel, "bundle", "macos");
+  rmSync(macosDir, { recursive: true, force: true });
+  mkdirSync(macosDir, { recursive: true });
+  execFileSync("cp", ["-R", app, join(macosDir, "Ferryx.app")]);
+  const payloadFrom = join(prebuiltDir, "ffmpeg-payload", "aarch64-apple-darwin");
+  if (!existsSync(join(payloadFrom, "stage.json"))) throw new Error(`macOS prebuilt FFmpeg payload missing: ${payloadFrom}`);
+  const payloadTo = join(isolatedSource, FFMPEG_PAYLOAD_REL, "aarch64-apple-darwin");
+  rmSync(payloadTo, { recursive: true, force: true });
+  mkdirSync(dirname(payloadTo), { recursive: true });
+  execFileSync("cp", ["-R", payloadFrom, payloadTo]);
+  return { receipt };
+}
+
 /**
  * Orchestrates an isolated platform build for a specific host.
  */
@@ -1827,132 +1917,143 @@ export async function buildHost({
         stdio: "pipe",
       });
 
-      // Frozen UI install
-      execFileSync("bun", ["install", "--cwd", "ui", "--frozen-lockfile"], {
-        cwd: isolatedSource,
-        stdio: "pipe",
-      });
-
-      // Verified mhc + bun for the arm64 app (Contents/Resources/mhc/<triple>)
-      execFileSync("bun", ["scripts/fetch-mhc.mjs", "--target", "aarch64-apple-darwin", "--prune"], {
-        cwd: isolatedSource,
-        stdio: "pipe",
-      });
-
-      // Build Darwin arm64
+      // Build Darwin arm64. FERRYX_MACOS_PREBUILT names a directory compiled from this same plan on
+      // a separate Darwin build host (scripts/release-macos-prebuilt.sh): this host then takes the
+      // compiled outputs from there and does everything else -- keeper install, dSYM gate, signing,
+      // notarization and packaging -- exactly as below. The prebuilt receipt must name this plan's
+      // commit, tag and version, so outputs of another source tree are refused.
+      const prebuiltDir = process.env.FERRYX_MACOS_PREBUILT ? resolve(process.env.FERRYX_MACOS_PREBUILT) : null;
       const cargoTargetDir = hostConfig.root
         ? join(hostConfig.root, "cargo-target")
         : join(workspaceDir, "cargo-target");
-      mkdirSync(cargoTargetDir, { recursive: true });
-
-      const buildEnv = {
-        ...process.env,
-        CARGO_TARGET_DIR: cargoTargetDir,
-        SOURCE_DATE_EPOCH: String(plan.sourceDateEpoch),
-        // Phase 0: `profile.release` strips symbols and compiles without debug info, which leaves
-        // dsymutil nothing to extract and makes every crash report unsymbolicatable. Emit line
-        // tables, archive the dSYM, then strip the shipped Mach-O files once the UUID gate passed.
-        CARGO_PROFILE_RELEASE_STRIP: "none",
-        CARGO_PROFILE_RELEASE_DEBUG: "1",
-      };
-      const ffmpeg = prepareMacosFfmpeg({
-        sourceDir: isolatedSource,
-        cacheRoot: join(hostConfig.root ?? workspaceDir, "ffmpeg-cache"),
-      });
-      Object.assign(buildEnv, ffmpeg.env);
-      if (hostConfig.signingIdentity) {
-        buildEnv.APPLE_SIGNING_IDENTITY = hostConfig.signingIdentity;
-      }
-      if (!approveNotarization) {
-        delete buildEnv.APPLE_API_KEY;
-        delete buildEnv.APPLE_API_KEY_PATH;
-        delete buildEnv.APPLE_API_ISSUER;
-        delete buildEnv.APPLE_ID;
-        delete buildEnv.APPLE_PASSWORD;
-      }
-
-      // Build Darwin arm64 binaries first (skip bundle)
       const aarch64Rel = join(cargoTargetDir, "aarch64-apple-darwin", "release");
-
-      runMacExec(
-        "bun",
-        ["tauri", "build", "--target", "aarch64-apple-darwin", "--no-bundle"],
-        {
+      let buildEnv;
+      let ffmpeg;
+      if (prebuiltDir) {
+        importMacosPrebuilt({ prebuiltDir, plan, isolatedSource, aarch64Rel });
+        buildEnv = { ...process.env, CARGO_TARGET_DIR: cargoTargetDir };
+      } else {
+        // Frozen UI install
+        execFileSync("bun", ["install", "--cwd", "ui", "--frozen-lockfile"], {
           cwd: isolatedSource,
-          env: buildEnv,
           stdio: "pipe",
-          timeout: buildTimeoutMs,
-        },
-      );
+        });
 
-      // ferryx-cli includes remote-desktop hosting by default (no GUI/Tauri stack); server-only
-      // binaries (ferryx-account, ferryx-relay) build without default features.
-      for (const triple of ["aarch64-apple-darwin"]) {
-        runMacExec(
-          "cargo",
-          [
-            "build", "--manifest-path", join(isolatedSource, "src-tauri", "Cargo.toml"), "--release",
-            "--no-default-features", "--features", "remote-desktop", "--target", triple,
-            "--bin", "ferryx-cli",
-          ],
-          { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: buildTimeoutMs },
-        );
-        runMacExec(
-          "cargo",
-          [
-            "build", "--manifest-path", join(isolatedSource, "src-tauri", "Cargo.toml"), "--release",
-            "--no-default-features", "--target", triple,
-            "--bin", "ferryx-account", "--bin", "ferryx-relay",
-          ],
-          { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: buildTimeoutMs },
-        );
-        // The remote-desktop client lives in its own workspace (crates/ferryx-rd) and needs the
-        // "cli" feature. Remote hosts cannot drive the daemon-lifetime GUI lanes without it.
-        runMacExec(
-          "cargo",
-          [
-            "build", "--manifest-path", join(isolatedSource, "crates", "ferryx-rd", "Cargo.toml"),
-            "--release", "-p", "ferryx-rd-app", "--features", "cli", "--target", triple,
-            "--bin", "ferryx-rd-client",
-          ],
-          { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: buildTimeoutMs },
-        );
-      }
+        // Verified mhc + bun for the arm64 app (Contents/Resources/mhc/<triple>)
+        execFileSync("bun", ["scripts/fetch-mhc.mjs", "--target", "aarch64-apple-darwin", "--prune"], {
+          cwd: isolatedSource,
+          stdio: "pipe",
+        });
 
-      // Pre-sign arm64 binaries with hardened runtime so Tauri bundler packages valid signed components
-      if (hostConfig.signingIdentity) {
-        for (const binName of ["ferryx", "ferryx-cli", "ferryx-account", "ferryx-relay"]) {
-          const targetBin = join(aarch64Rel, binName);
-          if (existsSync(targetBin)) {
-            execFileSync("codesign", ["--force", "--options", "runtime", "--sign", hostConfig.signingIdentity, targetBin], {
-              stdio: "pipe",
-            });
+        mkdirSync(cargoTargetDir, { recursive: true });
+
+        buildEnv = {
+          ...process.env,
+          CARGO_TARGET_DIR: cargoTargetDir,
+          SOURCE_DATE_EPOCH: String(plan.sourceDateEpoch),
+          // Phase 0: `profile.release` strips symbols and compiles without debug info, which leaves
+          // dsymutil nothing to extract and makes every crash report unsymbolicatable. Emit line
+          // tables, archive the dSYM, then strip the shipped Mach-O files once the UUID gate passed.
+          CARGO_PROFILE_RELEASE_STRIP: "none",
+          CARGO_PROFILE_RELEASE_DEBUG: "1",
+        };
+        ffmpeg = prepareMacosFfmpeg({
+          sourceDir: isolatedSource,
+          cacheRoot: join(hostConfig.root ?? workspaceDir, "ffmpeg-cache"),
+        });
+        Object.assign(buildEnv, ffmpeg.env);
+        if (hostConfig.signingIdentity) {
+          buildEnv.APPLE_SIGNING_IDENTITY = hostConfig.signingIdentity;
+        }
+        if (!approveNotarization) {
+          delete buildEnv.APPLE_API_KEY;
+          delete buildEnv.APPLE_API_KEY_PATH;
+          delete buildEnv.APPLE_API_ISSUER;
+          delete buildEnv.APPLE_ID;
+          delete buildEnv.APPLE_PASSWORD;
+        }
+
+        // Build Darwin arm64 binaries first (skip bundle)
+        runMacExec(
+          "bun",
+          ["tauri", "build", "--target", "aarch64-apple-darwin", "--no-bundle"],
+          {
+            cwd: isolatedSource,
+            env: buildEnv,
+            stdio: "pipe",
+            timeout: buildTimeoutMs,
+          },
+        );
+
+        // ferryx-cli includes remote-desktop hosting by default (no GUI/Tauri stack); server-only
+        // binaries (ferryx-account, ferryx-relay) build without default features.
+        for (const triple of ["aarch64-apple-darwin"]) {
+          runMacExec(
+            "cargo",
+            [
+              "build", "--manifest-path", join(isolatedSource, "src-tauri", "Cargo.toml"), "--release",
+              "--no-default-features", "--features", "remote-desktop", "--target", triple,
+              "--bin", "ferryx-cli",
+            ],
+            { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: buildTimeoutMs },
+          );
+          runMacExec(
+            "cargo",
+            [
+              "build", "--manifest-path", join(isolatedSource, "src-tauri", "Cargo.toml"), "--release",
+              "--no-default-features", "--target", triple,
+              "--bin", "ferryx-account", "--bin", "ferryx-relay",
+            ],
+            { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: buildTimeoutMs },
+          );
+          // The remote-desktop client lives in its own workspace (crates/ferryx-rd) and needs the
+          // "cli" feature. Remote hosts cannot drive the daemon-lifetime GUI lanes without it.
+          runMacExec(
+            "cargo",
+            [
+              "build", "--manifest-path", join(isolatedSource, "crates", "ferryx-rd", "Cargo.toml"),
+              "--release", "-p", "ferryx-rd-app", "--features", "cli", "--target", triple,
+              "--bin", "ferryx-rd-client",
+            ],
+            { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: buildTimeoutMs },
+          );
+        }
+
+        // Pre-sign arm64 binaries with hardened runtime so Tauri bundler packages valid signed components
+        if (hostConfig.signingIdentity) {
+          for (const binName of ["ferryx", "ferryx-cli", "ferryx-account", "ferryx-relay"]) {
+            const targetBin = join(aarch64Rel, binName);
+            if (existsSync(targetBin)) {
+              execFileSync("codesign", ["--force", "--options", "runtime", "--sign", hostConfig.signingIdentity, targetBin], {
+                stdio: "pipe",
+              });
+            }
           }
         }
-      }
 
-      // Run Tauri bundling now that all arm64 binaries exist.
-      //
-      // Only the .app is requested. finalizeMacosBundle rebuilds the DMG from the
-      // app after signing, notarizing and stapling it (recreateDmgFromApp), so the
-      // bundler's own DMG would be discarded anyway. Asking for it means running
-      // bundle_dmg.sh, which drives Finder over AppleScript to draw the disk-image
-      // window and fails outright over SSH with no GUI session:
-      //   Error failed to bundle project error running bundle_dmg.sh
-      // That killed the whole Darwin build after a 20-minute compile.
-      runMacExec(
-        "bun",
-        [
-          "tauri", "build", "--target", "aarch64-apple-darwin", "--bundles", "app",
-          "-c", ffmpeg.overlay,
-        ],
-        {
-          cwd: isolatedSource,
-          env: buildEnv,
-          stdio: "pipe",
-          timeout: buildTimeoutMs,
-        },
-      );
+        // Run Tauri bundling now that all arm64 binaries exist.
+        //
+        // Only the .app is requested. finalizeMacosBundle rebuilds the DMG from the
+        // app after signing, notarizing and stapling it (recreateDmgFromApp), so the
+        // bundler's own DMG would be discarded anyway. Asking for it means running
+        // bundle_dmg.sh, which drives Finder over AppleScript to draw the disk-image
+        // window and fails outright over SSH with no GUI session:
+        //   Error failed to bundle project error running bundle_dmg.sh
+        // That killed the whole Darwin build after a 20-minute compile.
+        runMacExec(
+          "bun",
+          [
+            "tauri", "build", "--target", "aarch64-apple-darwin", "--bundles", "app",
+            "-c", ffmpeg.overlay,
+          ],
+          {
+            cwd: isolatedSource,
+            env: buildEnv,
+            stdio: "pipe",
+            timeout: buildTimeoutMs,
+          },
+        );
+      }
       try {
         writeFileSync(buildLogPath, `${macLogSections.join("\n")}\n`, "utf8");
       } catch {}
@@ -2001,15 +2102,27 @@ export async function buildHost({
       // in its bundle therefore cannot be produced, which is what removes the keeper-less
       // supervisor hazard structurally instead of by sequencing releases.
       const keeperDir = join(runDir, "keeper");
-      buildKeeperUniversal({
-        sourceDir: isolatedSource,
-        targetDir: cargoTargetDir,
-        destDir: keeperDir,
-        triples: ["aarch64-apple-darwin"],
-        appVersion: plan.appVersion,
-        env: buildEnv,
-        sourceDateEpoch: plan.sourceDateEpoch,
-      });
+      if (prebuiltDir) {
+        // Compiled on the build host with the same command buildKeeperUniversal runs; staged here.
+        stageKeeper({
+          destDir: keeperDir,
+          slices: [join(aarch64Rel, "ferryx-ptykeeper")],
+          version: plan.appVersion,
+          crateVersion: keeperCrateVersion(isolatedSource),
+          protocol: keeperProtocol(isolatedSource),
+          triples: ["aarch64-apple-darwin"],
+        });
+      } else {
+        buildKeeperUniversal({
+          sourceDir: isolatedSource,
+          targetDir: cargoTargetDir,
+          destDir: keeperDir,
+          triples: ["aarch64-apple-darwin"],
+          appVersion: plan.appVersion,
+          env: buildEnv,
+          sourceDateEpoch: plan.sourceDateEpoch,
+        });
+      }
       const keeperResourceDir = installKeeperIntoApp({ appPath, stagedDir: keeperDir });
       execFileSync("chmod", ["755", join(keeperResourceDir, "ferryx-ptykeeper")], { stdio: "pipe" });
       // Both expectations, from the tree this bundle was built from: the generation name (app
@@ -2053,7 +2166,12 @@ export async function buildHost({
       const archived = shipped.map((entry) => {
         const slices = entry.slices.filter((slice) => isFile(slice));
         const outPath = join(dsymDir, `${entry.name}.dSYM`);
-        const produced = produceDsymFromSlices({ slices: slices.length > 0 ? slices : [entry.binary], outPath });
+        // A build-host compile carries its dSYMs: the executables' debug maps name object files
+        // under that host's target directory, so dsymutil can only extract them there. The gate
+        // below still requires each one to carry the shipped binary's UUID and a function table.
+        const produced = prebuiltDir
+          ? importPrebuiltDsym({ prebuiltDir, name: entry.name, outPath })
+          : produceDsymFromSlices({ slices: slices.length > 0 ? slices : [entry.binary], outPath });
         if (produced.uuids.length !== 1) throw new Error(`${entry.name}: expected exactly one dSYM UUID`);
         return { ...entry, ...produced };
       });

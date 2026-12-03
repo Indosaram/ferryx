@@ -2,7 +2,7 @@
 //!
 //! A subject alone does not tell the owner whether a mail matters (2026-10-25: a recruiter
 //! scout arrived as "📬 [메일] sender — subject" and he had to open it). The body is read with
-//! `zele mail read` and summarized by the hub's background model over its OpenAI-compatible endpoint, with
+//! the daemon's mail backend and summarized by the hub's background model over its OpenAI-compatible endpoint, with
 //! no tools: the mail is untrusted text, so it must never reach an agent turn that can act.
 //! Any failure leaves the alert as it was; a brief never delays or blocks the alert itself.
 use std::path::{Path, PathBuf};
@@ -40,8 +40,8 @@ pub async fn for_item(item_id: &str) -> Option<Brief> {
     if cfg!(test) {
         return None;
     }
-    let thread = item_id.strip_prefix("mail:")?;
-    let body = read_mail(thread).await?;
+    let email_id = crate::inbox_mail::email_id_of(item_id)?;
+    let body = read_mail(email_id).await?;
     let endpoint = endpoint_from_home()?;
     let reply = complete(&endpoint, &prompt_body(&body)).await?;
     let brief = parse_brief(&reply);
@@ -51,30 +51,17 @@ pub async fn for_item(item_id: &str) -> Option<Brief> {
     brief
 }
 
-async fn read_mail(thread: &str) -> Option<String> {
-    let account = crate::inbox_watch::mail_account()?;
-    let output = crate::child_env::command("zele")
-        .args(["mail", "read", thread, "--account", &account])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(READ_TIMEOUT, output).await {
-        Ok(Ok(output)) if output.status.success() => {
-            let text = String::from_utf8_lossy(&output.stdout).into_owned();
-            (!text.trim().is_empty()).then_some(text)
-        }
-        Ok(Ok(output)) => {
-            tracing::warn!(status = %output.status, "zele mail read failed; alert goes without a brief");
-            None
-        }
+async fn read_mail(email_id: &str) -> Option<String> {
+    let source = crate::inbox_mail::installed()?;
+    match tokio::time::timeout(READ_TIMEOUT, source.body(email_id)).await {
+        Ok(Ok(Some(text))) => (!text.trim().is_empty()).then_some(text),
+        Ok(Ok(None)) => None,
         Ok(Err(error)) => {
-            tracing::warn!(%error, "zele could not start; alert goes without a brief");
+            tracing::warn!(%error, "the mail body was not read; alert goes without a brief");
             None
         }
         Err(_) => {
-            tracing::warn!("zele mail read timed out; alert goes without a brief");
+            tracing::warn!("the mail body read timed out; alert goes without a brief");
             None
         }
     }

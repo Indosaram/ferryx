@@ -22,6 +22,11 @@ use std::sync::Arc;
 pub enum FilePreviewKind {
     Text,
     Markdown,
+    /// An HTML document, rendered in a sandboxed frame from the decoded source.
+    /// It is deliberately never served through a capability URL: unlike the
+    /// media classes, its bytes are markup the sandbox must not treat as a
+    /// same-origin document.
+    Html,
     Image,
     Video,
     Audio,
@@ -353,6 +358,13 @@ const PASSIVE_TEXT_EXTENSIONS: &[&str] = &[
     "conf", "cfg", "diff", "patch",
 ];
 
+/// Extensions a browser renders as an active document: script runs, and the page
+/// can reach this machine's local network through `file:`-adjacent handlers. HTML
+/// IS previewable in-app, but only into the sandboxed frame that refuses
+/// same-origin and every capability, so it must never also be launchable by the
+/// OS opener - the two decisions are independent.
+const ACTIVE_DOCUMENT_EXTENSIONS: &[&str] = &["html", "htm", "xhtml"];
+
 /// True when a fetched remote file may be handed to the OS opener: an explicit
 /// image/audio/video/PDF/Markdown preview class or a passive text extension.
 /// Executables and launcher types (`.bat`, `.command`, `.app`, `.lnk`, `.js`, `.sh`,
@@ -365,6 +377,12 @@ pub fn is_passive_document(path: &Path) -> bool {
         .unwrap_or_default();
     if PASSIVE_TEXT_EXTENSIONS.contains(&ext.as_str()) {
         return true;
+    }
+    // HTML is previewable in-app through the sandboxed frame, which is not a
+    // passive-document decision: the OS opener would load it as a live document
+    // with no sandbox at all.
+    if ACTIVE_DOCUMENT_EXTENSIONS.contains(&ext.as_str()) {
+        return false;
     }
     // SVG can carry script once a browser opens it as a document.
     ext != "svg"

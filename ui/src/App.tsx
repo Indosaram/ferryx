@@ -294,6 +294,7 @@ import { useWorkspaceRuntime } from "./state/workspaceRuntime";
 import { layoutSyncHostTransport, useLayoutSync, usePairedLayoutAdapter } from "./state/useLayoutSync";
 import { publishPersistedLayouts } from "./state/layoutSync";
 import { listPairedProjectWorktrees } from "./state/pairedProjectWorktrees";
+import { useMailUnreadCount } from "./mail/unreadStore";
 import { getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectNotificationWorkspaceLabel, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, LANE_LIFECYCLE_UNDO_MS, pendingLaneLifecycleState, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceState } from "./state/workspaceStore";
 import { activityStateOfGroup, groupOf, type AttentionBySessionId } from "./lib/attentionGroup";
 
@@ -1160,6 +1161,30 @@ function WorkspaceApp({
   const sshTabOperationRef = useRef<object | null>(null);
   const registeredProjectIdRef = useRef<string | null>(null);
   registeredProjectIdRef.current = registeredProjectId;
+  const registrationInFlightRef = useRef(false);
+  const registrationRetryStateRef = useRef<{
+    workspaceId: string;
+    failures: number;
+    lastFailedAt: number;
+    dismissed: boolean;
+  } | null>(null);
+  const lastRegistrationWorkspaceRef = useRef<string | null>(null);
+  const triggerManualRegistrationRetry = useCallback(() => {
+    registrationRetryStateRef.current = null;
+    setRegistrationError(null);
+    setRegistrationAttempt((attempt) => attempt + 1);
+  }, []);
+  const dismissRegistrationError = useCallback(() => {
+    const workspaceId = activeProjectRef.current.workspaceId;
+    const previous = registrationRetryStateRef.current;
+    registrationRetryStateRef.current = {
+      workspaceId,
+      failures: previous?.workspaceId === workspaceId ? previous.failures : 1,
+      lastFailedAt: previous?.workspaceId === workspaceId ? previous.lastFailedAt : Date.now(),
+      dismissed: true,
+    };
+    setRegistrationError(null);
+  }, []);
   const [pendingBackendRecovery, setPendingBackendRecovery] = useState<{ workspaceId: string; sessionIds: string[] } | null>(
     null,
   );
@@ -1275,6 +1300,7 @@ function WorkspaceApp({
     createBrowserTab,
     openFilePreviewTab,
     openChangesTab,
+    openMailTab,
     adoptBrowserSession,
     adoptBackendSession,
     releaseTabsForMove,
@@ -1779,6 +1805,10 @@ function WorkspaceApp({
     : activeProject.target?.kind ?? "none";
   useEffect(() => {
     let cancelled = false;
+    if (lastRegistrationWorkspaceRef.current !== activeProject.workspaceId) {
+      lastRegistrationWorkspaceRef.current = activeProject.workspaceId;
+      registrationRetryStateRef.current = null;
+    }
     setRegisteredProjectId(null);
     setRegistrationError(null);
     const isPlaceholder =
@@ -1801,6 +1831,7 @@ function WorkspaceApp({
     // Paired references are already registered by their owning daemon. Their
     // paths must never be canonicalized or registered on this desktop.
     if (activeProject.target?.kind === "pairedDaemon" && !pairedMachineFeaturesEnabled) return;
+    registrationInFlightRef.current = true;
     const registration = activeProject.target?.kind === "pairedDaemon"
       ? Promise.resolve(activeProject)
       : activeProject.target?.kind === "ssh"
@@ -1871,7 +1902,10 @@ function WorkspaceApp({
           return;
         }
         // Canonical-path changes re-render the runtime's root before it syncs.
-        if (registered.repoRoot !== activeProject.repoRoot) return;
+        if (registered.repoRoot !== activeProject.repoRoot) {
+          registrationInFlightRef.current = false;
+          return;
+        }
         switchDebug("project.register.refresh.start", {
           workspaceId: activeProject.workspaceId,
         });
@@ -1885,6 +1919,8 @@ function WorkspaceApp({
         switchDebug("project.register.ready", {
           workspaceId: activeProject.workspaceId,
         });
+        registrationInFlightRef.current = false;
+        registrationRetryStateRef.current = null;
         setRegisteredProjectId(activeProject.workspaceId);
       })
       .catch((error) => {
@@ -1894,6 +1930,16 @@ function WorkspaceApp({
           cancelled,
         });
         if (!cancelled) {
+          registrationInFlightRef.current = false;
+          const previous = registrationRetryStateRef.current;
+          const failures =
+            previous?.workspaceId === activeProject.workspaceId ? previous.failures + 1 : 1;
+          registrationRetryStateRef.current = {
+            workspaceId: activeProject.workspaceId,
+            failures,
+            lastFailedAt: Date.now(),
+            dismissed: false,
+          };
           const ipcError = toIpcError(error);
           setRegistrationError({
             workspaceId: activeProject.workspaceId,
@@ -1906,6 +1952,7 @@ function WorkspaceApp({
       });
     return () => {
       cancelled = true;
+      registrationInFlightRef.current = false;
       switchDebug("project.register.cancel", {
         workspaceId: activeProject.workspaceId,
       });
@@ -1913,10 +1960,20 @@ function WorkspaceApp({
   }, [activeProject.repoRoot, activeProject.workspaceId, activeProjectTargetKey, pairedMachineFeaturesEnabled, projects.length, registrationAttempt]);
 
   // A failed registration leaves the runtime gated, so retry when the window
-  // regains focus rather than staying empty until the app restarts.
+  // regains focus rather than staying empty until the app restarts, while
+  // avoiding cancelling in-flight attempts or hammering repeatedly failing hosts.
   useEffect(() => {
     const retryRegistration = () => {
-      if (registeredProjectIdRef.current === null) setRegistrationAttempt((attempt) => attempt + 1);
+      if (registeredProjectIdRef.current !== null || registrationInFlightRef.current) return;
+      const retryState = registrationRetryStateRef.current;
+      if (retryState?.workspaceId === activeProjectRef.current.workspaceId) {
+        if (retryState.dismissed) return;
+        if (retryState.failures >= 2) {
+          const cooldownMs = Math.min(30_000 * 2 ** (retryState.failures - 2), 120_000);
+          if (Date.now() - retryState.lastFailedAt < cooldownMs) return;
+        }
+      }
+      setRegistrationAttempt((attempt) => attempt + 1);
     };
     window.addEventListener("focus", retryRegistration);
     return () => window.removeEventListener("focus", retryRegistration);
@@ -2982,6 +3039,7 @@ function WorkspaceApp({
 
   // The Remote Desktop canvas shows one host at a time; the drawer and its tabs both select it.
   const [remoteDesktopHostId, setRemoteDesktopHostId] = useState<string | null>(null);
+  const mailUnreadCount = useMailUnreadCount();
   const remoteDesktopSessionCount = useSyncExternalStore(
     remoteDesktopStore.subscribe,
     () => liveRemoteDesktopSessionCount(remoteDesktopStore.getState()),
@@ -6398,6 +6456,8 @@ function WorkspaceApp({
         sidebarOpen={isSidebarOpen}
         onToggleSidebar={toggleSidebar}
         onOpenResources={() => setIsResourcesOpen(true)}
+        onOpenMail={openMailTab}
+        mailBadge={mailUnreadCount > 0 ? mailUnreadCount : null}
         onOpenSettings={handleOpenSettings}
         isMac={isMacPlatform}
       />
@@ -6508,10 +6568,7 @@ function WorkspaceApp({
               message: registrationError.message,
               details: registrationError.details,
             }}
-            onRetry={() => {
-              setRegistrationError(null);
-              setRegistrationAttempt((attempt) => attempt + 1);
-            }}
+            onRetry={triggerManualRegistrationRetry}
           />
         ) : null}
         {!activeRemoteHost ? (
@@ -6542,10 +6599,7 @@ function WorkspaceApp({
               variant="secondary"
               size="sm"
               className="h-7 shrink-0 text-[11px]"
-              onClick={() => {
-                setRegistrationError(null);
-                setRegistrationAttempt((attempt) => attempt + 1);
-              }}
+              onClick={triggerManualRegistrationRetry}
             >
               Retry
             </Button>
@@ -6557,6 +6611,15 @@ function WorkspaceApp({
               onClick={openRemoteMachineSettings}
             >
               Open Remote Settings
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-7 shrink-0 text-[11px]"
+              onClick={dismissRegistrationError}
+            >
+              Dismiss
             </Button>
           </div>
         ) : null}
@@ -6587,10 +6650,7 @@ function WorkspaceApp({
             error={activeRegistrationError ?? activeSshTabOperation?.error}
             onRetry={() => {
               if (activeSshTabOperation?.error) activeSshTabOperation.retry();
-              else {
-                setRegistrationError(null);
-                setRegistrationAttempt((attempt) => attempt + 1);
-              }
+              else triggerManualRegistrationRetry();
             }}
             onOpenSettings={openRemoteMachineSettings}
           />
@@ -6698,6 +6758,7 @@ function WorkspaceApp({
           onNewWindow={isNativeRuntime ? handleNewWindow : undefined}
           onSplitWithBrowser={handlePaletteSplitWithBrowser}
           onSplitWithRemoteDesktop={handlePaletteSplitWithRemoteDesktop}
+          onOpenMail={openMailTab}
           appearance={{ ...paletteAppearance, onOpen: () => handleOpenSettings("appearance") }}
           onClose={handleCloseCommandPalette}
         />

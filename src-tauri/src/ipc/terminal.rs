@@ -391,7 +391,8 @@ pub fn start_managed_pump_token<R: Runtime>(
                             }
                             Ok(DaemonStreamMessage::AgentState { .. })
                             | Ok(DaemonStreamMessage::DagRunUpdated { .. })
-                            | Ok(DaemonStreamMessage::DagInventory { .. }) => {}
+                            | Ok(DaemonStreamMessage::DagInventory { .. })
+                            | Ok(DaemonStreamMessage::Mail { .. }) => {}
                             Ok(DaemonStreamMessage::Exit { exit_code, incarnation, .. }) => {
                                 flush_terminal_output(
                                     &app,
@@ -479,7 +480,8 @@ pub fn start_managed_pump_token<R: Runtime>(
                 }
                 Some(DaemonStreamMessage::AgentState { .. })
                 | Some(DaemonStreamMessage::DagRunUpdated { .. })
-                | Some(DaemonStreamMessage::DagInventory { .. }) => {}
+                | Some(DaemonStreamMessage::DagInventory { .. })
+                | Some(DaemonStreamMessage::Mail { .. }) => {}
                 Some(DaemonStreamMessage::Exit { exit_code, incarnation, .. }) => {
                     flush_terminal_output(
                         &app,

@@ -1,4 +1,10 @@
 {
   "schemaVersion": 1,
-  "keeperReleases": []
+  "keeperReleases": [
+    {
+      "appVersion": "2026.1203.1",
+      "protocolMajor": 1,
+      "oldestSafeRollbackVersion": "2026.1203.1"
+    }
+  ]
 }

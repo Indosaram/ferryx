@@ -969,6 +969,9 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::SupervisorMoveHere { .. } => "supervisorMoveHere",
         DaemonRequest::SupervisorRequestV1 { .. } => "supervisorRequestV1",
         DaemonRequest::SupervisorReadV1 { .. } => "supervisorReadV1",
+        DaemonRequest::Mail { .. } => "mail",
+        DaemonRequest::SubscribeMail => "subscribeMail",
+        DaemonRequest::MailImportLegacy { .. } => "mailImportLegacy",
         DaemonRequest::LaneLifecycle { .. } => "laneLifecycle",
         DaemonRequest::SupervisorConverseV1 { .. } => "supervisorConverseV1",
         DaemonRequest::SupervisorSetup { .. } => "supervisorSetup",
@@ -1169,6 +1172,8 @@ struct ActiveConnection {
 
 /// Default budget for one daemon request/response exchange.
 const DEFAULT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Budget for one mail method; see `request_timeout`.
+const MAIL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Budget for a mutating supervisor goal action. An approve waits in `send_confirmed` for the
 /// pane to start the turn (up to the 120s turn-start maximum), so the client must outlast it
@@ -1213,6 +1218,9 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         DaemonRequest::RemoteDesktopHostSet { .. }
         | DaemonRequest::RemoteDesktopLocalPair { .. } => REMOTE_DESKTOP_SET_TIMEOUT,
         DaemonRequest::ReferenceChat { .. } => REFERENCE_CHAT_REQUEST_TIMEOUT,
+        // A mail method can be an SMTP send (lettre's own 10 s connect plus the DATA phase), an
+        // IMAP round trip with an OAuth refresh, a full-folder sync or an AI call.
+        DaemonRequest::Mail { .. } | DaemonRequest::MailImportLegacy { .. } => MAIL_REQUEST_TIMEOUT,
         DaemonRequest::LayoutGet {
             after_revision: Some(_),
             ..
@@ -4558,6 +4566,75 @@ impl DaemonClient {
 
     /// Subscribes with an optional paired binding. With a binding the daemon streams
     /// from the authenticated remote host rather than scanning `project_path` locally.
+    /// Opens the daemon's mail event stream. The receiver ends when the daemon closes it or
+    /// the receiver is dropped. `None`: this daemon predates the mail backend.
+    pub async fn subscribe_mail(
+        &self,
+    ) -> Result<Option<mpsc::Receiver<ferryx_mail::host::MailEvent>>, IpcError> {
+        let ActiveConnection { mut reader, writer: mut write_half } = self.connect_and_handshake().await?;
+        let exchange = |req: &DaemonRequest| {
+            let mut json = serde_json::to_string(req).unwrap_or_default();
+            json.push('\n');
+            json
+        };
+        let io = |e: std::io::Error| IpcError::new(IpcErrorCode::IoError, format!("mail subscription: {e}"));
+        let mut line = String::new();
+        for req in [DaemonRequest::GetCapabilities, DaemonRequest::SubscribeMail] {
+            write_half.write_all(exchange(&req).as_bytes()).await.map_err(io)?;
+            write_half.flush().await.map_err(io)?;
+            line.clear();
+            if reader.read_line(&mut line).await.map_err(io)? == 0 {
+                return Err(IpcError::new(IpcErrorCode::IoError, "mail subscription: daemon disconnected"));
+            }
+            let response: DaemonResponse = serde_json::from_str(line.trim()).map_err(|e| {
+                IpcError::new(IpcErrorCode::ParseError, format!("mail subscription parse failed: {e}"))
+            })?;
+            match response {
+                DaemonResponse::CapabilitiesOk { capabilities } => {
+                    if !capabilities.iter().any(|c| c == crate::daemon::mail_service::MAIL_CAPABILITY) {
+                        return Ok(None);
+                    }
+                }
+                DaemonResponse::SubscribeMailOk => {}
+                DaemonResponse::Error { message, code, details } => {
+                    let mut error = IpcError::new(
+                        code.as_deref().map(IpcErrorCode::from_code_str).unwrap_or(IpcErrorCode::InternalError),
+                        message,
+                    );
+                    error.details = details;
+                    return Err(error);
+                }
+                other => {
+                    return Err(IpcError::internal(format!("Unexpected daemon response for mail subscription: {other:?}")));
+                }
+            }
+        }
+        let (tx, rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            let _write_half = write_half;
+            loop {
+                line.clear();
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => break,
+                    read = reader.read_line(&mut line) => {
+                        if !matches!(read, Ok(n) if n > 0) {
+                            break;
+                        }
+                        if let Ok(DaemonStreamMessage::Mail { event }) =
+                            serde_json::from_str::<DaemonStreamMessage<'static>>(line.trim())
+                        {
+                            if tx.send(event).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Some(rx))
+    }
+
     pub async fn subscribe_dag_bound(
         &self,
         workspace_id: &str,

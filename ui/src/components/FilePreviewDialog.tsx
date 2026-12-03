@@ -15,6 +15,7 @@ import { openPermissionsSystemSettings } from "../lib/tauri";
 import { failureHeadline } from "../lib/filePreviewFailureCopy";
 import type {
   FilePreviewAudioProps,
+  FilePreviewHtmlProps,
   FilePreviewImageProps,
   FilePreviewPayload,
   FilePreviewPdfProps,
@@ -28,6 +29,7 @@ import { cn } from "../lib/cn";
 export type FilePreviewRenderSlots = {
   readonly text?: ComponentType<FilePreviewTextProps>;
   readonly markdown?: ComponentType<FilePreviewTextProps>;
+  readonly html?: ComponentType<FilePreviewHtmlProps>;
   readonly image?: ComponentType<FilePreviewImageProps>;
   readonly video?: ComponentType<FilePreviewVideoProps>;
   readonly audio?: ComponentType<FilePreviewAudioProps>;
@@ -324,6 +326,18 @@ export function FilePreviewDialog({
               sourceMode={sourceMode}
               onSourceModeChange={setSourceMode}
               markdown={kind === "markdown" ? controller.markdownCapability() : null}
+            />
+          );
+        }
+        if (kind === "html") {
+          const HtmlRenderer = renderers?.html;
+          if (!HtmlRenderer) return renderMissingRenderer(open.payload);
+          return (
+            <HtmlRenderer
+              {...rendererProps}
+              payload={open.payload}
+              sourceMode={sourceMode}
+              onSourceModeChange={setSourceMode}
             />
           );
         }

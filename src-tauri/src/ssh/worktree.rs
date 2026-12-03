@@ -253,7 +253,7 @@ pub fn worktree_list_script(platform: RemotePlatform, repo_root: &str, marker: &
         RemotePlatform::Posix => {
             let quoted_root = direct::quote_posix(repo_root);
             format!(
-                "out=$(git -C {quoted_root} worktree list --porcelain 2>&1) || {{ rc=$?; [ \"$rc\" -ne 0 ] || rc=1; printf '%s\\n' \"$out\" >&2; exit $rc; }}; printf '{marker}\\000%s\\000' \"$out\""
+                "_n=0; while :; do out=$(git -C {quoted_root} worktree list --porcelain 2>&1); rc=$?; if [ \"$rc\" -eq 0 ]; then break; fi; case \"$out\" in *\"Unable to read current working directory\"*|*\"Interrupted system call\"*) _n=$((_n+1)); if [ \"$_n\" -lt 4 ]; then sleep 0.2; continue; fi ;; esac; [ \"$rc\" -ne 0 ] || rc=1; printf '%s\\n' \"$out\" >&2; exit $rc; done; printf '{marker}\\000%s\\000' \"$out\""
             )
         }
         RemotePlatform::Windows => {
@@ -637,7 +637,11 @@ pub async fn list_remote(
         direct::use_master(&mut plan, lease.socket());
     }
     super::master::note_path("worktree_list", master.is_some());
-    list_output(&plan, &marker).await
+    list_output(&plan, &marker).await.inspect_err(|err| {
+        if err.code == IpcErrorCode::IoError {
+            super::master::forget(host);
+        }
+    })
 }
 
 async fn list_output(
@@ -1556,5 +1560,63 @@ mod tests {
             resolve_remote_spawn_root(RemotePlatform::Windows, r"C:\Repo", None, Some(r"c:\repo\"))
                 .unwrap();
         assert_eq!(res_root_win_ci, r"C:\Repo");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_worktree_list_retries_only_transient_eintr() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let count_file = dir.path().join("count");
+        let shim = bin_dir.join("git");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nc=$(cat '{cf}' 2>/dev/null || echo 0)\nc=$((c+1))\nprintf '%s' \"$c\" > '{cf}'\nif [ \"$c\" -le \"$FAIL_N\" ]; then\n  printf '%s\\n' \"$FAIL_MSG\" >&2\n  exit 128\nfi\nprintf 'worktree /srv/repo\\nHEAD abc123\\nbranch refs/heads/main\\n\\n'\n",
+                cf = count_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+        let script = worktree_list_script(RemotePlatform::Posix, "/srv/repo", "M_EINTR");
+
+        // 2 transient EINTR failures absorbed -> succeeds on 3rd attempt
+        let _ = std::fs::remove_file(&count_file);
+        let ok = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env("PATH", &path_env)
+            .env("FAIL_N", "2")
+            .env("FAIL_MSG", "fatal: Unable to read current working directory: Interrupted system call")
+            .output()
+            .unwrap();
+        assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+        assert_eq!(std::fs::read_to_string(&count_file).unwrap(), "3");
+
+        // 4 EINTR failures -> budget exhausted, exit 128 propagated
+        let _ = std::fs::remove_file(&count_file);
+        let exhausted = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env("PATH", &path_env)
+            .env("FAIL_N", "4")
+            .env("FAIL_MSG", "fatal: Unable to read current working directory: Interrupted system call")
+            .output()
+            .unwrap();
+        assert_eq!(exhausted.status.code(), Some(128));
+        assert_eq!(std::fs::read_to_string(&count_file).unwrap(), "4");
+
+        // Non-EINTR error -> immediate propagation without retry
+        let _ = std::fs::remove_file(&count_file);
+        let non_eintr = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env("PATH", &path_env)
+            .env("FAIL_N", "2")
+            .env("FAIL_MSG", "fatal: not a git repository")
+            .output()
+            .unwrap();
+        assert_eq!(non_eintr.status.code(), Some(128));
+        assert_eq!(std::fs::read_to_string(&count_file).unwrap(), "1");
     }
 }

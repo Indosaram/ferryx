@@ -30,6 +30,7 @@ import {
   verifyShippedKeeperDigest,
   verifyMacosFfmpegBundle,
   packageMacosCliBundle,
+  importMacosPrebuilt,
   assertMacosArm64,
 } from "./lib/release-platforms.mjs";
 import { parseReceipt } from "./lib/release-contract.mjs";
@@ -2363,6 +2364,60 @@ process.exit(1);
     else process.env.FERRYX_SSH_COMMAND = savedSsh;
     if (savedScp === undefined) delete process.env.FERRYX_SCP_COMMAND;
     else process.env.FERRYX_SCP_COMMAND = savedScp;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("importMacosPrebuilt: takes a build-host compile for this plan and refuses any other identity", { skip: process.platform !== "darwin" }, () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-macos-prebuilt-"));
+  try {
+    const plan = { commitSha: "a".repeat(40), tag: "v2026.1203.1", appVersion: "2026.1203.1", sourceDateEpoch: 1796274505 };
+    const prebuilt = join(tmp, "prebuilt");
+    mkdirSync(join(prebuilt, "release"), { recursive: true });
+    // A real single-slice arm64 Mach-O: system binaries such as /usr/bin/true are arm64e.
+    const main = join(tmp, "main.c");
+    writeFileSync(main, "int main(void) { return 0; }\n");
+    for (const name of ["ferryx", "ferryx-cli", "ferryx-rd-client", "ferryx-ptykeeper"]) {
+      execFileSync("cc", ["-arch", "arm64", main, "-o", join(prebuilt, "release", name)]);
+      mkdirSync(join(prebuilt, "dsyms", `${name}.dSYM`), { recursive: true });
+    }
+    mkdirSync(join(prebuilt, "bundle", "macos", "Ferryx.app", "Contents", "MacOS"), { recursive: true });
+    writeFileSync(join(prebuilt, "bundle", "macos", "Ferryx.app", "Contents", "MacOS", "ferryx"), "app");
+    mkdirSync(join(prebuilt, "ffmpeg-payload", "aarch64-apple-darwin", "runtime"), { recursive: true });
+    writeFileSync(join(prebuilt, "ffmpeg-payload", "aarch64-apple-darwin", "stage.json"), "{}");
+    const receipt = { commit: plan.commitSha, tag: plan.tag, appVersion: plan.appVersion, sourceDateEpoch: plan.sourceDateEpoch, toolchains: { rust: "1.92.0", bun: "1.4.2", zig: "0.17.0", node: "26.0.0" } };
+    const writeReceipt = (value) => writeFileSync(join(prebuilt, "prebuilt-receipt.json"), JSON.stringify(value));
+    const source = join(tmp, "source");
+    const rel = join(tmp, "target", "aarch64-apple-darwin", "release");
+
+    writeReceipt(receipt);
+    importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel });
+    for (const name of ["ferryx", "ferryx-cli", "ferryx-rd-client", "ferryx-ptykeeper"]) {
+      assert.ok(existsSync(join(rel, name)), `${name} is staged where the macbook stage reads it`);
+    }
+    assert.equal(readFileSync(join(rel, "bundle", "macos", "Ferryx.app", "Contents", "MacOS", "ferryx"), "utf8"), "app");
+    assert.ok(existsSync(join(source, "src-tauri", "resources", "ffmpeg", "payload", "aarch64-apple-darwin", "stage.json")));
+
+    for (const [key, value] of [["commit", "b".repeat(40)], ["tag", "v2026.1203.2"], ["appVersion", "2026.1203.2"], ["sourceDateEpoch", 1]]) {
+      writeReceipt({ ...receipt, [key]: value });
+      assert.throws(
+        () => importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel }),
+        new RegExp(`macOS prebuilt ${key} is`),
+      );
+    }
+    writeReceipt(receipt);
+    rmSync(join(prebuilt, "dsyms", "ferryx-cli.dSYM"), { recursive: true });
+    assert.throws(
+      () => importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel }),
+      /dSYM missing for ferryx-cli/,
+    );
+    mkdirSync(join(prebuilt, "dsyms", "ferryx-cli.dSYM"), { recursive: true });
+    rmSync(join(prebuilt, "ffmpeg-payload"), { recursive: true });
+    assert.throws(
+      () => importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel }),
+      /FFmpeg payload missing/,
+    );
+  } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });
