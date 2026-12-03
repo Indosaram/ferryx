@@ -485,10 +485,11 @@ function main() {
   const artifactsDir = args.get("artifacts-dir");
   const outDir = args.get("out-dir") || args.get("out");
   const publicKey = args.get("pubkey");
+  const keeperLedgerPath = args.get("keeper-ledger") || undefined;
 
   if (!planPath || !receiptsDir || !artifactsDir || !outDir) {
     process.stderr.write(
-      "usage: build-latest-json.mjs --plan <path> --receipts-dir <path> --artifacts-dir <path> --out-dir <path> [--pubkey <key>]\n",
+      "usage: build-latest-json.mjs --plan <path> --receipts-dir <path> --artifacts-dir <path> --out-dir <path> [--pubkey <key>] [--keeper-ledger <path>]\n",
     );
     return 2;
   }
@@ -500,6 +501,7 @@ function main() {
       artifactsDir,
       outDir,
       publicKey,
+      keeperLedgerPath,
     });
     process.stdout.write(
       `Successfully assembled release ${res.plan.tag} (${res.files.length} publish files staged in ${res.outDir})\n`,

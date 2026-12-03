@@ -5,7 +5,7 @@
 //   bun scripts/qa/dsym-symbolication-acceptance.mjs \
 //     --binary ~/ferryx-releases/<run>/bundle/macos/Ferryx.app/Contents/MacOS/ferryx \
 //     --dsym  ~/ferryx-releases/<run>/dsyms \
-//     --artifact ~/ferryx-releases/<run>/artifacts/darwin/Ferryx.app.tar.gz \
+//     --artifact ~/ferryx-releases/<run>/artifacts/darwin/Ferryx_aarch64.app.tar.gz \
 //     [--out <evidence dir>] [--ips <existing .ips>] [--json] [--dry-run]
 //
 // `--ips` exists for triage only: a report handed in after the fact can never produce a PASS,
@@ -107,7 +107,7 @@ export class EnvironmentGap extends HarnessError {
 function usage() {
   return (
     "usage: bun scripts/qa/dsym-symbolication-acceptance.mjs --binary <release binary> " +
-      "--dsym <archive dir> --artifact <Ferryx.app.tar.gz> [--out <dir>] [--ips <report.ips>] [--json] [--dry-run]"
+      "--dsym <archive dir> --artifact <Ferryx_aarch64.app.tar.gz> [--out <dir>] [--ips <report.ips>] [--json] [--dry-run]"
   );
 }
 
@@ -1079,7 +1079,7 @@ export function reconcileReportProcPaths({ forced = null, acceptedBinary = null,
  *
  * This is the half the UUID gate cannot cover. `assertDsymGate` proves the archive matches the
  * binary the operator pointed at; it says nothing about whether that binary is the one in
- * `artifacts/darwin/Ferryx.app.tar.gz`. Reading the member out of the tarball and hashing it closes
+ * `artifacts/darwin/Ferryx_aarch64.app.tar.gz`. Reading the member out of the tarball and hashing it closes
  * that gap without unpacking the app to disk or depending on a Darwin tool.
  */
 export function inspectPackagedArtifact({ artifactPath, memberPath = APP_BINARY_MEMBER } = {}) {

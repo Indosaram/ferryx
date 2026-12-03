@@ -272,6 +272,16 @@ test("generateSboms runs cargo cyclonedx for src-tauri and cyclonedx-npm for ui 
 
 // ---- release-local integration: assemble attaches provenance; verify enforces it ----
 
+/**
+ * A private, empty keeper ledger for these fixtures. The checked-in ledger records real releases,
+ * and the 2026.908.1 fixture would be refused as older than them ("cannot be re-cut").
+ */
+function emptyKeeperLedger(tmp) {
+  const keeperLedgerPath = join(tmp, "keeper-releases.json");
+  writeFileSync(keeperLedgerPath, JSON.stringify({ schemaVersion: 1, keeperReleases: [] }, null, 2) + "\n");
+  return { keeperLedgerPath };
+}
+
 function writeRun(tmp, key) {
   const runDir = join(tmp, "run");
   const artifacts = join(runDir, "artifacts");
@@ -348,6 +358,7 @@ test("release-local assemble publishes signed SHA256SUMS + SBOMs + provenance, a
     const runDir = writeRun(tmp, key);
     const result = assembleReleaseRun({
       runDir, pubkey: key.publicKey, env: key.env, sbomGenerator: fakeSbomGenerator, sourceRepo: REPO_ROOT,
+      ...emptyKeeperLedger(tmp),
     });
     const publishDir = join(runDir, "publish");
     for (const name of PROVENANCE_ASSET_NAMES) assert.ok(result.files.includes(name), `${name} not published`);
@@ -358,9 +369,9 @@ test("release-local assemble publishes signed SHA256SUMS + SBOMs + provenance, a
     // On darwin, verify ends with a Gatekeeper check the unsigned fixture DMG cannot pass; it runs
     // after the provenance checks, so reaching it proves those passed.
     if (process.platform === "darwin") {
-      await assert.rejects(() => verifyReleaseRun({ runDir, pubkey: key.publicKey }), /Gatekeeper spctl/);
+      await assert.rejects(() => verifyReleaseRun({ runDir, pubkey: key.publicKey, ...emptyKeeperLedger(tmp) }), /Gatekeeper spctl/);
     } else {
-      assert.equal((await verifyReleaseRun({ runDir, pubkey: key.publicKey })).ok, true);
+      assert.equal((await verifyReleaseRun({ runDir, pubkey: key.publicKey, ...emptyKeeperLedger(tmp) })).ok, true);
     }
 
     // Tamper the provenance asset (outside the byte-for-byte re-derivation) and re-seal the
@@ -373,7 +384,7 @@ test("release-local assemble publishes signed SHA256SUMS + SBOMs + provenance, a
     for (const name of readdirSync(publishDir).sort()) digest.update(name).update("\0").update(readFileSync(join(publishDir, name)));
     state.publishDigest = digest.digest("hex");
     writeFileSync(statePath, JSON.stringify(state));
-    await assert.rejects(() => verifyReleaseRun({ runDir, pubkey: key.publicKey }), /Checksum mismatch for provenance\.json/);
+    await assert.rejects(() => verifyReleaseRun({ runDir, pubkey: key.publicKey, ...emptyKeeperLedger(tmp) }), /Checksum mismatch for provenance\.json/);
   } finally {
     for (const [k, v] of Object.entries(savedCi)) if (v !== undefined) process.env[k] = v;
     rmSync(tmp, { recursive: true, force: true });
@@ -389,7 +400,10 @@ test("release-local assemble leaves no publish directory when signing fails", ()
     const key = createTestKey(tmp);
     const runDir = writeRun(tmp, key);
     assert.throws(
-      () => assembleReleaseRun({ runDir, pubkey: key.publicKey, env: {}, sbomGenerator: fakeSbomGenerator, sourceRepo: REPO_ROOT }),
+      () => assembleReleaseRun({
+        runDir, pubkey: key.publicKey, env: {}, sbomGenerator: fakeSbomGenerator, sourceRepo: REPO_ROOT,
+        ...emptyKeeperLedger(tmp),
+      }),
       /TAURI_SIGNING_PRIVATE_KEY/,
     );
     assert.equal(existsSync(join(runDir, "publish")), false);

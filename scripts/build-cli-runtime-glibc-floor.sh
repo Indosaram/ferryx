@@ -44,6 +44,7 @@ libva_sha256=467c418c2640a178c6baad5be2e00d569842123763b80507721ab87eb7af8735
 libdrm_version=2.4.124
 libdrm_sha256=543544aeadf0c8bea920d00f75e5dc2ff2ac3702e034651a11db40d3ec38becf
 meson_version=1.9.1
+ninja_version=1.13.0
 glibc=${FERRYX_CLI_RUNTIME_GLIBC:-2.28}
 jobs=${FERRYX_CLI_RUNTIME_JOBS:-4}
 
@@ -61,8 +62,10 @@ fetch "https://github.com/intel/libva/archive/refs/tags/$libva_version.tar.gz" l
 fetch "https://gitlab.freedesktop.org/mesa/drm/-/archive/libdrm-$libdrm_version/drm-libdrm-$libdrm_version.tar.gz" libdrm.tar.gz "$libdrm_sha256" src-libdrm
 
 python3 -m venv meson-venv
-meson-venv/bin/pip install --quiet --disable-pip-version-check "meson==$meson_version"
+meson-venv/bin/pip install --quiet --disable-pip-version-check "meson==$meson_version" "ninja==$ninja_version"
 meson=$work/meson-venv/bin/meson
+# meson runs the ninja from the same venv, so no host ninja package is needed.
+export PATH="$work/meson-venv/bin:$PATH"
 
 mkdir -p zig-bin
 printf '#!/bin/sh\nexec zig cc -target x86_64-linux-gnu.%s "$@"\n' "$glibc" > zig-bin/cc
@@ -84,12 +87,21 @@ cpu_family = 'x86_64'
 cpu = 'x86_64'
 endian = 'little'
 EOF
+# Each step's output goes to a log in the build dir, not to stdout: run over a non-blocking SSH
+# pipe, meson's Python gets EAGAIN on its thousands of "Installing ..." lines and aborts the install
+# (BlockingIOError: write could not complete without blocking). The log tail is printed on failure.
 build() {
   local name=$1 src=$2
   shift 2
-  "$meson" setup "build-$name" "$src" --cross-file cross.ini --prefix=/usr --libdir=lib --buildtype=release "$@"
-  ninja -C "build-$name" -j"$jobs"
-  DESTDIR="$work/stage" ninja -C "build-$name" install
+  local log="$work/build-$name.log"
+  if ! { "$meson" setup "build-$name" "$src" --cross-file cross.ini --prefix=/usr --libdir=lib --buildtype=release "$@" &&
+    ninja -C "build-$name" -j"$jobs" &&
+    DESTDIR="$work/stage" ninja -C "build-$name" install; } >"$log" 2>&1 </dev/null; then
+    tail -40 "$log" >&2
+    printf '%s build failed; full log: %s\n' "$name" "$log" >&2
+    return 1
+  fi
+  printf '%s built\n' "$name"
 }
 
 build libdrm src-libdrm -Dauto_features=disabled -Dintel=disabled -Dradeon=disabled -Damdgpu=disabled \

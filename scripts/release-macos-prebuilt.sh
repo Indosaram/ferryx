@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Darwin build-host half of a split macOS release (FERRYX_MACOS_PREBUILT in scripts/lib/release-platforms.mjs).
+#
+# Compiles a release plan's macOS outputs on a Darwin build host so the coordinator only signs,
+# notarizes and packages them. It runs the same commands as the macbook stage of
+# release-local build (version stamp, frozen UI install, verified mhc, LGPL FFmpeg, the tauri
+# --no-bundle pass, the headless binaries, the app bundle and the keeper), unsigned and without any
+# signing secret. The executables keep their debug info: the coordinator archives the dSYMs from
+# them and strips what ships.
+#
+# Usage: bash scripts/release-macos-prebuilt.sh <commit-sha> <tag> <source-date-epoch> <out-dir>
+# Produces <out-dir>/{release/<bin>, dsyms/<bin>.dSYM, bundle/macos/Ferryx.app,
+# ffmpeg-payload/aarch64-apple-darwin, prebuilt-receipt.json}. Run from a clean checkout of <commit-sha> with the ghostty submodule.
+set -euo pipefail
+
+[[ $# == 4 ]] || { echo "Usage: $0 <commit-sha> <tag> <source-date-epoch> <out-dir>" >&2; exit 2; }
+commit=$1
+tag=$2
+epoch=$3
+out=$4
+[[ $(uname -sm) == "Darwin arm64" ]] || { echo "release-macos-prebuilt: needs an arm64 Darwin host" >&2; exit 2; }
+[[ $(git rev-parse HEAD) == "$commit" ]] || { echo "release-macos-prebuilt: checkout is not $commit" >&2; exit 2; }
+[[ -z $(git status --porcelain --untracked-files=no) ]] || { echo "release-macos-prebuilt: checkout is dirty" >&2; exit 2; }
+[[ -f src-tauri/vendor/ghostty/build.zig ]] || { echo "release-macos-prebuilt: ghostty submodule missing" >&2; exit 2; }
+[[ ! -e $out ]] || { echo "release-macos-prebuilt: $out already exists" >&2; exit 2; }
+: "${CARGO_TARGET_DIR:?set CARGO_TARGET_DIR to a private target directory}"
+mkdir -p "$CARGO_TARGET_DIR" "$out/release" "$out/bundle/macos" "$out/ffmpeg-payload"
+
+# Unsigned: the coordinator owns the Developer ID, notary profile and updater key.
+unset APPLE_SIGNING_IDENTITY APPLE_API_KEY APPLE_API_KEY_PATH APPLE_API_ISSUER APPLE_ID APPLE_PASSWORD \
+  TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PATH TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+export SOURCE_DATE_EPOCH=$epoch CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=1
+# Release links are thin-LTO with one codegen unit and debug info: four of them at once exceed the
+# memory of an 18 GB build host and the kernel SIGKILLs rustc. One job keeps one link in flight.
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-1}
+triple=aarch64-apple-darwin
+rel="$CARGO_TARGET_DIR/$triple/release"
+
+bun scripts/sync-version.mjs --tag "$tag"
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' src-tauri/Cargo.toml | head -1)
+bun install --cwd ui --frozen-lockfile
+bun scripts/fetch-mhc.mjs --target "$triple" --prune
+ffmpeg_cache="${FERRYX_FFMPEG_CACHE:-$HOME/ferryx-releases/ffmpeg-cache}"
+overlay_json=$(bun -e '
+import { prepareMacosFfmpeg } from "./scripts/lib/release-platforms.mjs";
+const r = prepareMacosFfmpeg({ sourceDir: process.cwd(), cacheRoot: process.argv[1] });
+console.log(JSON.stringify({ ffmpegDir: r.env.FFMPEG_DIR, overlay: r.overlay }));
+' "$ffmpeg_cache")
+export FFMPEG_DIR=$(bun -e 'console.log(JSON.parse(process.argv[1]).ffmpegDir)' "$overlay_json")
+overlay=$(bun -e 'console.log(JSON.parse(process.argv[1]).overlay)' "$overlay_json")
+# Without the updater key the bundler cannot sign the updater archive; the coordinator builds and
+# signs that archive itself, so the bundler is told not to make one.
+no_updater='{"bundle":{"createUpdaterArtifacts":false}}'
+bundle_overlay="$CARGO_TARGET_DIR/release-macos-prebuilt.overlay.json"
+bun -e '
+import { readFileSync, writeFileSync } from "node:fs";
+const c = JSON.parse(readFileSync(process.argv[1], "utf8"));
+c.bundle = { ...(c.bundle ?? {}), createUpdaterArtifacts: false };
+writeFileSync(process.argv[2], JSON.stringify(c));
+' "$overlay" "$bundle_overlay"
+
+bun tauri build --target "$triple" --no-bundle -c "$no_updater"
+cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features remote-desktop --target "$triple" --bin ferryx-cli
+cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --target "$triple" --bin ferryx-account --bin ferryx-relay
+cargo build --manifest-path crates/ferryx-rd/Cargo.toml --release -p ferryx-rd-app --features cli --target "$triple" --bin ferryx-rd-client
+rm -rf "$rel/bundle/macos/Ferryx.app"
+bun tauri build --target "$triple" --bundles app -c "$bundle_overlay"
+cargo build --manifest-path crates/ferryx-ptykeeper/Cargo.toml --release --target "$triple" --target-dir "$CARGO_TARGET_DIR" --bin ferryx-ptykeeper
+
+# The dSYMs are extracted here: each executable's debug map names object files under this host's
+# CARGO_TARGET_DIR, so dsymutil cannot rebuild them anywhere else.
+mkdir -p "$out/dsyms"
+for bin in ferryx ferryx-cli ferryx-rd-client ferryx-ptykeeper; do
+  cp "$rel/$bin" "$out/release/$bin"
+  dsymutil "$rel/$bin" -o "$out/dsyms/$bin.dSYM"
+done
+cp -R "$rel/bundle/macos/Ferryx.app" "$out/bundle/macos/Ferryx.app"
+grep -q "<string>$version</string>" "$out/bundle/macos/Ferryx.app/Contents/Info.plist"
+cp -R "src-tauri/resources/ffmpeg/payload/$triple" "$out/ffmpeg-payload/$triple"
+rm -f "$out/ffmpeg-payload/$triple/tauri.bundle.conf.json"
+printf '{"commit":"%s","tag":"%s","appVersion":"%s","sourceDateEpoch":%s,"toolchains":{"rust":"%s","bun":"%s","zig":"%s","node":"%s"}}\n' \
+  "$commit" "$tag" "$version" "$epoch" \
+  "$(rustc --version | awk '{print $2}')" "$(bun --version)" "$(zig version)" "$(node --version 2>/dev/null | tr -d v || echo none)" \
+  > "$out/prebuilt-receipt.json"
+cat "$out/prebuilt-receipt.json"

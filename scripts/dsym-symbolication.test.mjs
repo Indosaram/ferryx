@@ -1810,13 +1810,13 @@ test("a log that did not come from the crashed root is not accepted as its diagn
 
 /**
  * A release run directory laid out the way `release-local` builds one: the artifact the updater
- * ships at `artifacts/darwin/Ferryx.app.tar.gz`, the dSYM archive beside it with its
+ * ships at `artifacts/darwin/Ferryx_aarch64.app.tar.gz`, the dSYM archive beside it with its
  * self-describing manifest, and the symbolication evidence where the gate looks for it.
  */
 function releaseLayout(root) {
   const fixture = collectFixture(root);
   const releaseDir = join(root, "run");
-  const artifact = join(releaseDir, "artifacts", "darwin", "Ferryx.app.tar.gz");
+  const artifact = join(releaseDir, "artifacts", "darwin", "Ferryx_aarch64.app.tar.gz");
   mkdirSync(dirname(artifact), { recursive: true });
   writeFileSync(artifact, tarGz([{ name: APP_BINARY_MEMBER, bytes: fixture.binaryBytes }]));
   const dsymDir = join(releaseDir, "dsyms");
