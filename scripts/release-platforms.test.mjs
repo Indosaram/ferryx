@@ -900,6 +900,11 @@ test("createLinuxBuildScript: executes end-to-end against isolated git bundles a
       join(repoA, "scripts", "build-ffmpeg-lgpl.sh"),
       'mkdir -p "$1" && printf "OPENH264=%s\\nFFMPEG_CC=%s\\n" "$FERRYX_FFMPEG_OPENH264" "${FERRYX_FFMPEG_CC:-}" > "$1/build-receipt.txt"\n',
     );
+    // The CLI links and ships a libpipewire built against the same glibc floor.
+    writeFileSync(
+      join(repoA, "scripts", "build-pipewire-glibc-floor.sh"),
+      'mkdir -p "$1/lib" && printf "ELF_MOCK_PIPEWIRE" > "$1/lib/libpipewire-0.3.so.0" && printf "GLIBC_FLOOR=%s\\n" "$FERRYX_PIPEWIRE_GLIBC" > "$1/build-receipt.txt"\n',
+    );
     mkdirSync(join(repoA, "ui"));
     writeFileSync(join(repoA, "ui", "package.json"), "{}");
     execFileSync("git", ["add", "."], { cwd: repoA });
@@ -985,18 +990,6 @@ esac
     );
     chmodSync(join(binDir, "objdump"), 0o755);
 
-    // Mock ldd: the bundled PipeWire copy is taken from the resolved absolute path, so that
-    // path has to point at a readable file.
-    writeFileSync(join(binDir, "libpipewire-0.3.so.0"), "ELF_MOCK_PIPEWIRE");
-    writeFileSync(
-      join(binDir, "ldd"),
-      `#!/usr/bin/env bash
-here="$(cd "$(dirname "$0")" && pwd)"
-printf '\\tlibpipewire-0.3.so.0 => %s/libpipewire-0.3.so.0 (0x0000000000000000)\\n' "$here"
-`,
-    );
-    chmodSync(join(binDir, "ldd"), 0o755);
-
     // Mock cargo, including the zigbuild subcommand that emits the glibc-2.28 CLI.
     const cargoScript = `#!/usr/bin/env bash
 if [ "$1" = "--version" ]; then
@@ -1062,7 +1055,7 @@ fi
     assert.equal(nativeReceipt, "OPENH264=0\nFFMPEG_CC=\n");
     const cliReceipt = readFileSync(join(workspaceDir, "ffmpeg-cache", "lgpl-0123456789abcdef-noopenh264-zig-0.17.0-glibc2.28-x86_64", "build-receipt.txt"), "utf8");
     assert.equal(cliReceipt, "OPENH264=0\nFFMPEG_CC=zig cc -target x86_64-linux-gnu.2.28\n");
-    // The published CLI bundle carries the binary, FFmpeg, the host PipeWire copy and the floor receipt.
+    // The published CLI bundle carries the binary, FFmpeg, the glibc-floor PipeWire build and the floor receipt.
     const cliBundle = join(workspaceDir, "out", "ferryx-cli-linux-amd64.tar.gz");
     assert.ok(existsSync(cliBundle), "the CLI bundle tarball must be published");
     const bundleEntries = execFileSync("tar", ["-tzf", cliBundle], { encoding: "utf8" });
@@ -1073,6 +1066,7 @@ fi
       execFileSync("tar", ["-xzOf", cliBundle, "build-receipt.txt"], { encoding: "utf8" }),
       "GLIBC_FLOOR=2.28\n",
     );
+    assert.equal(execFileSync("tar", ["-xzOf", cliBundle, "ffmpeg/libpipewire-0.3.so.0"], { encoding: "utf8" }), "ELF_MOCK_PIPEWIRE");
     assert.match(runRes, /---BUILD_RESULT---/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
