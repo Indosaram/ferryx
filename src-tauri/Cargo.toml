@@ -72,6 +72,7 @@ desktop = [
     "dep:tauri-plugin-window-state",
     "dep:tauri-plugin-updater",
     "dep:rodio",
+    "dep:ferryx-rd-render",
     "dep:gtk",
     "dep:gdk",
     "dep:webkit2gtk",
@@ -106,14 +107,15 @@ hub-discord = ["ferryx-hub/hub-discord"]
 hub-voice = ["ferryx-hub/hub-voice"]
 # Remote desktop (ferryx-rd engine): the daemon-owned host, the gateway RD routes and the GUI
 # client. Enabled by default in both desktop `ferryx` and `ferryx-cli` daemon builds. Only the
-# relay/account server binaries (`ferryx-relay`, `ferryx-account`) leave it out.
+# relay/account server binaries (`ferryx-relay`, `ferryx-account`) leave it out. Viewer audio
+# (`ferryx-rd-render`, cpal/ALSA) belongs to the GUI client and comes with `desktop`, so the
+# headless CLI never links libasound.
 remote-desktop = [
     "dep:ferryx-rd-proto",
     "dep:ferryx-rd-net",
     "dep:ferryx-rd-host",
     "ferryx-rd-host/cli",
     "dep:ferryx-rd-decode",
-    "dep:ferryx-rd-render",
     "dep:ferryx-rd-app",
 ]
 
