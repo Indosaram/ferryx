@@ -14,7 +14,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <link rel="preload" href="/src/assets/geist-variable.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="preload" href="/icon-192.png" as="image" type="image/png" />
+    <link rel="preload" href="/boot-crown.png" as="image" type="image/png" />
     <title>Ferryx</title>
     <style>
       html,
@@ -22,29 +22,109 @@
         background: #0a0a0a;
         color: #fafafa;
       }
+      /* Boot splash: the crown from the app icon, with a specular band sweeping the metal and a
+         ferry ring that only joins if booting runs long. Pure CSS - it paints before the app
+         bundle parses, and it needs no inline script, so script-src stays 'self'. */
       #boot-splash {
         position: fixed;
         inset: 0;
-        display: flex;
-        align-items: center;
-        justify-content: center;
+        overflow: hidden;
+        background: #0a0a0a;
       }
-      #boot-splash img {
-        width: 3rem;
-        height: 3rem;
-        border-radius: 0.75rem;
-        animation: boot-pulse 1.6s ease-in-out infinite;
+      #boot-splash::before {
+        content: "";
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        background: radial-gradient(
+          120% 92% at 50% 44%,
+          rgba(255, 255, 255, 0.05),
+          rgba(255, 255, 255, 0.012) 36%,
+          rgba(0, 0, 0, 0) 64%
+        );
       }
-      @keyframes boot-pulse {
-        50% { opacity: 0.5; }
+      /* inset:0 + margin:auto centers a child even when it is larger than the viewport area,
+         which flex/grid centering does not do for oversized items. */
+      #boot-splash > * {
+        position: absolute;
+        inset: 0;
+        margin: auto;
+      }
+      .boot-halo {
+        width: 16rem;
+        height: 16rem;
+        border-radius: 50%;
+        background: radial-gradient(circle, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0) 66%);
+      }
+      .boot-mark {
+        position: relative;
+        width: 8.5rem;
+        aspect-ratio: 480 / 352;
+      }
+      .boot-mark img {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+      }
+      .boot-crown {
+        filter: brightness(0.9) contrast(1.04);
+      }
+      .boot-shine {
+        filter: brightness(2.5) saturate(0.35);
+        animation: boot-band 1.9s cubic-bezier(0.42, 0, 0.58, 1) infinite;
+      }
+      @keyframes boot-band {
+        0% { clip-path: polygon(-58% -30%, -6% -30%, -22% 130%, -74% 130%); }
+        100% { clip-path: polygon(136% -30%, 188% -30%, 172% 130%, 120% 130%); }
+      }
+      .boot-ring {
+        width: 14.6rem;
+        height: 14.6rem;
+        border-radius: 50%;
+        border: 1.8px solid rgba(255, 255, 255, 0.26);
+        box-shadow: 0 0 20px rgba(255, 255, 255, 0.09);
+        -webkit-mask-image: conic-gradient(
+          from 0deg,
+          #000 0 10%,
+          rgba(0, 0, 0, 0.8) 19%,
+          rgba(0, 0, 0, 0.24) 29%,
+          transparent 37%,
+          transparent 100%
+        );
+        mask-image: conic-gradient(
+          from 0deg,
+          #000 0 10%,
+          rgba(0, 0, 0, 0.8) 19%,
+          rgba(0, 0, 0, 0.24) 29%,
+          transparent 37%,
+          transparent 100%
+        );
+        /* The ring is silent until a slow boot proves it is worth showing. */
+        animation: boot-spin 1.05s linear infinite, boot-ring-in 0.7s ease-out 3s forwards;
+        opacity: 0;
+      }
+      @keyframes boot-spin {
+        to { transform: rotate(360deg); }
+      }
+      @keyframes boot-ring-in {
+        to { opacity: 1; }
       }
       @media (prefers-reduced-motion: reduce) {
-        #boot-splash img { animation: none; }
+        .boot-shine {
+          animation: none;
+          clip-path: polygon(34% -30%, 86% -30%, 70% 130%, 18% 130%);
+        }
+        .boot-ring {
+          animation: boot-spin 3s linear infinite;
+          opacity: 1;
+        }
       }
     </style>
   </head>
   <body class="bg-background text-foreground antialiased">
-    <div id="root"><div id="boot-splash" role="status" aria-label="Loading Ferryx"><img src="/icon-192.png" alt="" /></div></div>
+    <div id="root"><div id="boot-splash" role="status" aria-label="Loading Ferryx"><div class="boot-halo"></div><div class="boot-mark"><img class="boot-crown" src="/boot-crown.png" alt="" /><img class="boot-shine" src="/boot-crown.png" alt="" /></div><div class="boot-ring"></div></div></div>
     <!-- Vite injects /@vite/client in dev; keeping a single app entry avoids duplicate HMR clients. -->
     <script type="module" src="/src/main.tsx"></script>
   </body>
