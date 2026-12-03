@@ -1528,9 +1528,14 @@ function WorkspaceApp({
       : undefined,
   });
   reportRuntimeErrorRef.current = reportRuntimeError;
+  const refreshWorktreesRef = useRef(refreshWorktrees);
+  refreshWorktreesRef.current = refreshWorktrees;
+  const stableReportRuntimeError = useCallback((error: unknown) => {
+    reportRuntimeErrorRef.current(error);
+  }, []);
   // Without this the host's history recorder never learns history is on: it starts disabled, so
   // no visit is ever written and the library stays empty (audit run 42341850075).
-  useBrowserLibrarySync(isNativeRuntime, reportRuntimeError);
+  useBrowserLibrarySync(isNativeRuntime, stableReportRuntimeError);
   // The global browser store's startup migration + live sync, the auto-archive policy and the
   // mini link opener are app-lifetime: they belong to the store, not to the mode on screen.
   useMahoBrowserRuntime(isNativeRuntime);
@@ -1781,7 +1786,7 @@ function WorkspaceApp({
         switchDebug("project.register.refresh.start", {
           workspaceId: activeProject.workspaceId,
         });
-        await refreshWorktrees({ allowCreate: false });
+        await refreshWorktreesRef.current({ allowCreate: false });
         if (cancelled) {
           switchDebug("project.register.refresh.ignored", {
             workspaceId: activeProject.workspaceId,
@@ -1807,7 +1812,7 @@ function WorkspaceApp({
             message: ipcError.message,
             details: ipcError.details,
           });
-          reportRuntimeError(error);
+          reportRuntimeErrorRef.current(error);
         }
       });
     return () => {
@@ -1816,7 +1821,7 @@ function WorkspaceApp({
         workspaceId: activeProject.workspaceId,
       });
     };
-  }, [activeProject.repoRoot, activeProject.workspaceId, activeProjectTargetKey, pairedMachineFeaturesEnabled, projects.length, registrationAttempt, refreshWorktrees, reportRuntimeError]);
+  }, [activeProject.repoRoot, activeProject.workspaceId, activeProjectTargetKey, pairedMachineFeaturesEnabled, projects.length, registrationAttempt]);
 
   // A failed registration leaves the runtime gated, so retry when the window
   // regains focus rather than staying empty until the app restarts.
@@ -3186,8 +3191,8 @@ function WorkspaceApp({
   // by canonical item.key. Only the badge leader (focused window, else primary) writes the dock.
   useEffect(() => {
     if (!isAppStateLeader()) return;
-    void setBadgeCount(unifiedCounts.dockBadge).catch(reportRuntimeError);
-  }, [isAppStateLeader, reportRuntimeError, unifiedCounts.dockBadge, windowStateVersion]);
+    void setBadgeCount(unifiedCounts.dockBadge).catch((error) => reportRuntimeErrorRef.current(error));
+  }, [isAppStateLeader, unifiedCounts.dockBadge, windowStateVersion]);
 
   // Announce the backend sessions this window holds so a broadcast event for one of them is
   // notified only here (see notificationLeader.ts).

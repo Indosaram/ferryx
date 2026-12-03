@@ -292,6 +292,7 @@ const peerAttentionListeners = new Set<() => void>();
 const publishedSelfWindowIds = new Set<string>();
 let peerAttentionVersion = 0;
 let lastSelfAttentionRecord: WindowAttentionRecord | null = null;
+let lastSelfAttentionFingerprint: string | null = null;
 let attentionChannel: BroadcastChannel | null = null;
 let attentionStorageHandler: ((event: StorageEvent) => void) | null = null;
 let attentionUnloadHandler: (() => void) | null = null;
@@ -352,6 +353,25 @@ function mergeAttentionItems(items: readonly UnifiedInboxItem[]): UnifiedInboxIt
   return [...byKey.values()];
 }
 
+function attentionItemsFingerprint(items: readonly UnifiedInboxItem[]): string {
+  if (items.length === 0) return "[]";
+  const sorted = [...items].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  return JSON.stringify(sorted);
+}
+
+function readStorageAttentionRecord(windowId: string): WindowAttentionRecord | null {
+  const storage = safeStorage();
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(attentionStorageKey(windowId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    return isValidAttentionRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 function writeAttentionRecordToStorage(record: WindowAttentionRecord): void {
   const storage = safeStorage();
   if (!storage) return;
@@ -396,22 +416,56 @@ function readAllStorageAttentionRecords(): WindowAttentionRecord[] {
 }
 
 function pruneStaleAttentionRecords(nowMs = Date.now()): boolean {
-  let pruned = false;
+  const selfId = currentWindowLabel();
+  let peerChanged = false;
   for (const [windowId, record] of [...peerAttentionRecords.entries()]) {
     if (nowMs - record.updatedAtMs > WINDOW_ATTENTION_STALE_MS) {
       peerAttentionRecords.delete(windowId);
       deleteAttentionRecordFromStorage(windowId);
-      pruned = true;
+      if (windowId !== selfId && record.items.length > 0) peerChanged = true;
     }
   }
   for (const record of readAllStorageAttentionRecords()) {
     if (nowMs - record.updatedAtMs > WINDOW_ATTENTION_STALE_MS) {
+      const mem = peerAttentionRecords.get(record.windowId);
       peerAttentionRecords.delete(record.windowId);
       deleteAttentionRecordFromStorage(record.windowId);
-      pruned = true;
+      if (record.windowId !== selfId && (record.items.length > 0 || (mem?.items.length ?? 0) > 0)) {
+        peerChanged = true;
+      }
     }
   }
-  return pruned;
+  return peerChanged;
+}
+
+function stopAttentionSweepTimerIfIdle(): void {
+  if (!attentionSweepTimer) return;
+  if (lastSelfAttentionRecord !== null || peerAttentionRecords.size > 0) return;
+  if (readAllStorageAttentionRecords().length > 0) return;
+  clearInterval(attentionSweepTimer);
+  attentionSweepTimer = null;
+}
+
+function ensureAttentionSweepTimer(): void {
+  if (attentionSweepTimer) return;
+  attentionSweepTimer = setInterval(() => {
+    const nowMs = Date.now();
+    if (lastSelfAttentionRecord) {
+      lastSelfAttentionRecord = { ...lastSelfAttentionRecord, updatedAtMs: nowMs };
+      writeAttentionRecordToStorage(lastSelfAttentionRecord);
+      postAttentionChannelMessage({ type: "upsert", record: lastSelfAttentionRecord });
+    }
+    if (pruneStaleAttentionRecords(nowMs)) notifyPeerAttention();
+    stopAttentionSweepTimerIfIdle();
+  }, WINDOW_ATTENTION_HEARTBEAT_MS);
+  if (
+    typeof attentionSweepTimer === "object"
+    && attentionSweepTimer !== null
+    && "unref" in attentionSweepTimer
+    && typeof (attentionSweepTimer as { unref?: unknown }).unref === "function"
+  ) {
+    (attentionSweepTimer as { unref: () => void }).unref();
+  }
 }
 
 function postAttentionChannelMessage(message: AttentionChannelMessage): void {
@@ -435,18 +489,26 @@ function ensureAttentionSyncStarted(): void {
           if (data.record.windowId === selfId) return;
           const prev = peerAttentionRecords.get(data.record.windowId);
           if (prev && prev.updatedAtMs > data.record.updatedAtMs) return;
+          const nextItems = mergeAttentionItems(data.record.items);
+          const changed = prev
+            ? attentionItemsFingerprint(prev.items) !== attentionItemsFingerprint(nextItems)
+            : nextItems.length > 0;
           peerAttentionRecords.set(data.record.windowId, {
             ...data.record,
-            items: mergeAttentionItems(data.record.items),
+            items: nextItems,
           });
-          notifyPeerAttention();
+          ensureAttentionSweepTimer();
+          if (changed) notifyPeerAttention();
           return;
         }
         if (data.type === "remove" && typeof data.windowId === "string" && isAppWindowLabel(data.windowId)) {
           if (data.windowId === selfId) return;
+          const prev = peerAttentionRecords.get(data.windowId);
           const existed = peerAttentionRecords.delete(data.windowId);
+          const storageHadItems = (readStorageAttentionRecord(data.windowId)?.items.length ?? 0) > 0;
           deleteAttentionRecordFromStorage(data.windowId);
-          if (existed) notifyPeerAttention();
+          stopAttentionSweepTimerIfIdle();
+          if ((existed && prev && prev.items.length > 0) || storageHadItems) notifyPeerAttention();
         }
       };
     } catch {
@@ -457,20 +519,40 @@ function ensureAttentionSyncStarted(): void {
     if (!attentionStorageHandler) {
       attentionStorageHandler = (event: StorageEvent) => {
         if (event.key !== null && !event.key.startsWith(WINDOW_ATTENTION_STORAGE_PREFIX)) return;
+        const selfId = currentWindowLabel();
         if (event.key && event.newValue === null) {
           const windowId = event.key.slice(WINDOW_ATTENTION_STORAGE_PREFIX.length);
-          peerAttentionRecords.delete(windowId);
-        } else if (event.key && event.newValue) {
+          if (windowId === selfId) return;
+          const prev = peerAttentionRecords.get(windowId);
+          const deleted = peerAttentionRecords.delete(windowId);
+          stopAttentionSweepTimerIfIdle();
+          if (deleted && prev && prev.items.length > 0) notifyPeerAttention();
+          return;
+        }
+        if (event.key && event.newValue) {
           try {
             const parsed = JSON.parse(event.newValue) as unknown;
-            if (isValidAttentionRecord(parsed) && parsed.windowId !== currentWindowLabel()) {
-              peerAttentionRecords.set(parsed.windowId, { ...parsed, items: mergeAttentionItems(parsed.items) });
-            }
+            if (!isValidAttentionRecord(parsed) || parsed.windowId === selfId) return;
+            const prev = peerAttentionRecords.get(parsed.windowId);
+            if (prev && prev.updatedAtMs > parsed.updatedAtMs) return;
+            const nextItems = mergeAttentionItems(parsed.items);
+            const changed = prev
+              ? attentionItemsFingerprint(prev.items) !== attentionItemsFingerprint(nextItems)
+              : nextItems.length > 0;
+            peerAttentionRecords.set(parsed.windowId, { ...parsed, items: nextItems });
+            ensureAttentionSweepTimer();
+            if (changed) notifyPeerAttention();
           } catch {
             // Ignore malformed storage writes.
           }
+          return;
         }
-        notifyPeerAttention();
+        if (event.key === null) {
+          const hadPeerItems = [...peerAttentionRecords.values()].some((record) => record.items.length > 0);
+          peerAttentionRecords.clear();
+          stopAttentionSweepTimerIfIdle();
+          if (hadPeerItems) notifyPeerAttention();
+        }
       };
       window.addEventListener("storage", attentionStorageHandler);
     }
@@ -482,17 +564,6 @@ function ensureAttentionSyncStarted(): void {
       window.addEventListener("beforeunload", attentionUnloadHandler);
       window.addEventListener("pagehide", attentionUnloadHandler);
     }
-  }
-  if (!attentionSweepTimer) {
-    attentionSweepTimer = setInterval(() => {
-      const nowMs = Date.now();
-      if (lastSelfAttentionRecord) {
-        lastSelfAttentionRecord = { ...lastSelfAttentionRecord, updatedAtMs: nowMs };
-        writeAttentionRecordToStorage(lastSelfAttentionRecord);
-        postAttentionChannelMessage({ type: "upsert", record: lastSelfAttentionRecord });
-      }
-      if (pruneStaleAttentionRecords(nowMs)) notifyPeerAttention();
-    }, WINDOW_ATTENTION_HEARTBEAT_MS);
   }
 }
 
@@ -507,37 +578,79 @@ export function publishWindowAttentionItems(
   const selfId = currentWindowLabel();
   const windowId = options?.windowId ?? selfId;
   if (!isAppWindowLabel(windowId)) return;
+  const mergedItems = mergeAttentionItems(items);
+  const nextFingerprint = attentionItemsFingerprint(mergedItems);
+
+  if (windowId === selfId) {
+    const prevFingerprint = lastSelfAttentionRecord?.windowId === windowId
+      ? lastSelfAttentionFingerprint
+      : null;
+    if (
+      prevFingerprint === nextFingerprint
+      && lastSelfAttentionRecord !== null
+      && (options?.nowMs === undefined || options.nowMs === lastSelfAttentionRecord.updatedAtMs)
+    ) {
+      return;
+    }
+    ensureAttentionSyncStarted();
+    const nowMs = options?.nowMs ?? Date.now();
+    const record: WindowAttentionRecord = {
+      windowId,
+      updatedAtMs: nowMs,
+      items: mergedItems,
+    };
+    publishedSelfWindowIds.add(windowId);
+    lastSelfAttentionRecord = record;
+    lastSelfAttentionFingerprint = nextFingerprint;
+    ensureAttentionSweepTimer();
+    writeAttentionRecordToStorage(record);
+    if (prevFingerprint !== nextFingerprint) {
+      postAttentionChannelMessage({ type: "upsert", record });
+    }
+    return;
+  }
+
   ensureAttentionSyncStarted();
   const nowMs = options?.nowMs ?? Date.now();
+  const prevRecord = peerAttentionRecords.get(windowId);
+  const prevFingerprint = prevRecord ? attentionItemsFingerprint(prevRecord.items) : null;
   const record: WindowAttentionRecord = {
     windowId,
     updatedAtMs: nowMs,
-    items: mergeAttentionItems(items),
+    items: mergedItems,
   };
-  if (windowId === selfId) {
-    publishedSelfWindowIds.add(windowId);
-    lastSelfAttentionRecord = record;
-  } else {
-    peerAttentionRecords.set(windowId, record);
+  peerAttentionRecords.set(windowId, record);
+  ensureAttentionSweepTimer();
+  if (prevFingerprint !== nextFingerprint || prevRecord?.updatedAtMs !== nowMs) {
+    writeAttentionRecordToStorage(record);
+    postAttentionChannelMessage({ type: "upsert", record });
   }
-  writeAttentionRecordToStorage(record);
-  postAttentionChannelMessage({ type: "upsert", record });
-  if (windowId !== selfId) notifyPeerAttention();
+  const changed = prevRecord ? prevFingerprint !== nextFingerprint : mergedItems.length > 0;
+  if (changed) notifyPeerAttention();
 }
 
 /** Removes a window's published attention record immediately (called on unload or close). */
 export function removeWindowAttentionItems(windowId: string = currentWindowLabel()): void {
   if (!isAppWindowLabel(windowId)) return;
   const selfId = currentWindowLabel();
+  const prev = peerAttentionRecords.get(windowId);
   const existed = peerAttentionRecords.delete(windowId);
   if (windowId === selfId || publishedSelfWindowIds.has(windowId)) {
     publishedSelfWindowIds.delete(windowId);
-    if (lastSelfAttentionRecord?.windowId === windowId) lastSelfAttentionRecord = null;
+    if (lastSelfAttentionRecord?.windowId === windowId) {
+      lastSelfAttentionRecord = null;
+      lastSelfAttentionFingerprint = null;
+    }
   }
-  const storageHadKey = Boolean(safeStorage()?.getItem(attentionStorageKey(windowId)));
+  const storageRecord = readStorageAttentionRecord(windowId);
+  const hadStorageKey = storageRecord !== null || Boolean(safeStorage()?.getItem(attentionStorageKey(windowId)));
+  const hadPeerVisibleItems = (prev?.items.length ?? 0) > 0 || (storageRecord?.items.length ?? 0) > 0;
   deleteAttentionRecordFromStorage(windowId);
-  postAttentionChannelMessage({ type: "remove", windowId });
-  if (windowId !== selfId && (existed || storageHadKey)) notifyPeerAttention();
+  if (existed || hadStorageKey) {
+    postAttentionChannelMessage({ type: "remove", windowId });
+  }
+  stopAttentionSweepTimerIfIdle();
+  if (windowId !== selfId && hadPeerVisibleItems) notifyPeerAttention();
 }
 
 /**
@@ -586,6 +699,9 @@ export function readPeerWindowAttentionItems(options?: {
 /** Subscribes to peer window attention changes, BroadcastChannel/storage updates, and expirations. */
 export function subscribePeerWindowAttentionItems(listener: () => void): () => void {
   ensureAttentionSyncStarted();
+  if (lastSelfAttentionRecord !== null || peerAttentionRecords.size > 0 || readAllStorageAttentionRecords().length > 0) {
+    ensureAttentionSweepTimer();
+  }
   peerAttentionListeners.add(listener);
   return () => {
     peerAttentionListeners.delete(listener);
@@ -610,6 +726,7 @@ export function resetNotificationLeaderForTests(): void {
   publishedSelfWindowIds.clear();
   peerAttentionVersion = 0;
   lastSelfAttentionRecord = null;
+  lastSelfAttentionFingerprint = null;
   if (attentionSweepTimer) {
     clearInterval(attentionSweepTimer);
     attentionSweepTimer = null;

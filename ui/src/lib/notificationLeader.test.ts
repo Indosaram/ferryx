@@ -7,11 +7,14 @@ import type { UnifiedInboxItem } from "./attentionProjection";
 import {
   SessionClaimTracker,
   WINDOW_ATTENTION_STALE_MS,
+  WINDOW_ATTENTION_STORAGE_PREFIX,
   WindowFocusTracker,
+  getPeerWindowAttentionVersion,
   isBadgeLeader,
   publishWindowAttentionItems,
   publishWindowFocus,
   readPeerWindowAttentionItems,
+  removeWindowAttentionItems,
   resetNotificationLeaderForTests,
   shouldNotifyForSession,
   shouldThisWindowNotifyFor,
@@ -206,5 +209,67 @@ describe("multi-window attention union", () => {
     expect(listener).toHaveBeenCalled();
     expect(readPeerWindowAttentionItems({ selfWindowId: "main", nowMs })).toHaveLength(1);
     unsubscribe();
+  });
+
+  it("suppresses redundant self broadcasts, self storage echoes, and unchanged peer heartbeats", () => {
+    const listener = vi.fn();
+    const unsubscribe = subscribePeerWindowAttentionItems(listener);
+    const v0 = getPeerWindowAttentionVersion();
+    const item = makeInboxItem({ key: "local:s1", sessionRef: "local:s1" });
+
+    // Publishing for self never bumps peer version or notifies peer listeners.
+    publishWindowAttentionItems([item]);
+    expect(listener).not.toHaveBeenCalled();
+    expect(getPeerWindowAttentionVersion()).toBe(v0);
+
+    // Identical self re-publish does not write localStorage again.
+    const storageTarget = Object.getPrototypeOf(localStorage) === Object.prototype ? localStorage : Storage.prototype;
+    const setItemSpy = vi.spyOn(storageTarget, "setItem");
+    publishWindowAttentionItems([{ ...item }]);
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(listener).not.toHaveBeenCalled();
+    expect(getPeerWindowAttentionVersion()).toBe(v0);
+
+    // Self storage event is ignored.
+    window.dispatchEvent(new StorageEvent("storage", {
+      key: `${WINDOW_ATTENTION_STORAGE_PREFIX}main`,
+      newValue: JSON.stringify({ windowId: "main", updatedAtMs: 1000, items: [item] }),
+    }));
+    expect(listener).not.toHaveBeenCalled();
+    expect(getPeerWindowAttentionVersion()).toBe(v0);
+
+    // Peer first non-empty publish notifies once; subsequent heartbeat with identical items does not.
+    const peerItem = makeInboxItem({ key: "local:p1", sessionRef: "local:p1" });
+    publishWindowAttentionItems([peerItem], { windowId: "ws-peer", nowMs: 1_000 });
+    expect(listener).toHaveBeenCalledTimes(1);
+    const v1 = getPeerWindowAttentionVersion();
+    expect(v1).toBe(v0 + 1);
+
+    publishWindowAttentionItems([{ ...peerItem }], { windowId: "ws-peer", nowMs: 6_000 });
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(getPeerWindowAttentionVersion()).toBe(v1);
+
+    // Storage event echoing the same peer items only updates freshness without re-notifying.
+    window.dispatchEvent(new StorageEvent("storage", {
+      key: `${WINDOW_ATTENTION_STORAGE_PREFIX}ws-peer`,
+      newValue: JSON.stringify({ windowId: "ws-peer", updatedAtMs: 11_000, items: [peerItem] }),
+    }));
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(getPeerWindowAttentionVersion()).toBe(v1);
+
+    unsubscribe();
+  });
+
+  it("stops the sweep timer once all published attention records are removed so runAllTimers terminates", () => {
+    vi.useFakeTimers();
+    try {
+      const unsubscribe = subscribePeerWindowAttentionItems(() => undefined);
+      publishWindowAttentionItems([makeInboxItem({ key: "local:tmp", sessionRef: "local:tmp" })], { nowMs: 1_000 });
+      removeWindowAttentionItems("main");
+      vi.runAllTimers();
+      unsubscribe();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

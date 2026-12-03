@@ -124,13 +124,16 @@ vi.mock("./components/remoteDesktop/GlobalRemoteDesktopCanvas", () => ({
   GlobalRemoteDesktopCanvas: () => null,
   liveRemoteDesktopSessionCount: () => 0,
 }));
-vi.mock("./state/workspaceRuntime", () => ({
-  useWorkspaceRuntime: () => ({
-    refreshWorktrees: vi.fn().mockResolvedValue(undefined),
+vi.mock("./state/workspaceRuntime", () => {
+  const runtime = {
+    refreshWorktrees: vi.fn(async () => undefined),
     reportRuntimeError: vi.fn(),
     runtimeError: null,
-  }),
-}));
+  };
+  return {
+    useWorkspaceRuntime: () => runtime,
+  };
+});
 
 const workspaceStoreModule = await import("./state/workspaceStore");
 const { App } = await import("./App");
@@ -220,6 +223,62 @@ describe("App badge synchronization across Dock, Inbox, and Worktrees rail", () 
     }
   });
 
+  const emptyAgents: unknown[] = [];
+  const emptyActivity: Record<string, never> = {};
+  const emptyTargets: unknown[] = [];
+  const subscribeNoop = () => () => undefined;
+  const stableWorkspaceActions = {
+    markTabUnread: vi.fn(),
+    markWorktreeUnread: vi.fn(),
+    subscribeTerminalBell: subscribeNoop,
+    subscribeActivityNotification: subscribeNoop,
+    subscribeSessionActivitySeen: subscribeNoop,
+    markSessionActivitySeen,
+    parkedActivityVersion: 0,
+    openTab: vi.fn(async () => "tab-new"),
+    createBrowserTab: vi.fn(async () => "tab-browser"),
+    openFilePreviewTab: vi.fn(),
+    openChangesTab: vi.fn(),
+    adoptBrowserSession: vi.fn(),
+    adoptBackendSession: vi.fn(),
+    releaseTabsForMove: vi.fn(),
+    duplicateBrowserTab: vi.fn(),
+    navigateBrowserTab: vi.fn(),
+    reloadBrowserTab: vi.fn(),
+    ensureTabForWorktree: vi.fn(async () => "tab-wait"),
+    closeTab: vi.fn(async () => undefined),
+    closeOtherTabs: vi.fn(async () => undefined),
+    closeTabsToRight: vi.fn(async () => undefined),
+    closeTabsToLeft: vi.fn(async () => undefined),
+    splitPane: vi.fn(async () => undefined),
+    openBrowserPane: vi.fn(),
+    moveTabToGroup: vi.fn(),
+    moveTabToSplit: vi.fn(),
+    detachPaneToTab: vi.fn(),
+    closePane: vi.fn(async () => undefined),
+    activateTab: vi.fn(),
+    reorderTab: vi.fn(),
+    renameTab: vi.fn(),
+    setTabPinned: vi.fn(),
+    focusPane: vi.fn(),
+    setPaneView: vi.fn(),
+    setPaneRatio: vi.fn(),
+    setTabGroupRatio: vi.fn(),
+    equalizePaneRun: vi.fn(),
+    equalizeTabGroupRun: vi.fn(),
+    swapPanes: vi.fn(),
+    syncWorktrees: vi.fn(),
+    restoreWorkspace: vi.fn(async () => undefined),
+    resetAgentState: vi.fn(),
+    resetWorktreeAgentState: vi.fn(),
+    ensureSessionBackends: vi.fn(async () => undefined),
+    dispatchWorkspaceAction,
+    markBackendSessionUnavailable: vi.fn(),
+    beginLaneLifecycle: vi.fn(),
+    cancelLaneLifecycle: vi.fn(),
+    refreshLaneLifecycles: vi.fn(async () => undefined),
+  };
+
   beforeEach(() => {
     localStorage.clear();
     resetSessionStatusStoreForTests();
@@ -239,65 +298,17 @@ describe("App badge synchronization across Dock, Inbox, and Worktrees rail", () 
     native.saveSession.mockResolvedValue(undefined);
     native.setBadgeCount.mockResolvedValue({ supported: true, count: 0 });
     native.acknowledgeAgentOutcome.mockResolvedValue(undefined);
-    native.getSupervisorPanel.mockResolvedValue(emptyPanelSnapshot());
+    native.getSupervisorPanel.mockResolvedValue({ ...emptyPanelSnapshot(), setupRequired: false });
 
     storeState = createBaseWorkspaceState();
     vi.spyOn(workspaceStoreModule, "useWorkspaceStore").mockImplementation((() => ({
       state: storeState,
       recoveredFromHmr: false,
-      agents: [],
-      tabActivity: {},
-      worktreeActivity: {},
-      activityNotificationTargets: [],
-      markTabUnread: vi.fn(),
-      markWorktreeUnread: vi.fn(),
-      subscribeTerminalBell: () => () => undefined,
-      subscribeActivityNotification: () => () => undefined,
-      subscribeSessionActivitySeen: () => () => undefined,
-      markSessionActivitySeen,
-      parkedActivityVersion: 0,
-      openTab: vi.fn(async () => "tab-new"),
-      createBrowserTab: vi.fn(async () => "tab-browser"),
-      openFilePreviewTab: vi.fn(),
-      openChangesTab: vi.fn(),
-      adoptBrowserSession: vi.fn(),
-      adoptBackendSession: vi.fn(),
-      releaseTabsForMove: vi.fn(),
-      duplicateBrowserTab: vi.fn(),
-      navigateBrowserTab: vi.fn(),
-      reloadBrowserTab: vi.fn(),
-      ensureTabForWorktree: vi.fn(async () => "tab-wait"),
-      closeTab: vi.fn(async () => undefined),
-      closeOtherTabs: vi.fn(async () => undefined),
-      closeTabsToRight: vi.fn(async () => undefined),
-      closeTabsToLeft: vi.fn(async () => undefined),
-      splitPane: vi.fn(async () => undefined),
-      openBrowserPane: vi.fn(),
-      moveTabToGroup: vi.fn(),
-      moveTabToSplit: vi.fn(),
-      detachPaneToTab: vi.fn(),
-      closePane: vi.fn(async () => undefined),
-      activateTab: vi.fn(),
-      reorderTab: vi.fn(),
-      renameTab: vi.fn(),
-      setTabPinned: vi.fn(),
-      focusPane: vi.fn(),
-      setPaneView: vi.fn(),
-      setPaneRatio: vi.fn(),
-      setTabGroupRatio: vi.fn(),
-      equalizePaneRun: vi.fn(),
-      equalizeTabGroupRun: vi.fn(),
-      swapPanes: vi.fn(),
-      syncWorktrees: vi.fn(),
-      restoreWorkspace: vi.fn(async () => undefined),
-      resetAgentState: vi.fn(),
-      resetWorktreeAgentState: vi.fn(),
-      ensureSessionBackends: vi.fn(async () => undefined),
-      dispatchWorkspaceAction,
-      markBackendSessionUnavailable: vi.fn(),
-      beginLaneLifecycle: vi.fn(),
-      cancelLaneLifecycle: vi.fn(),
-      refreshLaneLifecycles: vi.fn(async () => undefined),
+      agents: emptyAgents,
+      tabActivity: emptyActivity,
+      worktreeActivity: emptyActivity,
+      activityNotificationTargets: emptyTargets,
+      ...stableWorkspaceActions,
     })) as unknown as typeof workspaceStoreModule.useWorkspaceStore);
   });
 
