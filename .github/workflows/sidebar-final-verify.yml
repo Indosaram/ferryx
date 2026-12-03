@@ -67,3 +67,84 @@ jobs:
             src/components/ProjectDialogs*.test.* \
             src/remote/ \
             src/state/sshActivity.integration.test.tsx
+
+  linux-rust-verify:
+    name: Linux Rust Gates (final)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - name: Checkout repository (submodules recursive)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Record candidate commit
+        run: echo "CANDIDATE_PARENT=$(git rev-parse HEAD~1)"
+
+      - name: Setup Zig 0.17.0
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.17.0
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf libasound2-dev clang \
+            libclang-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libva-dev \
+            libdrm-dev libgbm-dev libegl-dev libgl-dev libxcb1-dev libxcb-shm0-dev \
+            libxcb-randr0-dev libxcb-xfixes0-dev libx11-dev libxext-dev libxrandr-dev \
+            libxfixes-dev libxtst-dev libxi-dev libevdev-dev libudev-dev
+          sudo mkdir -p /run/sshd
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v1
+        with:
+          bun-version: latest
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies (read-only)
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          save-if: "false"
+
+      - name: Configure git
+        run: |
+          git config --global user.name "ferryx-ci"
+          git config --global user.email "ferryx-ci@users.noreply.github.com"
+          git config --global init.defaultBranch main
+          mkdir -p "${RUNNER_TEMP}/ferryx-ci-tmp"
+          echo "TMPDIR=${RUNNER_TEMP}/ferryx-ci-tmp" >> "$GITHUB_ENV"
+
+      - name: Install UI, build dist, fetch FFmpeg SDK
+        run: |
+          bun install --frozen-lockfile || bun install
+          bun install --cwd ui --frozen-lockfile
+          bun run --cwd ui build
+          bun scripts/fetch-ffmpeg.mjs --target x86_64-unknown-linux-gnu
+
+      - name: Build remote-helper & ferryx-cli
+        run: |
+          cargo build --manifest-path remote-helper/Cargo.toml
+          cargo build --manifest-path src-tauri/Cargo.toml --no-default-features --bin ferryx-cli
+
+      - name: Cargo test paired_host
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib paired_host
+
+      - name: Cargo test ssh::
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib ssh::
+
+      - name: Cargo test ipc::ssh
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib ipc::ssh
+
+      - name: Cargo check --lib --bins
+        run: cargo check --manifest-path src-tauri/Cargo.toml --lib --bins
