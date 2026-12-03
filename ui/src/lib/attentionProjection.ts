@@ -119,7 +119,7 @@ export function selectUnifiedInboxItems(input: UnifiedInboxInput): UnifiedInboxI
         hostLabel: workspace.hostLabel ?? null, title: session.title ?? activity.title,
         kind: activity.failed || activity.outcome === "error" ? "failed" : group === "unread" ? "completed" : activity.kind === "permission" ? "approval" : "question",
         reason: activity.detail ?? null, returnAtMs: activity.completedAtMs ?? daemon?.stateSinceMs ?? activity.episodeAtMs ?? daemon?.updatedAtMs ?? 0,
-        episodeId: activity.episodeId ?? null, promptId: decision?.promptId ?? session.promptId ?? null, decision });
+        episodeId: daemon?.episodeId ?? activity.episodeId ?? null, promptId: decision?.promptId ?? session.promptId ?? null, decision });
     }
     for (const tab of workspace.tabs ?? []) {
       if (!tab.unread || !tab.bellEpisodeId) continue;

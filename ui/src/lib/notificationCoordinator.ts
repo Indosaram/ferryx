@@ -44,7 +44,7 @@ export interface NotificationCoordinatorOptions {
    */
   isNotificationLeader?: (event: SessionOwnershipParams) => boolean;
   getSettings?: () => NotificationSettings;
-  onMarkTabUnread?: (tabId: string, workspaceId?: string) => void;
+  onMarkTabUnread?: (tabId: string, workspaceId?: string, kind?: "bell" | "agent") => void;
   onMarkWorktreeUnread?: (path: string, workspaceId?: string) => void;
   onError?: (error: unknown, source: 'sound' | 'dispatch') => void;
   getPermissionStatus?: () => Promise<NotificationPermissionStatus>;
@@ -407,7 +407,7 @@ export class NotificationCoordinator {
       const wtPath = params.worktreePath || params.worktreeId;
 
       if (tabId && this.options.onMarkTabUnread) {
-        this.options.onMarkTabUnread(tabId, params.workspaceId);
+        this.options.onMarkTabUnread(tabId, params.workspaceId, 'bell');
       }
       if (wtPath && this.options.onMarkWorktreeUnread) {
         this.options.onMarkWorktreeUnread(wtPath, params.workspaceId);
@@ -533,7 +533,7 @@ export class NotificationCoordinator {
 
       if (!bellSuppressed) {
         if (tabId && this.options.onMarkTabUnread) {
-          this.options.onMarkTabUnread(tabId, params.workspaceId);
+          this.options.onMarkTabUnread(tabId, params.workspaceId, 'agent');
         }
         if (wtPath && this.options.onMarkWorktreeUnread) {
           this.options.onMarkWorktreeUnread(wtPath, params.workspaceId);

@@ -73,6 +73,9 @@ function createStore(source: SessionStatusSource = {}) {
       if (group === groupOf(session)) return session;
       return {
         ...session,
+        ...(acked && session.completedAtMs != null
+          ? { lastSeenAtMs: Math.max(session.lastSeenAtMs ?? 0, session.completedAtMs) }
+          : {}),
         attention: {
           axes: {
             ...(session.attention?.axes ?? {

@@ -1264,6 +1264,7 @@ function WorkspaceApp({
     attentionBySessionId = NO_ATTENTION,
     activityNotificationTargets,
     markTabUnread,
+    markTabAgentUnread,
     markWorktreeUnread,
     subscribeTerminalBell,
     subscribeActivityNotification,
@@ -1326,8 +1327,12 @@ function WorkspaceApp({
 
   const markTabUnreadRef = useRef(markTabUnread);
   markTabUnreadRef.current = markTabUnread;
+  const markTabAgentUnreadRef = useRef(markTabAgentUnread);
+  markTabAgentUnreadRef.current = markTabAgentUnread;
   const markWorktreeUnreadRef = useRef(markWorktreeUnread);
   markWorktreeUnreadRef.current = markWorktreeUnread;
+  const dispatchWorkspaceActionRef = useRef(dispatchWorkspaceAction);
+  dispatchWorkspaceActionRef.current = dispatchWorkspaceAction;
 
   const reportRuntimeErrorRef = useRef<(err: unknown) => void>(() => {});
   const handleOpenSettingsRef = useRef<(section?: SectionId) => void>(() => {});
@@ -1335,7 +1340,13 @@ function WorkspaceApp({
   const coordinatorRef = useRef<NotificationCoordinator | null>(null);
   if (!coordinatorRef.current) {
     coordinatorRef.current = new NotificationCoordinator({
-      onMarkTabUnread: (tabId, owner) => markTabUnreadRef.current?.(tabId, owner),
+      onMarkTabUnread: (tabId, owner, kind) => {
+        if (kind === "agent" && markTabAgentUnreadRef.current) {
+          markTabAgentUnreadRef.current(tabId, owner);
+          return;
+        }
+        markTabUnreadRef.current?.(tabId, owner);
+      },
       onMarkWorktreeUnread: (path, owner) => markWorktreeUnreadRef.current?.(path, owner),
       isWindowFocused: () => getNativeWindowFocused() ?? isWindowForegroundFocused(),
       onError: (err) => reportRuntimeErrorRef.current(err),
@@ -1471,6 +1482,24 @@ function WorkspaceApp({
       );
       if (!unread && status?.attention?.group !== "unread" && status?.attention?.group !== "needsYou") return;
       acknowledgeAttentionForSession(currentWorkspaceId, sessionId);
+      if (current.unreadTabIds?.[tab.id] && !current.bellUnreadTabIds?.[tab.id]) {
+        const hasOtherUnreadInTab = [...getTabSessionIds(current, tab.id)].some((otherSid) => {
+          if (otherSid === sessionId) return false;
+          const otherActivity = current.activityBySessionId?.[otherSid];
+          const otherLocalUnread = Boolean(
+            otherActivity &&
+            (otherActivity.state === "done" || otherActivity.state === "waiting" || otherActivity.failed === true || otherActivity.outcome === "error") &&
+            (!otherActivity.seen || (otherActivity.completedAtMs != null && (otherActivity.lastSeenAtMs == null || otherActivity.lastSeenAtMs < otherActivity.completedAtMs))),
+          );
+          if (otherLocalUnread) return true;
+          const otherBackendId = current.sessions[otherSid]?.backendSessionId;
+          const otherStatus = findSessionStatusByBackendId(otherBackendId, project);
+          return otherStatus?.attention?.group === "unread" || otherStatus?.attention?.group === "needsYou";
+        });
+        if (!hasOtherUnreadInTab) {
+          dispatchWorkspaceActionRef.current?.({ type: "CLEAR_TAB_UNREAD", tabId: tab.id });
+        }
+      }
     };
     window.addEventListener("ferryx:window-focused", onFocus);
     window.addEventListener("focus", onFocus);
@@ -3010,11 +3039,17 @@ function WorkspaceApp({
           const leafSessionIds = tabLayout ? Object.values(tabLayout.sessionIdsByLeafId ?? {}) : [];
           for (const sid of leafSessionIds) {
             if (sid && !tabBySessionId.has(sid)) tabBySessionId.set(sid, tab);
-            if (sid && wsState.activityBySessionId?.[sid]) tabsWithActivity.add(tab.id);
+            if (sid) {
+              const backendId = publishableBackendSessionId(wsState.sessions?.[sid]?.backendSessionId);
+              const hasDaemonStatus = Boolean(backendId && sessionStatusSnapshot.sessionsByRef.has(`${hostId}:${backendId}`));
+              if (wsState.activityBySessionId?.[sid] || hasDaemonStatus) tabsWithActivity.add(tab.id);
+            }
           }
           if ("sessionId" in tab && tab.sessionId) {
             if (!tabBySessionId.has(tab.sessionId)) tabBySessionId.set(tab.sessionId, tab);
-            if (wsState.activityBySessionId?.[tab.sessionId]) tabsWithActivity.add(tab.id);
+            const backendId = publishableBackendSessionId(wsState.sessions?.[tab.sessionId]?.backendSessionId);
+            const hasDaemonStatus = Boolean(backendId && sessionStatusSnapshot.sessionsByRef.has(`${hostId}:${backendId}`));
+            if (wsState.activityBySessionId?.[tab.sessionId] || hasDaemonStatus) tabsWithActivity.add(tab.id);
           }
         }
       }
@@ -3084,7 +3119,7 @@ function WorkspaceApp({
         tabs,
       };
     });
-  }, [activeProject.workspaceId, attentionBySessionId, parkedActivityVersion, projects, state]);
+  }, [activeProject.workspaceId, attentionBySessionId, parkedActivityVersion, projects, sessionStatusSnapshot, state]);
 
   useEffect(() => {
     const activeBellKeys = new Set<string>();

@@ -154,7 +154,11 @@ export function withAttention(
     ...(attention.episodeId !== undefined && !activity ? { episodeId: attention.episodeId } : {}),
     ...(attention.kind !== undefined ? { kind: attention.kind } : {}),
     ...(attention.completedAtMs !== undefined ? { completedAtMs: attention.completedAtMs } : {}),
-    ...(attention.lastSeenAtMs !== undefined ? { lastSeenAtMs: attention.lastSeenAtMs } : {}),
+    ...(attention.lastSeenAtMs != null
+      ? {
+          lastSeenAtMs: activity?.lastSeenAtMs != null ? Math.max(activity.lastSeenAtMs, attention.lastSeenAtMs) : attention.lastSeenAtMs,
+        }
+      : {}),
   };
   return { ...(activity ?? { state: state!, title: "", isAgent: true }), ...metadata, attention };
 }

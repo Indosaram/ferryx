@@ -992,7 +992,7 @@ export type WorkspaceAction =
       observed?: boolean;
     }
   | { type: "RESET_AGENT_STATE"; sessionId: string }
-  | { type: "MARK_TAB_UNREAD"; tabId: string; observed?: boolean }
+  | { type: "MARK_TAB_UNREAD"; tabId: string; observed?: boolean; bell?: boolean }
   | { type: "CLEAR_TAB_UNREAD"; tabId: string }
   | { type: "MARK_WORKTREE_UNREAD"; worktreePath: string }
   | { type: "CLEAR_WORKTREE_UNREAD"; worktreePath: string }
@@ -3625,6 +3625,7 @@ export function useWorkspaceStore({
     subscribeSessionActivitySeen,
     parkedActivityVersion,
     markTabUnread: (tabId: string, owner?: string) => dispatchToOwner({ type: "MARK_TAB_UNREAD", tabId }, owner),
+    markTabAgentUnread: (tabId: string, owner?: string) => dispatchToOwner({ type: "MARK_TAB_UNREAD", tabId, bell: false }, owner),
     clearTabUnread: (tabId: string) => dispatch({ type: "CLEAR_TAB_UNREAD", tabId }),
     markWorktreeUnread: (worktreePath: string, owner?: string) => dispatchToOwner({ type: "MARK_WORKTREE_UNREAD", worktreePath }, owner),
     clearWorktreeUnread: (worktreePath: string) => dispatch({ type: "CLEAR_WORKTREE_UNREAD", worktreePath }),
@@ -4455,7 +4456,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       return {
         ...state,
         unreadTabIds: { ...state.unreadTabIds, [action.tabId]: true },
-        bellUnreadTabIds: { ...state.bellUnreadTabIds, [action.tabId]: true },
+        ...(action.bell !== false ? { bellUnreadTabIds: { ...state.bellUnreadTabIds, [action.tabId]: true } } : {}),
         unreadWorktreePaths: worktreePath
           ? { ...state.unreadWorktreePaths, [worktreePath]: true }
           : state.unreadWorktreePaths,
