@@ -86,8 +86,17 @@ case "$(uname -s)" in
       if [[ -n $va_include && -d $va_include/va && -n $va_libdir ]]; then
         mkdir -p "$work/va-sdk/include" "$work/va-sdk/lib"
         cp -R "$va_include/va" "$work/va-sdk/include/"
-        for lib in libva.so libva-drm.so; do
-          [[ -e $va_libdir/$lib ]] && ln -sf "$(readlink -f "$va_libdir/$lib")" "$work/va-sdk/lib/$lib"
+        # Link against stubs, not the host's libva: the host copy was built for the host's newer
+        # glibc (e.g. dlerror@GLIBC_2.34), which lld refuses under the 2.28 target. A stub that
+        # exports the same symbols under the same SONAME links cleanly, and the real libva is
+        # still the one the destination host loads at runtime.
+        for lib in libva libva-drm; do
+          real=$(readlink -f "$va_libdir/$lib.so" 2>/dev/null || true)
+          [[ -n $real && -e $real ]] || continue
+          soname=$(objdump -p "$real" | awk '$1 == "SONAME" { print $2 }')
+          nm -D --defined-only "$real" | awk '$2 ~ /^[TWiV]$/ { print $3 }' | sed 's/@.*//' | sort -u |
+            awk '{ printf "void %s(void) {}\n", $1 }' > "$work/va-sdk/$lib-stub.c"
+          $FERRYX_FFMPEG_CC -shared -fPIC -Wl,-soname,"$soname" -o "$work/va-sdk/lib/$lib.so" "$work/va-sdk/$lib-stub.c"
         done
         flags+=("--extra-cflags=-I$work/va-sdk/include" "--extra-ldflags=-L$work/va-sdk/lib")
       fi
