@@ -1,6 +1,7 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getDaemonAttention, resetDaemonAttentionForTest, startDaemonAttentionFeed } from "./attentionFeed";
+import { selectUnifiedInboxItems } from "./attentionProjection";
 import { emptyPanelSnapshot } from "./supervisorPanel/emptySnapshot";
 import { panelSnapshotFixture } from "./supervisorPanel/fixtures";
 import type { FleetSession, PanelEvent, PanelSnapshot } from "./supervisorPanel/contract";
@@ -8,8 +9,8 @@ import { usePanelAttention } from "./supervisorPanel/usePanelAttention";
 import { usePanelDecisionCount } from "./supervisorPanel/usePanelDecisionCount";
 import {
   applySessionStatusEvent, configureSessionStatusStoreSourceForTests,
-  getSessionStatusSnapshot, isEpisodeOptimisticallyAcked, recordOptimisticAck,
-  resetSessionStatusStoreForTests, startSessionStatusStore,
+  effectiveSessionAttentionGroup, getSessionStatusSnapshot, isEpisodeOptimisticallyAcked,
+  recordOptimisticAck, resetSessionStatusStoreForTests, startSessionStatusStore,
 } from "./sessionStatusStore";
 
 const baseAxes = {
@@ -110,5 +111,130 @@ describe("sessionStatusStore", () => {
     await vi.advanceTimersByTimeAsync(1001);
     expect(getSessionStatusSnapshot().sessions[0].attention?.group).toBe("seen");
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("never suppresses a live working transition that retains the prior acknowledged episodeId (F2-B1)", async () => {
+    source();
+    await startSessionStatusStore();
+    applySessionStatusEvent({ type: "panel.session", session: session("local:s1", {
+      state: "idle",
+      pendingPrompt: null,
+      episodeId: "done:100",
+      completedAtMs: 100,
+      updatedAtMs: 100,
+      attention: { axes: { ...baseAxes, completion: "reported", read: "unread" }, group: "unread" },
+    }) });
+    recordOptimisticAck("local:s1", "done:100");
+    expect(getSessionStatusSnapshot().sessionsByRef.get("local:s1")?.attention?.group).toBe("seen");
+
+    applySessionStatusEvent({ type: "panel.session", session: session("local:s1", {
+      state: "working",
+      pendingPrompt: null,
+      episodeId: "done:100",
+      completedAtMs: null,
+      updatedAtMs: 200,
+      attention: { axes: { ...baseAxes, activity: "working", read: "read" }, group: "working" },
+    }) });
+    const live = getSessionStatusSnapshot().sessionsByRef.get("local:s1")!;
+    expect(live.attention?.group).toBe("working");
+    expect(effectiveSessionAttentionGroup(live)).toBe("working");
+
+    // Next completion gets a new episodeId and surfaces as unread.
+    applySessionStatusEvent({ type: "panel.session", session: session("local:s1", {
+      state: "idle",
+      pendingPrompt: null,
+      episodeId: "done:200",
+      completedAtMs: 300,
+      updatedAtMs: 300,
+      attention: { axes: { ...baseAxes, completion: "reported", read: "unread" }, group: "unread" },
+    }) });
+    const next = getSessionStatusSnapshot().sessionsByRef.get("local:s1")!;
+    expect(next.attention?.group).toBe("unread");
+    expect(effectiveSessionAttentionGroup(next)).toBe("unread");
+  });
+
+  it("clears legacy null/null dismissals when a paired peer transitions back to working (F2-B1)", async () => {
+    source();
+    await startSessionStatusStore();
+    applySessionStatusEvent({ type: "panel.session", session: session("legacy:s1", {
+      state: "idle",
+      pendingPrompt: null,
+      episodeId: null,
+      completedAtMs: 100,
+      lastSeenAtMs: null,
+      updatedAtMs: 100,
+      attention: undefined,
+    }) });
+    recordOptimisticAck("legacy:s1", null, null);
+    expect(getSessionStatusSnapshot().sessionsByRef.get("legacy:s1")?.attention?.group).toBe("seen");
+
+    applySessionStatusEvent({ type: "panel.session", session: session("legacy:s1", {
+      state: "working",
+      pendingPrompt: null,
+      episodeId: null,
+      completedAtMs: null,
+      updatedAtMs: 200,
+      attention: undefined,
+    }) });
+    const working = getSessionStatusSnapshot().sessionsByRef.get("legacy:s1")!;
+    expect(effectiveSessionAttentionGroup(working)).toBe("working");
+    expect(working.attention?.group).not.toBe("seen");
+
+    applySessionStatusEvent({ type: "panel.session", session: session("legacy:s1", {
+      state: "idle",
+      pendingPrompt: null,
+      episodeId: null,
+      completedAtMs: 300,
+      lastSeenAtMs: null,
+      updatedAtMs: 300,
+      attention: undefined,
+    }) });
+    const nextDone = getSessionStatusSnapshot().sessionsByRef.get("legacy:s1")!;
+    expect(effectiveSessionAttentionGroup(nextDone)).toBe("unread");
+  });
+
+  it("keeps daemon-acknowledged and optimistically acked error/failed sessions in seen and out of Inbox (F2-B2)", async () => {
+    source();
+    await startSessionStatusStore();
+    const daemonAckedFailed = session("local:err-daemon", {
+      state: "idle",
+      pendingPrompt: null,
+      outcome: "error",
+      health: { type: "failed", reason: "Process crashed mid-turn" },
+      episodeId: "err:1",
+      completedAtMs: 150,
+      lastSeenAtMs: null,
+      updatedAtMs: 150,
+      attention: {
+        axes: { ...baseAxes, demand: "error", completion: "reported", read: "read" },
+        group: "seen",
+      },
+    });
+    expect(effectiveSessionAttentionGroup(daemonAckedFailed)).toBe("seen");
+    expect(selectUnifiedInboxItems({ snapshot: { ...emptyPanelSnapshot(), sessions: [daemonAckedFailed] } })).toEqual([]);
+
+    const unackedFailed = session("local:err-optimistic", {
+      state: "idle",
+      pendingPrompt: null,
+      outcome: "error",
+      health: { type: "failed", reason: "Process crashed mid-turn" },
+      episodeId: "err:2",
+      completedAtMs: 200,
+      lastSeenAtMs: null,
+      updatedAtMs: 200,
+      attention: {
+        axes: { ...baseAxes, demand: "error", completion: "reported", read: "unread" },
+        group: "needsYou",
+      },
+    });
+    applySessionStatusEvent({ type: "panel.session", session: unackedFailed });
+    expect(selectUnifiedInboxItems({ snapshot: getSessionStatusSnapshot() })).toHaveLength(1);
+
+    recordOptimisticAck("local:err-optimistic", "err:2");
+    const acked = getSessionStatusSnapshot().sessionsByRef.get("local:err-optimistic")!;
+    expect(acked.attention?.group).toBe("seen");
+    expect(acked.attention?.axes.read).toBe("read");
+    expect(effectiveSessionAttentionGroup(acked)).toBe("seen");
+    expect(selectUnifiedInboxItems({ snapshot: getSessionStatusSnapshot() })).toEqual([]);
   });
 });

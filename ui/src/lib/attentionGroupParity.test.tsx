@@ -20,8 +20,11 @@ import type { RemoteSessionInventory } from "../remote/remoteSessionInventory";
 import { sessionStatus, statusLine } from "../remote/supervisorPanel/panelModel";
 import { selectSessionActivity, selectTabActivitySummaries, selectWorktreeActivitySummaries, type WorkspaceState } from "../state/workspaceStore";
 import { attentionBySessionIdOf, groupOf, withAttention, type AttentionGroup } from "./attentionGroup";
+import { selectUnifiedInboxItems } from "./attentionProjection";
 import { resolveActivityIndicator, summarizeActivities, type TerminalActivity } from "./activity";
+import { effectiveSessionAttentionGroup } from "./sessionStatusStore";
 import type { FleetSession, PanelSnapshot } from "./supervisorPanel/contract";
+import { emptyPanelSnapshot } from "./supervisorPanel/emptySnapshot";
 import { buildPanelView } from "./supervisorPanel/model";
 import type { LayoutState, WorkspaceTab } from "./types";
 
@@ -294,5 +297,45 @@ describe("local terminal and daemon fusion", () => {
     expect(groupOf({ attention: stale })).toBe("seen");
     expect(groupOf({ attention: stale, state: "working", source: "screen" })).toBe("working");
     expect(groupOf({ attention: { ...stale, leaseExpiresAtMs: Number.MAX_SAFE_INTEGER } })).toBe("working");
+  });
+
+  it("honors daemon-acknowledged failed/error FleetSessions as seen while preserving unacked local failures (F2-B2)", () => {
+    const acknowledgedFailed: FleetSession = {
+      ...fleetSession(FIXTURES[3], "seen"),
+      state: "idle",
+      outcome: "error",
+      health: { type: "failed", reason: "exit" },
+      episodeId: "ep-fail-1",
+      completedAtMs: 20,
+      lastSeenAtMs: null,
+      attention: {
+        axes: { demand: "error", activity: "stopped", completion: "reported", read: "read", ownership: "owner" },
+        group: "seen",
+      },
+    };
+    expect(groupOf(acknowledgedFailed)).toBe("seen");
+    expect(effectiveSessionAttentionGroup(acknowledgedFailed)).toBe("seen");
+    expect(selectUnifiedInboxItems({ snapshot: { ...emptyPanelSnapshot(), sessions: [acknowledgedFailed] } })).toEqual([]);
+    expect(withAttention(undefined, attentionBySessionIdOf([acknowledgedFailed])["backend-d"])).toBeUndefined();
+
+    // Unacknowledged local failure from a newer episode must still surface as needsYou.
+    const localNewerFailure: TerminalActivity = {
+      state: "done",
+      title: "claude",
+      isAgent: true,
+      seen: false,
+      failed: true,
+      outcome: "error",
+      episodeId: "ep-local-2",
+    };
+    const fusedMismatch = withAttention(localNewerFailure, attentionBySessionIdOf([acknowledgedFailed])["backend-d"])!;
+    expect(groupOf(fusedMismatch)).toBe("needsYou");
+
+    // Matching episodeId acknowledges the local failure cleanly to seen.
+    const fusedMatched = withAttention(
+      { ...localNewerFailure, episodeId: "ep-fail-1" },
+      attentionBySessionIdOf([acknowledgedFailed])["backend-d"],
+    )!;
+    expect(groupOf(fusedMatched)).toBe("seen");
   });
 });

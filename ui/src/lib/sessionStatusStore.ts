@@ -66,15 +66,23 @@ function createStore(source: SessionStatusSource = {}) {
 
   function derive(baseline: boolean): SessionStatusSnapshot {
     const sessions = raw.sessions.map((session) => {
-      const acked = isAcked(session.sessionRef, session.episodeId, session.pendingPrompt?.promptId);
-      const group = acked ? "seen" : effectiveSessionAttentionGroup(session);
+      const effectiveGroup = effectiveSessionAttentionGroup(session);
+      const acked = effectiveGroup !== "working"
+        && isAcked(session.sessionRef, session.episodeId, session.pendingPrompt?.promptId);
+      const group = acked ? "seen" : effectiveGroup;
       if (group === groupOf(session)) return session;
       return {
         ...session,
-        attention: { axes: session.attention?.axes ?? {
-          demand: "none" as const, activity: "stopped" as const, completion: "none" as const,
-          read: "read" as const, ownership: "owner" as const,
-        }, group },
+        attention: {
+          axes: {
+            ...(session.attention?.axes ?? {
+              demand: "none" as const, activity: "stopped" as const, completion: "none" as const,
+              ownership: "owner" as const,
+            }),
+            read: acked || group === "seen" ? "read" as const : (session.attention?.axes?.read ?? ("unread" as const)),
+          },
+          group,
+        },
       };
     });
     const decisions = raw.decisions.filter((decision) => {
@@ -106,13 +114,33 @@ function createStore(source: SessionStatusSource = {}) {
     for (const listener of [...listeners]) listener();
   }
 
-  function observeIdentity(ref: string, episodeId: string | null | undefined, promptId: string | null | undefined) {
+  function clearNullAck(ref: string) {
+    const currentAck = optimisticAcksByRef.get(ref);
+    if (currentAck && currentAck.episodeId === null && currentAck.promptId === null) {
+      optimisticAcksByRef.delete(ref);
+    }
+    const remaining = (dismissedByRef.get(ref) ?? []).filter((item) => item.episodeId !== null || item.promptId !== null);
+    if (remaining.length > 0) dismissedByRef.set(ref, remaining);
+    else dismissedByRef.delete(ref);
+  }
+
+  function observeIdentity(
+    ref: string,
+    episodeId: string | null | undefined,
+    promptId: string | null | undefined,
+    liveWorking = false,
+  ) {
+    if (liveWorking && episodeId == null && promptId == null) {
+      clearNullAck(ref);
+    }
     const ack = optimisticAcksByRef.get(ref);
     if (!ack) return;
     if ((episodeId != null && episodeId !== ack.episodeId) || (promptId != null && promptId !== ack.promptId)) {
       optimisticAcksByRef.delete(ref);
       // A ref-only ack ends at the first explicit new identity.
-      dismissedByRef.set(ref, (dismissedByRef.get(ref) ?? []).filter((item) => item.episodeId !== null || item.promptId !== null));
+      const remaining = (dismissedByRef.get(ref) ?? []).filter((item) => item.episodeId !== null || item.promptId !== null);
+      if (remaining.length > 0) dismissedByRef.set(ref, remaining);
+      else dismissedByRef.delete(ref);
     }
   }
 
@@ -132,10 +160,12 @@ function createStore(source: SessionStatusSource = {}) {
     if (event.type === "panel.session") {
       const current = raw.sessions.find((row) => row.sessionRef === event.session.sessionRef);
       if (current && current.updatedAtMs > event.session.updatedAtMs) return;
-      if (isAcked(event.session.sessionRef, event.session.episodeId, event.session.pendingPrompt?.promptId)
+      const liveWorking = effectiveSessionAttentionGroup(event.session) === "working";
+      if (!liveWorking
+        && isAcked(event.session.sessionRef, event.session.episodeId, event.session.pendingPrompt?.promptId)
         && !optimisticAcksByRef.has(event.session.sessionRef)) return;
       removedTombstones.delete(event.session.sessionRef);
-      observeIdentity(event.session.sessionRef, event.session.episodeId, event.session.pendingPrompt?.promptId);
+      observeIdentity(event.session.sessionRef, event.session.episodeId, event.session.pendingPrompt?.promptId, liveWorking);
     }
     if (event.type === "panel.decision" && event.decision) {
       if (removedTombstones.has(event.sessionRef)) return;
@@ -177,7 +207,14 @@ function createStore(source: SessionStatusSource = {}) {
       for (const event of journal ?? []) next = applyPanelEvent(next, event);
       next.sessions = next.sessions.filter((row) => !removedTombstones.has(row.sessionRef));
       next.decisions = next.decisions.filter((row) => !removedTombstones.has(row.sessionRef));
-      for (const session of next.sessions) observeIdentity(session.sessionRef, session.episodeId, session.pendingPrompt?.promptId);
+      for (const session of next.sessions) {
+        observeIdentity(
+          session.sessionRef,
+          session.episodeId,
+          session.pendingPrompt?.promptId,
+          effectiveSessionAttentionGroup(session) === "working",
+        );
+      }
       for (const decision of next.decisions) observeIdentity(decision.sessionRef, undefined, decision.prompt.promptId);
       raw = next;
       const baseline = !loaded && sequence === 0;
