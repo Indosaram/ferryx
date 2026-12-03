@@ -6,11 +6,23 @@ import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { computeAccessibleName, getRole } from "dom-accessibility-api";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { PairedHostPlatformSnapshot } from "../../lib/pairedHostPlatform";
 
 const tauri = vi.hoisted(() => ({ published: [] as unknown[], onPublish: null as ((model: unknown) => void) | null }));
+const platforms = vi.hoisted<PairedHostPlatformSnapshot>(() => ({ supported: false, entries: {} }));
+vi.mock("../../lib/pairedHostPlatform", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/pairedHostPlatform")>()),
+  getPairedHostPlatforms: () => platforms,
+  subscribePairedHostPlatforms: () => () => undefined,
+}));
 vi.mock("@tauri-apps/api/core", () => ({
   isTauri: () => false,
-  invoke: (command: string, args?: { model?: unknown }) => {
+  invoke: async (command: string, args?: { model?: unknown }) => {
+    if (command === "paired_host_platform_list" || command === "cmd_ssh_list_hosts") {
+      const { sidebarParityFixture } = await import("./sidebarParityFixture");
+      return command === "cmd_ssh_list_hosts" ? sidebarParityFixture.sshHosts
+        : { supported: true, entries: sidebarParityFixture.pairedHostPlatforms };
+    }
     if (command !== "cmd_sync_desktop_sidebar") return Promise.resolve(null);
     tauri.published.push(args?.model);
     tauri.onPublish?.(args?.model);
@@ -21,7 +33,7 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: () => Promise.resolve(() => un
 vi.mock("../../lib/sshHosts", async (importOriginal) => {
   // vi.mock is hoisted above the imports, so the factory loads the fixture itself.
   const { sidebarParityFixture } = await import("./sidebarParityFixture");
-  const hosts = sidebarParityFixture.sshHosts.map((host) => ({ ...host, hostname: host.label, source: "manual" as const, authMethod: "agent" as const }));
+  const hosts = [...sidebarParityFixture.sshHosts];
   return {
     ...(await importOriginal<typeof import("../../lib/sshHosts")>()),
     useSshHosts: () => ({ hosts, loading: false, error: null, refresh: () => Promise.resolve(hosts) }),
@@ -75,7 +87,7 @@ const DESKTOP_ONLY_CONTROLS: readonly { readonly role: string; readonly name: Re
 const CONTAINER_TEST_IDS: ReadonlySet<string> = new Set(["sidebar-drag-region", "remote-sidebar-section", "remote-sidebar-row"]);
 
 const ROLES: ReadonlySet<string> = new Set(["button", "list", "listitem", "status", "tab", "tablist", "searchbox", "separator"]);
-const STATE_ATTRIBUTES = ["aria-expanded", "aria-current", "aria-selected", "aria-disabled", "data-stale", "data-slot-state"] as const;
+const STATE_ATTRIBUTES = ["aria-expanded", "aria-current", "aria-selected", "aria-disabled", "data-stale", "data-slot-state", "data-platform"] as const;
 
 function desktopOnly(element: Element) {
   const role = getRole(element);
@@ -101,7 +113,7 @@ function serializeSidebar(root: Element): string[] {
     const role = getRole(element);
     const testId = element.getAttribute("data-testid");
     const keptTestId = testId && !CONTAINER_TEST_IDS.has(testId) ? testId : null;
-    if (!control && ((role && ROLES.has(role)) || keptTestId)) {
+    if (!control && ((role && ROLES.has(role)) || keptTestId || element.hasAttribute("data-platform"))) {
       const state = STATE_ATTRIBUTES.flatMap((attribute) => {
         const value = element.getAttribute(attribute);
         return value === null ? [] : [`${attribute}=${value}`];
@@ -206,6 +218,8 @@ function remoteMachine(published: SidebarModel): RemoteSidebarMachine {
 }
 
 function seedDesktop(advancedFeatures: boolean) {
+  platforms.supported = true;
+  platforms.entries = Object.fromEntries(fx.pairedHostPlatforms.map((entry) => [entry.hostId, entry]));
   localStorage.setItem(ADVANCED_FEATURES_STORAGE_KEY, String(advancedFeatures));
   localStorage.setItem(SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, JSON.stringify(fx.collapsedGroupIds));
   localStorage.setItem(SIDEBAR_WORKTREE_ORDER_STORAGE_KEY, JSON.stringify(fx.worktreeOrder));
@@ -225,6 +239,8 @@ afterEach(() => {
   localStorage.clear();
   remoteHostStore.reset();
   worktreeListingFailureStore.reset();
+  platforms.supported = false;
+  platforms.entries = {};
 });
 
 async function renderBoth(advancedFeatures: boolean) {
@@ -263,6 +279,12 @@ describe("desktop and remote sidebar parity", () => {
     expect(desktopTree.filter((line) => line.includes("aria-disabled=true")).length).toBeGreaterThanOrEqual(1);
     // No Inbox tab and no view tabs: the project tree is the whole sidebar on both apps.
     expect(desktopTree.some((line) => line.startsWith("tab "))).toBe(false);
+    for (const platform of ["linux", "macos", "windows"]) {
+      expect(desktopTree.some((line) => line.includes(`data-platform=${platform}`))).toBe(true);
+    }
+    for (const state of ["working", "waiting", "done", "unread"]) {
+      expect(desktopTree.some((line) => line.includes(`data-slot-state=${state}`))).toBe(true);
+    }
     expect(serializeSidebar(trees.remote)).toEqual(desktopTree);
   });
 

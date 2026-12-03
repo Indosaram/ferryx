@@ -2,6 +2,8 @@ import ReactDOM from "react-dom/client";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import type { ActivitySummary } from "../lib/activity";
 import type { SshHost } from "../lib/sshHosts";
+import { bootstrapPairedHostPlatforms } from "../lib/pairedHostPlatform";
+import { EMPTY_SNAPSHOT, setSupervisorSnapshotForTest, type SupervisorSnapshot } from "../lib/supervisor";
 import {
   SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY,
   SIDEBAR_WIDTH_STORAGE_KEY,
@@ -18,6 +20,8 @@ import "../settings-runtime.css";
 // Query params: width (px, default 236), theme (light|dark, default dark). The Sidebar has no
 // filter input, so a `filter` param is accepted and ignored.
 // `fixture=parity` renders the shared sidebar parity fixture the remote QA harness also renders.
+// In parity mode the active local remote-settings row shows supervisorTyping for the acting window;
+// docs keeps its long Windows host, and the nested Linux omarchy row stays working. Reload to restart that window.
 // `inbox=1` opens the Supervisor panel with the Inbox popup already showing its fixture decisions.
 const params = new URLSearchParams(location.search);
 const parity = params.get("fixture") === "parity";
@@ -52,11 +56,21 @@ const omarchy: SshHost = {
   hostname: "omarchy.fixture",
   source: "config",
   authMethod: "agent",
+  os: "linux",
+};
+
+const supervisorSnapshot: SupervisorSnapshot = {
+  ...EMPTY_SNAPSHOT,
+  hub: { available: true, running: true },
+  lanes: [{ key: "lane-1", title: "remote-settings", status: "running", sessionId: sidebarParityFixture.supervisorLane.sessionId, cwd: sidebarParityFixture.supervisorLane.cwd, goal: null, paused: false, lastActivityAt: "" }],
+  actions: [{ deviceId: "hub", op: "type", sessionId: sidebarParityFixture.supervisorLane.sessionId, requestId: null, code: "OK", atMs: Date.now(), text: "continue" }],
 };
 
 mockIPC((command) => {
   switch (command) {
-    case "cmd_ssh_list_hosts": return [omarchy];
+    case "cmd_ssh_list_hosts": return parity ? sidebarParityFixture.sshHosts : [omarchy];
+    case "paired_host_platform_list": return { supported: true, entries: sidebarParityFixture.pairedHostPlatforms };
+    case "cmd_supervisor_snapshot": return parity ? supervisorSnapshot : EMPTY_SNAPSHOT;
     case "cmd_native_sidebar_context_menu": return null;
     // The Inbox reads the Supervisor panel's snapshot; the fixture is what the panel QA renders.
     case "cmd_supervisor_panel": return panelSnapshotFixture;
@@ -65,6 +79,8 @@ mockIPC((command) => {
     default: return null;
   }
 }, { shouldMockEvents: true });
+await bootstrapPairedHostPlatforms();
+if (parity) setSupervisorSnapshotForTest(supervisorSnapshot);
 
 function worktree(path: string, branch: string, head: string, extra: Partial<Worktree> = {}): Worktree {
   return { path, head, branch, bare: false, detached: false, locked: null, prunable: null, ...extra };

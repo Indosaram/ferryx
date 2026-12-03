@@ -8,11 +8,17 @@ import { buildSidebarModel } from "../components/sidebar/sidebarModel";
 import { sidebarParityFixture as fixture } from "../components/sidebar/sidebarParityFixture";
 import { sidebarSessionSignals } from "../components/sidebar/sidebarSessionSignals";
 import { agentStatesByPath } from "../components/sidebar/useSidebarModel";
+import { resolveSshHostPlatform } from "../lib/sshHosts";
+import { resolvePairedHostPlatform } from "../lib/pairedHostPlatform";
+import { EMPTY_SNAPSHOT, type SupervisorSnapshot } from "../lib/supervisorModel";
 import { remoteSidebarSignals } from "../remote/remoteSidebarLive";
 import { RemoteWorkspaceMirror, type RemoteWorkspaceModel } from "../remote/RemoteSessionList";
 import type { RemoteSidebarSection } from "../remote/useRemoteSidebarModel";
 
 export const SIDEBAR_PARITY_QA_STATES = ["sidebar-parity", "sidebar-parity-inventory"] as const;
+
+// mobileChatQaMain -> MobileChatQaHarness renders this builder, not the desktop stores.
+// Resolve platforms directly from fixture SSH/paired metadata; no mockIPC/bootstrap is needed.
 
 /** A second account machine that is offline and never loaded a list. */
 const OFFLINE_MACHINE: RemoteSidebarSection = {
@@ -40,6 +46,14 @@ export function sidebarParitySections(
     hosts: fixture.sshHosts,
     remoteState: { hosts: fixture.pairedHosts, activeHostId: null, discovering: false, nativeStatus: "ready", machineFeaturesEnabled: true },
     reachability: () => ({ supported: false, entry: null }),
+    hostPlatformFor: (target) => {
+      if (target.kind === "ssh") return resolveSshHostPlatform(target.hostId, null, fixture.sshHosts);
+      if (target.kind === "pairedDaemon") return resolvePairedHostPlatform(target.hostId, fixture.pairedHosts[target.hostId]?.generation, {
+        supported: true,
+        entries: Object.fromEntries(fixture.pairedHostPlatforms.map((entry) => [entry.hostId, entry])),
+      });
+      return null;
+    },
     worktreeOrder: fixture.worktreeOrder,
     collapsedGroupIds: new Set(fixture.collapsedGroupIds),
     advancedFeatures: false,
@@ -56,13 +70,20 @@ export function sidebarParitySections(
         }),
       }
     : built;
+  const now = Date.now();
+  const snapshot: SupervisorSnapshot = {
+    ...EMPTY_SNAPSHOT,
+    hub: { available: true, running: true },
+    lanes: [{ key: "lane-1", title: "remote-settings", status: "running", sessionId: fixture.supervisorLane.sessionId, cwd: fixture.supervisorLane.cwd, goal: null, paused: false, lastActivityAt: "" }],
+    actions: [{ deviceId: "hub", op: "type", sessionId: fixture.supervisorLane.sessionId, requestId: null, code: "OK", atMs: now, text: "continue" }],
+  };
   const connected: RemoteSidebarSection = {
     machineId: "machine-fixture",
     platform: "macos",
     label: "Fixture Mac",
     state: "ok",
     model,
-    signals: remoteSidebarSignals(model, null, fixture.active),
+    signals: remoteSidebarSignals(model, null, fixture.active, { snapshot, now }),
     error: null,
   };
   return options.offlineMachine ? [connected, OFFLINE_MACHINE] : [connected];
