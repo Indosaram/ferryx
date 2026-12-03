@@ -1,4 +1,4 @@
-//! Inbox watchers. The same events omo raises: startup, `imsg watch`, `zele mail watch`,
+//! Inbox watchers. The same events omo raises: startup, `imsg watch`, new mail from the daemon's mail backend,
 //! a Kakao timer (first tick at 120s, then every 120s), and a GitHub tick every 300s.
 //! Each event collects only its source, advances that source's cursor, then classifies,
 //! writes a digest, and opens proposals for bot items.
@@ -11,7 +11,7 @@ use sqlx::SqlitePool;
 use crate::error::{HubError, Result};
 use crate::inbox::classify_pending;
 use crate::inbox_sources::{
-    commit_source_items, parse_imessage, parse_kakao_messages, parse_mail_at, SourceItem,
+    commit_source_items, parse_imessage, parse_kakao_messages, SourceItem,
 };
 use crate::judge::Judge;
 use crate::storage::now_rfc3339;
@@ -19,10 +19,6 @@ use crate::storage::now_rfc3339;
 pub const KAKAO_FIRST: Duration = Duration::from_secs(120);
 pub const KAKAO_EVERY: Duration = Duration::from_secs(120);
 pub const GITHUB_EVERY: Duration = Duration::from_secs(300);
-
-/// Updates stay in: security, billing and account notices land there. The prefilter drops the
-/// rest of the Updates tab.
-pub const MAIL_FILTER: &str = "is:unread -category:promotions -category:social";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InboxWatcherEvent {
@@ -103,48 +99,6 @@ pub fn parse_imsg_watch_line(line: &str) -> Option<i64> {
                 .as_i64()
                 .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
         })
-}
-
-pub fn is_mail_event_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    !trimmed.is_empty() && !trimmed.starts_with('#')
-}
-
-/// The mail account from `OMON_MAIL_ACCOUNT`. There is no default: unset or blank, the mail
-/// source is off.
-pub fn mail_account_from(raw: Option<&str>) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-}
-
-/// The configured mail account; `None` (logged once per process) when it is not set.
-pub fn mail_account() -> Option<String> {
-    let account = mail_account_from(crate::hub_env::var("OMON_MAIL_ACCOUNT").ok().as_deref());
-    if account.is_none() {
-        static LOGGED: std::sync::Once = std::sync::Once::new();
-        LOGGED.call_once(|| tracing::info!("OMON_MAIL_ACCOUNT is not set; the mail inbox source is off"));
-    }
-    account
-}
-
-pub fn mail_list_args(account: &str, cursor: Option<&str>) -> Vec<String> {
-    let mut filter = MAIL_FILTER.to_owned();
-    if let Some(timestamp) = cursor.and_then(|value| value.parse::<i64>().ok()) {
-        filter = format!("{MAIL_FILTER} after:{timestamp}");
-    }
-    vec![
-        "mail".into(),
-        "list".into(),
-        "--folder".into(),
-        "inbox".into(),
-        "--account".into(),
-        account.into(),
-        "--filter".into(),
-        filter,
-        "--limit".into(),
-        "100".into(),
-    ]
 }
 
 pub fn github_enabled_from(raw: Option<&str>) -> bool {
@@ -239,14 +193,6 @@ pub fn imessage_items(
     parse_imessage(chats, histories, cursor)
 }
 
-pub fn mail_items(
-    value: &Value,
-    cursor: Option<&str>,
-    now: DateTime<Utc>,
-) -> Result<(Vec<SourceItem>, String)> {
-    parse_mail_at(value, cursor, now)
-}
-
 pub fn kakao_items(
     room_id: &str,
     room_title: Option<&str>,
@@ -272,8 +218,8 @@ where
     serve_coalesced(pool, &mut events, judge, &mut fetch, MAIL_MIN_GAP).await
 }
 
-/// Shortest gap between two mail collections. `zele mail watch` prints a line per change, so
-/// one new message can produce several events within a minute; they collapse into one fetch.
+/// Shortest gap between two mail collections. One sync can land several new messages within a
+/// minute, each raising an arrival; they collapse into one fetch.
 pub const MAIL_MIN_GAP: Duration = Duration::from_secs(30);
 
 async fn serve_coalesced<F, Fut>(
@@ -394,21 +340,6 @@ pub async fn run_source_timers(
 
 pub fn imsg_command(since_rowid: Option<i64>) -> (&'static str, Vec<String>) {
     ("imsg", imsg_watch_args(since_rowid))
-}
-
-pub fn mail_watch_command(account: &str) -> Vec<String> {
-    vec![
-        "mail".into(),
-        "watch".into(),
-        "--interval".into(),
-        "60".into(),
-        "--folder".into(),
-        "inbox".into(),
-        "--account".into(),
-        account.into(),
-        "--filter".into(),
-        MAIL_FILTER.into(),
-    ]
 }
 
 pub fn imsg_history_args(chat_id: &str) -> Vec<String> {
@@ -564,7 +495,6 @@ pub fn is_auth_failure(output_tail: &str) -> bool {
         "invalid_grant",
         "unauthorized",
         "not logged in",
-        "zele login",
         "invalid credentials",
     ]
     .iter()
@@ -602,7 +532,7 @@ pub async fn run_json(program: &str, args: &[String]) -> Result<Value> {
 }
 
 /// Decodes a CLI's stdout the way omo did: empty output is an empty list, then one JSON
-/// document, then NDJSON (`imsg ... --json` prints one object per line), then YAML (`zele mail
+/// document, then NDJSON (`imsg ... --json` prints one object per line), then YAML (a CLI's
 /// list` prints YAML with `items`/`next_page`/`summary`). Only the parser error is reported,
 /// never the output itself, because it holds private message content.
 pub fn decode_structured_output(bytes: &[u8], program: &str) -> Result<Value> {
@@ -694,13 +624,15 @@ pub async fn fetch_imessage_with(
     imessage_items(&Value::Array(kept), &histories, cursor)
 }
 
-pub async fn fetch_mail_with(
-    program: &str,
+/// New inbox mail of every account since `cursor`, from the daemon's mail backend.
+pub async fn fetch_mail_from(
+    source: &dyn crate::inbox_mail::MailSource,
     cursor: Option<&str>,
-    account: &str,
 ) -> Result<(Vec<SourceItem>, String)> {
-    let value = run_json(program, &mail_list_args(account, cursor)).await?;
-    mail_items(&value, cursor, Utc::now())
+    let messages = source
+        .inbox_since(crate::inbox_mail::cursor_instant(cursor), crate::inbox_mail::BATCH)
+        .await?;
+    Ok(crate::inbox_mail::items_from(&messages, cursor))
 }
 
 pub async fn fetch_github_with(
@@ -733,10 +665,10 @@ pub async fn fetch_kind(
     match kind {
         SourceKind::Imessage => fetch_imessage_with("imsg", cursor).await.map(Some),
         SourceKind::Mail => {
-            let Some(account) = mail_account() else {
+            let Some(source) = crate::inbox_mail::installed() else {
                 return Ok(None);
             };
-            fetch_mail_with("zele", cursor, &account).await.map(Some)
+            fetch_mail_from(source, cursor).await.map(Some)
         }
         SourceKind::Kakao => fetch_kakao(cursor).await,
         SourceKind::Github => {
@@ -935,7 +867,7 @@ fn path_escape(value: &str) -> String {
 }
 
 /// Starts the collectors the daemon aborts on `ferryx hub stop`: startup collect,
-/// `imsg watch`, `zele mail watch`, and the Kakao and GitHub timers.
+/// `imsg watch`, mail arrivals from the installed mail source, and the Kakao and GitHub timers.
 ///
 /// The collectors are children of this future ([`join_owned`]): aborting or dropping it (a
 /// hub stop, a lease stand-down) aborts every one of them and drops the shutdown sender.
@@ -1142,18 +1074,17 @@ async fn run_imsg_once(
     .await
 }
 
+/// Raises a mail collection for every arrival the mail backend reports.
 async fn run_mail_once(sender: &tokio::sync::mpsc::Sender<InboxWatcherEvent>) -> WatcherExit {
-    let Some(account) = mail_account() else {
+    let Some(source) = crate::inbox_mail::installed() else {
         return WatcherExit::Stop;
     };
-    let args = mail_watch_command(&account);
-    run_lines(
-        "zele",
-        &args,
-        |line| is_mail_event_line(line).then_some(InboxWatcherEvent::Mail),
-        sender,
-    )
-    .await
+    loop {
+        source.arrival().await;
+        if sender.send(InboxWatcherEvent::Mail).await.is_err() {
+            return WatcherExit::Stop;
+        }
+    }
 }
 
 async fn run_lines<F>(
@@ -1337,14 +1268,50 @@ mod tests {
         assert!(slot.is_none(), "an ended generation leaves no gateway sender behind");
     }
 
-    /// Security, billing and account mail lands in Gmail's Updates tab; the watch must
-    /// fetch it so the prefilter can pass it to the owner.
-    #[test]
-    fn the_mail_watch_keeps_the_updates_tab() {
-        assert!(!MAIL_FILTER.contains("category:updates"));
-        assert!(MAIL_FILTER.contains("-category:promotions"));
-        let args = mail_watch_command("me@example.com");
-        assert_eq!(args.last().map(String::as_str), Some(MAIL_FILTER));
+    struct FixedMail {
+        messages: Vec<crate::inbox_mail::MailMessage>,
+        seen_after: std::sync::Mutex<Vec<Option<DateTime<Utc>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::inbox_mail::MailSource for FixedMail {
+        async fn inbox_since(&self, after: Option<DateTime<Utc>>, _limit: usize) -> Result<Vec<crate::inbox_mail::MailMessage>> {
+            self.seen_after.lock().unwrap().push(after);
+            Ok(self.messages.iter().filter(|m| after.is_none_or(|a| m.received_at > a)).cloned().collect())
+        }
+        async fn body(&self, _email_id: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn arrival(&self) {
+            std::future::pending::<()>().await
+        }
+    }
+
+    /// Mail from every account comes through the installed source, and the stored cursor
+    /// (unix seconds from the zele collector, RFC 3339 from now on) bounds the read.
+    #[tokio::test]
+    async fn mail_is_collected_from_the_mail_source_past_the_cursor() {
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let message = |account: &str, id: &str, when: &str| crate::inbox_mail::MailMessage {
+            account_id: account.into(),
+            account_email: format!("{account}@example.com"),
+            email_id: id.into(),
+            message_id: format!("<{id}@x>"),
+            sender: "s@example.com".into(),
+            subject: "hi".into(),
+            snippet: "hello".into(),
+            received_at: at(when),
+            category: None,
+        };
+        let source = FixedMail {
+            messages: vec![message("a", "old", "2026-10-21T00:00:00Z"), message("b", "new", "2026-10-22T01:00:00Z")],
+            seen_after: Default::default(),
+        };
+        let legacy_cursor = at("2026-10-21T12:00:00Z").timestamp().to_string();
+        let (items, cursor) = fetch_mail_from(&source, Some(&legacy_cursor)).await.unwrap();
+        assert_eq!(items.iter().map(|i| i.source_ref.as_str()).collect::<Vec<_>>(), ["b:new"]);
+        assert_eq!(cursor, "2026-10-22T01:00:00+00:00");
+        assert_eq!(source.seen_after.lock().unwrap()[0], Some(at("2026-10-21T12:00:00Z")));
     }
 
     #[tokio::test]
@@ -1496,11 +1463,6 @@ mod tests {
             ["watch", "--json", "--since-rowid", "9"]
         );
         assert_eq!(parse_imsg_watch_line(r#"{"rowid":12}"#), Some(12));
-        assert!(!is_mail_event_line("# Watching inbox every 60s"));
-        assert!(is_mail_event_line("{\"id\":\"m1\"}"));
-        assert_eq!(mail_account_from(None), None);
-        assert_eq!(mail_account_from(Some(" ")), None);
-        assert_eq!(mail_account_from(Some(" me@example.com ")).as_deref(), Some("me@example.com"));
         assert_eq!(piratetalk_url_from(None), None);
         assert_eq!(piratetalk_url_from(Some("  ")), None);
         assert_eq!(
@@ -1511,8 +1473,6 @@ mod tests {
         assert_eq!(GITHUB_EVERY, Duration::from_secs(300));
         assert!(github_enabled_from(Some("on")));
         assert!(!github_enabled_from(None));
-        let args = mail_list_args("me@example.com", Some("10"));
-        assert!(args.iter().any(|arg| arg.contains("after:10")));
     }
 
     #[tokio::test]
@@ -1596,20 +1556,20 @@ mod tests {
             backoff.step(WatcherRun::Failed, Duration::from_secs(1)),
             Duration::from_secs(10)
         );
-        assert!(is_auth_failure("zele login required"));
+        assert!(is_auth_failure("invalid_grant: token expired"));
         assert!(!is_auth_failure("connection reset"));
         assert!(inbox_enabled());
     }
 
     #[tokio::test]
-    async fn collection_runs_the_imsg_and_mail_commands_and_a_gateway_row() {
+    async fn collection_runs_the_imsg_and_github_commands_and_a_gateway_row() {
         let root = std::env::temp_dir().join(format!("ferryx-inbox-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let script = root.join(if cfg!(windows) { "source.cmd" } else { "source" });
         std::fs::write(
             &script,
-            "#!/bin/sh\nif [ \"$1\" = chats ]; then printf '%s\\n' '[{\"id\":7,\"last_message_at\":\"2026-10-22T02:00:00Z\",\"name\":\"Ada\"}]'; elif [ \"$1\" = history ]; then printf '%s\\n' '[{\"id\":\"4\",\"text\":\"ping the owner\",\"created_at\":\"2026-10-22T02:00:00Z\",\"is_from_me\":false}]'; elif [ \"$1\" = mail ]; then printf '%s\\n' '{\"items\":[{\"id\":\"m1\",\"snippet\":\"hello\",\"date\":\"2026-10-22T01:00:00Z\"}]}'; elif [ \"$2\" = graphql ]; then printf '%s\\n' '{\"data\":{\"search\":{\"nodes\":[]}}}'; else printf '%s\\n' '[]'; fi\n",
+            "#!/bin/sh\nif [ \"$1\" = chats ]; then printf '%s\\n' '[{\"id\":7,\"last_message_at\":\"2026-10-22T02:00:00Z\",\"name\":\"Ada\"}]'; elif [ \"$1\" = history ]; then printf '%s\\n' '[{\"id\":\"4\",\"text\":\"ping the owner\",\"created_at\":\"2026-10-22T02:00:00Z\",\"is_from_me\":false}]'; elif [ \"$2\" = graphql ]; then printf '%s\\n' '{\"data\":{\"search\":{\"nodes\":[]}}}'; else printf '%s\\n' '[]'; fi\n",
         )
         .unwrap();
         #[cfg(unix)]
@@ -1624,7 +1584,6 @@ mod tests {
         std::fs::write(&script, r#"@echo off
 if "%~1"=="chats" goto chats
 if "%~1"=="history" goto history
-if "%~1"=="mail" goto mail
 if "%~2"=="graphql" goto graphql
 echo []
 exit /b 0
@@ -1634,9 +1593,6 @@ exit /b 0
 :history
 echo [{"id":"4","text":"ping the owner","created_at":"2026-10-22T02:00:00Z","is_from_me":false}]
 exit /b 0
-:mail
-echo {"items":[{"id":"m1","snippet":"hello","date":"2026-10-22T01:00:00Z"}]}
-exit /b 0
 :graphql
 echo {"data":{"search":{"nodes":[]}}}
 exit /b 0
@@ -1644,11 +1600,6 @@ exit /b 0
         let (items, _) = fetch_imessage_with(&program, None).await.unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].snippet, "ping the owner");
-        let (mail, cursor) = fetch_mail_with(&program, None, "me@example.com")
-            .await
-            .unwrap();
-        assert_eq!(mail.len(), 1);
-        assert!(!cursor.is_empty());
         let (github, _) = fetch_github_with(&program, None).await.unwrap();
         assert!(github.is_empty());
         let pool = crate::storage::memory().await.unwrap();

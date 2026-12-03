@@ -7,6 +7,7 @@ pub mod crash_report;
 pub mod file_cp;
 
 pub mod host_ref;
+pub mod mail;
 use host_ref::HostRefusal;
 pub mod billing;
 pub mod direct_trust;

@@ -38,6 +38,8 @@ pub mod keeper_startup;
 // client arms it on demand; the `launchctl`-spawning paths inside are gated to
 // `#[cfg(target_os = "macos")]`.
 pub mod launchd;
+// The daemon-owned mail backend behind `DaemonRequest::Mail` / `SubscribeMail`.
+pub mod mail_service;
 pub(crate) mod logging;
 pub mod manifest;
 pub mod parent_notice;

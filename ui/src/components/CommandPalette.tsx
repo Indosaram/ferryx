@@ -5,6 +5,7 @@ import {
   GitBranch,
   GitCompare,
   Globe,
+  Mail,
   Monitor,
   Palette,
   Search,
@@ -41,6 +42,8 @@ export type CommandPaletteProps = {
   onSplitWithBrowser?: () => void;
   /** Splits the focused terminal pane and puts a remote desktop surface in the new pane. */
   onSplitWithRemoteDesktop?: () => void;
+  /** Opens (or focuses) the mail client tab. */
+  onOpenMail?: () => void;
   appearance?: Pick<ReturnType<typeof useAppearanceSettings>, "settings" | "updateSettings"> & { onOpen: () => void };
   initialMode?: "default" | "themes";
   onClose: () => void;
@@ -67,6 +70,7 @@ export function CommandPalette({
   onNewWindow,
   onSplitWithBrowser,
   onSplitWithRemoteDesktop,
+  onOpenMail,
   appearance,
   initialMode = "default",
   onClose,
@@ -99,6 +103,7 @@ export function CommandPalette({
     const commands: PaletteCommand[] = [];
     if (onShowChanges) commands.push({ id: "show-changes", title: "Show changes", run: onShowChanges, icon: GitCompare });
     if (onNewWindow) commands.push({ id: "window.new", title: "New Window", run: onNewWindow, icon: AppWindow });
+    if (onOpenMail) commands.push({ id: "mail.open", title: "Open Mail", run: onOpenMail, icon: Mail });
     if (onSplitWithBrowser) {
       commands.push({ id: "pane.splitWithBrowser", title: "Split right with browser", run: onSplitWithBrowser, icon: Globe });
     }
@@ -135,7 +140,7 @@ export function CommandPalette({
       }
     }
     return commands.filter((command) => command.title.toLowerCase().includes(normalizedQuery));
-  }, [appearance, normalizedQuery, onNewWindow, onShowChanges, onSplitWithBrowser, onSplitWithRemoteDesktop]);
+  }, [appearance, normalizedQuery, onNewWindow, onOpenMail, onShowChanges, onSplitWithBrowser, onSplitWithRemoteDesktop]);
 
   const filteredTabs = useMemo(
     () => tabs.filter((tab) => staticTabLabel(tab).toLowerCase().includes(normalizedQuery)),

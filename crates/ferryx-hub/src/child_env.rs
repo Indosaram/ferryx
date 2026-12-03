@@ -1,7 +1,7 @@
 //! PATH for every process the hub spawns.
 //!
 //! The daemon that hosts the hub is started by launchd or the GUI, so its own PATH is the
-//! minimal `/usr/bin:/bin:/usr/sbin:/sbin`. Inbox watchers (`imsg`, `zele`), cron scripts
+//! minimal `/usr/bin:/bin:/usr/sbin:/sbin`. Inbox watchers (`imsg`), cron scripts
 //! (`bun`, `node`), the judge and button actions live in Homebrew, bun, or cargo directories.
 //! omo-gateway got those from its launchd plist PATH plus `/opt/homebrew/bin:/usr/local/bin`
 //! (`OMON_EXTRA_PATH` overrides the extra part). The hub resolves the user's login-shell PATH

@@ -294,6 +294,7 @@ import { useWorkspaceRuntime } from "./state/workspaceRuntime";
 import { layoutSyncHostTransport, useLayoutSync, usePairedLayoutAdapter } from "./state/useLayoutSync";
 import { publishPersistedLayouts } from "./state/layoutSync";
 import { listPairedProjectWorktrees } from "./state/pairedProjectWorktrees";
+import { useMailUnreadCount } from "./mail/unreadStore";
 import { getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectNotificationWorkspaceLabel, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, LANE_LIFECYCLE_UNDO_MS, pendingLaneLifecycleState, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceState } from "./state/workspaceStore";
 import { activityStateOfGroup, groupOf, type AttentionBySessionId } from "./lib/attentionGroup";
 
@@ -1299,6 +1300,7 @@ function WorkspaceApp({
     createBrowserTab,
     openFilePreviewTab,
     openChangesTab,
+    openMailTab,
     adoptBrowserSession,
     adoptBackendSession,
     releaseTabsForMove,
@@ -3037,6 +3039,7 @@ function WorkspaceApp({
 
   // The Remote Desktop canvas shows one host at a time; the drawer and its tabs both select it.
   const [remoteDesktopHostId, setRemoteDesktopHostId] = useState<string | null>(null);
+  const mailUnreadCount = useMailUnreadCount();
   const remoteDesktopSessionCount = useSyncExternalStore(
     remoteDesktopStore.subscribe,
     () => liveRemoteDesktopSessionCount(remoteDesktopStore.getState()),
@@ -6453,6 +6456,8 @@ function WorkspaceApp({
         sidebarOpen={isSidebarOpen}
         onToggleSidebar={toggleSidebar}
         onOpenResources={() => setIsResourcesOpen(true)}
+        onOpenMail={openMailTab}
+        mailBadge={mailUnreadCount > 0 ? mailUnreadCount : null}
         onOpenSettings={handleOpenSettings}
         isMac={isMacPlatform}
       />
@@ -6753,6 +6758,7 @@ function WorkspaceApp({
           onNewWindow={isNativeRuntime ? handleNewWindow : undefined}
           onSplitWithBrowser={handlePaletteSplitWithBrowser}
           onSplitWithRemoteDesktop={handlePaletteSplitWithRemoteDesktop}
+          onOpenMail={openMailTab}
           appearance={{ ...paletteAppearance, onOpen: () => handleOpenSettings("appearance") }}
           onClose={handleCloseCommandPalette}
         />

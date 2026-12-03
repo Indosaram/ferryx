@@ -1,9 +1,9 @@
 //! Inbox source parsers. These are the pure readers from omo-gateway: Kakao
-//! (PirateTalk), iMessage, zele mail, and GitHub notification/PR diffs.
+//! (PirateTalk), iMessage, and GitHub notification/PR diffs. Mail items come from `inbox_mail`.
 //! A fetch that cannot be parsed fails the batch. Nothing here invents a timestamp.
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -385,169 +385,6 @@ fn identifier(value: &Value, field: &str) -> Result<String> {
     }
 }
 
-/// zele `mail list`. One unreadable date fails the whole batch so the cursor does not move.
-pub fn parse_mail_at(
-    value: &Value,
-    cursor: Option<&str>,
-    now: DateTime<Utc>,
-) -> Result<(Vec<SourceItem>, String)> {
-    let root_items = value
-        .get("items")
-        .ok_or_else(|| HubError::message("zele mail list response missing items"))?;
-    let rows = array(root_items, "zele mail list items")?;
-    let mut items = Vec::new();
-    let mut newest_ts: Option<i64> = cursor.and_then(|value| value.parse().ok());
-    let mut unreadable = Vec::new();
-    for row in rows {
-        let id = row
-            .get("thread_id")
-            .and_then(Value::as_str)
-            .or_else(|| row.get("id").and_then(Value::as_str))
-            .ok_or_else(|| HubError::message("mail thread missing thread_id"))?;
-        let snippet = optional_string(row, &["snippet", "summary", "preview"]).unwrap_or_default();
-        let received_at = match mail_date(row, now) {
-            Some(at) => at,
-            None => {
-                let raw = row
-                    .get("internal_date")
-                    .or_else(|| row.get("date"))
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "<missing>".into());
-                unreadable.push((id.to_owned(), raw));
-                continue;
-            }
-        };
-        newest_ts = Some(newest_ts.map_or(received_at.timestamp(), |cur| {
-            cur.max(received_at.timestamp())
-        }));
-        items.push(SourceItem {
-            source: "mail",
-            source_ref: id.to_owned(),
-            snippet,
-            received_at,
-            thread_ref: Some(id.to_owned()),
-            author: optional_string(row, &["from", "sender"]),
-            title: optional_string(row, &["subject", "title"]),
-            link: Some(format!("https://mail.google.com/mail/u/0/#all/{id}")),
-            room_type: None,
-            mail_categories: mail_categories(row),
-        });
-    }
-    if !unreadable.is_empty() {
-        let shown: Vec<String> = unreadable
-            .iter()
-            .take(3)
-            .map(|(thread, raw)| format!("thread {thread}: {raw}"))
-            .collect();
-        return Err(HubError::message(format!(
-            "zele mail list returned an unreadable date for {} thread(s) [{}]; nothing was committed and the cursor did not advance",
-            unreadable.len(),
-            shown.join(", ")
-        )));
-    }
-    let next = newest_ts
-        .map(|ts| ts.to_string())
-        .unwrap_or_else(|| cursor.unwrap_or("").to_owned());
-    Ok((items, next))
-}
-
-/// Gmail categories from zele's `labels`/`categories` (`CATEGORY_PROMOTIONS` → `promotions`).
-fn mail_categories(row: &Value) -> Vec<String> {
-    ["categories", "labels", "label_ids"]
-        .iter()
-        .filter_map(|key| row.get(*key).and_then(Value::as_array))
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(|label| {
-            let lower = label.trim().to_ascii_lowercase();
-            lower
-                .strip_prefix("category_")
-                .or_else(|| lower.strip_prefix("category:"))
-                .unwrap_or(&lower)
-                .to_owned()
-        })
-        .filter(|label| {
-            matches!(
-                label.as_str(),
-                "promotions" | "social" | "updates" | "forums"
-            )
-        })
-        .collect()
-}
-
-fn mail_date(row: &Value, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    if let Some(value) = row
-        .get("internal_date")
-        .or_else(|| row.get("date"))
-        .and_then(Value::as_str)
-    {
-        if let Ok(parsed) = DateTime::parse_from_rfc3339(value) {
-            return Some(parsed.with_timezone(&Utc));
-        }
-        if let Some(parsed) = display_date(value, now) {
-            return Some(parsed);
-        }
-        if let Ok(millis) = value.parse::<i64>() {
-            return millis_date(millis);
-        }
-    }
-    row.get("internal_date")
-        .or_else(|| row.get("date"))
-        .and_then(Value::as_i64)
-        .and_then(millis_date)
-}
-
-fn millis_date(millis: i64) -> Option<DateTime<Utc>> {
-    let millis = if millis > 10_000_000_000 {
-        millis
-    } else {
-        millis.saturating_mul(1000)
-    };
-    DateTime::from_timestamp_millis(millis)
-}
-
-fn display_date(value: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let value = value.trim();
-    if value.eq_ignore_ascii_case("just now") {
-        return Some(now - Duration::minutes(1));
-    }
-    if let Some(amount) = value.strip_suffix(" ago") {
-        let unit = amount.chars().last()?;
-        let n: i64 = amount[..amount.len() - unit.len_utf8()].parse().ok()?;
-        if n < 0 {
-            return None;
-        }
-        let count = n.checked_add(1)?;
-        let span = match unit {
-            'm' => Duration::try_minutes(count)?,
-            'h' => Duration::try_hours(count)?,
-            'd' => Duration::try_days(count)?,
-            _ => return None,
-        };
-        return now.checked_sub_signed(span);
-    }
-    // A display date ("Oct 30") is a calendar day of the mail client's user: the owner.
-    let locale = crate::locale::current();
-    let today = locale.local_date(now);
-    let parse_day = |text: &str| {
-        ["%b %-d, %Y", "%b %d, %Y", "%b %e, %Y"]
-            .iter()
-            .find_map(|format| NaiveDate::parse_from_str(text, format).ok())
-    };
-    let day = match parse_day(value) {
-        Some(day) => day,
-        None => {
-            let this_year = parse_day(&format!("{value}, {}", today.year()))?;
-            if this_year > today {
-                this_year.with_year(today.year() - 1)?
-            } else {
-                this_year
-            }
-        }
-    };
-    Some(locale.day_start(day))
-}
-
 pub const GITHUB_NOTIFY_REASONS: &[&str] = &[
     "review_requested",
     "mention",
@@ -799,27 +636,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_display_date_is_a_day_in_the_owners_zone() {
-        let now = DateTime::parse_from_rfc3339("2026-10-31T16:30:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        // Seoul is already on Nov 1: "Nov 1" is today and starts at 15:00 UTC.
-        assert_eq!(
-            display_date("Nov 1", now).unwrap().to_rfc3339(),
-            "2026-10-31T15:00:00+00:00"
-        );
-        let utc = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
-            (display_date("Oct 30", now), display_date("Nov 1", now))
-        });
-        assert_eq!(utc.0.unwrap().to_rfc3339(), "2026-10-30T00:00:00+00:00");
-        assert_eq!(
-            utc.1.unwrap().to_rfc3339(),
-            "2025-11-01T00:00:00+00:00",
-            "a UTC owner is still on Oct 31, so Nov 1 is last year"
-        );
-    }
-
-    #[test]
     fn kakao_uses_unix_seconds_and_rejects_a_repeated_id() {
         let page = json!([{
             "id": "m2",
@@ -855,22 +671,6 @@ mod tests {
         assert_eq!(items[0].snippet, "hi");
         assert_eq!(items[0].source, "imessage");
         assert!(cursor.starts_with("2026-10-21T03:00:00"));
-    }
-
-    #[test]
-    fn mail_fails_the_batch_when_a_date_cannot_be_read() {
-        let now = DateTime::parse_from_rfc3339("2026-10-21T03:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let good = json!({"items": [{"thread_id": "t1", "snippet": "hello", "date": "just now", "subject": "Hi", "from": "a@b.c"}]});
-        let (items, cursor) = parse_mail_at(&good, None, now).unwrap();
-        assert_eq!(items.len(), 1);
-        assert!(items[0].link.as_ref().unwrap().contains("t1"));
-        assert!(!cursor.is_empty());
-        let bad = json!({"items": [{"thread_id": "t2", "snippet": "x", "date": "not-a-date"}]});
-        let error = parse_mail_at(&bad, Some("1"), now).unwrap_err().to_string();
-        assert!(error.contains("unreadable date"));
-        assert!(error.contains("cursor did not advance"));
     }
 
     /// Activity on the owner's own issues and PRs (`author`) is not a notice for him.

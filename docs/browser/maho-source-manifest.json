@@ -891,6 +891,3743 @@
       "destination": null,
       "reuseMode": "not-imported",
       "note": "Not copied: Maho-specific example probes and macOS Full Disk Access path tests."
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/Cargo.lock",
+      "blob": "8031d11b842321ce5b99432b6eb13fa3f080cc99",
+      "destination": null,
+      "reuseMode": "not-imported"
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/build.rs",
+      "blob": "d8166a0874154c43ae55bbb7b664d34b26f63e8a",
+      "destination": null,
+      "reuseMode": "not-imported"
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/cbindgen.toml",
+      "blob": "cce9f21ff24579797d495d339fa28a730a026086",
+      "destination": null,
+      "reuseMode": "not-imported"
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/generated/maho_mail_ffi.h",
+      "blob": "77d39fcc8b650dea7b411c7774e54a8ba1ef0aa0",
+      "destination": null,
+      "reuseMode": "not-imported"
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/benches/stress.rs",
+      "blob": "c9090cae1348f743fb33f46682a1e9845c80c191",
+      "destination": null,
+      "reuseMode": "not-imported"
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/credential_store.rs",
+      "blob": "b26368887ac9f4b3f7bd789e70b5aaee6373e080",
+      "destination": null,
+      "reuseMode": "not-imported"
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/ffi.rs",
+      "blob": "25df79cca61a68f3be2c7af461add2f5cee81df4",
+      "destination": null,
+      "reuseMode": "not-imported"
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/Cargo.toml",
+      "blob": "6f1c754acf0728797c0f46c0c99525af95f2c0b1",
+      "destination": "crates/ferryx-mail-core/Cargo.toml",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/db/calendar_date_migration.rs",
+      "blob": "44d1b1737e2609957f9264a1c6009f91d48b354f",
+      "destination": "crates/ferryx-mail-core/src/db/calendar_date_migration.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/db/migrations.rs",
+      "blob": "32bc8c9afd6ef14c921e6d240a3ed96e96be7f4d",
+      "destination": "crates/ferryx-mail-core/src/db/migrations.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/db/mod.rs",
+      "blob": "3595ddb32cc7fa05724f4710f5044a7ae2ac5b1e",
+      "destination": "crates/ferryx-mail-core/src/db/mod.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/db/queue_identity_review_tests.rs",
+      "blob": "ef4df8ae474683ae281d4eacc44dba275fd62047",
+      "destination": "crates/ferryx-mail-core/src/db/queue_identity_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/db_path.rs",
+      "blob": "ad906e101776abdbbf04532ca5bf1a573d726f81",
+      "destination": "crates/ferryx-mail-core/src/db_path.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/error.rs",
+      "blob": "1eb37c3b82148b415fce2e31e5a9e97a494d79b3",
+      "destination": "crates/ferryx-mail-core/src/error.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/folder_normalize.rs",
+      "blob": "77b0beca33f3023ce6e0f43d24684a734d5028e1",
+      "destination": "crates/ferryx-mail-core/src/folder_normalize.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/imap_client.rs",
+      "blob": "85d2bb96ce9094c4d2e688c53333339c92aa2b5b",
+      "destination": "crates/ferryx-mail-core/src/imap_client.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/imap_review_fixtures/localhost-key.der",
+      "blob": "5af7dcbcfbd3b2a0c1d5d79ff66de9fdbe99cf6f",
+      "destination": "crates/ferryx-mail-core/src/imap_review_fixtures/localhost-key.der",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/imap_review_fixtures/localhost.der",
+      "blob": "74e3da4fb29549978426f2ecb8846502ab062b6f",
+      "destination": "crates/ferryx-mail-core/src/imap_review_fixtures/localhost.der",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/imap_review_fixtures/tls.rs",
+      "blob": "b5c4b7e03f8013c92ff60f870278fe2566a35d18",
+      "destination": "crates/ferryx-mail-core/src/imap_review_fixtures/tls.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/imap_review_tests.rs",
+      "blob": "fd1fd6c6157cdd9597cbd14bc9df79a4af313e17",
+      "destination": "crates/ferryx-mail-core/src/imap_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/lib.rs",
+      "blob": "549c76eed01509a3abf7908484fa7526a11c5aad",
+      "destination": "crates/ferryx-mail-core/src/lib.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/models/account.rs",
+      "blob": "9cc3ea381771d3308942b6d361129609133b7c52",
+      "destination": "crates/ferryx-mail-core/src/models/account.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/models/ai.rs",
+      "blob": "b6bfdb1613752e39e87a7562266956c1da6fa98c",
+      "destination": "crates/ferryx-mail-core/src/models/ai.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/models/attachment.rs",
+      "blob": "bd5f323f2625365167dea658e61c3b34ec5d01e0",
+      "destination": "crates/ferryx-mail-core/src/models/attachment.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/models/email.rs",
+      "blob": "51b471bfa80be535c970ed5fbddc55e67f77157f",
+      "destination": "crates/ferryx-mail-core/src/models/email.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/models/folder.rs",
+      "blob": "82b44396b369c22ffd69002e79d54253b3d369b5",
+      "destination": "crates/ferryx-mail-core/src/models/folder.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/models/mod.rs",
+      "blob": "92ca36124fb01aec0a7de3b9d2df9f27527869a0",
+      "destination": "crates/ferryx-mail-core/src/models/mod.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/models/saved_search.rs",
+      "blob": "eba13725daaac86846161f7c9ddd1792cc618dd2",
+      "destination": "crates/ferryx-mail-core/src/models/saved_search.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/models/search.rs",
+      "blob": "dba48e04bf72672f7f156352926d026f07eca082",
+      "destination": "crates/ferryx-mail-core/src/models/search.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/services/account.rs",
+      "blob": "988cefc1b2a027b4244408cc67836b9da0792c19",
+      "destination": "crates/ferryx-mail-core/src/services/account.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/services/email.rs",
+      "blob": "3c3ee76835f1b14b776da5a4e6b2d0729d7084b2",
+      "destination": "crates/ferryx-mail-core/src/services/email.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/services/folder.rs",
+      "blob": "03fe73e56328167253ddf904adca6262be35194a",
+      "destination": "crates/ferryx-mail-core/src/services/folder.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/services/mod.rs",
+      "blob": "cef000cc9cfcaa635befb5e4b48df7c10c3f8fca",
+      "destination": "crates/ferryx-mail-core/src/services/mod.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/services/offline_queue.rs",
+      "blob": "e94a7a88678a7a64d179c9bcce5a4bdce1830726",
+      "destination": "crates/ferryx-mail-core/src/services/offline_queue.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/services/saved_search.rs",
+      "blob": "24f593ab26dd21bd287a10af8555b2ad880c05c6",
+      "destination": "crates/ferryx-mail-core/src/services/saved_search.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/services/seams.rs",
+      "blob": "1fce1ac4cf1fe4e0758cd075a94a9184384a093c",
+      "destination": "crates/ferryx-mail-core/src/services/seams.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/services/search.rs",
+      "blob": "6ff10631ae191e804321693abdc0a512ce1aa6e3",
+      "destination": "crates/ferryx-mail-core/src/services/search.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/smtp_client.rs",
+      "blob": "2dfe07f9e3ab9cd99a3a047152b4527fdb9b2a00",
+      "destination": "crates/ferryx-mail-core/src/smtp_client.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/transfer/artifact.rs",
+      "blob": "ad316db34ee1fcf8d14d1ba467e86f522aa36e7f",
+      "destination": "crates/ferryx-mail-core/src/transfer/artifact.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/transfer/copy.rs",
+      "blob": "e56b9bc2af65f527a6893a9044366324db168265",
+      "destination": "crates/ferryx-mail-core/src/transfer/copy.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/transfer/mod.rs",
+      "blob": "46beea107fc66fc737323a3f6a14534db06caa5b",
+      "destination": "crates/ferryx-mail-core/src/transfer/mod.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/transfer/runtime_export.rs",
+      "blob": "0ce2bfef73cd82597e8cb800685172f8066b457e",
+      "destination": "crates/ferryx-mail-core/src/transfer/runtime_export.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/src/transfer/tests.rs",
+      "blob": "a952f4be4c3ebbcc1e0851deb6d77a9a8d23ac80",
+      "destination": "crates/ferryx-mail-core/src/transfer/tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/vendor/maho-core/tests/db_reopen_test.rs",
+      "blob": "9266671da848e1cf22dedd0179b7304ef9e000a9",
+      "destination": "crates/ferryx-mail-core/tests/db_reopen_test.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/Cargo.toml",
+      "blob": "5bd0d612eb8a1f5b6f87c6a2c5f0053e6ba2ac46",
+      "destination": "crates/ferryx-mail/Cargo.toml",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/account.rs",
+      "blob": "8c0cceba2b2ffecc499aea8877aca80ef3349e72",
+      "destination": "crates/ferryx-mail/src/account.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/account_auth_retry_review_tests.rs",
+      "blob": "048b61931439b85ab03de753d6e3120a11663f66",
+      "destination": "crates/ferryx-mail/src/account_auth_retry_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/account_review_tests.rs",
+      "blob": "22587ed09c21f967a0e2940c25770b7d77149f7f",
+      "destination": "crates/ferryx-mail/src/account_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/backfill.rs",
+      "blob": "2ab98ccb19e8ba9ddff88fc42a03a74555d9e68b",
+      "destination": "crates/ferryx-mail/src/backfill.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/backfill_commit_tests.rs",
+      "blob": "6f4349a684af89b53e5c6a22f0eeb6f4177fba95",
+      "destination": "crates/ferryx-mail/src/backfill_commit_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/backfill_lifecycle_tests.rs",
+      "blob": "b929210b72bce256d9b0517c97c656612fbc500e",
+      "destination": "crates/ferryx-mail/src/backfill_lifecycle_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/backfill_review_tests.rs",
+      "blob": "f23ddcd20bec0ccb00b324e155ab1ff3b0404439",
+      "destination": "crates/ferryx-mail/src/backfill_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/credentials.rs",
+      "blob": "765339b062916b9925df43a47f2b10e40d0f3254",
+      "destination": "crates/ferryx-mail/src/credentials.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/error.rs",
+      "blob": "81e9e216cd4596ff41e7315149553094a02ed465",
+      "destination": "crates/ferryx-mail/src/error.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi.rs",
+      "blob": "d64ba2ca615f035927e74f325cdee13acc7057e5",
+      "destination": "crates/ferryx-mail/src/ffi.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/account_wire_tests.rs",
+      "blob": "347da0052c73cec522c642fa9b2de081a9c17cb7",
+      "destination": "crates/ferryx-mail/src/ffi/account_wire_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/agent_send_delay.rs",
+      "blob": "b10e576e16d096c530539c727daef56a1c972a60",
+      "destination": "crates/ferryx-mail/src/ffi/agent_send_delay.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/agent_send_delay_tests.rs",
+      "blob": "4056aa832c19e3ec54ea8e336180ae9353ccfdd3",
+      "destination": "crates/ferryx-mail/src/ffi/agent_send_delay_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/ai_api.rs",
+      "blob": "6a93e8ed0eeded5d43674f6ed4a7f95e58fa8ed1",
+      "destination": "crates/ferryx-mail/src/ffi/ai_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/calendar_api.rs",
+      "blob": "4493d746fa5a83b06a49f4abbc03fcff036f6188",
+      "destination": "crates/ferryx-mail/src/ffi/calendar_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/calendar_date_wire_tests.rs",
+      "blob": "d7c038248327b5fd501d4b7bf818f845bf8de62f",
+      "destination": "crates/ferryx-mail/src/ffi/calendar_date_wire_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/calendar_replay.rs",
+      "blob": "fb8feb493ed6b734c651f002529354eecdf9ab4a",
+      "destination": "crates/ferryx-mail/src/ffi/calendar_replay.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/calendar_replay_tests.rs",
+      "blob": "d810b20e5f5fa4296e509b679804e081fd568d7c",
+      "destination": "crates/ferryx-mail/src/ffi/calendar_replay_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/calendar_reply_boundary_tests.rs",
+      "blob": "5c76b3d88e213a864a975af7526c88b1e359a27c",
+      "destination": "crates/ferryx-mail/src/ffi/calendar_reply_boundary_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/calendar_review_tests.rs",
+      "blob": "870b21a7116f7ebb73060fdf6f3401661480f407",
+      "destination": "crates/ferryx-mail/src/ffi/calendar_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/calendar_upgrade_tests.rs",
+      "blob": "4c43247f41c4e8f0e1b5450e3ed794cfceef9eae",
+      "destination": "crates/ferryx-mail/src/ffi/calendar_upgrade_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/compose_api.rs",
+      "blob": "6c7fe39ee92d91bf98b2fd5943cfab63d6da92d1",
+      "destination": "crates/ferryx-mail/src/ffi/compose_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/compose_review_tests.rs",
+      "blob": "9a10e93174d2d658a4941cb19d34b80903bf976b",
+      "destination": "crates/ferryx-mail/src/ffi/compose_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/compose_smtp_review_tests.rs",
+      "blob": "5d6c50f0ef200a014c8ba53d5475f4eed0fe0651",
+      "destination": "crates/ferryx-mail/src/ffi/compose_smtp_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/crypto_api.rs",
+      "blob": "be466e0b8e75eb1eb5bc0b787ff350ed4fd1c4c6",
+      "destination": "crates/ferryx-mail/src/ffi/crypto_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/crypto_api/smime/mod.rs",
+      "blob": "a4cb7f22198694c5c30602b642b2e36c1bf01f89",
+      "destination": "crates/ferryx-mail/src/ffi/crypto_api/smime/mod.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/crypto_api/smime/openssl.rs",
+      "blob": "a3d6270c679ff7eaf263f76bc4447119e2f47d72",
+      "destination": "crates/ferryx-mail/src/ffi/crypto_api/smime/openssl.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/crypto_api/smime/recipient.rs",
+      "blob": "14f497c07cf828aa1e93e75be96abeb2c0e9696c",
+      "destination": "crates/ferryx-mail/src/ffi/crypto_api/smime/recipient.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/crypto_api/smime/recipient_review_tests.rs",
+      "blob": "9a55e0491ddae1229d9023fb19340aa43877d70d",
+      "destination": "crates/ferryx-mail/src/ffi/crypto_api/smime/recipient_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/crypto_api/smime/windows.rs",
+      "blob": "ccacf18f4eb21e494760405092c11ea484ac609b",
+      "destination": "crates/ferryx-mail/src/ffi/crypto_api/smime/windows.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/data_api.rs",
+      "blob": "82b1722c1ae1a1c7ade400a61df1b736c9278189",
+      "destination": "crates/ferryx-mail/src/ffi/data_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/delete_semantics_tests.rs",
+      "blob": "5bf3a8f35e4b4d696928b1fb98f846b5ce68da2d",
+      "destination": "crates/ferryx-mail/src/ffi/delete_semantics_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/io_api.rs",
+      "blob": "91e678dfc46f3428cee215a912189489b094a142",
+      "destination": "crates/ferryx-mail/src/ffi/io_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/lifecycle_tests.rs",
+      "blob": "92e5211795b5af4c743486ce63f39d9136c77bd7",
+      "destination": "crates/ferryx-mail/src/ffi/lifecycle_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/mail_replay.rs",
+      "blob": "95f7407403e181388eec16dffaf395c0e65dc496",
+      "destination": "crates/ferryx-mail/src/ffi/mail_replay.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/memory_thread_batch_tests.rs",
+      "blob": "e6b1ba3b8c4220405402a330194198556d543de9",
+      "destination": "crates/ferryx-mail/src/ffi/memory_thread_batch_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/messages_otp_api.rs",
+      "blob": "a6f003d26ca383c1552136c7cb8b74a777ebbbfe",
+      "destination": "crates/ferryx-mail/src/ffi/messages_otp_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/messages_otp_api_tests.rs",
+      "blob": "466bff503a2c60b32f4b58a2da9d0fb034ea46d2",
+      "destination": "crates/ferryx-mail/src/ffi/messages_otp_api_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/mutation_review_tests.rs",
+      "blob": "60e8bb8d1f7ea9b3fdb608590a0c2f82647539fc",
+      "destination": "crates/ferryx-mail/src/ffi/mutation_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/onboarding_api.rs",
+      "blob": "406fa5fc35d8d823b12c6a2977d158983ef7c184",
+      "destination": "crates/ferryx-mail/src/ffi/onboarding_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/onboarding_api_tests.rs",
+      "blob": "7c0c1db73236943351b5c2bd2c049c8ca8ae0af1",
+      "destination": "crates/ferryx-mail/src/ffi/onboarding_api_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/organize_api.rs",
+      "blob": "52d2b966f2f501d43829676da2896764d6e98cc8",
+      "destination": "crates/ferryx-mail/src/ffi/organize_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/otp_api.rs",
+      "blob": "e87e7cfa64ab87d6a1210429d232330350b12a0a",
+      "destination": "crates/ferryx-mail/src/ffi/otp_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/otp_api_tests.rs",
+      "blob": "27c0753b25d5d81ac23720c2b38db15efb6192d1",
+      "destination": "crates/ferryx-mail/src/ffi/otp_api_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/read_api.rs",
+      "blob": "8afd15ccb21e6f2c5fa2ef8771eb117868bda0a1",
+      "destination": "crates/ferryx-mail/src/ffi/read_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/read_api_tests.rs",
+      "blob": "a1b5fd37fcba10934758c33aa38ca51ec8688d4b",
+      "destination": "crates/ferryx-mail/src/ffi/read_api_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/scheduler_delivery.rs",
+      "blob": "597dda04da56d0f4ca736f822a4c9669bb308a1a",
+      "destination": "crates/ferryx-mail/src/ffi/scheduler_delivery.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/scheduler_delivery_tests.rs",
+      "blob": "a77525d635f2290d423d5e7673e4af437758fc0c",
+      "destination": "crates/ferryx-mail/src/ffi/scheduler_delivery_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/ffi/write_api.rs",
+      "blob": "b0f59555efc5b369c6215043700c40c54d85e3fc",
+      "destination": "crates/ferryx-mail/src/ffi/write_api.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/lib.rs",
+      "blob": "0b61cb7442aa11427dbccb5d4e0e3ad4dfaadcbd",
+      "destination": "crates/ferryx-mail/src/lib.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/oauth/account_review_tests.rs",
+      "blob": "dd7ea46e17875a12f7eefedd84cc7be808fae11d",
+      "destination": "crates/ferryx-mail/src/oauth/account_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/oauth/loopback.rs",
+      "blob": "30d363a896495d0e5dcfdc70c7ba13f5b972ca33",
+      "destination": "crates/ferryx-mail/src/oauth/loopback.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/oauth/loopback_tests.rs",
+      "blob": "271eded4b8d6b4dac0b52cb2aba7de8a4a0f6afe",
+      "destination": "crates/ferryx-mail/src/oauth/loopback_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/oauth/mod.rs",
+      "blob": "316cc27234daf72eb08cb187a2346c944fc5804c",
+      "destination": "crates/ferryx-mail/src/oauth/mod.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/oauth/oauth_tests.rs",
+      "blob": "3c4ef0cffe50e8c14f46325d0a68843efe9df064",
+      "destination": "crates/ferryx-mail/src/oauth/oauth_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/oauth/transport.rs",
+      "blob": "f3d498d1cbe18f93365c4c8e3fdbb03a7bd0b005",
+      "destination": "crates/ferryx-mail/src/oauth/transport.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/otp/domain.rs",
+      "blob": "26a51e62acfc0aa4ae7599898a62164be04aa86a",
+      "destination": "crates/ferryx-mail/src/otp/domain.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/otp/extract.rs",
+      "blob": "eb12927a2f4639e7a6290062948c09b303cc79d9",
+      "destination": "crates/ferryx-mail/src/otp/extract.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/otp/mod.rs",
+      "blob": "d172374471669ff19688053964f26aeb0d688a74",
+      "destination": "crates/ferryx-mail/src/otp/mod.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/otp/tests.rs",
+      "blob": "32c121e4fb1321ed04999cc1a060c79eb07ccb89",
+      "destination": "crates/ferryx-mail/src/otp/tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/read.rs",
+      "blob": "b3f8f8e605cffb93c05d88f3a68dfb8afb05a3a0",
+      "destination": "crates/ferryx-mail/src/read.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/read_body_review_tests.rs",
+      "blob": "c5829b5a5ec624e655686e5321cef961b70763b4",
+      "destination": "crates/ferryx-mail/src/read_body_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/read_query_tests.rs",
+      "blob": "7d060ef059cdd49530e2081d24bf8fe45cd10bf7",
+      "destination": "crates/ferryx-mail/src/read_query_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/runtime.rs",
+      "blob": "12a94bb9847f535052b64bef19524ade10ced76b",
+      "destination": "crates/ferryx-mail/src/runtime.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/state.rs",
+      "blob": "0ed69d262aea48e43304f093073cf93721e520ed",
+      "destination": "crates/ferryx-mail/src/state.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/sync.rs",
+      "blob": "bf4e23523be6cd1ad36834d6da13949f36350bd4",
+      "destination": "crates/ferryx-mail/src/sync.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/sync_backfill_wake_tests.rs",
+      "blob": "98487f756666edfd6443466fe2e1441efebaee02",
+      "destination": "crates/ferryx-mail/src/sync_backfill_wake_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/sync_reconciliation.rs",
+      "blob": "b6c935f29d57e50247ca7c4b84a99840c62c01a4",
+      "destination": "crates/ferryx-mail/src/sync_reconciliation.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/sync_reconciliation_tests.rs",
+      "blob": "671683e4fa187c104ba282203ed9d96fb7f5846d",
+      "destination": "crates/ferryx-mail/src/sync_reconciliation_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/sync_review_tests.rs",
+      "blob": "4dd0281510e9192a05c0b2f001185927f689f39a",
+      "destination": "crates/ferryx-mail/src/sync_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/sync_rule_tests.rs",
+      "blob": "11ac36ea368450f1f7e2e9f8405a6d2389d06da9",
+      "destination": "crates/ferryx-mail/src/sync_rule_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/sync_wire_review_tests.rs",
+      "blob": "87fc42515d29e4efeac72ab389f91c15bd3cecca",
+      "destination": "crates/ferryx-mail/src/sync_wire_review_tests.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho/mail-core/src/transfer.rs",
+      "blob": "4b5b04a0a0a98742f7bb2c9d8437733f654ab2c5",
+      "destination": "crates/ferryx-mail/src/transfer.rs",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/__tests__/agentSurfaceRemoval.test.ts",
+      "blob": "dbeb3409758cbc81aff54f4789be7281a4f9bc51",
+      "destination": "ui/src/mail/app/__tests__/agentSurfaceRemoval.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/__tests__/apiCryptoWire.test.ts",
+      "blob": "7e6b87e36b27efd1fe6975793f441a36b0ece128",
+      "destination": "ui/src/mail/app/__tests__/apiCryptoWire.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/__tests__/apiMailContracts.test.ts",
+      "blob": "86dfbf5f2e534af7a46273edf09d1b92930b3d02",
+      "destination": "ui/src/mail/app/__tests__/apiMailContracts.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/__tests__/apiSendReceipt.test.ts",
+      "blob": "a46053c355cba0ad9929a6826d607b1871efb58d",
+      "destination": "ui/src/mail/app/__tests__/apiSendReceipt.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/__tests__/appPinsAndNewMailSound.test.tsx",
+      "blob": "4098491db62edd8223fa49e4d4542f6cc427db44",
+      "destination": "ui/src/mail/app/__tests__/appPinsAndNewMailSound.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/__tests__/appSearchHandler.test.tsx",
+      "blob": "d4f34a5f893bc79f84d14c992962ba3fde9466c8",
+      "destination": "ui/src/mail/app/__tests__/appSearchHandler.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/__tests__/events_and_api_types.test.ts",
+      "blob": "b19a51ab2110a0e46146e99779c8df6b6dd14eb1",
+      "destination": "ui/src/mail/app/__tests__/events_and_api_types.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/__tests__/gmailOnboarding.test.tsx",
+      "blob": "bee327975f2bf5c5bff20281a818befb2eb0d340",
+      "destination": "ui/src/mail/app/__tests__/gmailOnboarding.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/__tests__/mailOnboardingLifecycle.test.ts",
+      "blob": "070919a3f505c742f33b2822cf035a6916dba570",
+      "destination": "ui/src/mail/app/__tests__/mailOnboardingLifecycle.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/__tests__/mailSettingsRouting.test.ts",
+      "blob": "70d145beb1e209b34309adab9afa82ec469d5225",
+      "destination": "ui/src/mail/app/__tests__/mailSettingsRouting.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/__tests__/oauthMojoArityContract.test.ts",
+      "blob": "800a705742a35db1d21b42be0d712dccd4e9e882",
+      "destination": "ui/src/mail/app/__tests__/oauthMojoArityContract.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/__tests__/readerShell.test.tsx",
+      "blob": "de42a6876028e7f37f89c3110e53b66770d961e9",
+      "destination": "ui/src/mail/app/__tests__/readerShell.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/__tests__/setup.ts",
+      "blob": "acbba9b31c437b0b0ddff96cd371359b1c8c4be8",
+      "destination": "ui/src/mail/app/__tests__/setup.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/api/__tests__/idleMonitor.test.ts",
+      "blob": "decf0868a0123afc8fe96c20c02f5e826acf22bc",
+      "destination": "ui/src/mail/app/api/__tests__/idleMonitor.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/api/__tests__/oauth.test.ts",
+      "blob": "29d06fd317032b425d8abf28aa977048b5012c60",
+      "destination": "ui/src/mail/app/api/__tests__/oauth.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/api/index.ts",
+      "blob": "16e95f0465e397d2cebdaf2cf8408731c02fe013",
+      "destination": "ui/src/mail/app/api/index.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/app.lifecycle.test.tsx",
+      "blob": "470d8b969009ab933a214573a51408a7e200fc89",
+      "destination": "ui/src/mail/app/app.lifecycle.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/app.tsx",
+      "blob": "57d01b25682386454a1cfa6ed57ecb946196c18f",
+      "destination": "ui/src/mail/app/app.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/browser_translator.ts",
+      "blob": "b5fc8fbe89237f89dc3f713e2c3b9ae599cdb7db",
+      "destination": "ui/src/mail/app/browser_translator.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/account/AddAccountModal.tsx",
+      "blob": "dd6f5418434a648d6ffa0107227082305e3a7c49",
+      "destination": "ui/src/mail/app/components/account/AddAccountModal.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/account/EditAccountModal.tsx",
+      "blob": "5224613c5a19468fd5849658cdadcbfd229916bf",
+      "destination": "ui/src/mail/app/components/account/EditAccountModal.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/account/OnboardingScreen.tsx",
+      "blob": "c2619bb5556a45d49baa675e4d0886326ea83535",
+      "destination": "ui/src/mail/app/components/account/OnboardingScreen.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/account/__tests__/AddAccountModal.test.tsx",
+      "blob": "2c1d62d73cb8a6b8fd1c44ea147e18fde0583112",
+      "destination": "ui/src/mail/app/components/account/__tests__/AddAccountModal.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/account/__tests__/EditAccountModal.test.tsx",
+      "blob": "938bb5c85c14ba1087839ff20b39f1a5dc23a440",
+      "destination": "ui/src/mail/app/components/account/__tests__/EditAccountModal.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/account/__tests__/OnboardingScreen.test.tsx",
+      "blob": "c512a9f80c68ed28fd0cadea528a19104b2cf15d",
+      "destination": "ui/src/mail/app/components/account/__tests__/OnboardingScreen.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/account/setup/AccountSetupFlow.tsx",
+      "blob": "bc70a290f441f9fb7aee47895f9a71a9a0809de6",
+      "destination": "ui/src/mail/app/components/account/setup/AccountSetupFlow.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/account/setup/CredentialsStep.tsx",
+      "blob": "4e4115e88e530dc090c4fefe6552d27377ce4849",
+      "destination": "ui/src/mail/app/components/account/setup/CredentialsStep.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/account/setup/OAuthStep.tsx",
+      "blob": "60d19d84f1b4b5a5408ffab22bb0767b6f3f1fd9",
+      "destination": "ui/src/mail/app/components/account/setup/OAuthStep.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/account/setup/ProviderIcons.tsx",
+      "blob": "c35a6aaf75ed19160644d5542e086111bc3345c5",
+      "destination": "ui/src/mail/app/components/account/setup/ProviderIcons.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/account/setup/ProviderStep.tsx",
+      "blob": "c35d027fb97dea5ee032d43c808d78114f902472",
+      "destination": "ui/src/mail/app/components/account/setup/ProviderStep.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/account/setup/SuccessStep.tsx",
+      "blob": "38ae4bd928e66a7f5504fa6641465e686d463c29",
+      "destination": "ui/src/mail/app/components/account/setup/SuccessStep.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/account/setup/TranslationSetupStep.tsx",
+      "blob": "5cd3b61af158c78ef716dbe38f8f4f2e16aa8cb8",
+      "destination": "ui/src/mail/app/components/account/setup/TranslationSetupStep.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/account/setup/__tests__/AccountSetupFlow.test.tsx",
+      "blob": "55debfacc1802114341b3b816e69ddc8ceb2266a",
+      "destination": "ui/src/mail/app/components/account/setup/__tests__/AccountSetupFlow.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/account/setup/__tests__/CredentialsStep.test.tsx",
+      "blob": "16f8dac2ec3073e5912c89d0a3b2e5578b439805",
+      "destination": "ui/src/mail/app/components/account/setup/__tests__/CredentialsStep.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/account/setup/__tests__/OAuthStep.test.tsx",
+      "blob": "5b6dff7c72f536b7d28df9946de6dd223c9b8a07",
+      "destination": "ui/src/mail/app/components/account/setup/__tests__/OAuthStep.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/account/setup/__tests__/ProviderStep.test.tsx",
+      "blob": "5bc43312c6619b186117db5a5d92629b8f0fa50b",
+      "destination": "ui/src/mail/app/components/account/setup/__tests__/ProviderStep.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/account/setup/__tests__/SuccessStep.test.tsx",
+      "blob": "e19e65aafd65a7fc8d51a3eebb5d1e18bb14d823",
+      "destination": "ui/src/mail/app/components/account/setup/__tests__/SuccessStep.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/CalendarEventCard.tsx",
+      "blob": "fdc6d1bf1cfdec0a02fbeea9fd8eedd1c54dc96e",
+      "destination": "ui/src/mail/app/components/calendar/CalendarEventCard.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/CalendarEventDetail.tsx",
+      "blob": "ff7d6408513f00c0e42cebb45fdd152324bacf93",
+      "destination": "ui/src/mail/app/components/calendar/CalendarEventDetail.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/CalendarEventList.tsx",
+      "blob": "da5bbf2d3f7b86286e79843d561ad73cbb9632e5",
+      "destination": "ui/src/mail/app/components/calendar/CalendarEventList.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/CalendarGrid.tsx",
+      "blob": "4e4a8c5b0099a8f64b7d8a0ac6cb28f0e82861e5",
+      "destination": "ui/src/mail/app/components/calendar/CalendarGrid.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/CalendarInviteCard.tsx",
+      "blob": "1578f01e7a9504c46754eaee67090099a69cc0a1",
+      "destination": "ui/src/mail/app/components/calendar/CalendarInviteCard.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/CreateEventDialog.tsx",
+      "blob": "3867758320090cc2e64c463c1ec0ebf7b4cff36b",
+      "destination": "ui/src/mail/app/components/calendar/CreateEventDialog.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/MiniCalendar.tsx",
+      "blob": "c34fa817efbb6e632ea7e595c296b65b07b274aa",
+      "destination": "ui/src/mail/app/components/calendar/MiniCalendar.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/MobileDayView.tsx",
+      "blob": "52f96a94c642487de4b5d29fec447f70767f8103",
+      "destination": "ui/src/mail/app/components/calendar/MobileDayView.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/RecurringScopeDialog.tsx",
+      "blob": "b87258be86bbc00516a2e3553d21d23643bc0c3a",
+      "destination": "ui/src/mail/app/components/calendar/RecurringScopeDialog.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/SchedulingAssistant.tsx",
+      "blob": "23c8293c38270bfd8944b503780fd755b58c245b",
+      "destination": "ui/src/mail/app/components/calendar/SchedulingAssistant.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/TimezoneConverter.tsx",
+      "blob": "f34cc0957c129d22bed7aadf2eb9c155886b2096",
+      "destination": "ui/src/mail/app/components/calendar/TimezoneConverter.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/TodayPanel.tsx",
+      "blob": "b65c2b30666c8dd9bbb4052c85f5e85f931ce78c",
+      "destination": "ui/src/mail/app/components/calendar/TodayPanel.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/YearView.tsx",
+      "blob": "fca41c11aac7aa0ec141c3867abdd975f64bfbf0",
+      "destination": "ui/src/mail/app/components/calendar/YearView.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/__tests__/CalendarEventCard.test.tsx",
+      "blob": "0bf4132a9243b2c76b0313a65e8aed0c943b7efe",
+      "destination": "ui/src/mail/app/components/calendar/__tests__/CalendarEventCard.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/__tests__/CalendarEventDetail.test.tsx",
+      "blob": "f54780b78fd6829cf67262a1949db98931c8f096",
+      "destination": "ui/src/mail/app/components/calendar/__tests__/CalendarEventDetail.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/__tests__/CalendarEventList.test.tsx",
+      "blob": "b0b15f0d7ed166ce089e9acc3afc1f5c42394a1d",
+      "destination": "ui/src/mail/app/components/calendar/__tests__/CalendarEventList.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/__tests__/CalendarGrid.hideWeekends.test.tsx",
+      "blob": "291c5b9ee729c40a877d1cb56b0f7c0f0bbe99bd",
+      "destination": "ui/src/mail/app/components/calendar/__tests__/CalendarGrid.hideWeekends.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/__tests__/CalendarGrid.review.test.tsx",
+      "blob": "129a519537657881f32eb4f6ba66b53f3d90cb59",
+      "destination": "ui/src/mail/app/components/calendar/__tests__/CalendarGrid.review.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/__tests__/CalendarGrid.snap.test.tsx",
+      "blob": "4607a9723f3dc095e5407fc7b846abd959e95069",
+      "destination": "ui/src/mail/app/components/calendar/__tests__/CalendarGrid.snap.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/__tests__/CreateEventDialog.picker.test.tsx",
+      "blob": "9df5bab9f28009ac8d16a45ab45691485bdf089b",
+      "destination": "ui/src/mail/app/components/calendar/__tests__/CreateEventDialog.picker.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/__tests__/CreateEventDialog.test.tsx",
+      "blob": "bb8968103ff84e5391a0740d1940dcbb9ba26c0b",
+      "destination": "ui/src/mail/app/components/calendar/__tests__/CreateEventDialog.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/__tests__/CreateEventDialog.timezone.test.tsx",
+      "blob": "9e9a8474c162b30eb5747db299f2821dd86a28f1",
+      "destination": "ui/src/mail/app/components/calendar/__tests__/CreateEventDialog.timezone.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/__tests__/MiniCalendar.test.tsx",
+      "blob": "1d84db92ecdba6cd7497ff25b215b5db39c1b1ce",
+      "destination": "ui/src/mail/app/components/calendar/__tests__/MiniCalendar.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/__tests__/RecurringScopeDialog.test.tsx",
+      "blob": "605887a695dfd1f24a4da6c6798e7143f11dccc2",
+      "destination": "ui/src/mail/app/components/calendar/__tests__/RecurringScopeDialog.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/__tests__/YearView.test.tsx",
+      "blob": "de5acd184c3f4084f730edfe2d2a4a2c62ea7e6b",
+      "destination": "ui/src/mail/app/components/calendar/__tests__/YearView.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/__tests__/altDragDrop.test.ts",
+      "blob": "904dff91d93003c8f397099dec614c87949326ff",
+      "destination": "ui/src/mail/app/components/calendar/__tests__/altDragDrop.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/__tests__/calendar-day-boundary.test.ts",
+      "blob": "0abbbc80824000c2493fe8c2540d1c0a12e212b1",
+      "destination": "ui/src/mail/app/components/calendar/__tests__/calendar-day-boundary.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/__tests__/dragAndDropImport.test.ts",
+      "blob": "f7f51223f27aa88a16920e9358d7eaa4bba2ffa6",
+      "destination": "ui/src/mail/app/components/calendar/__tests__/dragAndDropImport.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/__tests__/duplicateEvent.test.ts",
+      "blob": "e167534a9ebac096505d20f208e33870e26b6905",
+      "destination": "ui/src/mail/app/components/calendar/__tests__/duplicateEvent.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/__tests__/eventReadOnly.test.ts",
+      "blob": "5479bc53f4f58e2ba307dd24db4fc6b09c112ac3",
+      "destination": "ui/src/mail/app/components/calendar/__tests__/eventReadOnly.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/__tests__/eventsMove.test.ts",
+      "blob": "90f8529c93f0865a268639e16cbde79ef4fbccf2",
+      "destination": "ui/src/mail/app/components/calendar/__tests__/eventsMove.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/__tests__/multiAccountChip.test.tsx",
+      "blob": "dbc7bc7d6b2efae29749fb2d441741e7c2d2a957",
+      "destination": "ui/src/mail/app/components/calendar/__tests__/multiAccountChip.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/__tests__/quickAdd.test.ts",
+      "blob": "2424e1b2ff1e5e1b2ec5eb9a2bbefc994696f18e",
+      "destination": "ui/src/mail/app/components/calendar/__tests__/quickAdd.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/calendar-grid.css",
+      "blob": "9472071e13bba7b8b72a38b015fa90350ddb1f6a",
+      "destination": "ui/src/mail/app/components/calendar/calendar-grid.css",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/calendar/dragAndDropImport.ts",
+      "blob": "fc5cf564786d23bf7a351583661a936cc3753bc5",
+      "destination": "ui/src/mail/app/components/calendar/dragAndDropImport.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/AdvancedSearchPanel.tsx",
+      "blob": "b830e17862f52f491c71a3495758f1cda17d36bd",
+      "destination": "ui/src/mail/app/components/common/AdvancedSearchPanel.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/AuthExpiredBanner.tsx",
+      "blob": "37c3180fa55427ca48dc81a8e7f017ead9aa66bc",
+      "destination": "ui/src/mail/app/components/common/AuthExpiredBanner.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/ContextMenu.tsx",
+      "blob": "fad108a853c0aecd96b306093aebf54b33898911",
+      "destination": "ui/src/mail/app/components/common/ContextMenu.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/DelegateEmailDialog.tsx",
+      "blob": "73f4fad2b396eecb8a0999f520cb33510c522ecb",
+      "destination": "ui/src/mail/app/components/common/DelegateEmailDialog.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/DragDrop.tsx",
+      "blob": "e3ae2808e946f88d4ac3fb32661aa563a845f883",
+      "destination": "ui/src/mail/app/components/common/DragDrop.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/EmptyState.tsx",
+      "blob": "9a9d0642bb8b3070b4c2beb4f5fead5f548b7091",
+      "destination": "ui/src/mail/app/components/common/EmptyState.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/LiveRegion.tsx",
+      "blob": "a0f75a702c826eb86b55acea7390fa7c5f0201b0",
+      "destination": "ui/src/mail/app/components/common/LiveRegion.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/OnboardingTour.tsx",
+      "blob": "b5a501a327b7ed7b760eaf9cd9951895b70f574c",
+      "destination": "ui/src/mail/app/components/common/OnboardingTour.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/SchedulePicker.tsx",
+      "blob": "08d66a36d785182fd443db841e603579c39bc3ac",
+      "destination": "ui/src/mail/app/components/common/SchedulePicker.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/SearchAutocomplete.tsx",
+      "blob": "ae295e79dcbc9835ebc034c4712fa0acc25e5b2a",
+      "destination": "ui/src/mail/app/components/common/SearchAutocomplete.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/SnoozePicker.tsx",
+      "blob": "373be24b792be764469c0c1522429888a55f4169",
+      "destination": "ui/src/mail/app/components/common/SnoozePicker.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/SwipeableRow.tsx",
+      "blob": "c5619cfb537bf2d9e6e33d264d4ccb63091d08a4",
+      "destination": "ui/src/mail/app/components/common/SwipeableRow.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/UndoSendToast.tsx",
+      "blob": "a185934d6dbb9bde6f514c61043a830165dc6507",
+      "destination": "ui/src/mail/app/components/common/UndoSendToast.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/__tests__/ContextMenu.test.tsx",
+      "blob": "cd5a0971e89045326a1f9ab5d274809f174c441a",
+      "destination": "ui/src/mail/app/components/common/__tests__/ContextMenu.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/__tests__/DelegateEmailDialog.test.tsx",
+      "blob": "2fbae75a01d09657f4f986b710a6e0955900eba7",
+      "destination": "ui/src/mail/app/components/common/__tests__/DelegateEmailDialog.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/__tests__/DragDrop.test.tsx",
+      "blob": "69fb127780f25b1e8f7891fb5ae35c923b5ad5b6",
+      "destination": "ui/src/mail/app/components/common/__tests__/DragDrop.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/__tests__/EmptyState.test.tsx",
+      "blob": "9d3a900dad5b374c63728d3442adda37bdee35c5",
+      "destination": "ui/src/mail/app/components/common/__tests__/EmptyState.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/__tests__/OnboardingTour.first-run.test.tsx",
+      "blob": "c708425a90df8ed9726aa5baa6978f64a9e9903e",
+      "destination": "ui/src/mail/app/components/common/__tests__/OnboardingTour.first-run.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/__tests__/OnboardingTour.test.tsx",
+      "blob": "8f6a67d01bd4f1bca23b2fe86aa7af3066a5bbab",
+      "destination": "ui/src/mail/app/components/common/__tests__/OnboardingTour.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/__tests__/SchedulePicker.test.tsx",
+      "blob": "5c09801a114b141d6e7f9964e14758720d59226d",
+      "destination": "ui/src/mail/app/components/common/__tests__/SchedulePicker.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/__tests__/SearchAutocomplete.test.tsx",
+      "blob": "94e32b6304f8d67d205cba2ce9b6849e881df8cb",
+      "destination": "ui/src/mail/app/components/common/__tests__/SearchAutocomplete.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/__tests__/SnoozePicker.test.tsx",
+      "blob": "64c6b77dadd23a40137eb9f7f77ecb166b3b3797",
+      "destination": "ui/src/mail/app/components/common/__tests__/SnoozePicker.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/__tests__/SwipeableRow.test.tsx",
+      "blob": "8a45cf4c0974e67a8a3fe9fc6d38720bfdf4fc37",
+      "destination": "ui/src/mail/app/components/common/__tests__/SwipeableRow.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/common/__tests__/UndoSendToast.test.tsx",
+      "blob": "4582ea1269ba00cbdbe7f51631dbdb174c748bd6",
+      "destination": "ui/src/mail/app/components/common/__tests__/UndoSendToast.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/ComposeForm.tsx",
+      "blob": "63475221ac689a7ffdfae30a6c3530e142a40389",
+      "destination": "ui/src/mail/app/components/compose/ComposeForm.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/ComposeModal.tsx",
+      "blob": "9880100541a2c2356802a86024594fe86a3ea023",
+      "destination": "ui/src/mail/app/components/compose/ComposeModal.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/ComposeWindow.tsx",
+      "blob": "c155b685b6f5fa901de1388557bfc17ee651ae0d",
+      "destination": "ui/src/mail/app/components/compose/ComposeWindow.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/ContactAutocomplete.tsx",
+      "blob": "ffd30c356ac94db68b78468efe66594a0e6e54f2",
+      "destination": "ui/src/mail/app/components/compose/ContactAutocomplete.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/RichTextEditor.tsx",
+      "blob": "db26afab91acc3f2ead19548ef10d31fafc47a8d",
+      "destination": "ui/src/mail/app/components/compose/RichTextEditor.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/ToneAdjustButton.tsx",
+      "blob": "cc70156f0b7cea241dc40813a0036b4c84852569",
+      "destination": "ui/src/mail/app/components/compose/ToneAdjustButton.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/__tests__/ComposeAppRecovery.regression.test.tsx",
+      "blob": "a5eb384d190b9507f8a1d7885dea90ec2f69562f",
+      "destination": "ui/src/mail/app/components/compose/__tests__/ComposeAppRecovery.regression.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/__tests__/ComposeExternal.regression.test.tsx",
+      "blob": "016b204ec5be569d15a588d1bd03338cd6d0e76a",
+      "destination": "ui/src/mail/app/components/compose/__tests__/ComposeExternal.regression.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/__tests__/ComposeForm.regression.test.tsx",
+      "blob": "1021a890b06c0d4abe54117790f8faf3ffd74e99",
+      "destination": "ui/src/mail/app/components/compose/__tests__/ComposeForm.regression.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/__tests__/ComposeForm.tone-boundary.test.tsx",
+      "blob": "0ed05b1bff0663239973804586a99df111c37ef6",
+      "destination": "ui/src/mail/app/components/compose/__tests__/ComposeForm.tone-boundary.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/__tests__/ComposeModal.test.tsx",
+      "blob": "6d286743043ba1f7b68226bf73b17cdac4fb714a",
+      "destination": "ui/src/mail/app/components/compose/__tests__/ComposeModal.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/__tests__/ComposeRecipients.regression.test.tsx",
+      "blob": "211853e95bd5e3dd8af41e0a0a3656d45722e6c9",
+      "destination": "ui/src/mail/app/components/compose/__tests__/ComposeRecipients.regression.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/__tests__/ComposeSecurityPreservation.test.tsx",
+      "blob": "11b3db0ac88e5d2bf6ee058b20c1e4daa7593cfb",
+      "destination": "ui/src/mail/app/components/compose/__tests__/ComposeSecurityPreservation.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/__tests__/ComposeWindow.lateInit.test.tsx",
+      "blob": "0db34d548b43a60f69ca2af98f87986f033005a2",
+      "destination": "ui/src/mail/app/components/compose/__tests__/ComposeWindow.lateInit.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/__tests__/ComposeWindow.test.tsx",
+      "blob": "6fe3ae1c128c83221e7193008022ef4563233841",
+      "destination": "ui/src/mail/app/components/compose/__tests__/ComposeWindow.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/__tests__/ContactAutocomplete.test.tsx",
+      "blob": "6455e0e3189d770ca85c679feecab01a3abea4bf",
+      "destination": "ui/src/mail/app/components/compose/__tests__/ContactAutocomplete.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/__tests__/RichTextEditor.test.tsx",
+      "blob": "2964b9b3762fb79b21a2795c4c6d95d346884ef1",
+      "destination": "ui/src/mail/app/components/compose/__tests__/RichTextEditor.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/__tests__/ScheduleCalendar.regression.test.tsx",
+      "blob": "21e148007ef39b4eab1ef90939c16381691c29a5",
+      "destination": "ui/src/mail/app/components/compose/__tests__/ScheduleCalendar.regression.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/__tests__/ToneAdjust.regression.test.tsx",
+      "blob": "8c793e9c0bc39ee5168386ce5c5f7eb973ccdcc8",
+      "destination": "ui/src/mail/app/components/compose/__tests__/ToneAdjust.regression.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/__tests__/ToneAdjustButton.test.tsx",
+      "blob": "9b22a7a577e3fd58ce18526b0a72a17178b17db8",
+      "destination": "ui/src/mail/app/components/compose/__tests__/ToneAdjustButton.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/__tests__/mahoComposeMarkers.test.ts",
+      "blob": "c98fc9a2fe1e3c090781ea9a7a48a70d7e39cd17",
+      "destination": "ui/src/mail/app/components/compose/__tests__/mahoComposeMarkers.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/__tests__/p2-polish.test.ts",
+      "blob": "9ca0257f8a4ef96dc49945ae922ae3a0589dda30",
+      "destination": "ui/src/mail/app/components/compose/__tests__/p2-polish.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/__tests__/splitBodyForTone.test.ts",
+      "blob": "3205daaa1b1e22004e32e3d0a6dccb642f676bf9",
+      "destination": "ui/src/mail/app/components/compose/__tests__/splitBodyForTone.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/compose/mahoComposeMarkers.ts",
+      "blob": "38e049a4c507a4d9399947049f77e2c29e781665",
+      "destination": "ui/src/mail/app/components/compose/mahoComposeMarkers.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/email/AIActionsMenu.tsx",
+      "blob": "997b8c9aacfc8105bd83aaef4697c3fe65b6cd27",
+      "destination": "ui/src/mail/app/components/email/AIActionsMenu.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/email/AddressPopover.tsx",
+      "blob": "cfa26b7296faa961cb52d615abe2cab4867e77cf",
+      "destination": "ui/src/mail/app/components/email/AddressPopover.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/email/AutoDraftBanner.tsx",
+      "blob": "d6fb6beb6092c6ce5f841c4ec801bafb4f918169",
+      "destination": "ui/src/mail/app/components/email/AutoDraftBanner.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/email/EmailActionsToolbar.tsx",
+      "blob": "8bbe026795b6b50b7818a656566222ee8c83e0b6",
+      "destination": "ui/src/mail/app/components/email/EmailActionsToolbar.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/email/TranslationStatusBar.tsx",
+      "blob": "af8d95db008ec8c7788025a78bef0dd194846de6",
+      "destination": "ui/src/mail/app/components/email/TranslationStatusBar.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/email/ViewSettingsMenu.tsx",
+      "blob": "5fb3477dd9e9268c977b8601d1d305aa17e26432",
+      "destination": "ui/src/mail/app/components/email/ViewSettingsMenu.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/email/__tests__/AIActionsMenu.test.tsx",
+      "blob": "085fc7bb11ecb29416f36944e911cf7b7e7b5bd7",
+      "destination": "ui/src/mail/app/components/email/__tests__/AIActionsMenu.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/email/__tests__/AddressPopover.test.tsx",
+      "blob": "ace4b67d1ff6dd0a3b0b41af9f75ef52c1985592",
+      "destination": "ui/src/mail/app/components/email/__tests__/AddressPopover.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/email/__tests__/AutoDraftBanner.test.tsx",
+      "blob": "eabd747f2e51f390bd8b9738e315c9136993c471",
+      "destination": "ui/src/mail/app/components/email/__tests__/AutoDraftBanner.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/email/__tests__/EmailActionsToolbar.test.tsx",
+      "blob": "371bfe2f422e074a0d3fe6dd210e43ce35063e36",
+      "destination": "ui/src/mail/app/components/email/__tests__/EmailActionsToolbar.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/email/__tests__/TranslationStatusBar.test.tsx",
+      "blob": "881f9817a1754892d6a513b6966fca13c225c2a5",
+      "destination": "ui/src/mail/app/components/email/__tests__/TranslationStatusBar.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/email/__tests__/ViewSettingsMenu.test.tsx",
+      "blob": "acb3872e2d5b42972c0c2df82b9a48dd5c80b8eb",
+      "destination": "ui/src/mail/app/components/email/__tests__/ViewSettingsMenu.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/layout/ConversationThread.tsx",
+      "blob": "e7f6457038fc1803ae7417d1218a1768fa20e4d8",
+      "destination": "ui/src/mail/app/components/layout/ConversationThread.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/layout/EmailBodyView.tsx",
+      "blob": "647e600ed673070aaaac745260b8557915861dc3",
+      "destination": "ui/src/mail/app/components/layout/EmailBodyView.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/layout/EmailContent.tsx",
+      "blob": "af2ae39688004bea411f5f8d266a5e1b4f955739",
+      "destination": "ui/src/mail/app/components/layout/EmailContent.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/layout/EmailList.tsx",
+      "blob": "897a1f8440b260b332ce952ac5f9ef744f450da1",
+      "destination": "ui/src/mail/app/components/layout/EmailList.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/layout/Sidebar.tsx",
+      "blob": "cb09d25d16f0ee988d52ac3a200fd5e26096cdc7",
+      "destination": "ui/src/mail/app/components/layout/Sidebar.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/layout/__tests__/AttachmentDownload.test.tsx",
+      "blob": "3713945b569e49c1fad64d7be7d262fc2862310b",
+      "destination": "ui/src/mail/app/components/layout/__tests__/AttachmentDownload.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/layout/__tests__/ConversationThread.test.tsx",
+      "blob": "a267472189f5f2928b78b491efeac1ae80a11e94",
+      "destination": "ui/src/mail/app/components/layout/__tests__/ConversationThread.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/layout/__tests__/EmailBodyView.test.tsx",
+      "blob": "5ff4ff3464bf891257cf998fa84507079c264c09",
+      "destination": "ui/src/mail/app/components/layout/__tests__/EmailBodyView.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/layout/__tests__/EmailContent.test.tsx",
+      "blob": "6e441a6d1d972cc1b3e0fe6eb8cfdc8f2bdc8301",
+      "destination": "ui/src/mail/app/components/layout/__tests__/EmailContent.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/layout/__tests__/EmailList.test.tsx",
+      "blob": "3b49d23d9f6ad5658502e1fcd360f6469d508b73",
+      "destination": "ui/src/mail/app/components/layout/__tests__/EmailList.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/layout/__tests__/EmailPrint.test.ts",
+      "blob": "946eae4d6aa63486b2016eb5459e3362005d9171",
+      "destination": "ui/src/mail/app/components/layout/__tests__/EmailPrint.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/layout/__tests__/Sidebar.test.tsx",
+      "blob": "8be6904d369df04ed8a68900df9eecce798c4c88",
+      "destination": "ui/src/mail/app/components/layout/__tests__/Sidebar.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/mobile/BottomSheet.tsx",
+      "blob": "8ccb9c7279d0b98ccb3d1042485701c470e97d24",
+      "destination": "ui/src/mail/app/components/mobile/BottomSheet.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/mobile/BottomTabBar.test.tsx",
+      "blob": "5f46e43910872111d90920b34042d27bacfe0532",
+      "destination": "ui/src/mail/app/components/mobile/BottomTabBar.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/mobile/BottomTabBar.tsx",
+      "blob": "149757e8c0abe8432f22f8866656c3854303ba88",
+      "destination": "ui/src/mail/app/components/mobile/BottomTabBar.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/mobile/MobileDrawer.tsx",
+      "blob": "8e9a4f1436831987fdfb685e5a25ce8000c7be27",
+      "destination": "ui/src/mail/app/components/mobile/MobileDrawer.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/reader/ReaderWindow.tsx",
+      "blob": "fc1e135fe0fa1af094b7ed2f07377bdefcf692c3",
+      "destination": "ui/src/mail/app/components/reader/ReaderWindow.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/reader/__tests__/ReaderWindow.undo-flush.test.tsx",
+      "blob": "0c0684f8c22096b932d8e5d496220a94c2e94188",
+      "destination": "ui/src/mail/app/components/reader/__tests__/ReaderWindow.undo-flush.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/Avatar.tsx",
+      "blob": "a8f0c3cdc357c75724db226f703f47ae40ef8aa0",
+      "destination": "ui/src/mail/app/components/ui/Avatar.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/Badge.tsx",
+      "blob": "f62b4ef3fe8846ac0dacfe31160d42b1ff473f1f",
+      "destination": "ui/src/mail/app/components/ui/Badge.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/Button.tsx",
+      "blob": "4fc96e564b21858f07c4595f9b742e828de3d079",
+      "destination": "ui/src/mail/app/components/ui/Button.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/CommandPalette.tsx",
+      "blob": "1e1fa12329ae564c052e81222b9939f5374926e0",
+      "destination": "ui/src/mail/app/components/ui/CommandPalette.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/ConfirmDialog.tsx",
+      "blob": "2a837f5ab8c3277048abb0b223a4c1105dea7a56",
+      "destination": "ui/src/mail/app/components/ui/ConfirmDialog.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/ErrorBoundary.tsx",
+      "blob": "0fbe60fbb6ada8f66461eb547050eba2410343ed",
+      "destination": "ui/src/mail/app/components/ui/ErrorBoundary.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/Input.tsx",
+      "blob": "e2907608d4e49dcf917ca28eafc38437713f1a7f",
+      "destination": "ui/src/mail/app/components/ui/Input.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/Select.tsx",
+      "blob": "155431478160e63fc14260d55fae171c0dd38dbb",
+      "destination": "ui/src/mail/app/components/ui/Select.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/ShortcutCheatsheet.tsx",
+      "blob": "ba0db7e6ae1ba2951a1b150f0418abf271f033a8",
+      "destination": "ui/src/mail/app/components/ui/ShortcutCheatsheet.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/Skeleton.tsx",
+      "blob": "a25eefe12434391e7f37e4e4375c37aca1a1fbfb",
+      "destination": "ui/src/mail/app/components/ui/Skeleton.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/Switch.tsx",
+      "blob": "a357cbf571361c63eb8e5aaaca77a7c1d6cc4987",
+      "destination": "ui/src/mail/app/components/ui/Switch.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/Textarea.tsx",
+      "blob": "0cd83224a024259a77d8214343282c14d4c3c94a",
+      "destination": "ui/src/mail/app/components/ui/Textarea.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/Toast.tsx",
+      "blob": "96ae58d5599b8668f63169eb2cb1903747cb8049",
+      "destination": "ui/src/mail/app/components/ui/Toast.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/Tooltip.tsx",
+      "blob": "51a0e7c24d49e27e2f47040abe2ba56f83b80a7d",
+      "destination": "ui/src/mail/app/components/ui/Tooltip.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/__tests__/Avatar.test.tsx",
+      "blob": "84d1f597d9703e6d0fd64691d2dc9a08a0e413db",
+      "destination": "ui/src/mail/app/components/ui/__tests__/Avatar.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/__tests__/Badge.test.tsx",
+      "blob": "e08aa5e2f2e851a0f6001fa4d55b29c6d57c628a",
+      "destination": "ui/src/mail/app/components/ui/__tests__/Badge.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/__tests__/Button.test.tsx",
+      "blob": "e88676433a55358b81313d641577728e61c87b3b",
+      "destination": "ui/src/mail/app/components/ui/__tests__/Button.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/__tests__/CommandPalette.test.tsx",
+      "blob": "bd8e611ba424f5bb339f8c1cd243aeab87ced997",
+      "destination": "ui/src/mail/app/components/ui/__tests__/CommandPalette.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/__tests__/ConfirmDialog.concurrent.test.tsx",
+      "blob": "1bb09df87a7f9bf346b6c1bf956daee764c1e175",
+      "destination": "ui/src/mail/app/components/ui/__tests__/ConfirmDialog.concurrent.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/__tests__/ConfirmDialog.test.tsx",
+      "blob": "defa0f29fa43c2641f3bbcedc4bad9d6023aa878",
+      "destination": "ui/src/mail/app/components/ui/__tests__/ConfirmDialog.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/__tests__/ErrorBoundary.test.tsx",
+      "blob": "6edc06e0e492554660862aa28d922e5658b9e566",
+      "destination": "ui/src/mail/app/components/ui/__tests__/ErrorBoundary.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/__tests__/Input.test.tsx",
+      "blob": "85775282e8ab147e00c4e5cf143819d4e32bb450",
+      "destination": "ui/src/mail/app/components/ui/__tests__/Input.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/__tests__/ShortcutCheatsheet.test.tsx",
+      "blob": "03d018f60f72d833f2e18fe586db47e59a555067",
+      "destination": "ui/src/mail/app/components/ui/__tests__/ShortcutCheatsheet.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/__tests__/Skeleton.test.tsx",
+      "blob": "20d23c562f0d0e8c9e34f4fe3d0000c58f1882d1",
+      "destination": "ui/src/mail/app/components/ui/__tests__/Skeleton.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/__tests__/Textarea.test.tsx",
+      "blob": "d38d61527dac5f87efff13117b00845ac3217fab",
+      "destination": "ui/src/mail/app/components/ui/__tests__/Textarea.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/__tests__/Toast.test.tsx",
+      "blob": "1cd1e3932fdb7e2f96e0eac205799fe38c631ee3",
+      "destination": "ui/src/mail/app/components/ui/__tests__/Toast.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/__tests__/Tooltip.test.tsx",
+      "blob": "ff7a78f1b76b5a70bb217bb6500c84791cdac123",
+      "destination": "ui/src/mail/app/components/ui/__tests__/Tooltip.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/__tests__/utils.test.ts",
+      "blob": "3cd21126a07c19d8e2c02ed003fe52c9bfc10847",
+      "destination": "ui/src/mail/app/components/ui/__tests__/utils.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/alert-dialog.tsx",
+      "blob": "b5471f8ea4f8ba0b3c7bb837e4b9b1eaa0c3730a",
+      "destination": "ui/src/mail/app/components/ui/alert-dialog.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/checkbox.tsx",
+      "blob": "1dff5272f26f72ad61b52c84cf5fbf5e810b5239",
+      "destination": "ui/src/mail/app/components/ui/checkbox.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/command.tsx",
+      "blob": "59aeaadf7522f08673f6e17d3737b25209e69c34",
+      "destination": "ui/src/mail/app/components/ui/command.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/context-menu.tsx",
+      "blob": "cf6e67806723abf94d55f5c6d47afaaf88853616",
+      "destination": "ui/src/mail/app/components/ui/context-menu.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/dialog.tsx",
+      "blob": "61c9b11bcfbfd659281962ce198f3b8718132f41",
+      "destination": "ui/src/mail/app/components/ui/dialog.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/drawer.tsx",
+      "blob": "e9139721bb52d1605183fde5218cf45f750bb437",
+      "destination": "ui/src/mail/app/components/ui/drawer.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/index.ts",
+      "blob": "f6f5d6c4023fe47426a7ccf5d625f9b697e9e27b",
+      "destination": "ui/src/mail/app/components/ui/index.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/label.tsx",
+      "blob": "683faa793819982d64e21cb2939666fd6d4a7b13",
+      "destination": "ui/src/mail/app/components/ui/label.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/popover.tsx",
+      "blob": "d82e714959e16153e9b2af12cb24707ee48efdc8",
+      "destination": "ui/src/mail/app/components/ui/popover.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/sheet.tsx",
+      "blob": "6fc928c3bbf562753c811dad6b117f19c105f7c2",
+      "destination": "ui/src/mail/app/components/ui/sheet.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/slider.tsx",
+      "blob": "9398b331513e9668b8d76f2905d570c34d080fd2",
+      "destination": "ui/src/mail/app/components/ui/slider.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/components/ui/utils.ts",
+      "blob": "b8e36b41e8456ff7ce1acf92007851c512925851",
+      "destination": "ui/src/mail/app/components/ui/utils.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/events.ts",
+      "blob": "8d7b5af4266972edb54770621ff4051b6d713666",
+      "destination": "ui/src/mail/app/events.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useAppLifecycle.test.ts",
+      "blob": "2b72f3bc19c6a3439dab914babc65bc42464aac0",
+      "destination": "ui/src/mail/app/hooks/__tests__/useAppLifecycle.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useAuthStatus.test.ts",
+      "blob": "b283797fb947c0579d17e7338929d739e56dd569",
+      "destination": "ui/src/mail/app/hooks/__tests__/useAuthStatus.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useAutoSync.test.ts",
+      "blob": "8c741ca6bc1b90c5d11b801f4e0c3316381b15b4",
+      "destination": "ui/src/mail/app/hooks/__tests__/useAutoSync.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useCalendarClient.test.ts",
+      "blob": "399724d6db67736328798d97caef27e9ea71600f",
+      "destination": "ui/src/mail/app/hooks/__tests__/useCalendarClient.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useCommandRegistry.test.ts",
+      "blob": "bcb8724f2d886ad4bd8a498447cea0812821cc37",
+      "destination": "ui/src/mail/app/hooks/__tests__/useCommandRegistry.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useComposeAttachments.regression.test.ts",
+      "blob": "f7c15a64699e3331f5e6f5e5d645e624e4e55332",
+      "destination": "ui/src/mail/app/hooks/__tests__/useComposeAttachments.regression.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useComposeAttachments.test.ts",
+      "blob": "1a663f7de189e30f9729d9c227557f634ceb09d3",
+      "destination": "ui/src/mail/app/hooks/__tests__/useComposeAttachments.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useComposeDraft.regression.test.ts",
+      "blob": "8e25f9a781bde0f9a609189e9d60b0b6ccad9d54",
+      "destination": "ui/src/mail/app/hooks/__tests__/useComposeDraft.regression.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useComposeDraft.test.ts",
+      "blob": "fac3d392985e521408d9c7a8cbf6c23532e0872a",
+      "destination": "ui/src/mail/app/hooks/__tests__/useComposeDraft.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useComposeRecipients.test.ts",
+      "blob": "d1ddd068552a4b6deaf46ab000ec74d27d0a9af0",
+      "destination": "ui/src/mail/app/hooks/__tests__/useComposeRecipients.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useComposeSecurity.test.ts",
+      "blob": "c1b8fc4afb7262728224feab601e1ba2a3ffa713",
+      "destination": "ui/src/mail/app/hooks/__tests__/useComposeSecurity.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useEmailSecurity.test.ts",
+      "blob": "edaa9f3d77c325abdc09e910f549145166291f6d",
+      "destination": "ui/src/mail/app/hooks/__tests__/useEmailSecurity.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useFocusTrap.raf-leak.test.ts",
+      "blob": "da91b59c8a3793d94d01369629d133611d74ac73",
+      "destination": "ui/src/mail/app/hooks/__tests__/useFocusTrap.raf-leak.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useFocusTrap.test.ts",
+      "blob": "19bc01ac63bf7dc5a4091f865f746a2ac5588934",
+      "destination": "ui/src/mail/app/hooks/__tests__/useFocusTrap.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useHotkeys.meta.test.ts",
+      "blob": "1e64424802cfe5501b846d7668090ac4645a4ee6",
+      "destination": "ui/src/mail/app/hooks/__tests__/useHotkeys.meta.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useHotkeys.test.ts",
+      "blob": "02c147fda236d761dbaa5955e91a34ae2a76423c",
+      "destination": "ui/src/mail/app/hooks/__tests__/useHotkeys.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useLongPress.test.ts",
+      "blob": "b55095a6e5b82a0aae39fb966ec8f71828995525",
+      "destination": "ui/src/mail/app/hooks/__tests__/useLongPress.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useMailClient.aggregate-pagination.test.tsx",
+      "blob": "11b9b6dfcf1ce17ada79403933c24918bc67ccef",
+      "destination": "ui/src/mail/app/hooks/__tests__/useMailClient.aggregate-pagination.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useMailClient.refresh-performance.test.tsx",
+      "blob": "6e291407fa4c7951da5bc347ded725aeaa1aaf40",
+      "destination": "ui/src/mail/app/hooks/__tests__/useMailClient.refresh-performance.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useMailClient.snapshot.test.tsx",
+      "blob": "8fe1e6fd58dbd33641b9689664132080ece9085b",
+      "destination": "ui/src/mail/app/hooks/__tests__/useMailClient.snapshot.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useMailClient.test.tsx",
+      "blob": "6d7c5c3e2bf6417f703a986e084e08c64d4a0c90",
+      "destination": "ui/src/mail/app/hooks/__tests__/useMailClient.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useMailClient.transport.test.tsx",
+      "blob": "7016078d0cfc5b339dfebb8316f3e9fbd07d9120",
+      "destination": "ui/src/mail/app/hooks/__tests__/useMailClient.transport.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useMobileNavigation.test.ts",
+      "blob": "54fb6c0b1e04dea35b6e4b64bed4a17413b55f11",
+      "destination": "ui/src/mail/app/hooks/__tests__/useMobileNavigation.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useNetworkStatus.test.ts",
+      "blob": "f219307e1d90121456a1159d31704a731787e50d",
+      "destination": "ui/src/mail/app/hooks/__tests__/useNetworkStatus.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useNotificationSound.test.ts",
+      "blob": "48252a5dc7cb9f67c18a85b6e00503355732003e",
+      "destination": "ui/src/mail/app/hooks/__tests__/useNotificationSound.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useNotifications.test.ts",
+      "blob": "cbaa704af7ce71c9fbd1dc182986446a500d063b",
+      "destination": "ui/src/mail/app/hooks/__tests__/useNotifications.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useOptimisticMutation.test.ts",
+      "blob": "6c31022aa95aa48f87adfd40d5e6e531f2e3ee1d",
+      "destination": "ui/src/mail/app/hooks/__tests__/useOptimisticMutation.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/usePopoutWindow.test.ts",
+      "blob": "33b0f883d7c802033d97d13aa6b9495a91db7751",
+      "destination": "ui/src/mail/app/hooks/__tests__/usePopoutWindow.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/usePullToRefresh.test.tsx",
+      "blob": "9dbb9561a5de8a3d5b539ae54662d52232a3430f",
+      "destination": "ui/src/mail/app/hooks/__tests__/usePullToRefresh.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useQuickReply.regression.test.ts",
+      "blob": "56e555f090b5bda82e1193c2806e7809004c9624",
+      "destination": "ui/src/mail/app/hooks/__tests__/useQuickReply.regression.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useSettings.test.ts",
+      "blob": "06653050276339c143cad89e9c0762e5878e0c37",
+      "destination": "ui/src/mail/app/hooks/__tests__/useSettings.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useToolbarConfig.equality.test.ts",
+      "blob": "299229d779834e7e0788b7c95e9f595056966385",
+      "destination": "ui/src/mail/app/hooks/__tests__/useToolbarConfig.equality.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useTrayBadge.test.ts",
+      "blob": "e654e5cda80a064a90c61c83a678e1a6b42a6a68",
+      "destination": "ui/src/mail/app/hooks/__tests__/useTrayBadge.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/__tests__/useVirtualKeyboard.test.ts",
+      "blob": "2a9898684889745f64cf39c4d046c748197806d9",
+      "destination": "ui/src/mail/app/hooks/__tests__/useVirtualKeyboard.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useAppLifecycle.ts",
+      "blob": "2fc503e959b1211e5711f19ab9ba596d2ee08b9b",
+      "destination": "ui/src/mail/app/hooks/useAppLifecycle.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useAuthStatus.ts",
+      "blob": "5a75ba33097cd2295bf27b99759f52703dd12d90",
+      "destination": "ui/src/mail/app/hooks/useAuthStatus.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useAutoSync.ts",
+      "blob": "4ab8d209d4381ce4f794c1956a3d203f2c4088a0",
+      "destination": "ui/src/mail/app/hooks/useAutoSync.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useCalendarClient.ts",
+      "blob": "592b56d5be927b270b24df4b22d55019a1ec1651",
+      "destination": "ui/src/mail/app/hooks/useCalendarClient.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useClipboard.ts",
+      "blob": "1adff293f2aa9ccf0393f1433c3a7701a3541235",
+      "destination": "ui/src/mail/app/hooks/useClipboard.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useCommandRegistry.ts",
+      "blob": "1832b69c6f8794c31fb1f946d6c71be56a0eace2",
+      "destination": "ui/src/mail/app/hooks/useCommandRegistry.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useComposeAttachments.ts",
+      "blob": "dc7e27ae4b0a361474f094d9660c5ded3d0a920f",
+      "destination": "ui/src/mail/app/hooks/useComposeAttachments.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useComposeDraft.ts",
+      "blob": "7ecbf322519f7e40f5c276df3aa9916d3894cdbf",
+      "destination": "ui/src/mail/app/hooks/useComposeDraft.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useComposeRecipients.ts",
+      "blob": "f0d7056ab4c3c5aeaf17058a54471ee8bd13dcf5",
+      "destination": "ui/src/mail/app/hooks/useComposeRecipients.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useComposeSecurity.ts",
+      "blob": "ad12325a4adc37bd86ba91c3885c4e4a9a3aa24c",
+      "destination": "ui/src/mail/app/hooks/useComposeSecurity.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useEmailSecurity.ts",
+      "blob": "2d7910dafdbbcce7cbac9b61f9f589eef3754e09",
+      "destination": "ui/src/mail/app/hooks/useEmailSecurity.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useFocusTrap.ts",
+      "blob": "7b54d39f36cbc307d84f5d31ceb22bbf6724b21d",
+      "destination": "ui/src/mail/app/hooks/useFocusTrap.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useHotkeys.test.tsx",
+      "blob": "0a8ca916e83ecb9711557a53a70d9a7afc6c7365",
+      "destination": "ui/src/mail/app/hooks/useHotkeys.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useHotkeys.ts",
+      "blob": "dfbff62d92d6d89dc592dd6fc90c4d884b4a2494",
+      "destination": "ui/src/mail/app/hooks/useHotkeys.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useLongPress.ts",
+      "blob": "492241850fac2b4a879bdb355c47288e14760ea0",
+      "destination": "ui/src/mail/app/hooks/useLongPress.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useMailClient.ts",
+      "blob": "cd7ace9ea2a42efc58a1397f6039f733b6cb350b",
+      "destination": "ui/src/mail/app/hooks/useMailClient.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useMobileNavigation.ts",
+      "blob": "e184974e93c64a9412696efcbab5d251b5aa7ae4",
+      "destination": "ui/src/mail/app/hooks/useMobileNavigation.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useNetworkStatus.ts",
+      "blob": "aa3bc36e9ee718538973418dc8458c4b3bf8f825",
+      "destination": "ui/src/mail/app/hooks/useNetworkStatus.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useNotificationSound.ts",
+      "blob": "3a59e25cae85879126428a6cf365ce6b1413219f",
+      "destination": "ui/src/mail/app/hooks/useNotificationSound.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useNotifications.ts",
+      "blob": "592edeb4c1f1a78b7198d17f0df6b82430136e83",
+      "destination": "ui/src/mail/app/hooks/useNotifications.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useOptimisticMutation.ts",
+      "blob": "f8852338545c1ef987422a07988b643acd89ce27",
+      "destination": "ui/src/mail/app/hooks/useOptimisticMutation.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/usePopoutWindow.ts",
+      "blob": "7f22d2a8ca2a8840ccfa45add8382aa7dcc3bb16",
+      "destination": "ui/src/mail/app/hooks/usePopoutWindow.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/usePullToRefresh.ts",
+      "blob": "28456ce1706fb8d65e4a207828a9b5c55855f6ff",
+      "destination": "ui/src/mail/app/hooks/usePullToRefresh.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useQuickReply.ts",
+      "blob": "ee19675ea641198e8b9fa96617017a83c6f7646e",
+      "destination": "ui/src/mail/app/hooks/useQuickReply.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useReauthRetryQueue.ts",
+      "blob": "cf1c359a5192365614129e09006349f806c5e4b6",
+      "destination": "ui/src/mail/app/hooks/useReauthRetryQueue.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useSettings.ts",
+      "blob": "6537d38b4a078213cde52d1d9941b9751c92c076",
+      "destination": "ui/src/mail/app/hooks/useSettings.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useToolbarConfig.ts",
+      "blob": "3b8b1ec84062fd10a189739af2f5d6369474ca53",
+      "destination": "ui/src/mail/app/hooks/useToolbarConfig.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useTranslation.test.ts",
+      "blob": "6b54d7b8b5c6a816475112145cca693a28fbcf6b",
+      "destination": "ui/src/mail/app/hooks/useTranslation.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useTranslation.ts",
+      "blob": "b49390d54fedf184667b71bf25642a156654ef1c",
+      "destination": "ui/src/mail/app/hooks/useTranslation.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useTrayBadge.ts",
+      "blob": "961dcb805f245c8c925ae44cdbec5d52c4f81ac1",
+      "destination": "ui/src/mail/app/hooks/useTrayBadge.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/hooks/useVirtualKeyboard.ts",
+      "blob": "8f15d50d6ac424438682902c04011b070bb2afd0",
+      "destination": "ui/src/mail/app/hooks/useVirtualKeyboard.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/i18n/__tests__/localeParity.test.ts",
+      "blob": "1d2ddf4ca43b7658ce8eddb4a69d2d59db3a342c",
+      "destination": "ui/src/mail/app/i18n/__tests__/localeParity.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/i18n/index.ts",
+      "blob": "42f5773014cf273ceb23ca236654338cb49e0280",
+      "destination": "ui/src/mail/app/i18n/index.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/i18n/locales/en.json",
+      "blob": "be85e2eeead6f874f12a9903db0553b5feb93e13",
+      "destination": "ui/src/mail/app/i18n/locales/en.json",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/i18n/locales/ko.json",
+      "blob": "9f45ff559f0de9f491df7c8a54424e27e04893c6",
+      "destination": "ui/src/mail/app/i18n/locales/ko.json",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/lib/utils.ts",
+      "blob": "7556401eb4f046c3c881457f409e0e94d8f7a856",
+      "destination": "ui/src/mail/app/lib/utils.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/maho_mail.mojom-webui.js.d.ts",
+      "blob": "2b04ae8f60cc22a3fb843b30eb99aaca7bee9a2c",
+      "destination": "ui/src/mail/app/maho_mail_mojom.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/mail_lifecycle.test.ts",
+      "blob": "5eb863d40366d002f9fa2f24e9d2712b1ecf5d79",
+      "destination": "ui/src/mail/app/mail_lifecycle.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/mail_lifecycle.ts",
+      "blob": "cfacc93472fa7074e339ada0b8922ea96c56a594",
+      "destination": "ui/src/mail/app/mail_lifecycle.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/mail_route.test.ts",
+      "blob": "e84691e80520c87e718e8ea8f92e5368b095a95a",
+      "destination": "ui/src/mail/app/mail_route.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/mail_route.ts",
+      "blob": "ae770b3adbf02ea6f4586754e7fbae192c138c8b",
+      "destination": "ui/src/mail/app/mail_route.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/mail_types/index.ts",
+      "blob": "b7faa85310cec3ede80654c59a5e89f90822dbc1",
+      "destination": "ui/src/mail/app/mail_types/index.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/mojo_client.ts",
+      "blob": "dc10b5fcb5f7073968e2cfae0910721b052d250e",
+      "destination": "ui/src/mail/app/mojo_client.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/test/mocks.tsx",
+      "blob": "5233bab5067b572e806b5279b9b1d15512383a1c",
+      "destination": "ui/src/mail/app/test/mocks.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/testing/mojo_client_mock.ts",
+      "blob": "4c7af0c807bd4cdf8e79d0985b743d4d4874ac6f",
+      "destination": "ui/src/mail/app/testing/mojo_client_mock.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/theme/app.css",
+      "blob": "6e51b4c430261ec0c3c20536d2e48eebb4d2098c",
+      "destination": "ui/src/mail/app/theme/app.css",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/types/index.ts",
+      "blob": "f3f9498483e82f596b0586a9d5d4af96d1cd4e5a",
+      "destination": "ui/src/mail/app/types/index.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/types/toolbar.ts",
+      "blob": "27d269d916d85af03aac1342d4357e2ec76a9d4e",
+      "destination": "ui/src/mail/app/types/toolbar.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/__tests__/attachmentSafety.test.ts",
+      "blob": "2a12a6ce486cfbd74cb46dc51359733a4302a125",
+      "destination": "ui/src/mail/app/utils/__tests__/attachmentSafety.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/__tests__/base64.test.ts",
+      "blob": "f424205d411dbd5dd2d5ba2da1a6d4b83c46bcea",
+      "destination": "ui/src/mail/app/utils/__tests__/base64.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/__tests__/emailHtmlProcessing.test.ts",
+      "blob": "aea5501a7592fb7a8b8e2e4103c34c4e2c2512a7",
+      "destination": "ui/src/mail/app/utils/__tests__/emailHtmlProcessing.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/__tests__/emailSignature.test.ts",
+      "blob": "07639621de4ceab073dbe092ea4dc5b7d080ea82",
+      "destination": "ui/src/mail/app/utils/__tests__/emailSignature.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/__tests__/languageDetect.test.ts",
+      "blob": "afef71d616216a0e209157465169e3c4c461e67d",
+      "destination": "ui/src/mail/app/utils/__tests__/languageDetect.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/__tests__/replySubject.test.ts",
+      "blob": "677ebf752a8b20fb8ce39925f9a6bddcd3890cda",
+      "destination": "ui/src/mail/app/utils/__tests__/replySubject.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/__tests__/sanitizeHtml.test.ts",
+      "blob": "a050b652d884bcdd0500132fa2cbacd62373b6a8",
+      "destination": "ui/src/mail/app/utils/__tests__/sanitizeHtml.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/__tests__/trackerBlocker.test.ts",
+      "blob": "7e6a616694cf8d8e9590e4ddd7482c13b8a20859",
+      "destination": "ui/src/mail/app/utils/__tests__/trackerBlocker.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/addresses.ts",
+      "blob": "52a495d921d75ffa607cf60df0e37fb87d479176",
+      "destination": "ui/src/mail/app/utils/addresses.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/analytics.ts",
+      "blob": "d51b4129ffee212fffa21b121e67ac3903a63afd",
+      "destination": "ui/src/mail/app/utils/analytics.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/attachmentSafety.ts",
+      "blob": "a6e5c87409f6d9655b9be1f9857087da92eb61b0",
+      "destination": "ui/src/mail/app/utils/attachmentSafety.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/base64.ts",
+      "blob": "1afbf0012df746504295511a94fcabbc740d9c61",
+      "destination": "ui/src/mail/app/utils/base64.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/calendarDate.ts",
+      "blob": "ae7fee680b4a0ed20076d518a4d2be92c2d13f02",
+      "destination": "ui/src/mail/app/utils/calendarDate.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/email.ts",
+      "blob": "e7e32999dcef68bb5084c2701de2eef1e96bce95",
+      "destination": "ui/src/mail/app/utils/email.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/emailHtmlProcessing.ts",
+      "blob": "8a647d22703e8fef78a972475b693cb612f86c33",
+      "destination": "ui/src/mail/app/utils/emailHtmlProcessing.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/emailSignature.ts",
+      "blob": "31f78b9e570b7c79a069dc7dba5a53295754b247",
+      "destination": "ui/src/mail/app/utils/emailSignature.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/languageDetect.ts",
+      "blob": "fdd5add042f8550379b8861b9d0e69e3db786a69",
+      "destination": "ui/src/mail/app/utils/languageDetect.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/openExternal.ts",
+      "blob": "e6cfa7e065288dbcf0dccdfc76b54ebcff605c39",
+      "destination": "ui/src/mail/app/utils/openExternal.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/platform.ts",
+      "blob": "20ce74d5d582f0f5879207dc923b696ec8cd8025",
+      "destination": "ui/src/mail/app/utils/platform.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/replySubject.ts",
+      "blob": "ef7df3892a7992fe9bcdc72a951dc2621d7451e0",
+      "destination": "ui/src/mail/app/utils/replySubject.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/sanitizeHtml.ts",
+      "blob": "d3e2621a10d17b374f4fb5b1496f0ea507f3915e",
+      "destination": "ui/src/mail/app/utils/sanitizeHtml.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/utils/trackerBlocker.ts",
+      "blob": "df02863492ff4aef00e5c99f7ad75809f200e9cc",
+      "destination": "ui/src/mail/app/utils/trackerBlocker.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/vite-env.d.ts",
+      "blob": "0a09e6546fbfeee46f59fc66d3e6c597f6560f25",
+      "destination": "ui/src/mail/app/vite-env.d.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/icons/lucide.ts",
+      "blob": "f7fc558f69884e2cd36ffc51b6d4ccfdeba24e48",
+      "destination": "ui/src/mail/common/icons/lucide.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/lib/utils.ts",
+      "blob": "a5ef193506d07d0459fec4f187af08283094d7c8",
+      "destination": "ui/src/mail/common/lib/utils.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/mail/mail_onboarding_accounts_list.tsx",
+      "blob": "165e79e2d1d169c681ca97ee99a1560ece96c1d5",
+      "destination": "ui/src/mail/common/mail/mail_onboarding_accounts_list.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/mail/mail_onboarding_api.ts",
+      "blob": "c4f300a83a46fd616468480fa8a8e3d63ed6bf37",
+      "destination": "ui/src/mail/common/mail/mail_onboarding_api.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/mail/mail_onboarding_config.ts",
+      "blob": "2b431b44370bcecc5bf55814fade2076e1f5281e",
+      "destination": "ui/src/mail/common/mail/mail_onboarding_config.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/mail/mail_onboarding_content.tsx",
+      "blob": "9bcf7404abea9721669955fe317c599f61a2fefb",
+      "destination": "ui/src/mail/common/mail/mail_onboarding_content.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/mail/mail_onboarding_controller.ts",
+      "blob": "50f9d59295e5c7df942360459a3c97d07f900a13",
+      "destination": "ui/src/mail/common/mail/mail_onboarding_controller.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/mail/mail_onboarding_controller_types.ts",
+      "blob": "57c33ff56b086f162ed4a420e4ceaa267d597485",
+      "destination": "ui/src/mail/common/mail/mail_onboarding_controller_types.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/mail/mail_onboarding_credentials_step.tsx",
+      "blob": "7ade8141d39d870d8846db0d7bbf2f84c1b7fc83",
+      "destination": "ui/src/mail/common/mail/mail_onboarding_credentials_step.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/mail/mail_onboarding_helpers.ts",
+      "blob": "df24cadcbd2fe344cc8a23a4fc1ab8ddf3d1a16c",
+      "destination": "ui/src/mail/common/mail/mail_onboarding_helpers.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/mail/mail_onboarding_lifecycle.ts",
+      "blob": "c269ebb8d0bfac24c387c782325e4229508c217b",
+      "destination": "ui/src/mail/common/mail/mail_onboarding_lifecycle.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/mail/mail_onboarding_lifecycle_hooks.ts",
+      "blob": "62b642b3818f622e4c5722235233f9f6f1ee5d6f",
+      "destination": "ui/src/mail/common/mail/mail_onboarding_lifecycle_hooks.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/mail/mail_onboarding_oauth_waiting.tsx",
+      "blob": "caa8acdf1ed52f0aa217a5b7187a7f6f6d94657d",
+      "destination": "ui/src/mail/common/mail/mail_onboarding_oauth_waiting.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/mail/mail_onboarding_provider_step.tsx",
+      "blob": "be623a74419ed418cf069bfe8b0233262f1c6e5d",
+      "destination": "ui/src/mail/common/mail/mail_onboarding_provider_step.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/mail/mail_onboarding_sidebar.tsx",
+      "blob": "ffe500989b1dfe99fad41f9f0f904ad5e12561b2",
+      "destination": "ui/src/mail/common/mail/mail_onboarding_sidebar.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/mail/mail_onboarding_stepper.tsx",
+      "blob": "3a11dbe5ac64d076bb73e9dae182a74db4e8e60f",
+      "destination": "ui/src/mail/common/mail/mail_onboarding_stepper.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/mail/mail_onboarding_strings.ts",
+      "blob": "0fc2cadc9e1009981cb47497bcaa5454f1f4d95e",
+      "destination": "ui/src/mail/common/mail/mail_onboarding_strings.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/mail/mail_onboarding_success_step.tsx",
+      "blob": "871e96cf9532d422614610cb77283044ecdf0663",
+      "destination": "ui/src/mail/common/mail/mail_onboarding_success_step.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/mail/mail_onboarding_translation_step.tsx",
+      "blob": "b40573f1ef0176d2351c2c58168739a5bd18028a",
+      "destination": "ui/src/mail/common/mail/mail_onboarding_translation_step.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/translate/translator_core.ts",
+      "blob": "2d295ff0699e740960c270ad811546eab62285ab",
+      "destination": "ui/src/mail/common/translate/translator_core.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/ui/alert.tsx",
+      "blob": "e66f50b001f5ab4c5a41beb321c2779bc125ca83",
+      "destination": "ui/src/mail/common/ui/alert.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/ui/badge.tsx",
+      "blob": "1d969b26ce2aca85c56fd83b658cf4c3d7a74cae",
+      "destination": "ui/src/mail/common/ui/badge.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/ui/button.tsx",
+      "blob": "7e1aeb58cbd5ca7e80de92322630c9159b380e0c",
+      "destination": "ui/src/mail/common/ui/button.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/ui/card.tsx",
+      "blob": "eac084e2bb126afc60bf51b22531b6caf6148183",
+      "destination": "ui/src/mail/common/ui/card.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/ui/checkbox.tsx",
+      "blob": "e0cbc9e7c058cb75ab0748ae02d668e7714db5d0",
+      "destination": "ui/src/mail/common/ui/checkbox.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/ui/context-menu.tsx",
+      "blob": "87c0c08561b4ff94d1ca18abf6c8c25906363547",
+      "destination": "ui/src/mail/common/ui/context-menu.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/ui/dialog.tsx",
+      "blob": "ebe20e45d4ce8eaa2f7986cce57a016730c2d8cc",
+      "destination": "ui/src/mail/common/ui/dialog.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/ui/dropdown-menu.tsx",
+      "blob": "d031fe99f2928b343cfa8ccf4f9fdba001b245bd",
+      "destination": "ui/src/mail/common/ui/dropdown-menu.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/ui/input.tsx",
+      "blob": "6424b34893244fa55c6b761db0bb78f12dc6ad0f",
+      "destination": "ui/src/mail/common/ui/input.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/ui/label.tsx",
+      "blob": "a94637ea5ea8cf517302aa5be9e5cda0363aa17b",
+      "destination": "ui/src/mail/common/ui/label.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/ui/popover.tsx",
+      "blob": "1d7632d2cb7dbf48c9f08ac0e1d1a0b6602abeb3",
+      "destination": "ui/src/mail/common/ui/popover.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/ui/select.tsx",
+      "blob": "60919942cf1d7d394194c8e0c108ed2fe7fc14fc",
+      "destination": "ui/src/mail/common/ui/select.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/ui/slider.tsx",
+      "blob": "c8883ac8fe253c443f62f61c83c59cccf78b3ae4",
+      "destination": "ui/src/mail/common/ui/slider.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/ui/sonner.tsx",
+      "blob": "13d967e6e953f29ea4f20b68294653f197edadc4",
+      "destination": "ui/src/mail/common/ui/sonner.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/ui/switch.tsx",
+      "blob": "23de8185311a310c03b57a90f89302a902ca8510",
+      "destination": "ui/src/mail/common/ui/switch.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_common/react/ui/tooltip.tsx",
+      "blob": "74c5615df0f39c670a49ece5aeffc6f630bcf129",
+      "destination": "ui/src/mail/common/ui/tooltip.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_mail/react/__tests__/accountUiReview.test.tsx",
+      "blob": "5feea1419d5bed81f277c1c713fefb1cceb32de6",
+      "destination": "ui/src/mail/settings/__tests__/accountUiReview.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_settings/react/__tests__/ai_mail_read_consent.test.tsx",
+      "blob": "794af82e29539242bf7d25b6a2c1c3fe778e9931",
+      "destination": "ui/src/mail/settings/__tests__/ai_mail_read_consent.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_settings/react/__tests__/mail_calendar_payload.test.tsx",
+      "blob": "f5fee32e1eaf59691146797dd2ed557bb2d31bc4",
+      "destination": "ui/src/mail/settings/__tests__/mail_calendar_payload.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_settings/react/__tests__/mail_panes_acceptance.test.tsx",
+      "blob": "bae339bc16b683ebeab124992bb2562a73c13523",
+      "destination": "ui/src/mail/settings/__tests__/mail_panes_acceptance.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_settings/react/__tests__/mail_top_level_pane.test.tsx",
+      "blob": "d5712991b4f36dda50bb4432dc7a22b6d82ee9d4",
+      "destination": "ui/src/mail/settings/__tests__/mail_top_level_pane.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_settings/react/__tests__/review_mail.test.tsx",
+      "blob": "03e31828365be3f77fe875dec1b866b24a16f263",
+      "destination": "ui/src/mail/settings/__tests__/review_mail.test.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_settings/react/mail_accounts.tsx",
+      "blob": "6a221df8c4e678e5971a882a861ab1c55ae06da0",
+      "destination": "ui/src/mail/settings/mail_accounts.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_settings/react/mail_behavior.test.ts",
+      "blob": "9cf9e9ae989330e442efa52867b0d858af531b5e",
+      "destination": "ui/src/mail/settings/mail_behavior.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_settings/react/mail_behavior.tsx",
+      "blob": "ec4479385d3fd52409209b36fd1b5f6d7682eb27",
+      "destination": "ui/src/mail/settings/mail_behavior.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_settings/react/mail_behavior_prefs.ts",
+      "blob": "51ecaee75ecff83cbe7aa21437fc268951c69e8c",
+      "destination": "ui/src/mail/settings/mail_behavior_prefs.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_settings/react/mail_calendar.tsx",
+      "blob": "6cc95630fc54b35ad404df10a1908d1e7e9ae5e1",
+      "destination": "ui/src/mail/settings/mail_calendar.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_settings/react/mail_overview.tsx",
+      "blob": "f2533f37b1bf8a28f9a53c33e6afae593251df62",
+      "destination": "ui/src/mail/settings/mail_overview.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_settings/react/mail_rules.tsx",
+      "blob": "aaf0ab8ea784817a11d37dcb73c19cf765220339",
+      "destination": "ui/src/mail/settings/mail_rules.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_settings/react/mail_security.tsx",
+      "blob": "f46244e501b48a0955f0b9ff907dd33106852397",
+      "destination": "ui/src/mail/settings/mail_security.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_settings/react/mail_settings_state.test.ts",
+      "blob": "029d271505ccaab17230fb60590385696cd3dba2",
+      "destination": "ui/src/mail/settings/mail_settings_state.test.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_settings/react/mail_settings_state.ts",
+      "blob": "3674b2f537cc35c1eb5c31a72b1a1028f26b8f28",
+      "destination": "ui/src/mail/settings/mail_settings_state.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": true
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_settings/react/mail_signatures.tsx",
+      "blob": "e40967b0f021ce911cbcd1a4f3ff70bf6bd4531e",
+      "destination": "ui/src/mail/settings/mail_signatures.tsx",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
+    },
+    {
+      "commit": "c2830251946a19c22b6bda4e680d9c91c905cf61",
+      "path": "maho-chromium/browser/resources/maho_settings/react/store.ts",
+      "blob": "0465e99c1646b6bcf3b7556cae4822da8581f45b",
+      "destination": "ui/src/mail/settings/store.ts",
+      "reuseMode": "owner-granted-copy",
+      "verbatim": false
     }
   ],
   "inspectedNotImported": [

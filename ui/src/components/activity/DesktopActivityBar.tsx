@@ -1,4 +1,4 @@
-import { Activity, Bot, FolderGit2, Globe, Monitor, PanelLeft, PanelLeftClose, Settings2, type LucideIcon } from "lucide-react";
+import { Activity, Bot, FolderGit2, Globe, Mail, Monitor, PanelLeft, PanelLeftClose, Settings2, type LucideIcon } from "lucide-react";
 import { useRef, type KeyboardEvent } from "react";
 
 import { cn } from "../../lib/cn";
@@ -28,6 +28,10 @@ export type DesktopActivityBarProps = {
   sidebarOpen?: boolean;
   onToggleSidebar?: () => void;
   onOpenResources?: () => void;
+  /** Opens (or focuses) the mail client tab. */
+  onOpenMail?: () => void;
+  /** Unread inbox mail across every account. */
+  mailBadge?: ActivityBadge;
   onOpenSettings?: () => void;
   /** macOS draws its traffic lights inside the top-left titlebar band (72px wide x 36px tall).
    * The rail clears that 36px vertical band so mode buttons sit cleanly beneath the lights, while
@@ -121,6 +125,8 @@ export function DesktopActivityBar({
   sidebarOpen = true,
   onToggleSidebar,
   onOpenResources,
+  onOpenMail,
+  mailBadge,
   onOpenSettings,
   isMac = false,
   supervisorBadgeTestId,
@@ -242,6 +248,19 @@ export function DesktopActivityBar({
       </div>
 
       <div className="mt-auto flex w-full flex-col items-center gap-1 px-1.5 pb-2 pt-1">
+        {onOpenMail ? (
+          <button
+            type="button"
+            aria-label="Mail"
+            title="Mail"
+            data-testid="activity-mail"
+            onClick={onOpenMail}
+            className="no-drag relative inline-flex size-9 items-center justify-center rounded-md transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <Mail className="size-4" aria-hidden="true" />
+            {mailBadge ? <RailBadge badge={mailBadge} testId="activity-mail-badge" /> : null}
+          </button>
+        ) : null}
         {onOpenResources ? (
           <button
             type="button"
