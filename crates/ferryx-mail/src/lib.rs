@@ -1,21 +1,15 @@
 // Copyright 2026 Maho Browser. All rights reserved.
 
-//! Real mail backend for the Chromium mail helper process.
-//!
-//! Foundation scope implemented here: account auth resolution, SQLCipher DB
-//! initialization from injected keys, IMAP folder/envelope sync, IDLE monitoring,
-//! progressive body backfill, and read helpers over the local model.
-//!
-//! TODO(deferred-mail-verticals): calendar, PGP, S/MIME, rules, templates,
-//! signatures, translation, send/compose, offline queue flushing, smart inbox,
-//! contacts, and llama-cpp-2 integration are intentionally out of this crate's
-//! current scope.
+//! Mail backend. Ported from Maho `maho/mail-core` (`Project-Maho/maho-browser@c2830251`);
+//! the host drives it through [`host`] and [`dispatch`].
 
 pub mod account;
 pub mod backfill;
 pub mod credentials;
+pub mod dispatch;
 pub mod error;
 pub mod ffi;
+pub mod host;
 pub mod oauth;
 pub mod otp;
 pub mod read;

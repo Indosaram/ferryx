@@ -7576,6 +7576,7 @@ impl DaemonServer {
                             | Ok(DaemonRequest::LayoutGet { .. })
                             | Ok(DaemonRequest::SubscribeRemoteEvents)
                             | Ok(DaemonRequest::SubscribeDag { .. })
+                            | Ok(DaemonRequest::SubscribeMail)
                             // The handover exchange itself never holds a guard: the commit waits
                             // for every guarded request to finish, so CommitHandover holding one
                             // would wait on itself.
@@ -9150,6 +9151,9 @@ impl DaemonServer {
                     capabilities.push(crate::hub_runtime::SUPERVISOR_GOAL_CAPABILITY.into());
                     capabilities.push(crate::hub_runtime::SUPERVISOR_REQUEST_CAPABILITY.into());
                     capabilities.push(crate::hub_runtime::SUPERVISOR_READ_CAPABILITY.into());
+                    if is_local {
+                        capabilities.push(super::mail_service::MAIL_CAPABILITY.into());
+                    }
                     capabilities.push(crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY.into());
                     capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY.into());
                     capabilities.push(crate::hub_runtime::SUPERVISOR_SETUP_CAPABILITY.into());
@@ -9999,6 +10003,49 @@ impl DaemonServer {
                 Ok(DaemonRequest::UnsubscribeDag { .. }) => {
                     DaemonResponse::UnsubscribeDagOk
                 }
+                // Mail is this machine's owner's: a paired peer never reads or sends it.
+                Ok(DaemonRequest::Mail { .. } | DaemonRequest::SubscribeMail) if !is_local => {
+                    DaemonResponse::Error {
+                        message: "Mail is available only over the local owner socket".into(),
+                        code: Some("MAIL_LOCAL_ONLY".into()),
+                        details: None,
+                    }
+                }
+                Ok(DaemonRequest::Mail { method, args }) => {
+                    match super::mail_service::call(&method, args).await {
+                        Ok(value) => DaemonResponse::MailOk { value },
+                        Err(error) => DaemonResponse::Error {
+                            message: error.message,
+                            code: Some(error.code.to_string()),
+                            details: error.details,
+                        },
+                    }
+                }
+                Ok(DaemonRequest::SubscribeMail) => {
+                    let events = match super::mail_service::ensure_open().await {
+                        Ok(events) => events,
+                        Err(error) => {
+                            let refusal = DaemonResponse::Error {
+                                message: error.message,
+                                code: Some(error.code.to_string()),
+                                details: error.details,
+                            };
+                            if let Ok(mut json) = serde_json::to_string(&refusal) {
+                                json.push('\n');
+                                let _ = write_half.write_all(json.as_bytes()).await;
+                                let _ = write_half.flush().await;
+                            }
+                            return;
+                        }
+                    };
+                    let mut ok = serde_json::to_string(&DaemonResponse::SubscribeMailOk).unwrap_or_default();
+                    ok.push('\n');
+                    if write_half.write_all(ok.as_bytes()).await.is_err() || write_half.flush().await.is_err() {
+                        return;
+                    }
+                    self.serve_mail_stream(&mut reader, &mut write_half, events.subscribe()).await;
+                    return;
+                }
                 Ok(DaemonRequest::Shutdown) => {
                     tracing::info!("Daemon shutdown requested over the control socket");
                     match self.persist_remote_sessions_at(self.remote_sessions_path.clone()).await {
@@ -10293,6 +10340,45 @@ impl DaemonServer {
         // Closing the socket is what stops the remote watcher; dropping alone would
         // leave the host streaming until its own transfer timeout.
         let _ = stream.socket.close(None).await;
+    }
+
+    /// Writes every mail event as a `DaemonStreamMessage::Mail` line until the client closes
+    /// its half or a write fails. A subscriber that falls behind the channel misses the
+    /// skipped events and is told so in the log; the UI re-reads its lists on the next event.
+    async fn serve_mail_stream<R, W>(
+        &self,
+        reader: &mut R,
+        write_half: &mut W,
+        mut events: tokio::sync::broadcast::Receiver<ferryx_mail::host::MailEvent>,
+    ) where
+        R: tokio::io::AsyncBufReadExt + Unpin,
+        W: tokio::io::AsyncWriteExt + Unpin,
+    {
+        let mut client_lines = reader.lines();
+        loop {
+            tokio::select! {
+                event = events.recv() => {
+                    let event = match event {
+                        Ok(event) => event,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "mail subscriber fell behind");
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    let Ok(mut json) = serde_json::to_string(&DaemonStreamMessage::Mail { event }) else { continue };
+                    json.push('\n');
+                    if write_half.write_all(json.as_bytes()).await.is_err() || write_half.flush().await.is_err() {
+                        break;
+                    }
+                }
+                line = client_lines.next_line() => {
+                    if !matches!(line, Ok(Some(_))) {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     async fn serve_dag_stream<R, W>(
