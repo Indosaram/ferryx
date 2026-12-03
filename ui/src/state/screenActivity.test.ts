@@ -290,7 +290,7 @@ describe("screen-rule agent detection contract (ui/src/state/screenActivity.test
     state = workspaceReducer(state, titleAction("OmO - orca-lite"));
     state = workspaceReducer(state, screenAction("idle", "prompt_idle", "omo"));
 
-    expect(resolveActivityIndicator(selectTabActivitySummaries(state)["tab-a"])).toBe("unread");
+    expect(resolveActivityIndicator(selectTabActivitySummaries(state)["tab-a"])).toBe("done");
 
     state = workspaceReducer(state, { type: "ACTIVATE_TAB", tabId: "tab-a" });
 
@@ -314,10 +314,10 @@ describe("screen-rule agent detection contract (ui/src/state/screenActivity.test
 
     state = workspaceReducer(state, { type: "ACTIVATE_TAB", tabId: "tab-b" });
     state = workspaceReducer(state, screenAction("idle", "prompt_idle", "omo"));
-    expect(resolveActivityIndicator(selectTabActivitySummaries(state)["tab-a"])).toBe("unread");
+    expect(resolveActivityIndicator(selectTabActivitySummaries(state)["tab-a"])).toBe("done");
   });
 
-  it("11. an unseen completion flips the tab to attention even while another session keeps working", () => {
+  it("11. an unseen completion preserves hasDone for Inbox while working wins the tab indicator", () => {
     // Two sessions share tab-a: session-a keeps working, session-b just finished unseen
     // (tab-b is the active tab, so neither completion is acknowledged by visibility).
     let state = twoSessionState("tab-b", "tab-a");
@@ -328,12 +328,12 @@ describe("screen-rule agent detection contract (ui/src/state/screenActivity.test
     state = workspaceReducer(state, screenAction("idle", "prompt_idle", "omo"));
 
     const summary = selectTabActivitySummaries(state)["tab-a"];
-    expect(summary).toMatchObject({ hasDone: true, hasWorking: true, hasUnread: true });
-    // The finished session wins the indicator over the still-running one.
-    expect(resolveActivityIndicator(summary)).toBe("unread");
+    expect(summary).toMatchObject({ hasDone: true, doneCount: 1, hasWorking: true, hasUnread: true });
+    // Live work wins the indicator while Inbox/badges still track the unseen completion.
+    expect(resolveActivityIndicator(summary)).toBe("working");
   });
 
-  it("12. an unseen completion flips the worktree row while another session keeps working", () => {
+  it("12. an unseen completion preserves hasDone on the worktree summary while working wins the indicator", () => {
     // session-a works on the active tab-b; session-b shares the worktree from non-visible tab-a
     // and finishes there, so its completion is unseen.
     let state = twoSessionState("tab-b", "tab-a");
@@ -342,8 +342,8 @@ describe("screen-rule agent detection contract (ui/src/state/screenActivity.test
     state = workspaceReducer(state, screenActionForSession("tab-a", "session-b", "idle", "prompt_idle"));
 
     const summary = selectWorktreeActivitySummaries(state)[worktree.path];
-    expect(summary).toMatchObject({ hasDone: true, hasWorking: true });
-    expect(resolveActivityIndicator(summary)).toBe("unread");
+    expect(summary).toMatchObject({ hasDone: true, doneCount: 1, hasWorking: true, hasUnread: true });
+    expect(resolveActivityIndicator(summary)).toBe("working");
   });
 
   it("7. title-only sessions keep working exactly as before (existing tests must stay green)", () => {
