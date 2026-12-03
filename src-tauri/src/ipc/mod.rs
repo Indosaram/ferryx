@@ -89,7 +89,7 @@ pub mod remote_desktop_host;
 pub mod remote_desktop;
 #[cfg(feature = "remote-desktop")]
 pub mod remote_desktop_codec;
-#[cfg(feature = "remote-desktop")]
+#[cfg(all(feature = "desktop", feature = "remote-desktop"))]
 pub mod remote_desktop_media;
 #[cfg(feature = "remote-desktop")]
 pub mod remote_desktop_stats;
