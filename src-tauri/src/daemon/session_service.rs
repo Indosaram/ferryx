@@ -709,7 +709,7 @@ pub struct DaemonSessionService {
     /// `watch_live` at install time.
     pub(super) agent_watch: Mutex<Option<Arc<crate::daemon::agent_observer::AgentObserverHub>>>,
     /// Explicit pane removal, never an agent exit inside a still-open shell.
-    pub(super) session_removed_sink: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    pub(super) session_removed_sink: Mutex<Option<crate::agent_control::events::RemovalSink>>,
     #[cfg(test)]
     pub(super) test_shell_command: parking_lot::Mutex<Option<portable_pty::CommandBuilder>>,
 }
@@ -895,7 +895,7 @@ impl DaemonSessionService {
         }
     }
 
-    pub(crate) fn set_session_removed_sink(&self, sink: Arc<dyn Fn(&str) + Send + Sync>) {
+    pub(crate) fn set_session_removed_sink(&self, sink: crate::agent_control::events::RemovalSink) {
         *self.session_removed_sink.lock() = Some(sink);
     }
 
@@ -3747,7 +3747,7 @@ impl DaemonSessionService {
                         };
                         if crate::ipc::agents::resolve_binary(
                             &plan.program,
-                            &crate::ipc::agents::search_paths(),
+                            crate::ipc::agents::search_paths(),
                         )
                         .is_none()
                         {

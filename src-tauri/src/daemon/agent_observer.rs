@@ -177,23 +177,28 @@ fn read_screen(terminals: &std::sync::Weak<TerminalService>, session_id: &str) -
     terminals.upgrade()?.output_hub().visible_screen_text(session_id)
 }
 
+#[derive(Clone, Copy)]
+struct PublishFlags {
+    quiet_elapsed: bool,
+    heartbeat: bool,
+    interrupted: bool,
+}
+
 fn publish_if_changed(
     bus: &AgentEventBus,
     session_id: &str,
     workspace_of: Option<&WorkspaceLookup>,
     provider: Option<&ProviderReport>,
     screen: &VisibleScreen,
-    quiet_elapsed: bool,
-    heartbeat: bool,
-    interrupted: bool,
+    flags: PublishFlags,
 ) {
     let mut draft = classify_screen(
-        provider, screen.cols, screen.rows, &screen.text, &screen.title, quiet_elapsed,
+        provider, screen.cols, screen.rows, &screen.text, &screen.title, flags.quiet_elapsed,
     );
     let is_live = matches!(draft.state, AgentControlState::Working | AgentControlState::Blocked);
     let expires = is_live.then(|| bus.lease_deadline(SESSION_STALE_MS));
     draft.outcome = provider.and_then(|report| report.outcome);
-    draft.interrupted = interrupted;
+    draft.interrupted = flags.interrupted;
     draft.lease_expires_at_ms = expires;
     // No idle timer writes: remove an old lease only on the edge leaving a live state.
     if is_live || bus.verified_lease(session_id).is_some() {
@@ -213,7 +218,7 @@ fn publish_if_changed(
         Some(previous) => !previous.same_reading(&draft),
         None => true,
     };
-    if changed || (heartbeat && is_live) {
+    if changed || (flags.heartbeat && is_live) {
         bus.publish(draft);
     }
 }
@@ -300,11 +305,13 @@ async fn observe_session(
                             workspace_of.as_ref(),
                             Some(&provider),
                             &screen,
-                            false,
-                            false,
-                            matches!(update.state.origin,
-                                crate::daemon::protocol::AgentStateOrigin::ManualReset
-                                | crate::daemon::protocol::AgentStateOrigin::ProcessReleased),
+                            PublishFlags {
+                                quiet_elapsed: false,
+                                heartbeat: false,
+                                interrupted: matches!(update.state.origin,
+                                    crate::daemon::protocol::AgentStateOrigin::ManualReset
+                                    | crate::daemon::protocol::AgentStateOrigin::ProcessReleased),
+                            },
                         );
                         quiet_done = false;
                     }
@@ -328,7 +335,7 @@ async fn observe_session(
                     .is_some_and(|state| matches!(state.origin,
                         crate::daemon::protocol::AgentStateOrigin::ManualReset
                         | crate::daemon::protocol::AgentStateOrigin::ProcessReleased));
-                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, false, false, interrupted);
+                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, PublishFlags { quiet_elapsed: false, heartbeat: false, interrupted });
                 dirty = false;
             }
             _ = tokio::time::sleep_until(quiet_at), if !dirty && !quiet_done => {
@@ -338,7 +345,7 @@ async fn observe_session(
                     .is_some_and(|state| matches!(state.origin,
                         crate::daemon::protocol::AgentStateOrigin::ManualReset
                         | crate::daemon::protocol::AgentStateOrigin::ProcessReleased));
-                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, true, false, interrupted);
+                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, PublishFlags { quiet_elapsed: true, heartbeat: false, interrupted });
                 quiet_done = true;
             }
             _ = tokio::time::sleep_until(heartbeat_at), if is_live => {
@@ -350,7 +357,7 @@ async fn observe_session(
                     .is_some_and(|state| matches!(state.origin,
                         crate::daemon::protocol::AgentStateOrigin::ManualReset
                         | crate::daemon::protocol::AgentStateOrigin::ProcessReleased));
-                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, quiet_done, true, interrupted);
+                publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, PublishFlags { quiet_elapsed: quiet_done, heartbeat: true, interrupted });
                 heartbeat_at = tokio::time::Instant::now() + timing.heartbeat;
             }
         }

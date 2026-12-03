@@ -402,6 +402,9 @@ impl SessionStamps {
 /// Receives a session's stamps whenever a reading changes them.
 pub type StampSink = Arc<dyn Fn(&str, &SessionStamps) + Send + Sync>;
 
+/// Receives the session id whenever `remove_session` clears a pane from the bus.
+pub type RemovalSink = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// One update folded into the batch: stamps keep only the newest per session, observations keep
 /// every row in arrival order (a replay is a sequence, not a set).
 fn push_update(batch: &mut JournalBatch, update: JournalUpdate) {
@@ -485,7 +488,7 @@ pub struct AgentEventBus {
     /// The durable journal's receiver of logged observations. Installed by the same writer that
     /// takes the stamps, so the journal keeps one writer.
     observation_sink: Mutex<Option<ObservationSink>>,
-    removal_sink: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    removal_sink: Mutex<Option<RemovalSink>>,
     tx: broadcast::Sender<AgentObservation>,
     /// Advisory `referenceHistoryChanged` frames. A relay forwards these bytes opaquely.
     history_tx: broadcast::Sender<String>,
@@ -946,7 +949,7 @@ impl AgentEventBus {
         *self.observation_sink.lock() = Some(sink);
     }
 
-    pub fn set_removal_sink(&self, sink: Arc<dyn Fn(&str) + Send + Sync>) {
+    pub fn set_removal_sink(&self, sink: RemovalSink) {
         *self.removal_sink.lock() = Some(sink);
     }
 

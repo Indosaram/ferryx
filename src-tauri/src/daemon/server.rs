@@ -4308,7 +4308,7 @@ enum StreamStatusSource {
     Paired {
         updates: tokio::sync::watch::Receiver<crate::terminal::paired_runtime::PairedRecoveryOutcome>,
         descriptor: crate::terminal::paired_daemon::Descriptor,
-        initial: crate::terminal::paired_runtime::PairedRecoveryOutcome,
+        initial: Box<crate::terminal::paired_runtime::PairedRecoveryOutcome>,
     },
     Remote {
         updates: tokio::sync::watch::Receiver<crate::terminal::remote::RemoteSessionDetails>,
@@ -4709,7 +4709,7 @@ impl DaemonServer {
                     match observations.recv().await {
                         Ok(observation) => {
                             observations_seen = observations_seen.wrapping_add(1);
-                            if observations_seen % 64 == 0 && !shown.is_empty() {
+                            if observations_seen.is_multiple_of(64) && !shown.is_empty() {
                                 if let Some(sessions) = prune_sessions.upgrade() {
                                     let current = observation.session_id.as_str();
                                     shown.retain(|session_id, _| {
@@ -11043,7 +11043,7 @@ impl DaemonServer {
             Some(StreamStatusSource::Paired {
                 updates,
                 descriptor,
-                initial,
+                initial: Box::new(initial),
             })
         } else if let Ok(updates) = self.terminal_service.remote().subscribe(&session_id) {
             Some(StreamStatusSource::Remote { updates })
@@ -11850,19 +11850,19 @@ mod protocol_release_tests {
             include_str!("../remote/reference_chat/fixtures/claude/prompt/approval-command.screen");
         const IDLE_TURN_SCREEN: &str = "❯ list it\n\n⏺ Listed the directory.\n  It has README.md and src.\n\n✻ Baked for 4s · done 4:03 PM\n\n\n────────────────────────────────────────\n❯\n────────────────────────────────────────\n  ⏸ manual mode on · ? for shortcuts · ← for agents\n";
 
-        let root = crate::ipc::run_blocking(|| {
+        let (root, data_dir) = crate::ipc::run_blocking(|| {
             let root = tempfile::Builder::new()
                 .prefix("fx-sib-e2e")
                 .tempdir_in("/tmp")
                 .unwrap();
             std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-            Ok(root)
+            let data_dir = root.path().join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Ok((root, data_dir))
         })
         .await
         .unwrap();
-        let data_dir = root.path().join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let config_path = data_dir.join("config");
         let auth_path = data_dir.join("auth");
 

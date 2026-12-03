@@ -646,6 +646,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
                 "agentControlEpochCursorV1",
                 "agentControlReceiptsV1",
                 "agentControlAckV1",
+                "agentControlEpisodeAckV1",
                 "supervisorFenceV1",
                 "agentControlSpawnV1",
                 "browserRemoteV1"

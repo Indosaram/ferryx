@@ -306,7 +306,7 @@ async fn invariant_2_episode_ack_advances_last_seen_for_local_ssh_and_paired_ses
     let cases = [
         ("local-gui-1", None),
         ("ssh-pane-1", Some(OutcomeAckError::NoMirror)),
-        ("daemon-session:paired-1", None),
+        ("paired-session-1", None),
     ];
 
     for (session_id, ack_error) in cases {
