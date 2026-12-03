@@ -70,7 +70,7 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn decrypt(key: &[u8; 32], ciphertext: &[u8], nonce_bytes: &[u8]) -> Result<String> {
+pub(crate) fn decrypt(key: &[u8; 32], ciphertext: &[u8], nonce_bytes: &[u8]) -> Result<String> {
     if nonce_bytes.len() != 12 {
         return Err(MailFfiError::CredentialDecrypt(
             "invalid nonce length".into(),

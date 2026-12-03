@@ -76,6 +76,35 @@ pub async fn ensure_open() -> Result<ferryx_mail::host::EventSender, IpcError> {
     OPENED.get_or_init(|| opened).clone()
 }
 
+/// Imports a Maho Mail store as this machine's mail store. Allowed only before the store has
+/// ever been created here: the import never merges into or replaces live mail.
+///
+/// `plain_copy` is Maho's `maho_mail.db` already decrypted to plain SQLite (the CLI runs
+/// `sqlcipher_export`); `legacy_key` is Maho's `.encryption_key` (32 bytes). The copy is
+/// removed after the import, success or not.
+pub async fn import_legacy(plain_copy: PathBuf, legacy_key: Vec<u8>) -> Result<serde_json::Value, IpcError> {
+    let failed = |message: String| IpcError::new(IpcErrorCode::Custom("MAIL_IMPORT_FAILED".into()), message);
+    if OPENED.get().is_some() {
+        return Err(failed("the mail store is already open; import into a machine that has no Ferryx mail yet".into()));
+    }
+    let legacy_key: [u8; 32] = legacy_key
+        .as_slice()
+        .try_into()
+        .map_err(|_| failed("the Maho credential key must be 32 bytes".into()))?;
+    crate::ipc::run_blocking(move || {
+        let dir = data_dir().ok_or_else(|| failed("no Ferryx data directory".into()))?;
+        let keystore = keystore::platform(&dir.join("mail"));
+        let result = store_key(keystore.as_ref()).and_then(|key| {
+            ferryx_mail::legacy_import::import_legacy_store(&plain_copy, &ferryx_mail::host::db_path(&dir), &legacy_key, &key)
+                .map_err(|error| failed(error.to_string()))
+        });
+        let _ = std::fs::remove_file(&plain_copy);
+        let report = result?;
+        Ok(serde_json::to_value(report).unwrap_or_default())
+    })
+    .await
+}
+
 /// Runs one mail UI method. `args` is the method's positional argument array.
 pub async fn call(method: &str, args: serde_json::Value) -> Result<serde_json::Value, IpcError> {
     ensure_open().await?;

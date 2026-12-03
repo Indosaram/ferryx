@@ -1808,6 +1808,14 @@ pub enum DaemonRequest {
     /// required) as `DaemonStreamMessage::Mail` frames until the client disconnects. Local owner
     /// socket only. Gated by `mailV1`.
     SubscribeMail,
+    /// One-time import of a decrypted Maho Mail store before this machine's mail store exists.
+    /// Local owner socket only. Gated by `mailV1`.
+    #[serde(rename_all = "camelCase")]
+    MailImportLegacy {
+        plain_copy: std::path::PathBuf,
+        #[serde(with = "base64_serde")]
+        legacy_key: Vec<u8>,
+    },
     #[serde(rename_all = "camelCase")]
     SubscribeDag {
         workspace_id: String,

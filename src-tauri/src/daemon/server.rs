@@ -10004,7 +10004,7 @@ impl DaemonServer {
                     DaemonResponse::UnsubscribeDagOk
                 }
                 // Mail is this machine's owner's: a paired peer never reads or sends it.
-                Ok(DaemonRequest::Mail { .. } | DaemonRequest::SubscribeMail) if !is_local => {
+                Ok(DaemonRequest::Mail { .. } | DaemonRequest::SubscribeMail | DaemonRequest::MailImportLegacy { .. }) if !is_local => {
                     DaemonResponse::Error {
                         message: "Mail is available only over the local owner socket".into(),
                         code: Some("MAIL_LOCAL_ONLY".into()),
@@ -10013,6 +10013,16 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::Mail { method, args }) => {
                     match super::mail_service::call(&method, args).await {
+                        Ok(value) => DaemonResponse::MailOk { value },
+                        Err(error) => DaemonResponse::Error {
+                            message: error.message,
+                            code: Some(error.code.to_string()),
+                            details: error.details,
+                        },
+                    }
+                }
+                Ok(DaemonRequest::MailImportLegacy { plain_copy, legacy_key }) => {
+                    match super::mail_service::import_legacy(plain_copy, legacy_key).await {
                         Ok(value) => DaemonResponse::MailOk { value },
                         Err(error) => DaemonResponse::Error {
                             message: error.message,

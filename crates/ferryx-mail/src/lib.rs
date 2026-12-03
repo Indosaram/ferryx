@@ -10,6 +10,7 @@ pub mod dispatch;
 pub mod error;
 pub mod ffi;
 pub mod host;
+pub mod legacy_import;
 pub mod oauth;
 pub mod otp;
 pub mod read;

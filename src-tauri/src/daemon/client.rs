@@ -970,6 +970,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::SupervisorReadV1 { .. } => "supervisorReadV1",
         DaemonRequest::Mail { .. } => "mail",
         DaemonRequest::SubscribeMail => "subscribeMail",
+        DaemonRequest::MailImportLegacy { .. } => "mailImportLegacy",
         DaemonRequest::LaneLifecycle { .. } => "laneLifecycle",
         DaemonRequest::SupervisorConverseV1 { .. } => "supervisorConverseV1",
         DaemonRequest::SupervisorSetup { .. } => "supervisorSetup",
@@ -1218,7 +1219,7 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         DaemonRequest::ReferenceChat { .. } => REFERENCE_CHAT_REQUEST_TIMEOUT,
         // A mail method can be an SMTP send (lettre's own 10 s connect plus the DATA phase), an
         // IMAP round trip with an OAuth refresh, a full-folder sync or an AI call.
-        DaemonRequest::Mail { .. } => MAIL_REQUEST_TIMEOUT,
+        DaemonRequest::Mail { .. } | DaemonRequest::MailImportLegacy { .. } => MAIL_REQUEST_TIMEOUT,
         DaemonRequest::LayoutGet {
             after_revision: Some(_),
             ..
