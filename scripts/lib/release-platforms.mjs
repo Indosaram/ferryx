@@ -729,6 +729,15 @@ export FFMPEG_DIR="$cli_ffmpeg_prefix"
 export LD_LIBRARY_PATH="$cli_ffmpeg_prefix/lib\${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 bun "$source_dir/scripts/stage-ffmpeg.mjs" --target x86_64-unknown-linux-gnu --prefix "$cli_ffmpeg_prefix" --prune
 bun "$source_dir/scripts/stage-ffmpeg.mjs" --target x86_64-unknown-linux-gnu --check
+# libpipewire is linked (and shipped below) from a copy built against the same floor: the release
+# host's own libpipewire needs glibc 2.34+ symbols, which lld refuses under the 2.28 target.
+cli_pipewire_prefix="$ffmpeg_cache/pipewire-$(sha256sum "$source_dir/scripts/build-pipewire-glibc-floor.sh" | cut -c1-16)-zig-$(zig version)-glibc2.28-x86_64"
+if [ ! -s "$cli_pipewire_prefix/build-receipt.txt" ]; then
+  rm -rf "$cli_pipewire_prefix" "$cli_pipewire_prefix.build"
+  FERRYX_PIPEWIRE_GLIBC=2.28 bash "$source_dir/scripts/build-pipewire-glibc-floor.sh" "$cli_pipewire_prefix" "$cli_pipewire_prefix.build"
+  rm -rf "$cli_pipewire_prefix.build"
+fi
+export RUSTFLAGS="\${RUSTFLAGS:+$RUSTFLAGS }-L native=$cli_pipewire_prefix/lib"
 export PKG_CONFIG_ALLOW_CROSS=1
 cargo zigbuild --target x86_64-unknown-linux-gnu.2.28 --manifest-path "$source_dir/src-tauri/Cargo.toml" --release --no-default-features --features remote-desktop --bin ferryx-cli
 cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ferryx-cli" "$out_dir/ferryx-cli-linux-amd64"
@@ -742,7 +751,7 @@ if [ -n "$cli_extra_needed" ]; then
   echo "ferryx-cli-linux-amd64 must link only the C runtime and remote-desktop stack; it also needs: $cli_extra_needed" >&2
   exit 1
 fi
-# Bundle FFmpeg (rpath $ORIGIN/ffmpeg) plus the host's libpipewire-0.3.so.0. Both are NEEDED
+# Bundle FFmpeg (rpath $ORIGIN/ffmpeg) plus the glibc-floor libpipewire-0.3.so.0. Both are NEEDED
 # by the CLI: a headless server without PipeWire installed could not even start the binary
 # (ld.so fails before main), so the copy ships as before and the glibc gate below covers it.
 cli_bundle_dir="$workspace/cli-bundle"
@@ -753,10 +762,10 @@ if [ -d "$source_dir/${FFMPEG_PAYLOAD_REL}/x86_64-unknown-linux-gnu/runtime" ]; 
   cp -a "$source_dir/${FFMPEG_PAYLOAD_REL}/x86_64-unknown-linux-gnu/runtime/." "$cli_bundle_dir/ffmpeg/"
 fi
 cp -a "$source_dir/${FFMPEG_PAYLOAD_REL}/x86_64-unknown-linux-gnu/legal" "$cli_bundle_dir/ffmpeg-legal"
-pw_lib="$(ldd "$out_dir/ferryx-cli-linux-amd64" 2>/dev/null | awk '/libpipewire-0\\.3\\.so\\.0/ && $3 ~ /^\\// { print $3; exit }' || true)"
+pw_lib="$cli_pipewire_prefix/lib/libpipewire-0.3.so.0"
 if printf '%s\\n' "$cli_needed" | grep -qx 'libpipewire-0\\.3\\.so\\.0'; then
-  if [ -z "$pw_lib" ] || [ ! -r "$pw_lib" ]; then
-    echo "ferryx-cli-linux-amd64 links libpipewire-0.3.so.0 but ldd resolved no readable path for it" >&2
+  if [ ! -r "$pw_lib" ]; then
+    echo "ferryx-cli-linux-amd64 links libpipewire-0.3.so.0 but the glibc-floor build has none at $pw_lib" >&2
     exit 1
   fi
   cp -L "$pw_lib" "$cli_bundle_dir/ffmpeg/libpipewire-0.3.so.0"
