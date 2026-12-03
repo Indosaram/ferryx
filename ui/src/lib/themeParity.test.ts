@@ -13,12 +13,20 @@ import {
   setThemeDraftPreview,
 } from "./appearanceSettings";
 import { applyAppThemeCss, clearAppThemeCss, themeCssLoadsRemoteFiles, themeCssValueFetches } from "./themeCss";
-import { parseThemeDocument } from "./themeDocument";
+import { parseThemeColor, parseThemeDocument, parseLegacyThemeDocument } from "./themeDocument";
 import {
   buildThemePreviewGradient,
   contrastRatio,
   createVividThemeColors,
   CURATED_THEMES,
+  getDefaultThemeColors,
+  getThemeColorsForMode,
+  resolveDocumentRoles,
+  themeColorsToTerminalPalette,
+  themeTokensWithCompanions,
+  toCanonicalThemeColor,
+  THEME_COLOR_ROLES,
+  RESERVED_THEME_IDS,
   parseColorToRgb,
   parseT3ThemeFile,
   previewColorsOf,
@@ -182,5 +190,106 @@ describe("App-wide CSS sanitizer & appearance runtime parity fixes", () => {
       activeCustomThemeId: darkDoc.id,
     });
     expect(envChoice.doc?.id).toBe(darkDoc.id);
+  });
+});
+
+const full = { version: 1, id: "test-theme", name: "Test", appearance: "dark", colors: { canvas: "#111" } };
+function parsed(raw: unknown) {
+  const result = parseT3ThemeFile(raw);
+  if (!result.ok) throw new Error(JSON.stringify(result.errors));
+  return result;
+}
+
+describe("pinned T3 ThemeFile boundaries and bridge", () => {
+  it.each(["a", "a".repeat(48), "t3-soft", "t3-soft-blue"])("accepts id %s", id => {
+    expect(parsed({ ...full, id }).doc.id).toBe(id);
+  });
+  it.each([
+    [{ ...full, version: undefined }, "version"],
+    [{ ...full, version: 2 }, "version"],
+    [{ ...full, id: undefined }, "id"],
+    [{ ...full, appearance: undefined }, "appearance"],
+    [{ ...full, colors: {} }, "colors"],
+    [{ ...full, colors: { foo: "red" } }, "colors.foo"],
+    [{ ...full, colors: { canvas: "var(--accent)" } }, "colors.canvas"],
+    [{ ...full, variants: { dark: { canvas: "red" } } }, "variants.dark"],
+    [{ ...full, variants: { light: { foo: "red" } } }, "variants.light.foo"],
+    [{ ...full, collection: { id: "bad id", label: "Title" } }, "collection"],
+    [{ ...full, collection: { id: "ok", label: " " } }, "collection"],
+    [{ ...full, id: "a".repeat(49) }, "id"],
+    [{ ...full, name: "a".repeat(49) }, "name"],
+  ])("rejects malformed input with path %s", (input, path) => {
+    const result = parseT3ThemeFile(input);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.errors.map(e => e.path)).toContain(path);
+  });
+  it("rejects the exact pinned plus legacy reserved ids for user files", () => {
+    expect([...RESERVED_THEME_IDS].sort()).toEqual(["system", "light", "dark", "t3-chat", "grove", "ocean", "ember", "iris", "t3-chat-dark", "t3-grove", "t3-ocean", "t3-ember", "t3-iris", "charcoal", "t3-code"].sort());
+    for (const id of RESERVED_THEME_IDS) expect(parseT3ThemeFile({ ...full, id }).ok).toBe(false);
+  });
+  it("measures CSS in JS UTF-16 code units, not UTF-8 bytes", () => {
+    const css = "漢😀".repeat(33333) + "é";
+    expect(css.length).toBe(100000);
+    expect(parsed({ ...full, css }).doc.css).toBe(css);
+    expect(parseT3ThemeFile({ ...full, css: css + "a" }).ok).toBe(false);
+  });
+  it("separates full, versionless seeded shorthand and old stored documents", () => {
+    const shorthand = parsed({ name: "Seed", appearance: "dark", canvas: "#111", accent: "red" });
+    expect(shorthand.doc.seed).toBeDefined();
+    expect(shorthand.definition.colors.surface).not.toBe(getDefaultThemeColors("dark").surface);
+    const old = { version: 1, id: "x".repeat(64), name: "x".repeat(64), base: "dark", tokens: { "--background": "red" } };
+    expect(parseLegacyThemeDocument(old)).toMatchObject({ ok: true, doc: old });
+    expect(parseT3ThemeFile(old).ok).toBe(false);
+    expect(parseLegacyThemeDocument(full).ok).toBe(false);
+  });
+  it.each(["apple-frost", "claude-desktop-dark"])("uses upstream defaults for missing search roles in %s", id => {
+    const theme = parsed({ ...full, id, appearance: id === "apple-frost" ? "light" : "dark" });
+    const defaults = getDefaultThemeColors(theme.definition.appearance);
+    for (const role of THEME_COLOR_ROLES.filter(r => r.startsWith("searchMatch"))) {
+      expect(theme.definition.colors[role]).toBe(defaults[role]);
+    }
+    expect(Object.keys(theme.definition.colors)).toHaveLength(61);
+  });
+  it("does not regenerate sparse variants even if canvas and accent are present", () => {
+    const theme = parsed({ ...full, variants: { light: { canvas: "black", accent: "red" } } });
+    expect(theme.definition.variants?.light?.surface).toBe(getDefaultThemeColors("light").surface);
+    expect(theme.definition.variants?.light?.text).toBe(getDefaultThemeColors("light").text);
+  });
+  it("reports unsupported mode rather than returning a dark palette as light", () => {
+    const theme = parsed(full);
+    expect(getThemeColorsForMode(theme.definition, "light")).toBeNull();
+    expect(resolveDocumentRoles(theme.doc, "light")).toEqual(theme.definition.colors);
+  });
+  it("preserves gallery metadata, roles and compatibility fields through storage and export", () => {
+    const theme = parsed({ ...full, author: "Theme Author", description: "A palette", variants: { light: { canvas: "white" } } });
+    expect(theme.doc.base).toBe("dark");
+    expect(theme.doc.cssScope).toBe("app");
+    expect(theme.doc.tokens["--background"]).toBe(theme.doc.colors.canvas);
+    const stored = parseThemeDocument(JSON.parse(JSON.stringify(theme.doc)));
+    expect(stored.ok).toBe(true);
+    if (!stored.ok) return;
+    const exported = JSON.parse(serializeToT3ThemeFile(stored.doc));
+    expect(exported.author).toBe("Theme Author");
+    expect(exported.description).toBe("A palette");
+    expect(exported.variants.light).toBeDefined();
+    expect(parsed(exported).definition.colors.canvas).toBe(theme.definition.colors.canvas);
+  });
+  it("preserves authored low contrast and alpha with explicit RGB/alpha companions", () => {
+    const theme = parsed({ ...full, colors: { canvas: "white", text: "white", accent: "transparent", border: "rgb(10 20 30 / 25%)", terminalBackground: "rgb(0 0 0 / 50%)", terminalForeground: "transparent" } });
+    const tokens = themeColorsToFerryxTokens(theme.definition.colors);
+    expect(tokens["--chat-foreground"]).toBe(theme.definition.colors.text);
+    expect(parseThemeColor(tokens["--border"])?.[3]).toBe(.25);
+    const companions = themeTokensWithCompanions(tokens);
+    expect(companions["--border-alpha"]).toBe("0.25");
+    expect(companions["--border-rgb"]).toBe("10, 20, 30");
+    expect(companions["--primary-alpha"]).toBe("0");
+    expect(themeColorsToTerminalPalette(theme.definition.colors)).toMatchObject({ background: "#808080", foreground: "#ffffff" });
+    expect(parseThemeDocument(theme.doc).ok).toBe(true);
+  });
+  it("normalizes wide-gamut colors without clipping to an sRGB red", () => {
+    const p3 = toCanonicalThemeColor("color(display-p3 1 0 0 / 25%)")!;
+    expect(p3).toMatch(/^oklch\(/);
+    expect(p3).not.toBe(toCanonicalThemeColor("rgb(255 0 0 / 25%)"));
+    expect(parseThemeColor(p3)?.[3]).toBe(.25);
   });
 });

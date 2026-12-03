@@ -1,5 +1,5 @@
 import { referenceNativeKindFromRegistryId, referenceNativeKindIsNative } from "../remote/chat/referenceTypes";
-import { getMigratedItem } from "./storageKeys";
+import { APPEARANCE_SETTINGS_STORAGE_KEY, getMigratedItem } from "./storageKeys";
 import { ANNOUNCE_LEVELS, isAnnounceLevel, type AnnounceLevel } from "../remote/chat/messages/announcer";
 
 export const PANE_CHAT_LAST_AGENT_STORAGE_KEY = "ferryx.paneChat.lastAgent";
@@ -7,6 +7,37 @@ export const PANE_CHAT_LAST_AGENT_STORAGE_KEY = "ferryx.paneChat.lastAgent";
 export const PANE_CHAT_TOOL_CALL_VISIBILITY_STORAGE_KEY = "ferryx.paneChat.toolCallVisibility";
 /** Screen reader announcements (t3code Settings -> Chat). Device-local, like the reference. */
 export const PANE_CHAT_ANNOUNCE_LEVEL_STORAGE_KEY = "ferryx.paneChat.announceLevel";
+export const PANE_CHAT_RENDER_MATH_STORAGE_KEY = "ferryx.paneChat.renderMath";
+
+/** Read the legacy value before appearance migration rewrites its source. */
+export function loadRenderMath(store: Storage | null = storage()): boolean {
+  try {
+    const current = store?.getItem(PANE_CHAT_RENDER_MATH_STORAGE_KEY);
+    if (current !== null && current !== undefined) return current !== "false";
+    const raw = store?.getItem(APPEARANCE_SETTINGS_STORAGE_KEY);
+    const legacy: unknown = raw ? JSON.parse(raw) : null;
+    const value = legacy && typeof legacy === "object" && "renderMath" in legacy
+      && typeof legacy.renderMath === "boolean" ? legacy.renderMath : true;
+    if (raw) store?.setItem(PANE_CHAT_RENDER_MATH_STORAGE_KEY, String(value));
+    return value;
+  } catch (error) {
+    console.warn("Could not migrate chat math preference", error);
+    // A failed write must not change the legacy preference for this load.
+    try {
+      const legacy = JSON.parse(store?.getItem(APPEARANCE_SETTINGS_STORAGE_KEY) ?? "null");
+      return typeof legacy?.renderMath === "boolean" ? legacy.renderMath : true;
+    } catch { return true; }
+  }
+}
+
+export function saveRenderMath(value: boolean, store: Storage | null = storage()): void {
+  try {
+    store?.setItem(PANE_CHAT_RENDER_MATH_STORAGE_KEY, String(value));
+    announcePaneChatPreferenceChange();
+  } catch (error) {
+    console.warn("Could not persist chat math preference", error);
+  }
+}
 /** Fires in this window when either chat preference changes, so a mounted pane re-reads it. */
 export const PANE_CHAT_PREFERENCES_EVENT = "ferryx-pane-chat-preferences";
 
@@ -90,6 +121,7 @@ export function subscribePaneChatPreferences(listener: () => void): () => void {
       event.key === null ||
       event.key === PANE_CHAT_TOOL_CALL_VISIBILITY_STORAGE_KEY ||
       event.key === PANE_CHAT_ANNOUNCE_LEVEL_STORAGE_KEY
+      || event.key === PANE_CHAT_RENDER_MATH_STORAGE_KEY
     ) {
       listener();
     }

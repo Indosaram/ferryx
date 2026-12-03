@@ -5,6 +5,11 @@ import type { ThemeDocumentV1 } from "./themeDocument";
  * Client for the t3code community theme store (t3themes.com, sourced from
  * SunkenInTime/t3-themes). Themes are plain t3code v1 JSON, so the only work here is
  * discovery and download: `parseT3ThemeFile` already owns format compatibility.
+ *
+ * Discovery tracks the live `main` branch, while validation enforces the pinned
+ * T3Code ThemeFile v1 contract (`parseT3ThemeFile`): a theme whose `css` exceeds
+ * 100_000 JS UTF-16 code units, or that carries an unknown role / invalid color,
+ * is skipped rather than repaired.
  */
 const STORE_DATES_URL = "https://t3themes.com/theme-dates.json";
 const STORE_RAW_BASE = "https://raw.githubusercontent.com/SunkenInTime/t3-themes/main/themes";
@@ -29,7 +34,10 @@ export type T3StoreError = {
 };
 
 export type T3StoreTheme = {
+  /** Canonical, validated T3Code theme id from the file contents (`doc.id`). */
   id: string;
+  /** Store file key (`<id>` in `<id>.json`) this theme was downloaded from. */
+  sourcePath: string;
   name: string;
   author: string | null;
   description: string | null;
@@ -98,20 +106,21 @@ function readTree(raw: unknown): Array<{ id: string; addedAt: number }> | null {
   return rows;
 }
 
-function swatchesFor(raw: unknown): string[] {
+/** Authored colors first (they keep the author's notation), canonical roles as fallback. */
+function swatchesFor(raw: unknown, doc: ThemeDocumentV1): string[] {
   const colors = isRecord(raw) && isRecord(raw.colors) ? raw.colors : {};
   const swatches: string[] = [];
   for (const role of SWATCH_ROLES) {
     const value = colors[role];
     if (typeof value === "string" && value.trim()) swatches.push(value.trim());
   }
+  if (swatches.length === 0) {
+    for (const role of SWATCH_ROLES) {
+      const value = doc.colors?.[role];
+      if (typeof value === "string" && value.trim()) swatches.push(value.trim());
+    }
+  }
   return swatches;
-}
-
-function textField(raw: unknown, key: string): string | null {
-  if (!isRecord(raw)) return null;
-  const value = raw[key];
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
 /** Maps `tasks` with at most `limit` in flight, preserving input order. */
@@ -138,23 +147,29 @@ async function loadOne(fetchImpl: T3StoreFetch, entry: { id: string; addedAt: nu
   }
   const parsed = parseT3ThemeFile(raw);
   if (!parsed.ok) return null;
+  const doc = parsed.doc;
   return {
-    id: entry.id,
-    name: textField(raw, "name") ?? parsed.doc.name,
-    author: textField(raw, "author"),
-    description: textField(raw, "description"),
-    base: parsed.doc.base,
+    // The validated document id wins: it is the id every consumer stores, and the file
+    // key stays available as provenance instead of silently shadowing it.
+    id: doc.id,
+    sourcePath: entry.id,
+    name: doc.name,
+    author: doc.author ?? null,
+    description: doc.description ?? null,
+    base: doc.base,
     addedAt: entry.addedAt,
-    swatches: swatchesFor(raw),
-    doc: parsed.doc,
+    swatches: swatchesFor(raw, doc),
+    doc,
   };
 }
 
 let catalogCache: { themes: T3StoreTheme[]; skipped: number } | null = null;
 let catalogInflight: Promise<T3StoreCatalogResult> | null = null;
+let cacheEpoch = 0;
 
 /** Test hook: the catalog is cached for the process lifetime. */
 export function resetT3StoreCache() {
+  cacheEpoch += 1;
   catalogCache = null;
   catalogInflight = null;
 }
@@ -162,7 +177,8 @@ export function resetT3StoreCache() {
 export async function loadT3StoreCatalog(options?: { fetchImpl?: T3StoreFetch }): Promise<T3StoreCatalogResult> {
   if (catalogCache) return { ok: true, ...catalogCache };
   if (catalogInflight) return catalogInflight;
-  catalogInflight = (async (): Promise<T3StoreCatalogResult> => {
+  const epoch = cacheEpoch;
+  const currentInflight = (async (): Promise<T3StoreCatalogResult> => {
     const fetchImpl = options?.fetchImpl ?? (fetch as unknown as T3StoreFetch);
     let entries: Array<{ id: string; addedAt: number }> | null = null;
     let datesError: T3StoreError | null = null;
@@ -190,19 +206,28 @@ export async function loadT3StoreCatalog(options?: { fetchImpl?: T3StoreFetch })
       return true;
     });
     const loaded = await mapLimit(unique, MAX_PARALLEL, (entry) => loadOne(fetchImpl, entry));
-    const themes = loaded.filter((theme): theme is T3StoreTheme => theme !== null);
+    // Two store files may declare the same document id; the first one in store order wins
+    // so the catalog never holds duplicate ids.
+    const themes: T3StoreTheme[] = [];
+    const canonicalIds = new Set<string>();
+    for (const theme of loaded) {
+      if (!theme || canonicalIds.has(theme.id)) continue;
+      canonicalIds.add(theme.id);
+      themes.push(theme);
+    }
     const skipped = unique.length - themes.length;
     if (themes.length === 0) {
       return { ok: false, error: { code: "empty", message: "No t3code store theme could be imported." } };
     }
     themes.sort((a, b) => b.addedAt - a.addedAt || a.name.localeCompare(b.name));
-    catalogCache = { themes, skipped };
+    if (epoch === cacheEpoch) catalogCache = { themes, skipped };
     return { ok: true, themes, skipped };
   })();
+  catalogInflight = currentInflight;
   try {
-    return await catalogInflight;
+    return await currentInflight;
   } finally {
-    catalogInflight = null;
+    if (catalogInflight === currentInflight) catalogInflight = null;
   }
 }
 
@@ -210,7 +235,19 @@ export function filterT3StoreThemes(themes: ReadonlyArray<T3StoreTheme>, query: 
   const needle = query.trim().toLowerCase();
   if (!needle) return [...themes];
   return themes.filter((theme) =>
-    [theme.name, theme.author ?? "", theme.description ?? "", theme.id]
+    [theme.name, theme.author ?? "", theme.description ?? "", theme.id, theme.sourcePath]
       .some((field) => field.toLowerCase().includes(needle)),
   );
+}
+
+export type T3StoreThemeStatus = "active" | "installed" | "available";
+
+/** Gallery badge state for one store theme against the current appearance settings. */
+export function getT3StoreThemeStatus(
+  themeId: string,
+  settings: { activeCustomThemeId: string | null; customThemes: ReadonlyArray<{ id: string }> },
+): T3StoreThemeStatus {
+  if (settings.activeCustomThemeId === themeId) return "active";
+  if (settings.customThemes.some((theme) => theme.id === themeId)) return "installed";
+  return "available";
 }

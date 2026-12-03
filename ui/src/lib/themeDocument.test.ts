@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 
 import { DEFAULT_APPEARANCE_SETTINGS, loadAppearanceSettings, loadAppearanceSettingsState, saveAppearanceSettings } from "./appearanceSettings";
 import { APPEARANCE_SETTINGS_STORAGE_KEY } from "./storageKeys";
-import { parseThemeColor, parseThemeDocument, THEME_TOKEN_ALLOWLIST, type ThemeDocumentV1 } from "./themeDocument";
+import { parseThemeColor, parseThemeDocument, parseLegacyThemeDocument, THEME_TOKEN_ALLOWLIST, type ThemeDocumentV1 } from "./themeDocument";
 
 const valid: ThemeDocumentV1 = {
   version: 1, id: "my-theme", name: "My theme", base: "dark",
@@ -37,9 +37,14 @@ describe("themeDocument", () => {
     expect(parsed).toEqual({ ok: true, doc: valid });
     const storage = memoryStorage();
     saveAppearanceSettings({ customThemes: [valid], activeCustomThemeId: valid.id }, storage);
-    expect(loadAppearanceSettings(storage)).toEqual({
-      ...DEFAULT_APPEARANCE_SETTINGS, customThemes: [valid], activeCustomThemeId: valid.id,
+    const migrated = loadAppearanceSettings(storage);
+    expect(migrated).toMatchObject({
+      theme: "dark", activeCustomThemeId: valid.id, legacyCssDropped: true,
+      customThemes: [{ id: valid.id, name: valid.name, appearance: valid.base, base: valid.base }],
     });
+    expect(migrated.customThemes[0].colors).toBeDefined();
+    expect(migrated.customThemes[0].css).toBeUndefined();
+    expect(loadAppearanceSettings(storage).customThemes).toEqual(migrated.customThemes);
     expect(loadAppearanceSettingsState(storage).invalidThemes).toEqual([]);
   });
 
@@ -91,16 +96,34 @@ describe("themeDocument", () => {
   });
 
   it.each(["#abc", "#abcd", "#aabbcc", "#aabbccdd", "rgb(1, 2, 3)", "rgba(1, 2, 3, .5)",
-    "rgb(20% 30% 40% / 50%)", "hsl(240 100% 50%)", "hsla(240, 100%, 50%, .8)", "oklch(60% .1 250 / .8)"])(
+    "rgba(1, 2, 3)", "rgb(1, 2, 3, 0.5)", "hsla(240, 100%, 50%)", "hsl(240, 100%, 50%, .5)",
+    "rgb(20% 30% 40% / 50%)", "hsl(240 100% 50%)", "hsla(240, 100%, 50%, .8)", "oklch(60% .1 250 / .8)", "red", "rebeccapurple", "transparent", "hwb(240 0% 0% / .5)", "lab(50% 20 -30 / 50%)", "lch(50% 30 270 / .5)", "oklab(.5 .1 -.1 / .5)", "color(srgb .2 .4 .6 / .5)", "color(display-p3 1 0 0 / .5)"])(
     "accepts supported colour syntax %s", (color) => {
       expect(parseThemeDocument({ ...valid, tokens: { "--background": color } }).ok).toBe(true);
     },
   );
 
-  it.each(["red", "12", "var(--foreground)", "url(https://example.com)", "#12", "rgb(nope)",
-    "rgb(1 2 3) trailing", "rgb(1, 2 3)", "rgba(1,2,3)", "hsl(0 50 50)", "oklch(60% .1)", "rgb(1 2 3 / NaN)"])(
+  it.each(["12", "var(--foreground)", "url(https://example.com)", "#12", "rgb(nope)",
+    "rgb(1 2 3) trailing", "rgb(1, 2 3)", "hsl(0 50 50)", "oklch(60% .1)", "rgb(1 2 3 / NaN)"])(
     "rejects unsupported or malformed colour %s", (color) => {
       expect(errors({ ...valid, tokens: { "--background": color } })[0].path).toBe("tokens.--background");
+    },
+  );
+
+  it.each([
+    ["rgba(1, 2, 3)", [1, 2, 3, 1]],
+    ["rgb(1, 2, 3, 0.5)", [1, 2, 3, .5]],
+    ["hsla(240, 100%, 50%)", [0, 0, 255, 1]],
+    ["hsl(240, 100%, 50%, .5)", [0, 0, 255, .5]],
+    ["rgb(none 2 3)", [0, 2, 3, 1]],
+    ["oklch(0.5 none 120)", [99, 99, 99, 1]],
+  ])("accepts CSS Color 4 aliases and modern missing components: %s", (input, expected) => {
+    expect(parseThemeColor(input as string)).toEqual(expected);
+  });
+
+  it.each(["rgb(none, 2, 3)", "rgba(1, 2, 3, none)", "hsl(none, 100%, 50%)", "hsla(240, none, 50%)"])(
+    "rejects missing components in legacy comma syntax: %s", (input) => {
+      expect(parseThemeColor(input)).toBeNull();
     },
   );
 
@@ -122,16 +145,8 @@ describe("themeDocument", () => {
     expect(errors({ ...valid, tokens: { "--background": 42 } })[0].path).toBe("tokens.--background");
   });
 
-  it("enforces foreground/surface and foreground/primary contrast with both token names", () => {
-    for (const tokens of [
-      { "--chat-foreground": "#111", "--chat-surface": "#111" },
-      { "--chat-foreground": "#0a0a0a" },
-      { "--chat-primary": "#fff", "--chat-primary-foreground": "#fff" },
-      { "--chat-foreground": "#ffffff00" },
-    ]) {
-      const result = errors({ ...valid, tokens });
-      expect(result.some(({ path, message }) => path.startsWith("tokens.--chat-") && /--chat-.+--chat-/.test(message))).toBe(true);
-    }
+  it("keeps low-contrast legacy colors for migration instead of rejecting authored colors", () => {
+    expect(parseLegacyThemeDocument({ ...valid, tokens: { "--chat-foreground": "#111", "--chat-surface": "#111" } }).ok).toBe(true);
   });
 
   it("does not require primary fill to contrast against surface", () => {
@@ -145,13 +160,12 @@ describe("themeDocument appearance persistence diagnostics", () => {
     const storage = memoryStorage();
     const raw = { ...valid, tokens: { "--radius-lg": "2px" } };
     storage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, JSON.stringify({ theme: "light", customThemes: [raw], activeCustomThemeId: valid.id }));
-    const before = storage.getItem(APPEARANCE_SETTINGS_STORAGE_KEY);
     const result = loadAppearanceSettingsState(storage);
     expect(result.settings.activeCustomThemeId).toBeNull();
     expect(result.settings.theme).toBe("light");
     expect(result.invalidThemes).toEqual([{ raw, errors: errors(raw) }]);
-    expect(storage.getItem(APPEARANCE_SETTINGS_STORAGE_KEY)).toBe(before);
-    saveAppearanceSettings({ renderMath: false }, storage);
+    expect(JSON.parse(storage.getItem(APPEARANCE_SETTINGS_STORAGE_KEY)!).invalidThemes).toEqual(result.invalidThemes);
+    saveAppearanceSettings({ theme: "light" }, storage);
     expect(loadAppearanceSettingsState(storage).invalidThemes).toEqual(result.invalidThemes);
   });
 
@@ -161,7 +175,7 @@ describe("themeDocument appearance persistence diagnostics", () => {
     const result = loadAppearanceSettingsState(storage);
     expect(result.settings).toEqual(DEFAULT_APPEARANCE_SETTINGS);
     expect(result.invalidThemes).toEqual([{ raw: "{broken", errors: [{ path: "$", message: expect.any(String) }] }]);
-    saveAppearanceSettings({ accentColor: "rose" }, storage);
+    saveAppearanceSettings({ theme: "light" }, storage);
     expect(loadAppearanceSettingsState(storage).invalidThemes).toEqual(result.invalidThemes);
   });
 
@@ -172,15 +186,38 @@ describe("themeDocument appearance persistence diagnostics", () => {
     storage.clear();
     saveAppearanceSettings({ customThemes: [valid, { ...valid, name: "Duplicate" }] }, storage);
     expect(loadAppearanceSettingsState(storage).invalidThemes[0].errors[0].path).toBe("id");
-    expect(loadAppearanceSettings(storage).customThemes).toEqual([valid]);
+    expect(loadAppearanceSettings(storage).customThemes).toMatchObject([{ id: valid.id, name: valid.name, appearance: "dark", base: "dark" }]);
     saveAppearanceSettings({ customThemes: [{ ...valid, name: "" }] }, storage);
     expect(loadAppearanceSettingsState(storage).invalidThemes.some(({ raw }) => (raw as ThemeDocumentV1).name === "")).toBe(true);
   });
 
-  it("defaults math on, persists new fields, and clears dangling selection", () => {
+  it("migrates math, backs up dropped CSS, and clears dangling selection", async () => {
     const storage = memoryStorage();
-    expect(loadAppearanceSettings(storage).renderMath).toBe(true);
-    saveAppearanceSettings({ customCss: ".message { opacity: .9 }", renderMath: false, activeCustomThemeId: "missing" }, storage);
-    expect(loadAppearanceSettings(storage)).toMatchObject({ customCss: ".message { opacity: .9 }", renderMath: false, activeCustomThemeId: null });
+    const { loadRenderMath } = await import("./paneChatPreferences");
+    const raw = JSON.stringify({ customCss: ".message { opacity: .9 }", renderMath: false, activeCustomThemeId: "missing" });
+    storage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, raw);
+    expect(loadAppearanceSettings(storage).activeCustomThemeId).toBeNull();
+    expect(JSON.parse(storage.getItem(APPEARANCE_SETTINGS_STORAGE_KEY)!)).not.toHaveProperty("customCss");
+    expect(loadRenderMath(storage)).toBe(false);
+    expect(storage.getItem("ferryx.settings.appearance.legacyBackup")).toBe(raw);
+  });
+});
+
+describe("CSS Color 4 numerical parity", () => {
+  it.each([
+    ["rebeccapurple", [102, 51, 153, 1]],
+    ["transparent", [0, 0, 0, 0]],
+    ["hwb(240 0% 0% / 25%)", [0, 0, 255, .25]],
+    ["hwb(0 80% 80%)", [128, 128, 128, 1]],
+    ["color(srgb 1 0 0 / .3)", [255, 0, 0, .3]],
+    ["color(display-p3 1 0 0 / .3)", [255, 0, 0, .3]],
+    ["lab(100 0 0)", [255, 255, 255, 1]],
+    ["lch(0 0 0)", [0, 0, 0, 1]],
+    ["oklab(1 0 0 / 50%)", [255, 255, 255, .5]],
+  ])("parses %s", (input, expected) => {
+    expect(parseThemeColor(input as string)).toEqual(expected);
+  });
+  it.each(["color(srgb .2 .3 .4 / .2 / .3)", "color(display-p3 nope 0 0)", "lab(40% wat 2)", "hwb(20 10 20)", "currentColor", "inherit", "constructor", "rgb(1e999 0 0)"])("rejects malformed literal %s", input => {
+    expect(parseThemeColor(input)).toBeNull();
   });
 });
