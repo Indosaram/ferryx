@@ -11458,6 +11458,7 @@ mod remote_ssh_tests;
 #[cfg(all(test, unix))]
 mod protocol_release_tests {
     use super::*;
+    use crate::daemon::AgentStateOrigin;
 
     /// Plan task 9 QA (line 159: "the session leaves Working", not "the PTY exits"): with no hub
     /// open, an agent-control Stop reaches a real pane, whose program answers ESC by reporting
@@ -11888,7 +11889,7 @@ mod protocol_release_tests {
             .session_service
             .install_agent_watch(Arc::clone(&observer_hub));
 
-        let repo = crate::ipc::run_blocking(|| Ok(init_test_git_repo()))
+        let repo = crate::ipc::run_blocking(|| Ok(super::tests::init_test_git_repo()))
             .await
             .unwrap();
         let workspace_id = format!("sib-e2e-{}", uuid::Uuid::new_v4());
@@ -11905,7 +11906,7 @@ mod protocol_release_tests {
                 tokio::spawn(async move { serving.handle_client(stream).await });
             }
         });
-        let client = DaemonClient::new_with_socket(socket.clone());
+        let client = DaemonClient::new_with_socket(socket);
 
         // Subscribe to the real daemon panel stream BEFORE spawning any PTY or triggering transitions.
         let mut panel_events = client.subscribe_remote_events().await.unwrap();
@@ -11946,7 +11947,7 @@ mod protocol_release_tests {
         let spawn_resp = client
             .send_request(DaemonRequest::Spawn {
                 client_request_id: format!("spawn-{}", uuid::Uuid::new_v4()),
-                workspace_id: workspace_id.clone(),
+                workspace_id,
                 worktree: None,
                 cwd: None,
                 cols: 100,
@@ -12844,7 +12845,7 @@ mod tests {
         }
     }
 
-    fn init_test_git_repo() -> tempfile::TempDir {
+    pub(super) fn init_test_git_repo() -> tempfile::TempDir {
         let dir = tempdir().unwrap();
         let _ = std::process::Command::new("git")
             .args(["init"])
