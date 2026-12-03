@@ -1,10 +1,7 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { summarizeActivities } from "../lib/activity";
 import { createLayoutState } from "./layout";
-import { resetAttentionEngagementClocksForTests, workspaceReducer, type WorkspaceState } from "./workspaceStore";
-
-// The engagement/episode clocks are module-level; tests reuse session ids, so reset per test.
-beforeEach(() => resetAttentionEngagementClocksForTests());
+import { selectGlobalUnreadBadgeCount, workspaceReducer, type WorkspaceState } from "./workspaceStore";
 
 function fixture(): WorkspaceState {
   let state: WorkspaceState = {
@@ -23,6 +20,32 @@ function fixture(): WorkspaceState {
 }
 
 describe("attention acknowledgment episodes", () => {
+  it("leaves the active pane completion unread when the OS window is not observed", () => {
+    let state = fixture();
+    state = workspaceReducer(state, { type: "SESSION_SCREEN_ACTIVITY", tabId: "b", sessionId: "b", state: "working", ruleId: "test", observed: false });
+    state = workspaceReducer(state, { type: "SESSION_SCREEN_ACTIVITY", tabId: "b", sessionId: "b", state: "idle", ruleId: "test", observed: false });
+    expect(state.activityBySessionId?.b).toMatchObject({ state: "done", seen: false });
+    expect(state.unreadTabIds.b).toBe(true);
+    expect(state.unreadWorktreePaths["/repo"]).toBe(true);
+    expect(selectGlobalUnreadBadgeCount(state, "attention-test")).toBeGreaterThanOrEqual(1);
+  });
+
+  it("keeps inactive split leaves unread across tab activation and worktree selection", () => {
+    let state = workspaceReducer(fixture(), { type: "ACTIVATE_TAB", tabId: "a" });
+    state = workspaceReducer(state, { type: "SPLIT_PANE", tabId: "a", direction: "horizontal", newLeafId: "second",
+      session: { id: "c", cwd: "/repo", workspaceId: "attention-test", backendSessionId: "backend-c", worktree: null, lifecycle: "working" } });
+    state = { ...state, activityBySessionId: {
+      a: { state: "done", title: "", isAgent: true, seen: false },
+      c: { state: "done", title: "", isAgent: true, seen: false },
+    } };
+    state = workspaceReducer(state, { type: "FOCUS_PANE", tabId: "a", leafId: "second" });
+    state = workspaceReducer(state, { type: "ACTIVATE_TAB", tabId: "b" });
+    state = workspaceReducer(state, { type: "ACTIVATE_TAB", tabId: "a" });
+    state = workspaceReducer(state, { type: "SELECT_WORKTREE", path: "/repo" });
+    expect(state.activityBySessionId?.a.seen).toBe(false);
+    expect(state.activityBySessionId?.c.seen).toBe(true);
+  });
+
   it("excludes acknowledged waiting from summaries", () => {
     expect(summarizeActivities([{ state: "waiting", title: "", isAgent: true, seen: true }]).waitingCount).toBe(0);
   });

@@ -2,6 +2,12 @@ import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import type { Worktree } from "../lib/types";
+import * as tauri from "../lib/tauri";
+import * as nativeWindowFocus from "../lib/nativeWindowFocus";
+import { applySessionStatusEvent, configureSessionStatusStoreSourceForTests, resetSessionStatusStoreForTests, startSessionStatusStore } from "../lib/sessionStatusStore";
+import { emptyPanelSnapshot } from "../lib/supervisorPanel/emptySnapshot";
+import type { FleetSession } from "../lib/supervisorPanel/contract";
+import { worktreeActivityKey } from "../components/sidebar/sidebarModel";
 import {
   ATTENTION_SUPPRESSION_WINDOW_MS,
   selectActivityNotificationTargets,
@@ -48,6 +54,95 @@ function openedTab(tabId: string | null): string {
 }
 
 describe("workspace activity tracking", () => {
+  it.each([false, true])("gates native screen and title completions by OS focus (%s)", async (focused) => {
+    clearWorkspaceSnapshot();
+    configureSessionStatusStoreSourceForTests({ load: async () => emptyPanelSnapshot(), subscribe: async () => () => {}, subscribeReachability: () => () => {} });
+    await startSessionStatusStore();
+    let screen: Parameters<typeof tauri.onNativeTerminalAgentState>[0] | undefined;
+    let title: Parameters<typeof tauri.onNativeTerminalTitle>[0] | undefined;
+    vi.spyOn(tauri, "onNativeTerminalAgentState").mockImplementation(async (handler) => { screen = handler; return () => {}; });
+    vi.spyOn(tauri, "onNativeTerminalTitle").mockImplementation(async (handler) => { title = handler; return () => {}; });
+    vi.spyOn(nativeWindowFocus, "getNativeWindowFocused").mockReturnValue(focused);
+    const workspaceServices = services();
+    const { result, unmount } = renderHook(() => useWorkspaceStore({ workspaceId: `native-focus-${focused}`, initialWorktrees: [worktree], services: workspaceServices }));
+    try {
+      for (const source of ["screen", "title"] as const) {
+        let tabId = "";
+        await act(async () => { tabId = openedTab(await result.current.openTab(worktree)); });
+        const tab = result.current.state.layout.tabs.find((candidate) => candidate.id === tabId);
+        if (!tab || !screen || !title || !("sessionId" in tab)) throw new Error("expected native listeners and terminal tab");
+        const session = result.current.state.sessions[tab.sessionId];
+        const backendId = session.backendSessionId;
+        if (!backendId) throw new Error("expected bound backend");
+        act(() => {
+          if (source === "screen") {
+            screen!({ sessionId: backendId, state: "working", ruleId: "working", manifestId: "test" });
+            screen!({ sessionId: backendId, state: "idle", ruleId: "idle", manifestId: "test" });
+          } else {
+            title!({ sessionId: backendId, title: "⠋ omo: building" });
+            title!({ sessionId: backendId, title: "✳ omo: done" });
+          }
+        });
+        expect(result.current.state.activityBySessionId?.[session.id]).toMatchObject({ state: "done", seen: focused });
+        expect(result.current.worktreeActivity[worktree.path].doneCount).toBe(focused ? 0 : source === "screen" ? 1 : 2);
+        if (!focused) expect(result.current.unreadBadgeCount).toBeGreaterThanOrEqual(1);
+      }
+    } finally {
+      unmount();
+      vi.restoreAllMocks();
+      resetSessionStatusStoreForTests();
+      clearWorkspaceSnapshot();
+    }
+    expect(workspaceServices.closeTerminal).not.toHaveBeenCalled();
+  });
+
+  it("keeps session-interacted events from reading an inactive split leaf", async () => {
+    const workspaceServices = services();
+    const { result, unmount } = renderHook(() => useWorkspaceStore({ workspaceId: "split-interaction", initialWorktrees: [worktree], services: workspaceServices }));
+    try {
+      let tabId = "";
+      await act(async () => { tabId = openedTab(await result.current.openTab(worktree)); });
+      const tab = result.current.state.layout.tabs.find((candidate) => candidate.id === tabId);
+      if (!tab || !("sessionId" in tab)) throw new Error("expected terminal tab");
+      const firstId = tab.sessionId;
+      act(() => {
+        result.current.dispatchWorkspaceAction({ type: "SPLIT_PANE", tabId, direction: "horizontal", newLeafId: "second",
+          session: { id: "second-session", workspaceId: "split-interaction", cwd: worktree.path, worktree: null, backendSessionId: "second-backend", lifecycle: "working" } });
+        for (const sessionId of [firstId, "second-session"]) {
+          result.current.dispatchWorkspaceAction({ type: "SESSION_SCREEN_ACTIVITY", tabId, sessionId, state: "working", ruleId: "test", observed: false });
+          result.current.dispatchWorkspaceAction({ type: "SESSION_SCREEN_ACTIVITY", tabId, sessionId, state: "idle", ruleId: "test", observed: false });
+        }
+        result.current.dispatchWorkspaceAction({ type: "FOCUS_PANE", tabId, leafId: "second" });
+        window.dispatchEvent(new CustomEvent("ferryx:session-interacted", { detail: { sessionId: firstId } }));
+      });
+      expect(result.current.state.activityBySessionId?.[firstId].seen).toBe(false);
+      expect(result.current.state.activityBySessionId?.["second-session"].seen).toBe(true);
+    } finally { unmount(); clearWorkspaceSnapshot(); }
+    expect(workspaceServices.closeTerminal).not.toHaveBeenCalled();
+  });
+
+  it("reactively projects unopened daemon sessions and refreshes same-group episode metadata", async () => {
+    clearWorkspaceSnapshot();
+    configureSessionStatusStoreSourceForTests({ load: async () => emptyPanelSnapshot(), subscribe: async () => () => {}, subscribeReachability: () => () => {} });
+    await startSessionStatusStore();
+    const session: FleetSession = {
+      sessionRef: "local:unopened-backend", hostId: "local", hostLabel: "Local", title: "CLI",
+      cwd: featureWorktree.path, workspaceId: "unopened", agent: "omo", state: "working", stateSource: "daemon",
+      stateSinceMs: 1, screenChangedAtMs: 1, updatedAtMs: 1, stale: false, pendingPrompt: null, lastAssistantLine: null,
+      episodeId: "first", completedAtMs: null, lastSeenAtMs: null, leaseExpiresAtMs: null, outcome: null,
+      attention: { group: "working", axes: { demand: "none", activity: "working", completion: "none", read: "unread", ownership: "owner" } },
+    };
+    const { result, unmount } = renderHook(() => useWorkspaceStore({ workspaceId: "projection-mounted",
+      registeredProjects: [{ workspaceId: "unopened", repoRoot: "/repo", target: { kind: "local" } }],
+      inactiveProjectWorktrees: { unopened: [featureWorktree] }, services: services() }));
+    try {
+      act(() => applySessionStatusEvent({ type: "panel.session", session }));
+      expect(result.current.worktreeActivityByKey[worktreeActivityKey("unopened", featureWorktree.path)].workingCount).toBe(1);
+      act(() => applySessionStatusEvent({ type: "panel.session", session: { ...session, updatedAtMs: 2, episodeId: "second", completedAtMs: 2, lastSeenAtMs: 1 } }));
+      expect(result.current.attentionBySessionId["unopened-backend"]).toMatchObject({ group: "working", episodeId: "second", completedAtMs: 2, lastSeenAtMs: 1, read: false });
+    } finally { unmount(); resetSessionStatusStoreForTests(); clearWorkspaceSnapshot(); }
+  });
+
   it("aggregates every child pane session into its tab and worktree summary without double-counting", () => {
     const state: WorkspaceState = {
       worktrees: [featureWorktree],
