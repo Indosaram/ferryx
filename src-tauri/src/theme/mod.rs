@@ -10,22 +10,13 @@ pub const MAX_THEME_FILE_BYTES: u64 = 616 * 1024;
 pub const MAX_BACKGROUND_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 
 pub const BUILT_IN_THEME_IDS: &[&str] = &[
-    "charcoal",
-    "dark",
-    "light",
-    "system",
-    "t3-chat",
-    "grove",
-    "ocean",
-    "ember",
-    "iris",
+    "system", "light", "dark", "t3-chat", "grove", "ocean", "ember", "iris",
 ];
 
 pub const RESERVED_PUBLISH_IDS: &[&str] = &[
     "system",
     "light",
     "dark",
-    "charcoal",
     "t3-chat",
     "grove",
     "ocean",
@@ -36,7 +27,72 @@ pub const RESERVED_PUBLISH_IDS: &[&str] = &[
     "t3-ocean",
     "t3-ember",
     "t3-iris",
+    "charcoal",
     "t3-code",
+];
+
+pub const THEME_COLOR_ROLES: &[&str] = &[
+    "canvas",
+    "chrome",
+    "toolbar",
+    "toolbarForeground",
+    "toolbarBorder",
+    "toolbarControl",
+    "toolbarControlForeground",
+    "toolbarControlHover",
+    "surface",
+    "surfaceRaised",
+    "surfaceOverlay",
+    "text",
+    "textMuted",
+    "border",
+    "input",
+    "focus",
+    "accent",
+    "accentForeground",
+    "secondary",
+    "secondaryForeground",
+    "muted",
+    "mutedForeground",
+    "placeholder",
+    "secondaryLabel",
+    "iconMuted",
+    "error",
+    "errorForeground",
+    "errorSurface",
+    "warning",
+    "warningForeground",
+    "warningSurface",
+    "update",
+    "updateForeground",
+    "updateSurface",
+    "accentSurface",
+    "accentSurfaceForeground",
+    "messageSurface",
+    "messageForeground",
+    "messageAction",
+    "messageActionForeground",
+    "messageActionHover",
+    "codeBackground",
+    "codeForeground",
+    "searchMatchBackground",
+    "searchMatchForeground",
+    "searchMatchActiveBackground",
+    "searchMatchActiveForeground",
+    "sidebar",
+    "sidebarForeground",
+    "sidebarMutedForeground",
+    "sidebarControlSurface",
+    "sidebarRowHover",
+    "sidebarRowActive",
+    "sidebarRowSelected",
+    "sidebarBorder",
+    "terminalBackground",
+    "terminalForeground",
+    "terminalCursor",
+    "terminalSelection",
+    "terminalScrollbar",
+    "terminalScrollbarHover",
 ];
 
 pub const THEME_GUIDE: &str = concat!(
@@ -44,22 +100,37 @@ pub const THEME_GUIDE: &str = concat!(
     "Formats accepted by `ferryx-cli theme set <file.json>`:\n",
     "1. T3 Code shorthand: {\"name\":\"Nightfall\",\"appearance\":\"dark\",\"canvas\":\"#1a1b26\",\"accent\":\"#7aa2f7\",\"colors\":{...},\"css\":\"...\"}\n",
     "2. T3 Code v1: {\"version\":1,\"id\":\"nightfall\",\"name\":\"Nightfall\",\"appearance\":\"dark\",\"colors\":{...},\"variants\":{...},\"css\":\"...\"}\n",
-    "3. Ferryx v1: {\"version\":1,\"id\":\"nightfall\",\"name\":\"Nightfall\",\"base\":\"dark\",\"tokens\":{\"--background\":\"#1a1b26\"},\"css\":\"...\"}\n\n",
+    "Legacy Ferryx base/tokens documents already on disk remain readable.\n\n",
     "CSS: `css` applies after the app's styles. Use `.dark` or `:root:not(.dark)` for one appearance.\n",
     "Remote fetches (@import, image-set(), non-data:/#id url()) are stripped at runtime.\n",
     "Background image: place `<themeId>.jpg`, `<themeId>.png`, or `<themeId>.webp` (<= 16 MB) beside `<themeId>.json`, then reference `var(--theme-background-image)` in CSS.\n\n",
     "Stable selectors:\n",
     "- [data-slot=\"sidebar\"]: app sidebar\n",
+    "- [data-slot=\"sidebar-inner\"]: sidebar content\n",
+    "- [data-thread-item]: sidebar thread row\n",
+    "- [data-slot=\"project-monogram\"]: project icon\n",
     "- [data-chat-header]: chat header\n",
-    "- [data-workspace-area=\"conversation\"]: chat area behind messages\n",
+    "- [data-workspace-area=\"conversation\"]: chat area, behind the messages\n",
+    "- .messages-timeline-scroll: messages scroll area\n",
+    "- [data-timeline-row-kind]: timeline row\n",
     "- [data-message-role=\"user\"]: user message row\n",
     "- [data-user-message-bubble]: user message bubble\n",
+    "- [data-message-role=\"assistant\"]: assistant message row\n",
+    "- .chat-markdown: assistant markdown\n",
+    "- .chat-markdown-codeblock: markdown code block\n",
+    "- [data-chat-composer-form]: chat composer form\n",
+    "- [data-slot=\"composer-host\"]: composer surface\n",
+    "- .composer-tiptap: composer editor\n",
+    "- [data-settings-page-scroll]: settings scroll area\n",
     "- [data-slot=\"button\"]: button\n",
     "- [data-slot=\"input\"]: text input\n",
     "- [data-slot=\"switch\"]: switch\n",
-    "- [data-slot=\"select-trigger\"]: select\n",
-    "- [data-slot=\"dialog-popup\"]: dialog\n\n",
-    "Undo: run `ferryx-cli theme set charcoal` or `ferryx-cli theme clear`.\n"
+    "- [data-slot=\"select-trigger\"]: select trigger\n",
+    "- [data-slot=\"dialog-popup\"]: dialog surface\n",
+    "- [data-slot=\"popover-popup\"]: popover surface\n",
+    "- [data-slot=\"menu-popup\"]: menu surface\n",
+    "\n",
+    "Undo: run `ferryx-cli theme set dark` or `ferryx-cli theme clear`.\n"
 );
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,7 +212,7 @@ pub fn default_theme_settings_path() -> PathBuf {
 
 pub fn is_valid_theme_id(id: &str) -> bool {
     let bytes = id.as_bytes();
-    if bytes.len() < 2 || bytes.len() > 64 {
+    if bytes.is_empty() || bytes.len() > 48 {
         return false;
     }
     if !matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9') {
@@ -178,14 +249,17 @@ pub fn derive_theme_id_from_str(input: &str) -> String {
         }
     }
     let trimmed = slug.trim_matches('-').chars().take(48).collect::<String>();
-    if trimmed.len() >= 2 {
+    if !trimmed.is_empty() {
         trimmed
     } else {
-        format!("theme-{}", if trimmed.is_empty() { "custom" } else { &trimmed })
+        "theme-custom".to_string()
     }
 }
 
-fn validate_theme_json_value(value: &Value) -> Result<(String, String, bool), String> {
+fn validate_theme_json_value(
+    value: &Value,
+    legacy_read: bool,
+) -> Result<(String, String, bool), String> {
     let obj = value
         .as_object()
         .ok_or_else(|| "Theme file must contain a JSON object.".to_string())?;
@@ -193,13 +267,13 @@ fn validate_theme_json_value(value: &Value) -> Result<(String, String, bool), St
         .get("name")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 64)
-        .ok_or_else(|| "Theme file requires a non-empty `name` (<= 64 chars).".to_string())?
+        .filter(|s| !s.is_empty() && s.encode_utf16().count() <= if legacy_read { 64 } else { 48 })
+        .ok_or_else(|| "Theme file requires a non-empty `name` (<= 48 UTF-16 units).".to_string())?
         .to_string();
 
     let appearance = obj
         .get("appearance")
-        .or_else(|| obj.get("base"))
+        .or_else(|| if legacy_read { obj.get("base") } else { None })
         .and_then(Value::as_str)
         .filter(|s| matches!(*s, "light" | "dark"))
         .ok_or_else(|| {
@@ -207,14 +281,50 @@ fn validate_theme_json_value(value: &Value) -> Result<(String, String, bool), St
         })?
         .to_string();
 
+    let legacy = legacy_read && !obj.contains_key("appearance") && obj.contains_key("tokens");
+    let shorthand = !obj.contains_key("version")
+        && obj.get("canvas").and_then(Value::as_str).is_some()
+        && obj.get("accent").and_then(Value::as_str).is_some();
+    if !legacy && !shorthand && obj.get("version") != Some(&Value::from(1)) {
+        return Err("Theme file requires version 1 or canvas/accent shorthand.".to_string());
+    }
     let has_colors = obj.get("colors").and_then(Value::as_object).is_some()
-        || obj.get("tokens").and_then(Value::as_object).is_some()
+        || (legacy && obj.get("tokens").and_then(Value::as_object).is_some())
         || (obj.get("canvas").and_then(Value::as_str).is_some()
             && obj.get("accent").and_then(Value::as_str).is_some());
     if !has_colors {
         return Err(
-            "Theme file must provide `colors`, `tokens`, or both `canvas` and `accent`.".to_string(),
+            "Theme file must provide `colors`, `tokens`, or both `canvas` and `accent`."
+                .to_string(),
         );
+    }
+
+    if !legacy {
+        if let Some(colors) = obj.get("colors") {
+            validate_color_roles(colors)?;
+            if !shorthand && colors.as_object().is_some_and(|map| map.is_empty()) {
+                return Err("Theme colors must contain at least one role.".to_string());
+            }
+        } else if !shorthand {
+            return Err("Theme file requires colors.".to_string());
+        }
+        if let Some(variants) = obj.get("variants") {
+            let variants = variants
+                .as_object()
+                .ok_or("Theme variants must be an object.")?;
+            for (mode, colors) in variants {
+                if !matches!(mode.as_str(), "light" | "dark") || mode == &appearance {
+                    return Err("Theme variants must target the opposite appearance.".to_string());
+                }
+                validate_color_roles(colors)?;
+            }
+        }
+    }
+    if let Some(css) = obj.get("css") {
+        let css = css.as_str().ok_or("Theme CSS must be text.")?;
+        if !legacy && css.encode_utf16().count() > 100_000 {
+            return Err("Theme CSS exceeds 100,000 UTF-16 units.".to_string());
+        }
     }
 
     let has_css = obj
@@ -225,6 +335,19 @@ fn validate_theme_json_value(value: &Value) -> Result<(String, String, bool), St
     Ok((name, appearance, has_css))
 }
 
+fn validate_color_roles(value: &Value) -> Result<(), String> {
+    let colors = value.as_object().ok_or("Theme colors must be an object.")?;
+    for (role, color) in colors {
+        if !THEME_COLOR_ROLES.contains(&role.as_str()) {
+            return Err(format!("Unknown theme color role `{role}`."));
+        }
+        if !color.as_str().is_some_and(|value| !value.trim().is_empty()) {
+            return Err(format!("Theme color `{role}` must be non-empty text."));
+        }
+    }
+    Ok(())
+}
+
 fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -232,9 +355,7 @@ fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
     }
     let tmp_name = format!(
         ".{}.tmp.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("theme"),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("theme"),
         std::process::id()
     );
     let tmp_path = path.with_file_name(tmp_name);
@@ -247,7 +368,11 @@ fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
     }
     fs::rename(&tmp_path, path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
-        format!("Failed to rename {} to {}: {e}", tmp_path.display(), path.display())
+        format!(
+            "Failed to rename {} to {}: {e}",
+            tmp_path.display(),
+            path.display()
+        )
     })
 }
 
@@ -255,7 +380,11 @@ pub fn read_theme_settings_in(settings_path: &Path) -> EnvironmentThemeSettings 
     let Ok(bytes) = fs::read(settings_path) else {
         return EnvironmentThemeSettings::default();
     };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    let mut settings: EnvironmentThemeSettings = serde_json::from_slice(&bytes).unwrap_or_default();
+    if settings.default_theme_id.as_deref() == Some("charcoal") {
+        settings.default_theme_id = Some("dark".to_string());
+    }
+    settings
 }
 
 pub fn write_theme_settings_in(
@@ -305,8 +434,12 @@ pub fn read_theme_background_bytes_in(
 ) -> Result<(Vec<u8>, &'static str, String), String> {
     let asset = find_theme_background_in(themes_dir, theme_id)
         .ok_or_else(|| format!("No background image published for theme `{theme_id}`."))?;
-    let bytes = fs::read(&asset.path)
-        .map_err(|e| format!("Failed to read background image {}: {e}", asset.path.display()))?;
+    let bytes = fs::read(&asset.path).map_err(|e| {
+        format!(
+            "Failed to read background image {}: {e}",
+            asset.path.display()
+        )
+    })?;
     if bytes.len() as u64 > MAX_BACKGROUND_IMAGE_BYTES {
         return Err("Background image exceeds 16 MiB limit.".to_string());
     }
@@ -345,7 +478,7 @@ pub fn read_published_themes_in(
             let Ok(mut doc) = serde_json::from_str::<Value>(&raw) else {
                 continue;
             };
-            let Ok((name, appearance, has_css)) = validate_theme_json_value(&doc) else {
+            let Ok((name, appearance, has_css)) = validate_theme_json_value(&doc, true) else {
                 continue;
             };
             if let Some(obj) = doc.as_object_mut() {
@@ -404,18 +537,21 @@ pub fn set_environment_theme_in(
                 .map_err(|e| format!("Failed to read {}: {e}", target_path.display()))?;
             let mut value: Value = serde_json::from_str(&raw)
                 .map_err(|e| format!("Invalid theme JSON in {}: {e}", target_path.display()))?;
-            let (name, _app, _css) = validate_theme_json_value(&value)?;
+            let (name, _app, _css) = validate_theme_json_value(&value, false)?;
             let stem_id = target_path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .map(derive_theme_id_from_str)
                 .unwrap_or_else(|| derive_theme_id_from_str(&name));
-            let theme_id = value
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|id| is_valid_theme_id(id))
-                .map(ToOwned::to_owned)
-                .unwrap_or(stem_id);
+            let theme_id = match value.get("id") {
+                Some(id) => id
+                    .as_str()
+                    .filter(|id| is_valid_theme_id(id))
+                    .ok_or("Invalid theme id; expected 1-48 lowercase letters, digits or hyphens.")?
+                    .to_string(),
+                None if value.get("version").is_none() => stem_id,
+                None => return Err("Theme v1 requires an id.".to_string()),
+            };
             if !is_valid_theme_id(&theme_id) {
                 return Err(format!("Invalid theme id `{theme_id}`."));
             }
@@ -542,4 +678,264 @@ mod tests {
             .expect("built-in curated id allowed");
         assert_eq!(ok.default_theme_id.as_deref(), Some("t3-chat"));
     }
+
+    fn cli_publish(root: &Path, document: &Value) -> Result<String, String> {
+        use crate::cli::theme::{execute_theme_cli_in, ThemeCliCommand};
+        let file = root.join("import.json");
+        fs::write(&file, serde_json::to_vec(document).unwrap()).unwrap();
+        execute_theme_cli_in(
+            ThemeCliCommand::Set {
+                target: Some(file.to_string_lossy().into_owned()),
+                appearance: None,
+                json: true,
+            },
+            &root.join("themes"),
+            &root.join("settings.json"),
+        )
+    }
+
+    #[test]
+    fn cli_accepts_pinned_moon_haze_and_exact_reserved_ids() {
+        let dir = tempdir().unwrap();
+        // SunkenInTime/t3-themes b5d21e635c1b453bd57a0e0925a9525841570606.
+        let mut document: Value = serde_json::from_str(MOON_HAZE).unwrap();
+        let output: Value =
+            serde_json::from_str(&cli_publish(dir.path(), &document).unwrap()).unwrap();
+        assert_eq!(output["defaultThemeId"], "moon-haze");
+        let snapshot = read_published_themes_in(
+            &dir.path().join("themes"),
+            &dir.path().join("settings.json"),
+        );
+        assert_eq!(snapshot.themes[0].document, document);
+        for id in ["t3-soft", "t3-soft-blue", "x", &"a".repeat(48)] {
+            document["id"] = Value::from(id);
+            cli_publish(dir.path(), &document).unwrap();
+        }
+        for id in RESERVED_PUBLISH_IDS {
+            document["id"] = Value::from(*id);
+            assert!(cli_publish(dir.path(), &document).is_err(), "reserved {id}");
+        }
+        for id in ["", "-x", "UPPER", "bad_id", &"a".repeat(49)] {
+            document["id"] = Value::from(id);
+            assert!(cli_publish(dir.path(), &document).is_err(), "invalid {id}");
+        }
+        assert_eq!(
+            BUILT_IN_THEME_IDS,
+            ["system", "light", "dark", "t3-chat", "grove", "ocean", "ember", "iris"]
+        );
+        for name in ["", "X", "!", "a b", &"long-name-".repeat(20)] {
+            assert!(is_valid_theme_id(&derive_theme_id_from_str(name)));
+        }
+    }
+
+    #[test]
+    fn cli_enforces_utf16_css_and_trimmed_name_boundaries() {
+        let dir = tempdir().unwrap();
+        let mut document = serde_json::json!({
+            "version": 1, "id": "unicode", "name": " Unicode ",
+            "appearance": "dark", "colors": {"canvas": "#123456"},
+            "css": "\u{1f600}".repeat(50_000)
+        });
+        assert_eq!(document["css"].as_str().unwrap().len(), 200_000);
+        cli_publish(dir.path(), &document).unwrap();
+        document["css"] = Value::from(format!("{}a", "\u{1f600}".repeat(50_000)));
+        assert!(cli_publish(dir.path(), &document).is_err());
+        document["css"] = Value::from("");
+        document["name"] = Value::from(format!(" {} ", "\u{1f600}".repeat(24)));
+        cli_publish(dir.path(), &document).unwrap();
+        document["name"] = Value::from(format!("{}a", "\u{1f600}".repeat(24)));
+        assert!(cli_publish(dir.path(), &document).is_err());
+        document["name"] = Value::from("   ");
+        assert!(cli_publish(dir.path(), &document).is_err());
+    }
+
+    #[test]
+    fn cli_rejects_unknown_roles_and_same_appearance_variants() {
+        let dir = tempdir().unwrap();
+        let base = serde_json::json!({"version": 1, "id": "custom", "name": "Custom",
+            "appearance": "dark", "colors": {"canvas": "#123456"}});
+        for (key, value) in [
+            ("colors", serde_json::json!({"unknownRole": "#fff"})),
+            ("colors", serde_json::json!({"canvas": 3})),
+            (
+                "variants",
+                serde_json::json!({"light": {"unknownRole": "#fff"}}),
+            ),
+            ("variants", serde_json::json!({"dark": {"canvas": "#fff"}})),
+            (
+                "variants",
+                serde_json::json!({"system": {"canvas": "#fff"}}),
+            ),
+            ("css", Value::from(3)),
+            ("version", Value::from(2)),
+        ] {
+            let mut document = base.clone();
+            document[key] = value;
+            assert!(cli_publish(dir.path(), &document).is_err(), "{key}");
+        }
+        let shorthand = serde_json::json!({"name":"Soft", "appearance":"dark",
+            "canvas":"#000", "accent":"#fff", "colors":{"unknownRole":"#fff"}});
+        assert!(cli_publish(dir.path(), &shorthand).is_err());
+    }
+
+    #[test]
+    fn legacy_disk_documents_and_charcoal_settings_remain_readable() {
+        let dir = tempdir().unwrap();
+        let themes = dir.path().join("themes");
+        let settings = dir.path().join("settings.json");
+        fs::create_dir_all(&themes).unwrap();
+        let legacy = serde_json::json!({"version":1,"id":"legacy","name":"Legacy",
+            "base":"dark","tokens":{"--background":"#123456"},
+            "variants":{"light":{"--background":"#fafafa"}}});
+        fs::write(
+            themes.join("legacy.json"),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        fs::write(&settings, r#"{"defaultThemeId":"charcoal","revision":9}"#).unwrap();
+        let snapshot = read_published_themes_in(&themes, &settings);
+        assert_eq!(snapshot.default_theme_id.as_deref(), Some("dark"));
+        assert_eq!(snapshot.revision, 9);
+        assert_eq!(snapshot.themes.len(), 1);
+        assert_eq!(snapshot.themes[0].document, legacy);
+        assert!(cli_publish(dir.path(), &legacy).is_err());
+    }
+
+    const MOON_HAZE: &str = r####"{
+  "version": 1,
+  "id": "moon-haze",
+  "name": "Moon Haze",
+  "appearance": "dark",
+  "author": "mzhakuda",
+  "description": "Dusk slate to moonlit linen: a vertical haze with fine film grain.",
+  "colors": {
+    "canvas": "#232836",
+    "chrome": "#1e222d",
+    "toolbar": "#1e222d",
+    "toolbarForeground": "#E2D8C7",
+    "toolbarBorder": "#2E3341",
+    "toolbarControl": "#2A2F3C",
+    "toolbarControlForeground": "#E2D8C7",
+    "toolbarControlHover": "#343947",
+    "surface": "#2A2F3C",
+    "surfaceRaised": "#323745",
+    "surfaceOverlay": "#2C3140",
+    "text": "#ECE6DA",
+    "textMuted": "#CFCAC1",
+    "border": "#3A404E",
+    "input": "#3A404E",
+    "focus": "#A19D98",
+    "accent": "#E2D8C7",
+    "accentForeground": "#232836",
+    "accentSurface": "#3B3D44",
+    "accentSurfaceForeground": "#E8DFCF",
+    "secondary": "#2E3341",
+    "secondaryForeground": "#E2D8C7",
+    "muted": "#2A2F3C",
+    "mutedForeground": "#CFCAC1",
+    "placeholder": "#A5A7AF",
+    "secondaryLabel": "#CFCAC1",
+    "iconMuted": "#A19D98",
+    "error": "#F4A9A0",
+    "errorForeground": "#F7BDB5",
+    "errorSurface": "#3A2629",
+    "warning": "#E2BE82",
+    "warningForeground": "#EBCB96",
+    "warningSurface": "#3A3226",
+    "update": "#B4C0D6",
+    "updateForeground": "#C6CEDC",
+    "updateSurface": "#2B3242",
+    "messageSurface": "#3A404E",
+    "messageForeground": "#EFE9DE",
+    "messageAction": "#E2D8C7",
+    "messageActionForeground": "#232836",
+    "messageActionHover": "#EEE6D8",
+    "codeBackground": "#1C202A",
+    "codeForeground": "#DCD5C9",
+    "searchMatchBackground": "#4A4B4F",
+    "searchMatchForeground": "#F3EEE4",
+    "searchMatchActiveBackground": "#7A746A",
+    "searchMatchActiveForeground": "#FFFFFF",
+    "sidebar": "#1E222D",
+    "sidebarForeground": "#E2D8C7",
+    "sidebarMutedForeground": "#B5B1AA",
+    "sidebarControlSurface": "#2A2F3C",
+    "sidebarRowHover": "#282D39",
+    "sidebarRowActive": "#303542",
+    "sidebarRowSelected": "#383D4A",
+    "sidebarBorder": "#2C303C",
+    "terminalBackground": "#1C202A",
+    "terminalForeground": "#E2D8C7",
+    "terminalCursor": "#E2D8C7",
+    "terminalSelection": "#3A404E",
+    "terminalScrollbar": "#666D7D",
+    "terminalScrollbarHover": "#7A8191"
+  },
+  "variants": {
+    "light": {
+      "canvas": "#EFEAE1",
+      "chrome": "#E6DFD2",
+      "toolbar": "#E6DFD2",
+      "toolbarForeground": "#232836",
+      "toolbarBorder": "#D3CBBD",
+      "toolbarControl": "#F4F0E8",
+      "toolbarControlForeground": "#232836",
+      "toolbarControlHover": "#EBE5DA",
+      "surface": "#F4F0E8",
+      "surfaceRaised": "#F8F5EF",
+      "surfaceOverlay": "#F6F2EB",
+      "text": "#232836",
+      "textMuted": "#42464F",
+      "border": "#D3CBBD",
+      "input": "#CFC7B9",
+      "focus": "#626670",
+      "accent": "#3A404E",
+      "accentForeground": "#F4F0E8",
+      "accentSurface": "#E2D8C7",
+      "accentSurfaceForeground": "#2C303C",
+      "secondary": "#E9E3D8",
+      "secondaryForeground": "#232836",
+      "muted": "#ECE6DC",
+      "mutedForeground": "#42464F",
+      "placeholder": "#626670",
+      "secondaryLabel": "#42464F",
+      "iconMuted": "#5E626C",
+      "error": "#8C2727",
+      "errorForeground": "#7A2020",
+      "errorSurface": "#F3DCD6",
+      "warning": "#6D4206",
+      "warningForeground": "#5E3905",
+      "warningSurface": "#F2E5CC",
+      "update": "#3B4964",
+      "updateForeground": "#323E56",
+      "updateSurface": "#E2E3E6",
+      "messageSurface": "#E2D8C7",
+      "messageForeground": "#232836",
+      "messageAction": "#3A404E",
+      "messageActionForeground": "#F4F0E8",
+      "messageActionHover": "#2C313D",
+      "codeBackground": "#E9E3D8",
+      "codeForeground": "#2A2F3C",
+      "searchMatchBackground": "#E2D8C7",
+      "searchMatchForeground": "#232836",
+      "searchMatchActiveBackground": "#C9BDA6",
+      "searchMatchActiveForeground": "#1A1D27",
+      "sidebar": "#E6DFD2",
+      "sidebarForeground": "#232836",
+      "sidebarMutedForeground": "#494D57",
+      "sidebarControlSurface": "#EEE8DE",
+      "sidebarRowHover": "#DDD5C7",
+      "sidebarRowActive": "#D5CCBC",
+      "sidebarRowSelected": "#CEC4B2",
+      "sidebarBorder": "#D3CBBD",
+      "terminalBackground": "#E9E3D8",
+      "terminalForeground": "#232836",
+      "terminalCursor": "#3A404E",
+      "terminalSelection": "#D5CCBC",
+      "terminalScrollbar": "#787268",
+      "terminalScrollbarHover": "#69635A"
+    }
+  },
+  "css": ".dark{--mh-haze:linear-gradient(180deg,#2A3040 0%,#3D3F47 25%,#4A4641 50%,#323847 75%,#232836 100%);--mh-top:#2A3040;--mh-grain:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Cfilter id='n' color-interpolation-filters='sRGB' x='0' y='0' width='100%' height='100%'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.8' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='linear' slope='2.4' intercept='-.7'/%3E%3CfeFuncG type='linear' slope='2.4' intercept='-.7'/%3E%3CfeFuncB type='linear' slope='2.4' intercept='-.7'/%3E%3CfeFuncA type='linear' slope='0' intercept='0.19'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Crect width='100%' height='100%' filter='url(%23n)'/%3E%3C/svg%3E\");--mh-grain-h:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Cfilter id='n' color-interpolation-filters='sRGB' x='0' y='0' width='100%' height='100%'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.8' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='linear' slope='2.4' intercept='-.7'/%3E%3CfeFuncG type='linear' slope='2.4' intercept='-.7'/%3E%3CfeFuncB type='linear' slope='2.4' intercept='-.7'/%3E%3CfeFuncA type='linear' slope='0' intercept='0.2'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Crect width='100%' height='100%' filter='url(%23n)'/%3E%3C/svg%3E\");--mh-grain-s:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Cfilter id='n' color-interpolation-filters='sRGB' x='0' y='0' width='100%' height='100%'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.8' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='linear' slope='2.4' intercept='-.7'/%3E%3CfeFuncG type='linear' slope='2.4' intercept='-.7'/%3E%3CfeFuncB type='linear' slope='2.4' intercept='-.7'/%3E%3CfeFuncA type='linear' slope='0' intercept='0.236'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Crect width='100%' height='100%' filter='url(%23n)'/%3E%3C/svg%3E\");--mh-side:#1e222d;--mh-glass:rgba(49,55,70,.84)}\n:root:not(.dark){--mh-haze:linear-gradient(180deg,#C6CCD6 0%,#DFDBD3 25%,#EFE8DB 50%,#D1D5DD 75%,#BCC2CE 100%);--mh-top:#C6CCD6;--mh-grain:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Cfilter id='n' color-interpolation-filters='sRGB' x='0' y='0' width='100%' height='100%'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.8' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='linear' slope='2.4' intercept='-.7'/%3E%3CfeFuncG type='linear' slope='2.4' intercept='-.7'/%3E%3CfeFuncB type='linear' slope='2.4' intercept='-.7'/%3E%3CfeFuncA type='linear' slope='0' intercept='0.417'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Crect width='100%' height='100%' filter='url(%23n)'/%3E%3C/svg%3E\");--mh-grain-h:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Cfilter id='n' color-interpolation-filters='sRGB' x='0' y='0' width='100%' height='100%'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.8' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='linear' slope='2.4' intercept='-.7'/%3E%3CfeFuncG type='linear' slope='2.4' intercept='-.7'/%3E%3CfeFuncB type='linear' slope='2.4' intercept='-.7'/%3E%3CfeFuncA type='linear' slope='0' intercept='0.313'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Crect width='100%' height='100%' filter='url(%23n)'/%3E%3C/svg%3E\");--mh-grain-s:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Cfilter id='n' color-interpolation-filters='sRGB' x='0' y='0' width='100%' height='100%'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.8' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='linear' slope='2.4' intercept='-.7'/%3E%3CfeFuncG type='linear' slope='2.4' intercept='-.7'/%3E%3CfeFuncB type='linear' slope='2.4' intercept='-.7'/%3E%3CfeFuncA type='linear' slope='0' intercept='0.477'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Crect width='100%' height='100%' filter='url(%23n)'/%3E%3C/svg%3E\");--mh-side:#e6dfd2;--mh-glass:rgba(248,245,239,.8)}\n[data-workspace-area=\"conversation\"]{background:var(--mh-grain),var(--mh-haze)!important;background-blend-mode:soft-light,normal!important}\n[data-workspace-area=\"conversation\"] .messages-timeline-scroll{background:transparent!important}\n[data-chat-header]{background:var(--mh-grain-h),var(--mh-top)!important;background-blend-mode:soft-light,normal!important}\n[data-slot=\"sidebar-inner\"]{background:var(--mh-grain-s),var(--mh-side)!important;background-blend-mode:soft-light,normal!important}\n[data-slot=\"composer-host\"]{background:var(--mh-glass)!important;backdrop-filter:blur(8px) saturate(1.04)}\n.dark [data-slot=\"composer-host\"]{--chat-composer-outline:rgba(226,216,199,.17)!important;--chat-composer-highlight:rgba(226,216,199,.10)!important;outline:1px solid rgba(226,216,199,.16)!important;outline-offset:-1px!important;box-shadow:0 8px 24px rgba(10,12,18,.32)!important}\n@media (prefers-reduced-transparency:reduce){[data-slot=\"composer-host\"]{backdrop-filter:none!important}.dark [data-slot=\"composer-host\"]{background:#313746!important}:root:not(.dark) [data-slot=\"composer-host\"]{background:#F4F0E8!important}}\n.dark .chat-markdown-codeblock :is(span[style*=\"#636363\" i],span[style*=\"99, 99, 99\"],span[style*=\"99,99,99\"]){color:#9A968F!important}\n.dark [data-user-message-bubble]{box-shadow:inset 0 0 0 1px rgba(226,216,199,.14)!important}\n:root:not(.dark) [data-user-message-bubble]{box-shadow:inset 0 0 0 1px rgba(58,64,78,.14)!important}"
+}"####;
 }

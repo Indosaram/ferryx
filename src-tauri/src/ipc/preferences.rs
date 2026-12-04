@@ -22,6 +22,10 @@ use crate::terminal::{
     TerminalPreferenceOverrides, TerminalPreferences, TerminalThemePaletteOverride,
 };
 
+// FIFO across the entire cache -> native sessions -> window-background transaction.
+// Hold through main-thread acknowledgement, not merely until the dispatch is queued.
+static THEME_SYNC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Local terminal overrides from the settings UI, where `null` means "follow Ghostty".
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,6 +127,7 @@ pub async fn cmd_terminal_preferences<R: Runtime>(
     daemon_client: State<'_, Arc<DaemonClient>>,
     state: State<'_, NativeTerminalSurfaceHostState>,
 ) -> Result<TerminalPreferences, IpcError> {
+    let _theme_sync = THEME_SYNC.lock().await;
     let imported = run_blocking(|| Ok(reload_terminal_preferences().as_ref().clone())).await?;
     rerender_native_sessions(&app, daemon_client.inner(), state.inner()).await?;
     Ok(imported)
@@ -131,6 +136,7 @@ pub async fn cmd_terminal_preferences<R: Runtime>(
 #[cfg(not(feature = "native-terminal"))]
 #[tauri::command]
 pub async fn cmd_terminal_preferences() -> Result<TerminalPreferences, IpcError> {
+    let _theme_sync = THEME_SYNC.lock().await;
     run_blocking(|| Ok(reload_terminal_preferences().as_ref().clone())).await
 }
 
@@ -142,6 +148,7 @@ pub async fn cmd_terminal_apply_overrides<R: Runtime>(
     state: State<'_, NativeTerminalSurfaceHostState>,
     overrides: TerminalOverridesRequest,
 ) -> Result<TerminalPreferences, IpcError> {
+    let _theme_sync = THEME_SYNC.lock().await;
     let effective = run_blocking(move || {
         Ok(set_terminal_preference_overrides(overrides.into())
             .as_ref()
@@ -157,6 +164,7 @@ pub async fn cmd_terminal_apply_overrides<R: Runtime>(
 pub async fn cmd_terminal_apply_overrides(
     overrides: TerminalOverridesRequest,
 ) -> Result<TerminalPreferences, IpcError> {
+    let _theme_sync = THEME_SYNC.lock().await;
     run_blocking(move || {
         Ok(set_terminal_preference_overrides(overrides.into())
             .as_ref()
@@ -183,7 +191,7 @@ async fn push_terminal_appearance(
 /// `apply_viewport` already does this on every viewport update, but with no visible session no
 /// update arrives, so the backing would keep the previous appearance's color.
 #[cfg(all(feature = "native-terminal", target_os = "macos"))]
-fn refresh_window_background<R: Runtime>(app: &AppHandle<R>) -> Result<(), IpcError> {
+async fn refresh_window_background<R: Runtime>(app: &AppHandle<R>) -> Result<(), IpcError> {
     use tauri::Manager;
 
     let windows: Vec<tauri::Window<R>> = app
@@ -200,6 +208,7 @@ fn refresh_window_background<R: Runtime>(app: &AppHandle<R>) -> Result<(), IpcEr
         cached_terminal_preferences().as_ref(),
     )
     .background;
+    let (sender, receiver) = oneshot::channel();
     window
         .run_on_main_thread(move || {
             for target in windows {
@@ -217,12 +226,16 @@ fn refresh_window_background<R: Runtime>(app: &AppHandle<R>) -> Result<(), IpcEr
                     background,
                 );
             }
+            let _ = sender.send(());
         })
         .map_err(|error| {
             IpcError::internal(format!(
                 "Could not dispatch native terminal window background refresh: {error}"
             ))
-        })
+        })?;
+    receiver.await.map_err(|_| {
+        IpcError::internal("Main thread stopped before window background refresh completed")
+    })
 }
 
 /// Pushes the resolved app appearance and re-themes every live native session when it changed.
@@ -234,6 +247,7 @@ pub async fn cmd_terminal_set_appearance<R: Runtime>(
     state: State<'_, NativeTerminalSurfaceHostState>,
     appearance: TerminalAppearance,
 ) -> Result<TerminalPreferences, IpcError> {
+    let _theme_sync = THEME_SYNC.lock().await;
     let (changed, effective) = push_terminal_appearance(appearance).await?;
     if changed {
         let rerendered = rerender_native_sessions(&app, daemon_client.inner(), state.inner()).await;
@@ -241,7 +255,7 @@ pub async fn cmd_terminal_set_appearance<R: Runtime>(
         state.report_color_scheme_to_sessions(appearance);
         rerendered?;
         #[cfg(target_os = "macos")]
-        refresh_window_background(&app)?;
+        refresh_window_background(&app).await?;
     }
     Ok(effective)
 }
@@ -251,6 +265,7 @@ pub async fn cmd_terminal_set_appearance<R: Runtime>(
 pub async fn cmd_terminal_set_appearance(
     appearance: TerminalAppearance,
 ) -> Result<TerminalPreferences, IpcError> {
+    let _theme_sync = THEME_SYNC.lock().await;
     push_terminal_appearance(appearance)
         .await
         .map(|(_, effective)| effective)
@@ -274,11 +289,12 @@ pub async fn cmd_terminal_set_theme_palette<R: Runtime>(
     state: State<'_, NativeTerminalSurfaceHostState>,
     palette: Option<TerminalThemePaletteOverride>,
 ) -> Result<TerminalPreferences, IpcError> {
+    let _theme_sync = THEME_SYNC.lock().await;
     let (changed, effective) = push_terminal_theme_palette(palette).await?;
     if changed {
         rerender_native_sessions(&app, daemon_client.inner(), state.inner()).await?;
         #[cfg(target_os = "macos")]
-        refresh_window_background(&app)?;
+        refresh_window_background(&app).await?;
     }
     Ok(effective)
 }
@@ -288,6 +304,7 @@ pub async fn cmd_terminal_set_theme_palette<R: Runtime>(
 pub async fn cmd_terminal_set_theme_palette(
     palette: Option<TerminalThemePaletteOverride>,
 ) -> Result<TerminalPreferences, IpcError> {
+    let _theme_sync = THEME_SYNC.lock().await;
     push_terminal_theme_palette(palette)
         .await
         .map(|(_, effective)| effective)
@@ -307,6 +324,72 @@ mod tests {
         let path = dir.join(name);
         fs::write(&path, format!("background = {background}\n")).expect("write theme");
         path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn theme_transactions_are_fifo_through_effect_acknowledgement() {
+        use std::future::Future;
+
+        let _cache_lock = preference_cache_test_lock();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let previous = terminal_appearance();
+            let first = THEME_SYNC.lock().await;
+            let palette = TerminalThemePaletteOverride {
+                background: Some("#123456".to_string()),
+                ..Default::default()
+            };
+            // Poll each lock future before releasing the first transaction: the queue order is
+            // deterministic and no wall-clock scheduling or sleeps determine the assertion.
+            let appearance_lock = THEME_SYNC.lock();
+            let palette_lock = THEME_SYNC.lock();
+            tokio::pin!(appearance_lock, palette_lock);
+            std::future::poll_fn(|cx| {
+                assert!(appearance_lock.as_mut().poll(cx).is_pending());
+                assert!(palette_lock.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop(first);
+            let appearance_guard =
+                tokio::time::timeout(std::time::Duration::from_secs(5), appearance_lock)
+                    .await
+                    .unwrap();
+            let (_, effective) = push_terminal_appearance(TerminalAppearance::Light)
+                .await
+                .unwrap();
+            assert_eq!(terminal_appearance(), TerminalAppearance::Light);
+            std::future::poll_fn(|cx| {
+                assert!(palette_lock.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            // This stands for the completed native/main-thread effect acknowledgement.
+            assert_eq!(
+                effective.theme.background,
+                cached_terminal_preferences().theme.background
+            );
+            drop(appearance_guard);
+            let palette_guard =
+                tokio::time::timeout(std::time::Duration::from_secs(5), palette_lock)
+                    .await
+                    .unwrap();
+            let (_, effective) = push_terminal_theme_palette(Some(palette)).await.unwrap();
+            assert_eq!(effective.theme.background, "#123456");
+            assert_eq!(cached_terminal_preferences().theme.background, "#123456");
+            let (_, reset) = push_terminal_theme_palette(None).await.unwrap();
+            assert_eq!(
+                reset.theme.background,
+                crate::terminal::cached_imported_terminal_preferences()
+                    .theme
+                    .background
+            );
+            set_terminal_appearance(previous);
+            drop(palette_guard);
+        });
     }
 
     #[test]
