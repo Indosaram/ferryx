@@ -249,12 +249,13 @@ function startLoopbackRelay({ binaries, layout, token, timeoutMs = 60_000 }) {
  * A gateway only reaches the pairing path once its relay control channel is up, and that is a log
  * line rather than a socket: re-read the file this run's daemon writes instead of sleeping.
  */
-async function waitForLogLine(logFile, needle, { timeoutMs = 60_000 } = {}) {
+async function waitForLogLine(logFile, needle, { timeoutMs = 60_000, after = 0 } = {}) {
   const began = Date.now();
   for (;;) {
     let text = '';
     try { text = readFileSync(logFile, 'utf8'); } catch { /* daemon has not written yet */ }
-    if (text.includes(needle)) return { found: true, elapsedMs: Date.now() - began };
+    // `after` skips occurrences an earlier generation already wrote to the same log.
+    if (text.split(needle).length - 1 > after) return { found: true, elapsedMs: Date.now() - began };
     if (Date.now() - began > timeoutMs) {
       const tail = text ? text.split('\n').slice(-40).join('\n') : '(log empty)';
       throw new Error(`no "${needle}" in ${logFile} within ${timeoutMs}ms\n--- tail ---\n${tail}`);
@@ -277,8 +278,10 @@ async function waitForLogLine(logFile, needle, { timeoutMs = 60_000 } = {}) {
  *   a - `request_lease` over B's agent socket, then `exec` of the pinned program, exit 0, no canary
  *   b - B's private trees hold no canary byte
  *   c - a revoke on A is refused by B's next use within 2000 ms
- *   d - `VAULT_REMOTE_UNSUPPORTED` needs a peer that lacks `vaultRemoteLeaseV1`; no build without
- *       the capability can be produced headless, so d is recorded blocked with that reason.
+ *   d - A restarted without a vault broker no longer advertises `vaultRemoteLeaseV1`, which is
+ *       exactly what B sees from an older master; B's next `lease.request` answers
+ *       `VAULT_REMOTE_UNSUPPORTED`, the client-side refusal (a request that reached A's route
+ *       without a broker would answer `BROKER_UNAVAILABLE` instead)
  */
 export function scenarioRemoteLease(context) {
   return attemptScenario('F3-11', context, async (io) => {
@@ -543,18 +546,38 @@ export function scenarioRemoteLease(context) {
       io.check('c', revokedCode === 'REVOKED' && elapsed <= 2000,
         `refused after revoke in ${elapsed}ms with ${revokedCode ?? '(allowed)'}: ${refused ? describe(refused) : 'still allowed'}`);
 
-      // ---- d: the capability gate needs a peer without vaultRemoteLeaseV1 ----
-      // `require_remote_lease_capability` (vault/remote_lease.rs) answers on the client side, before
-      // any payload; producing a peer that lacks the capability means running an older build, which
-      // this harness cannot build. Recorded as blocked with that reason, the same way this harness
-      // spells a per-assertion blocker elsewhere, so a/b/c still stand on their own results.
-      io.check('d', false, 'blocked: VAULT_REMOTE_UNSUPPORTED is decided client-side by require_remote_lease_capability before any payload, '
-        + 'and no build without vaultRemoteLeaseV1 can be produced headless here; A advertises the capability '
-        + 'only while its broker is ready (remote/server.rs capabilities route), which this run observed');
-      io.capture('capability-gate.json', {
-        blocked: 'no peer without vaultRemoteLeaseV1 can be produced headless',
-        note: 'assert d on a two-generation build matrix, not against two copies of one build',
+      // ---- d: a master without vaultRemoteLeaseV1 is refused before any payload ----
+      // A advertises the capability only while its broker is ready (remote/server.rs capabilities
+      // route). Restarted with no broker, A's capability document is what an older master sends:
+      // the same relay, device and pairing, minus vaultRemoteLeaseV1.
+      const aLog = path.join(a.layout.data, 'logs', 'daemon.log');
+      const countIn = (needle) => {
+        try { return readFileSync(aLog, 'utf8').split(needle).length - 1; } catch { return 0; }
+      };
+      const relayLinesBefore = countIn('relay control channel connected');
+      await stop(a, 'a-before-capability-gate');
+      a.env = { ...a.env, FERRYX_DISABLE_VAULT_BROKER: '1' };
+      await start(a);
+      const reconfigured = await daemonRequest(aSocket, {
+        type: 'remoteConfigure',
+        config: { mode: 'relay', port: a.port, allowControl: true, relayUrl },
       });
+      io.capture('gateway-config-d.json', reconfigured);
+      if (reconfigured.type !== 'remoteConfigureOk') throw new Error(`A gateway did not restart in relay mode: ${JSON.stringify(reconfigured)}`);
+      await waitForLogLine(aLog, 'relay control channel connected', { after: relayLinesBefore });
+      // A fresh capability read replaces what B cached from the capable generation, as any call
+      // after the 30 s cache window would.
+      const capsAfter = await daemonRequest(bSocket, {
+        type: 'pairedHostOperation',
+        request: { hostId: hostIdForMaster, generation: paired.host?.generation, operation: { kind: 'capabilities' } },
+      });
+      io.capture('a-capabilities-without-broker.json', capsAfter);
+      const advertised = JSON.stringify(capsAfter).includes('vaultRemoteLeaseV1');
+      const unsupported = await agentB('lease.request', leaseRequest);
+      io.capture('lease-unsupported.json', unsupported);
+      const unsupportedCode = unsupported?.error?.code ?? replyCode(unsupported);
+      io.check('d', !advertised && unsupportedCode === 'VAULT_REMOTE_UNSUPPORTED',
+        `capability advertised=${advertised}; lease.request -> ${unsupportedCode ?? describe(unsupported)}`);
     } finally {
       for (const [role, handle] of [...started.entries()].reverse()) {
         started.delete(role);

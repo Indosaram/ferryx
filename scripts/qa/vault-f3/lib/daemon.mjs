@@ -8,7 +8,7 @@
 // spawn (that refusal lives in ProcessRegistry from the daemon-lifetime guards).
 
 import { spawn } from 'node:child_process';
-import { mkdirSync, openSync, closeSync, readFileSync } from 'node:fs';
+import { mkdirSync, openSync, closeSync, readFileSync, statSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { withDeadline } from '../../daemon-lifetime/lib/proc.mjs';
@@ -195,6 +195,10 @@ export async function startDaemon({
   readyProbe = null,
 }) {
   mkdirSync(path.dirname(logFile), { recursive: true });
+  // A restarted daemon appends to the same file, so only a ready line written after this spawn
+  // counts; the size is taken before the child can write anything.
+  let readyFrom = 0;
+  try { readyFrom = statSync(logFile).size; } catch { /* first start: nothing to skip */ }
   const fd = openSync(logFile, 'a');
   const child = spawn(cliPath, ['--daemon', ...extraArgs], {
     env,
@@ -250,7 +254,7 @@ export async function startDaemon({
       } catch {
         return;
       }
-      if (output.includes(DAEMON_READY)) {
+      if (output.indexOf(DAEMON_READY, readyFrom) !== -1) {
         finish(resolve, { pid: child.pid, logFile });
       }
     }, 100);
