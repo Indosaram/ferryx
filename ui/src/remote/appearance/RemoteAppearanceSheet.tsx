@@ -1,20 +1,20 @@
 import { Palette } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { T3ThemeStoreSection } from "../../components/settings/T3ThemeStoreSection";
+import { ThemeImportDialog } from "../../components/settings/ThemeImportDialog";
 import { cycleAppearanceTheme, openAppearanceSurface } from "../../lib/appearanceCommands";
 import {
+  clearThemeDraftPreview,
   useAppearanceSettings,
   usePublishedEnvironmentThemes,
-  type AppearanceAccent,
   type AppearanceTheme,
 } from "../../lib/appearanceSettings";
-import { scopeCustomCss, type CustomCssError } from "../../lib/customThemeCss";
+import type { ThemeDocumentV1 } from "../../lib/themeDocument";
 import { CURATED_THEMES } from "../../lib/themePalettes";
-import { parseAnyThemeImport } from "../../lib/vscodeThemeImport";
 import { MobileSheet } from "../chat/MobileSheet";
 
 const CONTROL = "min-h-11 w-full rounded-lg border border-chat-border bg-chat-surface px-3 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
-const THEMES: AppearanceTheme[] = ["charcoal", "dark", "light", "system"];
-const ACCENTS: AppearanceAccent[] = ["default", "blue", "emerald", "purple", "amber", "rose"];
+const THEMES: AppearanceTheme[] = ["system", "light", "dark"];
 
 export function RemoteAppearanceButton({ open, onOpen }: { open: boolean; onOpen: () => void }) {
   return (
@@ -32,257 +32,102 @@ export function RemoteAppearanceButton({ open, onOpen }: { open: boolean; onOpen
   );
 }
 
-function AppearanceControls() {
-  const { settings, invalidThemes, updateSettings } = useAppearanceSettings();
+function AppearanceControls({ importOpen, setImportOpen }: { importOpen: boolean; setImportOpen: (open: boolean) => void }) {
+  const { settings, invalidThemes, updateSettings, resetSettings } = useAppearanceSettings();
   const publishedThemes = usePublishedEnvironmentThemes();
-  const [css, setCss] = useState(settings.customCss);
-  const [errors, setErrors] = useState<CustomCssError[]>([]);
-  const [importOpen, setImportOpen] = useState(false);
-  const [importJson, setImportJson] = useState("");
-  const [importError, setImportError] = useState<string | null>(null);
+
+  const existingIds = new Set(settings.customThemes.map((theme) => theme.id));
+
+  useEffect(() => () => clearThemeDraftPreview(), []);
+
+  function selectTheme(id: string) {
+    clearThemeDraftPreview();
+    updateSettings({ activeCustomThemeId: id, themeHalves: undefined });
+  }
+
+  function installThemes(docs: ThemeDocumentV1[]) {
+    clearThemeDraftPreview();
+    updateSettings({
+      customThemes: [...settings.customThemes.filter((theme) => !docs.some((doc) => doc.id === theme.id)), ...docs],
+      activeCustomThemeId: docs[docs.length - 1].id,
+      themeHalves: undefined,
+    });
+  }
 
   return (
-    <div className="space-y-4 px-2 pb-3">
+    <div className="space-y-4 px-2 pb-3 [&_button]:min-h-11 [&_input]:min-h-11 [&_textarea]:min-h-11">
+      {/* The shared import dialog is portalled outside this sheet. Scope its touch
+          sizing to the lifetime of this remote import, leaving desktop unchanged. */}
+      {importOpen ? <style>{`[data-slot="dialog-popup"] button, [data-slot="dialog-popup"] input:not([type="file"]), [data-slot="dialog-popup"] textarea { min-height: 44px; } [data-slot="dialog-popup"] button { min-width: 44px; }`}</style> : null}
       <label className="block space-y-1 text-sm text-chat-foreground">
         <span>Theme</span>
         <select
           aria-label="Theme"
           className={CONTROL}
-          value={
-            settings.activeCustomThemeId &&
-            settings.customThemes.some((t) => t.id === settings.activeCustomThemeId)
-              ? `custom:${settings.activeCustomThemeId}`
-              : settings.theme
-          }
+          value={settings.theme}
           onChange={(event) => {
-            const value = event.target.value;
-            updateSettings(
-              value.startsWith("custom:")
-                ? { activeCustomThemeId: value.slice(7), themeHalves: undefined }
-                : { theme: value as AppearanceTheme, activeCustomThemeId: null, themeHalves: undefined },
-            );
+            clearThemeDraftPreview();
+            updateSettings({ theme: event.target.value as AppearanceTheme, activeCustomThemeId: null, themeHalves: undefined });
           }}
         >
-          <optgroup label="Built-in themes">
-            {THEMES.map((theme) => (
-              <option key={theme} value={theme}>
-                {theme[0].toUpperCase() + theme.slice(1)}
-              </option>
-            ))}
-          </optgroup>
-          {settings.customThemes.length > 0 ? (
-            <optgroup label="Saved themes">
-              {settings.customThemes.map((theme) => (
-                <option key={theme.id} value={`custom:${theme.id}`}>
-                  {theme.name}
-                </option>
-              ))}
-            </optgroup>
-          ) : null}
+          {THEMES.map((theme) => <option key={theme} value={theme}>{theme === "system" ? "System (Follow OS)" : theme === "light" ? "Light" : "Dark"}</option>)}
         </select>
       </label>
 
-      <div className="space-y-1.5">
-        <p className="text-sm text-chat-foreground">Curated T3 Code themes</p>
-        <div className="grid grid-cols-2 gap-2">
-          {CURATED_THEMES.map((curated) => {
-            const active = settings.activeCustomThemeId === curated.id;
-            return (
-              <button
-                key={curated.id}
-                type="button"
-                aria-pressed={active}
-                className={`${CONTROL} ${active ? "border-primary font-medium" : ""}`}
-                onClick={() => updateSettings({ activeCustomThemeId: curated.id, themeHalves: undefined })}
-              >
-                {curated.label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
+      <button type="button" className={CONTROL} onClick={() => cycleAppearanceTheme(settings, updateSettings)}>Cycle theme</button>
+      <button type="button" className={CONTROL} onClick={() => { clearThemeDraftPreview(); resetSettings(); }}>Reset to default theme</button>
 
-      {publishedThemes.length > 0 ? (
-        <div className="space-y-1.5">
-          <p className="text-sm text-chat-foreground">Environment themes</p>
-          <div className="space-y-2">
-            {publishedThemes.map(({ doc }) => {
-              const active = settings.activeCustomThemeId === doc.id;
-              return (
-                <button
-                  key={doc.id}
-                  type="button"
-                  aria-pressed={active}
-                  className={`${CONTROL} ${active ? "border-primary font-medium" : ""}`}
-                  onClick={() => updateSettings({ activeCustomThemeId: doc.id, themeHalves: undefined })}
-                >
-                  {doc.name}
-                </button>
-              );
-            })}
-          </div>
+      <section aria-label="Curated T3 Code themes" className="space-y-1.5">
+        <h3 className="text-sm text-chat-foreground">Curated T3 Code themes</h3>
+        <div className="grid grid-cols-2 gap-2">
+          {CURATED_THEMES.map((theme) => (
+            <button key={theme.id} type="button" className={CONTROL} aria-pressed={settings.activeCustomThemeId === theme.id} onClick={() => selectTheme(theme.id)}>{theme.label}</button>
+          ))}
         </div>
+      </section>
+
+      {settings.customThemes.length > 0 ? (
+        <section aria-label="Installed themes" className="space-y-2">
+          <h3 className="text-sm text-chat-foreground">Installed themes</h3>
+          {settings.customThemes.map((theme) => <button key={theme.id} type="button" className={CONTROL} aria-pressed={settings.activeCustomThemeId === theme.id} onClick={() => selectTheme(theme.id)}>{theme.name}</button>)}
+        </section>
       ) : null}
 
-      <button type="button" className={CONTROL} onClick={() => cycleAppearanceTheme(settings, updateSettings)}>
-        Cycle theme
-      </button>
+      {publishedThemes.length > 0 ? (
+        <section aria-label="Environment themes" className="space-y-2">
+          <h3 className="text-sm text-chat-foreground">Environment themes</h3>
+          {publishedThemes.map(({ doc }) => <button key={doc.id} type="button" className={CONTROL} aria-pressed={settings.activeCustomThemeId === doc.id} onClick={() => selectTheme(doc.id)}>{doc.name}</button>)}
+        </section>
+      ) : null}
 
-      <label className="block space-y-1 text-sm text-chat-foreground">
-        <span>Accent</span>
-        <select
-          aria-label="Accent"
-          className={CONTROL}
-          value={settings.accentColor}
-          onChange={(event) => updateSettings({ accentColor: event.target.value as AppearanceAccent })}
-        >
-          {ACCENTS.map((accent) => (
-            <option key={accent} value={accent}>
-              {accent[0].toUpperCase() + accent.slice(1)}
-            </option>
-          ))}
-        </select>
-      </label>
+      <T3ThemeStoreSection activeThemeId={settings.activeCustomThemeId} installedIds={existingIds} onInstallThemes={installThemes} />
+      <button type="button" className={CONTROL} aria-haspopup="dialog" onClick={() => setImportOpen(true)}>Import T3 / VS Code</button>
+      <ThemeImportDialog open={importOpen} onOpenChange={setImportOpen} existingIds={existingIds} onImport={(doc) => installThemes([doc])} />
 
-      <div>
-        <button
-          type="button"
-          className={CONTROL}
-          aria-expanded={importOpen}
-          onClick={() => setImportOpen((prev) => !prev)}
-        >
-          {importOpen ? "Hide theme import" : "Import T3 / VS Code theme"}
-        </button>
-        {importOpen ? (
-          <div className="mt-2 space-y-2">
-            <label className="block space-y-1 text-sm text-chat-foreground">
-              <span>Theme JSON or VS Code JSONC</span>
-              <textarea
-                aria-label="Import theme JSON"
-                className={`${CONTROL} min-h-28 py-3 font-mono`}
-                value={importJson}
-                onChange={(event) => setImportJson(event.target.value)}
-                spellCheck={false}
-                autoCapitalize="none"
-              />
-            </label>
-            {importError ? (
-              <p role="alert" className="text-sm text-destructive">
-                {importError}
-              </p>
-            ) : null}
-            <button
-              type="button"
-              className={CONTROL}
-              onClick={() => {
-                const parsed = parseAnyThemeImport(importJson);
-                if (!parsed.ok) {
-                  setImportError(parsed.errors.map((e) => `${e.path}: ${e.message}`).join("; "));
-                  return;
-                }
-                setImportError(null);
-                setImportJson("");
-                setImportOpen(false);
-                updateSettings({
-                  customThemes: [
-                    ...settings.customThemes.filter((t) => t.id !== parsed.doc.id),
-                    parsed.doc,
-                  ],
-                  activeCustomThemeId: parsed.doc.id,
-                  themeHalves: undefined,
-                });
-              }}
-            >
-              Import &amp; apply theme
-            </button>
-          </div>
-        ) : null}
-      </div>
-
+      {settings.legacyCssDropped ? (
+        <div role="status" className="space-y-2 text-sm text-chat-foreground">
+          <p>Legacy custom CSS was dropped during migration. Import a T3 Code or VS Code theme instead.</p>
+          <button type="button" className={CONTROL} onClick={() => updateSettings({ legacyCssDropped: false })}>Dismiss legacy CSS notice</button>
+        </div>
+      ) : null}
       {invalidThemes.map((row, index) => (
         <div key={index} role="alert" className="rounded-lg border border-chat-border p-3 text-sm text-chat-foreground">
           <p>Saved appearance could not be loaded. The built-in theme remains available.</p>
-          <ul>
-            {row.errors.map((error, errorIndex) => (
-              <li key={errorIndex}>
-                {error.path}: {error.message}
-              </li>
-            ))}
-          </ul>
+          <ul>{row.errors.map((error, errorIndex) => <li key={errorIndex}>{error.path}: {error.message}</li>)}</ul>
         </div>
       ))}
-
-      <label className="flex min-h-11 cursor-pointer items-center gap-3 text-sm text-chat-foreground">
-        <input
-          type="checkbox"
-          className="size-5"
-          checked={settings.renderMath}
-          onChange={(event) => updateSettings({ renderMath: event.target.checked })}
-        />
-        Render math in chat
-      </label>
-
-      <form
-        className="space-y-2"
-        onSubmit={(event) => {
-          event.preventDefault();
-          const result = scopeCustomCss(css, settings.activeCustomThemeId ?? "custom-css");
-          if (!result.ok) {
-            setErrors(result.errors);
-            return;
-          }
-          setErrors([]);
-          updateSettings({ customCss: css });
-        }}
-      >
-        <label className="block space-y-1 text-sm text-chat-foreground">
-          <span>Custom CSS</span>
-          <textarea
-            aria-label="Custom CSS"
-            aria-describedby="remote-custom-css-hint"
-            aria-invalid={errors.length > 0}
-            className={`${CONTROL} min-h-28 py-3 font-mono`}
-            value={css}
-            onChange={(event) => setCss(event.target.value)}
-            spellCheck={false}
-            autoCapitalize="none"
-          />
-        </label>
-        <p id="remote-custom-css-hint" className="text-sm text-chat-foreground-secondary">
-          Applies only inside chat, after the saved theme&apos;s CSS. Appearance controls stay outside chat.
-        </p>
-        {errors.length > 0 ? (
-          <ul role="alert" className="text-sm text-chat-foreground">
-            {errors.map((error, index) => (
-              <li key={index}>
-                {error.path}: {error.message}
-              </li>
-            ))}
-          </ul>
-        ) : null}
-        <button type="submit" className={CONTROL}>
-          Apply custom CSS
-        </button>
-        <button
-          type="button"
-          className={CONTROL}
-          onClick={() => {
-            setCss("");
-            setErrors([]);
-            updateSettings({ customCss: "" });
-          }}
-        >
-          Remove custom CSS
-        </button>
-      </form>
     </div>
   );
 }
 
 export function RemoteAppearanceSheet({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+  const [importOpen, setImportOpen] = useState(false);
   return (
-    <MobileSheet open={open} onOpenChange={onOpenChange} title="Appearance" ariaLabel="Appearance" testId="remote-appearance-sheet">
-      {open ? <AppearanceControls /> : null}
+    <MobileSheet open={open} onOpenChange={(next) => {
+      // The portalled import dialog owns Escape while it is open.
+      if (!importOpen) onOpenChange(next);
+    }} title="Appearance" ariaLabel="Appearance" testId="remote-appearance-sheet">
+      {open ? <AppearanceControls importOpen={importOpen} setImportOpen={setImportOpen} /> : null}
     </MobileSheet>
   );
 }

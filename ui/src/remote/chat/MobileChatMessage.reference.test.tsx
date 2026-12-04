@@ -96,7 +96,9 @@ describe("MobileChatMessage reference rich parts", () => {
     );
 
     const bubble = screen.getByTestId("user-message-bubble");
-    const prose = screen.getByText("Answer body.").closest("div")!;
+    const markdown = screen.getByText("Answer body.").closest(".chat-markdown")!;
+    const prose = markdown.parentElement!;
+    expect(markdown).toBeInTheDocument();
     expect(bubble).toHaveClass("text-base");
     expect(prose).toHaveClass("text-base", "text-chat-foreground");
     expect(prose).not.toHaveClass("text-sm");

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { useAppearanceSettings } from "../../lib/appearanceSettings";
+import { usePaneChatPreferences } from "../../lib/usePaneChatPreferences";
 import type * as ChatMathModule from "./chatMath";
 import { chatMathRehypePlugins, remarkMath } from "./chatMath";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
@@ -1071,8 +1071,8 @@ export function chatTextHasMath(text: string): boolean {
 
 /** The existing markdown pipeline, with math loaded only for opted-in assistant prose. */
 export function ChatProseMarkdown({ text, assistant = false }: { text: string; assistant?: boolean }) {
-  const { settings } = useAppearanceSettings();
-  const enabled = assistant && settings.renderMath && chatTextHasMath(text);
+  const { renderMath } = usePaneChatPreferences();
+  const enabled = assistant && renderMath && chatTextHasMath(text);
   const [math, setMath] = useState<typeof ChatMathModule | undefined>(chatMathModule);
   const [loadError, setLoadError] = useState(false);
   useEffect(() => {

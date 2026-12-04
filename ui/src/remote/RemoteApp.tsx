@@ -74,6 +74,7 @@ import { answerAttachSeam, composerControlsFromCapabilities } from "./chat/works
 import { bindStructuredChatRemote, remoteStructuredChatTransport } from "../lib/structuredChatRemote";
 import { imageActionHandlers } from "./chat/messages/imageActions";
 import { usePaneChatPreferences } from "../lib/usePaneChatPreferences";
+import { saveRenderMath } from "../lib/paneChatPreferences";
 import {
   ReferenceFileError,
   cancelReferenceChatFile,
@@ -1811,6 +1812,7 @@ export const RemoteHostConnection: React.FC<{
   const [menuOpen, setMenuOpen] = useState(false);
   const [phoneAlertsOpen, setPhoneAlertsOpen] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
+  const [chatPreferencesOpen, setChatPreferencesOpen] = useState(false);
   const [creationError, setCreationError] = useState<string | null>(null);
   const [signedOutNotice, setSignedOutNotice] = useState<string | null>(null);
   /** When the shell's events socket last went down; null while it is up. */
@@ -7090,6 +7092,7 @@ export const RemoteHostConnection: React.FC<{
       {desktopSidebar ? (
       <header className="flex h-7 min-h-11 [@media(pointer:coarse)]:h-14 shrink-0 items-center justify-between border-b border-chat-border bg-chat-surface px-2.5">
         <RemoteAppearanceButton open={appearanceOpen} onOpen={() => setAppearanceOpen(true)} />
+        <button type="button" onClick={() => setChatPreferencesOpen(true)} className="min-h-11 shrink-0 rounded px-2 text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">Chat preferences</button>
         <button
           type="button"
           aria-label="Change workspace context"
@@ -7220,6 +7223,7 @@ export const RemoteHostConnection: React.FC<{
         />
           </div>
           <RemoteAppearanceButton open={appearanceOpen} onOpen={() => setAppearanceOpen(true)} />
+        <button type="button" onClick={() => setChatPreferencesOpen(true)} className="min-h-11 shrink-0 rounded px-2 text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">Chat preferences</button>
         </div>
       )}
       {phoneHome && sessionSupervision && activeMachineId ? (
@@ -7688,6 +7692,13 @@ export const RemoteHostConnection: React.FC<{
       />
 
       <RemoteAppearanceSheet open={appearanceOpen} onOpenChange={setAppearanceOpen} />
+
+      <MobileSheet open={chatPreferencesOpen} onOpenChange={setChatPreferencesOpen} title="Chat preferences" ariaLabel="Chat preferences" testId="remote-chat-preferences-sheet">
+        <label className="flex min-h-11 cursor-pointer items-center justify-between gap-3 px-3 text-sm text-chat-foreground">
+          Render math in chat
+          <input type="checkbox" aria-label="Render math in chat" className="size-4" checked={paneChatPreferences.renderMath} onChange={(event) => saveRenderMath(event.target.checked)} />
+        </label>
+      </MobileSheet>
 
       {token ? (
         <MobileSheet
