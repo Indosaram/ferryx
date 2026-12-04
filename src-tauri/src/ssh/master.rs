@@ -507,6 +507,11 @@ async fn forget_entry(key: &ConnectionKey, entry: &Arc<MasterEntry>) {
     }
 }
 
+/// Windows never has a master (`acquire` yields none there), so forgetting one is a no-op.
+/// The call sites are shared with unix, so the symbol has to exist on every platform.
+#[cfg(windows)]
+pub fn forget(_host: &SshHost) {}
+
 #[cfg(not(windows))]
 pub fn forget(host: &SshHost) {
     let removed = MASTERS
@@ -514,6 +519,11 @@ pub fn forget(host: &SshHost) {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .remove(&ConnectionKey::of(host));
     drop(removed);
+}
+
+#[cfg(windows)]
+pub fn live_count() -> usize {
+    0
 }
 
 #[cfg(not(windows))]
