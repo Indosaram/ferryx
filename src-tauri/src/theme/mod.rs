@@ -230,7 +230,6 @@ pub fn is_reserved_publish_id(id: &str) -> bool {
 pub fn is_built_in_theme_id(id: &str) -> bool {
     BUILT_IN_THEME_IDS.contains(&id)
 }
-
 pub fn is_valid_appearance(value: &str) -> bool {
     matches!(value, "light" | "dark" | "system")
 }
@@ -322,7 +321,9 @@ fn validate_theme_json_value(
     }
     if let Some(css) = obj.get("css") {
         let css = css.as_str().ok_or("Theme CSS must be text.")?;
-        if !legacy && css.encode_utf16().count() > 100_000 {
+        // Applies on both paths: the JS consumer drops any app-scope document over 100,000
+        // UTF-16 units, so a longer file must never be advertised as loadable.
+        if css.encode_utf16().count() > 100_000 {
             return Err("Theme CSS exceeds 100,000 UTF-16 units.".to_string());
         }
     }
@@ -335,14 +336,88 @@ fn validate_theme_json_value(
     Ok((name, appearance, has_css))
 }
 
+/// CSS named colors accepted by the JS parser (ui/src/lib/themeDocument.ts NAMED_COLORS).
+/// Kept in sync so the Rust publish gate is never looser than the JS consume gate.
+const NAMED_CSS_COLORS: &[&str] = &[
+    "aliceblue", "antiquewhite", "aqua", "aquamarine", "azure", "beige",
+    "bisque", "black", "blanchedalmond", "blue", "blueviolet", "brown",
+    "burlywood", "cadetblue", "chartreuse", "chocolate", "coral", "cornflowerblue",
+    "cornsilk", "crimson", "cyan", "darkblue", "darkcyan", "darkgoldenrod",
+    "darkgray", "darkgreen", "darkgrey", "darkkhaki", "darkmagenta", "darkolivegreen",
+    "darkorange", "darkorchid", "darkred", "darksalmon", "darkseagreen", "darkslateblue",
+    "darkslategray", "darkslategrey", "darkturquoise", "darkviolet", "deeppink", "deepskyblue",
+    "dimgray", "dimgrey", "dodgerblue", "firebrick", "floralwhite", "forestgreen",
+    "fuchsia", "gainsboro", "ghostwhite", "gold", "goldenrod", "gray",
+    "green", "greenyellow", "grey", "honeydew", "hotpink", "indianred",
+    "indigo", "ivory", "khaki", "lavender", "lavenderblush", "lawngreen",
+    "lemonchiffon", "lightblue", "lightcoral", "lightcyan", "lightgoldenrodyellow", "lightgray",
+    "lightgreen", "lightgrey", "lightpink", "lightsalmon", "lightseagreen", "lightskyblue",
+    "lightslategray", "lightslategrey", "lightsteelblue", "lightyellow", "lime", "limegreen",
+    "linen", "magenta", "maroon", "mediumaquamarine", "mediumblue", "mediumorchid",
+    "mediumpurple", "mediumseagreen", "mediumslateblue", "mediumspringgreen", "mediumturquoise", "mediumvioletred",
+    "midnightblue", "mintcream", "mistyrose", "moccasin", "navajowhite", "navy",
+    "oldlace", "olive", "olivedrab", "orange", "orangered", "orchid",
+    "palegoldenrod", "palegreen", "paleturquoise", "palevioletred", "papayawhip", "peachpuff",
+    "peru", "pink", "plum", "powderblue", "purple", "rebeccapurple",
+    "red", "rosybrown", "royalblue", "saddlebrown", "salmon", "sandybrown",
+    "seagreen", "seashell", "sienna", "silver", "skyblue", "slateblue",
+    "slategray", "slategrey", "snow", "springgreen", "steelblue", "tan",
+    "teal", "thistle", "tomato", "turquoise", "violet", "wheat",
+    "white", "whitesmoke", "yellow", "yellowgreen",
+];
+
+/// Mirrors `parseThemeColorUnclipped` on the JS side: the CSS color syntaxes the shipped
+/// parser can resolve. Anything this rejects would be silently dropped by
+/// `refreshEnvironmentThemes`, so rejecting here keeps `theme set` honest.
+fn is_parseable_css_color(raw: &str) -> bool {
+    let value = raw.trim().to_ascii_lowercase();
+    if value == "transparent" {
+        return true;
+    }
+    if NAMED_CSS_COLORS.contains(&value.as_str()) {
+        return true;
+    }
+    let hex = value.strip_prefix('#');
+    if let Some(hex) = hex {
+        return matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    let Some((kind, body)) = value.split_once('(').and_then(|(k, rest)| rest.strip_suffix(')').map(|b| (k, b))) else {
+        return false;
+    };
+    if !matches!(
+        kind,
+        "rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "lab" | "lch" | "oklab" | "oklch" | "color"
+    ) {
+        return false;
+    }
+    if body.trim().is_empty() {
+        return false;
+    }
+    // No nested functions and no unbalanced parentheses.
+    if body.contains('(') || body.contains(')') {
+        return false;
+    }
+    true
+}
 fn validate_color_roles(value: &Value) -> Result<(), String> {
     let colors = value.as_object().ok_or("Theme colors must be an object.")?;
     for (role, color) in colors {
         if !THEME_COLOR_ROLES.contains(&role.as_str()) {
             return Err(format!("Unknown theme color role `{role}`."));
         }
-        if !color.as_str().is_some_and(|value| !value.trim().is_empty()) {
+        let Some(text) = color.as_str() else {
             return Err(format!("Theme color `{role}` must be non-empty text."));
+        };
+        if text.trim().is_empty() {
+            return Err(format!("Theme color `{role}` must be non-empty text."));
+        }
+        // The JS consumer resolves every role through `toCanonicalThemeColor` and drops the
+        // whole document when any value fails to parse. Accepting an unparseable value here
+        // would report `theme set` success for a theme the app then silently discards.
+        if !is_parseable_css_color(text) {
+            return Err(format!(
+                "Theme color `{role}` is not a color the app can parse: `{text}`."
+            ));
         }
     }
     Ok(())

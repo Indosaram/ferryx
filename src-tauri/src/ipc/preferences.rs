@@ -24,7 +24,7 @@ use crate::terminal::{
 
 // FIFO across the entire cache -> native sessions -> window-background transaction.
 // Hold through main-thread acknowledgement, not merely until the dispatch is queued.
-static THEME_SYNC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static THEME_SYNC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Local terminal overrides from the settings UI, where `null` means "follow Ghostty".
 #[derive(Debug, Clone, Default, Deserialize)]

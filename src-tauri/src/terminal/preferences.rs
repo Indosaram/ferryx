@@ -976,6 +976,18 @@ struct PreferenceCache {
 
 static PREFERENCE_CACHE: Mutex<Option<PreferenceCache>> = Mutex::new(None);
 
+/// Serializes the Ghostty import so two callers cannot race a stale disk read into the
+/// cache, while keeping that subprocess off `PREFERENCE_CACHE`: render and input paths
+/// read the cache per frame and per keystroke, and must never wait on `ghostty
+/// +show-config`.
+static PREFERENCE_IMPORT: Mutex<()> = Mutex::new(());
+
+fn import_guard() -> std::sync::MutexGuard<'static, ()> {
+    PREFERENCE_IMPORT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub fn apply_terminal_preference_overrides(
     imported: &TerminalPreferences,
     overrides: &TerminalPreferenceOverrides,
@@ -1118,12 +1130,13 @@ pub fn cached_imported_terminal_preferences() -> Arc<TerminalPreferences> {
 ///
 /// Returns the freshly imported preferences so callers can surface the on-disk state.
 pub fn reload_terminal_preferences() -> Arc<TerminalPreferences> {
-    let mut guard = cache_guard();
-    let appearance = guard
+    let _import = import_guard();
+    let appearance = cache_guard()
         .as_ref()
         .map(|cache| cache.appearance)
         .unwrap_or_default();
     let imported = Arc::new(load_terminal_preferences_for(appearance));
+    let mut guard = cache_guard();
     let (overrides, appearance, theme_palette) = guard
         .as_ref()
         .map(|cache| {
@@ -1207,16 +1220,18 @@ pub fn terminal_appearance() -> TerminalAppearance {
 /// cache untouched. Reads the Ghostty config from disk on change, so callers on async runtimes
 /// must run it through `crate::ipc::run_blocking`.
 pub fn set_terminal_appearance(appearance: TerminalAppearance) -> bool {
-    let mut guard = cache_guard();
-    let current = guard
+    // Import under the import lock (never under the cache lock) so an older disk read
+    // cannot win, without blocking per-frame and per-keystroke cache readers.
+    let _import = import_guard();
+    let current = cache_guard()
         .as_ref()
         .map(|cache| cache.appearance)
         .unwrap_or_default();
     if current == appearance {
         return false;
     }
-    // Keep import and commit under the same lock so an older disk read cannot win.
     let imported = Arc::new(load_terminal_preferences_for(appearance));
+    let mut guard = cache_guard();
     let (overrides, theme_palette) = guard
         .as_ref()
         .map(|cache| (cache.overrides.clone(), cache.theme_palette.clone()))
