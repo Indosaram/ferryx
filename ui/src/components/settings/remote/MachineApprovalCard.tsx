@@ -139,87 +139,101 @@ export function MachineApprovalCard({ request, onApprove, onDeny, onDecided, aut
     <section
       aria-label={`Approve machine ${name}`}
       data-testid="machine-approval-card"
-      className="space-y-3 rounded-lg border border-border bg-muted/20 p-3.5"
+      className="overflow-hidden rounded-xl border border-border bg-card shadow-[0_1px_2px_rgba(16,24,40,0.04),0_8px_24px_-16px_rgba(16,24,40,0.28)]"
     >
-      <div className="flex items-start gap-2.5">
-        <span className="grid size-8 shrink-0 place-items-center rounded-md bg-muted text-muted-foreground">
-          <Monitor className="size-4" aria-hidden="true" />
-        </span>
-        <div className="min-w-0 flex-1">
-          <p className="truncate text-[13px] font-medium text-foreground">{name}</p>
-          <p className="text-[11px] text-muted-foreground">wants to join your Ferryx account</p>
+      <div className="space-y-4 p-4">
+        <div className="flex items-start gap-3">
+          <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-primary/10 text-primary">
+            <Monitor className="size-4" aria-hidden="true" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-sm font-semibold leading-tight text-foreground">{name}</p>
+            <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+              wants to join your Ferryx account
+            </p>
+          </div>
         </div>
+
+        <dl className="grid grid-cols-2 gap-2.5 rounded-lg border border-border/70 bg-muted/30 p-3 text-[12px]">
+          <div className="min-w-0">
+            <dt className="text-[10px] font-medium uppercase tracking-[0.07em] text-muted-foreground">OS</dt>
+            <dd data-testid="approval-platform" className="mt-0.5 break-words text-foreground">{request.platform || "unknown"}</dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="text-[10px] font-medium uppercase tracking-[0.07em] text-muted-foreground">App version</dt>
+            <dd data-testid="approval-version" className="mt-0.5 break-words text-foreground">{request.appVersion || "unknown"}</dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="text-[10px] font-medium uppercase tracking-[0.07em] text-muted-foreground">IP address</dt>
+            <dd data-testid="approval-ip" className="mt-0.5 break-all font-mono text-foreground">{request.requesterIp || "unknown"}</dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="text-[10px] font-medium uppercase tracking-[0.07em] text-muted-foreground">Expires</dt>
+            <dd
+              data-testid="approval-expiry"
+              data-expired={expired ? "true" : "false"}
+              data-remaining-seconds={Math.max(0, Math.ceil((request.expiresAt * 1000 - nowMs) / 1000))}
+              className="mt-0.5 text-foreground"
+            >
+              {expired ? "Expired" : `${formatUnixSeconds(request.expiresAt)} (in ${formatRemaining(request.expiresAt * 1000 - nowMs)})`}
+            </dd>
+          </div>
+        </dl>
+
+        <p className="flex items-start gap-2 rounded-lg bg-status-warning/10 px-2.5 py-2 text-[11.5px] leading-relaxed text-muted-foreground">
+          <ShieldAlert className="mt-0.5 size-3.5 shrink-0 text-status-warning" aria-hidden="true" />
+          Approve only if you just started this machine yourself and the details match.
+        </p>
+
+        {error ? (
+          <div
+            role="alert"
+            data-code={error.code ?? undefined}
+            className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-[12px] leading-relaxed text-destructive"
+          >
+            <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <span className="break-words">{error.message}</span>
+          </div>
+        ) : null}
+
+        {outcome ? (
+          <p role="status" className="flex items-start gap-2 text-[12px] leading-relaxed text-foreground">
+            {outcome === "approved" ? (
+              <>
+                <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-status-success" aria-hidden="true" />
+                Approved. The machine finishes enrolling on its own.
+              </>
+            ) : (
+              <>
+                <XCircle className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                Denied. The machine was not added.
+              </>
+            )}
+          </p>
+        ) : null}
       </div>
 
-      <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12px]">
-        <dt className="text-muted-foreground">OS</dt>
-        <dd data-testid="approval-platform" className="break-words text-foreground">{request.platform || "unknown"}</dd>
-        <dt className="text-muted-foreground">IP address</dt>
-        <dd data-testid="approval-ip" className="break-all font-mono text-foreground">{request.requesterIp || "unknown"}</dd>
-        <dt className="text-muted-foreground">App version</dt>
-        <dd data-testid="approval-version" className="break-words text-foreground">{request.appVersion || "unknown"}</dd>
-        <dt className="text-muted-foreground">Expires</dt>
-        <dd
-          data-testid="approval-expiry"
-          data-expired={expired ? "true" : "false"}
-          data-remaining-seconds={Math.max(0, Math.ceil((request.expiresAt * 1000 - nowMs) / 1000))}
-          className="text-foreground"
-        >
-          {expired ? "Expired" : `${formatUnixSeconds(request.expiresAt)} (in ${formatRemaining(request.expiresAt * 1000 - nowMs)})`}
-        </dd>
-      </dl>
-
-      <p className="flex items-start gap-1.5 text-[11px] text-muted-foreground">
-        <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-        Approve only if you just started this machine yourself and the details match.
-      </p>
-
-      {error ? (
-        <div
-          role="alert"
-          data-code={error.code ?? undefined}
-          className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[12px] text-destructive"
-        >
-          <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-          <span className="break-words">{error.message}</span>
-        </div>
-      ) : null}
-
-      {outcome ? (
-        <p role="status" className="flex items-center gap-2 text-[12px] text-foreground">
-          {outcome === "approved" ? (
-            <>
-              <CheckCircle2 className="size-4 text-status-success" aria-hidden="true" />
-              Approved. The machine finishes enrolling on its own.
-            </>
-          ) : (
-            <>
-              <XCircle className="size-4 text-muted-foreground" aria-hidden="true" />
-              Denied. The machine was not added.
-            </>
-          )}
-        </p>
-      ) : (
-        <div className="flex flex-wrap justify-end gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="text-[12px]"
-            disabled={locked || expired}
-            onClick={() => void decide("approved")}
-          >
-            {busy === "approved" ? "Approving…" : "Approve"}
-          </Button>
+      {outcome ? null : (
+        <div className="flex items-center justify-end gap-2 border-t border-border bg-muted/20 px-4 py-3">
           <Button
             ref={denyRef}
             type="button"
             size="sm"
-            className="text-[12px]"
+            className="h-11 min-w-[4.5rem] text-[12px] sm:h-8"
             disabled={locked}
             onClick={() => void decide("denied")}
           >
             {busy === "denied" ? "Denying…" : "Deny"}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-11 min-w-[4.5rem] text-[12px] sm:h-8"
+            disabled={locked || expired}
+            onClick={() => void decide("approved")}
+          >
+            {busy === "approved" ? "Approving…" : "Approve"}
           </Button>
         </div>
       )}

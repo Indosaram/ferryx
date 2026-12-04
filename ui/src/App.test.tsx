@@ -379,12 +379,16 @@ vi.mock("./components/Sidebar", () => ({
     activeProjectId?: string;
   }) => (
     <div data-testid="mock-sidebar" data-open={open} data-empty-workspaces={JSON.stringify(emptyWorkspaceIds)}>
-      <button type="button" onClick={onToggle}>
-        {open ? "Hide sidebar" : "Show sidebar"}
-      </button>
-      <button type="button" onClick={() => onOpenSettings?.()}>
-        Open settings
-      </button>
+      {onToggle ? (
+        <button type="button" onClick={onToggle}>
+          {open ? "Hide sidebar" : "Show sidebar"}
+        </button>
+      ) : null}
+      {onOpenSettings ? (
+        <button type="button" onClick={() => onOpenSettings()}>
+          Open settings
+        </button>
+      ) : null}
       {open ? (
         <>
           <button type="button" onClick={() => onAddProject?.()}>
@@ -2721,7 +2725,8 @@ describe("App project workspace flow", () => {
     const { unmount } = render(<App />);
 
     expect(screen.getByTestId("mock-sidebar")).toHaveAttribute("data-open", "true");
-    expect(screen.getByRole("button", { name: "Hide sidebar" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Hide sidebar" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Collapse sidebar" })).toBeInTheDocument();
 
     // Toggle off via Cmd+B shortcut; the Activity Bar rail stays put.
     fireEvent.keyDown(window, { key: "b", metaKey: true });
@@ -2735,8 +2740,8 @@ describe("App project workspace flow", () => {
     expect(screen.getByTestId("mock-sidebar")).toBeInTheDocument();
     expect(localStorage.getItem(SIDEBAR_OPEN_STORAGE_KEY)).toBe("true");
 
-    // Toggle off via Hide sidebar button in sidebar
-    fireEvent.click(screen.getByRole("button", { name: "Hide sidebar" }));
+    // Toggle off via the rail's drawer toggle
+    fireEvent.click(screen.getByRole("button", { name: "Collapse sidebar" }));
     expect(screen.queryByTestId("mock-sidebar")).not.toBeInTheDocument();
     expect(localStorage.getItem(SIDEBAR_OPEN_STORAGE_KEY)).toBe("false");
 
