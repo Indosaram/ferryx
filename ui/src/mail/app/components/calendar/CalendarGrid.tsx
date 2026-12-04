@@ -1,5 +1,7 @@
 import { useMemo, useState, useCallback, useEffect, useRef } from "react";
 import { Calendar, dateFnsLocalizer, type Event as RbcEvent } from "react-big-calendar";
+import { useMailPaneWidth } from "../../pane_width";
+import { cn } from "../../lib/utils";
 import dragAndDropModule from "react-big-calendar/lib/addons/dragAndDrop";
 import { format, parse, startOfWeek, endOfWeek, getDay, addMonths, subMonths, addWeeks, subWeeks, addDays, subDays } from "date-fns";
 import { enUS, ko } from "date-fns/locale";
@@ -333,12 +335,18 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
     };
   }, [selectedEventIds, events, deleteEvent, handleDuplicateEvent, editEvent, handleNavigate, onCreateEvent]);
 
+  // The calendar sits in the mail pane, which can be narrower than the window.
+  const paneWidth = useMailPaneWidth();
   useEffect(() => {
+    if (paneWidth !== null) {
+      setIsMobile(paneWidth < 640);
+      return undefined;
+    }
     const checkMobile = () => setIsMobile(window.innerWidth < 640);
     checkMobile();
     window.addEventListener("resize", checkMobile);
     return () => window.removeEventListener("resize", checkMobile);
-  }, []);
+  }, [paneWidth]);
 
 
   // Search states
@@ -422,16 +430,15 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
       zIndex: isSelected ? 15 : undefined,
     };
 
+    // Focus time and out-of-office read as tonal fills from the theme's status tokens.
     if (resource.event_type === "focusTime") {
-      style.backgroundColor = "rgba(139, 92, 246, 0.15)";
-      style.color = "#7c3aed";
-      style.borderLeft = "4px solid #7c3aed";
-      style.borderColor = "rgba(139, 92, 246, 0.3)";
+      style.backgroundColor = "rgb(var(--status-working-container-rgb))";
+      style.color = "rgb(var(--status-working-on-container-rgb))";
+      style.borderColor = "rgb(var(--status-working-border-rgb) / 0.35)";
     } else if (resource.event_type === "outOfOffice") {
-      style.background = "linear-gradient(135deg, #ffedd5 0%, #fed7aa 100%)";
-      style.color = "#c2410c";
-      style.borderLeft = "4px solid #ea580c";
-      style.borderColor = "#fdba74";
+      style.backgroundColor = "rgb(var(--status-warning-container-rgb))";
+      style.color = "rgb(var(--status-warning-on-container-rgb))";
+      style.borderColor = "rgb(var(--status-warning-border-rgb) / 0.35)";
     } else {
       style.backgroundColor = bg;
       style.color = readableTextColor(bg);
@@ -634,7 +641,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
   return (
     <div className="flex h-full w-full min-w-0 flex-1 flex-row overflow-hidden bg-background">
       {/* Left panel for Mini Calendar and Filters */}
-      <div className="hidden lg:flex w-60 flex-shrink-0 flex-col border-r border-border bg-card/15 p-4 space-y-6 overflow-y-auto">
+      <div className={cn("w-60 pointer-coarse:w-[22rem] flex-shrink-0 flex-col border-r border-border bg-card/15 p-4 space-y-6 overflow-y-auto", paneWidth === null ? "hidden lg:flex" : paneWidth >= 1024 ? "flex" : "hidden")}>
         <MiniCalendar value={date} onChange={setDate} events={events} weekStartsOn={weekStartsOn} />
         
         {calendars.length > 0 && (
@@ -653,7 +660,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                         {acc.email}
                       </span>
                       {isReauth && (
-                        <span className="text-[8px] bg-amber-500/10 text-amber-600 border border-amber-500/30 px-1 rounded font-semibold animate-pulse shrink-0">
+                        <span className="text-[10px] bg-status-warning-container text-status-warning-on border border-status-warning-border/30 px-1 rounded font-semibold shrink-0">
                           Reauth Required
                         </span>
                       )}
@@ -707,14 +714,14 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
       {/* Main content grid */}
       <div className="flex flex-col flex-1 min-w-0 h-full overflow-hidden">
         {/* Header row */}
-        <div className="flex items-center justify-between border-b border-border px-4 py-3 flex-shrink-0">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3 flex-shrink-0">
           <h2 className="text-sm font-semibold text-foreground flex items-center gap-1.5">
             <CalendarIcon size={16} className="text-primary" />
             {t("calendar.title")}
           </h2>
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
             {/* Search Input Box */}
-            <div className="relative w-48 sm:w-64">
+            <div className="relative min-w-0 w-48 max-w-full sm:w-64">
               <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" size={14} />
               <input
                 type="text"
@@ -765,6 +772,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
             <Button
               variant="ghost"
               size="sm"
+              className="pointer-coarse:w-11"
               onClick={() => window.print()}
               title={t("calendar.print") || "Print calendar"}
               aria-label={t("calendar.print") || "Print calendar"}
@@ -774,6 +782,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
             <Button
               variant="ghost"
               size="sm"
+              className="pointer-coarse:w-11"
               onClick={() => void handleRefresh()}
               disabled={syncing}
               aria-label={t("calendar.refresh")}
@@ -797,7 +806,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
               type="button"
               onClick={() => handleNavigate("PREV")}
               aria-label={t("calendar.previousPeriod")}
-              className="mail-pressable flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="mail-pressable flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11 pointer-coarse:w-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <ChevronLeft size={16} />
             </button>
@@ -805,7 +814,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
               type="button"
               onClick={() => handleNavigate("NEXT")}
               aria-label={t("calendar.nextPeriod")}
-              className="mail-pressable flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="mail-pressable flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11 pointer-coarse:w-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <ChevronRight size={16} />
             </button>
@@ -902,7 +911,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                 <div className="text-[10px] text-muted-foreground truncate max-w-xs px-1">
                   Preview: <span className="font-medium text-foreground">{quickAddPreview.summary}</span> · {quickAddPreview.start} · {quickAddPreview.end}
                   {quickAddPreview.location && ` · ${quickAddPreview.location}`}
-                  {quickAddPreview.isAssumed && <span className="ml-1 text-amber-500 font-semibold">(assumed time)</span>}
+                  {quickAddPreview.isAssumed && <span className="ml-1 text-status-warning-on font-semibold">(assumed time)</span>}
                 </div>
               )}
             </div>
@@ -930,7 +939,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                   key={v}
                   type="button"
                   onClick={() => setView(v)}
-                  className={`px-3 py-1 text-xs font-medium rounded-lg transition-colors ${
+                  className={`px-3 py-1 text-xs font-medium rounded-lg transition-colors pointer-coarse:min-h-11 ${
                     view === v || (v === "day" && view !== "agenda")
                       ? "bg-background text-foreground shadow-sm"
                       : "text-muted-foreground hover:text-foreground hover:bg-surface-hover"
@@ -947,7 +956,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                   key={v}
                   type="button"
                   onClick={() => setView(v)}
-                  className={`px-3 py-1 text-xs font-medium rounded-lg transition-colors ${
+                  className={`px-3 py-1 text-xs font-medium rounded-lg transition-colors pointer-coarse:min-h-11 ${
                     view === v
                       ? "bg-background text-foreground shadow-sm"
                       : "text-muted-foreground hover:text-foreground hover:bg-surface-hover"
@@ -961,9 +970,9 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
         </div>
 
         {reauthRequired && (
-          <div className="border-b border-border bg-amber-500/10 px-4 py-3 flex-shrink-0">
+          <div className="border-b border-border bg-status-warning-container px-4 py-3 flex-shrink-0">
             <div className="flex items-center justify-between gap-3">
-              <p className="text-xs text-amber-700 dark:text-amber-400">
+              <p className="text-xs text-status-warning-on dark:text-status-warning-on">
                 {t("calendar.reauthorizeRequired")}
               </p>
               {onReauthorize && (
@@ -1035,8 +1044,8 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                                   <div className="w-full h-full truncate text-xs font-medium flex items-center justify-between gap-1">
                                     <span className="truncate flex items-center gap-1">
                                       {isReadOnly && <Lock size={11} className="shrink-0" aria-label="Read-only" />}
-                                      {resource.event_type === "outOfOffice" && <span className="text-[9px] font-bold text-orange-700 bg-orange-100 px-0.5 rounded shrink-0">OOO</span>}
-                                      {resource.event_type === "focusTime" && <span className="text-[9px] font-bold text-purple-700 bg-purple-100 px-0.5 rounded shrink-0">Focus</span>}
+                                      {resource.event_type === "outOfOffice" && <span className="text-[9px] font-bold text-status-warning-on bg-status-warning-container px-0.5 rounded shrink-0">OOO</span>}
+                                      {resource.event_type === "focusTime" && <span className="text-[9px] font-bold text-status-working-on bg-status-working-container px-0.5 rounded shrink-0">Focus</span>}
                                       {event.title}
                                     </span>
                                     <div className="flex items-center gap-1 shrink-0">

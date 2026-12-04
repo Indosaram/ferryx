@@ -6,6 +6,7 @@
 // modular split and maps 1:1 to a single contentKind='mail' responsibility.
 
 import {useCallback, useEffect, useRef, useState} from 'react';
+import { useConfirm } from '../app/components/ui/ConfirmDialog';
 import {
   ArrowDown,
   ArrowLeft,
@@ -30,8 +31,10 @@ import {PaneShell, SectionCard} from './shell';
 import {classifyMailSettingsFailure, createMailSettingsContentState, type MailSettingsState} from './mail_settings_state';
 import type {MahoSettingsStore} from './store';
 import {
+  ACCOUNT_COLOR_NAMES,
   ACCOUNT_PALETTE,
   displayFor,
+  inkOn,
   loadAccountDisplay,
   orderAccounts,
   setAccountAiAccess,
@@ -137,6 +140,7 @@ function parseHttpsUrl(candidate: string): string | null {
 
 export function MailAccountsPane(
     {pane, store}: {pane: PaneDefinition; store: MahoSettingsStore}) {
+  const confirm = useConfirm();
   const handler: MailSettingsHandler = store.getHandler();
   const mountedRef = useRef(true);
   const [accounts, setAccounts] = useState<MailAccount[]>([]);
@@ -158,6 +162,8 @@ export function MailAccountsPane(
       .filter((account): account is MailAccount => account !== undefined);
 
   useEffect(() => {
+    // StrictMode mounts, unmounts and mounts again; a ref set false by the first cleanup must come back.
+    mountedRef.current = true;
     return () => {
       mountedRef.current = false;
     };
@@ -268,7 +274,14 @@ export function MailAccountsPane(
   }, [handler]);
 
   const removeAccount = async (account: MailAccount) => {
-    if (busy || !window.confirm(`Remove ${account.email} from Ferryx? This deletes its local mail data and saved credentials, including any unsynced local changes.`)) return;
+    if (busy) return;
+    const remove = await confirm({
+      title: `Remove ${account.email}?`,
+      message: 'This deletes its local mail data and saved credentials, including any unsynced local changes.',
+      confirmLabel: 'Remove account',
+      danger: true,
+    });
+    if (!remove) return;
     setBusy(true);
     try {
       const {ok, resultJson} = await handler.mailDeleteAccount(account.id);
@@ -414,43 +427,53 @@ export function MailAccountsPane(
             <div key={account.id} className="flex items-center gap-3 border-b border-border px-6 py-4">
               <span className={cn(
                 'flex size-8 shrink-0 items-center justify-center rounded-full',
-                needsAttention ? 'bg-destructive/10 text-destructive' : 'bg-success/10 text-success')}>
+                needsAttention ? 'bg-destructive/10 text-destructive' : 'bg-status-success/10 text-status-success-on')}>
                 {needsAttention ? <RefreshCw className="size-4" aria-hidden="true" /> : <Check className="size-4" aria-hidden="true" />}
               </span>
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-medium text-foreground">{account.email}</p>
                 {secondary ? <p className="mt-0.5 truncate text-xs text-muted-foreground">{secondary}</p> : null}
                 <div className="mt-2 flex flex-wrap items-center gap-2">
-                  <div role="radiogroup" aria-label={`Colour for ${account.email}`} className="flex items-center gap-1">
+                  <div role="radiogroup" aria-label={`Colour for ${account.email}`} className="flex flex-wrap items-center">
                     {ACCOUNT_PALETTE.map(color => (
                       <button
                         key={color}
                         type="button"
                         role="radio"
                         aria-checked={shown.color === color}
-                        aria-label={color}
-                        className={cn('size-4 rounded-full ring-offset-1 ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring', shown.color === color && 'ring-2 ring-foreground')}
-                        style={{backgroundColor: color}}
+                        aria-label={ACCOUNT_COLOR_NAMES[color] ?? color}
+                        title={ACCOUNT_COLOR_NAMES[color] ?? color}
+                        className="group/swatch flex size-6 items-center justify-center rounded-full pointer-coarse:size-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         onClick={() => { runDisplayChange(setAccountColor(account.id, color)); }}
-                      />
+                      >
+                        <span
+                          className={cn('flex size-4 items-center justify-center rounded-full pointer-coarse:size-6', shown.color !== color && 'group-hover/swatch:scale-110')}
+                          style={{backgroundColor: color, color: inkOn(color)}}
+                        >
+                          {shown.color === color ? <Check className="size-3" strokeWidth={3} aria-hidden="true" /> : null}
+                        </span>
+                      </button>
                     ))}
                   </div>
+                  <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                    Short name
                   <Input
                     key={shown.alias ?? ''}
                     aria-label={`Short name for ${account.email}`}
                     placeholder={account.email.split('@')[0]}
                     defaultValue={shown.alias ?? ''}
                     maxLength={24}
-                    className="h-7 w-32 text-xs"
+                    className="h-7 w-32 text-xs pointer-coarse:h-11"
                     onBlur={event => {
                       if (event.currentTarget.value.trim() !== (shown.alias ?? '')) runDisplayChange(setAccountAlias(account.id, event.currentTarget.value));
                     }}
                     onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur(); }}
                   />
-                  <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  </label>
+                  <label className="flex min-h-6 cursor-pointer pointer-coarse:min-h-11 items-center gap-1.5 text-xs text-muted-foreground">
                     <input
                       type="checkbox"
-                      className="size-3.5 accent-primary"
+                      className="size-4 accent-primary"
                       checked={!accountDisplay.aiExcluded.includes(account.id)}
                       onChange={event => { runDisplayChange(setAccountAiAccess(account.id, event.currentTarget.checked)); }}
                     />
@@ -458,11 +481,11 @@ export function MailAccountsPane(
                   </label>
                 </div>
               </div>
-              <div className="flex flex-col">
-                <Button type="button" size="icon" variant="ghost" className="size-6" disabled={index === 0} aria-label={`Move ${account.email} up`} onClick={() => { moveAccount(index, -1); }}>
+              <div className="flex shrink-0 flex-col">
+                <Button type="button" size="icon" variant="ghost" className="size-6 pointer-coarse:size-11" disabled={index === 0} aria-label={`Move ${account.email} up`} onClick={() => { moveAccount(index, -1); }}>
                   <ArrowUp aria-hidden="true" />
                 </Button>
-                <Button type="button" size="icon" variant="ghost" className="size-6" disabled={index === orderedAccounts.length - 1} aria-label={`Move ${account.email} down`} onClick={() => { moveAccount(index, 1); }}>
+                <Button type="button" size="icon" variant="ghost" className="size-6 pointer-coarse:size-11" disabled={index === orderedAccounts.length - 1} aria-label={`Move ${account.email} down`} onClick={() => { moveAccount(index, 1); }}>
                   <ArrowDown aria-hidden="true" />
                 </Button>
               </div>
@@ -472,7 +495,7 @@ export function MailAccountsPane(
                   Reconnect
                 </Button>
               ) : null}
-              <Button type="button" size="icon" variant="ghost" className="size-8 text-muted-foreground hover:text-destructive" disabled={busy} aria-label={`Remove ${account.email}`} onClick={() => { void removeAccount(account); }}>
+              <Button type="button" size="icon" variant="ghost" className="size-8 shrink-0 pointer-coarse:size-11 text-muted-foreground hover:text-destructive" disabled={busy} aria-label={`Remove ${account.email}`} onClick={() => { void removeAccount(account); }}>
                 <Trash2 aria-hidden="true" />
               </Button>
             </div>

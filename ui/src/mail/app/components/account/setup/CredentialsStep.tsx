@@ -307,7 +307,7 @@ export function CredentialsStep({ providerHint, onSuccess, onBack }: Credentials
         )}
 
         {testResult === true && (
-          <div className="flex items-center gap-2 text-sm text-success bg-success/10 border border-success/30 rounded-lg px-3 py-2">
+          <div className="flex items-center gap-2 text-sm text-status-success-on bg-status-success/10 border border-status-success/30 rounded-lg px-3 py-2">
             <CheckCircle size={16} />
             {t('account.connectionSuccess')}
           </div>

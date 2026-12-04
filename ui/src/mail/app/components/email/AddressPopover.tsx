@@ -188,7 +188,7 @@ export function AddressPopover({
                 onClick={() => {
                   void copy(address);
                 }}
-                className="mail-pressable flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring shrink-0"
+                className="mail-pressable flex h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring shrink-0"
                 aria-label={t("email.copyEmailAddress")}
                 title={t("email.copyEmailAddress")}
               >
@@ -199,7 +199,7 @@ export function AddressPopover({
               type="button"
               onClick={stubToast}
               aria-label={t("email.changeCategory")}
-              className="mt-2 inline-flex items-center gap-1 rounded-full bg-muted px-2.5 py-1 text-[13px] font-medium text-foreground transition-colors hover:bg-surface-selected focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              className="mt-2 inline-flex items-center gap-1 rounded-full bg-muted px-2.5 py-1 pointer-coarse:min-h-11 text-[13px] font-medium text-foreground transition-colors hover:bg-surface-selected focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
             >
               <span>{category ?? t("email.uncategorized")}</span>
               <ChevronsUpDown className="h-3 w-3 text-muted-foreground" />

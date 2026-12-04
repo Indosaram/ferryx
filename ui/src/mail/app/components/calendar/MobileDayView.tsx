@@ -108,7 +108,6 @@ export function MobileDayView({ date, onNavigate, events, onSelectEvent }: Mobil
               style={{
                 top: `${topPos}px`,
                 height: `${heightPos}px`,
-                borderLeft: "4px solid var(--primary)",
               }}
             >
               <div>

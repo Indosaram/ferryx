@@ -1,6 +1,7 @@
 // Copyright 2026 Maho Browser. All rights reserved.
 
 import {useCallback, useEffect, useRef, useState} from 'react';
+import { useConfirm } from '../app/components/ui/ConfirmDialog';
 import {Plus, Trash2, Edit2, Loader2} from 'lucide-react';
 import {Button} from '../common/ui/button';
 import {Input} from '../common/ui/input';
@@ -18,6 +19,7 @@ interface Signature {
 }
 
 export function MailSignaturesPane({pane, store}: {pane: PaneDefinition; store: MahoSettingsStore}) {
+  const confirm = useConfirm();
   const handler = store.getHandler();
   const router = store.getCallbackRouter();
   const mountedRef = useRef(true);
@@ -28,6 +30,8 @@ export function MailSignaturesPane({pane, store}: {pane: PaneDefinition; store: 
 
 
   useEffect(() => {
+    // StrictMode mounts, unmounts and mounts again; a ref set false by the first cleanup must come back.
+    mountedRef.current = true;
     return () => {
       mountedRef.current = false;
 
@@ -86,7 +90,7 @@ export function MailSignaturesPane({pane, store}: {pane: PaneDefinition; store: 
   };
 
   const deleteSignature = async (sig: Signature) => {
-    if (!window.confirm(`Delete the signature "${sig.name}"? This can't be undone.`)) return;
+    if (!(await confirm({title: `Delete the signature "${sig.name}"?`, message: "This can't be undone.", confirmLabel: 'Delete signature', danger: true}))) return;
     const {ok} = await handler.mailDeleteSignature(sig.id);
     if (ok) {
       setError('');
@@ -152,7 +156,7 @@ export function MailSignaturesPane({pane, store}: {pane: PaneDefinition; store: 
                 </div>
                 <div className="flex items-center gap-2">
                   <input type="checkbox" checked={editingSig.is_default || false} onChange={(e) => setEditingSig({...editingSig, is_default: e.target.checked})} id="is-default-sig" className="rounded border-border bg-background" />
-                  <label htmlFor="is-default-sig" className="text-xs font-medium select-none">Set as default signature</label>
+                  <label htmlFor="is-default-sig" className="text-xs font-medium select-none pointer-coarse:flex pointer-coarse:min-h-11 pointer-coarse:items-center">Set as default signature</label>
                 </div>
                 <div className="flex gap-2 justify-end">
                   <Button variant="outline" onClick={() => { setEditingSig(null); setError(''); }}>Cancel</Button>

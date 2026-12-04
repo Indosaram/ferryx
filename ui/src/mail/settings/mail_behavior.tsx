@@ -29,6 +29,8 @@ export function MailBehaviorPane({pane, store}: {pane: PaneDefinition; store: Ma
       MailNotificationPermission.kUnsupported);
 
   useEffect(() => {
+    // StrictMode mounts, unmounts and mounts again; a ref set false by the first cleanup must come back.
+    mountedRef.current = true;
     return () => {
       mountedRef.current = false;
     };

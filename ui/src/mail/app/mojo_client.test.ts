@@ -41,6 +41,16 @@ describe("mail transport", () => {
     expect(result).toEqual({ ok: true, resultJson: '[{"id":"e1"}]' });
   });
 
+  it("answers values the UI parses back, including no value and a bare string", async () => {
+    const { handler } = await load();
+    mocks.invoke.mockResolvedValueOnce(null);
+    const moved = await handler.moveEmail("e1", "spam");
+    expect(JSON.parse(moved.resultJson)).toBeNull();
+    mocks.invoke.mockResolvedValueOnce("compact");
+    const setting = await handler.getAppSetting("mail.density");
+    expect(JSON.parse(setting.resultJson)).toBe("compact");
+  });
+
   it("answers a backend refusal as the not-ok result the UI already handles", async () => {
     mocks.invoke.mockRejectedValueOnce({ code: "MAIL_FAILED", message: "no such email" });
     const { handler } = await load();

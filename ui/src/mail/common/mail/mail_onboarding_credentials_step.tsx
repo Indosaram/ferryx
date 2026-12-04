@@ -94,7 +94,7 @@ export function MailOnboardingCredentialsStep({state, actions, copy}: MailOnboar
         <button
           type="button"
           onClick={actions.onToggleAdvanced}
-          className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors mt-2"
+          className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors mt-2 pointer-coarse:min-h-11"
         >
           {state.showAdvanced ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
           {copy('onboarding.advancedSettings', 'Advanced server settings')}

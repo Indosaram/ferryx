@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import * as api from "../../api";
 import type { Contact, ContactGroup } from "../../types";
 import { Users, X } from "lucide-react";
@@ -42,6 +43,7 @@ export function ContactAutocomplete({
   ariaLabel,
   autoFocus,
 }: ContactAutocompleteProps) {
+  const { t } = useTranslation();
   const [inputValue, setInputValue] = useState("");
   const [suggestions, setSuggestions] = useState<SuggestionItem[]>([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
@@ -227,7 +229,7 @@ export function ContactAutocomplete({
           
           let chipClass = "bg-primary/10 text-primary border border-primary/20";
           if (isDuplicate) {
-            chipClass = "bg-amber-500/10 text-amber-500 border border-amber-500/20";
+            chipClass = "bg-status-warning-container text-status-warning-on border border-status-warning-border/30";
           } else if (!isValid) {
             chipClass = "bg-destructive/10 text-destructive border border-destructive/20";
           }
@@ -235,7 +237,7 @@ export function ContactAutocomplete({
           return (
             <div
               key={index}
-              className={`inline-flex h-7 items-center gap-1 rounded-full pl-2.5 pr-1 text-xs font-medium border animate-scale-in ${chipClass}`}
+              className={`inline-flex h-7 pointer-coarse:h-11 pointer-coarse:pr-0 items-center gap-1 rounded-full pl-2.5 pr-1 text-xs font-medium border animate-scale-in ${chipClass}`}
             >
               <span>{chip}</span>
               <button
@@ -244,8 +246,8 @@ export function ContactAutocomplete({
                   e.stopPropagation();
                   removeChip(index);
                 }}
-                className="flex h-5 w-5 items-center justify-center rounded-full transition-colors hover:bg-foreground/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                aria-label={`Remove ${chip}`}
+                className="flex h-5 w-5 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-full transition-colors hover:bg-foreground/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                aria-label={t("compose.removeRecipient", { address: chip })}
               >
                 <X size={12} />
               </button>
@@ -329,7 +331,7 @@ export function ContactAutocomplete({
                     )}
                   </div>
                   {item.data.is_vip && (
-                    <span className="shrink-0 text-[10px] text-amber-400 font-semibold">VIP</span>
+                    <span className="shrink-0 text-[10px] text-status-warning-on font-semibold">VIP</span>
                   )}
                 </>
               )}

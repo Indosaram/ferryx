@@ -42,7 +42,9 @@
     "rename": "이름 변경",
     "deleteFolderTitle": "폴더 삭제",
     "deleteFolderConfirm": "\"{{name}}\" 폴더를 삭제하시겠습니까?",
-    "newFolderPlaceholder": "새 폴더 이름"
+    "newFolderPlaceholder": "새 폴더 이름",
+    "folderActions": "{{name}} 작업",
+    "deleteSavedSearch": "{{name}} 삭제"
   },
   "account": {
     "addAccount": "계정 추가",
@@ -70,7 +72,10 @@
     "requiredFields": "모든 필수 항목을 입력하세요",
     "portRange": "포트 번호는 1에서 65535 사이여야 합니다",
     "updated": "계정이 업데이트되었습니다",
-    "updateFailed": "계정 업데이트 실패"
+    "updateFailed": "계정 업데이트 실패",
+    "removeConfirmTitle": "{{email}} 계정을 제거할까요?",
+    "removeConfirmBody": "이 계정의 로컬 메일 데이터와 저장된 자격 증명이 삭제됩니다.",
+    "removeConfirmAction": "계정 제거"
   },
   "auth": {
     "reconnectRequired": "⚠ {{accountEmail}} 계정을 다시 연결해야 합니다. 이유: {{reason}}",
@@ -385,7 +390,8 @@
     "threadMessages": "스레드 메시지",
     "skipToContent": "본문으로 건너뛰기",
     "globalActions": "전체 작업",
-    "showingEmails": "{{count}}개 이메일 표시",
+    "showingEmails_one": "{{count}}개 이메일 표시",
+    "showingEmails_other": "{{count}}개 이메일 표시",
     "emailFrom": "{{sender}}님의 이메일, 제목: {{subject}}, {{date}}",
     "replyToEmail": "이메일 답장",
     "forwardEmail": "이메일 전달",
@@ -457,6 +463,20 @@
     "selectEmailFrom": "{{sender}}님의 메일 선택",
     "batchDeleteTitle": "메일 삭제",
     "batchDeleteConfirm": "선택한 메일이 휴지통으로 이동합니다. 휴지통에서 삭제하면 영구적으로 사라집니다.",
+    "listIdle": "위의 최근 검색이나 팁을 골라 시작하세요.",
+    "syncFailedTitle": "메일을 동기화하지 못했습니다",
+    "syncFailedBody": "메일 서버에 연결하지 못했습니다. 연결을 확인한 뒤 다시 시도하세요.",
+    "syncFailedDetails": "자세히",
+    "syncFailedRetry": "다시 시도",
+    "noResultsTitle": "\"{{query}}\"에 대한 결과가 없습니다",
+    "currentFilters": "현재 필터",
+    "noResultsBody": "다른 검색어를 쓰거나 검색창을 비우세요.",
+    "allCaughtUpTitle": "모두 확인했습니다",
+    "allCaughtUpBody": "지금은 여기에 메일이 없습니다.",
+    "batchMarkedRead_one": "이메일 {{count}}개를 읽음으로 표시했습니다",
+    "batchMarkedRead_other": "이메일 {{count}}개를 읽음으로 표시했습니다",
+    "batchMarkedUnread_one": "이메일 {{count}}개를 읽지 않음으로 표시했습니다",
+    "batchMarkedUnread_other": "이메일 {{count}}개를 읽지 않음으로 표시했습니다",
     "batchDeleted_one": "메일 {{count}}개를 삭제했습니다",
     "batchDeleted_other": "메일 {{count}}개를 삭제했습니다",
     "batchStarred_one": "메일 {{count}}개에 별표를 표시했습니다",
@@ -469,8 +489,8 @@
     "batchFailed": "일괄 작업에 실패했습니다",
     "decrypt": "복호화",
     "retryDecrypt": "다시 복호화",
-    "attachment": "첨부파일 {{count}}개",
-    "attachment_plural": "첨부파일 {{count}}개",
+    "attachment_one": "첨부파일 {{count}}개",
+    "attachment_other": "첨부파일 {{count}}개",
     "openAttachment": "첨부파일 열기",
     "open": "열기",
     "downloadAttachment": "첨부파일 다운로드",
@@ -526,7 +546,40 @@
       "edit": "편집",
       "done": "완료",
       "customize": "툴바 사용자 정의…"
-    }
+    },
+    "row": {
+      "reply": "답장",
+      "forward": "전달",
+      "markRead": "읽음으로 표시",
+      "markUnread": "읽지 않음으로 표시",
+      "star": "별표",
+      "unstar": "별표 해제",
+      "pin": "고정",
+      "unpin": "고정 해제",
+      "snooze": "다시 알림",
+      "archive": "보관",
+      "blockSender": "{{address}} 차단",
+      "delete": "삭제",
+      "moreActions": "더 보기",
+      "draft": "임시보관",
+      "pinned": "고정됨",
+      "starred": "별표됨",
+      "archived": "보관됨"
+    },
+    "batch": {
+      "clearSelection": "선택 해제",
+      "cancel": "취소",
+      "selected_one": "{{count}}개 선택됨",
+      "selected_other": "{{count}}개 선택됨",
+      "selectAll": "모두 선택",
+      "read": "읽음",
+      "unread": "읽지 않음",
+      "toggleStar": "별표 전환"
+    },
+    "askAboutMail": "메일에 대해 묻기",
+    "naturalLanguageSearch": "자연어 검색",
+    "back": "뒤로",
+    "backToList": "메일 목록으로 돌아가기"
   },
   "pgp": {
     "title": "PGP 암호화",
@@ -716,7 +769,8 @@
     "dropFilesHere": "여기에 첨부 파일을 놓으세요",
     "templateApplied": "템플릿을 적용했습니다",
     "attachments": "첨부 파일",
-    "selectSignature": "서명 선택"
+    "selectSignature": "서명 선택",
+    "removeRecipient": "{{address}} 제거"
   },
   "smime": {
     "title": "S/MIME 인증서",
@@ -784,7 +838,8 @@
     "compose": "작성",
     "syncFolders": "폴터 동기화",
     "snoozedEmail": "다시 알림 이메일",
-    "snoozedReturned": "다시 알림 이메일 {{count}}개가 받은편지함으로 돌아왔습니다",
+    "snoozedReturned_one": "다시 알림 이메일 {{count}}개가 받은편지함으로 돌아왔습니다",
+    "snoozedReturned_other": "다시 알림 이메일 {{count}}개가 받은편지함으로 돌아왔습니다",
     "reminder": "미리 알림",
     "reminderSubject": "{{subject}}",
     "defaultReminder": "미리 알림이 있습니다",
@@ -830,9 +885,9 @@
   "offline": {
     "banner": "오프라인 상태입니다",
     "partial": "연결 문제가 감지되었습니다",
-    "pendingChanges": "동기화 대기 중인 변경사항 {{count}}건",
-    "pendingChanges_plural": "동기화 대기 중인 변경사항 {{count}}건",
-    "emailQueued": "이메일이 대기열에 추가됨 \u2014 온라인 시 전송됩니다",
+    "pendingChanges_one": "동기화 대기 중인 변경사항 {{count}}건",
+    "pendingChanges_other": "동기화 대기 중인 변경사항 {{count}}건",
+    "emailQueued": "이메일이 대기열에 추가됨 — 온라인 시 전송됩니다",
     "dismiss": "닫기"
   },
   "translation": {
@@ -903,7 +958,8 @@
     "rsvpFailed": "참석 응답 전송 실패",
     "refresh": "새로 고침",
     "refreshing": "새로 고침 중…",
-    "refreshSuccess": "Google 캘린더에서 {{count}}개 이벤트를 가져왔습니다",
+    "refreshSuccess_one": "Google 캘린더에서 {{count}}개 이벤트를 가져왔습니다",
+    "refreshSuccess_other": "Google 캘린더에서 {{count}}개 이벤트를 가져왔습니다",
     "refreshError": "캘린더 동기화 실패: {{error}}",
     "reauthorizeRequired": "캘린더 동기화를 사용하려면 Google에 다시 로그인하세요",
     "reauthorizeAction": "다시 연결",

@@ -28,6 +28,8 @@ import { CSS } from "@dnd-kit/utilities";
 import { Popover, PopoverContent, PopoverTrigger } from "../ui/popover";
 import { useToolbarConfig } from "../../hooks/useToolbarConfig";
 import { ACTION_BY_ID, type ActionId, type ActionSpec } from "../../types/toolbar";
+import { useIsMobile } from "../../utils/platform";
+import { cn } from "../../lib/utils";
 
 export const CONTEXT_MENU_WIDTH = 200;
 export const CONTEXT_MENU_HEIGHT = 120;
@@ -144,9 +146,15 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
   } = props;
 
   const { t } = useTranslation();
+  // A phone has room for the actions' icons only; each keeps its accessible name and a 44px target.
+  const isMobile = useIsMobile();
   const { config, hideAction, moveToPrimary, moveToOverflow, setPrimary } = useToolbarConfig();
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [editMode, setEditMode] = useState(false);
+  // The phone toolbar has no Done control, so customizing ends when the width becomes a phone's.
+  useEffect(() => {
+    if (isMobile) setEditMode(false);
+  }, [isMobile]);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -231,7 +239,7 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
     const label = resolveLabel(spec);
     const loading = loadingState[id] ?? false;
     const toggled = toggleState[id] ?? false;
-    const showLabel = shouldShowLabelInPrimary(spec);
+    const showLabel = !isMobile && shouldShowLabelInPrimary(spec);
 
     const Icon = spec.icon;
     const iconClassName = spec.id === "star" && toggled ? "fill-amber-400 text-amber-400" : undefined;
@@ -244,7 +252,7 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
         disabled={loading || editMode}
         aria-label={label}
         title={label}
-        className={primaryButtonClassName(spec.variant)}
+        className={cn(primaryButtonClassName(spec.variant), isMobile && "h-11 min-w-11 justify-center px-0")}
       >
         {loading ? (
           <Loader2 size={16} className="animate-spin" />
@@ -277,7 +285,7 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
           setOverflowOpen(false);
           openContextMenu(e, id, "overflow");
         }}
-        className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-foreground transition-colors hover:bg-surface-hover"
+        className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 pointer-coarse:min-h-11 text-left text-sm text-foreground transition-colors hover:bg-surface-hover"
       >
         <Icon size={14} />
         <span className="flex-1">{label}</span>
@@ -285,8 +293,14 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
     );
   }
 
-  const renderablePrimary = config.primary.filter((id) => handlerMap[id] !== undefined);
-  const renderableOverflow = config.overflow.filter((id) => handlerMap[id] !== undefined);
+  // A phone row holds six 44px buttons beside More; the rest of a customized set goes into More.
+  const PHONE_PRIMARY_LIMIT = 6;
+  const configuredPrimary = config.primary.filter((id) => handlerMap[id] !== undefined);
+  const renderablePrimary = isMobile ? configuredPrimary.slice(0, PHONE_PRIMARY_LIMIT) : configuredPrimary;
+  const renderableOverflow = [
+    ...(isMobile ? configuredPrimary.slice(PHONE_PRIMARY_LIMIT) : []),
+    ...config.overflow.filter((id) => handlerMap[id] !== undefined),
+  ];
 
   const a11yLabel = t("a11y.emailActions") !== "a11y.emailActions" ? t("a11y.emailActions") : "Email actions";
   const moreLabel = t("email.actions.more") !== "email.actions.more" ? t("email.actions.more") : "More actions";
@@ -300,7 +314,7 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
       <div
         role="toolbar"
         aria-label={a11yLabel}
-        className="sticky bottom-0 z-10 flex items-center gap-2 border-t border-border bg-background p-4"
+        className={cn("sticky bottom-0 z-10 flex items-center border-t border-border bg-background", isMobile ? "gap-1 px-2 py-1.5" : "gap-2 p-4")}
       >
         {editMode ? (
           <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleHorizontalDragEnd}>
@@ -341,7 +355,7 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
                     aria-label={moreLabel}
                     aria-haspopup="menu"
                     aria-expanded={overflowOpen}
-                    className="mail-pressable flex h-9 items-center gap-2 rounded-lg px-3 text-sm text-foreground hover:bg-surface-hover"
+                    className={cn("mail-pressable flex items-center gap-2 rounded-lg text-sm text-foreground hover:bg-surface-hover", isMobile ? "h-11 min-w-11 justify-center" : "h-9 px-3")}
                   >
                     <MoreHorizontal size={16} />
                   </button>
@@ -358,7 +372,7 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
 
         <div className="flex-1" />
 
-        <button
+        {!isMobile && <button
           type="button"
           onClick={() => setEditMode((v) => !v)}
           aria-label={editLabel}
@@ -371,7 +385,7 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
         >
           {editMode ? <Check size={12} /> : <Pencil size={12} />}
           {editLabel}
-        </button>
+        </button>}
       </div>
 
       {contextMenu && (

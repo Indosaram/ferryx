@@ -45,7 +45,7 @@ export function DelegateEmailDialog({ isOpen, onClose, onDelegate }: DelegateEma
             onClick={onClose}
             aria-label={t("common.close")}
             title={t("common.close")}
-            className="mail-pressable flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="mail-pressable flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:h-11 pointer-coarse:w-11"
           >
             <X size={16} />
           </button>
@@ -71,14 +71,14 @@ export function DelegateEmailDialog({ isOpen, onClose, onDelegate }: DelegateEma
             <button
               type="button"
               onClick={onClose}
-              className="mail-pressable flex h-9 items-center rounded-lg px-3 text-sm text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+              className="mail-pressable flex h-9 items-center rounded-lg px-3 text-sm text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11"
             >
               {t("common.cancel")}
             </button>
             <button
               type="submit"
               disabled={!delegateEmail.trim() || submitting}
-              className="mail-pressable flex h-9 items-center gap-1.5 rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground shadow-sm hover:bg-primary/90 disabled:opacity-50"
+              className="mail-pressable flex h-9 items-center gap-1.5 rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground shadow-sm hover:bg-primary/90 disabled:opacity-50 pointer-coarse:h-11"
             >
               <Send size={14} />
               {t("email.delegateAction")}

@@ -73,7 +73,7 @@ describe("DragDrop", () => {
 
     const target = screen.getByText("Folder").parentElement as HTMLElement;
     fireEvent.dragOver(target, { dataTransfer });
-    expect(target.className).toContain("ring-primary/50");
+    expect(target.className).toContain("bg-primary/10");
 
     fireEvent.drop(target, { dataTransfer });
 

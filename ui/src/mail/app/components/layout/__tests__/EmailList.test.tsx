@@ -694,6 +694,20 @@ describe("EmailList", () => {
     expect(onSync).toHaveBeenCalledTimes(1);
   });
 
+  it("tells the app when its sync error card is on screen, so the error is reported once", () => {
+    const shown = vi.fn();
+    const props = { selectedEmailId: null, onSelectEmail: vi.fn(), onToggleStar: vi.fn(), loading: false, syncError: "IMAP down", onSyncErrorShownChange: shown };
+    const { rerender, unmount } = render(<EmailList emails={[]} {...props} />, { wrapper: TestProviders });
+    expect(shown).toHaveBeenLastCalledWith(true);
+    rerender(<EmailList emails={[createMockEmail({ id: "e1" })]} {...props} />);
+    expect(shown).toHaveBeenLastCalledWith(false);
+    expect(screen.queryByRole("alert")).toBeNull();
+    rerender(<EmailList emails={[]} {...props} />);
+    expect(shown).toHaveBeenLastCalledWith(true);
+    unmount();
+    expect(shown).toHaveBeenLastCalledWith(false);
+  });
+
   it("shows loading skeleton when loading and no emails", async () => {
     render(
       <EmailList

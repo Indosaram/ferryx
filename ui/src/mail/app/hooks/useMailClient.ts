@@ -356,7 +356,9 @@ export function useMailClient(onError?: (message: string) => void) {
       loadedSelectionRef.current = selection;
       try {
         if (selectionChanged) setLoading(true);
-        setError(null);
+        // A sync failure reported just before this reload stays up until the user dismisses it or
+        // the next sync succeeds; only a new selection starts from a clean slate.
+        if (selectionChanged) setError(null);
         if (selectionChanged) setSelectedEmail(null);
         const limit = selectionChanged ? 50 : Math.max(50, emailsRef.current.length);
 
@@ -427,7 +429,6 @@ export function useMailClient(onError?: (message: string) => void) {
 
     try {
       setLoading(true);
-      setError(null);
 
       if (selection.type === "aggregate") {
         // Aggregate mode: use per-account offsets for correct pagination
@@ -506,7 +507,6 @@ export function useMailClient(onError?: (message: string) => void) {
       selectingRef.current = emailId;
       try {
         setEmailLoading(true);
-        setError(null);
         setAuthRecoveryError(null);
         const detail = await api.getEmail(emailId);
         
@@ -584,12 +584,24 @@ export function useMailClient(onError?: (message: string) => void) {
         // Keep pagination offsets in step with the rows now loaded so the
         // next loadMoreEmails continues after them instead of from 0.
         const syncedOffsets: AggregateOffsets = {};
+        // An account whose sync failed keeps the rows it already showed, and the failure is reported.
+        const failedAccounts = new Set<string>();
         results.forEach((result, index) => {
           if (result.status === "fulfilled") {
             allEmails = allEmails.concat(result.value);
             syncedOffsets[targets[index].accountId] = result.value.length;
+          } else {
+            failedAccounts.add(targets[index].accountId);
+            reportError("Failed to sync folder", result.reason);
           }
         });
+        if (failedAccounts.size > 0) {
+          const kept = emailsRef.current.filter((email) => failedAccounts.has(email.account_id));
+          allEmails = allEmails.concat(kept);
+          for (const accountId of failedAccounts) {
+            syncedOffsets[accountId] = kept.filter((email) => email.account_id === accountId).length;
+          }
+        }
 
         allEmails.sort((a, b) => {
           const ta = new Date(b.date).getTime() || 0;
@@ -651,7 +663,6 @@ export function useMailClient(onError?: (message: string) => void) {
 
   const handleDeleteEmail = useCallback(
     async (emailId: string) => {
-      setError(null);
       await deleteEmailMutation.execute(emailId);
     },
     [deleteEmailMutation],

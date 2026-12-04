@@ -284,7 +284,7 @@ describe("useSettings", () => {
 
     it("toggles isEmailListResizing when handleEmailListResizeMouseDown fires", () => {
       const { result } = renderHook(() => useSettings());
-      const fakeEvent = { preventDefault: vi.fn() } as unknown as React.MouseEvent;
+      const fakeEvent = { preventDefault: vi.fn() } as unknown as React.PointerEvent;
 
       act(() => {
         result.current.handleEmailListResizeMouseDown(fakeEvent);
@@ -292,6 +292,27 @@ describe("useSettings", () => {
 
       expect(result.current.isEmailListResizing).toBe(true);
       expect(fakeEvent.preventDefault).toHaveBeenCalledTimes(1);
+    });
+    it("resizes the list with pointer drags, which cover touch as well as the mouse", () => {
+      const { result } = renderHook(() => useSettings());
+      const pane = document.createElement("div");
+      pane.setAttribute("data-email-list-pane", "");
+      pane.getBoundingClientRect = () => ({ left: 100 } as DOMRect);
+      document.body.appendChild(pane);
+      act(() => { result.current.handleEmailListResizeMouseDown({ preventDefault: vi.fn() } as unknown as React.PointerEvent); });
+      act(() => { document.dispatchEvent(new MouseEvent("pointermove", { clientX: 520 })); });
+      expect(result.current.emailListWidth).toBe(420);
+      act(() => { document.dispatchEvent(new MouseEvent("pointerup")); });
+      expect(result.current.isEmailListResizing).toBe(false);
+      pane.remove();
+    });
+
+    it("ends a drag when the handle loses pointer capture without a pointerup", () => {
+      const { result } = renderHook(() => useSettings());
+      act(() => { result.current.handleResizeMouseDown({ preventDefault: vi.fn() } as unknown as React.PointerEvent); });
+      expect(result.current.isResizing).toBe(true);
+      act(() => { document.dispatchEvent(new Event("lostpointercapture")); });
+      expect(result.current.isResizing).toBe(false);
     });
   });
 });

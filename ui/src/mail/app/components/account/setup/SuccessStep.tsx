@@ -38,7 +38,7 @@ export function SuccessStep({ onDone }: SuccessStepProps) {
 
   return (
     <div className="flex flex-col items-center py-4 text-center sm:py-6">
-      <CheckCircle size={48} className="mb-4 text-success" />
+      <CheckCircle size={48} className="mb-4 text-status-success-on" />
       <h2 className="mb-2 text-xl font-semibold text-foreground">{t('onboarding.accountAdded')}</h2>
       <p className="mb-5 max-w-sm text-sm text-muted-foreground sm:mb-6">{t('onboarding.accountAddedDescription')}</p>
 

@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react";
 import * as api from "./api";
 
-/** How one account shows in the unified mail list: its colour line, a short name, its place. */
+/** How one account shows in the unified mail list: its colour, a short name, its place. */
 export interface AccountDisplay {
   readonly color: string;
   readonly alias?: string;
@@ -9,6 +9,22 @@ export interface AccountDisplay {
 
 /** The palette accounts take colours from, in order of connection. Readable on light and dark. */
 export const ACCOUNT_PALETTE = ["#3b82f6", "#f97316", "#10b981", "#a855f7", "#ef4444", "#eab308", "#06b6d4", "#ec4899"] as const;
+
+/** What each palette colour is called where it is chosen. */
+export const ACCOUNT_COLOR_NAMES: Readonly<Record<string, string>> = {
+  "#3b82f6": "Blue", "#f97316": "Orange", "#10b981": "Green", "#a855f7": "Purple",
+  "#ef4444": "Red", "#eab308": "Yellow", "#06b6d4": "Cyan", "#ec4899": "Pink",
+};
+
+/** Black or white, whichever reads on `color` (WCAG relative luminance). */
+export function inkOn(color: string): "#000000" | "#ffffff" {
+  const channel = (offset: number) => {
+    const value = parseInt(color.slice(offset, offset + 2), 16) / 255;
+    return value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  };
+  const luminance = 0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5);
+  return luminance > 0.179 ? "#000000" : "#ffffff";
+}
 
 const SETTING_KEY = "mail.account_display";
 /** Read by the mail backend (`ferryx_mail::read::AI_EXCLUDED_KEY`): accounts the assistant never reads. */

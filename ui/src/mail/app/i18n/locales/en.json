@@ -42,7 +42,9 @@
     "rename": "Rename",
     "deleteFolderTitle": "Delete Folder",
     "deleteFolderConfirm": "Delete folder \"{{name}}\"?",
-    "newFolderPlaceholder": "New folder name"
+    "newFolderPlaceholder": "New folder name",
+    "folderActions": "Actions for {{name}}",
+    "deleteSavedSearch": "Delete {{name}}"
   },
   "account": {
     "addAccount": "Add Account",
@@ -70,7 +72,10 @@
     "requiredFields": "Please fill in all required fields",
     "portRange": "Port numbers must be between 1 and 65535",
     "updated": "Account updated",
-    "updateFailed": "Failed to update account"
+    "updateFailed": "Failed to update account",
+    "removeConfirmTitle": "Remove {{email}}?",
+    "removeConfirmBody": "This deletes its local mail data and saved credentials.",
+    "removeConfirmAction": "Remove account"
   },
   "auth": {
     "reconnectRequired": "⚠ {{accountEmail}} needs to reconnect. Reason: {{reason}}",
@@ -385,7 +390,8 @@
     "threadMessages": "Thread messages",
     "skipToContent": "Skip to content",
     "globalActions": "Global actions",
-    "showingEmails": "Showing {{count}} emails",
+    "showingEmails_one": "Showing {{count}} email",
+    "showingEmails_other": "Showing {{count}} emails",
     "emailFrom": "Email from {{sender}}, subject: {{subject}}, {{date}}",
     "replyToEmail": "Reply to email",
     "forwardEmail": "Forward email",
@@ -457,6 +463,20 @@
     "selectEmailFrom": "Select email from {{sender}}",
     "batchDeleteTitle": "Delete Emails",
     "batchDeleteConfirm": "Selected emails move to Trash. Deleting them from Trash removes them permanently.",
+    "listIdle": "Pick a recent search or tip above to get started.",
+    "syncFailedTitle": "Mail could not sync",
+    "syncFailedBody": "Ferryx could not reach your mail server. Check your connection, then try again.",
+    "syncFailedDetails": "Details",
+    "syncFailedRetry": "Try again",
+    "noResultsTitle": "No results for \"{{query}}\"",
+    "currentFilters": "current filters",
+    "noResultsBody": "Try a different search term or clear the search box.",
+    "allCaughtUpTitle": "All caught up",
+    "allCaughtUpBody": "There are no emails here right now.",
+    "batchMarkedRead_one": "{{count}} email marked read",
+    "batchMarkedRead_other": "{{count}} emails marked read",
+    "batchMarkedUnread_one": "{{count}} email marked unread",
+    "batchMarkedUnread_other": "{{count}} emails marked unread",
     "batchDeleted_one": "{{count}} email deleted",
     "batchDeleted_other": "{{count}} emails deleted",
     "batchStarred_one": "{{count}} email starred",
@@ -469,8 +489,8 @@
     "batchFailed": "Batch action failed",
     "decrypt": "Decrypt",
     "retryDecrypt": "Retry decrypt",
-    "attachment": "{{count}} attachment",
-    "attachment_plural": "{{count}} attachments",
+    "attachment_one": "{{count}} attachment",
+    "attachment_other": "{{count}} attachments",
     "openAttachment": "Open attachment",
     "open": "Open",
     "downloadAttachment": "Download attachment",
@@ -526,7 +546,40 @@
       "edit": "Edit",
       "done": "Done",
       "customize": "Customize toolbar…"
-    }
+    },
+    "row": {
+      "reply": "Reply",
+      "forward": "Forward",
+      "markRead": "Mark as read",
+      "markUnread": "Mark as unread",
+      "star": "Star",
+      "unstar": "Unstar",
+      "pin": "Pin",
+      "unpin": "Unpin",
+      "snooze": "Snooze",
+      "archive": "Archive",
+      "blockSender": "Block {{address}}",
+      "delete": "Delete",
+      "moreActions": "More actions",
+      "draft": "Draft",
+      "pinned": "Pinned",
+      "starred": "Starred",
+      "archived": "Archived"
+    },
+    "batch": {
+      "clearSelection": "Clear selection",
+      "cancel": "Cancel",
+      "selected_one": "{{count}} selected",
+      "selected_other": "{{count}} selected",
+      "selectAll": "Select all",
+      "read": "Read",
+      "unread": "Unread",
+      "toggleStar": "Toggle star"
+    },
+    "askAboutMail": "Ask about mail",
+    "naturalLanguageSearch": "Natural language search",
+    "back": "Back",
+    "backToList": "Back to email list"
   },
   "pgp": {
     "title": "PGP Encryption",
@@ -672,7 +725,7 @@
     "smimeSigningFailed": "S/MIME signing failed",
     "smimeEncryptionFailed": "S/MIME encryption failed",
     "failedToSend": "Failed to send email",
-    "queuedOffline": "Email queued \u2014 will send when online",
+    "queuedOffline": "Email queued — will send when online",
     "failedToSaveDraft": "Failed to save draft",
     "failedToAdjustTone": "Failed to adjust tone",
     "formattingOptions": "Formatting options",
@@ -716,7 +769,8 @@
     "dropFilesHere": "Drop attachments here",
     "templateApplied": "Template applied",
     "attachments": "Attachments",
-    "selectSignature": "Select signature"
+    "selectSignature": "Select signature",
+    "removeRecipient": "Remove {{address}}"
   },
   "smime": {
     "title": "S/MIME Certificates",
@@ -784,7 +838,8 @@
     "compose": "Compose",
     "syncFolders": "Sync folders",
     "snoozedEmail": "Snoozed Email",
-    "snoozedReturned": "{{count}} snoozed email(s) returned to your inbox",
+    "snoozedReturned_one": "{{count}} snoozed email returned to your inbox",
+    "snoozedReturned_other": "{{count}} snoozed emails returned to your inbox",
     "reminder": "Reminder",
     "reminderSubject": "{{subject}}",
     "defaultReminder": "You have a reminder",
@@ -830,9 +885,9 @@
   "offline": {
     "banner": "You are offline",
     "partial": "Connection issues detected",
-    "pendingChanges": "{{count}} change pending sync",
-    "pendingChanges_plural": "{{count}} changes pending sync",
-    "emailQueued": "Email queued \u2014 will send when online",
+    "pendingChanges_one": "{{count}} change pending sync",
+    "pendingChanges_other": "{{count}} changes pending sync",
+    "emailQueued": "Email queued — will send when online",
     "dismiss": "Dismiss"
   },
   "translation": {
@@ -903,7 +958,8 @@
     "rsvpFailed": "Failed to send RSVP",
     "refresh": "Refresh",
     "refreshing": "Refreshing…",
-    "refreshSuccess": "Synced {{count}} events from Google Calendar",
+    "refreshSuccess_one": "Synced {{count}} event from Google Calendar",
+    "refreshSuccess_other": "Synced {{count}} events from Google Calendar",
     "refreshError": "Could not sync calendar: {{error}}",
     "reauthorizeRequired": "Sign in to Google again to enable calendar sync",
     "reauthorizeAction": "Reconnect",

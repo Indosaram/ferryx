@@ -144,7 +144,7 @@ export function ToneAdjustButton({
         type="button"
         onClick={() => setIsOpen(!isOpen)}
         disabled={loading}
-        className="mail-pressable flex h-10 items-center gap-1.5 rounded-lg px-3 text-sm text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+        className="mail-pressable flex h-10 pointer-coarse:h-11 items-center gap-1.5 rounded-lg px-3 text-sm text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
         aria-label="Rewrite message"
       >
         {loading ? (
@@ -163,7 +163,7 @@ export function ToneAdjustButton({
               key={t}
               type="button"
               onClick={() => void handleAdjust(t)}
-              className="flex h-8 w-full items-center rounded-md px-2.5 text-left text-sm text-foreground hover:bg-surface-hover capitalize transition-colors"
+              className="flex h-8 pointer-coarse:h-11 w-full items-center rounded-md px-2.5 text-left text-sm text-foreground hover:bg-surface-hover capitalize transition-colors"
             >
               {t}
             </button>
@@ -175,7 +175,7 @@ export function ToneAdjustButton({
         <button
           type="button"
           onClick={handleUndo}
-          className="mail-pressable flex h-10 w-10 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="mail-pressable flex h-10 w-10 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:h-11 pointer-coarse:w-11"
           title="Undo rewrite"
           aria-label="Undo Tone"
         >

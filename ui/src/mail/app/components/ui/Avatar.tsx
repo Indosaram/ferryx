@@ -42,7 +42,7 @@ export function Avatar({ name, email, size = "md", className = "", isVip }: Avat
     <div className={`relative inline-flex items-center justify-center rounded-full font-medium text-white ${hashColor(addressKey)} ${sizes[size] ?? sizes.md} ${className}`}>
       {getInitials(name)}
       {isVip && (
-        <span className="absolute -right-0.5 -top-0.5 flex h-3 w-3 items-center justify-center rounded-full bg-amber-500 text-[6px] font-bold text-black ring-1 ring-zinc-950">
+        <span className="absolute -right-0.5 -top-0.5 flex h-3 w-3 items-center justify-center rounded-full bg-status-warning-solid text-[6px] font-bold text-black ring-1 ring-background">
           ★
         </span>
       )}

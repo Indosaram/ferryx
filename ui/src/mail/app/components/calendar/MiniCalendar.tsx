@@ -76,7 +76,7 @@ export function MiniCalendar({ value, onChange, events, weekStartsOn = 0 }: Mini
           <button
             type="button"
             onClick={handlePrevMonth}
-            className="mail-pressable flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="mail-pressable flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:h-11 pointer-coarse:w-11"
             aria-label="Previous month"
           >
             <ChevronLeft size={14} />
@@ -84,7 +84,7 @@ export function MiniCalendar({ value, onChange, events, weekStartsOn = 0 }: Mini
           <button
             type="button"
             onClick={handleNextMonth}
-            className="mail-pressable flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="mail-pressable flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:h-11 pointer-coarse:w-11"
             aria-label="Next month"
           >
             <ChevronRight size={14} />
@@ -111,7 +111,7 @@ export function MiniCalendar({ value, onChange, events, weekStartsOn = 0 }: Mini
                   key={dIdx}
                   type="button"
                   onClick={() => onChange(day)}
-                  className={`relative flex h-7 w-7 items-center justify-center rounded-full text-xs transition-colors mx-auto ${
+                  className={`relative flex h-7 w-7 pointer-coarse:h-11 pointer-coarse:w-full pointer-coarse:rounded-lg items-center justify-center rounded-full text-xs transition-colors mx-auto ${
                     selected
                       ? "bg-primary text-primary-foreground font-semibold"
                       : sameMonth

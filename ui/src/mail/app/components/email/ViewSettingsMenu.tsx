@@ -41,7 +41,7 @@ function SettingsRow({
   return (
     <label
       htmlFor={id}
-      className="flex cursor-pointer items-center gap-3 rounded-md px-2 py-1.5 hover:bg-accent"
+      className="flex cursor-pointer items-center gap-3 rounded-md px-2 py-1.5 pointer-coarse:min-h-11 hover:bg-accent"
     >
       <span className="shrink-0 text-muted-foreground">{icon}</span>
       <span className="flex flex-1 flex-col">
@@ -97,7 +97,7 @@ export function ViewSettingsMenu(props: ViewSettingsMenuProps) {
           aria-label="View settings"
           aria-haspopup="dialog"
           aria-expanded={open}
-          className="mail-pressable relative flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="mail-pressable relative flex h-7 items-center gap-1.5 rounded-md px-2 text-xs pointer-coarse:h-11 text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <Eye size={12} />
           View

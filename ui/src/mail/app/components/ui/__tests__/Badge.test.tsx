@@ -10,6 +10,6 @@ describe("Badge", () => {
 
   it("applies variant content", () => {
     render(<Badge variant="success">Synced</Badge>);
-    expect(screen.getByText("Synced")).toHaveClass("bg-success/20");
+    expect(screen.getByText("Synced")).toHaveClass("bg-status-success/20");
   });
 });

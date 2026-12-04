@@ -53,9 +53,9 @@ export function AuthExpiredBanner({ authErrors, accounts }: AuthExpiredBannerPro
     <div
       role="alert"
       aria-live="assertive"
-      className="w-full border-b border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+      className="w-full border-b border-status-warning-border/30 bg-status-warning-container text-status-warning-on dark:text-status-warning-on"
     >
-      <div className="divide-y divide-amber-500/20">
+      <div className="divide-y divide-status-warning-border/20">
         {authErrors.map((authError) => {
           const accountEmail = accountEmailById.get(authError.account_id) ?? authError.provider ?? authError.account_id;
           const loading = reconnectingIds.has(authError.account_id);

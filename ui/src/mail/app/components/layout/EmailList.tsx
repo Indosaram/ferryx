@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { measureElement, useVirtualizer } from "@tanstack/react-virtual";
 import {
   Archive,
   Mail,
@@ -19,6 +19,7 @@ import {
   Bookmark,
   PenLine,
   RefreshCw,
+  MoreHorizontal,
 } from "lucide-react";
 import { EmptyState } from "../common/EmptyState";
 import { LiveRegion } from "../common/LiveRegion";
@@ -438,6 +439,8 @@ interface EmailListProps {
   composeDisabled?: boolean;
   syncBusy?: boolean;
   syncError?: string | null;
+  /** Told whether the list currently shows `syncError` in its own card, so the app reports it once. */
+  onSyncErrorShownChange?: (shown: boolean) => void;
   enqueueRetry?: EnqueueRetry;
   /** The connected accounts when this list mixes them (unified views); each row is marked. */
   mixedAccounts?: readonly AccountSummary[];
@@ -468,6 +471,8 @@ interface EmailRowProps {
   density?: 'comfortable' | 'compact';
   /** Set in a view that mixes accounts: the row shows which account the mail is in. */
   account?: { color: string; label: string };
+  /** A phone row opens its action menu from a button instead of a right-click. */
+  onOpenMenu?: (at: { x: number; y: number }) => void;
 }
 
 function handleRowKeyDown(
@@ -510,6 +515,11 @@ const EmailRow = React.memo(function EmailRow({
   density = 'comfortable',
   account,
 }: EmailRowProps) {
+  const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
+  const onOpenMenu = isMobile ? setMenuAt : undefined;
+  const handleMenuOpenChange = useCallback((open: boolean) => {
+    if (!open) setMenuAt(null);
+  }, []);
   const { t } = useTranslation();
   const isSelected = selectedIds.has(email.id);
   const senderText = email.from_name ?? email.from_address;
@@ -540,6 +550,8 @@ const EmailRow = React.memo(function EmailRow({
         onReply={onReply}
         onForward={onForward}
         onBlockSender={onBlockSender}
+        openAt={menuAt}
+        onOpenChange={handleMenuOpenChange}
         onToggleStar={onToggleStar}
         onPin={onPin}
         isPinned={isPinned}
@@ -552,9 +564,9 @@ const EmailRow = React.memo(function EmailRow({
         <SwipeableRow
           onSwipeLeft={archiveFolderId ? () => void onArchive(email.id) : () => void onDelete(email.id)}
           onSwipeRight={() => void onToggleRead(email)}
-          leftLabel={archiveFolderId ? "Archive" : "Delete"}
+          leftLabel={archiveFolderId ? t("email.row.archive") : t("email.row.delete")}
           leftIcon={archiveFolderId ? "archive" : "delete"}
-          rightLabel={email.is_read ? "Mark unread" : "Mark read"}
+          rightLabel={email.is_read ? t("email.row.markUnread") : t("email.row.markRead")}
           rightIcon={email.is_read ? "unread" : "read"}
           disabled={batchMode || !isMobile}
         >
@@ -572,14 +584,6 @@ const EmailRow = React.memo(function EmailRow({
                 : "hover:bg-surface-hover"
             }`}
           >
-            {account && (
-              <span
-                aria-hidden="true"
-                data-account-stripe
-                className="absolute inset-y-1 left-0 w-[3px] rounded-r-full"
-                style={{ backgroundColor: account.color }}
-              />
-            )}
             {!email.is_read && (
               <span
                 aria-hidden="true"
@@ -601,7 +605,9 @@ const EmailRow = React.memo(function EmailRow({
                  isMobile ? "mt-0 h-11 w-11 p-0" : "-ml-1 mr-0.5 flex h-7 w-6 items-center justify-center p-0"} ${
                  batchMode || isSelected
                    ? "opacity-100"
-                   : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
+                   : isMobile
+                     ? "pointer-events-none opacity-0"
+                     : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
                } text-muted-foreground hover:text-foreground`}
              >
                {isSelected ? <CheckSquare size={isMobile ? 18 : 14} className="text-primary" /> : <Square size={isMobile ? 18 : 14} />}
@@ -628,25 +634,25 @@ const EmailRow = React.memo(function EmailRow({
                     {account && (
                       <span
                         data-account-label
-                        className="shrink-0 truncate rounded-sm px-1 text-[10px] font-medium"
-                        style={{ color: account.color, backgroundColor: `color-mix(in srgb, ${account.color} 14%, transparent)` }}
+                        className="flex min-w-0 shrink items-center gap-1 text-xs text-muted-foreground"
                       >
-                        {account.label}
+                        <span aria-hidden="true" className="size-2 shrink-0 rounded-full" style={{ backgroundColor: account.color }} />
+                        <span className="truncate">{account.label}</span>
                       </span>
                     )}
                     {isPinned && (
-                      <Pin size={13} className="shrink-0 fill-primary text-primary" aria-label="Pinned" />
+                      <Pin size={13} className="shrink-0 fill-primary text-primary" aria-label={t("email.row.pinned")} />
                     )}
                     {email.is_starred && (
-                      <Star size={13} className="shrink-0 fill-amber-400 text-amber-400" aria-label="Starred" />
+                      <Star size={13} className="shrink-0 fill-amber-400 text-amber-400" aria-label={t("email.row.starred")} />
                     )}
                     {email.is_draft && (
-                      <span className="shrink-0 rounded-sm bg-amber-500/15 px-1 text-[10px] font-semibold uppercase tracking-wide text-amber-500">
-                        Draft
+                      <span className="shrink-0 rounded-sm bg-status-warning-container px-1 text-[10px] font-semibold uppercase tracking-wide text-status-warning-on">
+                        {t("email.row.draft")}
                       </span>
                     )}
                     {archiveFolderId && email.folder_id === archiveFolderId && folderId !== archiveFolderId && (
-                      <Archive size={13} className="shrink-0 text-muted-foreground" aria-label="Archived" />
+                      <Archive size={13} className="shrink-0 text-muted-foreground" aria-label={t("email.row.archived")} />
                     )}
                     {email.has_attachments && (
                       <Paperclip size={13} className="shrink-0 text-muted-foreground" />
@@ -655,8 +661,27 @@ const EmailRow = React.memo(function EmailRow({
                 </div>
                 <div className={cn("ml-1 shrink-0 text-xs text-muted-foreground", isMobile ? "flex min-h-11 items-start" : "flex h-6 items-start")}>
                   <div className={cn("relative items-start justify-end", isMobile ? "flex min-h-11" : "flex h-6")}>
+                    {isMobile && (
+                      <div role="gridcell">
+                        <button
+                          type="button"
+                          aria-label={t("email.row.moreActions")}
+                          aria-haspopup="menu"
+                          title={t("email.row.moreActions")}
+                          className={actionButtonClassName}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            const r = event.currentTarget.getBoundingClientRect();
+                            onOpenMenu?.({ x: Math.max(8, r.right - 180), y: r.bottom + 4 });
+                          }}
+                        >
+                          <MoreHorizontal size={18} />
+                        </button>
+                      </div>
+                    )}
                     <div role="gridcell" className={cn(
-                      "mail-row-actions absolute right-0 flex items-start justify-end",
+                      "mail-row-actions absolute right-0 items-start justify-end",
+                      isMobile ? "hidden" : "flex",
                       isMobile ? "inset-y-0 opacity-100" : "-top-1 pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100",
                     )}>
                       <div className={cn(
@@ -670,8 +695,8 @@ const EmailRow = React.memo(function EmailRow({
                         void onToggleStar(email.id);
                       }}
                        className={cn(actionButtonClassName, "hover:bg-surface-hover hover:text-foreground")}
-                      aria-label={email.is_starred ? "Unstar" : "Star"}
-                      title={email.is_starred ? "Unstar" : "Star"}
+                      aria-label={email.is_starred ? t("email.row.unstar") : t("email.row.star")}
+                      title={email.is_starred ? t("email.row.unstar") : t("email.row.star")}
                     >
                       <Star
                         size={14}
@@ -694,8 +719,8 @@ const EmailRow = React.memo(function EmailRow({
                              ? "bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary"
                              : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
                          }`)}
-                        aria-label={isPinned ? "Unpin" : "Pin"}
-                        title={isPinned ? "Unpin" : "Pin"}
+                        aria-label={isPinned ? t("email.row.unpin") : t("email.row.pin")}
+                        title={isPinned ? t("email.row.unpin") : t("email.row.pin")}
                       >
                         <Pin size={14} className={isPinned ? "fill-primary text-primary" : undefined} />
                       </button>
@@ -708,8 +733,8 @@ const EmailRow = React.memo(function EmailRow({
                           onSnooze(email.id);
                         }}
                          className={cn(actionButtonClassName, "hover:bg-surface-hover hover:text-foreground")}
-                        aria-label="Snooze"
-                        title="Snooze"
+                        aria-label={t("email.row.snooze")}
+                        title={t("email.row.snooze")}
                       >
                         <Clock size={14} />
                       </button>
@@ -735,8 +760,8 @@ const EmailRow = React.memo(function EmailRow({
                         void onToggleRead(email);
                       }}
                        className={cn(actionButtonClassName, "hover:bg-surface-hover hover:text-foreground")}
-                      aria-label={email.is_read ? "Mark unread" : "Mark read"}
-                      title={email.is_read ? "Mark unread" : "Mark read"}
+                      aria-label={email.is_read ? t("email.row.markUnread") : t("email.row.markRead")}
+                      title={email.is_read ? t("email.row.markUnread") : t("email.row.markRead")}
                     >
                       {email.is_read ? <MailOpen size={14} /> : <Mail size={14} />}
                     </button>
@@ -747,8 +772,8 @@ const EmailRow = React.memo(function EmailRow({
                         void onDelete(email.id);
                       }}
                        className={cn(actionButtonClassName, "hover:bg-destructive/10 hover:text-destructive")}
-                      aria-label="Delete"
-                      title="Delete"
+                      aria-label={t("email.row.delete")}
+                      title={t("email.row.delete")}
                     >
                       <Trash2 size={14} />
                     </button>
@@ -845,6 +870,7 @@ export function EmailList({
   composeDisabled,
   syncBusy,
   syncError,
+  onSyncErrorShownChange,
   enqueueRetry,
   mixedAccounts,
 }: EmailListProps) {
@@ -893,6 +919,11 @@ export function EmailList({
   const highlightQuery = !naturalLanguage && searchResults ? normalized : "";
   const searchScopeLabel = getSearchScopeLabel(effectiveSearchScope, accountId, folderId);
   const shouldShowIdlePanel = isSearchFocused && !searchLoading && normalized.length === 0 && !hasFilters && searchResults === null;
+  const showsSyncErrorCard = !!syncError && !(loading && emails.length === 0) && !shouldShowIdlePanel && displayEmails.length === 0;
+  useEffect(() => {
+    onSyncErrorShownChange?.(showsSyncErrorCard);
+  }, [onSyncErrorShownChange, showsSyncErrorCard]);
+  useEffect(() => () => onSyncErrorShownChange?.(false), [onSyncErrorShownChange]);
   const activeOperators = useMemo(() => detectActiveOperators(searchQuery), [searchQuery]);
 
   const [showSaveSearch, setShowSaveSearch] = useState(false);
@@ -1232,7 +1263,7 @@ export function EmailList({
       const ids = Array.from(selectedIds);
       await api.batchMarkRead({ email_ids: ids });
       applyEmailPatch(ids, { is_read: true }, "markRead");
-      toast("success", `${selectedIds.size} emails marked read`);
+      toast("success", t("email.batchMarkedRead", { count: selectedIds.size }));
       clearSelection();
     } catch (err) {
       toast("error", err instanceof Error ? err.message : "Batch action failed");
@@ -1244,7 +1275,7 @@ export function EmailList({
       const ids = Array.from(selectedIds);
       await api.batchMarkUnread({ email_ids: ids });
       applyEmailPatch(ids, { is_read: false }, "markUnread");
-      toast("success", `${selectedIds.size} emails marked unread`);
+      toast("success", t("email.batchMarkedUnread", { count: selectedIds.size }));
       clearSelection();
     } catch (err) {
       toast("error", err instanceof Error ? err.message : "Batch action failed");
@@ -1434,13 +1465,21 @@ export function EmailList({
     getScrollElement: () => parentRef.current,
     estimateSize: () => {
       if (isMobile) {
-        return 104;
+        return 140;
       }
 
       return density === 'compact' ? 62 : 82;
     },
     initialRect: { width: 0, height: 600 },
     overscan: 3,
+    getItemKey: (index) => displayEmails[index]?.id ?? index,
+    // Rows report their real height (wrapping, phone layout, account marks). A row with no layout
+    // box (the list pane or tab is hidden, or jsdom) keeps its estimate until it is shown, when the
+    // observer measures it again.
+    measureElement: (element, entry, instance) =>
+      element.getClientRects().length > 0
+        ? measureElement(element, entry, instance)
+        : (instance.options.estimateSize(Number((element as HTMLElement).dataset.index ?? 0))),
   });
   const virtualRows = virtualizer.getVirtualItems();
 
@@ -1463,7 +1502,7 @@ export function EmailList({
                   type="button"
                   onClick={onSync}
                   disabled={syncBusy}
-                  className="mail-pressable flex h-9 w-9 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50"
+                  className="mail-pressable flex h-9 w-9 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11 pointer-coarse:w-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50"
                   aria-label={t("app.syncFolders")}
                   title={t("app.syncFolders")}
                 >
@@ -1475,7 +1514,7 @@ export function EmailList({
                   type="button"
                   onClick={onCompose}
                   disabled={composeDisabled}
-                  className="flex h-9 items-center gap-2 mail-pressable rounded-lg bg-primary px-3.5 text-sm font-semibold text-primary-foreground shadow-sm hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 disabled:opacity-50"
+                  className="flex h-9 items-center gap-2 mail-pressable rounded-lg bg-primary px-3.5 pointer-coarse:h-11 text-sm font-semibold text-primary-foreground shadow-sm hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 disabled:opacity-50"
                   aria-label={t("app.compose")}
                   title={t("app.compose")}
                 >
@@ -1486,7 +1525,7 @@ export function EmailList({
             </div>
           </div>
           <div className="flex items-center gap-2">
-            <div className="relative flex h-10 min-w-0 flex-1 items-center gap-2 rounded-xl border border-border/60 bg-background/70 px-3 shadow-sm transition-colors hover:border-foreground/20 focus-within:border-primary/50 focus-within:bg-background">
+            <div className="relative flex h-10 min-w-0 flex-1 items-center gap-2 rounded-xl border border-border/60 bg-background/70 px-3 pointer-coarse:h-12 shadow-sm transition-colors hover:border-foreground/20 focus-within:border-primary/50 focus-within:bg-background">
               <Search size={16} className="text-muted-foreground" />
               <input
                 type="text"
@@ -1510,9 +1549,9 @@ export function EmailList({
                   setSearchLoading(true);
                   void runSearch(query);
                 }}
-                className="mail-pressable flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-                title="Natural language search"
-                aria-label="Ask about mail"
+                className="mail-pressable flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11 pointer-coarse:w-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                title={t("email.naturalLanguageSearch")}
+                aria-label={t("email.askAboutMail")}
               >
                 <Sparkles size={14} />
               </button>
@@ -1681,7 +1720,7 @@ export function EmailList({
                 <button
                   type="button"
                   onClick={() => { setSaveSearchName(""); setShowSaveSearch(true); }}
-                  className="mail-pressable flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                  className="mail-pressable flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11 pointer-coarse:w-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                   title={t("search.saveSearch")}
                   aria-label={t("search.saveSearch")}
                 >
@@ -1699,13 +1738,13 @@ export function EmailList({
                       if (e.key === "Escape") setShowSaveSearch(false);
                     }}
                     placeholder={t("search.searchName")}
-                    className="w-32 rounded-md bg-background px-2 py-1 text-xs text-foreground outline-none ring-1 ring-border focus:ring-primary"
+                    className="w-32 rounded-md bg-background px-2 py-1 text-xs text-foreground outline-none ring-1 ring-border focus:ring-primary pointer-coarse:min-h-11"
                   />
                   <button
                     type="button"
                     onClick={() => void handleSaveSearch()}
                     disabled={!saveSearchName.trim()}
-                    className="rounded-md bg-primary px-2 py-1 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                    className="rounded-md bg-primary px-2 py-1 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50 pointer-coarse:min-h-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                   >
                     {t("common.save")}
                   </button>
@@ -1714,7 +1753,7 @@ export function EmailList({
                     onClick={() => setShowSaveSearch(false)}
                     aria-label={t("common.cancel")}
                     title={t("common.cancel")}
-                    className="mail-pressable flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+                    className="mail-pressable flex h-6 w-6 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground"
                   >
                     <X size={12} />
                   </button>
@@ -1732,7 +1771,7 @@ export function EmailList({
               key={cat}
               type="button"
               onClick={() => onSmartCategoryChange(cat)}
-              className={`rounded-lg px-3 py-1.5 text-xs font-medium capitalize transition-colors ${
+              className={`rounded-lg px-3 py-1.5 text-xs font-medium capitalize transition-colors pointer-coarse:min-h-11 ${
                 smartCategory === cat
                   ? "bg-primary/15 text-primary ring-1 ring-inset ring-primary/20"
                   : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
@@ -1756,20 +1795,20 @@ export function EmailList({
               "mail-pressable rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground",
               isMobile ? "flex h-11 items-center px-3" : "p-1",
             )}
-            aria-label="Clear selection"
+            aria-label={t("email.batch.clearSelection")}
           >
             <X size={14} />
-            {isMobile && <span className="ml-2 text-sm">Cancel</span>}
+            {isMobile && <span className="ml-2 text-sm">{t("email.batch.cancel")}</span>}
           </button>
-          <span className="text-sm font-semibold text-foreground">{selectedIds.size} selected</span>
+          <span className="text-sm font-semibold text-foreground">{t("email.batch.selected", { count: selectedIds.size })}</span>
           {!isMobile && (
             <button
               type="button"
               onClick={selectAll}
-              className="rounded-md px-2 py-1 text-xs font-medium text-primary hover:bg-primary/10"
-              aria-label="Select all"
+              className="rounded-md px-2 py-1 text-xs font-medium text-primary hover:bg-primary/10 pointer-coarse:min-h-11"
+              aria-label={t("email.batch.selectAll")}
             >
-              Select all
+              {t("email.batch.selectAll")}
             </button>
           )}
           <div className="flex-1" />
@@ -1780,30 +1819,30 @@ export function EmailList({
               "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
               isMobile ? "flex h-11 min-w-11 items-center justify-center rounded-lg px-3" : "mail-pressable flex h-8 w-8 items-center justify-center rounded-md",
             )}
-            title="Mark read"
-            aria-label="Mark read"
+            title={t("email.row.markRead")}
+            aria-label={t("email.row.markRead")}
           >
             <MailOpen size={14} />
-            {isMobile && <span className="ml-2 text-xs font-medium">Read</span>}
+            {isMobile && <span className="ml-2 text-xs font-medium">{t("email.batch.read")}</span>}
           </button>
           {isMobile ? (
             <button
               type="button"
               onClick={() => void handleBatchMarkUnread()}
               className="mail-pressable flex h-11 min-w-11 items-center justify-center rounded-lg px-3 text-muted-foreground hover:bg-surface-hover hover:text-foreground"
-              title="Mark unread"
-              aria-label="Mark unread"
+              title={t("email.row.markUnread")}
+              aria-label={t("email.row.markUnread")}
             >
               <Mail size={14} />
-              <span className="ml-2 text-xs font-medium">Unread</span>
+              <span className="ml-2 text-xs font-medium">{t("email.batch.unread")}</span>
             </button>
           ) : (
             <button
               type="button"
               onClick={() => void handleBatchStar()}
               className="mail-pressable flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground"
-              title="Toggle star"
-              aria-label="Toggle star"
+              title={t("email.batch.toggleStar")}
+              aria-label={t("email.batch.toggleStar")}
             >
               <Star size={14} />
             </button>
@@ -1816,11 +1855,11 @@ export function EmailList({
                 "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
                 isMobile ? "flex h-11 min-w-11 items-center justify-center rounded-lg px-3" : "mail-pressable flex h-8 w-8 items-center justify-center rounded-md",
               )}
-              title="Archive"
-              aria-label="Archive"
+              title={t("email.row.archive")}
+              aria-label={t("email.row.archive")}
             >
               <Archive size={14} />
-              {isMobile && <span className="ml-2 text-xs font-medium">Archive</span>}
+              {isMobile && <span className="ml-2 text-xs font-medium">{t("email.row.archive")}</span>}
             </button>
           )}
           <button
@@ -1830,11 +1869,11 @@ export function EmailList({
               "text-muted-foreground hover:bg-destructive/10 hover:text-destructive",
               isMobile ? "flex h-11 min-w-11 items-center justify-center rounded-lg px-3" : "mail-pressable flex h-8 w-8 items-center justify-center rounded-md",
             )}
-            title="Delete"
-            aria-label="Delete"
+            title={t("email.row.delete")}
+            aria-label={t("email.row.delete")}
           >
             <Trash2 size={14} />
-            {isMobile && <span className="ml-2 text-xs font-medium">Delete</span>}
+            {isMobile && <span className="ml-2 text-xs font-medium">{t("email.row.delete")}</span>}
           </button>
         </div>
       )}
@@ -1852,20 +1891,24 @@ export function EmailList({
           <EmailListSkeleton />
         ) : shouldShowIdlePanel ? (
           <div className="px-3 pb-6 pt-4 text-center text-sm text-muted-foreground">
-            Pick a recent search or tip above to get started.
+            {t("email.listIdle")}
           </div>
-        ) : syncError && displayEmails.length === 0 ? (
+        ) : showsSyncErrorCard ? (
           <div role="alert" className="flex items-center justify-center px-6 py-12">
             <div className="max-w-sm rounded-2xl border border-destructive/30 bg-destructive/10 px-6 py-5 text-center">
-              <h3 className="font-semibold text-foreground">Mail could not sync</h3>
-              <p className="mt-2 text-sm leading-6 text-muted-foreground">{syncError}</p>
+              <h3 className="font-semibold text-foreground">{t("email.syncFailedTitle")}</h3>
+              <p className="mt-2 text-sm leading-6 text-muted-foreground">{t("email.syncFailedBody")}</p>
+              <details className="mt-2 text-xs text-muted-foreground">
+                <summary className="cursor-pointer select-none">{t("email.syncFailedDetails")}</summary>
+                <p className="mt-1 select-text break-words">{syncError}</p>
+              </details>
               {onSync && (
                 <button
                   type="button"
                   onClick={onSync}
-                  className="mt-4 rounded-xl bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="mt-4 rounded-xl bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:min-h-11"
                 >
-                  Try again
+                  {t("email.syncFailedRetry")}
                 </button>
               )}
             </div>
@@ -1873,12 +1916,10 @@ export function EmailList({
         ) : displayEmails.length === 0 ? (
           <div className="flex items-center justify-center py-12">
             <EmptyState
-              title={normalized || hasFilters ? `No results for "${searchQuery || "current filters"}"` : "All caught up"}
-              description={
-                normalized || hasFilters
-                  ? "Try a different search term or clear the search box."
-                  : "There are no emails here right now."
-              }
+              title={normalized || hasFilters
+                ? t("email.noResultsTitle", { query: searchQuery || t("email.currentFilters") })
+                : t("email.allCaughtUpTitle")}
+              description={normalized || hasFilters ? t("email.noResultsBody") : t("email.allCaughtUpBody")}
               icon={normalized || hasFilters ? <Search size={28} className="text-muted-foreground" /> : <CheckCircle2 size={28} className="text-muted-foreground" />}
             />
           </div>
@@ -1912,6 +1953,10 @@ export function EmailList({
                  return (
                     <div
                       key={email.id}
+                      // Rows are as tall as their content (wrapping, phone layout, account marks), so each
+                      // reports its real height instead of relying on the estimate.
+                      data-index={virtualRow.index}
+                      ref={virtualizer.measureElement}
                       style={{
                        position: "absolute",
                        top: 0,

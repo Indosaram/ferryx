@@ -33,7 +33,7 @@ export function AdvancedSearchPanel({ filters, onChange }: AdvancedSearchProps) 
       <button
         type="button"
         onClick={() => setOpen(!open)}
-        className={`mail-pressable relative flex h-7 w-7 items-center justify-center rounded-md ${
+        className={`mail-pressable relative flex h-7 w-7 items-center justify-center rounded-md pointer-coarse:h-11 pointer-coarse:w-11 ${
           activeCount > 0
             ? "text-primary hover:bg-primary/80/10"
             : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
@@ -93,7 +93,7 @@ export function AdvancedSearchPanel({ filters, onChange }: AdvancedSearchProps) 
             />
           </div>
           <div className="mt-2 flex flex-wrap gap-3">
-            <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <label className="flex items-center gap-1.5 text-xs text-muted-foreground pointer-coarse:min-h-11">
               <input
                 type="checkbox"
                 checked={filters.hasAttachment ?? false}
@@ -102,7 +102,7 @@ export function AdvancedSearchPanel({ filters, onChange }: AdvancedSearchProps) 
               />
               Has attachment
             </label>
-            <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <label className="flex items-center gap-1.5 text-xs text-muted-foreground pointer-coarse:min-h-11">
               <input
                 type="checkbox"
                 checked={filters.isUnread ?? false}
@@ -111,7 +111,7 @@ export function AdvancedSearchPanel({ filters, onChange }: AdvancedSearchProps) 
               />
               Unread only
             </label>
-            <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <label className="flex items-center gap-1.5 text-xs text-muted-foreground pointer-coarse:min-h-11">
               <input
                 type="checkbox"
                 checked={filters.isStarred ?? false}

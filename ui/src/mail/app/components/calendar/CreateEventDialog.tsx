@@ -368,7 +368,7 @@ export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEve
             <button
               type="button"
               onClick={() => setActiveTab("details")}
-              className={`px-3 py-1 text-xs font-semibold border-b-2 transition-colors ${
+              className={`px-3 py-1 text-xs font-semibold border-b-2 transition-colors pointer-coarse:min-h-11 ${
                 activeTab === "details" ? "border-primary text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"
               }`}
             >
@@ -378,7 +378,7 @@ export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEve
               type="button"
               onClick={handleFetchFreeBusy}
               disabled={queryingFreeBusy}
-              className={`px-3 py-1 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1 ${
+              className={`px-3 py-1 text-xs font-semibold border-b-2 transition-colors pointer-coarse:min-h-11 flex items-center gap-1 ${
                 activeTab === "findTime" ? "border-primary text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"
               }`}
             >
@@ -393,7 +393,7 @@ export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEve
         {activeTab === "details" ? (
           <form onSubmit={handleSubmit} className="space-y-4">
             {conflicts.length > 0 && (
-              <div className="rounded-lg bg-amber-500/10 border border-amber-500/25 p-3 text-xs text-amber-600 dark:text-amber-400 space-y-1">
+              <div className="rounded-lg bg-status-warning-container border border-status-warning-border/30 p-3 text-xs text-status-warning-on dark:text-status-warning-on space-y-1">
                 <p className="font-semibold flex items-center gap-1"><TriangleAlert size={13} aria-hidden="true" /> Scheduling Conflict Warning</p>
                 <p>This event overlaps with {conflicts.length} existing event(s):</p>
                 <ul className="list-disc list-inside">
@@ -440,7 +440,7 @@ export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEve
               </div>
             )}
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="flex flex-col gap-1.5">
                 <label className="text-sm font-medium text-foreground">{t("calendar.fields.startDate")}</label>
                 <input
@@ -585,13 +585,13 @@ export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEve
                     label = `${rem.minutes / 60} hr`;
                   }
                   return (
-                    <div key={idx} className="flex items-center gap-1 bg-secondary text-secondary-foreground rounded-full px-2.5 py-0.5 text-xs border border-border">
+                    <div key={idx} className="flex items-center gap-1 bg-secondary text-secondary-foreground rounded-full px-2.5 py-0.5 text-xs border border-border pointer-coarse:min-h-11 pointer-coarse:pr-0">
                       <span>{label}</span>
                       <button
                         type="button"
                         onClick={() => setRemindersList(prev => prev.filter((_, i) => i !== idx))}
                         aria-label={t("calendar.removeReminder", { label })}
-                        className="hover:text-destructive text-muted-foreground transition-colors"
+                        className="hover:text-destructive text-muted-foreground transition-colors pointer-coarse:flex pointer-coarse:h-11 pointer-coarse:w-11 pointer-coarse:items-center pointer-coarse:justify-center"
                       >
                         <X size={10} />
                       </button>
@@ -653,7 +653,7 @@ export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEve
                     key={c}
                     type="button"
                     onClick={() => setColor(c)}
-                    className={`mail-pressable h-7 w-7 rounded-full border ${
+                    className={`mail-pressable h-7 w-7 pointer-coarse:h-11 pointer-coarse:w-11 rounded-full border ${
                       color === c ? "ring-2 ring-primary ring-offset-2 ring-offset-background border-transparent" : "border-border hover:scale-110"
                     }`}
                     style={{ backgroundColor: c || "var(--primary)" }}
@@ -713,7 +713,7 @@ export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEve
                         return (
                           <td key={email} className="p-2">
                             <div className={`w-full py-1 text-center font-bold rounded ${
-                              isBusy ? "bg-rose-500/15 text-rose-500" : "bg-emerald-500/15 text-emerald-500"
+                              isBusy ? "bg-destructive/10 text-destructive" : "bg-status-success-container text-status-success-on"
                             }`}>
                               {isBusy ? "Busy" : "Free"}
                             </div>
