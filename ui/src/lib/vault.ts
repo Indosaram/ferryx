@@ -16,10 +16,6 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
  *   - `cmd_vault_owner_op`    -> daemon `VaultOwnerV1 { op: { method, params } }`
  * A broker failure arrives as a rejected invoke with `{ code, message, details }`; nothing in
  * this module inspects the prose of an error.
- *
- * Owner operations that the pinned rev does not serve yet (`devices.*`, `mcp.*`) are declared
- * here so the UI can be built and tested against their intended shape. They answer
- * `BROKER_UNAVAILABLE`/`METHOD_NOT_AVAILABLE` until todos 17 and 21 land them.
  */
 export const VAULT_STATUS_COMMAND = "cmd_vault_status";
 export const VAULT_OWNER_COMMAND = "cmd_vault_owner_op";
@@ -39,9 +35,9 @@ export type VaultExecPurpose = {
   kind: "exec";
   programPath: string;
   interpreter: boolean;
-  /** Pinned program digest. Absent from the pinned keyferryx rev's `WirePurpose::Exec`. */
+  /** Pinned program digest, from the approval's `exec_details` (the purpose itself has none). */
   programSha256?: string;
-  /** Fully rendered argv, or the unresolved template. Same caveat as `programSha256`. */
+  /** The argv template: literals as written, parameters as `{name}`. */
   argv?: string[];
 };
 
@@ -123,6 +119,20 @@ export type VaultMcpAgent = (typeof VAULT_MCP_AGENTS)[number];
 
 export type VaultMcpRegistration = { agent: string; enabled: boolean; supported: boolean };
 
+/** Owner-authored remote exec pin. A remote agent may only request execution through these. */
+export type VaultRemotePinParam = { name: string; pattern?: string };
+
+export type VaultRemotePin = {
+  name: string;
+  programPath: string;
+  programSha256: string;
+  argv: string[];
+  params: VaultRemotePinParam[];
+  items: string[];
+  machine?: string | null;
+  envName: string;
+};
+
 export type VaultError = { code: string; message: string; details?: unknown };
 
 const FALLBACK_CODE = "VAULT_IPC_FAILED";
@@ -170,7 +180,7 @@ export function getVaultBrokerStatus(): Promise<VaultBrokerStatus> {
 }
 
 type WirePurpose =
-  | { kind: "exec"; program_path: string; interpreter: boolean; program_sha256?: string; argv?: string[] }
+  | { kind: "exec"; program_path: string; interpreter: boolean; argv_template?: WireArgSlot[] }
   | { kind: "http"; host_allow: string[]; header_name: string }
   | { kind: "browser_fill"; origin: string }
   | { kind: "ssh_askpass"; host: string };
@@ -186,17 +196,36 @@ type WireApproval = {
   item_id?: string | null;
   requested_ttl: number;
   requested_uses: number;
+  /** What the broker resolved at request time; present on exec leases. */
+  exec_details?: WireExecDetails | null;
 };
 
-function toPurpose(wire: WirePurpose): VaultPurpose {
+/** keyferryx `ArgSlot`, externally tagged. */
+type WireArgSlot = { Literal: string } | { Param: { name: string; pattern?: string } };
+
+type WireExecDetails = {
+  program_path: string;
+  program_sha256: string;
+  argv_template: WireArgSlot[];
+  /** The broker's own interpreter check of the pinned program. */
+  interpreter_warning: boolean;
+};
+
+function argvOf(slots: WireArgSlot[] | undefined): string[] | undefined {
+  return slots?.map((slot) => ("Literal" in slot ? slot.Literal : `{${slot.Param.name}}`));
+}
+
+function toPurpose(wire: WirePurpose, exec?: WireExecDetails | null): VaultPurpose {
   switch (wire.kind) {
     case "exec":
+      // The purpose's `interpreter` is the agent's own claim; the warning comes from the
+      // broker's check of the program, so an agent cannot hide it by declaring false.
       return {
         kind: "exec",
         programPath: wire.program_path,
-        interpreter: wire.interpreter === true,
-        programSha256: wire.program_sha256,
-        argv: wire.argv,
+        interpreter: exec?.interpreter_warning === true || wire.interpreter === true,
+        programSha256: exec?.program_sha256,
+        argv: argvOf(exec?.argv_template ?? wire.argv_template),
       };
     case "http":
       return { kind: "http", hostAllow: wire.host_allow ?? [], headerName: wire.header_name };
@@ -214,7 +243,7 @@ function toApproval(wire: WireApproval): VaultApproval {
       ? {
           kind: "lease",
           itemId: wire.kind.item_id,
-          purpose: toPurpose(wire.kind.purpose),
+          purpose: toPurpose(wire.kind.purpose, wire.exec_details),
           reason: wire.kind.reason,
         }
       : { kind: "register_agent", name: wire.kind.name },
@@ -377,12 +406,89 @@ export function listVaultDeviceJoins(): Promise<VaultDeviceJoin[]> {
   return ownerOp<VaultDeviceJoin[]>("devices.pending_joins");
 }
 
-export function approveVaultDeviceJoin(deviceId: string, sasConfirmed: boolean): Promise<VaultDevice> {
-  return ownerOp<VaultDevice>("devices.approve_join", { device_id: deviceId, sas_confirmed: sasConfirmed });
+/**
+ * Approves a pending join. `sasCode` is what the user typed after reading the code on both
+ * screens; the broker re-derives it from the stored join and compares, so a wrong or missing
+ * code refuses instead of enrolling a device.
+ */
+export function approveVaultDeviceJoin(deviceId: string, sasCode: string): Promise<VaultDevice> {
+  return ownerOp<VaultDevice>("devices.approve_join", {
+    device_id: deviceId,
+    sas_confirmed: true,
+    sas_code: sasCode,
+  });
 }
 
 export function removeVaultDevice(deviceId: string): Promise<VaultRemovalResult> {
   return ownerOp<VaultRemovalResult>("devices.remove", { device_id: deviceId });
+}
+
+/**
+ * The joining device's own derivation of the six-digit code, parked by
+ * `ferryx-cli vault join begin` on this machine.
+ *
+ * It is not a host value: the digits were computed here from the host's public keys and this
+ * device's own join request. A host that answered with a code would have failed to parse.
+ */
+export type VaultJoinStart = {
+  deviceId: string;
+  name: string;
+  /** This device's own derivation, formatted `XXX-XXX`. Never the host's. */
+  sasCode: string;
+  /** Present for daemon-proxied paired-host joins; absent for CLI-parked joins. */
+  hostId?: string;
+};
+
+export type VaultJoinOutcome = {
+  sasCode: string;
+  hostDeviceId: string;
+  pulledItems: number;
+  pushedBatches: number;
+};
+
+export type VaultPairedJoinHost = {
+  hostId: string;
+  displayLabel: string;
+  generation: string;
+  status: string;
+  relayOrigin: string;
+};
+
+export type VaultJoinPendingState = {
+  pending: VaultJoinStart | null;
+  hosts: VaultPairedJoinHost[];
+};
+
+/**
+ * Legacy/CLI-compatible confirm path. `bearer` is a host machine token and MUST NOT be supplied
+ * by renderer UI. The in-app UI uses `confirmPairedVaultJoin`, which routes through the daemon
+ * over the paired-host secure transport where the bearer stays daemon-side.
+ */
+export function confirmVaultJoin(sasCode: string, bearer: string): Promise<VaultJoinOutcome> {
+  return ownerOp<VaultJoinOutcome>("join.confirm", { sas_code: sasCode, bearer });
+}
+
+/** Lists machine-scoped paired hosts available for daemon-proxied in-app join. */
+export function listVaultPairedJoinHosts(): Promise<VaultJoinPendingState> {
+  return ownerOp<VaultJoinPendingState>("join.pending_hosts");
+}
+
+/** Starts a daemon-proxied join against an already paired machine host. No bearer reaches renderer. */
+export function beginPairedVaultJoin(hostId: string, name: string): Promise<VaultJoinStart & { hostId: string }> {
+  return ownerOp<VaultJoinStart & { hostId: string }>("join.begin_paired", { host_id: hostId, name });
+}
+
+/** Confirms a parked paired-host join through daemon-proxied secure transport. No bearer reaches renderer. */
+export function confirmPairedVaultJoin(hostId: string, sasCode: string): Promise<VaultJoinOutcome> {
+  return ownerOp<VaultJoinOutcome>("join.confirm_paired", { host_id: hostId, sas_code: sasCode });
+}
+
+export function cancelVaultJoin(): Promise<void> {
+  return ownerOp<void>("join.cancel");
+}
+
+export function pendingVaultJoin(): Promise<VaultJoinStart | null> {
+  return ownerOp<VaultJoinStart | null>("join.status");
 }
 
 export function getVaultMcpRegistrations(): Promise<VaultMcpRegistration[]> {
@@ -391,4 +497,47 @@ export function getVaultMcpRegistrations(): Promise<VaultMcpRegistration[]> {
 
 export function setVaultMcpRegistration(agent: VaultMcpAgent, enabled: boolean): Promise<VaultMcpRegistration> {
   return ownerOp<VaultMcpRegistration>("mcp.set", { agent, enabled });
+}
+
+// ---------- Remote exec pins (task 20) ----------
+
+export function listRemotePins(): Promise<VaultRemotePin[]> {
+  return ownerOp<VaultRemotePin[]>("remote.pins.list");
+}
+
+export function upsertRemotePin(pin: VaultRemotePin): Promise<void> {
+  return ownerOp<void>("remote.pins.upsert", {
+    name: pin.name,
+    program_path: pin.programPath,
+    program_sha256: pin.programSha256,
+    argv: pin.argv,
+    params: pin.params.map((p) => (p.pattern ? { name: p.name, pattern: p.pattern } : { name: p.name })),
+    items: pin.items,
+    machine: pin.machine ?? null,
+    env_name: pin.envName,
+  });
+}
+
+export function removeRemotePin(name: string): Promise<void> {
+  return ownerOp<void>("remote.pins.remove", { name });
+}
+
+export function remotePinDigest(programPath: string): Promise<string> {
+  return ownerOp<{ sha256: string }>("remote.pins.digest", { program_path: programPath }).then(
+    (result) => result?.sha256 ?? "",
+  );
+}
+
+export function describePin(pin: VaultRemotePin): string {
+  const lines = [
+    `name: ${pin.name}`,
+    `program: ${pin.programPath}`,
+    `sha256: ${pin.programSha256}`,
+    `argv: ${pin.argv.length ? pin.argv.join(" ") : "(none)"}`,
+    `params: ${pin.params.length ? pin.params.map((p) => (p.pattern ? `${p.name} ${p.pattern}` : p.name)).join(", ") : "(none)"}`,
+    `items: ${pin.items.join(", ")}`,
+    `machine: ${pin.machine ?? "any"}`,
+    `env: ${pin.envName}`,
+  ];
+  return lines.join("\n");
 }

@@ -21,19 +21,22 @@ import { SegmentedControl } from "../ui/SegmentedControl";
 import { SettingsGroup } from "./primitives";
 import { VaultAuditSection } from "./vault/VaultAuditSection";
 import { VaultDevicesSection } from "./vault/VaultDevicesSection";
+import { VaultJoinDevicePanel } from "./vault/VaultJoinDevicePanel";
 import { VaultMcpSection } from "./vault/VaultMcpSection";
 import { VaultPolicySection } from "./vault/VaultPolicySection";
+import { VaultRemotePinsSection } from "./vault/VaultRemotePinsSection";
 import { VaultSecretsSection } from "./vault/VaultSecretsSection";
 
 const MIN_LENGTH = 8;
 const MAX_LENGTH = 128;
 const DEFAULT_LENGTH = 20;
 
-type PasswordsTab = "logins" | "secrets" | "policy" | "audit" | "devices" | "mcp";
+type PasswordsTab = "logins" | "secrets" | "remote" | "policy" | "audit" | "devices" | "mcp";
 
 const TABS: readonly { value: PasswordsTab; label: string }[] = [
   { value: "logins", label: "Browser logins" },
   { value: "secrets", label: "Secrets" },
+  { value: "remote", label: "Remote pins" },
   { value: "policy", label: "Policy" },
   { value: "audit", label: "Audit" },
   { value: "devices", label: "Devices" },
@@ -389,9 +392,15 @@ export function BrowserPasswordsGroup() {
         />
         {tab === "logins" ? (status.available ? loginsBody : unavailableNotice) : null}
         {tab === "secrets" ? <VaultSecretsSection /> : null}
+        {tab === "remote" ? <VaultRemotePinsSection /> : null}
         {tab === "policy" ? <VaultPolicySection /> : null}
         {tab === "audit" ? <VaultAuditSection /> : null}
-        {tab === "devices" ? <VaultDevicesSection /> : null}
+        {tab === "devices" ? (
+          <div className="space-y-4">
+            <VaultDevicesSection />
+            <VaultJoinDevicePanel />
+          </div>
+        ) : null}
         {tab === "mcp" ? <VaultMcpSection /> : null}
       </div>
     </SettingsGroup>

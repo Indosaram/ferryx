@@ -42,7 +42,7 @@ describe("VaultDevicesSection", () => {
     expect(await screen.findByTestId("vault-sas-code")).toHaveTextContent("412-908");
   });
 
-  it("refuses to approve a join until both codes are confirmed", async () => {
+  it("refuses to approve a join until both codes are confirmed and the code is entered", async () => {
     render(<VaultDevicesSection />);
     const approve = await screen.findByTestId("vault-join-approve");
     expect(approve).toBeDisabled();
@@ -50,15 +50,38 @@ describe("VaultDevicesSection", () => {
     expect(vault.approveVaultDeviceJoin).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByTestId("vault-sas-confirm"));
+    expect(screen.getByTestId("vault-join-approve")).toBeDisabled();
+    fireEvent.change(screen.getByTestId("vault-sas-typed"), { target: { value: "412-908" } });
     await vi.waitFor(() => expect(screen.getByTestId("vault-join-approve")).toBeEnabled());
     fireEvent.click(screen.getByTestId("vault-join-approve"));
-    await vi.waitFor(() => expect(vault.approveVaultDeviceJoin).toHaveBeenCalledWith("dev-phone", true));
+    await vi.waitFor(() =>
+      expect(vault.approveVaultDeviceJoin).toHaveBeenCalledWith("dev-phone", "412-908"),
+    );
+  });
+
+  it("sends what the user typed, so a wrong code cannot be approved by echoing the display", async () => {
+    render(<VaultDevicesSection />);
+    fireEvent.change(await screen.findByTestId("vault-sas-typed"), {
+      target: { value: "000-000" },
+    });
+    fireEvent.click(screen.getByTestId("vault-sas-confirm"));
+    const approve = screen.getByTestId("vault-join-approve");
+    await vi.waitFor(() => expect(approve).toBeEnabled());
+    fireEvent.click(approve);
+    await vi.waitFor(() =>
+      expect(vault.approveVaultDeviceJoin).toHaveBeenCalledWith("dev-phone", "000-000"),
+    );
   });
 
   it("moves an approved join into the paired list", async () => {
     render(<VaultDevicesSection />);
-    fireEvent.click(await screen.findByTestId("vault-sas-confirm"));
-    fireEvent.click(await screen.findByTestId("vault-join-approve"));
+    fireEvent.change(await screen.findByTestId("vault-sas-typed"), {
+      target: { value: "412-908" },
+    });
+    fireEvent.click(screen.getByTestId("vault-sas-confirm"));
+    const approve = screen.getByTestId("vault-join-approve");
+    await vi.waitFor(() => expect(approve).toBeEnabled());
+    fireEvent.click(approve);
     await vi.waitFor(() => expect(screen.queryByTestId("vault-sas-code")).toBeNull());
     expect(screen.getAllByTestId("vault-device-row")).toHaveLength(2);
   });

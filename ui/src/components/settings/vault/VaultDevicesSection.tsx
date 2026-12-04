@@ -18,6 +18,7 @@ export function VaultDevicesSection() {
   const [devices, setDevices] = useState<VaultDevice[]>([]);
   const [joins, setJoins] = useState<VaultDeviceJoin[]>([]);
   const [sasConfirmed, setSasConfirmed] = useState<Record<string, boolean>>({});
+  const [typedSas, setTypedSas] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -54,8 +55,9 @@ export function VaultDevicesSection() {
   }, []);
 
   const approveJoin = (deviceId: string) => {
+    const sasCode = typedSas[deviceId] ?? "";
     setError(null);
-    void approveVaultDeviceJoin(deviceId, true).then(
+    void approveVaultDeviceJoin(deviceId, sasCode).then(
       (device) => {
         setJoins((prev) => prev.filter((item) => item.deviceId !== deviceId));
         setDevices((prev) => [...prev.filter((item) => item.deviceId !== device.deviceId), device]);
@@ -116,6 +118,21 @@ export function VaultDevicesSection() {
               <p data-testid="vault-sas-code" className="mt-0.5 font-mono text-[13px] tabular-nums">
                 {formatSasCode(join.sasCode)}
               </p>
+              <label className="mt-1.5 block">
+                <span className="text-muted-foreground">Code shown on the other device</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="off"
+                  value={typedSas[join.deviceId] ?? ""}
+                  onChange={(event) =>
+                    setTypedSas((prev) => ({ ...prev, [join.deviceId]: event.target.value }))
+                  }
+                  placeholder="123-456"
+                  data-testid="vault-sas-typed"
+                  className="mt-0.5 w-24 rounded border border-border px-2 py-1 font-mono text-[12px] tabular-nums"
+                />
+              </label>
               <label className="mt-1.5 flex items-start gap-2">
                 <input
                   type="checkbox"
@@ -132,7 +149,10 @@ export function VaultDevicesSection() {
                 <Button
                   type="button"
                   size="sm"
-                  disabled={sasConfirmed[join.deviceId] !== true}
+                  disabled={
+                    sasConfirmed[join.deviceId] !== true ||
+                    !(typedSas[join.deviceId] ?? "").trim()
+                  }
                   onClick={() => approveJoin(join.deviceId)}
                   data-testid="vault-join-approve"
                   className="h-7 px-3 text-[11px]"
