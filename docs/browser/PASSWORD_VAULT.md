@@ -1,11 +1,24 @@
 # Password vault
 
-Ferryx's built-in browser can save, autofill, list and generate passwords. Saved entries are
-encrypted with a per-vault key; the key itself never sits in the vault file.
+Ferryx's built-in browser can save, autofill, list and generate passwords. On this branch the
+logins live in the same age-encrypted `keyferryx_core::store::Store` the agent vault uses; the
+older AES-256-GCM `browser-vault/vault.json` store is still read for first-open migration and as a
+non-destructive fallback.
+
+That unification is in the working tree, not yet committed: `browser/vault/unified.rs`,
+`unified_meta.rs`, `migrate.rs`, `legacy.rs`, and `legacy_io.rs` are untracked files, and
+`ipc/browser_vault.rs` and `store.rs` carry the uncommitted wiring. A fresh checkout of
+`feat/agent-vault-v2-20261128` therefore still has the AES-only store described under "Where the
+key lives"; read the unified sections below as the state of this working tree.
 
 ## Where the key lives
 
-| OS | Key storage |
+The unified store encrypts each login to the broker device identity, so the key is the same
+`org.keyferryx.device` item described in [AGENT_VAULT.md](../vault/AGENT_VAULT.md). The table below
+describes the legacy AES-256-GCM store, which still holds the key for logins that have not been
+migrated yet and for the read fallback.
+
+| OS | Legacy key storage |
 | --- | --- |
 | macOS | The login Keychain. |
 | Windows | A DPAPI-protected file, `key-<id>.dpapi`, beside the vault store. Only the same Windows account on the same machine can unprotect it. |
@@ -52,3 +65,45 @@ and copy are refused (fail closed) until an administrator copies the policy file
 Plan `.omo/plans/ferryx-daily-browser.md`, todo 9 (port the Maho vault), specifies the
 keychain-wrapped key, the save prompt, autofill, the list UI and the generator. It says nothing
 about re-authentication for reveal; the re-authentication design above is Ferryx's addition.
+
+## Relation to the agent vault
+
+Saved browser logins and agent secrets share one store. `src-tauri/src/browser/vault/unified.rs`
+keeps the `VaultStore` API (`open`, `list`, `matches`, `credential`, `classify`, `save`, `update`,
+`delete`) and backs it with `keyferryx_core::store::Store`, storing each login as an
+`ItemKind::Login` item with an exact canonical `origin` in `<vault home>/vault.db`. The vault home
+is the same `vault_home()` the broker uses, so a login saved by the browser and a secret used by an
+agent sit under one device identity.
+
+The login item shape (`unified_meta::build_login_item`):
+
+- `title` is the canonical origin; `origin` holds the same string.
+- `username` and `secret` carry the credential; both are age-encrypted at rest.
+- `fields` holds `_browser_created_at_ms` and `_browser_updated_at_ms`.
+- `tags` is `["browser-vault"]`.
+
+Only metadata (id, origin, username, timestamps) is cached in memory. Passwords are decrypted on
+demand in `credential` and `classify`.
+
+### Migration
+
+`src-tauri/src/browser/vault/migrate.rs` runs on first open through
+`vault::open_or_migrate`, which `src-tauri/src/ipc/browser_vault.rs` calls from every browser vault
+command that touches the store (status, list, reveal, update, delete, matches, fill, and the save
+prompt; `generate` only builds a password and never opens the vault). The invariants:
+
+- Every legacy record is decrypted and validated before anything is written to `vault.db`.
+- If any record fails, migration aborts with `MIGRATION_FAILED`, writes nothing, leaves
+  `meta["browser_migrated"]` unset, does not rename `vault.json`, and keeps the legacy store active
+  as a non-destructive read fallback (`LegacyStore::open_fallback`).
+- After writing, every record is read back from a fresh `Store` handle and checked for exact count
+  and per-item `(id, origin, username, password)` equality.
+- `meta["browser_migrated"] = "1"` and the rename to `vault.json.migrated-<ts>` (mode 0400 on
+  unix) happen only after that verification passes. A crash between the meta write and the rename
+  is recovered idempotently on the next open.
+- The legacy `vault.json` and its keystore key are never deleted.
+
+Migration re-encrypts into age; it does not reuse AES-GCM envelopes.
+
+`src-tauri/src/browser/vault/legacy.rs` and `legacy_io.rs` keep the AES-256-GCM store readable for
+that migration and for the fallback path.
