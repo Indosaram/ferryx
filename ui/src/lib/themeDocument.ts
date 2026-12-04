@@ -1,4 +1,4 @@
-import { parseT3ThemeFile, type ThemeAppearance, type ThemeColorOverrides, type ThemeCollection } from "./themePalettes";
+import { createVividThemeColors, getDefaultThemeColors, parseT3ThemeFile, toCanonicalThemeColor, type ThemeAppearance, type ThemeColorOverrides, type ThemeCollection } from "./themePalettes";
 
 /** Canonical pinned T3 ThemeFile v1; authored role maps never contain Ferryx tokens. */
 export type T3ThemeDocument = {
@@ -15,35 +15,8 @@ export type T3ThemeDocument = {
   seed?: { canvas: string; accent: string };
 };
 
-/** Wave 1-3 compatibility: variants remain token maps; variantRoles retains T3 roles. */
-export type T3ThemeBridgeDocument = ThemeDocumentV1 & {
-  appearance: ThemeAppearance;
-  colors: ThemeColorOverrides;
-};
-
-export type ThemeDocumentV1 = {
-  appearance?: ThemeAppearance;
-  colors?: ThemeColorOverrides;
-  author?: string;
-  description?: string;
-  version: 1;
-  id: string;
-  name: string;
-  base: "dark" | "light";
-  tokens: Record<string, string>;
-  css?: string;
-  /** Optional opposite-appearance token overrides so one theme can support both light and dark. */
-  variants?: Partial<Record<"dark" | "light", Record<string, string>>>;
-  /** Optional 61-role T3 Code color map for lossless editing and export. */
-  roles?: Partial<Record<string, string>>;
-  variantRoles?: Partial<Record<"dark" | "light", Partial<Record<string, string>>>>;
-  /** Optional seed colors used by the OKLCH palette generator. */
-  seed?: { canvas: string; accent: string };
-  /** Optional extension/collection provenance (e.g. OpenVSX or curated group). */
-  collection?: { id: string; label: string };
-  /** "app" applies CSS app-wide via T3-style remote-fetch sanitizer; default ("chat") uses chat-only scoping. */
-  cssScope?: "chat" | "app";
-};
+export type ThemeDocumentV1 = T3ThemeDocument;
+export type T3ThemeBridgeDocument = ThemeDocumentV1;
 
 export type ThemeValidationError = { path: string; message: string };
 export type ThemeDocumentResult =
@@ -329,14 +302,8 @@ export function parseThemeColor(raw: string): ThemeColor | null {
 
 /** Validates untrusted JSON values atomically: no throwing or dropping invalid fields. CSS scoping belongs to the applier. */
 export function parseThemeDocument(raw: unknown): ThemeDocumentResult {
-  if (raw && typeof raw === "object" && "appearance" in raw) {
-    // Curated bridges may use reserved ids; only user-published parsing forbids them.
-    const source = raw as Record<string, unknown>;
-    const canonical = "tokens" in source ? { ...source, variants: source.variantRoles } : source;
-    const result = parseT3ThemeFile(canonical, { allowReservedId: true });
-    return result.ok ? { ok: true, doc: result.doc } : result;
-  }
-  return parseLegacyThemeDocument(raw);
+  const result = parseT3ThemeFile(raw, { allowReservedId: true });
+  return result.ok ? { ok: true, doc: result.doc } : result;
 }
 
 export function parseLegacyThemeDocument(raw: unknown): ThemeDocumentResult {
@@ -441,14 +408,30 @@ export function parseLegacyThemeDocument(raw: unknown): ThemeDocumentResult {
   }
 
   if (errors.length) return { ok: false, errors };
+  const appearance = source.base as ThemeAppearance;
+  const convert = (values: Record<string, string>, mode: ThemeAppearance, overrides?: Partial<Record<string, string>>) => {
+    const fallback = getDefaultThemeColors(mode);
+    const canvas = values["--background"] ?? values["--chat-screen"];
+    const accent = values["--primary"] ?? values["--chat-primary"];
+    const colors = canvas && accent ? createVividThemeColors(mode, canvas, accent) : fallback;
+    return Object.fromEntries(Object.entries({ ...colors,
+      ...(canvas ? { canvas } : {}), ...(accent ? { accent } : {}),
+      ...(values["--foreground"] ? { text: values["--foreground"] } : {}),
+      ...(values["--card"] ? { surface: values["--card"] } : {}),
+      ...(values["--panel"] ? { surfaceRaised: values["--panel"] } : {}),
+      ...(values["--popover"] ? { surfaceOverlay: values["--popover"] } : {}),
+      ...(values["--sidebar"] ? { sidebar: values["--sidebar"] } : {}),
+      ...(values["--terminal"] ? { terminalBackground: values["--terminal"] } : {}),
+      ...(values["--border"] ? { border: values["--border"] } : {}),
+      ...overrides,
+    }).map(([role, value]) => [role, toCanonicalThemeColor(value)]));
+  };
   return { ok: true, doc: {
-    version: 1, id: source.id as string, name: source.name as string, base: source.base as "dark" | "light", tokens,
-    ...(source.css === undefined ? {} : { css: source.css as string }),
-    ...(variants ? { variants } : {}),
-    ...(roles ? { roles } : {}),
-    ...(variantRoles ? { variantRoles } : {}),
-    ...(seed ? { seed } : {}),
-    ...(collection ? { collection } : {}),
-    ...(cssScope ? { cssScope } : {}),
+    version: 1, id: source.id as string, name: source.name as string, appearance,
+    colors: convert(tokens, appearance, roles),
+    ...(source.css !== undefined && cssScope === "app" ? { css: source.css as string } : {}),
+    ...(variants ? { variants: Object.fromEntries(Object.entries(variants).map(([mode, values]) =>
+      [mode, convert(values, mode as ThemeAppearance, variantRoles?.[mode as ThemeAppearance])])) } : {}),
+    ...(seed ? { seed } : {}), ...(collection ? { collection } : {}),
   } };
 }

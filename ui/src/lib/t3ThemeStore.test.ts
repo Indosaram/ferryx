@@ -140,7 +140,7 @@ describe("loadT3StoreCatalog", () => {
     expect(first.description).toBe("Cold slate");
     expect(first.base).toBe("dark");
     expect(first.swatches[0]).toBe("#181c1e");
-    expect(themeColorToHex(first.doc.tokens["--background"])).toBe("#181c1e");
+    expect(themeColorToHex(first.doc.colors.canvas!)).toBe("#181c1e");
   });
 
   it("keeps every t3 color role and theme css in the produced document", async () => {
@@ -152,10 +152,10 @@ describe("loadT3StoreCatalog", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     const doc = result.themes[0].doc;
-    expect(Object.keys(doc.roles ?? {})).toEqual(expect.arrayContaining(Object.keys(DARK_COLORS)));
-    expect(themeColorToHex(doc.roles?.canvas ?? "")).toBe("#181c1e");
+    expect(Object.keys(doc.colors ?? {})).toEqual(expect.arrayContaining(Object.keys(DARK_COLORS)));
+    expect(themeColorToHex(doc.colors?.canvas ?? "")).toBe("#181c1e");
     expect(doc.css).toBe(".card { opacity: 0.9; }");
-    expect(doc.cssScope).toBe("app");
+    expect(doc).not.toHaveProperty("cssScope");
   });
 
   it("keeps author and description as document provenance", async () => {
@@ -186,10 +186,10 @@ describe("loadT3StoreCatalog", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     const doc = result.themes[0].doc;
-    expect(doc.base).toBe("dark");
-    expect(doc.variants?.light?.["--background"]).toBeDefined();
-    expect(doc.variantRoles?.light?.canvas).toBeDefined();
-    expect(doc.variantRoles?.light?.accent).toBeDefined();
+    expect(doc.appearance).toBe("dark");
+    expect(doc.variants?.light?.canvas).toBeDefined();
+    expect(doc.variants?.light?.canvas).toBeDefined();
+    expect(doc.variants?.light?.accent).toBeDefined();
     expect(doc.collection).toEqual({ id: "community", label: "Community" });
   });
 

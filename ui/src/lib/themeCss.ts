@@ -114,19 +114,33 @@ export function themeCssLoadsRemoteFiles(css: string): boolean {
 
 export const THEME_CSS_HOOKS = [
   { selector: '[data-slot="sidebar"]', styles: "app sidebar" },
+  { selector: '[data-slot="sidebar-inner"]', styles: "sidebar content" },
+  { selector: "[data-thread-item]", styles: "sidebar thread row" },
+  { selector: '[data-slot="project-monogram"]', styles: "project icon" },
 
   { selector: "[data-chat-header]", styles: "chat header" },
   { selector: '[data-workspace-area="conversation"]', styles: "chat area, behind the messages" },
+  { selector: ".messages-timeline-scroll", styles: "messages scroll area" },
+  { selector: "[data-timeline-row-kind]", styles: "timeline row" },
 
   { selector: '[data-message-role="user"]', styles: "user message row" },
   { selector: "[data-user-message-bubble]", styles: "user message bubble" },
+  { selector: '[data-message-role="assistant"]', styles: "assistant message row" },
+  { selector: ".chat-markdown", styles: "assistant markdown" },
+  { selector: ".chat-markdown-codeblock", styles: "markdown code block" },
+
+  { selector: "[data-chat-composer-form]", styles: "chat composer form" },
+  { selector: '[data-slot="composer-host"]', styles: "composer surface" },
+  { selector: ".composer-tiptap", styles: "composer editor" },
+  { selector: "[data-settings-page-scroll]", styles: "settings scroll area" },
 
   { selector: '[data-slot="button"]', styles: "button" },
   { selector: '[data-slot="input"]', styles: "text input" },
   { selector: '[data-slot="switch"]', styles: "switch" },
   { selector: '[data-slot="select-trigger"]', styles: "select trigger" },
   { selector: '[data-slot="dialog-popup"]', styles: "dialog surface" },
-
+  { selector: '[data-slot="popover-popup"]', styles: "popover surface" },
+  { selector: '[data-slot="menu-popup"]', styles: "menu surface" },
 ] as const;
 
 export const THEME_GUIDE = [

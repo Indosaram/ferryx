@@ -156,7 +156,7 @@ async function loadOne(fetchImpl: T3StoreFetch, entry: { id: string; addedAt: nu
     name: doc.name,
     author: doc.author ?? null,
     description: doc.description ?? null,
-    base: doc.base,
+    base: doc.appearance,
     addedAt: entry.addedAt,
     swatches: swatchesFor(raw, doc),
     doc,

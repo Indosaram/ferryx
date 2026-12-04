@@ -1,4 +1,4 @@
-import { parseThemeColor, parseThemeDocument, type ThemeDocumentV1, type ThemeValidationError } from "./themeDocument";
+import { parseThemeColor, parseLegacyThemeDocument, type ThemeDocumentV1, type ThemeValidationError } from "./themeDocument";
 import {
   createVividThemeColors,
   getStandardThemeColors,
@@ -385,7 +385,7 @@ export function parseAnyThemeImport(source: string, fallbackName?: string): AnyT
       ? { ok: true, doc: parsed.doc, format: "t3code" }
       : { ok: false, errors: parsed.errors };
   }
-  const ferryx = parseThemeDocument(raw);
+  const ferryx = parseLegacyThemeDocument(raw);
   return ferryx.ok
     ? { ok: true, doc: ferryx.doc, format: "ferryx" }
     : { ok: false, errors: ferryx.errors };

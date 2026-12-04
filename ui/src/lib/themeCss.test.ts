@@ -19,7 +19,7 @@ afterEach(() => {
 });
 
 describe("theme CSS source checks", () => {
-  it("advertises only attribute hooks present in production TSX components", () => {
+  it("advertises 24 distinct hooks present in production TSX components", () => {
     const root = join(process.cwd(), "src");
     const sourceFiles = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
       const path = join(dir, entry.name);
@@ -27,11 +27,29 @@ describe("theme CSS source checks", () => {
       return entry.name.endsWith(".tsx") && !/\.(test|spec)\.tsx$/.test(entry.name) ? [path] : [];
     });
     const source = sourceFiles(root).map((path) => readFileSync(path, "utf8")).join("\n");
+    expect(THEME_CSS_HOOKS).toHaveLength(24);
+    expect(new Set(THEME_CSS_HOOKS.map(({ selector }) => selector)).size).toBe(24);
+    const classValues = [...source.matchAll(/className="([^"]*)"/g)]
+      .flatMap((match) => (match[1] ?? "").split(/\s+/));
     for (const { selector } of THEME_CSS_HOOKS) {
+      if (selector.startsWith(".")) {
+        expect(classValues, selector).toContain(selector.slice(1));
+        continue;
+      }
       const attribute = selector.slice(1, -1);
       const jsxAttribute = attribute.includes("=") ? attribute : `${attribute}=`;
       expect(source, selector).toContain(jsxAttribute);
     }
+  });
+
+  it.each([
+    '[data-slot="tooltip-popup"]',
+    '[data-slot="scroll-area-scrollbar"]',
+    '[data-slot="scroll-area-thumb"]',
+    "[data-thread-details-card]",
+    "[data-thread-terminal-drawer]",
+  ])("does not advertise unsupported hook %s", (unsupported) => {
+    expect(THEME_CSS_HOOKS.map(({ selector }) => selector)).not.toContain(unsupported);
   });
 
   it.each([

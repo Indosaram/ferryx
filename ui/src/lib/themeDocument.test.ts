@@ -4,13 +4,19 @@ import { describe, expect, it } from "vitest";
 
 import { DEFAULT_APPEARANCE_SETTINGS, loadAppearanceSettings, loadAppearanceSettingsState, saveAppearanceSettings } from "./appearanceSettings";
 import { APPEARANCE_SETTINGS_STORAGE_KEY } from "./storageKeys";
-import { parseThemeColor, parseThemeDocument, parseLegacyThemeDocument, THEME_TOKEN_ALLOWLIST, type ThemeDocumentV1 } from "./themeDocument";
+import { parseThemeColor, parseLegacyThemeDocument, THEME_TOKEN_ALLOWLIST, type ThemeDocumentV1 } from "./themeDocument";
 
-const valid: ThemeDocumentV1 = {
+const valid = {
   version: 1, id: "my-theme", name: "My theme", base: "dark",
   tokens: { "--background": "#123456", "--chat-primary": "#346bf1" },
   css: ".message { color: white; }",
 };
+
+function canonicalValid(): ThemeDocumentV1 {
+  const result = parseLegacyThemeDocument(valid);
+  if (!result.ok) throw new Error(JSON.stringify(result.errors));
+  return result.doc;
+}
 
 function memoryStorage(): Storage {
   const values = new Map<string, string>();
@@ -25,7 +31,7 @@ function memoryStorage(): Storage {
 }
 
 function errors(raw: unknown) {
-  const result = parseThemeDocument(raw);
+  const result = parseLegacyThemeDocument(raw);
   expect(result.ok).toBe(false);
   if (result.ok) throw new Error("Expected a rejected document");
   return result.errors;
@@ -33,14 +39,14 @@ function errors(raw: unknown) {
 
 describe("themeDocument", () => {
   it("round-trips a valid document through parse, store and load unchanged", () => {
-    const parsed = parseThemeDocument(valid);
-    expect(parsed).toEqual({ ok: true, doc: valid });
+    const parsed = parseLegacyThemeDocument(valid);
+    expect(parsed).toMatchObject({ ok: true, doc: { id: valid.id, appearance: "dark" } });
     const storage = memoryStorage();
-    saveAppearanceSettings({ customThemes: [valid], activeCustomThemeId: valid.id }, storage);
+    saveAppearanceSettings({ customThemes: [canonicalValid()], activeCustomThemeId: valid.id }, storage);
     const migrated = loadAppearanceSettings(storage);
     expect(migrated).toMatchObject({
-      theme: "dark", activeCustomThemeId: valid.id, legacyCssDropped: true,
-      customThemes: [{ id: valid.id, name: valid.name, appearance: valid.base, base: valid.base }],
+      theme: "dark", activeCustomThemeId: valid.id,
+      customThemes: [{ id: valid.id, name: valid.name, appearance: valid.base }],
     });
     expect(migrated.customThemes[0].colors).toBeDefined();
     expect(migrated.customThemes[0].css).toBeUndefined();
@@ -68,11 +74,11 @@ describe("themeDocument", () => {
   it("enforces id, nonblank name and name length boundaries", () => {
     for (const id of ["a", "UPPER", "-theme", "a".repeat(65)]) expect(errors({ ...valid, id })[0].path).toBe("id");
     for (const name of [" ", "a".repeat(65)]) expect(errors({ ...valid, name })[0].path).toBe("name");
-    expect(parseThemeDocument({ ...valid, id: "a".repeat(64), name: "a".repeat(64) }).ok).toBe(true);
+    expect(parseLegacyThemeDocument({ ...valid, id: "a".repeat(64), name: "a".repeat(64) }).ok).toBe(true);
   });
 
   it("enforces the CSS cap in UTF-8 bytes, including multibyte text", () => {
-    expect(parseThemeDocument({ ...valid, css: "a".repeat(32768) }).ok).toBe(true);
+    expect(parseLegacyThemeDocument({ ...valid, css: "a".repeat(32768) }).ok).toBe(true);
     for (const css of ["a".repeat(32769), "\u00e9".repeat(16385)]) {
       expect(errors({ ...valid, css })[0].path).toBe("css");
     }
@@ -99,7 +105,7 @@ describe("themeDocument", () => {
     "rgba(1, 2, 3)", "rgb(1, 2, 3, 0.5)", "hsla(240, 100%, 50%)", "hsl(240, 100%, 50%, .5)",
     "rgb(20% 30% 40% / 50%)", "hsl(240 100% 50%)", "hsla(240, 100%, 50%, .8)", "oklch(60% .1 250 / .8)", "red", "rebeccapurple", "transparent", "hwb(240 0% 0% / .5)", "lab(50% 20 -30 / 50%)", "lch(50% 30 270 / .5)", "oklab(.5 .1 -.1 / .5)", "color(srgb .2 .4 .6 / .5)", "color(display-p3 1 0 0 / .5)"])(
     "accepts supported colour syntax %s", (color) => {
-      expect(parseThemeDocument({ ...valid, tokens: { "--background": color } }).ok).toBe(true);
+      expect(parseLegacyThemeDocument({ ...valid, tokens: { "--background": color } }).ok).toBe(true);
     },
   );
 
@@ -136,8 +142,8 @@ describe("themeDocument", () => {
   });
 
   it.each([null, [], 42, "{}", {}])("returns errors for non-documents: %j", (raw) => {
-    expect(() => parseThemeDocument(raw)).not.toThrow();
-    expect(parseThemeDocument(raw).ok).toBe(false);
+    expect(() => parseLegacyThemeDocument(raw)).not.toThrow();
+    expect(parseLegacyThemeDocument(raw).ok).toBe(false);
   });
 
   it("rejects wrong field types, non-object tokens and unknown document fields", () => {
@@ -150,8 +156,8 @@ describe("themeDocument", () => {
   });
 
   it("does not require primary fill to contrast against surface", () => {
-    expect(parseThemeDocument({ ...valid, tokens: { "--chat-primary": "#346bf1" } }).ok).toBe(true);
-    expect(parseThemeDocument({ ...valid, base: "light", tokens: {} }).ok).toBe(true);
+    expect(parseLegacyThemeDocument({ ...valid, tokens: { "--chat-primary": "#346bf1" } }).ok).toBe(true);
+    expect(parseLegacyThemeDocument({ ...valid, base: "light", tokens: {} }).ok).toBe(true);
   });
 });
 
@@ -184,10 +190,10 @@ describe("themeDocument appearance persistence diagnostics", () => {
     storage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, JSON.stringify({ customThemes: "broken" }));
     expect(loadAppearanceSettingsState(storage).invalidThemes[0].raw).toBe("broken");
     storage.clear();
-    saveAppearanceSettings({ customThemes: [valid, { ...valid, name: "Duplicate" }] }, storage);
+    saveAppearanceSettings({ customThemes: [canonicalValid(), { ...canonicalValid(), name: "Duplicate" }] }, storage);
     expect(loadAppearanceSettingsState(storage).invalidThemes[0].errors[0].path).toBe("id");
-    expect(loadAppearanceSettings(storage).customThemes).toMatchObject([{ id: valid.id, name: valid.name, appearance: "dark", base: "dark" }]);
-    saveAppearanceSettings({ customThemes: [{ ...valid, name: "" }] }, storage);
+    expect(loadAppearanceSettings(storage).customThemes).toMatchObject([{ id: valid.id, name: valid.name, appearance: "dark" }]);
+    saveAppearanceSettings({ customThemes: [{ ...canonicalValid(), name: "" }] }, storage);
     expect(loadAppearanceSettingsState(storage).invalidThemes.some(({ raw }) => (raw as ThemeDocumentV1).name === "")).toBe(true);
   });
 

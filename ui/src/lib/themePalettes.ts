@@ -1497,72 +1497,24 @@ export function themeDefinitionToDocument(
   def: ThemeDefinition,
   seed?: { canvas: string; accent: string },
 ): T3ThemeBridgeDocument {
-  const baseTokens = themeColorsToFerryxTokens(def.colors);
-  const variants: Partial<Record<ThemeAppearance, Record<string, string>>> = {};
-  const variantRoles: Partial<Record<ThemeAppearance, Partial<Record<ThemeColorRole, string>>>> = {};
-  if (def.variants) {
-    for (const mode of ["light", "dark"] as const) {
-      const variantColors = def.variants[mode];
-      if (variantColors && mode !== def.appearance) {
-        variants[mode] = themeColorsToFerryxTokens(variantColors);
-        variantRoles[mode] = { ...variantColors };
-      }
-    }
-  }
   return {
-    version: 1,
-    id: def.id,
-    name: def.label,
-    appearance: def.appearance,
-    colors: { ...def.colors },
-    base: def.appearance,
-    tokens: baseTokens,
-    roles: { ...def.colors },
-    ...(Object.keys(variants).length > 0 ? { variants, variantRoles } : {}),
+    version: 1, id: def.id, name: def.label,
+    appearance: def.appearance, colors: { ...def.colors },
+    ...(def.variants ? { variants: def.variants } : {}),
     ...(def.collection ? { collection: def.collection } : {}),
     ...(def.author !== undefined ? { author: def.author } : {}),
     ...(def.description !== undefined ? { description: def.description } : {}),
     ...(seed ? { seed } : {}),
     ...(def.css !== undefined ? { css: def.css } : {}),
-    cssScope: "app",
   };
 }
 
-/** Resolves the effective ThemeColors for a ThemeDocumentV1 in a target appearance. */
-export function resolveDocumentRoles(
-  doc: ThemeDocumentV1,
-  targetAppearance?: ThemeAppearance,
-): ThemeColors {
-  const requested = targetAppearance ?? doc.base;
-  const appearance = requested === doc.base || doc.variantRoles?.[requested] || doc.variants?.[requested] ? requested : doc.base;
-  const fallback = getDefaultThemeColors(appearance);
-  const rawRoles =
-    appearance !== doc.base && doc.variantRoles?.[appearance]
-      ? doc.variantRoles[appearance]
-      : doc.roles;
-  if (rawRoles) {
-    return { ...fallback, ...rawRoles } as ThemeColors;
-  }
-  const activeTokens =
-    appearance !== doc.base && doc.variants?.[appearance]
-      ? doc.variants[appearance]!
-      : doc.tokens;
-  const canvas = activeTokens["--background"] ?? activeTokens["--chat-screen"];
-  const accent = activeTokens["--primary"] ?? activeTokens["--chat-primary"];
-  if (canvas && accent) {
-    const derived = createVividThemeColors(appearance, canvas, accent);
-    return {
-      ...derived,
-      ...(activeTokens["--foreground"] ? { text: activeTokens["--foreground"] } : {}),
-      ...(activeTokens["--card"] ? { surface: activeTokens["--card"] } : {}),
-      ...(activeTokens["--panel"] ? { surfaceRaised: activeTokens["--panel"] } : {}),
-      ...(activeTokens["--popover"] ? { surfaceOverlay: activeTokens["--popover"] } : {}),
-      ...(activeTokens["--sidebar"] ? { sidebar: activeTokens["--sidebar"] } : {}),
-      ...(activeTokens["--terminal"] ? { terminalBackground: activeTokens["--terminal"] } : {}),
-      ...(activeTokens["--border"] ? { border: activeTokens["--border"] } : {}),
-    };
-  }
-  return fallback;
+/** Resolves authored role overrides against the selected appearance defaults. */
+export function resolveDocumentRoles(doc: ThemeDocumentV1, targetAppearance?: ThemeAppearance): ThemeColors {
+  const requested = targetAppearance ?? doc.appearance;
+  const appearance = requested === doc.appearance || doc.variants?.[requested] ? requested : doc.appearance;
+  const colors = appearance !== doc.appearance ? doc.variants?.[appearance] : doc.colors;
+  return { ...getDefaultThemeColors(appearance), ...colors };
 }
 
 export type T3ThemeParseResult =
@@ -1707,14 +1659,14 @@ export function parseT3ThemeFile(raw: unknown, options: { allowReservedId?: bool
 
 /** Exports any ThemeDocumentV1 in official T3 Code v1 JSON format. */
 export function serializeToT3ThemeFile(doc: ThemeDocumentV1): string {
-  const colors = resolveDocumentRoles(doc, doc.base);
-  const other: ThemeAppearance = doc.base === "light" ? "dark" : "light";
-  const hasOther = Boolean(doc.variantRoles?.[other] || doc.variants?.[other]);
+  const colors = resolveDocumentRoles(doc, doc.appearance);
+  const other: ThemeAppearance = doc.appearance === "light" ? "dark" : "light";
+  const hasOther = Boolean(doc.variants?.[other]);
   const payload: Record<string, unknown> = {
     version: THEME_FILE_VERSION,
     id: doc.id,
     name: doc.name,
-    appearance: doc.base,
+    appearance: doc.appearance,
     colors,
     ...(hasOther ? { variants: { [other]: resolveDocumentRoles(doc, other) } } : {}),
     ...(doc.collection ? { collection: doc.collection } : {}),

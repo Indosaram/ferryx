@@ -1,7 +1,7 @@
-import type { AppearanceTheme } from "./appearanceSettings";
+import { clearThemeDraftPreview, type AppearanceTheme } from "./appearanceSettings";
 
 /** Built-ins only; user themes are selected explicitly by their palette/library row. */
-export const APPEARANCE_THEME_CYCLE = ["charcoal", "dark", "light", "system"] as const satisfies readonly AppearanceTheme[];
+export const APPEARANCE_THEME_CYCLE = ["dark", "light", "system"] as const;
 
 /**
  * Advance from the stored built-in preference, even when a user theme is active.
@@ -11,11 +11,12 @@ export const APPEARANCE_THEME_CYCLE = ["charcoal", "dark", "light", "system"] as
  */
 export function cycleAppearanceTheme(
   settings: { theme: AppearanceTheme },
-  updateSettings: (patch: { theme: AppearanceTheme; activeCustomThemeId: null }) => unknown,
+  updateSettings: (patch: { theme: AppearanceTheme; activeCustomThemeId: null; themeHalves: undefined }) => unknown,
 ): AppearanceTheme {
   const index = APPEARANCE_THEME_CYCLE.indexOf(settings.theme);
   const theme = APPEARANCE_THEME_CYCLE[(index + 1) % APPEARANCE_THEME_CYCLE.length];
-  updateSettings({ theme, activeCustomThemeId: null });
+  updateSettings({ theme, activeCustomThemeId: null, themeHalves: undefined });
+  clearThemeDraftPreview();
   return theme;
 }
 

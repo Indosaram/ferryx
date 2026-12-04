@@ -1,17 +1,20 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { createElement } from "react";
+import { StrictMode, createElement } from "react";
 
 import { act, render } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const terminalIpc = vi.hoisted(() => ({
   setTerminalAppearance: vi.fn(),
+  setTerminalThemePalette: vi.fn(),
+  listEnvironmentThemes: vi.fn(),
+  readEnvironmentThemeBackground: vi.fn(),
 }));
 
 vi.mock("./tauri", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./tauri")>();
-  return { ...actual, setTerminalAppearance: terminalIpc.setTerminalAppearance };
+  return { ...actual, ...terminalIpc };
 });
 
 // The desktop-shell cases subscribe to the native window theme event; no event fires here.
@@ -21,10 +24,14 @@ vi.mock("@tauri-apps/api/window", () => ({
 
 import {
   APPEARANCE_SETTINGS_EVENT,
+  _resetNativeOsThemeForTest,
+  setThemeDraftPreview,
+  setPublishedEnvironmentThemes,
   applyAppearanceSettings,
   loadAppearanceSettings,
   loadAppearanceSettingsState,
   resetAppearanceSettings,
+  resolveActiveTerminalPalette,
   saveAppearanceSettings,
   useApplyAppearanceSettings,
   type AppearanceSettingsState,
@@ -37,6 +44,7 @@ import {
 } from "./browserSettings";
 import {
   _resetSettingsRuntimeBridgeForTest,
+  _flushSettingsRuntimeBridgeForTest,
   installSettingsRuntimeBridge,
 } from "./settingsRuntimeBridge";
 import { TERMINAL_BACKGROUND_STORAGE_KEY } from "./terminalSettings";
@@ -66,7 +74,7 @@ describe("appearance storage migration", () => {
     expect(loaded.settings.legacyCssDropped).toBe(true);
     expect(loaded.settings.customThemes[0].css).toBeUndefined();
     applyAppearanceSettings(loaded.settings);
-    expect(document.documentElement.style.getPropertyValue("--background")).toBe("#123456");
+    expect(document.documentElement.style.getPropertyValue("--background")).toBe(loaded.settings.customThemes[0].colors.canvas);
     expect(document.querySelector("style[data-custom-theme-css]")).toBeNull();
     applyAppearanceSettings(resetAppearanceSettings());
   });
@@ -79,7 +87,7 @@ describe("appearance storage migration", () => {
     localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, legacyJson);
     const first = loadAppearanceSettingsState();
     expect(first.settings).toMatchObject({ theme: "dark", themeHalves: { dark: "dark", light: "t3-chat" }, legacyCssDropped: true });
-    expect(first.settings.customThemes[0]).toMatchObject({ id: "a".repeat(64), appearance: "dark", tokens: { "--background": "#123456" } });
+    expect(first.settings.customThemes[0]).toMatchObject({ id: "a".repeat(64), appearance: "dark", colors: { canvas: expect.any(String) } });
     expect(first.settings.customThemes[0].css).toBeUndefined();
     expect(first.invalidThemes[0].raw).toEqual(invalidV2Theme);
     expect(localStorage.getItem(APPEARANCE_SETTINGS_LEGACY_BACKUP_KEY)).toBe(legacyJson);
@@ -128,8 +136,26 @@ describe("appearance storage migration", () => {
   });
 });
 
+afterEach(() => {
+  _resetSettingsRuntimeBridgeForTest();
+  _resetNativeOsThemeForTest();
+  delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  window.history.replaceState(null, "", "/");
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+async function flushTerminal() {
+  await act(async () => { await _flushSettingsRuntimeBridgeForTest(); });
+}
+
 beforeEach(() => {
+  _resetSettingsRuntimeBridgeForTest();
+  _resetNativeOsThemeForTest();
   localStorage.clear();
+  terminalIpc.setTerminalThemePalette.mockReset().mockResolvedValue(null);
+  terminalIpc.listEnvironmentThemes.mockReset().mockResolvedValue(null);
+  terminalIpc.readEnvironmentThemeBackground.mockReset().mockResolvedValue(null);
   terminalIpc.setTerminalAppearance.mockReset();
   terminalIpc.setTerminalAppearance.mockResolvedValue(null);
   document.documentElement.removeAttribute("data-theme");
@@ -137,22 +163,272 @@ beforeEach(() => {
   document.documentElement.removeAttribute("data-density");
 });
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+function theme(id: string, appearance: "light" | "dark", background: string) {
+  const parsed = parseT3ThemeFile({ version: 1, id, name: id, appearance, colors: { canvas: background, terminalBackground: background } });
+  if (!parsed.ok) throw new Error(JSON.stringify(parsed.errors));
+  return parsed.doc;
+}
+
+describe("coordinated runtime acceptance", () => {
+  function Watcher() { useApplyAppearanceSettings(); return null; }
+  function desktop() { (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {}; }
+
+  it("applies each saved change and preview once with bridge plus StrictMode hook", () => {
+    const doc = theme("preview", "light", "#123456");
+    installSettingsRuntimeBridge();
+    const watcher = render(createElement(StrictMode, null, createElement(Watcher)));
+    const writes = vi.spyOn(document.documentElement.style, "setProperty");
+    act(() => saveAppearanceSettings({ customThemes: [doc], activeCustomThemeId: doc.id }));
+    expect(writes.mock.calls.filter(([name]) => name === "--background")).toHaveLength(1);
+    writes.mockClear();
+    act(() => setThemeDraftPreview(doc));
+    // One restoration of the old value and one injection, not two apply cycles.
+    expect(writes.mock.calls.filter(([name, value]) => name === "--background" && value !== null && JSON.stringify(parseThemeColor(value)) === JSON.stringify([18, 52, 86, 1]))).toHaveLength(1);
+    watcher.unmount();
+    _resetSettingsRuntimeBridgeForTest();
+    writes.mockClear();
+    saveAppearanceSettings({ theme: "dark" });
+    expect(writes).not.toHaveBeenCalled();
+  });
+
+  it("standalone hook follows window-local preview without persisting it", () => {
+    const mediaListeners = new Set<() => void>();
+    vi.stubGlobal("matchMedia", () => ({ matches: false,
+      addEventListener: (_: string, listener: () => void) => mediaListeners.add(listener),
+      removeEventListener: (_: string, listener: () => void) => mediaListeners.delete(listener),
+    }));
+    saveAppearanceSettings({ theme: "system" });
+    const watcher = render(createElement(StrictMode, null, createElement(Watcher)));
+    expect(mediaListeners.size).toBe(1);
+    const stored = localStorage.getItem(APPEARANCE_SETTINGS_STORAGE_KEY);
+    act(() => setThemeDraftPreview(theme("draft", "light", "#112233")));
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(localStorage.getItem(APPEARANCE_SETTINGS_STORAGE_KEY)).toBe(stored);
+    watcher.unmount();
+    expect(mediaListeners.size).toBe(0);
+    const writes = vi.spyOn(document.documentElement.style, "setProperty");
+    setThemeDraftPreview(theme("after-unmount", "dark", "#334455"));
+    expect(writes.mock.calls.filter(([name]) => name === "--background")).toHaveLength(1);
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    const remount = render(createElement(StrictMode, null, createElement(Watcher)));
+    writes.mockClear();
+    act(() => setThemeDraftPreview(theme("remount-preview", "light", "#556677")));
+    expect(writes.mock.calls.filter(([name]) => name === "--background")).toHaveLength(1);
+    remount.unmount();
+    expect(mediaListeners.size).toBe(0);
+  });
+
+  it("serializes appearance and palette so pre-settled B cannot be overwritten by late A", async () => {
+    desktop();
+    const docA = theme("palette-a", "dark", "#111111");
+    const docB = theme("palette-b", "light", "#bbbbbb");
+    const settingsA = saveAppearanceSettings({ customThemes: [docA, docB], activeCustomThemeId: docA.id });
+    const paletteA = resolveActiveTerminalPalette(settingsA)!;
+    const paletteB = resolveActiveTerminalPalette({ ...settingsA, activeCustomThemeId: docB.id })!;
+    expect(paletteA).not.toBeNull();
+    expect(paletteB).not.toBeNull();
+    expect(paletteA).not.toEqual(paletteB);
+    const a = deferred<{ theme: { background: string } }>();
+    const b = deferred<{ theme: { background: string } }>();
+    const pa = deferred<{ theme: { background: string } }>();
+    const pb = deferred<{ theme: { background: string } }>();
+    const paletteStarted = deferred<void>();
+    let cachedPalette: typeof paletteA | null = null;
+    terminalIpc.setTerminalAppearance.mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise);
+    terminalIpc.setTerminalThemePalette.mockImplementationOnce(async palette => {
+      paletteStarted.resolve();
+      const preferences = await pa.promise;
+      cachedPalette = palette;
+      return preferences;
+    }).mockImplementationOnce(async palette => {
+      const preferences = await pb.promise;
+      cachedPalette = palette;
+      return preferences;
+    });
+    installSettingsRuntimeBridge();
+    b.resolve({ theme: { background: paletteB.background } });
+    a.resolve({ theme: { background: "#111111" } });
+    await paletteStarted.promise;
+    saveAppearanceSettings({ activeCustomThemeId: docB.id });
+    pb.resolve({ theme: { background: paletteB.background } });
+    expect(terminalIpc.setTerminalAppearance.mock.calls).toEqual([["dark"]]);
+    pa.resolve({ theme: { background: paletteA.background } });
+    await flushTerminal();
+    expect(terminalIpc.setTerminalAppearance.mock.calls).toEqual([["dark"], ["light"]]);
+    expect(terminalIpc.setTerminalThemePalette.mock.calls).toEqual([[paletteA], [paletteB]]);
+    expect(cachedPalette).toEqual(paletteB);
+    expect(document.documentElement.style.getPropertyValue("--terminal")).toBe(paletteB.background);
+    expect(localStorage.getItem(TERMINAL_BACKGROUND_STORAGE_KEY)).toBe(paletteB.background);
+  });
+
+  it("unchanged focus/visibility snapshots and unrelated published changes never reapply an active custom theme", async () => {
+    desktop();
+    const doc = theme("local-theme", "dark", "#123456");
+    saveAppearanceSettings({ customThemes: [doc], activeCustomThemeId: doc.id });
+    let snapshot = { revision: 1, themes: [] as Array<{ id: string; document: typeof doc; hasBackground: boolean; backgroundRevision: string }>, defaultThemeId: null, defaultAppearance: null };
+    terminalIpc.listEnvironmentThemes.mockImplementation(async () => snapshot);
+    installSettingsRuntimeBridge();
+    await terminalIpc.listEnvironmentThemes.mock.results.at(-1)!.value;
+    await flushTerminal();
+    const published = (await import("./appearanceSettings")).getPublishedEnvironmentThemes();
+    const writes = vi.spyOn(document.documentElement.style, "setProperty");
+    const clears = vi.spyOn(document.documentElement.style, "removeProperty");
+    for (const event of ["focus", "focus", "focus"]) {
+      window.dispatchEvent(new Event(event));
+      await terminalIpc.listEnvironmentThemes.mock.results.at(-1)!.value;
+    }
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    await terminalIpc.listEnvironmentThemes.mock.results.at(-1)!.value;
+    expect((await import("./appearanceSettings")).getPublishedEnvironmentThemes()).toBe(published);
+    const unrelated = theme("unrelated", "light", "#abcdef");
+    snapshot = { ...snapshot, revision: 2, themes: [{ id: unrelated.id, document: unrelated, hasBackground: true, backgroundRevision: "2" }] };
+    window.dispatchEvent(new Event("focus"));
+    await terminalIpc.listEnvironmentThemes.mock.results.at(-1)!.value;
+    expect(writes).not.toHaveBeenCalled();
+    expect(clears).not.toHaveBeenCalled();
+    expect(document.documentElement.dataset.customTheme).toBe(doc.id);
+  });
+
+  it("coalesces changes during an in-flight appearance request", async () => {
+    desktop();
+    const a = deferred<null>();
+    terminalIpc.setTerminalAppearance.mockReturnValueOnce(a.promise);
+    installSettingsRuntimeBridge();
+    saveAppearanceSettings({ theme: "light" });
+    saveAppearanceSettings({ theme: "dark" });
+    saveAppearanceSettings({ theme: "light" });
+    expect(terminalIpc.setTerminalAppearance).toHaveBeenCalledTimes(1);
+    a.resolve(null);
+    await flushTerminal();
+    expect(terminalIpc.setTerminalAppearance.mock.calls).toEqual([["dark"], ["light"]]);
+  });
+
+  it("system flips reload wallpaper, discard stale A after A-B-A and retry rejection", async () => {
+    desktop();
+    const a = theme("wall-a", "dark", "#111111");
+    const b = theme("wall-b", "light", "#eeeeee");
+    setPublishedEnvironmentThemes([{ doc: a, hasBackground: true }, { doc: b, hasBackground: true }]);
+    let light = false;
+    let flip = () => {};
+    vi.stubGlobal("matchMedia", () => ({ get matches() { return light; }, addEventListener: (_: string, cb: () => void) => { flip = cb; }, removeEventListener: vi.fn() }));
+    saveAppearanceSettings({ theme: "system", themeHalves: { dark: a.id, light: b.id } });
+    const staleA = deferred<{ dataUrl: string }>();
+    const failedA = deferred<never>();
+    terminalIpc.readEnvironmentThemeBackground.mockReturnValueOnce(staleA.promise).mockResolvedValueOnce({ dataUrl: "data:B" }).mockReturnValueOnce(failedA.promise).mockResolvedValueOnce({ dataUrl: "data:A-new" });
+    installSettingsRuntimeBridge();
+    light = true; flip();
+    await terminalIpc.readEnvironmentThemeBackground.mock.results[1].value;
+    expect(document.documentElement.style.getPropertyValue("--theme-background-image")).toContain("data:B");
+    light = false; flip();
+    staleA.resolve({ dataUrl: "data:A-stale" });
+    await staleA.promise;
+    expect(document.documentElement.style.getPropertyValue("--theme-background-image")).not.toContain("stale");
+    failedA.reject(new Error("transient"));
+    await failedA.promise.catch(() => {});
+    expect(document.documentElement.style.getPropertyValue("--theme-background-image")).toBe("");
+    flip();
+    await terminalIpc.readEnvironmentThemeBackground.mock.results[3].value;
+    expect(terminalIpc.readEnvironmentThemeBackground.mock.calls).toEqual([[a.id], [b.id], [a.id], [a.id]]);
+    expect(document.documentElement.style.getPropertyValue("--theme-background-image")).toContain("data:A-new");
+  });
+
+  it("ws-2 storage events update DOM and wallpaper but never process-wide terminal preferences", async () => {
+    desktop();
+    window.history.replaceState(null, "", "/?window=ws-2");
+    const doc = theme("wall", "light", "#eeeeee");
+    setPublishedEnvironmentThemes([{ doc, hasBackground: true }]);
+    terminalIpc.readEnvironmentThemeBackground.mockResolvedValue({ dataUrl: "data:wall" });
+    installSettingsRuntimeBridge();
+    localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, JSON.stringify({ theme: "light", activeCustomThemeId: doc.id }));
+    window.dispatchEvent(new StorageEvent("storage", { key: APPEARANCE_SETTINGS_STORAGE_KEY }));
+    await terminalIpc.readEnvironmentThemeBackground.mock.results[0].value;
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(document.documentElement.style.getPropertyValue("--theme-background-image")).toContain("data:wall");
+    expect(terminalIpc.setTerminalAppearance).not.toHaveBeenCalled();
+    expect(terminalIpc.setTerminalThemePalette).not.toHaveBeenCalled();
+    localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, JSON.stringify({ theme: "dark" }));
+    window.dispatchEvent(new StorageEvent("storage", { key: null }));
+    expect(document.documentElement.dataset.theme).toBe("dark");
+  });
+
+  it("focus and visible refresh respect user ownership, reset re-enables defaults, CLI clear resets environment only", async () => {
+    desktop();
+    let snapshot = { revision: 1, themes: [], defaultThemeId: null, defaultAppearance: "light" };
+    terminalIpc.listEnvironmentThemes.mockImplementation(async () => snapshot);
+    installSettingsRuntimeBridge();
+    await terminalIpc.listEnvironmentThemes.mock.results.at(-1)!.value;
+    expect(loadAppearanceSettings()).toMatchObject({ theme: "light", appearanceSource: "environment" });
+    saveAppearanceSettings({ theme: "dark" });
+    snapshot = { ...snapshot, revision: 2 };
+    window.dispatchEvent(new Event("focus"));
+    await terminalIpc.listEnvironmentThemes.mock.results.at(-1)!.value;
+    expect(loadAppearanceSettings()).toMatchObject({ theme: "dark", appearanceSource: "user" });
+    resetAppearanceSettings();
+    expect(loadAppearanceSettings().appearanceSource).toBeUndefined();
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    await terminalIpc.listEnvironmentThemes.mock.results.at(-1)!.value;
+    expect(loadAppearanceSettings()).toMatchObject({ theme: "light", appearanceSource: "environment" });
+    terminalIpc.listEnvironmentThemes.mockResolvedValue({ ...snapshot, revision: 3, defaultAppearance: null });
+    window.dispatchEvent(new Event("focus"));
+    await terminalIpc.listEnvironmentThemes.mock.results.at(-1)!.value;
+    expect(loadAppearanceSettings().appearanceSource).toBeUndefined();
+    expect(loadAppearanceSettings().theme).toBe("dark");
+    saveAppearanceSettings({ theme: "light" });
+    window.dispatchEvent(new Event("focus"));
+    await terminalIpc.listEnvironmentThemes.mock.results.at(-1)!.value;
+    expect(loadAppearanceSettings()).toMatchObject({ theme: "light", appearanceSource: "user" });
+    await flushTerminal();
+  });
+
+  it("CLI clear with the real serde wire shape (default keys omitted) resets environment-owned appearance only", async () => {
+    desktop();
+    terminalIpc.listEnvironmentThemes.mockResolvedValue({ themesDir: "/tmp/themes", revision: 1, themes: [], defaultAppearance: "light" });
+    installSettingsRuntimeBridge();
+    await terminalIpc.listEnvironmentThemes.mock.results.at(-1)!.value;
+    expect(loadAppearanceSettings()).toMatchObject({ theme: "light", appearanceSource: "environment" });
+
+    const cleared = { themesDir: "/tmp/themes", revision: 2, themes: [] };
+    expect(cleared).not.toHaveProperty("defaultThemeId");
+    expect(cleared).not.toHaveProperty("defaultAppearance");
+    terminalIpc.listEnvironmentThemes.mockResolvedValue(cleared);
+    window.dispatchEvent(new Event("focus"));
+    await terminalIpc.listEnvironmentThemes.mock.results.at(-1)!.value;
+    expect(localStorage.getItem(APPEARANCE_SETTINGS_STORAGE_KEY)).toBeNull();
+    expect(loadAppearanceSettings().appearanceSource).toBeUndefined();
+    expect(loadAppearanceSettings().theme).toBe("dark");
+
+    saveAppearanceSettings({ theme: "light" });
+    terminalIpc.listEnvironmentThemes.mockResolvedValue({ ...cleared, revision: 3 });
+    window.dispatchEvent(new Event("focus"));
+    await terminalIpc.listEnvironmentThemes.mock.results.at(-1)!.value;
+    expect(loadAppearanceSettings()).toMatchObject({ theme: "light", appearanceSource: "user" });
+    await flushTerminal();
+  });
+});
+
 describe("settings runtime contracts", () => {
-  it("persists and applies appearance theme, accent, and density", () => {
-    const next = saveAppearanceSettings({ theme: "light", accentColor: "emerald", density: "comfortable" });
+  it("persists canonical fields without applying legacy accent and density", () => {
+    const next = saveAppearanceSettings({ theme: "light" });
     const stored = loadAppearanceSettings();
     expect(stored.theme).toBe("light");
-    expect(stored.accentColor).toBe("emerald");
-    expect(stored.density).toBe("comfortable");
 
     applyAppearanceSettings(next);
     expect(document.documentElement.dataset.theme).toBe("light");
-    expect(document.documentElement.dataset.accent).toBe("emerald");
-    expect(document.documentElement.dataset.density).toBe("comfortable");
+    expect(document.documentElement.dataset.accent).toBeUndefined();
+    expect(document.documentElement.dataset.density).toBeUndefined();
     expect(document.documentElement.style.colorScheme).toBe("light");
 
     resetAppearanceSettings();
-    expect(loadAppearanceSettings()).toMatchObject({ theme: "dark", accentColor: "default", density: "compact" });
+    expect(loadAppearanceSettings()).toMatchObject({ theme: "dark" });
   });
 
   it("applies live appearance updates when useApplyAppearanceSettings is mounted", () => {
@@ -163,12 +439,12 @@ describe("settings runtime contracts", () => {
     const { unmount } = render(createElement(AppearanceWatcher));
 
     act(() => {
-      saveAppearanceSettings({ theme: "light", accentColor: "emerald", density: "comfortable" });
+      saveAppearanceSettings({ theme: "light" });
     });
 
     expect(document.documentElement.dataset.theme).toBe("light");
-    expect(document.documentElement.dataset.accent).toBe("emerald");
-    expect(document.documentElement.dataset.density).toBe("comfortable");
+    expect(document.documentElement.dataset.accent).toBeUndefined();
+    expect(document.documentElement.dataset.density).toBeUndefined();
     expect(document.documentElement.style.colorScheme).toBe("light");
 
     unmount();
@@ -187,7 +463,7 @@ describe("settings runtime contracts", () => {
   });
 
   it("reapplies persisted appearance through the runtime bridge after remount", () => {
-    saveAppearanceSettings({ theme: "light", accentColor: "blue", density: "comfortable" });
+    saveAppearanceSettings({ theme: "light" });
     applyAppearanceSettings(loadAppearanceSettings());
     expect(document.documentElement.dataset.theme).toBe("light");
 
@@ -200,11 +476,9 @@ describe("settings runtime contracts", () => {
 
     const stored = loadAppearanceSettings();
     expect(stored.theme).toBe("light");
-    expect(stored.accentColor).toBe("blue");
-    expect(stored.density).toBe("comfortable");
     expect(document.documentElement.dataset.theme).toBe("light");
-    expect(document.documentElement.dataset.accent).toBe("blue");
-    expect(document.documentElement.dataset.density).toBe("comfortable");
+    expect(document.documentElement.dataset.accent).toBeUndefined();
+    expect(document.documentElement.dataset.density).toBeUndefined();
   });
 
   it("dispatches appearance changes in the same webview", () => {
@@ -213,8 +487,8 @@ describe("settings runtime contracts", () => {
       detail = (event as CustomEvent).detail;
     };
     window.addEventListener(APPEARANCE_SETTINGS_EVENT, listener, { once: true });
-    saveAppearanceSettings({ accentColor: "rose" });
-    expect(detail).toMatchObject({ accentColor: "rose" });
+    saveAppearanceSettings({ theme: "light" });
+    expect(detail).toMatchObject({ theme: "light" });
   });
 
   it("uses the configured search provider for address-bar queries", () => {
@@ -315,6 +589,7 @@ describe("settings runtime contracts", () => {
         saveAppearanceSettings({ theme: "system" });
         const media = stubColorScheme(false);
         installSettingsRuntimeBridge();
+        await flushTerminal();
         expect(terminalIpc.setTerminalAppearance).toHaveBeenLastCalledWith("dark");
 
         terminalIpc.setTerminalAppearance.mockResolvedValue({ theme: { background: "#fafafa" } });
@@ -322,6 +597,7 @@ describe("settings runtime contracts", () => {
         media.fire();
 
         expect(document.documentElement.dataset.theme).toBe("light");
+        await flushTerminal();
         expect(terminalIpc.setTerminalAppearance).toHaveBeenLastCalledWith("light");
         await terminalIpc.setTerminalAppearance.mock.results.at(-1)!.value;
         expect(document.documentElement.style.getPropertyValue("--terminal")).toBe("#fafafa");
@@ -341,23 +617,25 @@ describe("settings runtime contracts", () => {
         expect(terminalIpc.setTerminalAppearance).toHaveBeenCalledTimes(1);
       });
 
-      it("charcoal resolves to dark", () => {
+      it("fixed dark overrides light", async () => {
         saveAppearanceSettings({ theme: "light" });
         stubColorScheme(true);
         installSettingsRuntimeBridge();
+        await flushTerminal();
         expect(terminalIpc.setTerminalAppearance).toHaveBeenLastCalledWith("light");
 
-        saveAppearanceSettings({ theme: "charcoal" });
+        saveAppearanceSettings({ theme: "dark" });
 
+        await flushTerminal();
         expect(terminalIpc.setTerminalAppearance).toHaveBeenLastCalledWith("dark");
       });
 
-      it("pushes each effective custom base once and returns to charcoal as dark", () => {
+      it("pushes each effective custom base once and returns to built-in dark", async () => {
         stubColorScheme(false);
         installSettingsRuntimeBridge();
         const customThemes = [
-          { version: 1 as const, id: "custom-light", name: "Light", base: "light" as const, tokens: {} },
-          { version: 1 as const, id: "custom-dark", name: "Dark", base: "dark" as const, tokens: {} },
+          { version: 1 as const, id: "custom-light", name: "Light", appearance: "light" as const, colors: { canvas: "#123456" } },
+          { version: 1 as const, id: "custom-dark", name: "Dark", appearance: "dark" as const, colors: { canvas: "#123456" } },
         ];
         function AppearanceWatcher() {
           useApplyAppearanceSettings();
@@ -368,40 +646,47 @@ describe("settings runtime contracts", () => {
           saveAppearanceSettings({ customThemes, activeCustomThemeId: "custom-light" });
         });
         expect(document.documentElement.dataset.theme).toBe("light");
+        await flushTerminal();
         expect(terminalIpc.setTerminalAppearance.mock.calls).toEqual([["dark"], ["light"]]);
 
         watcher.rerender(createElement(AppearanceWatcher));
         act(() => {
-          saveAppearanceSettings({ accentColor: "rose", density: "comfortable", renderMath: false });
-          saveAppearanceSettings({ customCss: "p { color: red }" });
+          saveAppearanceSettings({ appearanceSource: "user" });
+          saveAppearanceSettings({ appearanceSource: "user" });
           saveBrowserSettings({ defaultZoom: 125 });
         });
+        await flushTerminal();
         expect(terminalIpc.setTerminalAppearance.mock.calls).toEqual([["dark"], ["light"]]);
 
         act(() => { saveAppearanceSettings({ activeCustomThemeId: "custom-dark" }); });
+        await flushTerminal();
         expect(terminalIpc.setTerminalAppearance.mock.calls).toEqual([["dark"], ["light"], ["dark"]]);
         act(() => { saveAppearanceSettings({ activeCustomThemeId: "custom-light" }); });
-        act(() => { saveAppearanceSettings({ activeCustomThemeId: null, theme: "charcoal" }); });
+        await flushTerminal();
+        act(() => { saveAppearanceSettings({ activeCustomThemeId: null, theme: "dark" }); });
+        await flushTerminal();
         expect(terminalIpc.setTerminalAppearance.mock.calls).toEqual([
           ["dark"], ["light"], ["dark"], ["light"], ["dark"],
         ]);
         watcher.unmount();
       });
 
-      it("uses the default dark base when a direct appearance event has a theme missing its base", () => {
+      it("uses the default dark base when a direct appearance event has a theme missing its base", async () => {
         stubColorScheme(false);
         saveAppearanceSettings({ theme: "light" });
         installSettingsRuntimeBridge();
         const settings = {
           ...loadAppearanceSettings(),
-          theme: "charcoal",
+          theme: "dark",
           activeCustomThemeId: "missing-base",
-          customThemes: [{ version: 1, id: "missing-base", name: "Missing base", tokens: {} }],
+          customThemes: [{ version: 1, id: "missing-base", name: "Missing base", colors: { canvas: "#123456" } }],
         } as unknown as AppearanceSettingsState;
         window.dispatchEvent(new CustomEvent(APPEARANCE_SETTINGS_EVENT, { detail: settings }));
-        expect(document.documentElement.dataset.theme).toBe("charcoal");
+        expect(document.documentElement.dataset.theme).toBe("dark");
+        await flushTerminal();
         expect(terminalIpc.setTerminalAppearance.mock.calls).toEqual([["light"], ["dark"]]);
         window.dispatchEvent(new CustomEvent(APPEARANCE_SETTINGS_EVENT, { detail: settings }));
+        await flushTerminal();
         expect(terminalIpc.setTerminalAppearance.mock.calls).toEqual([["light"], ["dark"]]);
       });
 
@@ -409,7 +694,7 @@ describe("settings runtime contracts", () => {
         const media = stubColorScheme(false);
         saveAppearanceSettings({
           theme: "system",
-          customThemes: [{ version: 1, id: "custom-light", name: "Light", base: "light", tokens: {} }],
+          customThemes: [{ version: 1, id: "custom-light", name: "Light", appearance: "light", colors: { canvas: "#123456" } }],
           activeCustomThemeId: "custom-light",
         });
         installSettingsRuntimeBridge();

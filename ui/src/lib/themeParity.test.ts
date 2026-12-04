@@ -58,13 +58,12 @@ describe("T3 Code OKLCH palette engine & curated themes", () => {
       expect(contrastRatio(textRgb, canvasRgb)).toBeGreaterThanOrEqual(7);
       expect(contrastRatio(accentFgRgb, accentRgb)).toBeGreaterThanOrEqual(4.5);
 
-      const tokens = themeColorsToFerryxTokens(colors);
       const doc = parseThemeDocument({
         version: 1,
         id: `vivid-${appearance}`,
         name: `Vivid ${appearance}`,
-        base: appearance,
-        tokens,
+        appearance,
+        colors,
       });
       expect(doc.ok).toBe(true);
     }
@@ -96,7 +95,7 @@ describe("T3 Code OKLCH palette engine & curated themes", () => {
     if (!shorthand.ok) return;
     expect(shorthand.format).toBe("t3code");
     expect(shorthand.doc.id).toBe("nightfall");
-    expect(shorthand.doc.cssScope).toBe("app");
+    expect(shorthand.doc.css).toContain("backdrop-filter");
 
     const exported = serializeToT3ThemeFile(shorthand.doc);
     const reimported = parseT3ThemeFile(JSON.parse(exported));
@@ -120,9 +119,9 @@ describe("T3 Code OKLCH palette engine & curated themes", () => {
     if (!vsc.ok) return;
     expect(vsc.format).toBe("vscode");
     expect(vsc.doc.name).toBe("Tokyo Night Storm");
-    expect(vsc.doc.base).toBe("dark");
-    expect(vsc.doc.tokens["--background"]).toBe("#24283b");
-    expect(vsc.doc.tokens["--terminal"]).toBe("#1f2335");
+    expect(vsc.doc.appearance).toBe("dark");
+    expect(vsc.doc.colors.canvas).toBe("#24283b");
+    expect(vsc.doc.colors.terminalBackground).toBe("#1f2335");
   });
 });
 
@@ -182,7 +181,7 @@ describe("App-wide CSS sanitizer & appearance runtime parity fixes", () => {
     setThemeDraftPreview(lightDoc, "light");
     expect(document.documentElement.dataset.theme).toBe("light");
     clearThemeDraftPreview();
-    expect(document.documentElement.dataset.theme).toBe("charcoal");
+    expect(document.documentElement.dataset.theme).toBe("dark");
 
     setPublishedEnvironmentThemes([{ doc: darkDoc, hasBackground: true, backgroundRevision: "png:10:1" }]);
     const envChoice = resolveActiveThemeChoice({
@@ -238,7 +237,7 @@ describe("pinned T3 ThemeFile boundaries and bridge", () => {
     expect(shorthand.doc.seed).toBeDefined();
     expect(shorthand.definition.colors.surface).not.toBe(getDefaultThemeColors("dark").surface);
     const old = { version: 1, id: "x".repeat(64), name: "x".repeat(64), base: "dark", tokens: { "--background": "red" } };
-    expect(parseLegacyThemeDocument(old)).toMatchObject({ ok: true, doc: old });
+    expect(parseLegacyThemeDocument(old)).toMatchObject({ ok: true, doc: { id: old.id, appearance: "dark", colors: { canvas: toCanonicalThemeColor("red") } } });
     expect(parseT3ThemeFile(old).ok).toBe(false);
     expect(parseLegacyThemeDocument(full).ok).toBe(false);
   });
@@ -262,9 +261,8 @@ describe("pinned T3 ThemeFile boundaries and bridge", () => {
   });
   it("preserves gallery metadata, roles and compatibility fields through storage and export", () => {
     const theme = parsed({ ...full, author: "Theme Author", description: "A palette", variants: { light: { canvas: "white" } } });
-    expect(theme.doc.base).toBe("dark");
-    expect(theme.doc.cssScope).toBe("app");
-    expect(theme.doc.tokens["--background"]).toBe(theme.doc.colors.canvas);
+    expect(theme.doc.appearance).toBe("dark");
+    expect(theme.doc).not.toHaveProperty("tokens");
     const stored = parseThemeDocument(JSON.parse(JSON.stringify(theme.doc)));
     expect(stored.ok).toBe(true);
     if (!stored.ok) return;

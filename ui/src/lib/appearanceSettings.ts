@@ -2,10 +2,10 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import { isDesktopShell } from "./clientRuntime";
+import { isSettingsRuntimeBridgeInstalled } from "./settingsRuntimeBridge";
 import { APPEARANCE_SETTINGS_LEGACY_BACKUP_KEY, APPEARANCE_SETTINGS_STORAGE_KEY } from "./storageKeys";
-import { loadRenderMath, PANE_CHAT_RENDER_MATH_STORAGE_KEY, saveRenderMath } from "./paneChatPreferences";
+import { loadRenderMath, PANE_CHAT_RENDER_MATH_STORAGE_KEY } from "./paneChatPreferences";
 import { parseLegacyThemeDocument, parseThemeColor, parseThemeDocument, type T3ThemeBridgeDocument, type ThemeDocumentV1, type ThemeValidationError } from "./themeDocument";
-import { scopeCustomCss, type CustomCssError } from "./customThemeCss";
 import { applyAppThemeCss, clearAppThemeCss } from "./themeCss";
 import {
   getCuratedTheme,
@@ -13,28 +13,19 @@ import {
   RESERVED_THEME_IDS,
   resolveDocumentRoles,
   themeColorsToTerminalPalette,
+  themeColorsToFerryxTokens,
   themeDefinitionToDocument,
   type TerminalThemePalette,
   type ThemeAppearance,
   type ThemeHalves,
 } from "./themePalettes";
 
-export type AppearanceTheme = "dark" | "light" | "system" | /** @deprecated Normalized to dark on load. */ "charcoal";
-export type AppearanceAccent = "default" | "blue" | "emerald" | "purple" | "amber" | "rose";
-export type AppearanceDensity = "compact" | "comfortable";
+export type AppearanceTheme = "dark" | "light" | "system";
 
 export type AppearanceSettingsState = {
   theme: AppearanceTheme;
-  /** @deprecated Read-only compatibility until all appearance consumers migrate. */
-  readonly accentColor: AppearanceAccent;
-  /** @deprecated Read-only compatibility until all appearance consumers migrate. */
-  readonly density: AppearanceDensity;
   customThemes: ThemeDocumentV1[];
   activeCustomThemeId: string | null;
-  /** @deprecated Chat-scoped compatibility only; never applied app-wide. */
-  readonly customCss: string;
-  /** @deprecated Use paneChatPreferences.loadRenderMath. */
-  readonly renderMath: boolean;
   themeHalves?: ThemeHalves;
   appearanceSource?: "user" | "environment";
   legacyCssDropped?: boolean;
@@ -47,6 +38,8 @@ export type PublishedEnvironmentTheme = {
 };
 
 export type InvalidAppearanceTheme = { raw: unknown; errors: ThemeValidationError[] };
+
+const APPEARANCE_OWNERSHIP_FIELDS = ["theme", "activeCustomThemeId", "themeHalves", "customThemes"] as const;
 export type AppearanceSettingsLoadResult = {
   settings: AppearanceSettingsState;
   invalidThemes: InvalidAppearanceTheme[];
@@ -54,19 +47,13 @@ export type AppearanceSettingsLoadResult = {
 
 export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettingsState = {
   theme: "dark",
-  accentColor: "default",
-  density: "compact",
   customThemes: [],
   activeCustomThemeId: null,
-  customCss: "",
-  renderMath: true,
 };
 
 export const APPEARANCE_SETTINGS_EVENT = "ferryx:appearance-settings";
 
-const THEMES = new Set<AppearanceTheme>(["charcoal", "dark", "light", "system"]);
-const ACCENTS = new Set<AppearanceAccent>(["default", "blue", "emerald", "purple", "amber", "rose"]);
-const DENSITIES = new Set<AppearanceDensity>(["compact", "comfortable"]);
+const THEMES = new Set<AppearanceTheme>(["dark", "light", "system"]);
 const ALPHA_COMPANION_TOKENS = new Set([
   "--border",
   "--input",
@@ -102,16 +89,17 @@ export function usePublishedEnvironmentThemes(): ReadonlyArray<PublishedEnvironm
 let draftPreviewDoc: ThemeDocumentV1 | null = null;
 let draftPreviewAppearance: ThemeAppearance | null = null;
 const draftPreviewListeners = new Set<() => void>();
+let standaloneAppearanceSubscribers = 0;
 
 export function getThemeDraftPreview(): { doc: ThemeDocumentV1; appearance: ThemeAppearance } | null {
-  return draftPreviewDoc ? { doc: draftPreviewDoc, appearance: draftPreviewAppearance ?? draftPreviewDoc.base } : null;
+  return draftPreviewDoc ? { doc: draftPreviewDoc, appearance: draftPreviewAppearance ?? draftPreviewDoc.appearance } : null;
 }
 
 export function setThemeDraftPreview(doc: ThemeDocumentV1 | null, appearance?: ThemeAppearance): void {
   draftPreviewDoc = doc;
-  draftPreviewAppearance = doc ? (appearance ?? doc.base) : null;
+  draftPreviewAppearance = doc ? (appearance ?? doc.appearance) : null;
   for (const listener of draftPreviewListeners) listener();
-  if (typeof document !== "undefined") {
+  if (!isSettingsRuntimeBridgeInstalled() && standaloneAppearanceSubscribers === 0 && typeof document !== "undefined") {
     applyAppearanceSettings(loadAppearanceSettings());
   }
 }
@@ -168,29 +156,22 @@ function normalizeAppearanceSettings(value: unknown): AppearanceSettingsLoadResu
     const legacy = raw && typeof raw === "object" && "tokens" in raw
       && (!canonical || (typeof raw.id === "string" && raw.id.length > 48));
     const legacyRaw = legacy ? Object.fromEntries(Object.entries(raw).filter(([key]) => !["appearance", "colors", "author", "description"].includes(key))) : raw;
-    const result = legacy ? parseLegacyThemeDocument(legacyRaw) : parseThemeDocument(raw);
+    const longCanonical = canonical && raw && typeof raw === "object" && "id" in raw
+      && typeof raw.id === "string" && /^[a-z0-9][a-z0-9-]{48,63}$/.test(raw.id);
+    const result = legacy ? parseLegacyThemeDocument(legacyRaw)
+      : parseThemeDocument(longCanonical ? { ...raw, id: "migrated-theme", name: "Migrated theme" } : raw);
+    if (result.ok && longCanonical && raw && typeof raw === "object" && "id" in raw && "name" in raw) {
+      result.doc.id = raw.id as string;
+      result.doc.name = raw.name as string;
+    }
     if (!result.ok) invalidThemes.push({ raw, errors: result.errors });
     else if (RESERVED_THEME_IDS.has(result.doc.id)) invalidThemes.push({ raw, errors: [{ path: "id", message: "User theme ids must not be reserved." }] });
     else if (ids.has(result.doc.id)) invalidThemes.push({ raw, errors: [{ path: "id", message: "Theme ids must be unique." }] });
     else {
-      const doc = result.doc;
-      const dropCss = legacy && doc.css !== undefined && doc.cssScope !== "app";
-      if (dropCss) legacyCssDropped = true;
-      const converted = themeDefinitionToDocument({
-        id: doc.id, label: doc.name, appearance: doc.base,
-        colors: { ...resolveDocumentRoles(doc),
-          ...(doc.tokens["--background"] ? { canvas: doc.tokens["--background"] } : {}),
-          ...(doc.tokens["--primary"] ? { accent: doc.tokens["--primary"] } : {}),
-        },
-        ...(doc.variants ? { variants: Object.fromEntries(Object.keys(doc.variants).map(mode => [mode, resolveDocumentRoles(doc, mode as ThemeAppearance)])) } : {}),
-        ...(doc.collection ? { collection: doc.collection } : {}),
-        ...(raw && typeof raw === "object" && typeof raw.author === "string" ? { author: raw.author } : {}),
-        ...(raw && typeof raw === "object" && typeof raw.description === "string" ? { description: raw.description } : {}),
-        ...(!dropCss && doc.css !== undefined ? { css: doc.css } : {}),
-      }, doc.seed);
-      // Keep the exact legacy token projection during Waves 1-3.
-      ids.add(doc.id);
-      customThemes.push(legacy ? { ...converted, tokens: doc.tokens, ...(doc.variants ? { variants: doc.variants } : {}) } : { ...doc, appearance: doc.base, colors: doc.colors ?? resolveDocumentRoles(doc) });
+      if (legacy && raw && typeof raw === "object" && "css" in raw
+        && (!("cssScope" in raw) || raw.cssScope !== "app")) legacyCssDropped = true;
+      ids.add(result.doc.id);
+      customThemes.push(result.doc);
     }
   }
   for (const row of Array.isArray(source.invalidThemes) ? source.invalidThemes : []) {
@@ -206,19 +187,11 @@ function normalizeAppearanceSettings(value: unknown): AppearanceSettingsLoadResu
       ? source.activeCustomThemeId
       : null;
   return { settings: {
-    theme: typeof source.theme === "string" && THEMES.has(source.theme as AppearanceTheme)
-      ? (source.theme === "charcoal" ? "dark" : source.theme as AppearanceTheme)
+    theme: source.theme === "charcoal" ? "dark" : typeof source.theme === "string" && THEMES.has(source.theme as AppearanceTheme)
+      ? source.theme as AppearanceTheme
       : DEFAULT_APPEARANCE_SETTINGS.theme,
-    accentColor: typeof source.accentColor === "string" && ACCENTS.has(source.accentColor as AppearanceAccent)
-      ? (source.accentColor as AppearanceAccent)
-      : DEFAULT_APPEARANCE_SETTINGS.accentColor,
-    density: typeof source.density === "string" && DENSITIES.has(source.density as AppearanceDensity)
-      ? (source.density as AppearanceDensity)
-      : DEFAULT_APPEARANCE_SETTINGS.density,
     customThemes,
     activeCustomThemeId: activeId,
-    customCss: typeof source.customCss === "string" ? source.customCss : "",
-    renderMath: typeof source.renderMath === "boolean" ? source.renderMath : true,
     ...(themeHalves ? { themeHalves } : {}),
     ...(source.appearanceSource === "user" || source.appearanceSource === "environment" ? { appearanceSource: source.appearanceSource } : {}),
     ...(legacyCssDropped ? { legacyCssDropped: true } : {}),
@@ -248,18 +221,10 @@ export function loadAppearanceSettingsState(storage: Storage | null = browserSto
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return { ...defaults(), invalidThemes: [{ raw: parsed, errors: [{ path: "$", message: "Expected a stored appearance settings object." }] }] };
   }
-  const renderMath = loadRenderMath(storage);
+  loadRenderMath(storage);
   const result = normalizeAppearanceSettings(parsed);
-  // The remaining Wave 1 UI still writes these deprecated settings. Preserve those
-  // explicit writes until its controls migrate; legacy migration itself drops them.
   const source = parsed as Record<string, unknown>;
-  const migrating = source.theme === "charcoal" || "renderMath" in source
-    || (Array.isArray(source.customThemes) && source.customThemes.some(doc => doc && typeof doc === "object" && !("appearance" in doc)));
-  const persisted = { ...appearanceStoragePayload(result), ...(!migrating ? {
-    ...(source.accentColor !== undefined ? { accentColor: result.settings.accentColor } : {}),
-    ...(source.density !== undefined ? { density: result.settings.density } : {}),
-    ...(source.customCss !== undefined ? { customCss: result.settings.customCss } : {}),
-  } : {}) };
+  const persisted = appearanceStoragePayload(result);
   let mathMigrated = true;
   try {
     mathMigrated = typeof source.renderMath !== "boolean" || storage.getItem(PANE_CHAT_RENDER_MATH_STORAGE_KEY) !== null;
@@ -270,12 +235,11 @@ export function loadAppearanceSettingsState(storage: Storage | null = browserSto
   if (mathMigrated && JSON.stringify(parsed) !== JSON.stringify(persisted)) {
     persistAppearanceSettings(storage, raw, persisted);
   }
-  return { ...result, settings: { ...result.settings, renderMath } };
+  return result;
 }
 
 function appearanceStoragePayload(result: AppearanceSettingsLoadResult) {
-  const { accentColor: _accent, density: _density, customCss: _css, renderMath: _math, ...canonical } = result.settings;
-  return { ...canonical, invalidThemes: result.invalidThemes };
+  return { ...result.settings, invalidThemes: result.invalidThemes };
 }
 
 function persistAppearanceSettings(storage: Storage | null, raw: string | null, payload: unknown): void {
@@ -292,20 +256,22 @@ function persistAppearanceSettings(storage: Storage | null, raw: string | null, 
 export function saveAppearanceSettings(
   patch: Partial<AppearanceSettingsState>,
   storage: Storage | null = browserStorage(),
+  options: { source?: "user" | "environment" } = {},
 ): AppearanceSettingsState {
   const loaded = loadAppearanceSettingsState(storage);
-  const merged = { ...loaded.settings, ...patch, invalidThemes: loaded.invalidThemes };
+  // Metadata-only patches (e.g. dismissing `legacyCssDropped`) keep the current owner so
+  // environment/CLI theme defaults keep following.
+  const claimsAppearance = APPEARANCE_OWNERSHIP_FIELDS.some((field) => field in patch);
+  const appearanceSource = options.source ?? (claimsAppearance ? "user" : loaded.settings.appearanceSource);
+  const merged = { ...loaded.settings, ...patch, appearanceSource, invalidThemes: loaded.invalidThemes };
   if ("themeHalves" in patch && patch.themeHalves === undefined) {
     delete merged.themeHalves;
   }
   const normalized = normalizeAppearanceSettings(merged);
-  if (patch.renderMath !== undefined) saveRenderMath(patch.renderMath, storage);
-  const next = { ...normalized.settings, renderMath: loadRenderMath(storage) };
+  const next = normalized.settings;
   try {
-    // Wave 1 compatibility writers remain usable until their UI is removed.
-    const compatibility = { accentColor: next.accentColor, density: next.density, customCss: next.customCss };
     persistAppearanceSettings(storage, storage?.getItem(APPEARANCE_SETTINGS_STORAGE_KEY) ?? null,
-      { ...appearanceStoragePayload(normalized), ...compatibility });
+      appearanceStoragePayload(normalized));
   } catch (error) { console.warn("Ferryx could not read appearance storage before saving", error); }
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent<AppearanceSettingsState>(APPEARANCE_SETTINGS_EVENT, { detail: next }));
@@ -389,8 +355,8 @@ export function subscribeSystemColorScheme(onChange: () => void): () => void {
   };
 }
 
-function resolvedTheme(theme: AppearanceTheme): Exclude<AppearanceTheme, "system"> {
-  if (theme !== "system") return theme;
+function resolvedTheme(theme: AppearanceTheme): ThemeAppearance {
+  if (theme !== "system") return theme === "light" ? "light" : "dark";
   return prefersLightColorScheme() ? "light" : "dark";
 }
 
@@ -405,13 +371,13 @@ export function resolveThemeDocumentById(
   customThemes: ReadonlyArray<ThemeDocumentV1>,
 ): ThemeDocumentV1 | null {
   if (!id) return null;
-  const saved = customThemes.find((doc) => doc.id === id);
-  if (saved) return saved;
-  const published = publishedEnvironmentThemes.find((item) => item.doc.id === id);
-  if (published) return published.doc;
+  // Built-ins and curated documents own their ids, even for unnormalized callers.
   const curated = getCuratedTheme(id);
   if (curated) return themeDefinitionToDocument(curated);
-  return null;
+  if (RESERVED_THEME_IDS.has(id)) return null;
+  const published = publishedEnvironmentThemes.find((item) => item.doc.id === id);
+  if (published) return published.doc;
+  return customThemes.find((doc) => doc.id === id) ?? null;
 }
 
 export function resolveActiveThemeChoice(settings: AppearanceSettingsState): {
@@ -420,7 +386,7 @@ export function resolveActiveThemeChoice(settings: AppearanceSettingsState): {
   effectiveTheme: Exclude<AppearanceTheme, "system">;
 } {
   if (draftPreviewDoc) {
-    const appearance = draftPreviewAppearance ?? draftPreviewDoc.base;
+    const appearance = draftPreviewAppearance ?? draftPreviewDoc.appearance;
     return { doc: draftPreviewDoc, appearance, effectiveTheme: appearance };
   }
   const baseResolved = resolvedTheme(settings.theme);
@@ -429,13 +395,13 @@ export function resolveActiveThemeChoice(settings: AppearanceSettingsState): {
   if (settings.themeHalves) {
     const halfId = settings.themeHalves[targetAppearance];
     if (halfId) {
-      if (halfId === "charcoal" || halfId === "dark" || halfId === "light") {
+      if (halfId === "dark" || halfId === "light") {
         return { doc: null, appearance: halfId === "light" ? "light" : "dark", effectiveTheme: halfId };
       }
       const halfDoc = resolveThemeDocumentById(halfId, settings.customThemes);
       if (halfDoc) {
-        const hasTarget = halfDoc.base === targetAppearance || Boolean(halfDoc.variants?.[targetAppearance]);
-        const finalAppearance = hasTarget ? targetAppearance : halfDoc.base;
+        const hasTarget = halfDoc.appearance === targetAppearance || Boolean(halfDoc.variants?.[targetAppearance]);
+        const finalAppearance = hasTarget ? targetAppearance : halfDoc.appearance;
         return { doc: halfDoc, appearance: finalAppearance, effectiveTheme: finalAppearance };
       }
     }
@@ -443,12 +409,10 @@ export function resolveActiveThemeChoice(settings: AppearanceSettingsState): {
 
   const activeDoc = resolveThemeDocumentById(settings.activeCustomThemeId, settings.customThemes);
   if (activeDoc) {
-    const hasTargetVariant =
-      activeDoc.base !== targetAppearance && Boolean(activeDoc.variants?.[targetAppearance]);
     const effectiveAppearance =
-      settings.theme === "system" && hasTargetVariant
+      activeDoc.variants?.[targetAppearance]
         ? targetAppearance
-        : activeDoc.base;
+        : activeDoc.appearance;
     return { doc: activeDoc, appearance: effectiveAppearance, effectiveTheme: effectiveAppearance };
   }
 
@@ -458,17 +422,7 @@ export function resolveActiveThemeChoice(settings: AppearanceSettingsState): {
 export function resolveActiveTerminalPalette(settings: AppearanceSettingsState): TerminalThemePalette | null {
   const { doc, appearance } = resolveActiveThemeChoice(settings);
   if (!doc) return null;
-  const activeTokens =
-    appearance !== doc.base && doc.variants?.[appearance]
-      ? doc.variants[appearance]!
-      : doc.tokens;
-  const activeRoles =
-    appearance !== doc.base && doc.variantRoles?.[appearance]
-      ? doc.variantRoles[appearance]
-      : doc.roles;
-  if (!activeRoles?.terminalBackground && !activeTokens["--terminal"]) {
-    return null;
-  }
+
   const roles = resolveDocumentRoles(doc, appearance);
   return themeColorsToTerminalPalette(roles);
 }
@@ -476,8 +430,6 @@ export function resolveActiveTerminalPalette(settings: AppearanceSettingsState):
 type AppliedCustomAppearance = {
   originalProperties: Map<string, { value: string; priority: string }>;
   styles: HTMLStyleElement[];
-  observer?: MutationObserver;
-  markedScopes: Set<HTMLElement>;
 };
 const appliedCustomAppearance = new WeakMap<HTMLElement, AppliedCustomAppearance>();
 
@@ -485,32 +437,13 @@ function clearCustomAppearance(root: HTMLElement) {
   clearAppThemeCss(root.ownerDocument);
   const previous = appliedCustomAppearance.get(root);
   if (!previous) return;
-  previous.observer?.disconnect();
   for (const [token, original] of previous.originalProperties) {
     if (original.value) root.style.setProperty(token, original.value, original.priority);
     else root.style.removeProperty(token);
   }
   for (const style of previous.styles) style.remove();
-  for (const scope of previous.markedScopes) scope.removeAttribute("data-chat-scope");
   delete root.dataset.customTheme;
   appliedCustomAppearance.delete(root);
-}
-
-function markChatScopes(root: HTMLElement, applied: AppliedCustomAppearance) {
-  const mark = () => {
-    for (const node of root.querySelectorAll<HTMLElement>('[data-testid="mobile-chat-workspace"]')) {
-      if (!node.hasAttribute("data-chat-scope")) {
-        node.setAttribute("data-chat-scope", "");
-        applied.markedScopes.add(node);
-      }
-    }
-  };
-  mark();
-  const Observer = root.ownerDocument.defaultView?.MutationObserver;
-  if (Observer) {
-    applied.observer = new Observer(mark);
-    applied.observer.observe(root, { childList: true, subtree: true });
-  }
 }
 
 export function applyThemeBackgroundUrl(
@@ -532,61 +465,30 @@ export function applyAppearanceSettings(
   if (!root) return;
   const choice = resolveActiveThemeChoice(settings);
   const candidate = choice.doc;
-  let parsed = candidate ? parseThemeDocument(candidate) : null;
-  if (candidate && parsed && !parsed.ok && candidate.id.length > 48) {
-    const legacy = Object.fromEntries(Object.entries(candidate)
-      .filter(([key]) => !["appearance", "colors", "author", "description"].includes(key)));
-    parsed = parseLegacyThemeDocument(legacy);
-    if (parsed.ok && parsed.doc.cssScope !== "app") {
-      const { css: _chatCss, ...doc } = parsed.doc;
-      parsed = { ok: true, doc };
-    }
-  }
-  let activeTheme = parsed?.ok ? parsed.doc : null;
-  const errors: CustomCssError[] = parsed && !parsed.ok ? parsed.errors : [];
+  const parsed = candidate ? parseThemeDocument(candidate) : null;
+  const activeTheme = parsed?.ok ? parsed.doc : candidate && candidate.id.length > 48 ? candidate : null;
+  const errors: ThemeValidationError[] = parsed && !parsed.ok && !activeTheme ? parsed.errors : [];
   const scopeId = activeTheme?.id ?? "custom-css";
-
-  const isAppScopedCss = activeTheme?.cssScope === "app";
-  const themeCss = !isAppScopedCss
-    ? scopeCustomCss(activeTheme?.css ?? "", scopeId)
-    : ({ ok: true as const, css: "" });
-  if (!themeCss.ok) {
-    errors.push(...themeCss.errors.map((error) => ({ ...error, path: `theme.css.${error.path}` })));
-    activeTheme = null;
-  }
-  const customCss = scopeCustomCss(settings.customCss ?? "", scopeId);
-  if (!customCss.ok) errors.push(...customCss.errors.map((error) => ({ ...error, path: `customCss.${error.path}` })));
-
   clearCustomAppearance(root);
   const fallbackTheme = choice.doc ? resolvedTheme(settings.theme) : choice.effectiveTheme;
   const activeAppearance: ThemeAppearance | null = activeTheme
-    ? (choice.appearance !== activeTheme.base && activeTheme.variants?.[choice.appearance]
+    ? (choice.appearance !== activeTheme.appearance && activeTheme.variants?.[choice.appearance]
         ? choice.appearance
-        : activeTheme.base)
+        : activeTheme.appearance)
     : null;
   const theme = activeAppearance ?? fallbackTheme;
   root.dataset.theme = theme;
   root.dataset.themePreference = settings.theme;
-  root.dataset.accent = settings.accentColor ?? "default";
-  root.dataset.density = settings.density ?? "compact";
+  delete root.dataset.accent;
+  delete root.dataset.density;
   root.style.colorScheme = theme === "light" ? "light" : "dark";
   root.classList.toggle("dark", theme !== "light");
 
-  const activeTokens: Record<string, string> =
-    activeTheme && activeAppearance
-      ? (activeAppearance !== activeTheme.base && activeTheme.variants?.[activeAppearance]
-          ? activeTheme.variants[activeAppearance]!
-          : activeTheme.tokens)
-      : {};
+  const activeTokens = activeTheme && activeAppearance
+    ? themeColorsToFerryxTokens(resolveDocumentRoles(activeTheme, activeAppearance)) : {};
 
-  const cssSources = [
-    activeTheme && !isAppScopedCss && themeCss.ok ? themeCss.css : "",
-    customCss.ok ? customCss.css : "",
-  ];
-  const hasAppCss = Boolean(activeTheme && isAppScopedCss && activeTheme.css);
-
-  if (activeTheme || cssSources.some(Boolean)) {
-    const applied: AppliedCustomAppearance = { originalProperties: new Map(), styles: [], markedScopes: new Set() };
+  if (activeTheme) {
+    const applied: AppliedCustomAppearance = { originalProperties: new Map(), styles: [] };
     appliedCustomAppearance.set(root, applied);
     root.dataset.customTheme = scopeId;
     const remoteRootDecls: string[] = [];
@@ -619,21 +521,11 @@ export function applyAppearanceSettings(
       applied.styles.push(mirrorStyle);
     }
 
-    if (hasAppCss && activeTheme?.css) {
+    if (activeTheme?.css) {
       applyAppThemeCss(activeTheme.css, root.ownerDocument);
     }
 
-    if (cssSources.some(Boolean)) {
-      markChatScopes(root, applied);
-      for (const css of cssSources) {
-        if (!css) continue;
-        const style = root.ownerDocument.createElement("style");
-        style.dataset.customThemeCss = scopeId;
-        style.textContent = css;
-        (root.ownerDocument.head ?? root).appendChild(style);
-        applied.styles.push(style);
-      }
-    }
+
   }
   return { errors };
 }
@@ -678,22 +570,34 @@ export function useApplyAppearanceSettings() {
   const envThemes = usePublishedEnvironmentThemes();
 
   useEffect(() => {
-    applyAppearanceSettings(settings);
-    if (settings.theme !== "system") return;
-    return subscribeSystemColorScheme(() => applyAppearanceSettings(settings));
+    if (isSettingsRuntimeBridgeInstalled()) return;
+    const apply = () => {
+      if (!isSettingsRuntimeBridgeInstalled()) applyAppearanceSettings(settings);
+    };
+    apply();
+    standaloneAppearanceSubscribers++;
+    const unsubscribePreview = subscribeThemeDraftPreview(apply);
+    const unsubscribeSystem = settings.theme === "system" ? subscribeSystemColorScheme(apply) : () => {};
+    return () => { standaloneAppearanceSubscribers--; unsubscribePreview(); unsubscribeSystem(); };
   }, [settings, envThemes]);
 
   return settings;
 }
 
-export function useResolvedTheme(theme: AppearanceTheme): Exclude<AppearanceTheme, "system"> {
-  const [resolved, setResolved] = useState(() => resolvedTheme(theme));
+export function useResolvedTheme(theme?: AppearanceTheme): ThemeAppearance {
+  const { settings } = useAppearanceSettings();
+  const [, refresh] = useState(0);
 
   useEffect(() => {
-    setResolved(resolvedTheme(theme));
-    if (theme !== "system") return;
-    return subscribeSystemColorScheme(() => setResolved(resolvedTheme(theme)));
-  }, [theme]);
+    const sync = () => refresh(value => value + 1);
+    const unsubPreview = subscribeThemeDraftPreview(sync);
+    const unsubSystem = subscribeSystemColorScheme(sync);
+    return () => {
+      unsubPreview();
+      unsubSystem();
+    };
+  }, []);
 
-  return resolved;
+  // An explicit preference remains supported; documents and previews still win.
+  return resolveActiveThemeChoice(theme === undefined ? settings : { ...settings, theme }).appearance;
 }
