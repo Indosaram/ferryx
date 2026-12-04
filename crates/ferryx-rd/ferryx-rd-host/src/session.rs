@@ -4505,6 +4505,11 @@ impl HostServer {
         let output_name = self.config.output_name.clone();
         #[cfg(all(target_os = "linux", test))]
         let prepared_input = tests::admission_input(self)?;
+        // `config.display` is probed once when the host binds, so a resolution change
+        // since then would map every pointer event into a stale rectangle. Read the
+        // live output per connection and keep the bind-time geometry as the fallback.
+        #[cfg(target_os = "windows")]
+        let live_target = self.media_source.output_target();
         let create_input = move || -> Result<PlatformInput, SessionError> {
             #[cfg(target_os = "macos")]
             let input = InputInjector::with_origin(
@@ -4515,12 +4520,12 @@ impl HostServer {
             );
             #[cfg(target_os = "windows")]
             let input = {
-                let target = TargetDisplay {
+                let target = live_target.unwrap_or(TargetDisplay {
                     x: display.desktop_x,
                     y: display.desktop_y,
                     width: display.pixel_width,
                     height: display.pixel_height,
-                };
+                });
                 WindowsInputInjector::new(Some(target)).map_err(SessionError::Io)?
             };
             #[cfg(all(target_os = "linux", not(test)))]
