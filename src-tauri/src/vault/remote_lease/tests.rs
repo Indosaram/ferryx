@@ -25,6 +25,7 @@ pub(super) fn allow_file_identity() {
     }
 }
 
+#[cfg(unix)]
 pub(super) fn find_printenv() -> PathBuf {
     for candidate in ["/usr/bin/printenv", "/bin/printenv"] {
         let path = PathBuf::from(candidate);
@@ -35,6 +36,7 @@ pub(super) fn find_printenv() -> PathBuf {
     panic!("printenv binary not found at /usr/bin/printenv or /bin/printenv");
 }
 
+#[cfg(unix)]
 pub(super) fn find_sleep() -> PathBuf {
     for candidate in ["/usr/bin/sleep", "/bin/sleep"] {
         let path = PathBuf::from(candidate);
@@ -53,11 +55,15 @@ pub(super) fn contains_canary_encoding(bytes: &[u8]) -> bool {
         encode_hex(CANARY.as_bytes(), false).into_bytes(),
         encode_hex(CANARY.as_bytes(), true).into_bytes(),
     ];
-    needles
-        .iter()
-        .any(|needle| bytes.windows(needle.len()).any(|window| window == needle.as_slice()))
+    needles.iter().any(|needle| {
+        bytes
+            .windows(needle.len())
+            .any(|window| window == needle.as_slice())
+    })
 }
 
+// Needs unix test programs (printenv/sleep).
+#[cfg(unix)]
 #[test]
 fn sealed_lease_roundtrip_hides_canary_and_rejects_wrong_key() {
     let remote_dir = tempfile::tempdir().unwrap();
@@ -109,6 +115,8 @@ fn sealed_lease_roundtrip_hides_canary_and_rejects_wrong_key() {
     assert_eq!(wrong_machine, RemoteLeaseError::UnsealFailed);
 }
 
+// Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_request_naming_no_owner_pin_is_denied_before_policy_or_presence() {
     allow_file_identity();
@@ -224,7 +232,10 @@ fn a_master_refusal_code_maps_back_to_the_same_error() {
     ] {
         assert_eq!(RemoteLeaseError::from_master_code(error.code()), error);
     }
-    assert_eq!(RemoteLeaseError::from_master_code("INVALID_REQUEST").code(), "INVALID_REQUEST");
+    assert_eq!(
+        RemoteLeaseError::from_master_code("INVALID_REQUEST").code(),
+        "INVALID_REQUEST"
+    );
     assert_eq!(
         RemoteLeaseError::from_master_code("PAIRED_HOST_REMOTE_ERROR"),
         RemoteLeaseError::BrokerUnavailable

@@ -17,7 +17,9 @@ use crate::remote::state::RemoteGatewayState;
 use crate::vault::broker_host::{VaultBrokerHost, VaultBrokerSlot};
 
 use super::e2e_tests::{exec_invocation, seal_test_grant, TestGrantSpec};
-use super::tests::{allow_file_identity, find_printenv};
+use super::tests::allow_file_identity;
+#[cfg(unix)]
+use super::tests::find_printenv;
 use super::*;
 
 fn issue_machine_token(
@@ -176,13 +178,16 @@ async fn vault_lease_routes_require_machine_scope_and_control_and_answer_bad_que
     );
     let state = server.remote_state().clone();
     let identity = load_or_generate_attach_identity(&root.path().join("remote")).unwrap();
-    let mirror_code = state.auth_manager.create_pairing_code(DevicePermission::Control);
+    let mirror_code = state
+        .auth_manager
+        .create_pairing_code(DevicePermission::Control);
     let (mirror_token, mirror) = state
         .auth_manager
         .exchange_pairing_code(&mirror_code, "phone")
         .unwrap();
     // Pairing never issues a view-only machine device; one persisted by an older build is forced.
-    let (view_token, view_id) = issue_machine_token(&state, Some(identity.public_key.clone()), None);
+    let (view_token, view_id) =
+        issue_machine_token(&state, Some(identity.public_key.clone()), None);
     state
         .auth_manager
         .force_device_permission(&view_id, DevicePermission::View);
@@ -212,7 +217,12 @@ async fn vault_lease_routes_require_machine_scope_and_control_and_answer_bad_que
             .await
             .unwrap();
         assert_error_status(resp, 403, "MACHINE_ACCESS_REQUIRED").await;
-        let resp = client.get(&page_url).bearer_auth(token).send().await.unwrap();
+        let resp = client
+            .get(&page_url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
         assert_error_status(resp, 403, "MACHINE_ACCESS_REQUIRED").await;
     }
     for bad in ["", "?after=x", "?after=0&cursor=1"] {
@@ -231,6 +241,8 @@ async fn vault_lease_routes_require_machine_scope_and_control_and_answer_bad_que
     state.finish_agent_stamp_writer();
 }
 
+// Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn vault_revocations_http_stream_delivers_live_owner_revoke_to_remote_broker() {
     allow_file_identity();

@@ -194,7 +194,8 @@ pub fn vault_home() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
         .map(|dir| dir.join("Ferryx"));
-    base.unwrap_or_else(|| PathBuf::from(".ferryx")).join("vault")
+    base.unwrap_or_else(|| PathBuf::from(".ferryx"))
+        .join("vault")
 }
 
 /// Coordinates remembered by a slot so `restart_after_abort` re-acquires the same vault home
@@ -285,16 +286,15 @@ impl VaultBrokerHost {
                     // file identity writes `<home>/identity.age`; neither creates the directory, so
                     // without this a fresh install reported KEYCHAIN_UNAVAILABLE forever.
                     create_private_home(&home).map_err(|_| VaultBrokerError::Unavailable)?;
-                    let store = identity_store(&home)
-                        .map_err(|_| VaultBrokerError::KeychainUnavailable)?;
+                    let store =
+                        identity_store(&home).map_err(|_| VaultBrokerError::KeychainUnavailable)?;
                     let device =
                         device_id(&home).map_err(|_| VaultBrokerError::KeychainUnavailable)?;
                     let mut config = BrokerConfig::new(home, device, store);
                     if let Some(handler) = browser_fill_handler {
                         config = config.with_browser_fill_handler(handler);
                     }
-                    Broker::start(config, presence)
-                        .map_err(|error| map_start_error(&error))
+                    Broker::start(config, presence).map_err(|error| map_start_error(&error))
                 })
                 .await
             };
@@ -326,7 +326,10 @@ impl VaultBrokerHost {
         })
         .await;
         if let Err(error) = reconcile {
-            tracing::warn!(?error, "Vault startup join recovery failed; continuing broker startup");
+            tracing::warn!(
+                ?error,
+                "Vault startup join recovery failed; continuing broker startup"
+            );
         }
         let status = VaultBrokerStatus {
             ready: true,
@@ -343,11 +346,17 @@ impl VaultBrokerHost {
             },
             Err(error) => {
                 if let Err(shutdown_error) = blocking_async(move || async move {
-                    broker.shutdown().await.map_err(|_| VaultBrokerError::Unavailable)
+                    broker
+                        .shutdown()
+                        .await
+                        .map_err(|_| VaultBrokerError::Unavailable)
                 })
                 .await
                 {
-                    tracing::warn!(?shutdown_error, "Vault broker shutdown failed after a bind error");
+                    tracing::warn!(
+                        ?shutdown_error,
+                        "Vault broker shutdown failed after a bind error"
+                    );
                 }
                 Self::degraded(target, error)
             }
@@ -421,7 +430,10 @@ impl VaultBrokerHost {
             // lease epoch anchor, and drops `WriterGuard`. Do not wrap in an outer timeout
             // that would abort this task before the guard drops.
             blocking_async(move || async move {
-                broker.shutdown().await.map_err(|_| VaultBrokerError::Unavailable)
+                broker
+                    .shutdown()
+                    .await
+                    .map_err(|_| VaultBrokerError::Unavailable)
             })
             .await?;
         }
@@ -533,7 +545,13 @@ async fn serve_agent_surface(
     broker: Arc<Broker>,
     runtime: PathBuf,
 ) -> Result<JoinSet<()>, VaultBrokerError> {
-    let bridge = blocking(move || loopback::LoopbackAgent::bind(&runtime)).await?;
+    let bridge = blocking(move || {
+        loopback::LoopbackAgent::bind(&runtime).map_err(|error| {
+            tracing::warn!(%error, "Vault agent loopback endpoint could not be prepared");
+            VaultBrokerError::Unavailable
+        })
+    })
+    .await?;
     let mut tasks = JoinSet::new();
     let mut shutdown = broker.shutdown_signal();
     let serving = Arc::clone(&broker);
@@ -709,7 +727,9 @@ impl VaultBrokerSlot {
     /// broker is dropped. The task holds the broker weakly so it never keeps a drained
     /// generation's broker (and its writer lock) alive.
     fn relay_approvals(&self, broker: &Arc<Broker>) {
-        let Some(sink) = self.approvals_sink.get().cloned() else { return };
+        let Some(sink) = self.approvals_sink.get().cloned() else {
+            return;
+        };
         let mut changes = broker.subscribe_approvals();
         let broker = Arc::downgrade(broker);
         tokio::spawn(async move {
@@ -802,11 +822,9 @@ impl VaultBrokerSlot {
             .browser_fill_handler
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = browser_fill_handler.clone();
-        let host = VaultBrokerHost::start_with_browser_fill_handler(
-            home.clone(),
-            browser_fill_handler,
-        )
-        .await;
+        let host =
+            VaultBrokerHost::start_with_browser_fill_handler(home.clone(), browser_fill_handler)
+                .await;
         self.publish(host).await;
     }
 
@@ -1012,7 +1030,10 @@ impl VaultBrokerSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .spawn(async move {
-                if slot.revoke_session_capability(&principal, &capability).await {
+                if slot
+                    .revoke_session_capability(&principal, &capability)
+                    .await
+                {
                     slot.confirm_pending_revocation(&principal);
                 }
                 tracing::debug!(session_id, "Session vault capability revoked on exit");
@@ -1091,7 +1112,8 @@ impl VaultBrokerSlot {
         unflushed.clear();
         tracing::warn!(
             pending = pending.len(),
-            abandoned, "Session revocations recorded for the successor generation"
+            abandoned,
+            "Session revocations recorded for the successor generation"
         );
     }
 
@@ -1109,15 +1131,14 @@ impl VaultBrokerSlot {
     /// revocation is idempotent and keyed by principal, so retrying landed work does nothing.
     async fn retry_recorded_revocations(&self, home: &Path) {
         let read = home.join(PENDING_REVOCATIONS_FILE);
-        let recorded = match tokio::task::spawn_blocking(move || read_pending_revocations(&read))
-            .await
-        {
-            Ok(principals) => principals,
-            Err(error) => {
-                tracing::warn!(%error, "Pending session revocations could not be read");
-                Vec::new()
-            }
-        };
+        let recorded =
+            match tokio::task::spawn_blocking(move || read_pending_revocations(&read)).await {
+                Ok(principals) => principals,
+                Err(error) => {
+                    tracing::warn!(%error, "Pending session revocations could not be read");
+                    Vec::new()
+                }
+            };
         // The union of the file and this process's own list. Adopting before retrying keeps a
         // revocation a live pane enqueued meanwhile from being erased by a later write that only
         // knew the file's entries, and retrying the process's own entries is what makes a failed
@@ -1146,11 +1167,9 @@ impl VaultBrokerSlot {
         // the budget does not reach stays recorded for the next transition.
         let deadline = tokio::time::Instant::now() + REVOCATION_DRAIN_TIMEOUT;
         for principal in pending {
-            let outcome = tokio::time::timeout_at(
-                deadline,
-                self.revoke_session_capability(&principal, ""),
-            )
-            .await;
+            let outcome =
+                tokio::time::timeout_at(deadline, self.revoke_session_capability(&principal, ""))
+                    .await;
             match outcome {
                 Ok(true) => self.confirm_pending_revocation(&principal),
                 Ok(false) => tracing::warn!(
@@ -1181,11 +1200,7 @@ impl VaultBrokerSlot {
 
     /// Runs one presence-gated owner operation. Refuses with `BROKER_UNAVAILABLE` while no
     /// broker holds the writer lock, so a client retries rather than acting unowned.
-    pub async fn owner(
-        &self,
-        id: String,
-        op: serde_json::Value,
-    ) -> super::owner_ipc::OwnerResult {
+    pub async fn owner(&self, id: String, op: serde_json::Value) -> super::owner_ipc::OwnerResult {
         self.owner_with_paired_hosts(id, op, None).await
     }
 
@@ -1259,8 +1274,12 @@ impl VaultBrokerSlot {
     pub async fn revoke_session_capability(&self, principal: &str, capability: &str) -> bool {
         let broker = {
             let guard = self.host.lock().await;
-            let Some(host) = guard.as_ref() else { return false };
-            let Some(broker) = host.broker() else { return false };
+            let Some(host) = guard.as_ref() else {
+                return false;
+            };
+            let Some(broker) = host.broker() else {
+                return false;
+            };
             Arc::clone(broker)
         };
         let owner = principal.to_owned();
@@ -1290,8 +1309,12 @@ impl VaultBrokerSlot {
         let owner = principal.to_owned();
         let broker = {
             let guard = self.host.lock().await;
-            let Some(host) = guard.as_ref() else { return false };
-            let Some(broker) = host.broker() else { return false };
+            let Some(host) = guard.as_ref() else {
+                return false;
+            };
+            let Some(broker) = host.broker() else {
+                return false;
+            };
             Arc::clone(broker)
         };
         let removed = blocking(move || {
@@ -1337,8 +1360,9 @@ impl VaultBrokerSlot {
                 )
                 .await
             }
-            None => VaultBrokerHost::start_with_browser_fill_handler(vault_home(), slot_handler)
-                .await,
+            None => {
+                VaultBrokerHost::start_with_browser_fill_handler(vault_home(), slot_handler).await
+            }
         };
         // `publish` retries what was recorded while this generation did not own the broker, so an
         // abort recovers the work here instead of waiting for a `start` that may never run again.
@@ -1432,7 +1456,7 @@ mod loopback {
         file.write_all(contents)?;
         file.flush()?;
         #[cfg(windows)]
-        crate::ferryx_scope::ssh::private_file(path).map_err(io::Error::other)?;
+        crate::ssh::helper_runtime::private_file(path).map_err(io::Error::other)?;
         Ok(())
     }
 
@@ -1503,6 +1527,7 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(unix)]
     async fn socket_replies(path: &Path, lines: &[String]) -> Vec<Reply> {
         let stream = tokio::time::timeout(SOCKET_STEP, async {
             loop {
@@ -1644,6 +1669,8 @@ mod tests {
         .await
     }
 
+    // Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn second_host_in_the_same_home_is_busy_and_the_first_is_untouched() {
         let (home, runtime) = isolated("busy");
@@ -1667,6 +1694,8 @@ mod tests {
         first.stop().await.unwrap();
     }
 
+    // Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn restarting_the_host_increments_the_epoch_by_exactly_one() {
         let (home, runtime) = isolated("epoch");
@@ -1680,6 +1709,8 @@ mod tests {
         second.stop().await.unwrap();
     }
 
+    // Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn stop_bounds_the_listener_join_and_still_releases_the_lock() {
         allow_file_identity();
@@ -1709,6 +1740,8 @@ mod tests {
         successor.stop().await.unwrap();
     }
 
+    // Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_successor_waits_for_a_predecessor_that_is_still_draining() {
         allow_file_identity();
@@ -1734,6 +1767,8 @@ mod tests {
         successor.stop().await.unwrap();
     }
 
+    // Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn handover_increments_the_epoch_once_and_a_pre_handover_lease_still_verifies() {
         allow_file_identity();
@@ -1810,6 +1845,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn session_capability_from_real_socket_mints_principal_and_rejects_forgery() {
         let (home, runtime) = isolated("session-capability");
@@ -1826,16 +1862,31 @@ mod tests {
         let replies = socket_replies(
             &runtime.join(VAULT_AGENT_SOCKET_FILE),
             &[
-                envelope("minted", "hello", serde_json::json!({ "capability": capability })),
-                envelope("forged", "hello", serde_json::json!({ "capability": "forged-capability" })),
+                envelope(
+                    "minted",
+                    "hello",
+                    serde_json::json!({ "capability": capability }),
+                ),
+                envelope(
+                    "forged",
+                    "hello",
+                    serde_json::json!({ "capability": "forged-capability" }),
+                ),
             ],
         )
         .await;
-        assert_eq!(result(&replies[0])["principal"], serde_json::json!(principal));
-        assert_eq!(result(&replies[1])["principal"], serde_json::json!("anonymous"));
+        assert_eq!(
+            result(&replies[0])["principal"],
+            serde_json::json!(principal)
+        );
+        assert_eq!(
+            result(&replies[1])["principal"],
+            serde_json::json!("anonymous")
+        );
         slot.stop().await;
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn session_exit_revokes_the_lease_of_the_minted_principal() {
         allow_file_identity();
@@ -1849,7 +1900,8 @@ mod tests {
         let capability = slot.mint_session_capability(&principal).await.unwrap();
         let lease_id = issue_principal_lease(&principal, &home);
         // The same path the daemon's PTY exit callback takes, with no presence prompt.
-        slot.revoke_session_capability(&principal, &capability).await;
+        slot.revoke_session_capability(&principal, &capability)
+            .await;
         let after_lease = socket_replies(
             &runtime.join(VAULT_AGENT_SOCKET_FILE),
             &[
@@ -1880,6 +1932,7 @@ mod tests {
         slot.stop().await;
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn session_exit_revoke_by_principal_needs_no_capability_token() {
         allow_file_identity();
@@ -1944,6 +1997,8 @@ mod tests {
         );
     }
 
+    // Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_revocation_that_misses_the_drain_window_is_recorded_for_the_successor() {
         allow_file_identity();
@@ -1985,6 +2040,8 @@ mod tests {
         successor.stop().await;
     }
 
+    // Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_revocation_this_generation_could_not_complete_is_retried_when_the_broker_returns() {
         // The pane dies while this generation does not hold the writer lock, which is exactly the
@@ -1995,7 +2052,10 @@ mod tests {
         slot.publish(start(&home, &runtime).await).await;
         assert!(slot.is_ready(), "{:?}", slot.status());
         slot.drain_for_handover().await;
-        assert!(!slot.is_ready(), "the drain must leave this generation unlocked");
+        assert!(
+            !slot.is_ready(),
+            "the drain must leave this generation unlocked"
+        );
 
         let principal = super::super::session_principal(Some("ws-retry"), "session-retry");
         assert!(
@@ -2022,6 +2082,8 @@ mod tests {
         slot.stop().await;
     }
 
+    // Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_degraded_publish_leaves_the_record_for_the_generation_that_owns_the_broker() {
         // The ack boundary: a generation that never got the writer lock cannot revoke anything, so
@@ -2061,6 +2123,8 @@ mod tests {
         holder.stop().await;
     }
 
+    // Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_readiness_hook_runs_on_the_publish_transition_before_readiness_is_visible() {
         // The hook is the keeper queue's replay trigger. It must fire on the same readiness event
@@ -2101,6 +2165,8 @@ mod tests {
         slot.stop().await;
     }
 
+    // Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_enqueue_records_the_principal_before_any_broker_request() {
         // `true` is the only answer a caller may treat as "recorded", because it drops its own
@@ -2126,6 +2192,8 @@ mod tests {
         slot.stop().await;
     }
 
+    // Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_tracked_revocation_leaves_nothing_for_the_successor_once_it_completes() {
         allow_file_identity();
@@ -2156,6 +2224,8 @@ mod tests {
         );
     }
 
+    // Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn slot_publishes_readiness_and_clears_it_on_stop() {
         let slot = VaultBrokerSlot::new();
@@ -2166,10 +2236,8 @@ mod tests {
         );
         allow_file_identity();
         let (home, runtime) = isolated("slot");
-        slot.publish(
-            VaultBrokerHost::start_in(home, runtime, scripted(), Duration::ZERO).await,
-        )
-        .await;
+        slot.publish(VaultBrokerHost::start_in(home, runtime, scripted(), Duration::ZERO).await)
+            .await;
         assert!(slot.is_ready(), "{:?}", slot.status());
         slot.stop().await;
         assert!(!slot.is_ready());
@@ -2185,13 +2253,18 @@ mod tests {
             remote_stop_reason: None,
         };
         let json = serde_json::to_string(&status).unwrap();
-        assert_eq!(json, r#"{"ready":false,"code":"BROKER_BUSY","writerEpoch":3}"#);
+        assert_eq!(
+            json,
+            r#"{"ready":false,"code":"BROKER_BUSY","writerEpoch":3}"#
+        );
         assert_eq!(
             serde_json::from_str::<VaultBrokerStatus>(&json).unwrap(),
             status
         );
     }
 
+    // Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn drain_for_handover_stops_accepting_agent_requests_flushes_and_releases_lock() {
         assert!(
@@ -2221,7 +2294,10 @@ mod tests {
                 .unwrap();
             let parsed: serde_json::Value = serde_json::from_str(reply.trim()).unwrap();
             assert_eq!(parsed["id"], "pre-drain");
-            assert!(parsed["error"].is_null(), "unexpected agent error: {parsed}");
+            assert!(
+                parsed["error"].is_null(),
+                "unexpected agent error: {parsed}"
+            );
             (reader, write_half, socket)
         };
 
@@ -2240,10 +2316,11 @@ mod tests {
             use tokio::io::AsyncBufReadExt;
             let (mut reader, write_half, socket) = agent_reader;
             let mut eof_line = String::new();
-            let bytes = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut eof_line))
-                .await
-                .expect("idle agent connection must close after shutdown")
-                .unwrap();
+            let bytes =
+                tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut eof_line))
+                    .await
+                    .expect("idle agent connection must close after shutdown")
+                    .unwrap();
             assert_eq!(bytes, 0, "drained broker must close idle agent connections");
             drop(reader);
             drop(write_half);
@@ -2274,6 +2351,8 @@ mod tests {
         slot.stop().await;
     }
 
+    // Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn abort_rollback_restarts_broker_clears_degraded_status_and_restores_owner_ops() {
         let (home, runtime) = isolated("abort-rollback");
@@ -2339,6 +2418,9 @@ mod tests {
         degraded.stop().await;
     }
 
+    #[cfg(unix)]
+    // Owner control is admitted only for a connection whose peer the kernel names, which this
+    // test proves through a unix socket pair.
     #[cfg(unix)]
     #[tokio::test]
     async fn daemon_handover_commit_and_abort_paths_manage_vault_broker_and_capability() {
@@ -2427,7 +2509,10 @@ mod tests {
         ));
         match exchange(&abort_server, DaemonRequest::VaultStatusV1).await {
             DaemonResponse::VaultStatusV1Ok { status } => {
-                assert!(status.ready, "AbortHandover must restart the vault broker: {status:?}");
+                assert!(
+                    status.ready,
+                    "AbortHandover must restart the vault broker: {status:?}"
+                );
                 assert_eq!(status.code, None);
                 assert_eq!(status.writer_epoch, epoch + 1);
             }

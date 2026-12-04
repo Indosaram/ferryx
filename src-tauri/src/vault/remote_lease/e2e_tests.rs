@@ -14,7 +14,9 @@ use uuid::Uuid;
 use crate::remote::attach_identity::load_or_generate_attach_identity;
 use crate::vault::broker_host::{VaultBrokerHost, VaultBrokerSlot};
 
-use super::tests::{allow_file_identity, find_printenv, CANARY};
+#[cfg(unix)]
+use super::tests::find_printenv;
+use super::tests::{allow_file_identity, CANARY};
 use super::*;
 
 pub(super) struct TestGrantSpec<'a> {
@@ -53,6 +55,8 @@ purpose = "exec"
     )
 }
 
+// Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_policy_that_only_asks_refuses_the_remote_lease_without_revealing_the_secret() {
     allow_file_identity();
@@ -127,6 +131,8 @@ async fn a_policy_that_only_asks_refuses_the_remote_lease_without_revealing_the_
 
 /// An allow rule the owner applied grants the remote lease: the master decides by the broker's
 /// verified policy, and the grant it returns carries the value only sealed to the remote key.
+// Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_allow_policy_grants_a_sealed_remote_lease() {
     allow_file_identity();
@@ -141,7 +147,13 @@ async fn an_allow_policy_grants_a_sealed_remote_lease() {
         Ok(PresenceMethod::Scripted),
         Ok(PresenceMethod::Scripted),
     ]));
-    let host = VaultBrokerHost::start_in(master_home.clone(), master_runtime, presence, Duration::ZERO).await;
+    let host = VaultBrokerHost::start_in(
+        master_home.clone(),
+        master_runtime,
+        presence,
+        Duration::ZERO,
+    )
+    .await;
     let slot = VaultBrokerSlot::new();
     slot.publish(host).await;
     let broker = slot.broker().await.expect("broker");
@@ -192,9 +204,14 @@ async fn an_allow_policy_grants_a_sealed_remote_lease() {
     .await
     .expect("an allow rule grants the remote lease");
     let wire = serde_json::to_string(&grant).unwrap();
-    assert!(!wire.contains(CANARY), "the grant must carry the value only sealed");
+    assert!(
+        !wire.contains(CANARY),
+        "the grant must carry the value only sealed"
+    );
 }
 
+// Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_pinned_program_that_changed_on_disk_cannot_be_leased() {
     allow_file_identity();

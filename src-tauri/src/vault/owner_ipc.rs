@@ -33,9 +33,9 @@ use super::remote_lease::{
     sha256_hex, RemoteExecPin, RemoteExecPinStore, RemoteLeaseError, RemotePinParam,
 };
 use crate::ipc::error::{IpcError, IpcErrorCode};
+use crate::ipc::vault_mcp::{mcp_error_to_ipc, set_agent_registration, SetMcpRequest};
 use crate::paired_host::client as paired_host_client;
 use crate::paired_host::service::PairedHostService;
-use crate::ipc::vault_mcp::{mcp_error_to_ipc, set_agent_registration, SetMcpRequest};
 use crate::vault::mcp_register::{self, McpAgent};
 
 pub(crate) mod audit_sink;
@@ -245,9 +245,7 @@ pub async fn dispatch_with_presence(
         .map_err(|_| VaultBrokerError::Unavailable)?;
     }
     if method == "status" {
-        let pending_approvals = broker
-            .pending_approvals()
-            .map_err(map_broker_error)?;
+        let pending_approvals = broker.pending_approvals().map_err(map_broker_error)?;
         return Ok(json!({
             "ready": true,
             "device_id": broker.device_id().to_string(),
@@ -255,11 +253,7 @@ pub async fn dispatch_with_presence(
             "pending_approvals": pending_approvals,
         }));
     }
-    let request = Envelope {
-        id,
-        method,
-        params,
-    };
+    let request = Envelope { id, method, params };
     let result = keyferryx_core::service::owner::dispatch_owner(broker, &request).await;
     result.map_err(map_broker_error)
 }
@@ -302,8 +296,13 @@ fn paired_host_id_from_endpoint(endpoint: &str) -> Option<&str> {
 fn paired_host_error_to_join(err: paired_host_client::ClientError) -> OwnerError {
     let code = err.code.trim();
     let mapped = match code {
-        "HOST_UNAVAILABLE" | "REPAIR_REQUIRED" | "PAIRED_HOST_STALE_GENERATION" | "TIMEOUT"
-        | "POLICY_DENIED" | "UNAUTHORIZED" | "UNAVAILABLE" => code,
+        "HOST_UNAVAILABLE"
+        | "REPAIR_REQUIRED"
+        | "PAIRED_HOST_STALE_GENERATION"
+        | "TIMEOUT"
+        | "POLICY_DENIED"
+        | "UNAUTHORIZED"
+        | "UNAVAILABLE" => code,
         _ => "JOIN_TRANSPORT_FAILED",
     };
     // The structured machine error carries the host's own message; a locally raised error has
@@ -360,17 +359,30 @@ impl PairedHostSyncTransport {
 impl SyncTransport for PairedHostSyncTransport {
     fn snapshot<'a>(
         &'a self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<VaultSyncV1>, JoinError>> + Send + 'a>> {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<VaultSyncV1>, JoinError>> + Send + 'a>,
+    > {
         Box::pin(async move {
-            self.request_json("GET", "/api/v1/vault/sync/snapshot", None, super::joiner::SNAPSHOT_REPLY_MAX_BYTES)
-                .await
+            self.request_json(
+                "GET",
+                "/api/v1/vault/sync/snapshot",
+                None,
+                super::joiner::SNAPSHOT_REPLY_MAX_BYTES,
+            )
+            .await
         })
     }
 
     fn apply<'a>(
         &'a self,
         batch: &'a VaultSyncV1,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<super::device_sync::MergeResult, JoinError>> + Send + 'a>> {
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<super::device_sync::MergeResult, JoinError>>
+                + Send
+                + 'a,
+        >,
+    > {
         Box::pin(async move {
             let body = serde_json::to_vec(batch).map_err(|_| JoinError::InvalidRecord)?;
             self.request_json(
@@ -491,8 +503,14 @@ async fn dispatch_join_begin_paired(
     let reply = joiner::parse_host_reply(&response.body).map_err(join_error)?;
     let sas_code = joiner::derive_join_sas(&join, &reply.host_pubkeys)
         .map_err(|error| join_error(JoinError::from(error)))?;
-    joiner_cli::park_join(&home, &paired_join_endpoint(&host_id), &join, &reply.host_pubkeys, &sas_code)
-        .map_err(join_error)?;
+    joiner_cli::park_join(
+        &home,
+        &paired_join_endpoint(&host_id),
+        &join,
+        &reply.host_pubkeys,
+        &sas_code,
+    )
+    .map_err(join_error)?;
     Ok(json!({
         "deviceId": join.device_id,
         "name": join.name,
@@ -576,8 +594,8 @@ async fn dispatch_join_confirm_legacy(broker: &Arc<Broker>, params: &Value) -> O
     } else {
         parked.host_endpoint.trim_end_matches('/').to_owned()
     };
-    let transport = HttpSyncTransport::new(format!("{host_base}/api/v1/vault"), bearer)
-        .map_err(join_error)?;
+    let transport =
+        HttpSyncTransport::new(format!("{host_base}/api/v1/vault"), bearer).map_err(join_error)?;
     let outcome = joiner::complete_join(
         &home,
         &identity,
@@ -590,7 +608,7 @@ async fn dispatch_join_confirm_legacy(broker: &Arc<Broker>, params: &Value) -> O
     .map_err(join_error)?;
     joiner_cli::clear_join(&home).map_err(join_error)?;
     serde_json::to_value(outcome).map_err(|_| join_error(JoinError::InvalidReply))
-}  
+}
 
 fn join_error(error: JoinError) -> OwnerError {
     OwnerError::Ipc(IpcError::new(
@@ -617,7 +635,8 @@ fn is_device_sync_method(method: &str) -> bool {
 }
 
 fn is_local_joiner_method(method: &str) -> bool {
-    matches!(method, "join.status" | "join.cancel")}
+    matches!(method, "join.status" | "join.cancel")
+}
 
 fn is_broker_joiner_method(method: &str) -> bool {
     matches!(
@@ -658,7 +677,9 @@ fn approval_params(params: &Value) -> Result<(&str, &str), VaultBrokerError> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if !confirmed {
-        return Err(VaultBrokerError::DeviceSync(DeviceSyncError::SasNotConfirmed));
+        return Err(VaultBrokerError::DeviceSync(
+            DeviceSyncError::SasNotConfirmed,
+        ));
     }
     let sas_code = params
         .get("sasCode")
@@ -806,7 +827,9 @@ fn settings_approval(
         .map_err(|_| VaultBrokerError::DeviceSync(DeviceSyncError::Store))?
         .into_iter()
         .find(|device| device.device_id.to_string() == join_id)
-        .ok_or(VaultBrokerError::DeviceSync(DeviceSyncError::DeviceNotApproved))?;
+        .ok_or(VaultBrokerError::DeviceSync(
+            DeviceSyncError::DeviceNotApproved,
+        ))?;
     Ok(json!({
         "deviceId": device.device_id.to_string(),
         "name": device.name,
@@ -915,7 +938,9 @@ fn remote_pin_from_params(params: &Value) -> Result<RemoteExecPin, OwnerError> {
         match params.get(key) {
             None | Some(Value::Null) => Ok(&[]),
             Some(Value::Array(entries)) => Ok(entries),
-            Some(_) => Err(invalid(&format!("remote.pins.upsert `{key}` must be an array"))),
+            Some(_) => Err(invalid(&format!(
+                "remote.pins.upsert `{key}` must be an array"
+            ))),
         }
     }
     fn strings(params: &Value, key: &str) -> Result<Vec<String>, OwnerError> {
@@ -923,7 +948,9 @@ fn remote_pin_from_params(params: &Value) -> Result<RemoteExecPin, OwnerError> {
             .iter()
             .map(|entry| {
                 entry.as_str().map(str::to_owned).ok_or_else(|| {
-                    invalid(&format!("remote.pins.upsert `{key}` entries must be strings"))
+                    invalid(&format!(
+                        "remote.pins.upsert `{key}` entries must be strings"
+                    ))
                 })
             })
             .collect()
@@ -937,9 +964,16 @@ fn remote_pin_from_params(params: &Value) -> Result<RemoteExecPin, OwnerError> {
             let pattern = match entry.get("pattern") {
                 None | Some(Value::Null) => "",
                 Some(Value::String(pattern)) => pattern,
-                Some(_) => return Err(invalid("remote.pins.upsert `params` pattern must be a string")),
+                Some(_) => {
+                    return Err(invalid(
+                        "remote.pins.upsert `params` pattern must be a string",
+                    ))
+                }
             };
-            Ok(RemotePinParam { name: name.to_owned(), pattern: pattern.to_owned() })
+            Ok(RemotePinParam {
+                name: name.to_owned(),
+                pattern: pattern.to_owned(),
+            })
         })
         .collect::<Result<Vec<_>, OwnerError>>()?;
     let machine = params
@@ -971,7 +1005,9 @@ fn dispatch_remote_pins(
     match method {
         "remote.pins.list" => {
             let pins = store.list().map_err(map_remote_lease_error)?;
-            serde_json::to_value(pins).map_err(IpcError::internal).map_err(OwnerError::from)
+            serde_json::to_value(pins)
+                .map_err(IpcError::internal)
+                .map_err(OwnerError::from)
         }
         "remote.pins.upsert" => {
             let pin = remote_pin_from_params(params)?;
@@ -981,16 +1017,15 @@ fn dispatch_remote_pins(
             Ok(Value::Null)
         }
         "remote.pins.remove" => {
-            let name = params
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    OwnerError::Ipc(IpcError::new(
-                        IpcErrorCode::InvalidRequest,
-                        "remote.pins.remove requires a string `name` parameter",
-                    ))
-                })?;
-            store.remove(presence, name).map_err(map_remote_lease_error)?;
+            let name = params.get("name").and_then(Value::as_str).ok_or_else(|| {
+                OwnerError::Ipc(IpcError::new(
+                    IpcErrorCode::InvalidRequest,
+                    "remote.pins.remove requires a string `name` parameter",
+                ))
+            })?;
+            store
+                .remove(presence, name)
+                .map_err(map_remote_lease_error)?;
             Ok(Value::Null)
         }
         "remote.pins.digest" => {
@@ -1036,21 +1071,19 @@ fn dispatch_cloud_secrets(
             let requested = params.get("path").and_then(Value::as_str);
             let path = resolve_migration_path(requested)?;
             cloud_secrets::ensure_internal_rule(broker).map_err(cloud_error_to_ipc)?;
-            let report =
-                cloud_secrets::migrate_env_file(broker, &path, cleanup, &legacy_keyring())
-                    .map_err(cloud_error_to_ipc)?;
-            serde_json::to_value(report)
-                .map_err(|_| cloud_error_to_ipc(cloud_secrets::CloudSecretsError::Inspect(
+            let report = cloud_secrets::migrate_env_file(broker, &path, cleanup, &legacy_keyring())
+                .map_err(cloud_error_to_ipc)?;
+            serde_json::to_value(report).map_err(|_| {
+                cloud_error_to_ipc(cloud_secrets::CloudSecretsError::Inspect(
                     "cannot serialize the migration report".to_owned(),
-                )))
+                ))
+            })
         }
         "cloud.provider_status" => {
             let statuses = cloud_secrets::provider_statuses_cached_or_reveal(broker, presence)
                 .map_err(cloud_error_to_ipc)?;
             serde_json::to_value(statuses).map_err(|error| {
-                cloud_error_to_ipc(cloud_secrets::CloudSecretsError::Inspect(
-                    error.to_string(),
-                ))
+                cloud_error_to_ipc(cloud_secrets::CloudSecretsError::Inspect(error.to_string()))
             })
         }
         // One key, for a caller that provisions in its own process and has exactly one value to
@@ -1059,14 +1092,11 @@ fn dispatch_cloud_secrets(
         // this is the same gate `load_var` passes in the daemon, narrowed to a single key rather
         // than the map. Presence is asked for before anything is decrypted.
         "cloud.provider_secret" => {
-            let key = params
-                .get("key")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    cloud_error_to_ipc(cloud_secrets::CloudSecretsError::Add(
-                        "cloud.provider_secret requires a `key`".to_owned(),
-                    ))
-                })?;
+            let key = params.get("key").and_then(Value::as_str).ok_or_else(|| {
+                cloud_error_to_ipc(cloud_secrets::CloudSecretsError::Add(
+                    "cloud.provider_secret requires a `key`".to_owned(),
+                ))
+            })?;
             // One read per process, like `cloud.provider_status`: an earlier read already
             // answered and prompting again for the next key would be a second, pointless gate.
             let value = if cloud_secrets::cache_is_populated() {
@@ -1083,20 +1113,15 @@ fn dispatch_cloud_secrets(
             })
         }
         "cloud.set_secret" => {
-            let key = params
-                .get("key")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    cloud_error_to_ipc(cloud_secrets::CloudSecretsError::Add(
-                        "cloud.set_secret requires a `key`".to_owned(),
-                    ))
-                })?;
+            let key = params.get("key").and_then(Value::as_str).ok_or_else(|| {
+                cloud_error_to_ipc(cloud_secrets::CloudSecretsError::Add(
+                    "cloud.set_secret requires a `key`".to_owned(),
+                ))
+            })?;
             let value = params.get("value").and_then(Value::as_str);
             match cloud_secrets::set_provider_key(broker, key, value).map_err(cloud_error_to_ipc)? {
                 Some(statuses) => serde_json::to_value(statuses).map_err(|error| {
-                    cloud_error_to_ipc(cloud_secrets::CloudSecretsError::Inspect(
-                        error.to_string(),
-                    ))
+                    cloud_error_to_ipc(cloud_secrets::CloudSecretsError::Inspect(error.to_string()))
                 }),
                 // No vault item holds this provider yet, so the file is still its live location.
                 None => Err(OwnerError::Ipc(IpcError::new(
@@ -1121,7 +1146,10 @@ fn cloud_error_to_ipc(error: cloud_secrets::CloudSecretsError) -> OwnerError {
         cloud_secrets::CloudSecretsError::PolicyDamaged => "POLICY_DAMAGED",
         cloud_secrets::CloudSecretsError::PolicyMerge(_) => "POLICY_MERGE_FAILED",
     };
-    OwnerError::Ipc(IpcError::new(IpcErrorCode::Custom(code.to_owned()), error.to_string()))
+    OwnerError::Ipc(IpcError::new(
+        IpcErrorCode::Custom(code.to_owned()),
+        error.to_string(),
+    ))
 }
 
 /// Resolves the env-file path a migration may read.
@@ -1131,6 +1159,10 @@ fn cloud_error_to_ipc(error: cloud_secrets::CloudSecretsError) -> OwnerError {
 /// naming an arbitrary readable path such as `/etc/passwd` or another user's file.
 fn resolve_migration_path(requested: Option<&str>) -> Result<PathBuf, OwnerError> {
     let default = cloud_secrets::secrets_file_path().ok_or(VaultBrokerError::Unavailable)?;
+    // One spelling for the default, whichever branch answers: canonical when the file exists, so
+    // the no-argument answer and an explicit request for the same file compare equal on every OS
+    // (Windows canonical paths carry the \\?\ verbatim prefix).
+    let default = std::fs::canonicalize(&default).unwrap_or(default);
     let Some(requested) = requested else {
         return Ok(default);
     };
@@ -1138,13 +1170,19 @@ fn resolve_migration_path(requested: Option<&str>) -> Result<PathBuf, OwnerError
     let canonical = std::fs::canonicalize(&requested).map_err(|error| {
         OwnerError::Ipc(IpcError::new(
             IpcErrorCode::Custom("CLOUD_ENV_UNREADABLE".to_owned()),
-            format!("cannot read migration path {}: {error}", requested.display()),
+            format!(
+                "cannot read migration path {}: {error}",
+                requested.display()
+            ),
         ))
     })?;
     let meta = std::fs::metadata(&canonical).map_err(|error| {
         OwnerError::Ipc(IpcError::new(
             IpcErrorCode::Custom("CLOUD_ENV_UNREADABLE".to_owned()),
-            format!("cannot read migration path {}: {error}", canonical.display()),
+            format!(
+                "cannot read migration path {}: {error}",
+                canonical.display()
+            ),
         ))
     })?;
     if !meta.is_file() {
@@ -1153,8 +1191,7 @@ fn resolve_migration_path(requested: Option<&str>) -> Result<PathBuf, OwnerError
             "migration path must be a regular file",
         )));
     }
-    let default_canonical = std::fs::canonicalize(&default).unwrap_or(default);
-    if canonical == default_canonical {
+    if canonical == default {
         return Ok(canonical);
     }
     let home = std::env::var_os("HOME")
@@ -1213,8 +1250,8 @@ fn map_broker_error(error: BrokerError) -> OwnerError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use keyferryx_core::presence::{PresenceError, PresenceMethod, ScriptedPresence};
     use crate::vault::remote_lease::{load_pins, resolve_pin};
+    use keyferryx_core::presence::{PresenceError, PresenceMethod, ScriptedPresence};
 
     /// A pin over a real temp program, because `upsert` re-hashes the bytes it approves.
     fn pin_params(root: &Path, name: &str) -> Value {
@@ -1236,7 +1273,10 @@ mod tests {
     }
 
     fn approving() -> ScriptedPresence {
-        ScriptedPresence::new(vec![Ok(PresenceMethod::Scripted), Ok(PresenceMethod::Scripted)])
+        ScriptedPresence::new(vec![
+            Ok(PresenceMethod::Scripted),
+            Ok(PresenceMethod::Scripted),
+        ])
     }
 
     #[test]
@@ -1250,8 +1290,8 @@ mod tests {
             .expect("presence approves the pin");
         assert!(upserted.is_null(), "{upserted:?}");
 
-        let listed = dispatch_remote_pins(&store, &presence, "remote.pins.list", &json!({}))
-            .expect("list");
+        let listed =
+            dispatch_remote_pins(&store, &presence, "remote.pins.list", &json!({})).expect("list");
         let pins = listed.as_array().expect("bare array of pins");
         assert_eq!(pins.len(), 1, "{listed}");
         let pin = &pins[0];
@@ -1280,8 +1320,8 @@ mod tests {
         )
         .expect("presence approves the removal");
         assert!(removed.is_null(), "{removed:?}");
-        let empty = dispatch_remote_pins(&store, &presence, "remote.pins.list", &json!({}))
-            .expect("list");
+        let empty =
+            dispatch_remote_pins(&store, &presence, "remote.pins.list", &json!({})).expect("list");
         assert_eq!(empty, json!([]));
     }
 
@@ -1390,7 +1430,10 @@ mod tests {
         let op = json!({ "method": "audit.verify", "params": { "ignored": true } });
         let method = op.get("method").and_then(Value::as_str).unwrap();
         assert_eq!(method, "audit.verify");
-        assert_eq!(op.get("params").and_then(Value::as_object).unwrap().len(), 1);
+        assert_eq!(
+            op.get("params").and_then(Value::as_object).unwrap().len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -1398,15 +1441,13 @@ mod tests {
         let home = tempfile::TempDir::new().expect("tempdir");
         std::fs::write(home.path().join(".claude.json"), "{}").expect("write config");
 
-        assert!(
-            try_dispatch_mcp_in(
-                &json!({ "method": "audit.verify", "params": {} }),
-                Some(home.path().to_path_buf()),
-                false,
-            )
-            .await
-            .is_none()
-        );
+        assert!(try_dispatch_mcp_in(
+            &json!({ "method": "audit.verify", "params": {} }),
+            Some(home.path().to_path_buf()),
+            false,
+        )
+        .await
+        .is_none());
 
         let list = try_dispatch_mcp_in(
             &json!({ "method": "mcp.list" }),
@@ -1506,11 +1547,17 @@ mod tests {
             "join.pending_hosts",
         ] {
             assert!(is_broker_joiner_method(method), "{method}");
-            assert!(!is_local_joiner_method(method), "{method} must not be local");
+            assert!(
+                !is_local_joiner_method(method),
+                "{method} must not be local"
+            );
         }
         for method in ["join.status", "join.cancel"] {
             assert!(is_local_joiner_method(method), "{method}");
-            assert!(!is_broker_joiner_method(method), "{method} must not be broker-routed");
+            assert!(
+                !is_broker_joiner_method(method),
+                "{method} must not be broker-routed"
+            );
         }
     }
 
@@ -1518,7 +1565,10 @@ mod tests {
     fn paired_join_endpoint_round_trip() {
         let endpoint = paired_join_endpoint("host-123");
         assert_eq!(paired_host_id_from_endpoint(&endpoint), Some("host-123"));
-        assert_eq!(paired_host_id_from_endpoint("https://example/api/v1/vault"), None);
+        assert_eq!(
+            paired_host_id_from_endpoint("https://example/api/v1/vault"),
+            None
+        );
     }
 
     #[tokio::test]

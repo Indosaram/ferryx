@@ -8,9 +8,12 @@ use uuid::Uuid;
 use crate::remote::attach_identity::load_or_generate_attach_identity;
 
 use super::e2e_tests::{exec_invocation, seal_test_grant, TestGrantSpec};
+#[cfg(unix)]
 use super::tests::find_sleep;
 use super::*;
 
+// Needs unix test programs (printenv/sleep).
+#[cfg(unix)]
 #[tokio::test]
 async fn concurrent_execute_pinned_on_single_use_grant_allows_exactly_one() {
     let remote_home = tempfile::tempdir().unwrap();
@@ -55,6 +58,8 @@ async fn concurrent_execute_pinned_on_single_use_grant_allows_exactly_one() {
     );
 }
 
+// Needs unix test programs (printenv/sleep).
+#[cfg(unix)]
 #[tokio::test]
 async fn timed_out_execute_pinned_consumes_use() {
     let remote_home = tempfile::tempdir().unwrap();
@@ -98,6 +103,8 @@ async fn timed_out_execute_pinned_consumes_use() {
     assert_eq!(second, RemoteLeaseError::MaxUsesExceeded);
 }
 
+// Needs unix test programs (printenv/sleep).
+#[cfg(unix)]
 #[tokio::test]
 async fn re_unsealing_the_same_grant_does_not_reset_its_use_budget() {
     let remote_home = tempfile::tempdir().unwrap();
@@ -153,6 +160,8 @@ fn one_live_lease_serves_repeated_requests_for_the_same_pin() {
     assert!(broker.lease_for_pin("other", "item-a").is_none());
 }
 
+// Needs unix test programs (printenv/sleep).
+#[cfg(unix)]
 #[test]
 fn a_pin_cached_for_one_item_never_serves_a_request_for_another() {
     let remote_home = tempfile::tempdir().unwrap();

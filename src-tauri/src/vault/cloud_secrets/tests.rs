@@ -61,11 +61,18 @@ impl KeyringBackend for FakeKeyring {
 }
 
 fn test_home(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("ferryx-cloud-secrets-{name}-{}", std::process::id()))
+    std::env::temp_dir().join(format!(
+        "ferryx-cloud-secrets-{name}-{}",
+        std::process::id()
+    ))
 }
 
 /// Starts a broker whose presence answers come from `outcomes`.
-async fn start_broker(home: &Path, outcomes: Vec<Result<PresenceMethod, PresenceError>>) -> Arc<Broker> {
+#[cfg(target_os = "linux")]
+async fn start_broker(
+    home: &Path,
+    outcomes: Vec<Result<PresenceMethod, PresenceError>>,
+) -> Arc<Broker> {
     let _ = std::fs::remove_dir_all(home);
     std::fs::create_dir_all(home).expect("create home");
     #[cfg(target_os = "linux")]
@@ -75,8 +82,11 @@ async fn start_broker(home: &Path, outcomes: Vec<Result<PresenceMethod, Presence
     let store = identity_store(home).expect("identity store");
     let device = device_id(home).expect("device id");
     let presence = Arc::new(ScriptedPresence::new(outcomes));
-    Broker::start(BrokerConfig::new(home.to_path_buf(), device, store), presence)
-        .expect("broker start")
+    Broker::start(
+        BrokerConfig::new(home.to_path_buf(), device, store),
+        presence,
+    )
+    .expect("broker start")
 }
 
 fn env_fixture(home: &Path, text: &str) -> PathBuf {
@@ -104,6 +114,8 @@ fn payload_round_trips_and_only_carries_the_keys_it_was_given() {
     assert_eq!(parsed.len(), 2);
 }
 
+// Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn migration_writes_one_item_per_provider_and_leaves_the_file_alone() {
     let home = test_home("migrate-basic");
@@ -123,7 +135,11 @@ async fn migration_writes_one_item_per_provider_and_leaves_the_file_alone() {
     assert!(titles.contains(&"ferryx-cloud:daytona"));
     assert!(titles.contains(&"ferryx-cloud:blaxel"));
     for item in &items {
-        assert!(item.tags.iter().any(|tag| tag == CLOUD_PROVIDER_TAG), "{:?}", item.tags);
+        assert!(
+            item.tags.iter().any(|tag| tag == CLOUD_PROVIDER_TAG),
+            "{:?}",
+            item.tags
+        );
         assert_eq!(item.kind, ItemKind::ApiKey);
     }
 
@@ -135,6 +151,8 @@ async fn migration_writes_one_item_per_provider_and_leaves_the_file_alone() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+// Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_second_import_adds_the_key_the_first_one_did_not_have() {
     let home = test_home("migrate-merge");
@@ -147,7 +165,10 @@ async fn a_second_import_adds_the_key_the_first_one_did_not_have() {
     let second = home.join("second.env");
     std::fs::write(&second, "BL_API_KEY=bl_1\nBL_WORKSPACE=ws_1\n").expect("fixture");
     let report = migrate_env_file(&broker, &second, false, &FakeKeyring::empty()).expect("second");
-    assert_eq!(report.migrated, 1, "the missing key is merged into the existing item");
+    assert_eq!(
+        report.migrated, 1,
+        "the missing key is merged into the existing item"
+    );
     assert_eq!(report.skipped, 0);
 
     let items = broker.owner_items_list().expect("list");
@@ -170,6 +191,8 @@ async fn a_second_import_adds_the_key_the_first_one_did_not_have() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+// Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_complete_reimport_is_skipped() {
     let home = test_home("migrate-skip");
@@ -186,6 +209,8 @@ async fn a_complete_reimport_is_skipped() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+// Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cleanup_removes_the_legacy_entry_only_when_asked() {
     let home = test_home("migrate-cleanup");
@@ -209,6 +234,8 @@ async fn cleanup_removes_the_legacy_entry_only_when_asked() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+// Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_missing_env_file_is_an_error_rather_than_an_empty_report() {
     let home = test_home("migrate-missing");
@@ -223,6 +250,8 @@ async fn a_missing_env_file_is_an_error_rather_than_an_empty_report() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+// Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn reveal_prompts_once_before_decrypting_and_returns_every_allowed_key() {
     let home = test_home("reveal");
@@ -235,13 +264,18 @@ async fn reveal_prompts_once_before_decrypting_and_returns_every_allowed_key() {
     let policy = internal_authorized_policy(&broker).expect("policy");
     let values = reveal_with_presence(&home, &identity, &presence, &policy).expect("reveal");
 
-    assert_eq!(values.get("DAYTONA_API_KEY").map(String::as_str), Some("dtn_1"));
+    assert_eq!(
+        values.get("DAYTONA_API_KEY").map(String::as_str),
+        Some("dtn_1")
+    );
     assert_eq!(values.get("E2B_API_KEY").map(String::as_str), Some("e2b_1"));
 
     broker.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&home);
 }
 
+// Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_policy_without_the_internal_rule_decrypts_no_provider_value() {
     // The rule is the gate, not a comment: with only a policy that names some other principal,
@@ -274,6 +308,8 @@ purpose = "*"
     let _ = std::fs::remove_dir_all(&home);
 }
 
+// Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_denied_prompt_returns_no_values_at_all() {
     let home = test_home("reveal-denied");
@@ -286,7 +322,10 @@ async fn a_denied_prompt_returns_no_values_at_all() {
     let policy = internal_authorized_policy(&broker).expect("policy");
     let error = reveal_with_presence(&home, &identity, &presence, &policy)
         .expect_err("denied reveal must not return a map");
-    assert!(matches!(error, CloudSecretsError::PresenceDenied), "{error:?}");
+    assert!(
+        matches!(error, CloudSecretsError::PresenceDenied),
+        "{error:?}"
+    );
 
     broker.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&home);
@@ -324,8 +363,14 @@ purpose = "exec"
     let merged = merge_internal_rule(EXISTING).expect("merge");
     let policy = keyferryx_core::policy::Policy::from_toml(&merged).expect("merged parses");
     assert_eq!(policy.rule_count(), 2, "the existing rule survives");
-    assert!(merged.contains("ferryx:ws1:sess1"), "the agent rule is not replaced");
-    assert!(merged.contains(INTERNAL_CLOUD_PRINCIPAL), "the cloud rule was added");
+    assert!(
+        merged.contains("ferryx:ws1:sess1"),
+        "the agent rule is not replaced"
+    );
+    assert!(
+        merged.contains(INTERNAL_CLOUD_PRINCIPAL),
+        "the cloud rule was added"
+    );
 }
 
 #[test]
@@ -339,7 +384,9 @@ fn merging_twice_does_not_grow_the_policy() {
 
 #[test]
 fn an_agent_principal_never_matches_the_internal_rule() {
-    use keyferryx_core::policy::{Policy, PolicyDecision, PolicyEngine, PolicyPurposeKind, PolicyRequest};
+    use keyferryx_core::policy::{
+        Policy, PolicyDecision, PolicyEngine, PolicyPurposeKind, PolicyRequest,
+    };
     use uuid::Uuid;
 
     let policy = Policy::from_toml(&merge_internal_rule("").expect("merge")).expect("policy");
@@ -363,11 +410,15 @@ fn a_damaged_policy_is_refused_rather_than_overwritten() {
     // Merging into text that does not parse must fail; otherwise the cloud rule would silently
     // replace a working policy with a one-rule document.
     let error = merge_internal_rule("this is not toml").expect_err("invalid input");
-    assert!(matches!(error, CloudSecretsError::PolicyMerge(_)), "{error:?}");
+    assert!(
+        matches!(error, CloudSecretsError::PolicyMerge(_)),
+        "{error:?}"
+    );
 }
 
 #[test]
-fn the_internal_rule_names_the_tag_and_the_internal_principal() {    assert!(INTERNAL_CLOUD_RULE.contains(INTERNAL_CLOUD_PRINCIPAL));
+fn the_internal_rule_names_the_tag_and_the_internal_principal() {
+    assert!(INTERNAL_CLOUD_RULE.contains(INTERNAL_CLOUD_PRINCIPAL));
     assert!(INTERNAL_CLOUD_RULE.contains(&format!("tag:{CLOUD_PROVIDER_TAG}")));
     assert_eq!(CLOUD_PROVIDER_TAG, "cloud-host");
     assert!(item_title("daytona").starts_with(ITEM_TITLE_PREFIX));

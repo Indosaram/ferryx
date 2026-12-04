@@ -50,8 +50,8 @@ impl VaultEndpoints {
             .unwrap_or_else(|| default_agent_socket(&runtime));
         let agent_token = resolve_agent_token(&runtime);
         let daemon_socket = get_socket_path();
-        let capability =
-            non_empty_env("KEYFERRYX_SESSION_TOKEN").or_else(|| non_empty_env("KEYFERRYX_AGENT_CAPABILITY"));
+        let capability = non_empty_env("KEYFERRYX_SESSION_TOKEN")
+            .or_else(|| non_empty_env("KEYFERRYX_AGENT_CAPABILITY"));
         Self {
             agent_socket,
             agent_token,
@@ -174,8 +174,12 @@ impl FerryxVaultTransport {
 
     /// Queries `VaultStatusV1` directly from the running Ferryx daemon without spawning one.
     pub async fn query_daemon_status(&self) -> Result<Value, CliError> {
-        let client = DaemonClient::existing_only_at(self.endpoints.daemon_socket.clone(), Duration::ZERO);
-        match client.send_request_one_shot(DaemonRequest::VaultStatusV1).await {
+        let client =
+            DaemonClient::existing_only_at(self.endpoints.daemon_socket.clone(), Duration::ZERO);
+        match client
+            .send_request_one_shot(DaemonRequest::VaultStatusV1)
+            .await
+        {
             Ok(DaemonResponse::VaultStatusV1Ok { status }) => {
                 serde_json::to_value(status).map_err(CliError::from)
             }
@@ -227,7 +231,11 @@ impl ClientTransport for FerryxVaultTransport {
                     // keyferryx CLI sends owner verb `devices`; Ferryx owner IPC serves it as
                     // `devices.list` (device.list/devices.list). Map before forwarding so
                     // `ferryx-cli vault devices` reaches the device list handler.
-                    let method = if method == "devices" { "devices.list" } else { method };
+                    let method = if method == "devices" {
+                        "devices.list"
+                    } else {
+                        method
+                    };
                     call_owner(&self.endpoints.daemon_socket, method, params)
                         .await
                         .map_err(CliError::from)
@@ -314,17 +322,28 @@ fn validate_agent_socket_path(path: &Path) -> Result<(), String> {
         return Err(format!("agent socket {} is a symlink", path.display()));
     }
     if meta.uid() != unsafe { libc::getuid() } {
-        return Err(format!("agent socket {} is owned by another uid", path.display()));
+        return Err(format!(
+            "agent socket {} is owned by another uid",
+            path.display()
+        ));
     }
     if !meta.file_type().is_socket() {
-        return Err(format!("agent socket {} is not a Unix socket", path.display()));
+        return Err(format!(
+            "agent socket {} is not a Unix socket",
+            path.display()
+        ));
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
 fn validate_agent_socket_path(path: &Path) -> Result<(), String> {
-    if path.exists() && std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+    let symlinked = path.exists()
+        && std::fs::symlink_metadata(path)
+            .map_err(|error| format!("agent port file {}: {error}", path.display()))?
+            .file_type()
+            .is_symlink();
+    if symlinked {
         return Err(format!("agent port file {} is a symlink", path.display()));
     }
     Ok(())
@@ -351,10 +370,9 @@ async fn call_agent_envelope(
         #[cfg(not(unix))]
         let stream = {
             let port_text = tokio::fs::read_to_string(&endpoints.agent_socket).await?;
-            let port: u16 = port_text
-                .trim()
-                .parse()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid agent port file"))?;
+            let port: u16 = port_text.trim().parse().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid agent port file")
+            })?;
             tokio::net::TcpStream::connect(("127.0.0.1", port)).await?
         };
         tokio::io::split(stream)
@@ -429,7 +447,8 @@ where
     serde_json::from_str(&response).map_err(io::Error::other)
 }
 
-#[cfg(test)]
+// The peers below are unix sockets; the loopback agent path is covered by broker_host's tests.
+#[cfg(all(test, unix))]
 mod agent_call_tests {
     use super::*;
 
@@ -465,17 +484,21 @@ mod agent_call_tests {
                 .expect("write denial");
         };
         let eps = endpoints(&socket, Some("bad-capability"));
-        let call = call_agent_envelope(&eps, Envelope {
-            id: "x".to_owned(),
-            method: "hello".to_owned(),
-            params: json!({}),
-        });
-        let (_, result) = tokio::time::timeout(
-            Duration::from_secs(5),
-            async move { tokio::join!(peer, call) },
-        )
-        .await
-        .expect("bounded hello exchange");
+        let call = call_agent_envelope(
+            &eps,
+            Envelope {
+                id: "x".to_owned(),
+                method: "hello".to_owned(),
+                params: json!({}),
+            },
+        );
+        let (_, result) =
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                async move { tokio::join!(peer, call) },
+            )
+            .await
+            .expect("bounded hello exchange");
         let error = result.expect_err("hello denial");
         let error_text = error.to_string();
         let cli_error = CliError::from(error);
@@ -510,22 +533,29 @@ mod agent_call_tests {
                 .expect("write denial");
         };
         let eps = endpoints(&socket, Some("bad-capability"));
-        let call = call_agent_envelope(&eps, Envelope {
-            id: "x".to_owned(),
-            method: "hello".to_owned(),
-            params: json!({}),
-        });
-        let (_, result) = tokio::time::timeout(
-            Duration::from_secs(5),
-            async move { tokio::join!(peer, call) },
-        )
-        .await
-        .expect("bounded hello exchange");
+        let call = call_agent_envelope(
+            &eps,
+            Envelope {
+                id: "x".to_owned(),
+                method: "hello".to_owned(),
+                params: json!({}),
+            },
+        );
+        let (_, result) =
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                async move { tokio::join!(peer, call) },
+            )
+            .await
+            .expect("bounded hello exchange");
         let error = result.expect_err("hello denial");
         let error_text = error.to_string();
         assert_eq!(error_text, "DENIED: broker refused this principal");
         let cli_error = CliError::from(error);
-        assert!(matches!(cli_error, CliError::Denied(_)), "got {cli_error:?}");
+        assert!(
+            matches!(cli_error, CliError::Denied(_)),
+            "got {cli_error:?}"
+        );
         assert_eq!(
             format!("{:?}", cli_error.exit_code()),
             format!("{:?}", std::process::ExitCode::from(3))
@@ -541,24 +571,38 @@ mod agent_call_tests {
         std::os::unix::fs::symlink(&real_socket, &symlink).expect("symlink socket");
         let mut error = call_agent_envelope(
             &endpoints(&symlink, Some("cap")),
-            Envelope { id: "x".into(), method: "whoami".into(), params: json!({}) },
+            Envelope {
+                id: "x".into(),
+                method: "whoami".into(),
+                params: json!({}),
+            },
         )
         .await
         .expect_err("symlink must be refused");
         let error_text = error.to_string();
         assert!(error_text.contains("symlink"), "{error_text}");
-        assert!(matches!(CliError::from(error), CliError::BrokerUnavailable(_)));
+        assert!(matches!(
+            CliError::from(error),
+            CliError::BrokerUnavailable(_)
+        ));
 
         let regular = root.path().join("regular.sock");
         std::fs::write(&regular, b"not a socket").expect("seed regular file");
         error = call_agent_envelope(
             &endpoints(&regular, Some("cap")),
-            Envelope { id: "x".into(), method: "whoami".into(), params: json!({}) },
+            Envelope {
+                id: "x".into(),
+                method: "whoami".into(),
+                params: json!({}),
+            },
         )
         .await
         .expect_err("non-socket must be refused");
         let error_text = error.to_string();
         assert!(error_text.contains("not a Unix socket"), "{error_text}");
-        assert!(matches!(CliError::from(error), CliError::BrokerUnavailable(_)));
+        assert!(matches!(
+            CliError::from(error),
+            CliError::BrokerUnavailable(_)
+        ));
     }
 }

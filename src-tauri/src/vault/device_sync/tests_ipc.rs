@@ -11,6 +11,7 @@ use super::{joiner_sas_code, DevicePubkeys, DeviceSyncError};
 use crate::vault::broker_host::{VaultBrokerError, VaultBrokerHost, VaultBrokerSlot};
 use crate::vault::owner_ipc::OwnerError;
 
+#[cfg(target_os = "linux")]
 async fn harness(
     prefix: &str,
     presence: Vec<Result<PresenceMethod, PresenceError>>,
@@ -36,6 +37,8 @@ fn wrong_code(code: &str) -> String {
     }
 }
 
+// Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn owner_ipc_relay_approve_requires_the_code_and_then_enrolls() {
     let (slot, _root) = harness(
@@ -81,12 +84,15 @@ async fn owner_ipc_relay_approve_requires_the_code_and_then_enrolls() {
         OwnerError::Broker(VaultBrokerError::DeviceSync(DeviceSyncError::SasMismatch))
     );
     assert_eq!(
-        slot.owner("pending".to_owned(), json!({ "method": "devices.pending_joins", "params": {} }))
-            .await
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .len(),
+        slot.owner(
+            "pending".to_owned(),
+            json!({ "method": "devices.pending_joins", "params": {} })
+        )
+        .await
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .len(),
         1,
         "a wrong code must leave the join pending for the user to retry"
     );
@@ -106,10 +112,16 @@ async fn owner_ipc_relay_approve_requires_the_code_and_then_enrolls() {
         .await
         .unwrap();
     assert!(approved["batches"].is_array());
-    assert_eq!(approved["sasCode"], sas_code, "the relay echo is the host's own derivation");
+    assert_eq!(
+        approved["sasCode"], sas_code,
+        "the relay echo is the host's own derivation"
+    );
 
     let listed = slot
-        .owner("list".to_owned(), json!({ "method": "device.list", "params": {} }))
+        .owner(
+            "list".to_owned(),
+            json!({ "method": "device.list", "params": {} }),
+        )
         .await
         .unwrap();
     assert_eq!(listed.as_array().unwrap().len(), 1);
@@ -117,6 +129,8 @@ async fn owner_ipc_relay_approve_requires_the_code_and_then_enrolls() {
     slot.stop().await;
 }
 
+// Needs the Linux file identity the broker opts into for tests (other OSes require the real keystore).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn owner_ipc_settings_approve_requires_the_code_remove_and_audit_work() {
     let (slot, _root) = harness(
@@ -130,7 +144,10 @@ async fn owner_ipc_settings_approve_requires_the_code_remove_and_audit_work() {
     .await;
     let slot = &slot;
     let initial = slot
-        .owner("list-0".to_owned(), json!({ "method": "device.list", "params": {} }))
+        .owner(
+            "list-0".to_owned(),
+            json!({ "method": "device.list", "params": {} }),
+        )
         .await
         .unwrap();
     assert_eq!(initial.as_array().unwrap().len(), 0);
@@ -150,12 +167,15 @@ async fn owner_ipc_settings_approve_requires_the_code_remove_and_audit_work() {
     .await
     .unwrap();
     assert_eq!(
-        slot.owner("list-1".to_owned(), json!({ "method": "device.list", "params": {} }))
-            .await
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .len(),
+        slot.owner(
+            "list-1".to_owned(),
+            json!({ "method": "device.list", "params": {} })
+        )
+        .await
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .len(),
         0
     );
 
@@ -206,12 +226,15 @@ async fn owner_ipc_settings_approve_requires_the_code_remove_and_audit_work() {
         OwnerError::Broker(VaultBrokerError::DeviceSync(DeviceSyncError::SasMismatch))
     );
     assert_eq!(
-        slot.owner("pending".to_owned(), json!({ "method": "devices.pending_joins", "params": {} }))
-            .await
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .len(),
+        slot.owner(
+            "pending".to_owned(),
+            json!({ "method": "devices.pending_joins", "params": {} })
+        )
+        .await
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .len(),
         1
     );
 
@@ -233,7 +256,10 @@ async fn owner_ipc_settings_approve_requires_the_code_remove_and_audit_work() {
     assert_eq!(approved["name"], join.name);
 
     let listed = slot
-        .owner("list-2".to_owned(), json!({ "method": "device.list", "params": {} }))
+        .owner(
+            "list-2".to_owned(),
+            json!({ "method": "device.list", "params": {} }),
+        )
         .await
         .unwrap();
     assert_eq!(listed.as_array().unwrap().len(), 1);
@@ -252,7 +278,10 @@ async fn owner_ipc_settings_approve_requires_the_code_remove_and_audit_work() {
             DeviceSyncError::PresenceDenied
         ))
     );
-    assert_eq!(denied.to_daemon_error().1.as_deref(), Some("PRESENCE_DENIED"));
+    assert_eq!(
+        denied.to_daemon_error().1.as_deref(),
+        Some("PRESENCE_DENIED")
+    );
 
     slot.owner(
         "remove-ok".to_owned(),
@@ -261,7 +290,10 @@ async fn owner_ipc_settings_approve_requires_the_code_remove_and_audit_work() {
     .await
     .unwrap();
     let listed_after = slot
-        .owner("list-3".to_owned(), json!({ "method": "device.list", "params": {} }))
+        .owner(
+            "list-3".to_owned(),
+            json!({ "method": "device.list", "params": {} }),
+        )
         .await
         .unwrap();
     assert!(listed_after[0]["revokedAt"].is_number());

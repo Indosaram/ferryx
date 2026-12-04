@@ -12,9 +12,9 @@ use std::sync::Arc;
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 
 use keyferryx_core::service::protocol::{Envelope, ErrorBody, Reply};
-use keyferryx_core::service::transport::{read_frame, MAX_FRAME_BYTES};
 #[cfg(unix)]
 use keyferryx_core::service::transport::verify_unix_peer;
+use keyferryx_core::service::transport::{read_frame, MAX_FRAME_BYTES};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use uuid::Uuid;
@@ -276,8 +276,8 @@ fn bind_loopback(runtime: &Path) -> Result<LoopbackBridge, RemoteLeaseError> {
     listener
         .set_nonblocking(true)
         .map_err(|_| RemoteLeaseError::BrokerUnavailable)?;
-    let listener =
-        tokio::net::TcpListener::from_std(listener).map_err(|_| RemoteLeaseError::BrokerUnavailable)?;
+    let listener = tokio::net::TcpListener::from_std(listener)
+        .map_err(|_| RemoteLeaseError::BrokerUnavailable)?;
     write_private(&runtime.join(VAULT_AGENT_TOKEN_FILE), token.as_bytes())?;
     write_private(
         &runtime.join(VAULT_AGENT_PORT_FILE),
@@ -311,8 +311,7 @@ fn restrict_windows_owner_only(path: &Path) -> Result<(), RemoteLeaseError> {
 #[cfg(not(unix))]
 fn write_private(path: &Path, contents: &[u8]) -> Result<(), RemoteLeaseError> {
     use std::io::Write as _;
-    let mut file =
-        std::fs::File::create(path).map_err(|_| RemoteLeaseError::BrokerUnavailable)?;
+    let mut file = std::fs::File::create(path).map_err(|_| RemoteLeaseError::BrokerUnavailable)?;
     file.write_all(contents)
         .and_then(|()| file.sync_all())
         .map_err(|_| RemoteLeaseError::BrokerUnavailable)?;
@@ -440,7 +439,11 @@ where
             if presents_token(&line, expected) {
                 authorized = true;
             } else {
-                let refusal = reply_error(String::new(), "UNAUTHORIZED", "transport token required".to_owned());
+                let refusal = reply_error(
+                    String::new(),
+                    "UNAUTHORIZED",
+                    "transport token required".to_owned(),
+                );
                 write_reply(&mut writer, &refusal).await?;
                 return Ok(());
             }
@@ -655,7 +658,10 @@ mod tests {
         let identity =
             crate::remote::attach_identity::load_or_generate_attach_identity(dir.path()).unwrap();
         let own_key = identity.public_key.clone();
-        let broker = Arc::new(RemoteVaultBroker::new(identity, "remote-box-own".to_owned()));
+        let broker = Arc::new(RemoteVaultBroker::new(
+            identity,
+            "remote-box-own".to_owned(),
+        ));
         let master = RecordingMaster(std::sync::Mutex::new(None));
         let params = json!({
             "item": "00000000-0000-4000-8000-000000000001",
@@ -750,7 +756,10 @@ mod tests {
             .unwrap();
         let reply: Reply = serde_json::from_str(reply.trim()).unwrap();
         assert_eq!(
-            reply.error.expect("an unauthenticated frame must be refused").code,
+            reply
+                .error
+                .expect("an unauthenticated frame must be refused")
+                .code,
             "UNAUTHORIZED"
         );
         served.await.unwrap().unwrap();
@@ -818,8 +827,8 @@ mod tests {
     }
 
     #[cfg(not(unix))]
-    #[test]
-    fn the_loopback_bridge_publishes_the_token_before_the_port() {
+    #[tokio::test]
+    async fn the_loopback_bridge_publishes_the_token_before_the_port() {
         let dir = tempfile::tempdir().unwrap();
         let bridge = bind_loopback(dir.path()).unwrap();
         let token_path = dir.path().join(VAULT_AGENT_TOKEN_FILE);
@@ -875,10 +884,11 @@ mod tests {
             .await
             .unwrap();
         let reply: Reply = serde_json::from_str(reply.trim()).unwrap();
-        let error = reply.error.expect("an unauthenticated peer must get an error");
+        let error = reply
+            .error
+            .expect("an unauthenticated peer must get an error");
         assert_eq!(error.code, "UNAUTHORIZED");
         assert_eq!(broker.active_grant_count(), 0);
         serving.await.unwrap();
     }
-
 }
