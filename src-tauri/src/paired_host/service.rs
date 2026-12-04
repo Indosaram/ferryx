@@ -936,6 +936,12 @@ impl PairedHostService {
             return Err(ServiceError::invalid());
         }
         let snapshot = self.run(|store| store.generation_snapshot()).await?;
+        // This client's attach key goes with the PIN so a machine-scope grant can address sealed
+        // vault leases to it. A key that cannot be loaded only means no key is offered.
+        let attach_public_key = tokio::task::spawn_blocking(super::secure_http::client_attach_public_key)
+            .await
+            .ok()
+            .and_then(|loaded| loaded.ok());
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Exchange {
@@ -949,7 +955,7 @@ impl PairedHostService {
             // The relay reads `pin`; the direct gateway's `PairExchangeRequest` requires
             // `code`, so send both. `normalize_origin` admits a loopback http origin only
             // under the insecure opt-in, which is exactly the direct-pairing path.
-            .body(serde_json::to_vec(&serde_json::json!({"pin": request.pin.0, "code": request.pin.0, "deviceName": "Ferryx Desktop"})).map_err(|_| ServiceError::invalid())?)).await?;
+            .body(serde_json::to_vec(&serde_json::json!({"pin": request.pin.0, "code": request.pin.0, "deviceName": "Ferryx Desktop", "attachPublicKey": attach_public_key})).map_err(|_| ServiceError::invalid())?)).await?;
         let (grant_scope, advertised_origins) = self
             .authenticate(&origin, &exchanged.machine_id, &exchanged.token.0)
             .await?;

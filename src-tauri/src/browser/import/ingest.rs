@@ -21,7 +21,7 @@ use crate::browser::library::bookmarks::{ImportedBookmark as LibraryBookmark, BA
 use crate::browser::library::history::{is_recordable_url, ImportedVisit};
 use crate::browser::library::BrowserLibrary;
 use crate::browser::vault::store::SaveKind;
-use crate::browser::vault::{origin_of_page, CredentialOrigin, VaultError, VaultStore};
+use crate::browser::vault::{origin_of_page, CredentialOrigin, NewLogin, VaultError, VaultStore};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::{Zeroize, Zeroizing};
@@ -218,6 +218,7 @@ fn ingest_passwords(text: &str, vault: &dyn PasswordVault) -> TypeIngest {
     }
     let (mut stored, mut duplicates, mut conflicts, mut skipped) = (0, 0, 0, 0);
     let saved = vault.with_vault(&mut |store: &mut VaultStore| {
+        let mut new_logins = Vec::new();
         for login in &logins {
             match store.classify(&login.origin, &login.username, &login.password)? {
                 SaveKind::New => {}
@@ -231,12 +232,20 @@ fn ingest_passwords(text: &str, vault: &dyn PasswordVault) -> TypeIngest {
                     continue;
                 }
             }
-            match store.save(login.origin.as_str(), &login.username, &login.password) {
-                Ok(_) => stored += 1,
-                Err(VaultError::InvalidArgument(_)) => skipped += 1,
-                Err(error) => return Err(error),
+            if crate::browser::vault::store::validate(&login.username, &login.password).is_err() {
+                skipped += 1;
+                continue;
             }
+            new_logins.push(NewLogin {
+                origin: &login.origin,
+                username: &login.username,
+                password: &login.password,
+            });
         }
+        // One write for the whole batch: the broker asks for presence once, not per login.
+        let counts = store.save_new_logins(&new_logins)?;
+        stored += counts.imported;
+        duplicates += counts.skipped_duplicates;
         Ok(())
     });
     ingest.stored = stored;

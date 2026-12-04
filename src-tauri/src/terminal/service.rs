@@ -410,6 +410,7 @@ impl TerminalService {
                     }
                 }
             }
+            reply_service.revoke_keeper_vault_capability(&session_id);
             end_output(&output_hub, &session_id);
             let mut registry = lifecycle.lock();
             if registry.state(&session_id) != Some(SessionProcessState::Hibernated) {
@@ -444,6 +445,45 @@ impl TerminalService {
             let _ = session_id;
             false
         }
+    }
+
+    /// Whether the durable table records `session_id` as a keeper pane, pump or no pump.
+    ///
+    /// Kept apart from [`Self::keeper_serves`], which answers the I/O routing question and is false
+    /// until this generation has attached a pump. An id must not be reissued while a pane still
+    /// holds it, and a pane recovered from the durable table on this boot holds its id before any
+    /// pump exists -- so the ownership test needs this, not the routing test.
+    pub(crate) fn keeper_holds(&self, session_id: &str) -> bool {
+        #[cfg(unix)]
+        {
+            self.keeper()
+                .is_some_and(|keeper| keeper.holds_ownership_of(session_id))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = session_id;
+            false
+        }
+    }
+
+    /// Retires a keeper pane's vault capability when the pane ends.
+    ///
+    /// The durable ownership record is the primary source, because a keeper pane outlives the
+    /// daemon generation that spawned it and the in-memory map does not: without this, a successor
+    /// could never revoke a capability a predecessor minted. The map stays as a fallback for a
+    /// principal whose durable write never landed.
+    fn revoke_keeper_vault_capability(&self, session_id: &str) {
+        #[cfg(unix)]
+        if let Some(keeper) = self.keeper() {
+            if keeper.revoke_vault_capability(session_id) {
+                return;
+            }
+        }
+        #[cfg(unix)]
+        self.pty_manager()
+            .revoke_keeper_vault_capability(session_id);
+        #[cfg(not(unix))]
+        let _ = session_id;
     }
 
     /// The geometry the keeper recorded for a session when it spawned the child.
@@ -766,6 +806,7 @@ impl TerminalService {
 
     /// Spawn into a worktree already resolved by the caller, so the managed workspace id and
     /// canonical path are not looked up a second time through git.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_in_worktree_resolved(
         &self,
         session_id: String,
@@ -774,6 +815,7 @@ impl TerminalService {
         rows: u16,
         canonical_worktree: PathBuf,
         workspace_id: Option<String>,
+        vault_env: Option<crate::terminal::pty::VaultSessionEnv>,
     ) -> Result<(String, watch::Receiver<()>), PtyError> {
         let (session_id, pty_rx) = self.pty_manager.spawn_in_worktree_resolved(
             session_id,
@@ -782,6 +824,7 @@ impl TerminalService {
             rows,
             canonical_worktree,
             workspace_id,
+            vault_env,
         )?;
         Ok(self.register_output(session_id, pty_rx, cols, rows))
     }
@@ -1156,6 +1199,7 @@ impl TerminalService {
             })
             .await
             .map_err(|error| PtyError::Other(error.to_string()))?;
+            self.revoke_keeper_vault_capability(session_id);
             self.output_hub.remove_session(session_id);
             self.lifecycle.lock().remove(session_id);
             return Ok(());

@@ -494,6 +494,18 @@ impl AuthorityState {
         self.has_grant(controller, url, GrantScope::Eval)
     }
 
+    /// Terminal-agent broker fills have no browser-agent controller identity, so they cannot
+    /// prove which controller they act for. Fail closed: any eval grant on the origin blocks
+    /// vault fills, because eval can read back page-world values after a fill.
+    pub fn any_eval_grant_on_origin(&self, origin: &str) -> bool {
+        let Ok(origin) = Origin::parse(origin) else { return true };
+        self.grants.values().any(|origins| {
+            origins
+                .get(&origin)
+                .is_some_and(|scopes| scopes.session.contains(&GrantScope::Eval) || scopes.persistent.contains(&GrantScope::Eval))
+        })
+    }
+
     pub fn controllers(&self) -> Vec<ControllerSummary> {
         let mut list: Vec<_> = self
             .controllers

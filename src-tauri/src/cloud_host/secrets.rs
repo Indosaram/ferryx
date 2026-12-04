@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub const SECRETS_REL_PATH: &str = ".config/compute-secrets.env";
 pub const SECRETS_FILE_ENV: &str = "FERRYX_CLOUD_SECRETS_FILE";
@@ -25,17 +25,17 @@ pub const AUTO_PROVIDER_ORDER: &[&str] = &[
     "instabox",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderStatus {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub transport: &'static str,
-    pub free_quota: &'static str,
+    pub id: String,
+    pub label: String,
+    pub transport: String,
+    pub free_quota: String,
     pub configured: bool,
-    pub secret_keys: Vec<&'static str>,
-    pub missing_keys: Vec<&'static str>,
-    pub note: &'static str,
+    pub secret_keys: Vec<String>,
+    pub missing_keys: Vec<String>,
+    pub note: String,
 }
 
 pub fn secrets_file_path() -> Option<PathBuf> {
@@ -57,8 +57,47 @@ pub fn load_var(key: &str) -> Option<String> {
             return Some(trimmed.to_string());
         }
     }
-    let path = secrets_file_path()?;
-    load_var_from(&path, key)
+    load_var_from_sources(
+        key,
+        crate::vault::cloud_secrets::cached,
+        secrets_file_path().as_deref(),
+    )
+}
+
+/// Resolves one key from the vault, then the legacy file.
+///
+/// The vault half is a cache lookup, not a store read: the daemon decrypts values after OS
+/// presence and publishes them through [`crate::vault::cloud_secrets::cache_install`]. A fresh
+/// `ferryx-cli cloud` call with a vault home first fills its cache through the daemon owner op,
+/// starting the headless daemon if absent. Broker failures stop the call before this resolver
+/// can consult the legacy file. Environment overrides remain first in [`load_var`].
+pub fn load_var_from_sources(
+    key: &str,
+    vault_cached: impl Fn(&str) -> Option<String>,
+    legacy_path: Option<&Path>,
+) -> Option<String> {
+    if let Some(value) = vault_cached(key) {
+        return Some(value);
+    }
+    let path = legacy_path?;
+    let value = load_var_from(path, key)?;
+    warn_legacy_plaintext_once();
+    Some(value)
+}
+
+/// Warns once per process that a key came from the plaintext file.
+///
+/// This goes to stderr rather than through `tracing`: `ferryx-cli` installs no subscriber, so a
+/// `tracing::warn!` here would be dropped in exactly the process a user would read it in.
+fn warn_legacy_plaintext_once() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "ferryx: cloud provider keys were read from a plaintext file; \
+             move them into the vault (Settings -> Remote -> Move cloud keys into the vault); \
+             migration leaves the file unchanged"
+        );
+    });
 }
 
 pub fn load_var_from(path: &Path, key: &str) -> Option<String> {
@@ -73,7 +112,10 @@ pub fn parse_env_map(contents: &str) -> BTreeMap<String, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let stripped = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
+        let stripped = line
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(line);
         let Some((k, v)) = stripped.split_once('=') else {
             continue;
         };
@@ -114,7 +156,9 @@ pub fn save_var_in(path: &Path, key: &str, value: Option<&str>) -> Result<(), St
         Some("") | None => None,
         Some(v) => {
             if v.chars().any(|c| c == '\n' || c == '\r' || c == '\0') {
-                return Err(format!("value for `{key}` must be a single line without control characters"));
+                return Err(format!(
+                    "value for `{key}` must be a single line without control characters"
+                ));
             }
             Some(v)
         }
@@ -130,10 +174,11 @@ pub fn save_var_in(path: &Path, key: &str, value: Option<&str>) -> Result<(), St
     let mut replaced = false;
     for raw in existing.lines() {
         let trimmed = raw.trim();
-        let entry = trimmed.strip_prefix("export ").map(str::trim_start).unwrap_or(trimmed);
-        let matches_key = entry
-            .split_once('=')
-            .is_some_and(|(k, _)| k.trim() == key);
+        let entry = trimmed
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        let matches_key = entry.split_once('=').is_some_and(|(k, _)| k.trim() == key);
         if matches_key {
             if let Some(val) = clean_value {
                 if !replaced {
@@ -203,10 +248,21 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub fn provider_statuses() -> Vec<ProviderStatus> {
-    let check_keys = |keys: &[&'static str]| -> Vec<&'static str> {
+    provider_statuses_with(load_var)
+}
+
+/// Provider statuses against an explicit resolver.
+///
+/// The daemon-owned caller passes a resolver that reads a revealed vault map, so status reflects
+/// a key that lives only in the vault. A caller with no vault resolver passes [`load_var`].
+pub fn provider_statuses_with(
+    mut resolve: impl FnMut(&str) -> Option<String>,
+) -> Vec<ProviderStatus> {
+    let mut check_keys = |keys: &[&str]| -> Vec<String> {
         keys.iter()
             .copied()
-            .filter(|k| load_var(k).is_none())
+            .filter(|k| resolve(k).is_none())
+            .map(str::to_owned)
             .collect()
     };
 
@@ -220,64 +276,65 @@ pub fn provider_statuses() -> Vec<ProviderStatus> {
 
     vec![
         ProviderStatus {
-            id: "daytona",
-            label: "Daytona",
-            transport: "ssh",
-            free_quota: "$200 credit (no card)",
+            id: "daytona".to_owned(),
+            label: "Daytona".to_owned(),
+            transport: "ssh".to_owned(),
+            free_quota: "$200 credit (no card)".to_owned(),
             configured: daytona_missing.is_empty(),
-            secret_keys: vec!["DAYTONA_API_KEY"],
+            secret_keys: vec!["DAYTONA_API_KEY".to_owned()],
             missing_keys: daytona_missing,
-            note: "Default auto provider · SSH + model bridge",
+            note: "Default auto provider · SSH + model bridge".to_owned(),
         },
         ProviderStatus {
-            id: "e2b",
-            label: "E2B",
-            transport: "relay",
-            free_quota: "$100 credit · 1h max/box",
+            id: "e2b".to_owned(),
+            label: "E2B".to_owned(),
+            transport: "relay".to_owned(),
+            free_quota: "$100 credit · 1h max/box".to_owned(),
             configured: e2b_missing.is_empty(),
-            secret_keys: vec!["E2B_API_KEY"],
+            secret_keys: vec!["E2B_API_KEY".to_owned()],
             missing_keys: e2b_missing,
-            note: "Fallback auto provider · automatic relay enrollment",
+            note: "Fallback auto provider · automatic relay enrollment".to_owned(),
         },
         ProviderStatus {
-            id: "freestyle",
-            label: "Freestyle",
-            transport: "ssh",
-            free_quota: "200 vCPU-h / mo",
+            id: "freestyle".to_owned(),
+            label: "Freestyle".to_owned(),
+            transport: "ssh".to_owned(),
+            free_quota: "200 vCPU-h / mo".to_owned(),
             configured: freestyle_missing.is_empty(),
-            secret_keys: vec!["FREESTYLE_API_KEY"],
+            secret_keys: vec!["FREESTYLE_API_KEY".to_owned()],
             missing_keys: freestyle_missing,
-            note: "Monthly recurring free tier · SSH",
+            note: "Monthly recurring free tier · SSH".to_owned(),
         },
         ProviderStatus {
-            id: "blaxel",
-            label: "Blaxel",
-            transport: "relay",
-            free_quota: "Up to $200 credit",
+            id: "blaxel".to_owned(),
+            label: "Blaxel".to_owned(),
+            transport: "relay".to_owned(),
+            free_quota: "Up to $200 credit".to_owned(),
             configured: blaxel_missing.is_empty(),
-            secret_keys: vec!["BL_API_KEY", "BL_WORKSPACE"],
+            secret_keys: vec!["BL_API_KEY".to_owned(), "BL_WORKSPACE".to_owned()],
             missing_keys: blaxel_missing,
-            note: "Requires BL_API_KEY and BL_WORKSPACE",
+            note: "Requires BL_API_KEY and BL_WORKSPACE".to_owned(),
         },
         ProviderStatus {
-            id: "codespaces",
-            label: "GitHub Codespaces",
-            transport: "ssh",
-            free_quota: "120 core-h / mo",
+            id: "codespaces".to_owned(),
+            label: "GitHub Codespaces".to_owned(),
+            transport: "ssh".to_owned(),
+            free_quota: "120 core-h / mo".to_owned(),
             configured: gh_present && codespaces_missing.is_empty(),
-            secret_keys: vec!["FERRYX_CODESPACE_REPO"],
+            secret_keys: vec!["FERRYX_CODESPACE_REPO".to_owned()],
             missing_keys: codespaces_missing,
             note: if gh_present {
                 "Uses signed-in `gh` CLI + target repository (owner/repo)"
             } else {
                 "Install & sign in with `gh` CLI first"
-            },
+            }
+            .to_owned(),
         },
         ProviderStatus {
-            id: "instabox",
-            label: "InstaBox",
-            transport: "ssh",
-            free_quota: "1 always-on slot (4 vCPU / 8 GB)",
+            id: "instabox".to_owned(),
+            label: "InstaBox".to_owned(),
+            transport: "ssh".to_owned(),
+            free_quota: "1 always-on slot (4 vCPU / 8 GB)".to_owned(),
             configured: instabox_present,
             secret_keys: vec![],
             missing_keys: vec![],
@@ -285,7 +342,8 @@ pub fn provider_statuses() -> Vec<ProviderStatus> {
                 "Uses `instabox` CLI session (1-slot limit)"
             } else {
                 "Install & sign in with `instabox` CLI"
-            },
+            }
+            .to_owned(),
         },
     ]
 }
@@ -334,9 +392,18 @@ EMPTY_KEY=
 not a valid line
 ";
         let map = parse_env_map(text);
-        assert_eq!(map.get("DAYTONA_API_KEY").map(String::as_str), Some("dtn_test_123"));
-        assert_eq!(map.get("E2B_API_KEY").map(String::as_str), Some("e2b_test_456"));
-        assert_eq!(map.get("FREESTYLE_API_KEY").map(String::as_str), Some("fs_plain"));
+        assert_eq!(
+            map.get("DAYTONA_API_KEY").map(String::as_str),
+            Some("dtn_test_123")
+        );
+        assert_eq!(
+            map.get("E2B_API_KEY").map(String::as_str),
+            Some("e2b_test_456")
+        );
+        assert_eq!(
+            map.get("FREESTYLE_API_KEY").map(String::as_str),
+            Some("fs_plain")
+        );
         assert!(!map.contains_key("EMPTY_KEY"));
     }
 
@@ -347,16 +414,31 @@ not a valid line
 
         save_var_in(&path, "DAYTONA_API_KEY", Some("val-1")).unwrap();
         save_var_in(&path, "E2B_API_KEY", Some("val-2")).unwrap();
-        assert_eq!(load_var_from(&path, "DAYTONA_API_KEY").as_deref(), Some("val-1"));
-        assert_eq!(load_var_from(&path, "E2B_API_KEY").as_deref(), Some("val-2"));
+        assert_eq!(
+            load_var_from(&path, "DAYTONA_API_KEY").as_deref(),
+            Some("val-1")
+        );
+        assert_eq!(
+            load_var_from(&path, "E2B_API_KEY").as_deref(),
+            Some("val-2")
+        );
 
         save_var_in(&path, "DAYTONA_API_KEY", Some("val-1-new")).unwrap();
-        assert_eq!(load_var_from(&path, "DAYTONA_API_KEY").as_deref(), Some("val-1-new"));
-        assert_eq!(load_var_from(&path, "E2B_API_KEY").as_deref(), Some("val-2"));
+        assert_eq!(
+            load_var_from(&path, "DAYTONA_API_KEY").as_deref(),
+            Some("val-1-new")
+        );
+        assert_eq!(
+            load_var_from(&path, "E2B_API_KEY").as_deref(),
+            Some("val-2")
+        );
 
         save_var_in(&path, "DAYTONA_API_KEY", None).unwrap();
         assert_eq!(load_var_from(&path, "DAYTONA_API_KEY"), None);
-        assert_eq!(load_var_from(&path, "E2B_API_KEY").as_deref(), Some("val-2"));
+        assert_eq!(
+            load_var_from(&path, "E2B_API_KEY").as_deref(),
+            Some("val-2")
+        );
 
         #[cfg(unix)]
         {
@@ -374,5 +456,55 @@ not a valid line
         assert!(save_var_in(&path, "PATH", Some("/evil")).is_err());
         assert!(save_var_in(&path, "DAYTONA_API_KEY", Some("a\nb")).is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn vault_value_is_preferred_over_the_file_and_survives_its_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("compute-secrets.env");
+        std::fs::write(&legacy, "DAYTONA_API_KEY=from-legacy\n").unwrap();
+        let key = "DAYTONA_API_KEY";
+        assert_eq!(
+            load_var_from_sources(key, |_| Some("from-vault".into()), Some(&legacy)).as_deref(),
+            Some("from-vault")
+        );
+        std::fs::remove_file(&legacy).unwrap();
+        assert_eq!(
+            load_var_from_sources(key, |_| Some("from-vault".into()), None).as_deref(),
+            Some("from-vault")
+        );
+        assert_eq!(load_var_from_sources(key, |_| None, None), None);
+    }
+
+    #[test]
+    fn the_file_is_consulted_only_when_the_vault_has_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("compute-secrets.env");
+        std::fs::write(&legacy, "DAYTONA_API_KEY=from-legacy\n").unwrap();
+        let calls = std::cell::RefCell::new(Vec::new());
+        let value = load_var_from_sources(
+            "DAYTONA_API_KEY",
+            |key| {
+                calls.borrow_mut().push(key.to_owned());
+                None
+            },
+            Some(&legacy),
+        );
+        assert_eq!(value.as_deref(), Some("from-legacy"));
+        assert_eq!(calls.into_inner(), vec!["DAYTONA_API_KEY".to_owned()]);
+    }
+
+    #[test]
+    fn status_counts_a_key_that_exists_only_in_the_vault() {
+        // Without this, Settings keeps telling the user to add a key they already moved.
+        let statuses = provider_statuses_with(|key| {
+            (key == "DAYTONA_API_KEY").then(|| "from-vault".to_owned())
+        });
+        let daytona = statuses
+            .iter()
+            .find(|status| status.id == "daytona")
+            .expect("daytona row");
+        assert!(daytona.configured, "{daytona:?}");
+        assert!(daytona.missing_keys.is_empty(), "{daytona:?}");
     }
 }

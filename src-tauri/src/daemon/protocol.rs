@@ -58,6 +58,8 @@ pub const TERMINAL_CONTINUE_CAPABILITY: &str = "terminalContinueV1";
 /// serves `RemoteDesktopHost{Get,Set,Respond}`. Consent prompts reach the GUI as the remote event
 /// `rd-host-consent` `{requestId, clientName}`.
 pub const REMOTE_DESKTOP_CAPABILITY: &str = "remoteDesktopV1";
+/// Advertised only while this daemon owns the in-process keyferryx writer lock.
+pub const VAULT_BROKER_CAPABILITY: &str = crate::vault::VAULT_BROKER_CAPABILITY;
 /// Error code of a `PasteWrite` chunk that was refused or unwound by `CancelPaste`. Its
 /// details carry the exact `bytesWritten` of that chunk.
 pub const PASTE_CANCELLED_CODE: &str = "PASTE_CANCELLED";
@@ -1832,6 +1834,13 @@ pub enum DaemonRequest {
         workspace_id: String,
         project_path: String,
     },
+    /// Read-only broker readiness. Safe for any client; carries no secret material.
+    VaultStatusV1,
+    /// Opaque owner operation, dispatched only through the broker's presence check.
+    #[serde(rename_all = "camelCase")]
+    VaultOwnerV1 {
+        op: serde_json::Value,
+    },
     Shutdown,
     /// Agent-neutral control of one or every live session.
     ///
@@ -2111,6 +2120,7 @@ impl DaemonRequest {
             | Self::SupervisorActionUndo { .. }
             | Self::SupervisorHubStart
             | Self::AgentControlEnableOwner
+            | Self::VaultOwnerV1 { .. }
             | Self::SupervisorHandOver { .. } => true,
             Self::SupervisorSettings { enabled } => enabled.is_some(),
             _ => false,
@@ -2601,6 +2611,16 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     MailOk { value: serde_json::Value },
     SubscribeMailOk,
+    /// Read-only broker readiness of this daemon generation.
+    #[serde(rename_all = "camelCase")]
+    VaultStatusV1Ok {
+        status: crate::vault::VaultBrokerStatus,
+    },
+    /// Result of one presence-gated owner operation.
+    #[serde(rename_all = "camelCase")]
+    VaultOwnerV1Ok {
+        result: serde_json::Value,
+    },
     #[serde(rename_all = "camelCase")]
     RemoteDesktopHostState {
         state: RdHostState,
@@ -4967,5 +4987,56 @@ mod tests {
         let inv_deser: DaemonStreamMessage =
             serde_json::from_str(&inv_json).expect("deserialize DagInventory");
         assert_eq!(inv_deser, inv_msg);
+    }
+
+    #[test]
+    fn vault_requests_and_responses_round_trip_on_the_daemon_wire() {
+        let status = serde_json::json!({"type":"vaultStatusV1"});
+        let request: DaemonRequest = serde_json::from_value(status.clone()).unwrap();
+        assert!(matches!(request, DaemonRequest::VaultStatusV1));
+        assert_eq!(serde_json::to_value(&request).unwrap(), status);
+        assert!(!request.is_owner_supervisor_control());
+
+        // The owner operation is opaque to the daemon protocol: an older peer that does not
+        // know the method still round-trips the envelope unchanged.
+        let owner = serde_json::json!({
+            "type":"vaultOwnerV1",
+            "op":{"method":"audit.verify","params":{}}
+        });
+        let request: DaemonRequest = serde_json::from_value(owner.clone()).unwrap();
+        assert!(matches!(request, DaemonRequest::VaultOwnerV1 { .. }));
+        assert_eq!(serde_json::to_value(&request).unwrap(), owner);
+        assert!(request.is_owner_supervisor_control());
+
+        let status_ok = DaemonResponse::VaultStatusV1Ok {
+            status: crate::vault::VaultBrokerStatus {
+                ready: true,
+                code: None,
+                writer_epoch: 4,
+                remote_stop_reason: None,
+            },
+        };
+        let text = serde_json::to_string(&status_ok).unwrap();
+        assert!(text.contains(r#""type":"vaultStatusV1Ok""#), "{text}");
+        assert!(text.contains(r#""status":{"#), "{text}");
+        assert!(text.contains(r#""writerEpoch":4"#), "{text}");
+        let decoded: DaemonResponse = serde_json::from_str(&text).unwrap();
+        assert!(matches!(
+            decoded,
+            DaemonResponse::VaultStatusV1Ok { status } if status.ready && status.writer_epoch == 4
+        ));
+
+        let owner_ok = DaemonResponse::VaultOwnerV1Ok {
+            result: serde_json::json!({"entries": 3, "files": 1}),
+        };
+        let text = serde_json::to_string(&owner_ok).unwrap();
+        assert!(text.contains(r#""type":"vaultOwnerV1Ok""#), "{text}");
+        assert!(text.contains(r#""result":{"#), "{text}");
+        assert!(text.contains(r#""entries":3"#), "{text}");
+        let decoded: DaemonResponse = serde_json::from_str(&text).unwrap();
+        assert!(matches!(
+            decoded,
+            DaemonResponse::VaultOwnerV1Ok { result } if result["entries"] == 3
+        ));
     }
 }

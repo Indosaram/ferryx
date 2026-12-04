@@ -398,6 +398,73 @@ async fn fixture() -> (tempfile::TempDir, DaemonServer, CreateSessionRequest) {
     .unwrap()
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_the_keeper_recovered_blocks_a_duplicate_requested_id() {
+    // A keeper pane recovered on this boot exists in the durable table only: no router entry and no
+    // metadata. The ownership guard must still refuse its id, because two panes under one id share
+    // one broker principal and revoking either would strip the other's capability.
+    let (root, owner, template) = fixture().await;
+    let service = owner.session_service.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::daemon::keeper_session::OwnershipStore::in_runtime_dir(dir.path());
+    let recovered = uuid::Uuid::new_v4().to_string();
+    store
+        .record(crate::daemon::keeper_session::OwnershipRecord {
+            session_id: recovered.clone(),
+            owner: crate::daemon::keeper_session::SessionOwner::Keeper,
+            epoch: 7,
+            cols: 80,
+            rows: 24,
+            pid: 4242,
+            process_start_time: None,
+            generation: Some("1.0.0".into()),
+            created_at: 1,
+            checkpoint_offset: 0,
+            vault_principal: Some("ferryx::recovered".into()),
+        })
+        .unwrap();
+    let ownership = std::sync::Arc::new(crate::daemon::keeper_session::KeeperOwnership::new(
+        store,
+        crate::daemon::keeper_session::CheckpointCadence::default(),
+    ));
+    let keeper = std::sync::Arc::new(crate::daemon::keeper_session::KeeperRuntime::new(
+        crate::daemon::keeper_session::KeeperSessionHost::new(dir.path()),
+        ownership,
+    ));
+    service.terminal_service.install_keeper(keeper);
+    assert!(
+        !service.terminal_service.keeper_serves(&recovered),
+        "the fixture must reproduce the recovered state: a durable record with no pump yet, \
+         which is exactly what the routing predicate cannot see"
+    );
+    assert!(
+        service.terminal_service.keeper_holds(&recovered),
+        "but the durable ownership test must see it"
+    );
+
+    let mut request = template.clone();
+    request.request_id = uuid::Uuid::new_v4().to_string();
+    let mut target = target();
+    target.session_id = recovered.clone();
+    let error = service
+        .spawn_machine(
+            request,
+            "device".into(),
+            "digest".into(),
+            target,
+            Instant::now() + Duration::from_secs(10),
+            Arc::new(|| Ok(())),
+        )
+        .await
+        .expect_err("a recovered keeper session's id is already owned");
+    assert!(
+        error.contains("REQUEST_CONFLICT"),
+        "the refusal must be the ownership conflict, not a spawn failure: {error}"
+    );
+    drop(root);
+}
+
 #[tokio::test]
 async fn queued_revocation_rechecks_before_journal_or_pty() {
     let (root, owner, request) = fixture().await;

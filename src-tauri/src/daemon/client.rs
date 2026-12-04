@@ -813,6 +813,8 @@ fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             // A read either answered the stored revision or parked; either answer is repeatable.
             | DaemonRequest::LayoutGet { .. }
             | DaemonRequest::ReferenceChatIdentity
+            // Readiness never mutates and answers the same either side of a handover gap.
+            | DaemonRequest::VaultStatusV1
     )
 }
 
@@ -871,6 +873,8 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::ClearSession => "clearSession",
         DaemonRequest::RemoteGetStatus => "remoteGetStatus",
         DaemonRequest::GetCapabilities => "getCapabilities",
+        DaemonRequest::VaultStatusV1 => "vaultStatusV1",
+        DaemonRequest::VaultOwnerV1 { .. } => "vaultOwnerV1",
         DaemonRequest::ResourceUsage => "resourceUsage",
         DaemonRequest::AgentPromptGet { .. } => "agentPromptGet",
         DaemonRequest::AgentPromptAnswer { .. } => "agentPromptAnswer",
@@ -1179,6 +1183,9 @@ const MAIL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// and let the daemon report the outcome. Matches the CLI's `GOAL_CLI_TIMEOUT`.
 const SUPERVISOR_GOAL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 const REMOTE_DESKTOP_SET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+/// An owner vault operation blocks on OS presence (the broker's approval and presence budgets
+/// are 120 s), so the default 15 s would abandon a confirmation the owner is still answering.
+const VAULT_OWNER_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(150);
 /// Outlasts the reference input queue's 45 s submit deadline so the daemon reports the outcome.
 const REFERENCE_CHAT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// A layout long-poll parks for 25 s in the daemon; the reply must outlast that park.
@@ -1220,6 +1227,8 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         // A mail method can be an SMTP send (lettre's own 10 s connect plus the DATA phase), an
         // IMAP round trip with an OAuth refresh, a full-folder sync or an AI call.
         DaemonRequest::Mail { .. } | DaemonRequest::MailImportLegacy { .. } => MAIL_REQUEST_TIMEOUT,
+        // Presence confirmation runs inside the broker, so this outlasts it.
+        DaemonRequest::VaultOwnerV1 { .. } => VAULT_OWNER_REQUEST_TIMEOUT,
         DaemonRequest::LayoutGet {
             after_revision: Some(_),
             ..
@@ -2727,7 +2736,12 @@ impl DaemonClient {
                 .get("requestId")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
-            Operation::SupervisorObserve { .. } | Operation::LaneLifecycle { .. } => None,
+            Operation::SupervisorObserve { .. }
+            | Operation::LaneLifecycle { .. }
+            // A lease request is never replayed: a lost reply is a refused lease, and the remote
+            // asks again with a fresh request. A revocation page is a read.
+            | Operation::VaultLeaseRequest { .. }
+            | Operation::VaultRevocationPage { .. } => None,
         };
         let transport_error = |error: crate::paired_host::service::ServiceError| ClientError {
             code: error.code,
