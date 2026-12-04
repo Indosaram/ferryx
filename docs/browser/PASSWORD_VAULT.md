@@ -75,6 +75,13 @@ keeps the `VaultStore` API (`open`, `list`, `matches`, `credential`, `classify`,
 is the same `vault_home()` the broker uses, so a login saved by the browser and a secret used by an
 agent sit under one device identity.
 
+Broker-authorized browser fills verify the GUI before writing a request. On Windows the
+transport remains loopback TCP: the daemon attributes the established connection with the
+kernel TCP owner table, checks the process token user SID, and compares its executable with
+its own image or the GUI's published pid, start time, and canonical image in browser.port.gui.
+The GUI also verifies the connecting daemon against owner.json. Unreadable identities refuse;
+the endpoint record inherits the per-user runtime directory ACL without broadening access.
+
 The login item shape (`unified_meta::build_login_item`):
 
 - `title` is the canonical origin; `origin` holds the same string.

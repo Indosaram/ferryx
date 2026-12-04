@@ -162,6 +162,13 @@ cannot read files". It is: no secret value is ever placed in an agent-controlled
 except inside a pinned exec child, and no owner operation completes without a fresh OS presence
 decision that the broker itself obtains.
 
+For browser fills, the daemon verifies the GUI before forwarding authorization metadata, and
+the GUI verifies the daemon against its live owner record. Windows keeps the loopback TCP
+transport and attributes each established peer through GetExtendedTcpTable, checks the token
+user SID, and verifies the GUI executable against this build or its published pid/start/image.
+Missing or unreadable peer facts fail closed. The GUI publishes browser.port.gui in the
+per-user runtime directory and does not broaden its inherited ACL.
+
 Known residuals:
 
 - An exec child holds the value in its environment for the life of that process.

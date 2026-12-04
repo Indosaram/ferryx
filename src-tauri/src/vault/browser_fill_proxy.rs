@@ -29,28 +29,34 @@ use crate::ipc::browser_cli::{BrowserCliRequest, BrowserCliResponse};
 #[cfg(all(test, unix))]
 mod tests;
 
+#[cfg(windows)]
+#[path = "browser_fill_proxy/windows_peer.rs"]
+mod windows_peer;
+
 /// Kernel-attested verification that the process at the browser CLI endpoint is the GUI.
 ///
 /// Unix (Linux and macOS) reads `SO_PEERCRED`/`LOCAL_PEERPID` through [`tokio::net::UnixStream::peer_cred`]
 /// for the peer uid and pid, then resolves that live pid's executable image and compares it with
 /// the image the GUI published when it bound the endpoint (and with our own image, for the
 /// unstaged case where the GUI and this process are the same file). On Windows the GUI listens on
-/// loopback TCP, which carries no peer credentials, so verification always refuses and every fill
-/// stops at the daemon instead of sending a secret over a channel that cannot be attributed.
+/// loopback TCP; its established connection is attributed through the kernel TCP owner table,
+/// and the process token SID must match our own user before the same image checks run.
 pub(crate) mod peer {
-    #[cfg(unix)]
-    use std::path::PathBuf;
-    #[cfg(unix)]
+    #[cfg(windows)]
+    pub(crate) use super::windows_peer::{process_image, same_user, tcp_peer_pid};
     use std::path::Path;
+    use std::path::PathBuf;
 
     /// Returned to the broker as a refusal: the caller maps it to `DENIED`.
     pub(crate) const UNVERIFIED: &str = "browser bridge peer is not this Ferryx build";
 
     /// What the kernel tells us about the accepted connection, plus the peer's image.
-    #[cfg(unix)]
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct Identity {
+        #[cfg(unix)]
         pub uid: Option<u32>,
+        #[cfg(not(unix))]
+        pub same_user: bool,
         pub pid: Option<u32>,
         pub exe: Option<PathBuf>,
     }
@@ -58,7 +64,6 @@ pub(crate) mod peer {
     /// Identities a verified GUI may present: our own executable image (GUI and daemon unpacked
     /// from the same build, including the tests' in-process fake GUI) or the image and pid/start
     /// the GUI itself published beside the endpoint.
-    #[cfg(unix)]
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) enum Expectation {
         /// The peer's image is exactly this image. The daemon passes [`own_image`]; a test passes
@@ -69,13 +74,17 @@ pub(crate) mod peer {
     }
 
     /// Decides whether `identity` may receive a secret. Every failure is a refusal.
-    #[cfg(unix)]
     pub(crate) fn judge(
         identity: &Identity,
-        expected_uid: u32,
+        #[cfg(unix)] expected_uid: u32,
         expectations: &[Expectation],
     ) -> Result<(), &'static str> {
+        #[cfg(unix)]
         if identity.uid != Some(expected_uid) {
+            return Err("the bridge peer runs as another user");
+        }
+        #[cfg(not(unix))]
+        if !identity.same_user {
             return Err("the bridge peer runs as another user");
         }
         let Some(pid) = identity.pid else {
@@ -104,7 +113,6 @@ pub(crate) mod peer {
         Err(UNVERIFIED)
     }
 
-    #[cfg(unix)]
     fn same_image(left: &Path, right: &Path) -> bool {
         match (left.canonicalize(), right.canonicalize()) {
             (Ok(left), Ok(right)) => left == right,
@@ -113,7 +121,6 @@ pub(crate) mod peer {
     }
 
     /// This process's executable, canonicalized; empty when it cannot be read (which refuses).
-    #[cfg(unix)]
     pub(crate) fn own_image() -> PathBuf {
         std::env::current_exe()
             .ok()
@@ -122,7 +129,6 @@ pub(crate) mod peer {
     }
 
     /// Start time of `pid` as the daemon's owner record uses it.
-    #[cfg(unix)]
     pub(crate) fn process_start(pid: u32) -> Option<u64> {
         crate::daemon::owner_admission::process_start_time(pid)
     }
@@ -150,7 +156,10 @@ pub(crate) mod peer {
             return None;
         }
         let bytes = buffer.get(..written as usize)?;
-        let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+        let end = bytes
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(bytes.len());
         let path = std::str::from_utf8(&bytes[..end]).ok()?;
         Some(PathBuf::from(path))
     }
@@ -161,8 +170,7 @@ pub(crate) mod peer {
     }
 
     /// The endpoint record the GUI publishes when it binds: `<endpoint>.gui`, mode 0600 inside the
-    /// 0700 runtime directory. `None` when it is missing or malformed, which refuses.
-    #[cfg(unix)]
+    /// 0700 runtime directory on Unix; Windows inherits the per-user runtime directory ACL.
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub(crate) struct EndpointRecord {
@@ -171,7 +179,6 @@ pub(crate) mod peer {
         pub exe: String,
     }
 
-    #[cfg(unix)]
     fn endpoint_record_path(endpoint: &std::path::Path) -> PathBuf {
         endpoint.with_file_name(match endpoint.file_name().and_then(|name| name.to_str()) {
             Some(name) => format!("{name}.gui"),
@@ -179,7 +186,6 @@ pub(crate) mod peer {
         })
     }
 
-    #[cfg(unix)]
     pub(crate) fn read_endpoint_record(endpoint: &std::path::Path) -> Option<EndpointRecord> {
         let bytes = std::fs::read(endpoint_record_path(endpoint)).ok()?;
         serde_json::from_slice(&bytes).ok()
@@ -188,7 +194,6 @@ pub(crate) mod peer {
     /// Publishes this process's identity beside the endpoint it just bound, for peers that must
     /// verify it. The caller only warns on failure: a daemon that cannot read the record still
     /// verifies a GUI running its own image, and refuses every fill it cannot verify.
-    #[cfg(unix)]
     pub(crate) fn publish_endpoint_record(endpoint: &std::path::Path) -> Result<(), String> {
         let pid = std::process::id();
         let start = process_start(pid)
@@ -205,9 +210,12 @@ pub(crate) mod peer {
         let bytes = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
         let path = endpoint_record_path(endpoint);
         std::fs::write(&path, bytes).map_err(|error| format!("{path:?}: {error}"))?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("{path:?}: {error}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| format!("{path:?}: {error}"))?;
+        }
         Ok(())
     }
 }
@@ -249,7 +257,9 @@ impl GuiBrowserFillProxy {
             Ok(Ok(response)) => Ok(response),
             // GUI missing/unreachable/unauthorized: fail closed, no panic, no secret leak.
             Ok(Err(_)) => Err(BrokerError::Denied),
-            Err(_) => Err(BrokerError::Transport("browser fill bridge timed out".to_owned())),
+            Err(_) => Err(BrokerError::Transport(
+                "browser fill bridge timed out".to_owned(),
+            )),
         }
     }
 }
@@ -263,14 +273,14 @@ impl BrowserFillHandler for GuiBrowserFillProxy {
         let tab = tab.to_owned();
         Box::pin(async move {
             let response = self
-                .send(BrowserCliRequest::VaultTabOrigin {
-                    browser_id: tab,
-                })
+                .send(BrowserCliRequest::VaultTabOrigin { browser_id: tab })
                 .await?;
             match response {
                 BrowserCliResponse::TabOrigin { origin } => Ok(origin),
                 BrowserCliResponse::Error { .. } => Err(BrokerError::Denied),
-                _ => Err(BrokerError::Transport("unexpected browser fill bridge reply".to_owned())),
+                _ => Err(BrokerError::Transport(
+                    "unexpected browser fill bridge reply".to_owned(),
+                )),
             }
         })
     }
@@ -294,9 +304,13 @@ impl BrowserFillHandler for GuiBrowserFillProxy {
                 })
                 .await?;
             match response {
-                BrowserCliResponse::VaultBrokerFilled { filled } => Ok(BrowserFillOutcome { filled }),
+                BrowserCliResponse::VaultBrokerFilled { filled } => {
+                    Ok(BrowserFillOutcome { filled })
+                }
                 BrowserCliResponse::Error { .. } => Err(BrokerError::Denied),
-                _ => Err(BrokerError::Transport("unexpected browser fill bridge reply".to_owned())),
+                _ => Err(BrokerError::Transport(
+                    "unexpected browser fill bridge reply".to_owned(),
+                )),
             }
         })
     }
