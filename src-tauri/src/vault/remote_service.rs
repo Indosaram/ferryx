@@ -124,7 +124,9 @@ async fn run_master_revocations(
                     // A miss cannot be repaired: the remote can never learn which leases the owner
                     // revoked while it was away. Serving on would honour exactly the grants the
                     // owner may have killed, so the surface stops and the owner re-pairs.
-                    tracing::error!("Vault revocations are unrecoverable; stopping the remote lease surface");
+                    tracing::error!(
+                        "Vault revocations are unrecoverable; stopping the remote lease surface"
+                    );
                     surface.shutdown_unrecoverable("REVOCATION_COVERAGE_LOST");
                     return;
                 }
@@ -196,9 +198,7 @@ pub async fn start_if_remote(
     if !should_start_remote(slot.serves_agent_socket().await, configured.as_deref()) {
         return None;
     }
-    let Some(host_id) = configured else {
-        return None;
-    };
+    let host_id = configured?;
     // The key the master seals to is the one this machine paired with: the paired-host client
     // attach identity (`paired_host::secure_http::client_attach_public_key`, bound by the PIN
     // exchange or carried by the account grant), not the gateway's own attach identity. Both
@@ -339,10 +339,15 @@ mod tests {
         let paired =
             crate::paired_host::service::PairedHostService::open(dir.path().join("paired"));
         assert!(
-            start_if_remote(std::sync::Arc::clone(&slot), &paired).await.is_none(),
+            start_if_remote(std::sync::Arc::clone(&slot), &paired)
+                .await
+                .is_none(),
             "a slot that already serves the agent socket must not start a second surface"
         );
-        assert!(slot.is_remote().await, "the published surface keeps serving");
+        assert!(
+            slot.is_remote().await,
+            "the published surface keeps serving"
+        );
         service.stop();
     }
 

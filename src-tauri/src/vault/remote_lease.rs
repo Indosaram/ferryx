@@ -51,12 +51,12 @@ pub use pins::{
     REMOTE_EXEC_PINS_FILE,
 };
 pub use prompt::{with_lease_prompt, ContextualPresence};
+#[cfg(test)]
+pub use revocation::run_revocation_ndjson_stream;
 pub use revocation::{
     revoke_from_owner_op, RemoteLeaseRevocationHub, RevocationFrame, RevocationPage,
     REVOCATION_RING_CAPACITY,
 };
-#[cfg(test)]
-pub use revocation::run_revocation_ndjson_stream;
 pub use seal::{open_lease_payload, seal_lease_payload, SealedLeasePayload, LEASE_SEAL_PREFIX};
 
 /// One unsealed remote lease held solely in zeroizing memory.
@@ -263,7 +263,7 @@ impl RemoteLeaseError {
             Self::SealFailed => "SEAL_FAILED",
             Self::UnsealFailed => "UNSEAL_FAILED",
             Self::BrokerUnavailable => "BROKER_UNAVAILABLE",
-            Self::BindingRefused(code) => *code,
+            Self::BindingRefused(code) => code,
             Self::ExecFailed(_) => "EXEC_FAILED",
         }
     }
@@ -273,7 +273,9 @@ impl RemoteLeaseError {
 ///
 /// # Errors
 /// Returns [`RemoteLeaseError::Unsupported`] (`"VAULT_REMOTE_UNSUPPORTED"`) when absent.
-pub fn require_remote_lease_capability(peer_capabilities: &[String]) -> Result<(), RemoteLeaseError> {
+pub fn require_remote_lease_capability(
+    peer_capabilities: &[String],
+) -> Result<(), RemoteLeaseError> {
     if peer_capabilities
         .iter()
         .any(|cap| cap == VAULT_REMOTE_LEASE_CAPABILITY)
@@ -288,5 +290,7 @@ pub fn require_remote_lease_capability(peer_capabilities: &[String]) -> Result<(
 pub(crate) fn now_unix_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        })
 }

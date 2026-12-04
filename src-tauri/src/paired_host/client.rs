@@ -133,7 +133,10 @@ pub enum Operation {
     Resources,
     /// A new supervisor lease holder raises the host's fence for its account
     /// (`POST supervisor/fence`, `supervisorFenceV1`).
-    SupervisorFence { account: String, fence: u64 },
+    SupervisorFence {
+        account: String,
+        fence: u64,
+    },
     /// One supervisor request envelope for the machine holding the supervisor lease
     /// (`POST supervisor/request`), sent by a standby on behalf of its owner's CLI or MCP.
     SupervisorRequest {
@@ -381,7 +384,8 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
     let mut details = serde_json::Map::new();
     // The agent-control access refusal's fixed marker (no remote prose): a standby keys its
     // grant repair on it.
-    if code == "FORBIDDEN" && crate::agent_control::policy::is_agent_control_refusal(&error.details) {
+    if code == "FORBIDDEN" && crate::agent_control::policy::is_agent_control_refusal(&error.details)
+    {
         details.insert(
             crate::agent_control::policy::REFUSAL_DETAIL.into(),
             crate::agent_control::policy::AGENT_CONTROL_REFUSAL.into(),
@@ -723,17 +727,19 @@ impl Operation {
                     }
                     crate::agent_control::AgentControlOp::Events { instance, after } => {
                         path = "agent-control/events";
-                        r.capability = Some(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
+                        r.capability =
+                            Some(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
                         r.query.push(("after".into(), after.to_string()));
                         if let Some(instance) = instance {
                             r.query.push(("instance".into(), instance.clone()));
                         }
                     }
-                    crate::agent_control::AgentControlOp::Spawn { parent_session_id, .. } => {
-                        if parent_session_id
-                            .as_deref()
-                            .is_some_and(|parent| !crate::agent_transcript::is_valid_session_id(parent))
-                        {
+                    crate::agent_control::AgentControlOp::Spawn {
+                        parent_session_id, ..
+                    } => {
+                        if parent_session_id.as_deref().is_some_and(|parent| {
+                            !crate::agent_transcript::is_valid_session_id(parent)
+                        }) {
                             return Err(ClientError::local("INVALID_REQUEST"));
                         }
                         path = "agent-control/spawn";
@@ -756,7 +762,9 @@ impl Operation {
                     r.budget_secs = Some(
                         submit
                             .div_ceil(1000)
-                            .saturating_add(crate::agent_control::delivery::PANE_READY_WAIT.as_secs())
+                            .saturating_add(
+                                crate::agent_control::delivery::PANE_READY_WAIT.as_secs(),
+                            )
                             .saturating_add(observe.as_secs())
                             .saturating_add(15)
                             .min(315),
@@ -774,7 +782,8 @@ impl Operation {
                     if !crate::agent_control::events::until_is_known(until) || *timeout_ms == 0 {
                         return Err(ClientError::local("INVALID_REQUEST"));
                     }
-                    r.capability = Some(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
+                    r.capability =
+                        Some(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
                     let timeout_ms = (*timeout_ms)
                         .min(crate::agent_control::policy::AGENT_CONTROL_TIMEOUT_MAX_MS);
                     r.query.push(("until".into(), until.clone()));
@@ -817,7 +826,8 @@ impl Operation {
                         r.segments.push("answer".into());
                     } else if matches!(op, crate::agent_control::AgentControlOp::Stop { .. }) {
                         r.segments.push("stop".into());
-                    } else if matches!(op, crate::agent_control::AgentControlOp::Acknowledge { .. }) {
+                    } else if matches!(op, crate::agent_control::AgentControlOp::Acknowledge { .. })
+                    {
                         r.segments.push("ack".into());
                     }
                 }
@@ -985,7 +995,12 @@ fn is_relay_transport(url: &Url) -> bool {
 fn classify_content_type(header: Option<&reqwest::header::HeaderValue>) -> &'static str {
     match header.and_then(|v| v.to_str().ok()) {
         Some(v) => {
-            let primary = v.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            let primary = v
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
             if primary == "application/json" {
                 "json"
             } else if primary.starts_with("text/") {
@@ -1372,16 +1387,17 @@ impl MachineClient {
             None => {
                 let relay = Url::parse(&crate::remote::relay_client::live_relay_url(&host.host_id))
                     .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
-                let socket = self.open_relay_socket(
-                    &host,
-                    &lease,
-                    &relay,
-                    &segments,
-                    &[],
-                    REMOTE_DESKTOP_STREAM_TARGET,
-                    REMOTE_DESKTOP_MAX_FRAME_BYTES,
-                )
-                .await?;
+                let socket = self
+                    .open_relay_socket(
+                        &host,
+                        &lease,
+                        &relay,
+                        &segments,
+                        &[],
+                        REMOTE_DESKTOP_STREAM_TARGET,
+                        REMOTE_DESKTOP_MAX_FRAME_BYTES,
+                    )
+                    .await?;
                 RdStreamConnection {
                     socket,
                     transport: RdBridgeTransport::Relay,
@@ -1474,7 +1490,8 @@ impl MachineClient {
 /// `/api/v1/{segments}?{query}` exactly as the gateway sees it, percent-encoded the same
 /// way the network path encodes it.
 fn gateway_path(segments: &[String], query: &[(String, String)]) -> Result<String> {
-    let mut url = Url::parse("http://localhost/").map_err(|_| ClientError::local("INVALID_REQUEST"))?;
+    let mut url =
+        Url::parse("http://localhost/").map_err(|_| ClientError::local("INVALID_REQUEST"))?;
     url.path_segments_mut()
         .map_err(|_| ClientError::local("INVALID_REQUEST"))?
         .pop_if_empty()
@@ -1604,11 +1621,20 @@ impl MachineClient {
             .await?;
         let remote_pid = match response.result {
             OperationResult::Session(m::SessionDetail::Running { session })
-                if session.target == descriptor.target => session.pid,
+                if session.target == descriptor.target =>
+            {
+                session.pid
+            }
             OperationResult::Session(m::SessionDetail::Exited { session, .. })
-                if session.target == descriptor.target => return Err(ClientError::local("PAIRED_SESSION_EXITED")),
+                if session.target == descriptor.target =>
+            {
+                return Err(ClientError::local("PAIRED_SESSION_EXITED"))
+            }
             OperationResult::Session(m::SessionDetail::Expired { target })
-                if target == descriptor.target => return Err(ClientError::local("SESSION_EXPIRED")),
+                if target == descriptor.target =>
+            {
+                return Err(ClientError::local("SESSION_EXPIRED"))
+            }
             _ => return Err(ClientError::local("PAIRED_HOST_WRONG_MACHINE")),
         };
         let (host, lease) = service
@@ -1762,7 +1788,15 @@ impl MachineClient {
         let base = super::direct_client::request_base(host)?;
         if base.direct_epoch.is_none() {
             return self
-                .open_relay_socket(host, lease, &base.url, segments, query, ticket_target, max_frame)
+                .open_relay_socket(
+                    host,
+                    lease,
+                    &base.url,
+                    segments,
+                    query,
+                    ticket_target,
+                    max_frame,
+                )
                 .await
                 .map(|socket| (socket, None));
         }
@@ -1774,9 +1808,17 @@ impl MachineClient {
                 super::direct_client::report_direct_loss(host, epoch);
                 let relay = Url::parse(&crate::remote::relay_client::live_relay_url(&host.host_id))
                     .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
-                self.open_relay_socket(host, lease, &relay, segments, query, ticket_target, max_frame)
-                    .await
-                    .map(|socket| (socket, None))
+                self.open_relay_socket(
+                    host,
+                    lease,
+                    &relay,
+                    segments,
+                    query,
+                    ticket_target,
+                    max_frame,
+                )
+                .await
+                .map(|socket| (socket, None))
             }
             (result, epoch) => result.map(|socket| (socket, epoch)),
         }
@@ -1912,16 +1954,13 @@ impl MachineClient {
                 super::secure_http::CLIENT_BUILD,
             );
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| {
-                ClientError::local(if error.is_timeout() {
-                    "TIMEOUT"
-                } else {
-                    "HOST_UNAVAILABLE"
-                })
-            })?;
+        let response = request.send().await.map_err(|error| {
+            ClientError::local(if error.is_timeout() {
+                "TIMEOUT"
+            } else {
+                "HOST_UNAVAILABLE"
+            })
+        })?;
         let status = response.status();
         if status.is_success() {
             let mut bytes = Vec::new();
@@ -1995,7 +2034,9 @@ impl MachineClient {
     ) -> Result<(Vec<u8>, Option<String>)> {
         let base = super::direct_client::request_base(host)?;
         if base.direct_epoch.is_none() {
-            return self.http_relay(host, base.url, lease, route, directory).await;
+            return self
+                .http_relay(host, base.url, lease, route, directory)
+                .await;
         }
         let first = self.http_at(base.url, lease, route, directory).await;
         match (first, base.direct_epoch) {
@@ -2024,7 +2065,10 @@ impl MachineClient {
         directory: bool,
     ) -> Result<(Vec<u8>, Option<String>)> {
         match lease.attach() {
-            Some(attach) => self.http_secure(host, attach, lease, route, directory).await,
+            Some(attach) => {
+                self.http_secure(host, attach, lease, route, directory)
+                    .await
+            }
             None => {
                 super::secure_http::warn_repair_required(&host.host_id, lease.generation().0);
                 self.http_at(relay, lease, route, directory).await
@@ -2049,12 +2093,19 @@ impl MachineClient {
         let mut headers = vec![
             ("Authorization", format!("Bearer {bearer}")),
             ("Accept", "application/json".to_owned()),
-            ("X-Ferryx-Client-Build", super::secure_http::CLIENT_BUILD.to_owned()),
+            (
+                "X-Ferryx-Client-Build",
+                super::secure_http::CLIENT_BUILD.to_owned(),
+            ),
         ];
         if route.body.is_some() {
             headers.push(("Content-Type", "application/json".to_owned()));
         }
-        let limit = if directory { m::DIRECTORY_JSON_MAX_BYTES } else { route.response_limit };
+        let limit = if directory {
+            m::DIRECTORY_JSON_MAX_BYTES
+        } else {
+            route.response_limit
+        };
         let budget = route
             .budget_secs
             .unwrap_or(if route.body.is_some() { 60 } else { 45 });
@@ -2111,7 +2162,12 @@ impl MachineClient {
         // A layout compare-and-set answers its stale base with 409 and the stored document;
         // that body is the caller's result, so it is decoded like a success.
         if !(status.is_success() || (route.conflict_is_answer && status.as_u16() == 409)) {
-            return Err(map_operation_http_error(status, content_type.as_ref(), None, &response.body));
+            return Err(map_operation_http_error(
+                status,
+                content_type.as_ref(),
+                None,
+                &response.body,
+            ));
         }
         if status.as_u16() == 409 {
             route
@@ -2227,8 +2283,7 @@ impl MachineClient {
         host_id: String,
         generation: Epoch,
     ) -> ReachabilityState {
-        let Ok((host, lease)) = service.capture_operation(host_id.clone(), generation).await
-        else {
+        let Ok((host, lease)) = service.capture_operation(host_id.clone(), generation).await else {
             return ReachabilityState::Checking;
         };
         let result = self.capabilities_round_trip(service, &host, &lease).await;
@@ -2281,8 +2336,7 @@ impl MachineClient {
         generation: Epoch,
         first_code: &str,
     ) -> ReachabilityState {
-        let Ok((host, lease)) = service.capture_operation(host_id.clone(), generation).await
-        else {
+        let Ok((host, lease)) = service.capture_operation(host_id.clone(), generation).await else {
             tracing::info!(
                 host_id = %host_id,
                 generation = generation.0,
@@ -2500,18 +2554,19 @@ impl MachineClient {
         let conflict = route
             .saw_conflict
             .load(std::sync::atomic::Ordering::Relaxed);
-        let result = map_result(&host, &request.operation, &bytes, conflict).map_err(|mut error| {
-            if let Some(id) = &route.request_id {
-                error.request_id = Some(id.clone());
-                error.ambiguous = true;
-                if let Ok(operation) = decode::<m::Operation>(&bytes) {
-                    if validate_operation(&operation, id).is_ok() {
-                        error.code = "OPERATION_OUTCOME_UNKNOWN".into();
+        let result =
+            map_result(&host, &request.operation, &bytes, conflict).map_err(|mut error| {
+                if let Some(id) = &route.request_id {
+                    error.request_id = Some(id.clone());
+                    error.ambiguous = true;
+                    if let Ok(operation) = decode::<m::Operation>(&bytes) {
+                        if validate_operation(&operation, id).is_ok() {
+                            error.code = "OPERATION_OUTCOME_UNKNOWN".into();
+                        }
                     }
                 }
-            }
-            error
-        })?;
+                error
+            })?;
         service
             .current_generation(request.host_id.clone(), request.generation)
             .await?;
@@ -2541,10 +2596,10 @@ pub async fn probe_paired_hosts(client: &MachineClient, service: &PairedHostServ
         return;
     };
     stream::iter(hosts.into_iter().filter(is_probe_target))
-    .map(|host| client.probe(service, host.host_id, host.generation))
-    .buffer_unordered(PROBE_CONCURRENCY)
-    .for_each(|_| async {})
-    .await;
+        .map(|host| client.probe(service, host.host_id, host.generation))
+        .buffer_unordered(PROBE_CONCURRENCY)
+        .for_each(|_| async {})
+        .await;
 }
 
 /// Probes immediately, then on every `interval` tick (missed ticks are skipped), until
@@ -2781,9 +2836,7 @@ fn map_result(
         Operation::Resources => OperationResult::Resources(decode(bytes)?),
         Operation::SupervisorRequest { .. }
         | Operation::SupervisorObserve { .. }
-        | Operation::LaneLifecycle { .. } => {
-            OperationResult::Supervisor(decode(bytes)?)
-        }
+        | Operation::LaneLifecycle { .. } => OperationResult::Supervisor(decode(bytes)?),
         Operation::VaultLeaseRequest { .. } => OperationResult::VaultLeaseGrant(decode(bytes)?),
         Operation::VaultRevocationPage { .. } => {
             OperationResult::VaultRevocationPage(decode(bytes)?)
@@ -2844,11 +2897,11 @@ fn agent_control_body(
     body
 }
 #[cfg(test)]
-#[path = "client_tests.rs"]
-mod tests;
-#[cfg(test)]
 #[path = "probe_tests.rs"]
 mod probe_tests;
+#[cfg(test)]
+#[path = "client_tests.rs"]
+mod tests;
 
 /// One supervisor request to the paired host on `machine_id` over its shared end-to-end
 /// encrypted session only: a host without the machine attach key is refused
@@ -2867,12 +2920,19 @@ pub async fn supervisor_secure_request(
         .into_iter()
         .find(|host| host.machine_id == machine_id && host.grant_scope == GrantScope::Machine)
         .ok_or_else(|| ClientError::local("HOST_UNAVAILABLE"))?;
-    let (host, lease) = service.capture_operation(host.host_id.clone(), host.generation).await?;
-    let attach = lease.attach().ok_or_else(|| ClientError::local("REPAIR_REQUIRED"))?;
+    let (host, lease) = service
+        .capture_operation(host.host_id.clone(), host.generation)
+        .await?;
+    let attach = lease
+        .attach()
+        .ok_or_else(|| ClientError::local("REPAIR_REQUIRED"))?;
     let bearer = lease.token()?.to_owned();
     let mut headers = vec![
         ("Authorization", format!("Bearer {bearer}")),
-        ("X-Ferryx-Client-Build", super::secure_http::CLIENT_BUILD.to_owned()),
+        (
+            "X-Ferryx-Client-Build",
+            super::secure_http::CLIENT_BUILD.to_owned(),
+        ),
     ];
     if body.is_some() {
         headers.push(("Content-Type", "application/json".to_owned()));
@@ -2989,11 +3049,21 @@ mod rd_dgram_header_tests {
     #[test]
     fn dgram_channel_id_parses_hex_and_rejects_everything_else() {
         assert_eq!(rd_dgram_channel_id(&with("00000000000000ff")), Some(0xff));
-        assert_eq!(rd_dgram_channel_id(&with(" DEADBEEF00000001 ")), Some(0xDEAD_BEEF_0000_0001));
-        assert_eq!(rd_dgram_channel_id(&with("ffffffffffffffff")), Some(u64::MAX));
+        assert_eq!(
+            rd_dgram_channel_id(&with(" DEADBEEF00000001 ")),
+            Some(0xDEAD_BEEF_0000_0001)
+        );
+        assert_eq!(
+            rd_dgram_channel_id(&with("ffffffffffffffff")),
+            Some(u64::MAX)
+        );
         assert_eq!(rd_dgram_channel_id(&with("not-hex")), None);
         assert_eq!(rd_dgram_channel_id(&with("")), None);
-        assert_eq!(rd_dgram_channel_id(&with("1ffffffffffffffff")), None, "overflows u64");
+        assert_eq!(
+            rd_dgram_channel_id(&with("1ffffffffffffffff")),
+            None,
+            "overflows u64"
+        );
         assert_eq!(rd_dgram_channel_id(&HeaderMap::new()), None);
     }
 }

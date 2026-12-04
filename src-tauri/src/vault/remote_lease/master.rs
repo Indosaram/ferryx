@@ -5,20 +5,18 @@ use std::sync::Arc;
 
 use keyferryx_core::audit::{Event, Record};
 use keyferryx_core::lease::{Purpose, MAX_TTL};
-use keyferryx_core::policy::{
-    PolicyDecision, PolicyPurposeKind, PolicyRequest,
-};
+use keyferryx_core::policy::{PolicyDecision, PolicyPurposeKind, PolicyRequest};
 use keyferryx_core::service::protocol::{Envelope, ItemSummary, Principal};
 use keyferryx_core::service::{agent, Broker, BrokerError};
 use keyferryx_core::store::ItemId;
 use uuid::Uuid;
 
-use crate::vault::device_sync::AuditSink;
-use crate::vault::owner_ipc::{load_identity, BrokerAuditSink};
 use super::pins::{load_pins, resolve_pin, verify_pinned_bytes};
 use super::prompt::with_lease_prompt;
 use super::seal::{seal_lease_payload, SealedLeasePayload};
 use super::{now_unix_secs, RemoteLeaseError, VaultLeaseGrantV1, VaultLeaseRequestV1};
+use crate::vault::device_sync::AuditSink;
+use crate::vault::owner_ipc::{load_identity, BrokerAuditSink};
 
 pub async fn handle_remote_lease_request(
     broker: &Arc<Broker>,
@@ -81,7 +79,9 @@ async fn handle_remote_lease_request_inner(
         PolicyDecision::Allow { ttl, max_uses } => (ttl, max_uses),
     };
 
-    let ttl_secs = i64::try_from(ttl.as_secs()).unwrap_or(MAX_TTL).clamp(1, MAX_TTL);
+    let ttl_secs = i64::try_from(ttl.as_secs())
+        .unwrap_or(MAX_TTL)
+        .clamp(1, MAX_TTL);
     if max_uses == 0 {
         return Err(RemoteLeaseError::InvalidRequest(
             "max_uses must be positive".to_owned(),

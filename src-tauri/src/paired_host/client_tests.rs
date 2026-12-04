@@ -90,11 +90,7 @@ async fn real_http_non_json_redirect_and_body_limit() {
                         "x".repeat(m::DIRECTORY_JSON_MAX_BYTES + 1),
                     )
                         .into_response(),
-                    _ => (
-                        axum::http::StatusCode::OK,
-                        "private relay non-json",
-                    )
-                        .into_response(),
+                    _ => (axum::http::StatusCode::OK, "private relay non-json").into_response(),
                 }
             }),
         );
@@ -188,11 +184,17 @@ async fn http_non_2xx_preserves_status_for_non_json_and_malformed_json() {
             .expect("machine error must be present");
         assert_eq!(machine_err.retryable, retryable);
         assert_eq!(
-            machine_err.details.get("httpStatus").and_then(|v| v.as_u64()),
+            machine_err
+                .details
+                .get("httpStatus")
+                .and_then(|v| v.as_u64()),
             Some(status_code.as_u16() as u64)
         );
         assert_eq!(
-            machine_err.details.get("contentTypeClass").and_then(|v| v.as_str()),
+            machine_err
+                .details
+                .get("contentTypeClass")
+                .and_then(|v| v.as_str()),
             Some(expected_class)
         );
         let debug_str = format!("{error:?}");
@@ -396,22 +398,35 @@ async fn a_vault_lease_to_a_peer_without_the_capability_answers_unsupported() {
                         pin: "deploy".into(),
                         reason: "older peer".into(),
                         remote_machine_id: "device".into(),
-                        remote_attach_pubkey_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                        remote_attach_pubkey_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                            .into(),
                     },
                 },
             ),
         )
         .await
         .unwrap_err();
-    assert_eq!(error.code, crate::vault::remote_lease::VAULT_REMOTE_UNSUPPORTED_CODE);
+    assert_eq!(
+        error.code,
+        crate::vault::remote_lease::VAULT_REMOTE_UNSUPPORTED_CODE
+    );
     let error = MachineClient::new()
         .execute(
             &service,
-            request(&host, Operation::VaultRevocationPage { after: 0, epoch: None }),
+            request(
+                &host,
+                Operation::VaultRevocationPage {
+                    after: 0,
+                    epoch: None,
+                },
+            ),
         )
         .await
         .unwrap_err();
-    assert_eq!(error.code, crate::vault::remote_lease::VAULT_REMOTE_UNSUPPORTED_CODE);
+    assert_eq!(
+        error.code,
+        crate::vault::remote_lease::VAULT_REMOTE_UNSUPPORTED_CODE
+    );
     cleanup(root, task).await;
 }
 
@@ -726,14 +741,23 @@ fn the_agent_control_refusal_marker_survives_the_projection() {
         request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
         details: details.as_object().cloned().unwrap_or_default(),
     };
-    let marked = project_remote_error(error("FORBIDDEN", json!({"refusal": "agentControl", "secret": "fixture-secret"})));
-    assert_eq!(serde_json::to_value(&marked.details).unwrap(), json!({"refusal": "agentControl"}));
-    assert!(crate::agent_control::policy::is_agent_control_refusal(&marked.details));
+    let marked = project_remote_error(error(
+        "FORBIDDEN",
+        json!({"refusal": "agentControl", "secret": "fixture-secret"}),
+    ));
+    assert_eq!(
+        serde_json::to_value(&marked.details).unwrap(),
+        json!({"refusal": "agentControl"})
+    );
+    assert!(crate::agent_control::policy::is_agent_control_refusal(
+        &marked.details
+    ));
     let plain = project_remote_error(error("FORBIDDEN", json!({})));
     assert!(plain.details.is_empty());
     let other = project_remote_error(error("FORBIDDEN", json!({"refusal": "fixture-secret"})));
     assert!(other.details.is_empty());
-    let not_forbidden = project_remote_error(error("NOT_FOUND", json!({"refusal": "agentControl"})));
+    let not_forbidden =
+        project_remote_error(error("NOT_FOUND", json!({"refusal": "agentControl"})));
     assert!(not_forbidden.details.is_empty());
 }
 
@@ -763,8 +787,7 @@ async fn gatefix_journal_error_uses_the_same_safe_projection() {
     assert!(!serde_json::to_string(&result)
         .unwrap()
         .contains("fixture-secret"));
-    let OperationResult::Operation(m::Operation::Completed { outcome, .. }) = result.result
-    else {
+    let OperationResult::Operation(m::Operation::Completed { outcome, .. }) = result.result else {
         panic!("journal error");
     };
     let m::OperationOutcome::Error { error } = *outcome else {
@@ -888,7 +911,9 @@ fn file_read_routes_to_its_own_capability_without_journal() {
     let body: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
     assert_eq!(body["path"], "shot.png");
     assert_eq!(body["sessionId"], "s");
-    assert!(m::FILE_READ_JSON_MAX_BYTES > (m::FILE_READ_CHUNK_MAX_BYTES as usize / 3 + 1) * 4 + 4096);
+    assert!(
+        m::FILE_READ_JSON_MAX_BYTES > (m::FILE_READ_CHUNK_MAX_BYTES as usize / 3 + 1) * 4 + 4096
+    );
     assert!(route.idempotent, "a file read may be resent over the relay");
     let mutation = Operation::RegisterProject {
         request: m::RegisterRequest {
@@ -970,7 +995,6 @@ fn copy_error_codes_survive_the_remote_error_projection() {
         assert_eq!(error.machine_error.unwrap().code, code);
     }
 }
-
 
 #[tokio::test]
 async fn paste_upload_chunk_executes_and_returns_result() {
@@ -1694,7 +1718,10 @@ async fn dead_origin() -> String {
 async fn serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    (origin, tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }))
+    (
+        origin,
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
+    )
 }
 
 #[tokio::test]
@@ -1748,7 +1775,9 @@ async fn mutation_over_lost_direct_is_not_resent_over_relay() {
     let not_found = move || async move {
         (
             axum::http::StatusCode::NOT_FOUND,
-            Json(json!({"error":{"code":"OPERATION_NOT_FOUND","message":"missing","retryable":false,"requestId":id,"details":{}}})),
+            Json(
+                json!({"error":{"code":"OPERATION_NOT_FOUND","message":"missing","retryable":false,"requestId":id,"details":{}}}),
+            ),
         )
     };
     // The direct adapter answers reads, then drops the connection mid-mutation
@@ -1810,11 +1839,21 @@ async fn mutation_over_lost_direct_is_not_resent_over_relay() {
 #[tokio::test]
 async fn file_read_over_lost_direct_retries_once_over_relay() {
     let mut direct_caps = caps("a");
-    direct_caps["capabilities"] = json!(["directoryBrowseV1", "machineWorkspaceV1", "pairedFileReadV1"]);
+    direct_caps["capabilities"] = json!([
+        "directoryBrowseV1",
+        "machineWorkspaceV1",
+        "pairedFileReadV1"
+    ]);
     // The direct adapter answers the capability probe, then drops the file-read connection.
     let (origin, direct) = serve(
         Router::new()
-            .route("/api/v1/capabilities", get(move || { let c = direct_caps.clone(); async move { Json(c) } }))
+            .route(
+                "/api/v1/capabilities",
+                get(move || {
+                    let c = direct_caps.clone();
+                    async move { Json(c) }
+                }),
+            )
             .route(
                 "/api/v1/workspace/file-read",
                 post(|| async {
@@ -1884,7 +1923,10 @@ fn agent_control_routes_require_the_remote_capability_and_skip_the_journal() {
     let route = send.route().expect("send route");
     assert_eq!(route.capability, Some("agentControlRemoteV1"));
     let body: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
-    assert!(body.get("supervisorFence").is_none(), "a person's send carries no fence");
+    assert!(
+        body.get("supervisorFence").is_none(),
+        "a person's send carries no fence"
+    );
     assert_eq!(
         route.segments,
         vec!["agent-control", "sessions", "s-1", "send"]
@@ -1944,8 +1986,14 @@ fn agent_control_routes_require_the_remote_capability_and_skip_the_journal() {
         vec!["agent-control", "sessions", "s-1", "wait"]
     );
     assert_eq!(route.method, Method::GET);
-    assert_eq!(route.capability, Some(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY));
-    assert!(route.query.iter().any(|(key, value)| key == "instance" && value == "epoch-1"));
+    assert_eq!(
+        route.capability,
+        Some(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY)
+    );
+    assert!(route
+        .query
+        .iter()
+        .any(|(key, value)| key == "instance" && value == "epoch-1"));
     assert_eq!(route.budget_secs, Some(315));
     assert!(route.idempotent);
     assert!(route.request_id.is_none());
@@ -1975,7 +2023,10 @@ fn agent_control_spawn_rides_its_own_route_only_to_a_host_that_can_spawn() {
         fence: None,
     };
     assert!(spawn.is_mutation());
-    assert_eq!(spawn.agent_control_mutation_id().as_deref(), Some("spawn-r1"));
+    assert_eq!(
+        spawn.agent_control_mutation_id().as_deref(),
+        Some("spawn-r1")
+    );
     let route = spawn.route().expect("spawn route");
     assert_eq!(route.capability, Some("agentControlSpawnV1"));
     assert_eq!(route.segments, vec!["agent-control", "spawn"]);
@@ -2015,7 +2066,10 @@ fn a_delivery_rides_the_send_route_only_to_a_host_with_receipts() {
         fence: None,
     };
     assert!(deliver.is_mutation());
-    assert_eq!(deliver.agent_control_mutation_id().as_deref(), Some("sv-goal-r1-d1"));
+    assert_eq!(
+        deliver.agent_control_mutation_id().as_deref(),
+        Some("sv-goal-r1-d1")
+    );
     let route = deliver.route().expect("delivery route");
     assert_eq!(route.capability, Some("agentControlReceiptsV1"));
     assert_eq!(
@@ -2090,12 +2144,17 @@ async fn a_delivery_to_a_host_without_receipts_reaches_nothing_and_is_a_capabili
 #[tokio::test]
 async fn an_old_paired_host_without_ack_capability_refuses_unsupported() {
     let ack = Operation::AgentControl {
-        op: crate::agent_control::AgentControlOp::Acknowledge { session_id: "s-1".into() },
+        op: crate::agent_control::AgentControlOp::Acknowledge {
+            session_id: "s-1".into(),
+        },
         fence: None,
     };
     let route = ack.route().expect("ack route");
     assert_eq!(route.capability, Some("agentControlAckV1"));
-    assert_eq!(route.segments, vec!["agent-control", "sessions", "s-1", "ack"]);
+    assert_eq!(
+        route.segments,
+        vec!["agent-control", "sessions", "s-1", "ack"]
+    );
     assert_eq!(route.method, Method::POST);
     let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = hits.clone();
@@ -2111,10 +2170,17 @@ async fn an_old_paired_host_without_ack_capability_refuses_unsupported() {
     );
     // The fixture host advertises no agent-control capability, like a host from before acks.
     let (root, service, host, task) = fixture(ack_route).await;
-    let error = MachineClient::new().execute(&service, request(&host, ack)).await.unwrap_err();
+    let error = MachineClient::new()
+        .execute(&service, request(&host, ack))
+        .await
+        .unwrap_err();
     cleanup(root, task).await;
     assert_eq!(error.code, "PAIRED_HOST_CAPABILITY_UNAVAILABLE");
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was forwarded");
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "nothing was forwarded"
+    );
     assert_eq!(
         crate::remote::server::agent_control_service::forward_code(&error.code),
         "UNSUPPORTED"
@@ -2173,11 +2239,17 @@ fn discover_repos_route_and_desktop_id_rewrite() {
         mapped.repos[0].registered_workspace_id,
         Some(super::projects::id("host-1", "project-a"))
     );
-    assert_eq!(mapped.repos[0].remote_workspace_id.as_deref(), Some("project-a"));
+    assert_eq!(
+        mapped.repos[0].remote_workspace_id.as_deref(),
+        Some("project-a")
+    );
     assert!(mapped.repos[1].registered_workspace_id.is_none());
     let encoded = serde_json::to_value(&mapped.repos[1]).unwrap();
     assert!(encoded.get("registeredWorkspaceId").is_none());
-    assert_eq!(encoded["target"], json!({"kind": "pairedDaemon", "hostId": "host-1"}));
+    assert_eq!(
+        encoded["target"],
+        json!({"kind": "pairedDaemon", "hostId": "host-1"})
+    );
 }
 
 fn layout_tab(id: &str, session: &str) -> m::SharedTab {
@@ -2202,7 +2274,10 @@ fn layout_operations_route_to_the_layout_capability() {
     assert_eq!(route.capability, Some("layoutSyncV1"));
     assert_eq!(route.segments, vec!["workspace", "layout"]);
     assert_eq!(route.method, Method::GET);
-    assert_eq!(route.query, vec![("workspaceId".to_string(), "ws-1".to_string())]);
+    assert_eq!(
+        route.query,
+        vec![("workspaceId".to_string(), "ws-1".to_string())]
+    );
     // A plain read is not a poll: no budget override, the transport default applies.
     assert_eq!(route.budget_secs, None);
     assert!(!route.conflict_is_answer);
@@ -2282,7 +2357,10 @@ fn layout_operations_route_to_the_layout_capability() {
         tabs: vec![],
     };
     let route = scoped_write.route().expect("route succeeds");
-    assert!(route.query.is_empty(), "the selector rides the body, not the query");
+    assert!(
+        route.query.is_empty(),
+        "the selector rides the body, not the query"
+    );
     let body: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
     assert_eq!(body["worktreeKey"], "wt:feature-a");
     assert_eq!(body["baseRevision"], 1);

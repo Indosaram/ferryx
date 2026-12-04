@@ -106,7 +106,9 @@ impl RemoteVaultBroker {
 
     #[must_use]
     pub fn grant_expiry(&self, lease_id: &Uuid) -> Option<i64> {
-        self.lock_grants().get(lease_id).map(|grant| grant.expires_at)
+        self.lock_grants()
+            .get(lease_id)
+            .map(|grant| grant.expires_at)
     }
 
     /// The machine id and attach public key this broker opens grants with: the only values the
@@ -241,7 +243,9 @@ impl RemoteVaultBroker {
     fn inspect_purpose_for_exec(&self, lease_id: Uuid) -> Result<Purpose, RemoteLeaseError> {
         let now = (self.now_fn)();
         let mut grants = self.lock_grants();
-        Ok(active_grant_mut(&mut grants, lease_id, now)?.purpose.clone())
+        Ok(active_grant_mut(&mut grants, lease_id, now)?
+            .purpose
+            .clone())
     }
 
     fn reserve_use_for_exec(
@@ -286,8 +290,8 @@ async fn hash_program_off_executor(
     program_path: std::path::PathBuf,
 ) -> Result<(std::path::PathBuf, [u8; 32]), RemoteLeaseError> {
     tokio::task::spawn_blocking(move || {
-        let canonical = std::fs::canonicalize(&program_path)
-            .map_err(|_| RemoteLeaseError::ProgramChanged)?;
+        let canonical =
+            std::fs::canonicalize(&program_path).map_err(|_| RemoteLeaseError::ProgramChanged)?;
         let sha256 = hash_executable(&canonical).map_err(|_| RemoteLeaseError::ProgramChanged)?;
         Ok((canonical, sha256))
     })
