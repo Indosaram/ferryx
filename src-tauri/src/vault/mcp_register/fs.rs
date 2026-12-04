@@ -70,35 +70,39 @@ fn resolve_mhc_config_path(home: &Path, isolated: bool) -> PathBuf {
     maho_file
 }
 
-/// Resolves the stable `ferryx-cli` path written into MCP configs:
-/// 1. `$FERRYX_CLI_PATH` when set and non-empty.
-/// 2. `<home>/.local/bin/ferryx-cli` on unix when that stable alias exists.
-/// 3. Sibling `ferryx-cli` / `ferryx-cli.exe` beside `std::env::current_exe()`.
-/// 4. Bare `ferryx-cli` / `ferryx-cli.exe` for `PATH` lookup.
+/// Resolves the stable `ferryx-cli` alias written into MCP configs.
+///
+/// The daemon runs from a generation-keyed staged copy whose path changes on every update, so an
+/// MCP entry naming `current_exe()` would go stale after one upgrade. Registrations therefore name
+/// the install alias `scripts/install.sh` writes (`$HOME/.local/bin/ferryx-cli`, or
+/// `/usr/local/bin/ferryx-cli`), which survives updates the way `hook_command` survives them:
+/// 1. `$FERRYX_CLI_PATH` when set and non-empty (packagers and tests pin the alias this way).
+/// 2. `<home>/.local/bin/ferryx-cli` when that alias exists.
+/// 3. `/usr/local/bin/ferryx-cli` when that alias exists.
+/// 4. Bare `ferryx-cli` / `ferryx-cli.exe` for `PATH` lookup, which is stable without a path.
+///
+/// A sibling of `current_exe()` is deliberately not used: that is the build artifact path the plan
+/// rules out.
 #[must_use]
 pub fn stable_ferryx_cli_path(home: Option<&Path>) -> PathBuf {
     if let Some(raw) = std::env::var_os(FERRYX_CLI_PATH_ENV).filter(|v| !v.is_empty()) {
         return PathBuf::from(raw);
     }
     #[cfg(unix)]
-    if let Some(home) = home {
-        let alias = home.join(".local").join("bin").join("ferryx-cli");
-        if alias.is_file() {
-            return alias;
+    {
+        let mut candidates: Vec<PathBuf> = Vec::with_capacity(2);
+        if let Some(home) = home {
+            candidates.push(home.join(".local").join("bin").join("ferryx-cli"));
+        }
+        candidates.push(PathBuf::from("/usr/local/bin/ferryx-cli"));
+        for alias in candidates {
+            if alias.is_file() {
+                return alias;
+            }
         }
     }
     #[cfg(not(unix))]
     let _ = home;
-    if let Ok(current) = std::env::current_exe() {
-        if let Some(dir) = current.parent() {
-            for name in ["ferryx-cli", "ferryx-cli.exe"] {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    return fs::canonicalize(&candidate).unwrap_or(candidate);
-                }
-            }
-        }
-    }
     PathBuf::from(if cfg!(windows) { "ferryx-cli.exe" } else { "ferryx-cli" })
 }
 

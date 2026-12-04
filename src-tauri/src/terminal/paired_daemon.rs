@@ -363,7 +363,7 @@ impl Proxy {
             MaybeTlsStream::Plain(PairedStream::Net(socket)) => socket.peer_addr(),
             MaybeTlsStream::Rustls(socket) => match &socket.get_ref().0 {
                 PairedStream::Net(socket) => socket.peer_addr(),
-                PairedStream::Tunnel(_) => return Err("QA_LOOPBACK_REQUIRED"),
+                PairedStream::Tunnel(_) | PairedStream::Mux(_) => return Err("QA_LOOPBACK_REQUIRED"),
             },
             _ => return Err("QA_LOOPBACK_REQUIRED"),
         }.map_err(|_| "OWNER_UNAVAILABLE")?;
@@ -384,7 +384,7 @@ impl Proxy {
             MaybeTlsStream::Plain(PairedStream::Net(socket)) => socket.peer_addr(),
             MaybeTlsStream::Rustls(socket) => match &socket.get_ref().0 {
                 PairedStream::Net(socket) => socket.peer_addr(),
-                PairedStream::Tunnel(_) => return Err("QA_LOOPBACK_REQUIRED"),
+                PairedStream::Tunnel(_) | PairedStream::Mux(_) => return Err("QA_LOOPBACK_REQUIRED"),
             },
             _ => return Err("QA_LOOPBACK_REQUIRED"),
         }.map_err(|_| "OWNER_UNAVAILABLE")?;

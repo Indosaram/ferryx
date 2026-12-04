@@ -20,6 +20,7 @@ pub use fs::{stable_ferryx_cli_path, FERRYX_CLI_PATH_ENV};
 pub use types::{
     AgentRegistrationStatus, InstallMethod, InstallOptions, InstallResult, McpAgent,
     McpRegisterError, RegistrationState, UninstallResult, MCP_ARGS, MCP_SERVER_NAME,
+    UNSUPPORTED_AGENTS,
 };
 
 use formats::{inspect_text, merge_text, remove_text, EntryStatus};
@@ -72,20 +73,20 @@ pub fn install_with_options(
         EntryStatus::FerryxOwned { .. } | EntryStatus::Absent => {}
     }
 
-    let mut backup_path: Option<PathBuf> = None;
-    if matches!(existing_status, EntryStatus::Absent) {
+    // The agent's own CLI rewrites its config file wholesale, so it is only safe when the file does
+    // not exist yet: a first registration by `claude mcp add` creates a canonical file with nothing
+    // to preserve. Once the user has a config, Ferryx splices the entry in place instead, which is
+    // the only way their comments, key order and layout stay byte-identical.
+    if existing_raw.is_none() {
         if let Some((program, args)) = opts.agent.cli_add_spec(&cli_path_str) {
             if cli_runner.is_available(program) {
-                if existing_raw.is_some() {
-                    backup_path = Some(create_backup(&config_path)?);
-                }
                 match cli_runner.run(program, &args, opts.home_override) {
                     Ok(output) if output.success() => {
                         return Ok(InstallResult {
                             agent: opts.agent,
                             method: InstallMethod::Cli,
                             config_path,
-                            backup_path,
+                            backup_path: None,
                         });
                     }
                     Ok(output) => {
@@ -107,9 +108,11 @@ pub fn install_with_options(
     let merged = merge_text(opts.agent.format(), existing_raw.as_deref(), &cli_path_str).map_err(
         |detail| McpRegisterError::ConfigUnparsable { path: config_path.clone(), detail },
     )?;
-    if existing_raw.is_some() && backup_path.is_none() {
-        backup_path = Some(create_backup(&config_path)?);
-    }
+    let backup_path = if existing_raw.is_some() {
+        Some(create_backup(&config_path)?)
+    } else {
+        None
+    };
     write_atomic(&config_path, &merged)?;
     Ok(InstallResult {
         agent: opts.agent,
@@ -170,15 +173,25 @@ pub fn uninstall(
     }
 }
 
+/// Every agent's [`uninstall`] outcome plus the first failure, if any.
+///
+/// One agent's unreadable config must not hide the registrations that were actually removed, so
+/// [`uninstall_all`] reports both: callers print the cleanups and the failure together.
+#[derive(Debug)]
+pub struct UninstallAllOutcome {
+    pub outcomes: Vec<UninstallResult>,
+    pub error: Option<McpRegisterError>,
+}
+
 /// Removes Ferryx-owned `ferryx-vault` registrations across every supported agent.
-/// Continues past any single agent's unparsable file so healthy configs are still cleaned up,
-/// then returns the first error encountered.
-pub fn uninstall_all(home_override: Option<&Path>) -> Result<Vec<UninstallResult>, McpRegisterError> {
-    let mut results = Vec::with_capacity(McpAgent::ALL.len());
+/// Continues past any single agent's unparsable file so healthy configs are still cleaned up; the
+/// first error is returned alongside the outcomes instead of replacing them.
+pub fn uninstall_all(home_override: Option<&Path>) -> UninstallAllOutcome {
+    let mut outcomes = Vec::with_capacity(McpAgent::ALL.len());
     let mut first_error: Option<McpRegisterError> = None;
     for agent in McpAgent::ALL {
         match uninstall(agent, home_override) {
-            Ok(outcome) => results.push(outcome),
+            Ok(outcome) => outcomes.push(outcome),
             Err(error) => {
                 if first_error.is_none() {
                     first_error = Some(error);
@@ -186,30 +199,29 @@ pub fn uninstall_all(home_override: Option<&Path>) -> Result<Vec<UninstallResult
             }
         }
     }
-    match first_error {
-        Some(error) => Err(error),
-        None => Ok(results),
-    }
+    UninstallAllOutcome { outcomes, error: first_error }
 }
 
-/// Lists registration state (`enabled`, `disabled`, or `user-modified`) for every supported agent.
+/// Lists registration state (`enabled`, `disabled`, or `user-modified`) for every supported agent,
+/// then one explicit `supported: false` row for every agent Ferryx knows but cannot register.
 pub fn list_registrations(
     home_override: Option<&Path>,
 ) -> Result<Vec<AgentRegistrationStatus>, McpRegisterError> {
     let home = resolve_home(home_override)?;
     let isolated = home_override.is_some();
-    let mut out = Vec::with_capacity(McpAgent::ALL.len());
+    let mut out = Vec::with_capacity(McpAgent::ALL.len() + UNSUPPORTED_AGENTS.len());
     for agent in McpAgent::ALL {
         let config_path = config_path_for(agent, &home, isolated);
         out.push(inspect_agent_status(agent, config_path));
     }
+    out.extend(UNSUPPORTED_AGENTS.iter().map(|name| AgentRegistrationStatus::unsupported(name)));
     Ok(out)
 }
 
 fn inspect_agent_status(agent: McpAgent, config_path: PathBuf) -> AgentRegistrationStatus {
     match read_existing_utf8(&config_path) {
         Ok(None) => AgentRegistrationStatus {
-            agent,
+            agent: agent.as_str().to_owned(),
             enabled: false,
             supported: true,
             state: RegistrationState::Disabled,
@@ -227,7 +239,7 @@ fn inspect_agent_status(agent: McpAgent, config_path: PathBuf) -> AgentRegistrat
                 status_ok(agent, config_path, RegistrationState::UserModified)
             }
             Err(detail) => AgentRegistrationStatus {
-                agent,
+                agent: agent.as_str().to_owned(),
                 enabled: false,
                 supported: true,
                 state: RegistrationState::Disabled,
@@ -238,7 +250,7 @@ fn inspect_agent_status(agent: McpAgent, config_path: PathBuf) -> AgentRegistrat
             },
         },
         Err(error) => AgentRegistrationStatus {
-            agent,
+            agent: agent.as_str().to_owned(),
             enabled: false,
             supported: true,
             state: RegistrationState::Disabled,
@@ -256,7 +268,7 @@ fn status_ok(
     state: RegistrationState,
 ) -> AgentRegistrationStatus {
     AgentRegistrationStatus {
-        agent,
+        agent: agent.as_str().to_owned(),
         enabled: state == RegistrationState::Enabled,
         supported: true,
         state,

@@ -14,6 +14,27 @@ pub const MCP_SERVER_NAME: &str = "ferryx-vault";
 /// Subcommand arguments passed to `ferryx-cli`.
 pub const MCP_ARGS: [&str; 2] = ["vault", "mcp"];
 
+/// Agents Ferryx detects and runs but has no safe MCP registration path for.
+///
+/// They are listed explicitly rather than omitted: the settings surface must be able to say "this
+/// agent has no MCP support" instead of silently leaving the row out, and never show a
+/// half-configured toggle. Names match `crate::agent_detect::registry` ids.
+pub const UNSUPPORTED_AGENTS: [&str; 13] = [
+    "antigravity",
+    "aider",
+    "cline",
+    "copilot",
+    "crush",
+    "cursor",
+    "droid",
+    "gjc",
+    "grok",
+    "kimi",
+    "omo",
+    "omp",
+    "pi",
+];
+
 /// Agents whose MCP configuration Ferryx knows how to register safely.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -115,19 +136,45 @@ pub enum RegistrationState {
 }
 
 /// Per-agent status returned by [`super::list_registrations`].
+///
+/// `agent` is a name rather than [`McpAgent`] so an agent Ferryx detects but cannot register for
+/// appears as an explicit `supported: false` row instead of being absent from the list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRegistrationStatus {
-    pub agent: McpAgent,
+    pub agent: String,
     pub enabled: bool,
     pub supported: bool,
     pub state: RegistrationState,
+    /// Config file this agent would be registered in; empty for an unsupported agent, which has none.
+    #[serde(default, skip_serializing_if = "config_path_is_empty")]
     pub config_path: PathBuf,
     pub config_exists: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+}
+
+impl AgentRegistrationStatus {
+    /// The explicit "no MCP support" row for an agent Ferryx detects but cannot register.
+    #[must_use]
+    pub fn unsupported(agent: &str) -> Self {
+        Self {
+            agent: agent.to_owned(),
+            enabled: false,
+            supported: false,
+            state: RegistrationState::Disabled,
+            config_path: PathBuf::new(),
+            config_exists: false,
+            error_code: None,
+            error_message: None,
+        }
+    }
+}
+
+fn config_path_is_empty(path: &Path) -> bool {
+    path.as_os_str().is_empty()
 }
 
 /// Mechanism that performed an install.

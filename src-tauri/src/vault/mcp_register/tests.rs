@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use super::*;
+use super::formats::is_ferryx_cli_executable;
 
 #[derive(Default)]
 struct RecordingCliRunner {
@@ -69,6 +70,214 @@ fn parse_rejects_unsupported_agents() {
 }
 
 #[test]
+fn list_registrations_names_every_unsupported_agent_explicitly() {
+    let home = TempDir::new().unwrap();
+    let list = list_registrations(Some(home.path())).unwrap();
+
+    for agent in McpAgent::ALL {
+        let row = list.iter().find(|item| item.agent == agent.as_str()).expect("supported row");
+        assert!(row.supported, "{agent} is supported");
+    }
+    for name in UNSUPPORTED_AGENTS {
+        let row = list.iter().find(|item| item.agent == name).expect("unsupported row");
+        assert!(!row.supported, "{name} must be listed as unsupported");
+        assert!(!row.enabled, "{name} is never enableable");
+        assert_eq!(row.state, RegistrationState::Disabled);
+        assert!(row.config_path.as_os_str().is_empty(), "{name} names no config path");
+    }
+    assert_eq!(list.len(), McpAgent::ALL.len() + UNSUPPORTED_AGENTS.len());
+
+    let mut names: Vec<&str> = list.iter().map(|row| row.agent.as_str()).collect();
+    let sorted = {
+        let mut copy = names.clone();
+        copy.sort_unstable();
+        copy
+    };
+    assert_ne!(names, sorted, "rows keep supported-first order");
+    names.dedup();
+    assert_eq!(names.len(), list.len(), "no agent is listed twice");
+}
+
+#[test]
+fn install_and_uninstall_leave_non_ferryx_bytes_identical() {
+    let home = TempDir::new().unwrap();
+    let json_path = home.path().join(".claude.json");
+    let json_initial = concat!(
+        "{\n",
+        "  \"$schema\": \"https://example.invalid/claude.json\",\n",
+        "  \"theme\" :   \"dark\",\n",
+        "  \"mcpServers\": {\n",
+        "    \"mahord\": { \"command\": \"/opt/maho-client\", \"args\": [\"--mcp\"], \"env\": {\"A\": \"1\"} },\n",
+        "    \"zeta\": {\n",
+        "      \"command\": \"/usr/bin/zeta\",\n",
+        "      \"args\": []\n",
+        "    }\n",
+        "  },\n",
+        "  \"permissions\": {\"allow\": [\"Bash\"]}\n",
+        "}\n",
+    );
+    fs::write(&json_path, json_initial).unwrap();
+
+    install_at(McpAgent::Claude, home.path(), "/opt/ferryx/ferryx-cli", &NoCliRunner).unwrap();
+    let installed = fs::read_to_string(&json_path).unwrap();
+    // Everything the user wrote survives verbatim, including the odd spacing after "theme".
+    for fragment in [
+        "\"$schema\": \"https://example.invalid/claude.json\"",
+        "\"theme\" :   \"dark\"",
+        "\"mahord\": { \"command\": \"/opt/maho-client\", \"args\": [\"--mcp\"], \"env\": {\"A\": \"1\"} }",
+        "      \"command\": \"/usr/bin/zeta\",\n      \"args\": []\n",
+        "\"permissions\": {\"allow\": [\"Bash\"]}",
+    ] {
+        assert!(installed.contains(fragment), "install preserved {fragment:?} in:\n{installed}");
+    }
+
+    uninstall(McpAgent::Claude, Some(home.path())).unwrap();
+    assert_eq!(
+        fs::read_to_string(&json_path).unwrap(),
+        json_initial,
+        "uninstall restores the original bytes exactly"
+    );
+}
+
+#[test]
+fn codex_install_and_uninstall_preserve_comments_and_layout_byte_for_byte() {
+    let home = TempDir::new().unwrap();
+    let codex_dir = home.path().join(".codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let cfg = codex_dir.join("config.toml");
+    let initial = concat!(
+        "# Codex config, hand written.\n",
+        "model = \"o3\"   # pinned on purpose\n",
+        "\n",
+        "[mcp_servers.mahord]\n",
+        "# the editor bridge\n",
+        "command = \"/opt/maho-client\"\n",
+        "args = [\"--mcp\"]\n",
+        "\n",
+        "[profiles.fast]\n",
+        "model = \"o4-mini\"\n",
+    );
+    fs::write(&cfg, initial).unwrap();
+
+    install_at(McpAgent::Codex, home.path(), "/opt/ferryx/ferryx-cli", &NoCliRunner).unwrap();
+    let installed = fs::read_to_string(&cfg).unwrap();
+    for fragment in [
+        "# Codex config, hand written.\n",
+        "model = \"o3\"   # pinned on purpose\n",
+        "[mcp_servers.mahord]\n# the editor bridge\ncommand = \"/opt/maho-client\"\nargs = [\"--mcp\"]\n",
+        "[profiles.fast]\nmodel = \"o4-mini\"\n",
+        "[mcp_servers.ferryx-vault]\ncommand = \"/opt/ferryx/ferryx-cli\"\n",
+    ] {
+        assert!(installed.contains(fragment), "install preserved {fragment:?} in:\n{installed}");
+    }
+    let table: toml::Table = toml::from_str(&installed).unwrap();
+    assert_eq!(table["mcp_servers"]["ferryx-vault"]["command"].as_str(), Some("/opt/ferryx/ferryx-cli"));
+
+    uninstall(McpAgent::Codex, Some(home.path())).unwrap();
+    assert_eq!(
+        fs::read_to_string(&cfg).unwrap(),
+        initial,
+        "comments, spacing and the separator blank line survive uninstall"
+    );
+}
+
+#[test]
+fn opencode_install_and_uninstall_preserve_sibling_bytes() {
+    let home = TempDir::new().unwrap();
+    let oc_dir = home.path().join(".config").join("opencode");
+    fs::create_dir_all(&oc_dir).unwrap();
+    let cfg = oc_dir.join("opencode.json");
+    let initial = "{\n\t\"$schema\": \"https://opencode.ai/config.json\",\n\t\"mcp\": {\n\t\t\"mahord\": {\"type\": \"local\", \"command\": [\"/bin/maho\"]}\n\t}\n}\n";
+    fs::write(&cfg, initial).unwrap();
+
+    install_at(McpAgent::OpenCode, home.path(), "/opt/ferryx/ferryx-cli", &NoCliRunner).unwrap();
+    let installed = fs::read_to_string(&cfg).unwrap();
+    assert!(installed.contains("\"mahord\": {\"type\": \"local\", \"command\": [\"/bin/maho\"]}"), "{installed}");
+    assert!(installed.contains("\"$schema\": \"https://opencode.ai/config.json\""), "{installed}");
+
+    uninstall(McpAgent::OpenCode, Some(home.path())).unwrap();
+    assert_eq!(fs::read_to_string(&cfg).unwrap(), initial);
+}
+
+#[test]
+fn stale_ferryx_entry_is_replaced_and_only_its_bytes_change() {
+    let home = TempDir::new().unwrap();
+    let cfg = home.path().join(".claude.json");
+    let initial = concat!(
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"mahord\": {\"command\": \"/opt/maho-client\", \"args\": []},\n",
+        "    \"ferryx-vault\": {\n",
+        "      \"command\": \"/old/gen/ferryx-cli\",\n",
+        "      \"args\": [\"vault\", \"mcp\"]\n",
+        "    }\n",
+        "  }\n",
+        "}\n",
+    );
+    fs::write(&cfg, initial).unwrap();
+
+    let updated = install_at(McpAgent::Claude, home.path(), "/new/gen/ferryx-cli", &NoCliRunner).unwrap();
+    assert_eq!(updated.method, InstallMethod::ConfigFile);
+    let installed = fs::read_to_string(&cfg).unwrap();
+    assert!(installed.contains("\"mahord\": {\"command\": \"/opt/maho-client\", \"args\": []}"), "{installed}");
+    assert!(
+        installed.starts_with("{\n  \"mcpServers\": {\n    \"mahord\": {\"command\": \"/opt/maho-client\", \"args\": []},\n    \"ferryx-vault\": {\n"),
+        "the preceding bytes are untouched and the entry only swaps its value:\n{installed}"
+    );
+    assert!(installed.ends_with("\n  }\n}\n"), "the trailing bytes are untouched:\n{installed}");
+    assert!(installed.contains("\"command\": \"/new/gen/ferryx-cli\""), "{installed}");
+
+    uninstall(McpAgent::Claude, Some(home.path())).unwrap();
+    let after = fs::read_to_string(&cfg).unwrap();
+    assert!(after.contains("\"mahord\": {\"command\": \"/opt/maho-client\", \"args\": []}"), "{after}");
+    assert!(!after.contains("ferryx-vault"), "{after}");
+    let parsed: Value = serde_json::from_str(&after).unwrap();
+    assert_eq!(parsed["mcpServers"].as_object().unwrap().len(), 1);
+}
+
+#[test]
+fn an_unrelated_ferryx_binary_is_not_treated_as_owned() {
+    let home = TempDir::new().unwrap();
+    let cfg = home.path().join(".claude.json");
+    let foreign = concat!(
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"ferryx-vault\": {\"command\": \"/opt/other/ferryx\", \"args\": [\"vault\", \"mcp\"]}\n",
+        "  }\n",
+        "}\n",
+    );
+    fs::write(&cfg, foreign).unwrap();
+
+    let err = install_at(McpAgent::Claude, home.path(), "/opt/ferryx/ferryx-cli", &NoCliRunner).unwrap_err();
+    assert_eq!(err.code(), "NAME_TAKEN", "another vendor's `ferryx` binary is not ours");
+    assert_eq!(fs::read_to_string(&cfg).unwrap(), foreign);
+
+    let removed = uninstall(McpAgent::Claude, Some(home.path())).unwrap();
+    assert!(!removed.removed);
+    assert!(removed.preserved_user_entry);
+    assert_eq!(fs::read_to_string(&cfg).unwrap(), foreign);
+}
+
+#[test]
+fn only_the_cli_basename_counts_as_a_ferryx_executable() {
+    for owned in ["ferryx-cli", "/usr/local/bin/ferryx-cli", "C:\\Ferryx\\ferryx-cli.exe", "  ferryx-cli  "] {
+        assert!(is_ferryx_cli_executable(owned), "{owned} is the CLI");
+    }
+    for foreign in [
+        "",
+        "ferryx",
+        "/opt/ferryx/ferryx",
+        "ferryx-daemon",
+        "my-ferryx-cli",
+        "ferryx-cli-helper",
+        "ferryx-cli.bak",
+        "/opt/ferryx/tools/ferryx-cli-wrapper",
+    ] {
+        assert!(!is_ferryx_cli_executable(foreign), "{foreign:?} is not the CLI");
+    }
+}
+
+#[test]
 fn claude_install_alongside_mahord_merges_and_creates_backup() {
     let home = TempDir::new().unwrap();
     let cfg = home.path().join(".claude.json");
@@ -128,7 +337,7 @@ fn user_edited_entry_returns_name_taken_on_install_and_survives_uninstall() {
     assert!(backups_in(home.path(), ".claude.json").is_empty());
 
     let list = list_registrations(Some(home.path())).unwrap();
-    let claude = list.iter().find(|item| item.agent == McpAgent::Claude).unwrap();
+    let claude = list.iter().find(|item| item.agent == McpAgent::Claude.as_str()).unwrap();
     assert_eq!(claude.state, RegistrationState::UserModified);
 }
 
@@ -157,19 +366,18 @@ fn unparsable_config_returns_config_unparsable_and_creates_no_backup() {
     assert!(backups_in(&codex_dir, "config.toml").is_empty());
 
     let list = list_registrations(Some(home.path())).unwrap();
-    let claude_status = list.iter().find(|item| item.agent == McpAgent::Claude).unwrap();
+    let claude_status = list.iter().find(|item| item.agent == McpAgent::Claude.as_str()).unwrap();
     assert_eq!(claude_status.error_code.as_deref(), Some("CONFIG_UNPARSABLE"));
 }
 
 #[test]
 fn stub_claude_and_codex_cli_runners_record_exact_argv() {
     let home = TempDir::new().unwrap();
-    fs::write(home.path().join(".claude.json"), "{\"mcpServers\":{\"mahord\":{\"command\":\"/bin/maho\",\"args\":[]}}}\n").unwrap();
 
     let runner = RecordingCliRunner::with_available(&["claude", "codex"]);
     let claude = install_at(McpAgent::Claude, home.path(), "/usr/local/bin/ferryx-cli", &runner).unwrap();
     assert_eq!(claude.method, InstallMethod::Cli);
-    assert!(claude.backup_path.is_some(), "existing config must be backed up before CLI runs");
+    assert!(claude.backup_path.is_none(), "a first registration has nothing to back up");
 
     let codex = install_at(McpAgent::Codex, home.path(), "/usr/local/bin/ferryx-cli", &runner).unwrap();
     assert_eq!(codex.method, InstallMethod::Cli);
@@ -180,6 +388,32 @@ fn stub_claude_and_codex_cli_runners_record_exact_argv() {
     assert_eq!(calls[0].1, vec!["mcp", "add", "--scope", "user", "ferryx-vault", "--", "/usr/local/bin/ferryx-cli", "vault", "mcp"]);
     assert_eq!(calls[1].0, "codex");
     assert_eq!(calls[1].1, vec!["mcp", "add", "ferryx-vault", "--", "/usr/local/bin/ferryx-cli", "vault", "mcp"]);
+}
+
+#[test]
+fn an_existing_config_is_spliced_byte_identically_instead_of_handed_to_the_agent_cli() {
+    let home = TempDir::new().unwrap();
+    // The user's own file: unusual spacing and an inline section the agent CLI would rewrite/reorder.
+    let original = "{\n    \"mcpServers\": {\"mahord\" : {\"command\":\"/bin/maho\",\"args\":[]}},\n    \"theme\": \"dark\"\n}\n";
+    let cfg = home.path().join(".claude.json");
+    fs::write(&cfg, original).unwrap();
+
+    let runner = RecordingCliRunner::with_available(&["claude"]);
+    let outcome = install_at(McpAgent::Claude, home.path(), "/usr/local/bin/ferryx-cli", &runner).unwrap();
+    assert_eq!(outcome.method, InstallMethod::ConfigFile, "the agent CLI would rewrite the file");
+    assert!(runner.recorded().is_empty(), "the agent CLI must not run over a user file");
+    assert!(outcome.backup_path.is_some(), "an existing config is backed up before the write");
+
+    let after = fs::read_to_string(&cfg).unwrap();
+    // Everything the user wrote outside the Ferryx entry is byte-identical.
+    // The user's own member keeps its exact bytes; the Ferryx entry is appended after it inside
+    // the same section, so only the section's closing brace moves.
+    assert!(after.contains("{\"mahord\" : {\"command\":\"/bin/maho\",\"args\":[]}"), "{after}");
+    assert!(after.contains("\"theme\": \"dark\""), "{after}");
+    assert!(after.starts_with("{\n    \"mcpServers\": {\"mahord\" : {\"command\":\"/bin/maho\",\"args\":[]},\n"), "{after}");
+    assert!(after.ends_with("}\n"), "{after}");
+    let parsed: Value = serde_json::from_str(&after).unwrap();
+    assert!(parsed["mcpServers"].get("ferryx-vault").is_some());
 }
 
 #[test]
@@ -225,14 +459,15 @@ fn opencode_mhc_list_and_uninstall_all_respect_ownership() {
     install_at(McpAgent::Mhc, home.path(), "/opt/ferryx/ferryx-cli", &NoCliRunner).unwrap();
 
     let list = list_registrations(Some(home.path())).unwrap();
-    let state_of = |a: McpAgent| list.iter().find(|r| r.agent == a).unwrap().state;
+    let state_of = |a: McpAgent| list.iter().find(|r| r.agent == a.as_str()).unwrap().state;
     assert_eq!(state_of(McpAgent::Claude), RegistrationState::Enabled);
     assert_eq!(state_of(McpAgent::Codex), RegistrationState::UserModified);
     assert_eq!(state_of(McpAgent::OpenCode), RegistrationState::Enabled);
     assert_eq!(state_of(McpAgent::Mhc), RegistrationState::Enabled);
 
-    let removed = uninstall_all(Some(home.path())).unwrap();
-    let by_agent = |a: McpAgent| removed.iter().find(|r| r.agent == a).unwrap();
+    let sweep = uninstall_all(Some(home.path()));
+    assert!(sweep.error.is_none(), "every config here parses: {:?}", sweep.error);
+    let by_agent = |a: McpAgent| sweep.outcomes.iter().find(|r| r.agent == a).unwrap();
     assert!(by_agent(McpAgent::Claude).removed);
     assert!(by_agent(McpAgent::OpenCode).removed);
     assert!(by_agent(McpAgent::Mhc).removed);
@@ -245,6 +480,46 @@ fn opencode_mhc_list_and_uninstall_all_respect_ownership() {
 }
 
 #[test]
+fn uninstall_all_keeps_successful_cleanups_when_one_config_is_unparsable() {
+    let home = TempDir::new().unwrap();
+    fs::write(home.path().join(".claude.json"), "{ not valid json").unwrap();
+    let oc_dir = home.path().join(".config").join("opencode");
+    fs::create_dir_all(&oc_dir).unwrap();
+    fs::write(
+        oc_dir.join("opencode.json"),
+        "{\"mcp\":{\"mahord\":{\"type\":\"local\",\"command\":[\"/bin/maho\"]}}}\n",
+    )
+    .unwrap();
+    install_at(McpAgent::OpenCode, home.path(), "/opt/ferryx/ferryx-cli", &NoCliRunner).unwrap();
+
+    let sweep = uninstall_all(Some(home.path()));
+    let error = sweep.error.expect("the unparsable claude config is reported");
+    assert_eq!(error.code(), "CONFIG_UNPARSABLE");
+
+    let opencode = sweep
+        .outcomes
+        .iter()
+        .find(|item| item.agent == McpAgent::OpenCode)
+        .expect("opencode was still cleaned up");
+    assert!(opencode.removed, "a sibling failure must not discard this cleanup");
+    assert!(
+        !sweep.outcomes.iter().any(|item| item.agent == McpAgent::Claude),
+        "the failed agent contributes no outcome"
+    );
+
+    let oc_after: Value =
+        serde_json::from_str(&fs::read_to_string(oc_dir.join("opencode.json")).unwrap()).unwrap();
+    assert!(oc_after["mcp"].get("mahord").is_some());
+    assert!(oc_after["mcp"].get("ferryx-vault").is_none());
+    assert_eq!(
+        fs::read_to_string(home.path().join(".claude.json")).unwrap(),
+        "{ not valid json",
+        "an unparsable config is never rewritten"
+    );
+    assert!(backups_in(home.path(), ".claude.json").is_empty());
+}
+
+#[test]
 fn upgraded_ferryx_cli_path_stays_owned_and_updates_with_backup() {
     let home = TempDir::new().unwrap();
     install_at(McpAgent::Claude, home.path(), "/opt/ferryx/gen1/ferryx-cli", &NoCliRunner).unwrap();
@@ -253,6 +528,100 @@ fn upgraded_ferryx_cli_path_stays_owned_and_updates_with_backup() {
     assert!(updated.backup_path.is_some());
     let parsed: Value = serde_json::from_str(&fs::read_to_string(home.path().join(".claude.json")).unwrap()).unwrap();
     assert_eq!(parsed["mcpServers"]["ferryx-vault"]["command"], "/opt/ferryx/gen2/ferryx-cli");
+}
+
+#[cfg(unix)]
+#[test]
+fn registration_names_the_stable_install_alias_not_a_build_artifact() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os(FERRYX_CLI_PATH_ENV).is_some_and(|value| !value.is_empty()) {
+        return; // the override wins by contract; this test covers the alias path
+    }
+    let home = TempDir::new().unwrap();
+    let alias_dir = home.path().join(".local").join("bin");
+    fs::create_dir_all(&alias_dir).unwrap();
+    let alias = alias_dir.join("ferryx-cli");
+    fs::write(&alias, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&alias, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(
+        stable_ferryx_cli_path(Some(home.path())),
+        alias,
+        "the install alias wins over any build path"
+    );
+
+    let outcome = install(McpAgent::Claude, Some(home.path()), &NoCliRunner).unwrap();
+    let config: Value =
+        serde_json::from_str(&fs::read_to_string(&outcome.config_path).unwrap()).unwrap();
+    assert_eq!(
+        config["mcpServers"]["ferryx-vault"]["command"],
+        alias.to_string_lossy().as_ref(),
+        "the config names the alias that survives updates"
+    );
+}
+
+#[test]
+fn the_resolved_cli_path_is_never_the_running_build_artifact() {
+    if std::env::var_os(FERRYX_CLI_PATH_ENV).is_some_and(|value| !value.is_empty()) {
+        return;
+    }
+    let home = TempDir::new().unwrap();
+    let resolved = stable_ferryx_cli_path(Some(home.path()));
+    let build_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    if let Some(build_dir) = build_dir {
+        assert!(
+            resolved.parent() != Some(build_dir.as_path()),
+            "{} must not name the generation-keyed build directory {}",
+            resolved.display(),
+            build_dir.display()
+        );
+    }
+    assert!(
+        resolved == Path::new("ferryx-cli")
+            || resolved.ends_with("bin/ferryx-cli")
+            || resolved.ends_with("ferryx-cli.exe"),
+        "{} is either a PATH lookup or an install alias",
+        resolved.display()
+    );
+}
+
+#[test]
+fn unparsable_configs_are_never_written_or_backed_up() {
+    let home = TempDir::new().unwrap();
+    let cases: &[(McpAgent, PathBuf, &str)] = &[
+        (McpAgent::Claude, home.path().join(".claude.json"), "{\"mcpServers\": {oops}}\n"),
+        (
+            McpAgent::Codex,
+            home.path().join(".codex").join("config.toml"),
+            "[mcp_servers.ferryx-vault\ncommand = \"x\"\n",
+        ),
+        (
+            McpAgent::OpenCode,
+            home.path().join(".config").join("opencode").join("opencode.json"),
+            "{\"mcp\": {\"ferryx-vault\": }}\n",
+        ),
+    ];
+    for (agent, path, broken) in cases {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, broken).unwrap();
+
+        let err = install_at(*agent, home.path(), "/opt/ferryx/ferryx-cli", &NoCliRunner).unwrap_err();
+        assert_eq!(err.code(), "CONFIG_UNPARSABLE", "{agent} install must refuse to write");
+        assert_eq!(fs::read_to_string(path).unwrap(), *broken, "{agent} keeps the file as found");
+
+        let err = uninstall(*agent, Some(home.path())).unwrap_err();
+        assert_eq!(err.code(), "CONFIG_UNPARSABLE", "{agent} uninstall must refuse to write");
+        assert_eq!(fs::read_to_string(path).unwrap(), *broken, "{agent} keeps the file as found");
+
+        if let Some(dir) = path.parent() {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(backups_in(dir, &name).is_empty(), "{agent} created no backup");
+        }
+    }
 }
 
 #[cfg(unix)]

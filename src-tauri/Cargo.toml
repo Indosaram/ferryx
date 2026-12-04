@@ -115,12 +115,17 @@ remote-desktop = [
     "dep:ferryx-rd-render",
     "dep:ferryx-rd-app",
 ]
-# QA-only presence script for the in-process broker. Never enabled in a default build.
+# QA-only presence script for the in-process broker. Never enabled in a default or release build.
+# The plan calls this `--features qa-scripted-presence`; that name is an alias of this feature so
+# both spellings build the same gate and neither can drift from the other.
 vault-scripted-presence = ["keyferryx-core/scripted-presence"]
+qa-scripted-presence = ["vault-scripted-presence"]
 
 [dependencies]
 ferryx-hub = { path = "../crates/ferryx-hub" }
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "7e4e2aed52fee086ed7ab5b3e71fe612877175cf" }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
+keyferryx = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
+postcard = { version = "1", features = ["alloc"] }
 ferryx-rd-proto = { path = "../crates/ferryx-rd/ferryx-rd-proto", optional = true }
 ferryx-rd-net = { path = "../crates/ferryx-rd/ferryx-rd-net", optional = true, default-features = false }
 ferryx-rd-host = { path = "../crates/ferryx-rd/ferryx-rd-host", optional = true, default-features = false }
@@ -139,6 +144,7 @@ tokio = { version = "1.53", features = ["full"] }
 tokio-util = "0.7"
 portable-pty = { version = "0.9", path = "vendor/portable-pty" }
 base64 = "0.23"
+age = { version = "0.11", default-features = false, features = ["armor", "cli-common", "plugin"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 bytes = "1.12"
 libc = "0.2"
@@ -353,7 +359,7 @@ zbus = { version = "5.19", default-features = false, features = ["async-io", "bl
 
 [dev-dependencies]
 # Tests need the scripted OS-presence implementation without turning it on in production.
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "7e4e2aed52fee086ed7ab5b3e71fe612877175cf", features = ["scripted-presence"] }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"] }
 tempfile = "3.17"
 tokio-test = "0.4"
 tokio = { version = "1.53", features = ["test-util"] }

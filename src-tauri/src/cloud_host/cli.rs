@@ -660,7 +660,13 @@ async fn run(command: CloudCliCommand) -> i32 {
         return EXIT_OK;
     }
     if let CloudCliCommand::Providers { json } = command {
-        return list_providers(json);
+        return list_providers(json).await;
+    }
+    // Provisioning reads provider keys through `load_var`, whose vault half is a cache this
+    // process fills from the daemon. The values are authorized and decrypted in the daemon; what
+    // arrives here is one key at a time for the keys this build can name, never the vault map.
+    if let Err(error) = hydrate_vault_secrets().await {
+        return fail(EXIT_FAILURE, &error);
     }
     let registry = registry_from_env();
     match command {
@@ -986,8 +992,56 @@ impl ProvisionSteps for LiveSteps<'_> {
 // Verbs
 // ---------------------------------------------------------------------------------------------
 
-fn list_providers(json: bool) -> i32 {
-    let statuses = secrets::provider_statuses();
+/// Fills this process's vault cache with the enumerated provider keys, one daemon read each.
+///
+/// The read happens in the daemon, as principal `ferryx:internal:cloud_host`, and the policy
+/// allows that principal only tag `cloud-host`. So this path cannot be made to hand back a
+/// non-cloud item, and what crosses owner IPC is one key at a time for the keys
+/// [`secrets::ALLOWED_KEYS`] can name, never the revealed map: this process cannot ask for
+/// "everything in the vault" and cannot name an item to open. The daemon caches its authorized
+/// read, so the first key costs one presence confirmation and the rest a cache lookup.
+///
+/// Returns `Ok(())` when the daemon is not serving, because the plaintext file is then still the
+/// only source and `load_var` reads it directly. A daemon that is serving but refuses (denied
+/// presence, damaged policy) is an error: provisioning with a stale file after the user moved
+/// their keys into the vault is exactly the divergence this migration removes.
+async fn hydrate_vault_secrets() -> Result<(), String> {
+    let client = crate::daemon::client::DaemonClient::existing_only_at(
+        crate::daemon::server::get_socket_path(),
+        std::time::Duration::ZERO,
+    );
+    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    for key in secrets::ALLOWED_KEYS {
+        let op = json!({ "method": "cloud.provider_secret", "params": { "key": key } });
+        match client
+            .send_request_one_shot(crate::daemon::protocol::DaemonRequest::VaultOwnerV1 { op })
+            .await
+        {
+            Ok(crate::daemon::protocol::DaemonResponse::VaultOwnerV1Ok { result }) => {
+                // A key the policy did not allow comes back as an explicit null, not an error.
+                if let Some(value) = result.get("value").and_then(Value::as_str) {
+                    values.insert((*key).to_owned(), value.to_owned());
+                }
+            }
+            Ok(crate::daemon::protocol::DaemonResponse::Error { message, .. }) => {
+                return Err(message);
+            }
+            Ok(other) => return Err(format!("unexpected daemon response: {other:?}")),
+            // No daemon: the file is the only source, and `load_var` reads it directly.
+            Err(_) => return Ok(()),
+        }
+    }
+    if !values.is_empty() {
+        crate::vault::cloud_secrets::cache_install(values);
+    }
+    Ok(())
+}
+
+async fn list_providers(json: bool) -> i32 {
+    // A daemon that is serving answers for the vault; without one, the file is the only source.
+    let statuses = vault_provider_statuses()
+        .await
+        .unwrap_or_else(secrets::provider_statuses);
     if json {
         println!("{}", serde_json::to_string(&statuses).unwrap_or_else(|_| "[]".into()));
     } else {
@@ -1000,6 +1054,27 @@ fn list_providers(json: bool) -> i32 {
         }
     }
     EXIT_OK
+}
+
+/// Asks the daemon which providers are configured against the vault.
+///
+/// Returns `None` when no daemon is serving, so a machine that has never opened the desktop app
+/// still answers from the file instead of reporting everything unconfigured.
+async fn vault_provider_statuses() -> Option<Vec<secrets::ProviderStatus>> {
+    let op = json!({ "method": "cloud.provider_status", "params": {} });
+    let client = crate::daemon::client::DaemonClient::existing_only_at(
+        crate::daemon::server::get_socket_path(),
+        std::time::Duration::ZERO,
+    );
+    match client
+        .send_request_one_shot(crate::daemon::protocol::DaemonRequest::VaultOwnerV1 { op })
+        .await
+    {
+        Ok(crate::daemon::protocol::DaemonResponse::VaultOwnerV1Ok { result }) => {
+            serde_json::from_value(result).ok()
+        }
+        _ => None,
+    }
 }
 
 async fn ensure_socket_for_row(
@@ -1065,7 +1140,7 @@ async fn acquire_box(
                             Ok(info) if info.state == SandboxState::Ready
                         );
                         if live_ready {
-                            match ensure_socket_for_row(&provider, &row).await {
+                            match ensure_socket_for_row(provider, &row).await {
                                 Ok((socket_path, remote_home)) => {
                                     row.last_used_at = now_ms();
                                     current.upsert(row.clone());
@@ -1114,7 +1189,7 @@ async fn acquire_box(
                     let _ = pool.release(&row.name, Some(&lease.lease_id), true);
                     return fail(EXIT_FAILURE, &format!("unknown provider: {}", row.provider));
                 };
-                match ensure_socket_for_row(&provider, &row).await {
+                match ensure_socket_for_row(provider, &row).await {
                     Ok((socket_path, remote_home)) => {
                         print_acquired(&row, &socket_path, &remote_home, &lease.lease_id, false, json);
                         return EXIT_OK;
@@ -1512,7 +1587,7 @@ async fn execute_prompt_on_machine(
     let provider = registry
         .get(&row.provider)
         .ok_or_else(|| format!("unknown provider: {}", row.provider))?;
-    let access = open_access(&provider, row).await?;
+    let access = open_access(provider, row).await?;
     dispatch_ready(&access).await?;
     let remote_cwd = cwd.unwrap_or("/tmp").to_string();
     let socket_path = crate::paired_host::socket_forward::socket_path(&row.name)
@@ -3469,24 +3544,70 @@ pub async fn cmd_cloud_host_list() -> Result<Vec<Value>, String> {
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cmd_cloud_host_providers() -> Result<Vec<secrets::ProviderStatus>, String> {
-    crate::ipc::run_blocking(|| Ok(secrets::provider_statuses()))
+    // Settings shows what provisioning will actually find: the vault first, the file second.
+    // A daemon that is not serving leaves the file as the only source.
+    let op = json!({ "method": "cloud.provider_status", "params": {} });
+    let daemon = crate::daemon::client::DaemonClient::new()
+        .send_request(crate::daemon::protocol::DaemonRequest::VaultOwnerV1 { op })
+        .await;
+    match daemon {
+        Ok(crate::daemon::protocol::DaemonResponse::VaultOwnerV1Ok { result }) => {
+            serde_json::from_value(result).map_err(|error| error.to_string())
+        }
+        Ok(crate::daemon::protocol::DaemonResponse::Error { message, .. }) => Err(message),
+        Ok(_) | Err(_) => crate::ipc::run_blocking(|| {
+            Ok(crate::vault::cloud_secrets::provider_statuses_from_sources())
+        })
         .await
-        .map_err(|error| error.message)
+        .map_err(|error| error.message),
+    }
 }
 
+/// Writes one provider key where [`secrets::load_var`] will actually read it back.
+///
+/// Once a cloud-host item holds this provider, the vault value wins over the file, so writing the
+/// file alone would save a key nothing reads. The vault branch therefore updates the item through
+/// the owner op and leaves the file untouched; with no vault item yet, the file stays the live
+/// location.
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cmd_cloud_host_set_secret(
     key: String,
     value: Option<String>,
 ) -> Result<Vec<secrets::ProviderStatus>, String> {
-    crate::ipc::run_blocking(move || {
-        secrets::save_var(&key, value.as_deref())
-            .map_err(crate::ipc::error::IpcError::internal)?;
-        Ok(secrets::provider_statuses())
-    })
-    .await
-    .map_err(|error| error.message)
+    let op = json!({
+        "method": "cloud.set_secret",
+        "params": { "key": key, "value": value },
+    });
+    let vault = crate::daemon::client::DaemonClient::new()
+        .send_request(crate::daemon::protocol::DaemonRequest::VaultOwnerV1 { op })
+        .await;
+    match vault {
+        // The daemon updated the vault item and answered with fresh statuses.
+        Ok(crate::daemon::protocol::DaemonResponse::VaultOwnerV1Ok { result }) => {
+            serde_json::from_value(result).map_err(|error| error.to_string())
+        }
+        // The daemon has no cloud-host item for this provider, so the plaintext file is still
+        // the live location and this write belongs there. Every other failure is reported: a
+        // silent fallback would recreate the divergence this migration exists to remove.
+        Ok(crate::daemon::protocol::DaemonResponse::Error { message, code, .. })
+            if code.as_deref() == Some(crate::vault::cloud_secrets::NO_VAULT_ITEM_CODE) =>
+        {
+            let _ = message;
+            crate::ipc::run_blocking(move || {
+                secrets::save_var(&key, value.as_deref())
+                    .map_err(crate::ipc::error::IpcError::internal)?;
+                Ok(secrets::provider_statuses())
+            })
+            .await
+            .map_err(|error| error.message)
+        }
+        Ok(crate::daemon::protocol::DaemonResponse::Error { message, .. }) => Err(message),
+        Ok(other) => Err(format!(
+            "unexpected daemon response to a cloud secret write: {other:?}"
+        )),
+        Err(error) => Err(error.message),
+    }
 }
 
 #[cfg(feature = "desktop")]

@@ -1118,6 +1118,30 @@ async fn a_supervisor_mutation_from_inside_a_worker_pane_is_forbidden() {
     }
 }
 
+/// The vault owner surface is an owner decision: a process running inside a Ferryx pane is
+/// refused before the broker is consulted. The parent of this test process is registered as a
+/// pane, so the refusal is deterministic and needs no shell or hub.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_vault_owner_request_from_inside_a_worker_pane_is_forbidden() {
+    let server = Arc::new(DaemonServer::new());
+    let parent = crate::daemon::supervisor_peer::proc_info(std::process::id())
+        .expect("own process")
+        .ppid;
+    server.test_pane_pids.lock().insert(parent);
+    let request = DaemonRequest::VaultOwnerV1 {
+        op: serde_json::json!({ "method": "audit.verify", "params": {} }),
+    };
+    assert!(request.is_owner_supervisor_control());
+    match unix_exchange(&server, request).await {
+        DaemonResponse::Error { code, message, .. } => {
+            assert_eq!(code.as_deref(), Some("FORBIDDEN"), "{message}");
+            assert!(message.contains("Ferryx pane"), "{message}");
+        }
+        other => panic!("a vault owner request from a pane answered {other:?}"),
+    }
+}
+
 /// Outside every pane, the same request reaches the service (no hub here: SUPERVISOR_UNAVAILABLE),
 /// and a malformed envelope is INVALID_REQUEST without the hub.
 #[cfg(unix)]

@@ -380,6 +380,41 @@ async fn capability_absence_fails_closed() {
     cleanup(root, task).await;
 }
 
+/// A peer that does not advertise vaultRemoteLeaseV1 (an older build) is refused with the plan's
+/// stable code before any lease payload is sent: the fixture host lists no vault capability.
+#[tokio::test]
+async fn a_vault_lease_to_a_peer_without_the_capability_answers_unsupported() {
+    let (root, service, host, task) = fixture(Router::new()).await;
+    let error = MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::VaultLeaseRequest {
+                    request: crate::vault::remote_lease::VaultLeaseRequestV1 {
+                        item: "00000000-0000-4000-8000-000000000001".into(),
+                        pin: "deploy".into(),
+                        reason: "older peer".into(),
+                        remote_machine_id: "device".into(),
+                        remote_attach_pubkey_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                    },
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, crate::vault::remote_lease::VAULT_REMOTE_UNSUPPORTED_CODE);
+    let error = MachineClient::new()
+        .execute(
+            &service,
+            request(&host, Operation::VaultRevocationPage { after: 0, epoch: None }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, crate::vault::remote_lease::VAULT_REMOTE_UNSUPPORTED_CODE);
+    cleanup(root, task).await;
+}
+
 #[tokio::test]
 async fn real_machine_catalog_replay_checks_digest_and_preserves_metadata() {
     use crate::{

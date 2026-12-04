@@ -466,25 +466,28 @@ pub async fn execute_vault<R: tauri::Runtime>(
         }
         A::RequestUse { handle } => {
             let item_id = CREDENTIAL_HANDLES.take(&handle, &credential_binding(browser_id, "", state.generation)?, VaultAction::RequestUse, &origin).ok_or_else(refused)?;
-            crate::ipc::run_blocking(|| {
-                crate::browser::vault::reauth::confirm_user("allow an agent to fill a saved password")
-                    .map_err(|reason| IpcError::new(IpcErrorCode::Custom(crate::ipc::browser_vault::VAULT_REAUTH_FAILED.into()), reason))
+            let requested_item = item_id.clone();
+            let requested_origin = origin.as_str().to_owned();
+            let principal = ACT_FENCE.try_with(|fence| fence.controller.to_string()).map_err(|_| refused())?;
+            let lease_id = crate::ipc::browser_vault::with_store(app, move |store, _| {
+                store.request_fill_lease(&requested_item, &requested_origin, &principal)
             }).await?;
             recheck_act(browser_id)?;
             if origin_of_page(&manager.get_state(browser_id)?.url).ok().as_ref() != Some(&origin) { return Err(refused()); }
             let generation = manager.get_state(browser_id)?.generation;
-            let grant = CREDENTIAL_GRANTS.issue(&credential_binding(browser_id, &handle, generation)?, &item_id, origin, VaultAction::Fill);
+            let grant = CREDENTIAL_GRANTS.issue_leased(&credential_binding(browser_id, &handle, generation)?, &item_id, origin, VaultAction::Fill, lease_id);
             Ok(Reply::RequestUse { grant, expires_in_secs: 60 })
         }
         A::Fill { handle, grant } => {
             let generation = manager.get_state(browser_id)?.generation;
-            let item_id = CREDENTIAL_GRANTS.take(&grant, &credential_binding(browser_id, &handle, generation)?, VaultAction::Fill, &origin).ok_or_else(refused)?;
+            let (item_id, lease_id) = CREDENTIAL_GRANTS.take_leased(&grant, &credential_binding(browser_id, &handle, generation)?, VaultAction::Fill, &origin).ok_or_else(refused)?;
             // Captured after the one-shot grant is consumed and before the store read: from
             // here until the write, a revocation, reclaim, or navigation must abort the fill.
             let captured = CREDENTIAL_GRANTS.generation();
             let url = state.url.clone();
+            let expected_origin = origin.as_str().to_owned();
             let script = crate::ipc::browser_vault::with_store(app, move |store, _| {
-                let credential = store.credential(&item_id)?;
+                let credential = store.leased_credential(&item_id, &lease_id, &expected_origin)?;
                 if !credential_origin_matches(credential.origin.as_str(), &url) {
                     return Err(VaultError::InvalidArgument("credential origin changed".into()));
                 }
@@ -899,6 +902,14 @@ pub(crate) fn with_state_for_test<T>(f: impl FnOnce(&mut AuthorityState) -> T) -
     let mut service = SERVICE.lock();
     service.loaded = true;
     f(&mut service.state)
+}
+
+/// F6 fail-closed guard for broker-originated fills: block when any controller holds eval on the
+/// origin, because eval can read filled values back from page world. Terminal-agent fills have no
+/// browser-agent controller identity, so the check is origin-wide and fail-closed on parse errors.
+pub(crate) fn origin_has_eval_grant(origin: &str) -> bool {
+    let service = SERVICE.lock();
+    service.state.any_eval_grant_on_origin(origin)
 }
 
 /// Test seam: pairs a fresh controller with an interact grant on `https://fixture.test`,

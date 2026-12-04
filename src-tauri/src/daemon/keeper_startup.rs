@@ -158,6 +158,9 @@ pub struct KeeperStartupReport {
     pub attached: Vec<String>,
     /// Sessions the durable table expected but the keeper no longer holds.
     pub vanished: Vec<String>,
+    /// Broker principals of those vanished sessions, so their capabilities can be revoked before
+    /// the reconcile that forgot their records drops the last durable reference to them.
+    pub vanished_principals: Vec<String>,
 }
 
 /// The bundle directory that holds the keeper payload, derived from the running executable.
@@ -444,6 +447,7 @@ pub(crate) fn run_keeper_install_pass(
         sessions: Vec::new(),
         attached: Vec::new(),
         vanished: Vec::new(),
+        vanished_principals: Vec::new(),
     })
 }
 
@@ -620,6 +624,7 @@ pub fn reconcile(
 /// falling back to a direct PTY and losing the durability the flag promised.
 pub fn start_production(
     terminal_service: std::sync::Arc<crate::terminal::TerminalService>,
+    vault: std::sync::Arc<crate::vault::VaultBrokerSlot>,
 ) -> Result<KeeperStartupReport, KeeperStartupError> {
     let store = crate::daemon::keeper_session::OwnershipStore::for_runtime()
         .map_err(|error| KeeperStartupError::PayloadUnusable {
@@ -663,6 +668,7 @@ pub fn start_production(
         .map(|view| view.session_id.clone())
         .collect();
     report.vanished = discovery.vanished;
+    report.vanished_principals = discovery.vanished_principals;
 
     let ownership = std::sync::Arc::new(crate::daemon::keeper_session::KeeperOwnership::new(
         store,
@@ -697,6 +703,32 @@ pub fn start_production(
             .output_hub()
             .session_published_bytes(session_id)
     }));
+    // A keeper pane outlives the daemon generation that spawned it, so its capability is revoked
+    // through the durable principal record when the pane finally ends.
+    //
+    // `true` must mean "this revocation is recorded somewhere that survives a crash", because the
+    // caller drops its durable principal on a `true`. So the broker's pending record is written
+    // here, synchronously, before the round trip is handed to a reactor. Merely spawning the work
+    // and returning `true` was the defect: a crash between the spawn and the broker applying it
+    // lost the last reference to a live capability.
+    let vault_for_revocations = std::sync::Arc::clone(&vault);
+    let revoke_handle = tokio::runtime::Handle::try_current().ok();
+    runtime.set_vault_revoker(std::sync::Arc::new(move |principal: &str| {
+        let Some(handle) = revoke_handle.clone() else {
+            // No reactor to spawn on: report "not delivered" so the caller keeps its record instead
+            // of dropping the only reference to a live capability.
+            return false;
+        };
+        let slot = std::sync::Arc::clone(&vault_for_revocations);
+        if !slot.enqueue_pending_revocation(principal) {
+            return false;
+        }
+        let principal = principal.to_owned();
+        handle.spawn(async move {
+            slot.spawn_tracked_revocation(principal, String::new(), String::new());
+        });
+        true
+    }));
     let service_for_restore = std::sync::Arc::clone(&terminal_service);
     runtime.set_restore(std::sync::Arc::new(move |session_id: &str, bytes: &[u8]| {
         service_for_restore.restore_checkpoint(session_id, bytes)
@@ -710,6 +742,16 @@ pub fn start_production(
         &discovery.sessions,
         ownership_policy_from_env(),
     );
+    // Every principal whose revocation this table still owes is retried here, now that the broker
+    // is published: the queue is the only surviving record of a capability whose pane and
+    // ownership record are both gone. A revoker that cannot take the entry leaves it queued.
+    let replayed = runtime.replay_pending_vault_revocations();
+    if !replayed.is_empty() {
+        tracing::info!(
+            handed_off = replayed.len(),
+            "replayed queued keeper vault revocations"
+        );
+    }
     let KeeperAttachment { attached, unserved } = attachment;
     report.attached = attached;
     // A session that was discovered but not attached has no pump here, so reporting it under
@@ -1309,6 +1351,7 @@ mod tests {
             generation: None,
             created_at: 0,
             checkpoint_offset: 0,
+            vault_principal: None,
         });
         store.save(&table).expect("save table");
         let evidence = fixture.evidence(&store);

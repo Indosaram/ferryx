@@ -144,10 +144,16 @@ mod tests {
         let statuses = mcp_register::list_registrations(Some(home.path())).expect("list");
         let json = serde_json::to_value(&statuses).expect("serialize statuses");
         let rows = json.as_array().expect("status array");
-        assert_eq!(rows.len(), McpAgent::ALL.len());
+        assert_eq!(
+            rows.len(),
+            McpAgent::ALL.len() + mcp_register::UNSUPPORTED_AGENTS.len(),
+            "every known agent gets a row"
+        );
         for row in rows {
             assert_eq!(row["enabled"], false, "{row}");
-            assert_eq!(row["supported"], true, "{row}");
+            let agent = row["agent"].as_str().expect("agent name");
+            let supported = McpAgent::parse(agent).is_ok();
+            assert_eq!(row["supported"], supported, "{row}");
         }
 
         let enable = SetMcpRequest {

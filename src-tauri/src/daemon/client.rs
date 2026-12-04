@@ -2716,7 +2716,12 @@ impl DaemonClient {
                 .get("requestId")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
-            Operation::SupervisorObserve { .. } | Operation::LaneLifecycle { .. } => None,
+            Operation::SupervisorObserve { .. }
+            | Operation::LaneLifecycle { .. }
+            // A lease request is never replayed: a lost reply is a refused lease, and the remote
+            // asks again with a fresh request. A revocation page is a read.
+            | Operation::VaultLeaseRequest { .. }
+            | Operation::VaultRevocationPage { .. } => None,
         };
         let transport_error = |error: crate::paired_host::service::ServiceError| ClientError {
             code: error.code,

@@ -150,6 +150,18 @@ pub enum Operation {
         operation: String,
         body: serde_json::Value,
     },
+    /// Sealed remote vault lease request (`POST /api/v1/vault/lease`, `vaultRemoteLeaseV1`).
+    VaultLeaseRequest {
+        request: crate::vault::remote_lease::VaultLeaseRequestV1,
+    },
+    /// Revocations a vault-owning master issued after `after`
+    /// (`GET /api/v1/vault/revocations/page`, `vaultRemoteLeaseV1`). `epoch` is the ring identity
+    /// the caller last saw, so a master restart is reported as truncation instead of a silent gap.
+    VaultRevocationPage {
+        after: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch: Option<String>,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -189,6 +201,10 @@ pub enum OperationResult {
     Resources(crate::daemon::resource_usage::HostResourceSnapshot),
     /// The holder's answer to a supervisor request or observation.
     Supervisor(serde_json::Value),
+    /// Sealed lease grant returned by a vault-owning master (`vaultRemoteLeaseV1`).
+    VaultLeaseGrant(crate::vault::remote_lease::VaultLeaseGrantV1),
+    /// One page of a master's revocation ring (`vaultRemoteLeaseV1`).
+    VaultRevocationPage(crate::vault::remote_lease::RevocationPage),
 }
 /// Desktop projection of [m::Repositories]: a registered row carries the desktop
 /// workspace id (`daemon:<sha256>`) next to the host's own id, so the caller can open
@@ -340,7 +356,26 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "FORBIDDEN"
         | "NOT_DIRECTORY"
         | "STAGING_LOST"
-        | "INVENTORY_INCOMPLETE" => error.code.as_str(),
+        | "INVENTORY_INCOMPLETE"
+        // Remote vault lease refusals (vault/remote_lease.rs RemoteLeaseError::code): the remote
+        // broker maps them back, so its agent sees why the master refused instead of a generic
+        // unavailable.
+        | "VAULT_REMOTE_UNSUPPORTED"
+        | "HTTP_EXECUTED_ON_MASTER_ONLY"
+        | "VAULT_REMOTE_UNSUPPORTED_PURPOSE"
+        | "INTERPRETER_NOT_APPROVED"
+        | "DENIED"
+        | "OWNER_APPROVAL_REQUIRED"
+        | "REJECTED"
+        | "REVOKED"
+        | "EXPIRED"
+        | "MAX_USES_EXCEEDED"
+        | "PROGRAM_CHANGED"
+        | "SEAL_FAILED"
+        | "MACHINE_IDENTITY_MISMATCH"
+        | "ATTACH_KEY_MISSING"
+        | "ATTACH_KEY_MISMATCH"
+        | "BROKER_UNAVAILABLE" => error.code.as_str(),
         _ => "PAIRED_HOST_REMOTE_ERROR",
     };
     let mut details = serde_json::Map::new();
@@ -658,6 +693,18 @@ impl Operation {
                 path = "supervisor/fence";
                 r.capability = Some(crate::agent_control::fence::SUPERVISOR_FENCE_CAPABILITY);
             }
+            Self::VaultLeaseRequest { .. } => {
+                path = "vault/lease";
+                r.capability = Some(crate::vault::VAULT_REMOTE_LEASE_CAPABILITY);
+            }
+            Self::VaultRevocationPage { after, epoch } => {
+                path = "vault/revocations/page";
+                r.capability = Some(crate::vault::VAULT_REMOTE_LEASE_CAPABILITY);
+                r.query.push(("after".into(), after.to_string()));
+                if let Some(epoch) = epoch {
+                    r.query.push(("epoch".into(), epoch.clone()));
+                }
+            }
             Self::AgentControl { op, .. } => {
                 path = "agent-control/sessions";
                 r.capability = Some(crate::agent_control::AGENT_CONTROL_REMOTE_CAPABILITY);
@@ -879,6 +926,13 @@ impl Operation {
                 // consulted. Transport loss is relabeled from `agent_control_mutation_id`.
                 r.body = Some(
                     serde_json::to_vec(&agent_control_body(op, fence.as_ref()))
+                        .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
+            }
+            Self::VaultLeaseRequest { request } => {
+                r.method = Method::POST;
+                r.body = Some(
+                    serde_json::to_vec(request)
                         .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
             }
@@ -2356,12 +2410,19 @@ impl MachineClient {
             }
             false
         };
-        if route
+        if let Some(missing) = route
             .capability
             .into_iter()
             .chain(additional_capability)
-            .any(|c| !satisfies_capability(c))
+            .find(|c| !satisfies_capability(c))
         {
+            // An old peer without sealed remote leases gets the plan's stable code, before any
+            // lease payload is built or sent.
+            if missing == crate::vault::VAULT_REMOTE_LEASE_CAPABILITY {
+                return Err(ClientError::local(
+                    crate::vault::remote_lease::VAULT_REMOTE_UNSUPPORTED_CODE,
+                ));
+            }
             return Err(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE"));
         }
         let bytes = if matches!(request.operation, Operation::Capabilities) {
@@ -2723,6 +2784,10 @@ fn map_result(
         | Operation::LaneLifecycle { .. } => {
             OperationResult::Supervisor(decode(bytes)?)
         }
+        Operation::VaultLeaseRequest { .. } => OperationResult::VaultLeaseGrant(decode(bytes)?),
+        Operation::VaultRevocationPage { .. } => {
+            OperationResult::VaultRevocationPage(decode(bytes)?)
+        }
     })
 }
 
@@ -2836,6 +2901,79 @@ pub async fn supervisor_secure_request(
         ) => result.map_err(|_| ClientError::local("TIMEOUT"))?,
     }
 }
+
+/// One request to a paired host addressed by its inventory id, over the host's shared
+/// end-to-end encrypted session only.
+///
+/// This is the seam the joining device uses: the caller names a host it already paired with and a
+/// path, and the machine bearer is captured and used inside this function. It is never returned,
+/// never serialized into an IPC result, and never written anywhere, so a caller that only holds a
+/// host id cannot leak the credential it never sees. A host without a machine attach key is refused
+/// with `REPAIR_REQUIRED` rather than downgraded to the relay's plaintext proxied route.
+///
+/// # Errors
+/// Returns `HOST_UNAVAILABLE` when no machine-scoped row matches `host_id`, `REPAIR_REQUIRED` when
+/// the row predates end-to-end attach, `PAIRED_HOST_STALE_GENERATION` when a re-pair retires it
+/// mid-request, and `TIMEOUT` past [`VAULT_SYNC_REQUEST_TIMEOUT`].
+pub async fn host_secure_request(
+    service: &PairedHostService,
+    host_id: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    limit: usize,
+) -> Result<super::secure_http::HttpResponse> {
+    let host = service
+        .list()
+        .await?
+        .into_iter()
+        .find(|host| host.host_id == host_id && host.grant_scope == GrantScope::Machine)
+        .ok_or_else(|| ClientError::local("HOST_UNAVAILABLE"))?;
+    let (host, lease) = service
+        .capture_operation(host.host_id.clone(), host.generation)
+        .await?;
+    let attach = lease
+        .attach()
+        .ok_or_else(|| ClientError::local("REPAIR_REQUIRED"))?;
+    let bearer = lease.token()?.to_owned();
+    let mut headers = vec![
+        ("Authorization", format!("Bearer {bearer}")),
+        (
+            "X-Ferryx-Client-Build",
+            super::secure_http::CLIENT_BUILD.to_owned(),
+        ),
+    ];
+    if body.is_some() {
+        headers.push(("Content-Type", "application/json".to_owned()));
+    }
+    let relay_origin = crate::remote::relay_client::live_relay_url(&host.relay_origin);
+    let http = supervisor_http();
+    let target = super::secure_http::SecureTarget {
+        http: &http,
+        host_id: &host.host_id,
+        generation: lease.generation().0,
+        relay_origin: &relay_origin,
+        machine_id: &host.machine_id,
+        display_label: &host.display_label,
+        ssh_host_id: host.ssh_host_id.as_deref(),
+        attach,
+        bearer: &bearer,
+        published_origins: &host.published_origins,
+        session_kind: crate::remote::relay_server::SessionKind::Http,
+    };
+    let mut cancellation = lease.cancellation();
+    tokio::select! { biased;
+        _ = cancellation.changed() => Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
+        result = tokio::time::timeout(
+            VAULT_SYNC_REQUEST_TIMEOUT,
+            super::secure_http::shared_request(&target, method, path, &headers, body, limit, method == "GET"),
+        ) => result.map_err(|_| ClientError::local("TIMEOUT"))?,
+    }
+}
+
+/// Budget for one vault sync exchange. A snapshot of a full vault is up to
+/// `MAX_SYNC_ITEMS` records across several batches, so this is wider than the supervisor budget.
+pub const VAULT_SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[cfg(test)]
 mod rd_dgram_header_tests {

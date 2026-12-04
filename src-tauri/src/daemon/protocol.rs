@@ -2070,6 +2070,7 @@ impl DaemonRequest {
             | Self::SupervisorActionUndo { .. }
             | Self::SupervisorHubStart
             | Self::AgentControlEnableOwner
+            | Self::VaultOwnerV1 { .. }
             | Self::SupervisorHandOver { .. } => true,
             Self::SupervisorSettings { enabled } => enabled.is_some(),
             _ => false,
@@ -4878,12 +4879,14 @@ mod tests {
         let request: DaemonRequest = serde_json::from_value(owner.clone()).unwrap();
         assert!(matches!(request, DaemonRequest::VaultOwnerV1 { .. }));
         assert_eq!(serde_json::to_value(&request).unwrap(), owner);
+        assert!(request.is_owner_supervisor_control());
 
         let status_ok = DaemonResponse::VaultStatusV1Ok {
             status: crate::vault::VaultBrokerStatus {
                 ready: true,
                 code: None,
                 writer_epoch: 4,
+                remote_stop_reason: None,
             },
         };
         let text = serde_json::to_string(&status_ok).unwrap();

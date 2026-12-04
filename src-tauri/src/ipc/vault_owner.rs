@@ -18,6 +18,9 @@ pub async fn cmd_vault_owner_op(
     if let Some(result) = owner_ipc::try_dispatch_mcp(&op).await {
         return result.map_err(IpcError::from);
     }
+    if let Some(result) = owner_ipc::try_dispatch_joiner(&op).await {
+        return result.map_err(IpcError::from);
+    }
     match daemon.send_request(DaemonRequest::VaultOwnerV1 { op }).await? {
         DaemonResponse::VaultOwnerV1Ok { result } => Ok(result),
         DaemonResponse::Error { message, code, details } => {

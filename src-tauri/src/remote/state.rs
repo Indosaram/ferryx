@@ -882,6 +882,13 @@ pub struct RemoteGatewayState {
     /// The daemon's paired-host service, set once by the daemon. The HTTP gateway forwards a
     /// paired computer's stop or decision answer through it in-process, as the calling device.
     paired_hosts: RwLock<Option<crate::paired_host::service::PairedHostService>>,
+    /// The daemon generation's vault broker slot, set once by the daemon.
+    ///
+    /// Every `vaultSyncV1` route needs it: enrollment and sync are owner operations, and the
+    /// broker is the only place the owner identity, presence boundary and signed audit chain
+    /// exist. A gateway without it refuses `vaultSyncV1` instead of acting unowned, which is why
+    /// this stays `None` for a GUI-hosted gateway and for every test that does not ask for it.
+    vault: RwLock<Option<Arc<crate::vault::VaultBrokerSlot>>>,
     snapshot_cache: RwLock<Option<WorkspaceCacheEntry>>,
     snapshot_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
@@ -947,6 +954,39 @@ impl RemoteGatewayState {
             workspaces,
         }));
         self
+    }
+
+    /// Attaches the daemon's vault broker slot so `vaultSyncV1` routes can reach the owner
+    /// surface. Called once, by the daemon, right after the gateway exists.
+    #[must_use]
+    pub(crate) fn with_vault(self, vault: Arc<crate::vault::VaultBrokerSlot>) -> Self {
+        self.set_vault_broker(vault);
+        self
+    }
+
+    /// The daemon's vault broker slot, if this gateway was wired to one.
+    ///
+    /// Every vault route reads the slot through here, so the `vaultSyncV1` owner calls, the
+    /// sealed lease route and the revocation stream all talk to the same broker and the same
+    /// revocation hub.
+    #[must_use]
+    pub fn vault_broker(&self) -> Option<Arc<crate::vault::VaultBrokerSlot>> {
+        self.vault.read().clone()
+    }
+
+    /// Whether the vault broker is present and ready to serve remote lease requests.
+    #[must_use]
+    pub fn vault_remote_lease_ready(&self) -> bool {
+        self.vault.read().as_ref().is_some_and(|slot| slot.is_ready())
+    }
+
+    /// Attaches (or replaces) the vault broker slot after construction.
+    ///
+    /// Replacing is what lets a gateway already shared behind an `Arc` be pointed at the slot
+    /// whose owner revokes it must broadcast; a no-op here left the revocation stream subscribed
+    /// to a different hub than the one the owner path notified.
+    pub fn set_vault_broker(&self, vault: Arc<crate::vault::VaultBrokerSlot>) {
+        *self.vault.write() = Some(vault);
     }
 
     /// Ends the agent-stamp writer after it has written everything queued, and waits for it. The
@@ -1214,6 +1254,7 @@ impl RemoteGatewayState {
             direct_datagram_peers: Arc::default(),
             host_lease_required: std::sync::atomic::AtomicBool::new(false),
             host_lease_wired: std::sync::atomic::AtomicBool::new(false),
+            vault: RwLock::new(None),
             browser_backend: parking_lot::RwLock::new(Arc::new(
                 crate::remote::browser_backend::LocalIpcBrowserBackend::new(
                     // Platform-correct endpoint, derived from the same helper the
