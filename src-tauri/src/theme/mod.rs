@@ -1,6 +1,7 @@
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
@@ -251,7 +252,7 @@ pub fn derive_theme_id_from_str(input: &str) -> String {
     if !trimmed.is_empty() {
         trimmed
     } else {
-        "theme-custom".to_string()
+        "custom-theme".to_string()
     }
 }
 
@@ -262,12 +263,15 @@ fn validate_theme_json_value(
     let obj = value
         .as_object()
         .ok_or_else(|| "Theme file must contain a JSON object.".to_string())?;
+    let name_limit = if legacy_read { 64 } else { 48 };
     let name = obj
         .get("name")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.encode_utf16().count() <= if legacy_read { 64 } else { 48 })
-        .ok_or_else(|| "Theme file requires a non-empty `name` (<= 48 UTF-16 units).".to_string())?
+        .filter(|s| !s.is_empty() && s.encode_utf16().count() <= name_limit)
+        .ok_or_else(|| {
+            format!("Theme file requires a non-empty `name` (<= {name_limit} UTF-16 units).")
+        })?
         .to_string();
 
     let appearance = obj
@@ -284,7 +288,10 @@ fn validate_theme_json_value(
     let shorthand = !obj.contains_key("version")
         && obj.get("canvas").and_then(Value::as_str).is_some()
         && obj.get("accent").and_then(Value::as_str).is_some();
-    if !legacy && !shorthand && obj.get("version") != Some(&Value::from(1)) {
+    if !legacy
+        && !shorthand
+        && obj.get("version").and_then(Value::as_f64) != Some(1.0)
+    {
         return Err("Theme file requires version 1 or canvas/accent shorthand.".to_string());
     }
     let has_colors = obj.get("colors").and_then(Value::as_object).is_some()
@@ -424,31 +431,45 @@ fn validate_color_roles(value: &Value) -> Result<(), String> {
 }
 
 fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let token = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    atomic_write_with_token(path, content, token)
+}
+
+fn atomic_write_with_token(path: &Path, content: &[u8], token: u64) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
     }
     let tmp_name = format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("theme"),
-        std::process::id()
+        std::process::id(),
+        token
     );
     let tmp_path = path.with_file_name(tmp_name);
     {
-        let mut file = fs::File::create(&tmp_path)
+        let mut file = fs::File::create_new(&tmp_path)
             .map_err(|e| format!("Failed to create temp file {}: {e}", tmp_path.display()))?;
         file.write_all(content)
             .map_err(|e| format!("Failed to write temp file {}: {e}", tmp_path.display()))?;
-        let _ = file.sync_all();
+        file.sync_all()
+            .map_err(|e| format!("Failed to flush temp file {}: {e}", tmp_path.display()))?;
     }
-    fs::rename(&tmp_path, path).map_err(|e| {
+    if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
-        format!(
+        return Err(format!(
             "Failed to rename {} to {}: {e}",
             tmp_path.display(),
             path.display()
-        )
-    })
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }
 
 pub fn read_theme_settings_in(settings_path: &Path) -> EnvironmentThemeSettings {
@@ -601,23 +622,31 @@ pub fn set_environment_theme_in(
     if let Some(target_str) = target {
         let target_path = Path::new(target_str);
         if target_path.is_file() {
-            let meta = fs::metadata(target_path)
+            let file = fs::File::open(target_path)
+                .map_err(|e| format!("Failed to read {}: {e}", target_path.display()))?;
+            let meta = file
+                .metadata()
                 .map_err(|e| format!("Failed to stat {}: {e}", target_path.display()))?;
             if meta.len() > MAX_THEME_FILE_BYTES {
                 return Err(format!(
                     "Theme file exceeds maximum size ({MAX_THEME_FILE_BYTES} bytes)."
                 ));
             }
-            let raw = fs::read_to_string(target_path)
+            let mut raw_bytes = Vec::new();
+            file.take(MAX_THEME_FILE_BYTES + 1)
+                .read_to_end(&mut raw_bytes)
                 .map_err(|e| format!("Failed to read {}: {e}", target_path.display()))?;
+            if raw_bytes.len() as u64 > MAX_THEME_FILE_BYTES {
+                return Err(format!(
+                    "Theme file exceeds maximum size ({MAX_THEME_FILE_BYTES} bytes)."
+                ));
+            }
+            let raw = String::from_utf8(raw_bytes)
+                .map_err(|e| format!("Theme file is not valid UTF-8: {e}"))?;
             let mut value: Value = serde_json::from_str(&raw)
                 .map_err(|e| format!("Invalid theme JSON in {}: {e}", target_path.display()))?;
             let (name, _app, _css) = validate_theme_json_value(&value, false)?;
-            let stem_id = target_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(derive_theme_id_from_str)
-                .unwrap_or_else(|| derive_theme_id_from_str(&name));
+            let stem_id = derive_theme_id_from_str(&name);
             let theme_id = match value.get("id") {
                 Some(id) => id
                     .as_str()
