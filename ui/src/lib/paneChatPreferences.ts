@@ -38,7 +38,7 @@ export function saveRenderMath(value: boolean, store: Storage | null = storage()
     console.warn("Could not persist chat math preference", error);
   }
 }
-/** Fires in this window when either chat preference changes, so a mounted pane re-reads it. */
+/** Fires in this window when a chat preference changes, so a mounted pane re-reads it. */
 export const PANE_CHAT_PREFERENCES_EVENT = "ferryx-pane-chat-preferences";
 
 export type ToolCallVisibility = "all" | "hide-successful" | "hide-all" | "zen";
@@ -120,8 +120,8 @@ export function subscribePaneChatPreferences(listener: () => void): () => void {
     if (
       event.key === null ||
       event.key === PANE_CHAT_TOOL_CALL_VISIBILITY_STORAGE_KEY ||
-      event.key === PANE_CHAT_ANNOUNCE_LEVEL_STORAGE_KEY
-      || event.key === PANE_CHAT_RENDER_MATH_STORAGE_KEY
+      event.key === PANE_CHAT_ANNOUNCE_LEVEL_STORAGE_KEY ||
+      event.key === PANE_CHAT_RENDER_MATH_STORAGE_KEY
     ) {
       listener();
     }

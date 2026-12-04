@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   loadAnnounceLevel,
+  loadRenderMath,
   loadToolCallVisibility,
   subscribePaneChatPreferences,
 } from "./paneChatPreferences";
@@ -10,10 +11,15 @@ import type { AnnounceLevel } from "../remote/chat/messages/announcer";
 export interface PaneChatPreferences {
   readonly toolCallVisibility: ToolCallVisibility;
   readonly announceLevel: AnnounceLevel;
+  readonly renderMath: boolean;
 }
 
 function readPreferences(): PaneChatPreferences {
-  return { toolCallVisibility: loadToolCallVisibility(), announceLevel: loadAnnounceLevel() };
+  return {
+    toolCallVisibility: loadToolCallVisibility(),
+    announceLevel: loadAnnounceLevel(),
+    renderMath: loadRenderMath(),
+  };
 }
 
 /**
