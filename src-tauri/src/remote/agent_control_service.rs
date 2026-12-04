@@ -5557,4 +5557,51 @@ mod tests {
         assert!(launch_command_resolves(path.to_str().unwrap(), &[]), "an existing path resolves");
         assert!(!launch_command_resolves(dir.path().join("gone").to_str().unwrap(), &search));
     }
+
+    #[tokio::test]
+    async fn spawn_resolves_headless_machine_catalog_workspace_and_classifies_missing() {
+        let (root_dir, server, cwd) = crate::ipc::run_blocking(|| {
+            let root = tempfile::tempdir().unwrap();
+            let project = root.path().join("headless-proj");
+            std::fs::create_dir_all(&project).unwrap();
+            let server = crate::daemon::server::DaemonServer::new_with_paths(
+                Some(root.path().join("config")),
+                Some(root.path().join("auth")),
+            );
+            let services = server.remote_state().machine_services.as_ref().unwrap();
+            services
+                .workspaces
+                .register("project-headless", project.to_str().unwrap())
+                .unwrap();
+            let cwd = std::fs::canonicalize(&project).unwrap().to_string_lossy().into_owned();
+            Ok((root, server, cwd))
+        })
+        .await
+        .unwrap();
+        use futures_util::FutureExt as _;
+        let outcome = std::panic::AssertUnwindSafe(async {
+            let state = server.remote_state();
+            let missing = handle(state, spawn_op(&cwd, None, Some("project-missing"), "missing-ws"))
+                .await
+                .expect_err("unregistered workspace must fail");
+            assert_eq!(missing.code, ScopeErrorCode::NotFound);
+            assert_eq!(control_wire_code(&missing), "NOT_FOUND");
+
+            let root = spawned_id(
+                &handle(state, spawn_op(&cwd, None, Some("project-headless"), "headless-root"))
+                    .await
+                    .expect("machine-catalog workspace should spawn in headless daemon"),
+            );
+            let child = spawned_id(
+                &handle(state, spawn_op(&cwd, Some(&root), None, "headless-child"))
+                    .await
+                    .expect("child spawn should inherit machine-catalog workspace"),
+            );
+            assert_ne!(root, child);
+        })
+        .catch_unwind()
+        .await;
+        finish(&server, outcome).await;
+        drop(root_dir);
+    }
 }

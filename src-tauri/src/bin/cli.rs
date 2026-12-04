@@ -8,9 +8,12 @@ use ferryx_lib::cli::{
     run_session_cli, AccountCliError, LaunchMode, SESSION_EXIT_INVALID_OR_UNAVAILABLE,
 };
 
-const USAGE: &str = "ferryx-cli <up [--key-stdin|--key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]|service <install|status|uninstall> [--json]|daemon crash-report [--ips <path>] [--dsym <dir>] [--out <dir>] [--json]|agents|supervisor goal <set|show|mode|approve|discard|accept-revision|reject-revision>|supervisor setup --owner <p> --project <name> --repo-identity <id> --host <id> --git-common-dir <dir>|mcp|hub migrate --from-omo <db>|account <enroll|login>|cloud <create|list|stop|resume|delete|socket|exec|reconcile>|pair|remote|session <list|send --id <sessionId> <text>> [--json]|direct-trust|browser|file cp <src> <dst> [--json]|theme <show|set|clear|guide>|api <list|describe <command>>|--daemon>";
+const USAGE: &str = "ferryx-cli <up [--key-stdin|--key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]|service <install|status|uninstall> [--json]|daemon crash-report [--ips <path>] [--dsym <dir>] [--out <dir>] [--json]|agents|supervisor goal <set|show|mode|approve|discard|accept-revision|reject-revision>|supervisor setup --owner <p> --project <name> --repo-identity <id> --host <id> --git-common-dir <dir>|mcp|hub migrate --from-omo <db>|account <enroll|login>|cloud <create|list|stop|resume|delete|socket|exec|reconcile>|pair|remote|session <list|send --id <sessionId> <text>> [--json]|direct-trust|browser|file cp <src> <dst> [--json]|exec --host <id> -- <cmd...>|tunnel --host <id> -L <local:remote_host:remote_port>|theme <show|set|clear|guide>|api <list|describe <command>>|--daemon>";
 
 fn main() {
+    // The daemon, the hub runtime and every relay command run from this binary; install the
+    // rustls provider before any of them opens a TLS connection.
+    ferryx_lib::install_crypto_provider();
     #[cfg(unix)]
     if let Some(code) = ferryx_lib::ssh::transport_unix::run_supervisor_mode() {
         std::process::exit(code);
@@ -109,6 +112,12 @@ fn main() {
                 std::process::exit(error.exit_code);
             }
         }
+    }
+    if group == Some("exec") {
+        std::process::exit(ferryx_lib::cli::exec::run_exec_cli(&args));
+    }
+    if group == Some("tunnel") {
+        std::process::exit(ferryx_lib::cli::tunnel::run_tunnel_cli(&args));
     }
     if group == Some("capabilities") {
         // `ferryx <host> capabilities` arrives with `--host <id>` right after the group.

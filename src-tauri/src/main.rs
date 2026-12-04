@@ -4,6 +4,9 @@
 pub use ferryx_lib::cli::*;
 
 fn main() {
+    // Before any TLS: rustls cannot infer a provider from this build's feature set, and the
+    // panic it raises on the first handshake killed the relay control socket on every retry.
+    ferryx_lib::install_crypto_provider();
     #[cfg(unix)]
     if let Some(code) = ferryx_lib::ssh::transport_unix::run_supervisor_mode() {
         std::process::exit(code);

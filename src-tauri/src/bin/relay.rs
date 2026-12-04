@@ -312,6 +312,8 @@ async fn prepare_tls(tls: TlsConfig) -> Result<Option<TlsAcceptorMode>, String> 
 
 #[tokio::main]
 async fn main() {
+    // The relay terminates TLS itself and also talks to the account origin over TLS.
+    ferryx_lib::install_crypto_provider();
     tracing_subscriber::fmt::init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();

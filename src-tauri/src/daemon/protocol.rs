@@ -1702,6 +1702,18 @@ pub enum DaemonRequest {
     PairedHostOperation {
         request: crate::paired_host::client::OperationRequest,
     },
+    #[serde(rename_all = "camelCase")]
+    PairedExecAttach {
+        host_id: String,
+        generation: crate::scoped_contracts::Epoch,
+    },
+    #[serde(rename_all = "camelCase")]
+    PairedTcpForwardAttach {
+        host_id: String,
+        generation: crate::scoped_contracts::Epoch,
+        remote_host: String,
+        remote_port: u16,
+    },
     PairedHostRead {
         request: crate::paired_host::inventory::MigrationReceipt,
     },
@@ -2166,6 +2178,8 @@ pub enum DaemonResponse {
     PairedHostOperationError {
         error: crate::paired_host::client::ClientError,
     },
+    PairedExecAttachOk,
+    PairedTcpForwardAttachOk,
     PairedHostListOk {
         hosts: Vec<crate::paired_host::inventory::HostView>,
     },
