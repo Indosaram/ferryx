@@ -77,13 +77,12 @@ export function seedAppearanceQaState(state: string, theme: "light" | "dark") {
   window.localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, JSON.stringify({
     ...DEFAULT_APPEARANCE_SETTINGS,
     theme,
-    accentColor: "rose",
+
     customThemes: state === "theme-import-error"
-      ? [{ version: 2, id: "qa-invalid", name: "Rejected import", base: theme, tokens: { "--radius-lg": "2px" } }]
-      : [{ version: 1, id: "qa-saved", name: "QA saved theme", base: theme, tokens: {} }],
-    customCss: state === "custom-css-active"
-      ? '[data-preview-row="user"] { border: 2px solid #be185d; border-radius: 16px; }'
-      : "",
+      ? [{ version: 2, id: "qa-invalid", name: "Rejected import", appearance: theme, colors: { invalid: "2px" } }]
+      : [{ version: 1, id: "qa-saved", name: "QA saved theme", appearance: theme, colors: { canvas: theme === "dark" ? "#0a0a0a" : "#fcfcfc" },
+          ...(state === "custom-css-active" ? { css: '[data-preview-row="user"] { border: 2px solid #be185d; border-radius: 16px; }' } : {}) }],
+    activeCustomThemeId: state === "custom-css-active" ? "qa-saved" : null,
   }));
 }
 
@@ -102,8 +101,8 @@ export function AppearanceQaFixture({ state }: { state: string }) {
       {state === "custom-css-active" ? <>
         <h1 className="text-lg font-semibold">Custom CSS active</h1>
         <button type="button" className="min-h-11 rounded-md border border-border px-3"
-          onClick={() => updateSettings({ customCss: "" })}>Remove custom CSS</button>
-        <pre aria-label="Active custom CSS" className="whitespace-pre-wrap break-all text-sm">{settings.customCss}</pre>
+          onClick={() => updateSettings({ customThemes: settings.customThemes.map(doc => ({ ...doc, css: undefined })) })}>Remove custom CSS</button>
+        <pre aria-label="Active custom CSS" className="whitespace-pre-wrap break-all text-sm">{settings.customThemes.find(doc => doc.id === settings.activeCustomThemeId)?.css ?? ""}</pre>
         <AppearanceChatPreview />
       </> : null}
       {state === "remote-appearance-sheet" ? <>

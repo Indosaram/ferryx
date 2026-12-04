@@ -51,10 +51,9 @@ type PaletteCommand = { id: string; title: string; run: () => void; icon: Lucide
 const focusableSelector = 'button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
 
 const BUILT_IN_THEME_ENTRIES: ReadonlyArray<{ id: AppearanceTheme; label: string }> = [
-  { id: "charcoal", label: "Charcoal (Default)" },
-  { id: "dark", label: "Dark" },
-  { id: "light", label: "Light" },
   { id: "system", label: "System (Follow OS)" },
+  { id: "light", label: "Light" },
+  { id: "dark", label: "Dark" },
 ];
 
 export function CommandPalette({
@@ -117,12 +116,14 @@ export function CommandPalette({
         ...appearance.settings.customThemes.map((theme) => ({
           id: `appearance.theme.${theme.id}`,
           title: `Theme: ${theme.name}`,
-          run: () => { appearance.updateSettings({ activeCustomThemeId: theme.id }); },
+          run: () => {
+            clearThemeDraftPreview();
+            appearance.updateSettings({ activeCustomThemeId: theme.id, themeHalves: undefined });
+          },
           icon: Palette,
         })),
       );
-      if (normalizedQuery.includes("browse") || normalizedQuery.includes("pick") || normalizedQuery.includes("curated") || normalizedQuery.includes("preset")) {
-        commands.push({
+      commands.push({
           id: "theme-picker.open",
           title: "Browse & preview all themes…",
           run: () => {
@@ -131,8 +132,7 @@ export function CommandPalette({
           },
           icon: Sparkles,
           keepOpen: true,
-        });
-      }
+      });
     }
     return commands.filter((command) => command.title.toLowerCase().includes(normalizedQuery));
   }, [appearance, normalizedQuery, onNewWindow, onShowChanges, onSplitWithBrowser, onSplitWithRemoteDesktop]);
@@ -186,7 +186,7 @@ export function CommandPalette({
       items.push({
         key: `env:${doc.id}`,
         label: doc.name,
-        subtitle: `Environment · ${doc.base}${hasBackground ? " · Wallpaper" : ""}`,
+        subtitle: `Environment · ${doc.appearance}${hasBackground ? " · Wallpaper" : ""}`,
         active: appearance.settings.activeCustomThemeId === doc.id,
         onPreview: () => setThemeDraftPreview(doc),
         onSelect: () => {
@@ -200,7 +200,7 @@ export function CommandPalette({
       items.push({
         key: `custom:${custom.id}`,
         label: custom.name,
-        subtitle: `Custom · ${custom.base}`,
+        subtitle: `Custom · ${custom.appearance}`,
         active: appearance.settings.activeCustomThemeId === custom.id,
         onPreview: () => setThemeDraftPreview(custom),
         onSelect: () => {

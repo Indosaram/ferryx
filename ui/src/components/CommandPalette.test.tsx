@@ -2,7 +2,7 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { loadAppearanceSettings, saveAppearanceSettings, useAppearanceSettings } from "../lib/appearanceSettings";
+import { clearThemeDraftPreview, getThemeDraftPreview, loadAppearanceSettings, saveAppearanceSettings, setThemeDraftPreview, useAppearanceSettings } from "../lib/appearanceSettings";
 import { isMacShortcutPlatform, shortcutLabel } from "../lib/shortcuts";
 import type { ThemeDocumentV1 } from "../lib/themeDocument";
 import type { TerminalTab, Worktree } from "../lib/types";
@@ -35,8 +35,8 @@ const tabs: TerminalTab[] = [
 ];
 
 const customThemes: ThemeDocumentV1[] = [
-  { version: 1, id: "ocean", name: "Ocean", base: "dark", tokens: {} },
-  { version: 1, id: "sunrise", name: "Sunrise", base: "light", tokens: {} },
+  { version: 1, id: "user-ocean", name: "Ocean", appearance: "dark", colors: { canvas: "#101214" } },
+  { version: 1, id: "sunrise", name: "Sunrise", appearance: "light", colors: { canvas: "#ffffff" } },
 ];
 
 function AppearancePalette({ onOpen = () => {} }: { onOpen?: () => void }) {
@@ -58,6 +58,7 @@ function AppearancePalette({ onOpen = () => {} }: { onOpen?: () => void }) {
 describe("CommandPalette", () => {
   beforeEach(() => {
     localStorage.clear();
+    clearThemeDraftPreview();
   });
 
   it("filters appearance commands and preserves worktrees and tabs for an empty query", () => {
@@ -70,7 +71,7 @@ describe("CommandPalette", () => {
     fireEvent.change(input, { target: { value: "theme" } });
     const commands = within(screen.getByRole("region", { name: "Commands" }));
     expect(commands.getAllByRole("button").map((button) => button.dataset.commandId)).toEqual([
-      "appearance.cycleTheme", "appearance.theme.ocean", "appearance.theme.sunrise",
+      "appearance.cycleTheme", "appearance.theme.user-ocean", "appearance.theme.sunrise", "theme-picker.open",
     ]);
     expect(screen.queryByRole("region", { name: "Worktrees" })).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Terminal tabs" })).not.toBeInTheDocument();
@@ -83,21 +84,58 @@ describe("CommandPalette", () => {
   });
 
   it.each([true, false])("cycles the stored built-in theme and closes (saved user themes: %s)", (hasThemes) => {
-    saveAppearanceSettings({ theme: "charcoal", customThemes: hasThemes ? customThemes : [], activeCustomThemeId: hasThemes ? "ocean" : null });
+    saveAppearanceSettings({ theme: "dark", customThemes: hasThemes ? customThemes : [], activeCustomThemeId: hasThemes ? "user-ocean" : null });
     render(<AppearancePalette />);
     const command = document.querySelector('[data-command-id="appearance.cycleTheme"]')!;
     expect(command.querySelector("kbd")).toHaveTextContent(shortcutLabel("appearance.cycleTheme", isMacShortcutPlatform()));
     fireEvent.click(command);
-    expect(loadAppearanceSettings()).toMatchObject({ theme: "dark", activeCustomThemeId: null });
+    expect(loadAppearanceSettings()).toMatchObject({ theme: "light", activeCustomThemeId: null });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
   it("reselects a saved user theme through the store and closes", () => {
-    saveAppearanceSettings({ customThemes, theme: "light" });
+    saveAppearanceSettings({ customThemes, theme: "light", themeHalves: { light: "sunrise", dark: "user-ocean" } });
     render(<AppearancePalette />);
-    fireEvent.click(document.querySelector('[data-command-id="appearance.theme.ocean"]')!);
-    expect(loadAppearanceSettings()).toMatchObject({ theme: "light", activeCustomThemeId: "ocean" });
+    setThemeDraftPreview(customThemes[1]);
+    fireEvent.click(document.querySelector('[data-command-id="appearance.theme.user-ocean"]')!);
+    expect(loadAppearanceSettings().themeHalves).toBeUndefined();
+    expect(getThemeDraftPreview()).toBeNull();
+    expect(loadAppearanceSettings()).toMatchObject({ theme: "light", activeCustomThemeId: "user-ocean" });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("opens the picker from theme search and rolls preview back without changing saved halves", () => {
+    const themeHalves = { light: "sunrise", dark: "user-ocean" };
+    saveAppearanceSettings({ customThemes, themeHalves });
+    render(<AppearancePalette />);
+    fireEvent.change(screen.getByRole("textbox", { name: "Search commands" }), { target: { value: "theme" } });
+    const browse = document.querySelector('[data-command-id="theme-picker.open"]')!;
+    expect(browse.querySelector("kbd")).toBeNull();
+    fireEvent.click(browse);
+    const picker = screen.getByRole("region", { name: "Theme picker" });
+    const builtins = within(picker).getAllByRole("button").filter((button) => button.textContent?.includes("Built-in"));
+    expect(builtins).toHaveLength(3);
+    fireEvent.mouseEnter(within(picker).getByRole("button", { name: /Sunrise/ }));
+    expect(getThemeDraftPreview()?.doc.id).toBe("sunrise");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(getThemeDraftPreview()).toBeNull();
+    expect(loadAppearanceSettings().themeHalves).toEqual(themeHalves);
+    expect(screen.getByRole("textbox", { name: "Search commands" })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it.each(["system", "light", "dark"])("selects built-in %s and clears split selection and preview", (theme) => {
+    saveAppearanceSettings({ customThemes, themeHalves: { light: "sunrise", dark: "user-ocean" } });
+    render(<AppearancePalette />);
+    fireEvent.click(document.querySelector('[data-command-id="theme-picker.open"]')!);
+    const picker = screen.getByRole("region", { name: "Theme picker" });
+    const button = within(picker).getByRole("button", { name: new RegExp(`^${theme === "system" ? "System" : theme === "light" ? "Light" : "Dark"}`) });
+    setThemeDraftPreview(customThemes[0]);
+    fireEvent.click(button);
+    expect(loadAppearanceSettings()).toMatchObject({ theme, activeCustomThemeId: null });
+    expect(loadAppearanceSettings().themeHalves).toBeUndefined();
+    expect(getThemeDraftPreview()).toBeNull();
   });
 
   it("opens the supplied appearance surface with a shortcut hint and closes", () => {

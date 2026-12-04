@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import {
   PANE_CHAT_ANNOUNCE_LEVEL_STORAGE_KEY,
+  PANE_CHAT_RENDER_MATH_STORAGE_KEY,
+  PANE_CHAT_PREFERENCES_EVENT,
+  loadRenderMath,
+  saveRenderMath,
   PANE_CHAT_TOOL_CALL_VISIBILITY_STORAGE_KEY,
   saveAnnounceLevel,
   saveToolCallVisibility,
@@ -18,6 +22,37 @@ afterEach(() => {
 });
 
 describe("Settings -> Chat", () => {
+  it("persists math toggles and restores the saved value on remount", () => {
+    const view = render(<ChatSection />);
+    fireEvent.click(screen.getByRole("checkbox", { name: "Render math in chat" }));
+    expect(loadRenderMath()).toBe(false);
+    expect(window.localStorage.getItem(PANE_CHAT_RENDER_MATH_STORAGE_KEY)).toBe("false");
+    view.unmount();
+    render(<ChatSection />);
+    expect(screen.getByRole("checkbox", { name: "Render math in chat" })).not.toBeChecked();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Render math in chat" }));
+    expect(loadRenderMath()).toBe(true);
+  });
+
+  it("tracks same-window saves and cross-window storage changes without stale state", () => {
+    render(<ChatSection />);
+    const checkbox = screen.getByRole("checkbox", { name: "Render math in chat" });
+    act(() => saveRenderMath(false));
+    expect(checkbox).not.toBeChecked();
+    act(() => {
+      window.localStorage.setItem(PANE_CHAT_RENDER_MATH_STORAGE_KEY, "true");
+      window.dispatchEvent(new StorageEvent("storage", { key: PANE_CHAT_RENDER_MATH_STORAGE_KEY }));
+    });
+    expect(checkbox).toBeChecked();
+  });
+
+  it.each(["{broken", "null", "0", "\"false\""])("defaults corrupt math storage %s to enabled", (raw) => {
+    window.localStorage.setItem(PANE_CHAT_RENDER_MATH_STORAGE_KEY, raw);
+    expect(loadRenderMath()).toBe(true);
+    render(<ChatSection />);
+    expect(screen.getByRole("checkbox", { name: "Render math in chat" })).toBeChecked();
+  });
+
   it("saves the tool-call visibility the user picks under its ferryx key", () => {
     render(<ChatSection />);
     fireEvent.click(screen.getByTestId("pane-chat-tool-call-visibility-hide-all"));
@@ -41,12 +76,11 @@ describe("Settings -> Chat", () => {
 
   it("tells a mounted pane the moment a preference changes", () => {
     const listener = vi.fn();
-    const stop = vi.fn();
-    window.addEventListener("ferryx-pane-chat-preferences", listener);
+    window.addEventListener(PANE_CHAT_PREFERENCES_EVENT, listener);
     saveToolCallVisibility("zen");
     saveAnnounceLevel("everything");
-    expect(listener).toHaveBeenCalledTimes(2);
-    window.removeEventListener("ferryx-pane-chat-preferences", listener);
-    stop();
+    saveRenderMath(false);
+    expect(listener).toHaveBeenCalledTimes(3);
+    window.removeEventListener(PANE_CHAT_PREFERENCES_EVENT, listener);
   });
 });

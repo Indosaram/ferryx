@@ -1,20 +1,31 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Download, Loader2, Search } from "lucide-react";
 
 import {
   filterT3StoreThemes,
+  getT3StoreThemeStatus,
   loadT3StoreCatalog,
   type T3StoreTheme,
 } from "../../lib/t3ThemeStore";
 import type { ThemeDocumentV1 } from "../../lib/themeDocument";
+import { clearThemeDraftPreview, setThemeDraftPreview } from "../../lib/appearanceSettings";
+import { resolveDocumentRoles } from "../../lib/themePalettes";
+import { ThemePreviewCircles } from "./ThemePreviewCircles";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 
 export type T3ThemeStoreSectionProps = {
+  activeThemeId?: string | null;
+  installedIds?: ReadonlySet<string> | ReadonlyArray<string>;
   onInstallThemes: (docs: ThemeDocumentV1[]) => void;
 };
 
-export function T3ThemeStoreSection({ onInstallThemes }: T3ThemeStoreSectionProps) {
+export function T3ThemeStoreSection({ onInstallThemes, activeThemeId, installedIds = [] }: T3ThemeStoreSectionProps) {
+  const statusSettings = {
+    activeCustomThemeId: activeThemeId ?? null,
+    customThemes: [...installedIds].map((id) => ({ id })),
+  };
+  useEffect(() => () => clearThemeDraftPreview(), []);
   const [query, setQuery] = useState("");
   const [themes, setThemes] = useState<T3StoreTheme[]>([]);
   const [loading, setLoading] = useState(false);
@@ -56,7 +67,7 @@ export function T3ThemeStoreSection({ onInstallThemes }: T3ThemeStoreSectionProp
       <div>
         <p className="text-[12px] font-medium text-foreground">t3code theme store</p>
         <p className="text-[11px] text-muted-foreground">
-          Community themes from t3themes.com, imported as Ferryx themes.
+          Community T3Code themes from t3themes.com.
         </p>
       </div>
       <div className="flex gap-2">
@@ -98,20 +109,27 @@ export function T3ThemeStoreSection({ onInstallThemes }: T3ThemeStoreSectionProp
 
       {visible.length > 0 ? (
         <ul className="max-h-80 divide-y divide-border overflow-y-auto rounded-md border border-border bg-panel">
-          {visible.map((theme) => (
-            <li key={theme.id} className="flex items-center justify-between gap-3 px-3 py-2">
+          {visible.map((theme) => {
+            const status = getT3StoreThemeStatus(theme.id, statusSettings);
+            return (
+            <li key={theme.id} className="flex items-center justify-between gap-3 px-3 py-2"
+              onMouseEnter={() => setThemeDraftPreview(theme.doc, theme.base)}
+              onMouseLeave={() => clearThemeDraftPreview()}
+              onFocus={() => setThemeDraftPreview(theme.doc, theme.base)}
+              onBlur={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget)) clearThemeDraftPreview();
+              }}
+            >
               <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                <span className="flex shrink-0 gap-1" aria-hidden="true">
-                  {theme.swatches.map((swatch, index) => (
-                    <span
-                      key={index}
-                      className="size-4 rounded-sm border border-border"
-                      style={{ backgroundColor: swatch }}
-                    />
-                  ))}
-                </span>
+                <ThemePreviewCircles label={theme.name} size="sm"
+                  lightColors={theme.base === "light" || theme.doc.variants?.light ? resolveDocumentRoles(theme.doc, "light") : undefined}
+                  darkColors={theme.base === "dark" || theme.doc.variants?.dark ? resolveDocumentRoles(theme.doc, "dark") : undefined}
+                  onSelectAppearance={(appearance) => setThemeDraftPreview(theme.doc, appearance)}
+                />
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-[12px] font-medium text-foreground">{theme.name}</p>
+                  {status === "active" ? <span className="text-[11px] text-primary">Active</span> : null}
+                  {status === "installed" ? <span className="text-[11px] text-muted-foreground">Installed</span> : null}
                   <p className="truncate text-[11px] text-muted-foreground">
                     {theme.author ?? "Unknown author"} · {theme.base}
                     {theme.description ? ` · ${theme.description}` : ""}
@@ -129,7 +147,8 @@ export function T3ThemeStoreSection({ onInstallThemes }: T3ThemeStoreSectionProp
                 Install
               </Button>
             </li>
-          ))}
+            );
+          })}
         </ul>
       ) : null}
     </div>

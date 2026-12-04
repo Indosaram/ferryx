@@ -4,21 +4,29 @@ import { toast } from "sonner";
 
 import {
   APPEARANCE_SETTINGS_EVENT,
+  _resetNativeOsThemeForTest,
+  clearThemeDraftPreview,
   saveAppearanceSettings,
+  setPublishedEnvironmentThemes,
+  setThemeDraftPreview,
 } from "../../lib/appearanceSettings";
+import { CURATED_THEMES, parseT3ThemeFile, themeDefinitionToDocument } from "../../lib/themePalettes";
+import { APPEARANCE_SETTINGS_STORAGE_KEY } from "../../lib/storageKeys";
 import { Toaster, useToastTheme } from "./sonner";
 
 describe("sonner Toaster and useToastTheme", () => {
   afterEach(() => {
     cleanup();
     localStorage.clear();
+    _resetNativeOsThemeForTest();
+    vi.unstubAllGlobals();
     act(() => {
       toast.dismiss();
     });
   });
 
   it("maps appearance themes to sonner themes", () => {
-    saveAppearanceSettings({ theme: "charcoal" });
+    saveAppearanceSettings({ theme: "dark" });
     const { result } = renderHook(() => useToastTheme());
     expect(result.current).toBe("dark");
 
@@ -44,12 +52,73 @@ describe("sonner Toaster and useToastTheme", () => {
     act(() => {
       window.dispatchEvent(
         new CustomEvent(APPEARANCE_SETTINGS_EVENT, {
-          detail: { theme: "light", accentColor: "default", density: "compact" },
+          detail: { theme: "light" },
         }),
       );
     });
 
     expect(result.current).toBe("light");
+  });
+
+  it("tracks T3 variants, preview rollback, environment updates, halves and OS changes", () => {
+    const parsed = parseT3ThemeFile({ version: 1, id: "apple-frost", name: "Apple Frost", appearance: "light",
+      colors: { canvas: "white" }, variants: { dark: { canvas: "black" } } });
+    if (!parsed.ok) throw new Error(JSON.stringify(parsed.errors));
+    const doc = parsed.doc;
+    const media = Object.assign(new EventTarget(), { matches: false });
+    vi.stubGlobal("matchMedia", () => media);
+    saveAppearanceSettings({ theme: "dark", customThemes: [doc], activeCustomThemeId: doc.id });
+    const { result } = renderHook(() => useToastTheme());
+    expect(result.current).toBe("dark");
+    act(() => setThemeDraftPreview(doc, "light"));
+    expect(result.current).toBe("light");
+    act(() => clearThemeDraftPreview());
+    expect(result.current).toBe("dark");
+    act(() => saveAppearanceSettings({ theme: "system" }));
+    act(() => { media.matches = true; media.dispatchEvent(new Event("change")); });
+    expect(result.current).toBe("light");
+    act(() => setPublishedEnvironmentThemes([{ doc: { ...doc, appearance: "dark", variants: undefined }, hasBackground: false }]));
+    expect(result.current).toBe("dark");
+    act(() => setPublishedEnvironmentThemes([]));
+    expect(result.current).toBe("light");
+    act(() => saveAppearanceSettings({ activeCustomThemeId: "grove" }));
+    expect(result.current).toBe("light");
+    act(() => saveAppearanceSettings({ activeCustomThemeId: null, themeHalves: { light: "dark" } }));
+    expect(result.current).toBe("dark");
+    act(() => setThemeDraftPreview(themeDefinitionToDocument(CURATED_THEMES[0]), "light"));
+    expect(result.current).toBe("light");
+    act(() => clearThemeDraftPreview());
+    expect(result.current).toBe("dark");
+  });
+
+  it("keeps system mode for inactive or unresolved halves and activates the matching OS half", () => {
+    const media = Object.assign(new EventTarget(), { matches: true });
+    vi.stubGlobal("matchMedia", () => media);
+    saveAppearanceSettings({ theme: "system", themeHalves: { dark: "grove" } });
+    const { result } = renderHook(() => useToastTheme());
+    expect(result.current).toBe("system");
+    act(() => { media.matches = false; media.dispatchEvent(new Event("change")); });
+    expect(result.current).toBe("dark");
+    act(() => saveAppearanceSettings({ themeHalves: { dark: "missing-theme" } }));
+    expect(result.current).toBe("system");
+    act(() => saveAppearanceSettings({ themeHalves: { dark: "light" } }));
+    expect(result.current).toBe("light");
+    act(() => { media.matches = true; media.dispatchEvent(new Event("change")); });
+    expect(result.current).toBe("system");
+  });
+
+  it("reloads cross-window appearance and storage clear events", () => {
+    const { result } = renderHook(() => useToastTheme());
+    act(() => {
+      localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, JSON.stringify({ theme: "light" }));
+      window.dispatchEvent(new StorageEvent("storage", { key: APPEARANCE_SETTINGS_STORAGE_KEY }));
+    });
+    expect(result.current).toBe("light");
+    act(() => {
+      localStorage.clear();
+      window.dispatchEvent(new StorageEvent("storage", { key: null }));
+    });
+    expect(result.current).toBe("dark");
   });
 
   it("renders Toaster without crashing", () => {

@@ -83,7 +83,7 @@ import { MahoPageAgentPanel } from "./MahoPageAgentPanel";
 import { MahoTabSwitcher, type MahoTabSwitcherDirection } from "./MahoTabSwitcher";
 import { activateMahoTab } from "./mahoBrowserTabActions";
 import { useBrowserAutoArchive } from "./mahoAutoArchive";
-import { useAppearanceSettings, useResolvedTheme } from "../../../lib/appearanceSettings";
+import { useResolvedTheme } from "../../../lib/appearanceSettings";
 import { spacePaletteStyle, type MahoScheme } from "./mahoSpacePalette";
 import { tidyTodayTabs } from "./mahoTabTidy";
 
@@ -231,8 +231,7 @@ export function useMahoBrowserShell({
   const activeTab = activeBrowserId ? state.tabs[activeBrowserId] ?? null : null;
   const mruTabs = useMemo(() => selectMruTabs(state), [state]);
   const miniBrowserId = state.miniBrowserId;
-  const { settings: appearance } = useAppearanceSettings();
-  const scheme: MahoScheme = useResolvedTheme(appearance.theme) === "light" ? "light" : "dark";
+  const scheme: MahoScheme = useResolvedTheme();
   const spaceColor = state.spaces[state.activeSpaceId]?.color;
 
   const [width, setWidth] = useState(() => loadSidebarWidthForMode("browser"));

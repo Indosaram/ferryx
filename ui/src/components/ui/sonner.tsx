@@ -12,36 +12,58 @@ import { toast, Toaster as Sonner, useSonner, type ToasterProps } from "sonner";
 import {
   APPEARANCE_SETTINGS_EVENT,
   type AppearanceSettingsState,
-  type AppearanceTheme,
+  getThemeDraftPreview,
   loadAppearanceSettings,
+  prefersLightColorScheme,
+  resolveActiveThemeChoice,
+  subscribePublishedEnvironmentThemes,
+  subscribeSystemColorScheme,
+  subscribeThemeDraftPreview,
 } from "../../lib/appearanceSettings";
+import { APPEARANCE_SETTINGS_STORAGE_KEY } from "../../lib/storageKeys";
 
-function mapToastTheme(theme: AppearanceTheme | string | undefined): ToasterProps["theme"] {
-  if (theme === "light") return "light";
-  if (theme === "system") return "system";
-  return "dark";
+function mapToastTheme(settings: AppearanceSettingsState): ToasterProps["theme"] {
+  const choice = resolveActiveThemeChoice(settings);
+  const halfId = settings.themeHalves?.[prefersLightColorScheme() ? "light" : "dark"];
+  const hasOverride = Boolean(getThemeDraftPreview() || choice.doc
+    || (halfId && ["light", "dark"].includes(halfId)));
+  if (hasOverride) return choice.appearance;
+  return settings.theme === "system" ? "system" : choice.appearance;
 }
 
 export function useToastTheme(): ToasterProps["theme"] {
   const [theme, setTheme] = useState<ToasterProps["theme"]>(() => {
-    return mapToastTheme(loadAppearanceSettings().theme);
+    return mapToastTheme(loadAppearanceSettings());
   });
 
   useEffect(() => {
+    let settings = loadAppearanceSettings();
+    const sync = () => setTheme(mapToastTheme(settings));
+    const reload = () => {
+      settings = loadAppearanceSettings();
+      sync();
+    };
     const handleAppearance = (event: Event) => {
       const detail = (event as CustomEvent<AppearanceSettingsState>).detail;
-      setTheme(mapToastTheme(detail?.theme));
+      settings = { ...loadAppearanceSettings(), ...detail };
+      sync();
     };
     const handleStorage = (event: StorageEvent) => {
-      if (event.key === "ferryx.settings.appearance") {
-        setTheme(mapToastTheme(loadAppearanceSettings().theme));
+      if (event.key === APPEARANCE_SETTINGS_STORAGE_KEY || event.key === null) {
+        reload();
       }
     };
     window.addEventListener(APPEARANCE_SETTINGS_EVENT, handleAppearance);
     window.addEventListener("storage", handleStorage);
+    const unsubPreview = subscribeThemeDraftPreview(sync);
+    const unsubEnv = subscribePublishedEnvironmentThemes(reload);
+    const unsubSystem = subscribeSystemColorScheme(sync);
     return () => {
       window.removeEventListener(APPEARANCE_SETTINGS_EVENT, handleAppearance);
       window.removeEventListener("storage", handleStorage);
+      unsubPreview();
+      unsubEnv();
+      unsubSystem();
     };
   }, []);
 
