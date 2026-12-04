@@ -134,7 +134,7 @@ case "$transport" in
       printf 'echo "__FERRYX_EXIT__$s"\n'
     } | ssh -o BatchMode=yes -o ClearAllForwardings=yes -T "$target" >"$out" 2>&1
     marker=$(fx_marker_status "$out")
-    sed '/^__FERRYX_EXIT__[0-9][0-9]*$/d' "$out"
+    LC_ALL=C sed '/^__FERRYX_EXIT__[0-9][0-9]*$/d' "$out"
     rm -f "$out"
     report_status "$marker"
     ;;
@@ -148,13 +148,252 @@ case "$transport" in
       printf 'echo "__FERRYX_EXIT__$s"\n'
     } | ssh -o BatchMode=yes -o ClearAllForwardings=yes -T "$target" '"C:/Program Files/Git/bin/bash.exe" -s' 2>&1 | tr -d '\r' >"$out"
     marker=$(fx_marker_status "$out")
-    sed '/^__FERRYX_EXIT__[0-9][0-9]*$/d' "$out"
+    LC_ALL=C sed '/^__FERRYX_EXIT__[0-9][0-9]*$/d' "$out"
     rm -f "$out"
     report_status "$marker"
     ;;
   instabox)
-    instabox exec "$target" -- "$quoted"
+    instabox exec -timeout 600 "$target" -- "$quoted"
     status=$?
+    ;;
+  relay|ferryx-relay)
+    if command -v ferryx-cli >/dev/null 2>&1 \
+      && ferryx-cli api list 2>/dev/null | grep -q '"exec"' \
+      && ferryx-cli "$host" capabilities 2>/dev/null | grep -q '"execV1"' \
+      && python3 -c '
+import json, os, socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(3)
+s.connect(os.path.join(os.environ.get("FERRYX_RUNTIME_DIR") or f"/tmp/ferryx-{os.getuid()}", "daemon.sock"))
+f = s.makefile("rw", encoding="utf-8")
+def rpc(req): f.write(json.dumps(req)+"\n"); f.flush(); return json.loads(f.readline())
+assert rpc({"type":"handshake","version":6,"token":None}).get("type") == "handshakeOk"
+' 2>/dev/null; then
+      if ferryx-cli exec --host "$host" -n -- /bin/sh -c "[ -f /etc/profile.d/ferryx-toolchain.sh ] && . /etc/profile.d/ferryx-toolchain.sh; $quoted"; then
+        status=0
+      else
+        status=$?
+        # Fallback only if local daemon itself predates pairedExecAttach (code=UNSUPPORTED/Malformed)
+      fi
+      # note: if execV1 was advertised on remote, status is authoritative
+      report_status "$status"
+    fi
+    out=$(mktemp) || exit 1
+    python3 - "$target" "$quoted" >"$out" 2>&1 <<'PY'
+import base64, json, os, socket, sys, time, uuid
+
+def main():
+    target, cmd = sys.argv[1], sys.argv[2]
+    rdir = os.environ.get("FERRYX_RUNTIME_DIR") or f"/tmp/ferryx-{os.getuid()}"
+    sock_path = os.path.join(rdir, "daemon.sock")
+
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(30)
+    s.connect(sock_path)
+    f = s.makefile("rw", encoding="utf-8")
+
+    def rpc(req):
+        f.write(json.dumps(req) + "\n")
+        f.flush()
+        line = f.readline()
+        if not line:
+            raise RuntimeError("daemon closed connection")
+        return json.loads(line)
+
+    if rpc({"type": "handshake", "version": 6, "token": None}).get("type") != "handshakeOk":
+        sys.stderr.write("build-remote: relay daemon handshake failed\n")
+        sys.exit(1)
+
+    hosts = rpc({"type": "pairedHostList"}).get("hosts", [])
+    host = next(
+        (h for h in hosts if target in (h.get("hostId"), h.get("displayLabel"), h.get("machineId"))),
+        None,
+    )
+    if not host or not host.get("online") or host.get("authStatus") != "paired":
+        sys.stderr.write(f"build-remote: relay host {target} is not online/paired\n")
+        sys.exit(1)
+
+    hid, gen = host["hostId"], host["generation"]
+
+    def op(operation):
+        return rpc({"type": "pairedHostOperation", "request": {"hostId": hid, "generation": gen, "operation": operation}})
+
+    projs = op({"kind": "projects"})
+    if projs.get("type") != "pairedHostOperationOk":
+        sys.stderr.write(f"build-remote: failed to list projects on {target}: {projs}\n")
+        sys.exit(1)
+
+    proj_list = projs["response"]["result"]["data"].get("projects", [])
+    tmp_proj = next((p for p in proj_list if p.get("repoRoot") == "/tmp"), None)
+    registered_tmp = False
+    if tmp_proj is None:
+        reg = op({"kind": "registerProject", "request": {"requestId": str(uuid.uuid4()), "repoPath": "/tmp"}})
+        if reg.get("type") != "pairedHostOperationOk":
+            sys.stderr.write(f"build-remote: failed to register /tmp on {target}: {reg}\n")
+            sys.exit(1)
+        tmp_proj = reg["response"]["result"]["data"]
+        registered_tmp = True
+
+    ws_id = tmp_proj["remoteWorkspaceId"]
+    run_id = uuid.uuid4().hex[:12]
+    script_path = f"/tmp/fx-br-{run_id}.sh"
+    out_path = f"/tmp/fx-br-{run_id}.out"
+    done_path = f"/tmp/fx-br-{run_id}.done"
+
+    wrapper = (
+        "#!/usr/bin/env bash\n"
+        "set +e\n"
+        "[ -f /etc/profile.d/ferryx-toolchain.sh ] && . /etc/profile.d/ferryx-toolchain.sh\n"
+        "(\n"
+        f"{cmd}\n"
+        f") >{out_path} 2>&1\n"
+        "s=$?\n"
+        f"printf '__FERRYX_EXIT__%d\\n' \"$s\" >>{out_path}\n"
+        f"touch {done_path}\n"
+    ).encode("utf-8")
+
+    upload_id = str(uuid.uuid4())
+    chunk_size = 16384
+    total_bytes = len(wrapper)
+    for wr_off in range(0, max(1, total_bytes), chunk_size):
+        chunk = wrapper[wr_off : wr_off + chunk_size]
+        wr = op({
+            "kind": "fileWrite",
+            "request": {
+                "requestId": str(uuid.uuid4()),
+                "path": script_path,
+                "uploadId": upload_id,
+                "offset": wr_off,
+                "totalBytes": total_bytes,
+                "data": base64.b64encode(chunk).decode("ascii"),
+            },
+        })
+        if wr.get("type") != "pairedHostOperationOk":
+            sys.stderr.write(f"build-remote: failed to upload runner script: {wr}\n")
+            sys.exit(1)
+
+    sess = op({
+        "kind": "createSession",
+        "request": {
+            "requestId": str(uuid.uuid4()),
+            "workspaceId": ws_id,
+            "worktree": None,
+            "cols": 120,
+            "rows": 40,
+            "inheritFromSessionId": None,
+            "cwdRelative": None,
+            "startup": {"kind": "shell"},
+        },
+    })
+    if sess.get("type") != "pairedHostOperationOk":
+        sys.stderr.write(f"build-remote: failed to create relay session: {sess}\n")
+        sys.exit(1)
+
+    sdata = sess["response"]["result"]["data"]
+    sid = sdata["target"]["sessionId"]
+    epoch = sdata["target"]["daemonEpoch"]
+
+    try:
+        op({
+            "kind": "agentControl",
+            "op": {"op": "wait", "sessionId": sid, "until": "idle", "after": 0, "timeoutMs": 5000},
+        })
+        send_res = op({
+            "kind": "agentControl",
+            "op": {
+                "op": "send",
+                "sessionId": sid,
+                "text": f"nohup bash {script_path} >/dev/null 2>&1 &",
+                "requestId": str(uuid.uuid4()),
+            },
+        })
+        if send_res.get("type") != "pairedHostOperationOk":
+            sys.stderr.write(f"build-remote: failed to start remote command: {send_res}\n")
+            sys.exit(1)
+
+        offset = 0
+        def drain_out():
+            nonlocal offset
+            while True:
+                rd = op({
+                    "kind": "fileRead",
+                    "request": {
+                        "requestId": str(uuid.uuid4()),
+                        "path": out_path,
+                        "offset": offset,
+                        "length": 65536,
+                        "copy": True,
+                    },
+                })
+                if rd.get("type") != "pairedHostOperationOk":
+                    break
+                rdata = rd["response"]["result"]["data"]
+                raw = base64.b64decode(rdata.get("data", ""))
+                if raw:
+                    sys.stdout.buffer.write(raw)
+                    sys.stdout.buffer.flush()
+                    offset += len(raw)
+                if rdata.get("eof", True):
+                    break
+
+        consecutive_errors = 0
+        while True:
+            done = op({
+                "kind": "fileRead",
+                "request": {
+                    "requestId": str(uuid.uuid4()),
+                    "path": done_path,
+                    "offset": 0,
+                    "length": 1,
+                    "copy": True,
+                },
+            })
+            drain_out()
+            if done.get("type") == "pairedHostOperationOk":
+                drain_out()
+                break
+            err = done.get("error", {})
+            mcode = (err.get("machineError") or {}).get("code")
+            if err.get("code") == "NOT_FOUND" or mcode == "NOT_FOUND":
+                consecutive_errors = 0
+            else:
+                consecutive_errors += 1
+                if consecutive_errors >= 10:
+                    sys.stderr.write(f"build-remote: lost relay host {target}: {done}\n")
+                    break
+            time.sleep(1.5)
+
+        op({
+            "kind": "agentControl",
+            "op": {
+                "op": "send",
+                "sessionId": sid,
+                "text": f"rm -f {script_path} {out_path} {done_path}",
+                "requestId": str(uuid.uuid4()),
+            },
+        })
+        time.sleep(0.3)
+    finally:
+        op({
+            "kind": "closeSession",
+            "sessionId": sid,
+            "request": {"requestId": str(uuid.uuid4()), "daemonEpoch": epoch},
+        })
+        if registered_tmp:
+            latest = op({"kind": "projects"})
+            if latest.get("type") == "pairedHostOperationOk":
+                rev = latest["response"]["result"]["data"].get("revision", "1")
+                op({
+                    "kind": "unregisterProject",
+                    "workspaceId": ws_id,
+                    "request": {"requestId": str(uuid.uuid4()), "expectedRevision": rev},
+                })
+
+main()
+PY
+    marker=$(fx_marker_status "$out")
+    LC_ALL=C sed '/^__FERRYX_EXIT__[0-9][0-9]*$/d' "$out"
+    rm -f "$out"
+    report_status "$marker"
     ;;
   salad)
     echo "build-remote: $host is not an execution target" >&2

@@ -263,16 +263,6 @@ RUNNER
 chmod +x "$HOME/bin/fx-run"
 
 log "arch=$ZIG_ARCH rust-target=$RUST_TARGET no-default-features=${NO_DEFAULT_FEATURES:-0}"
-# 8. cargo-zigbuild: the released ferryx-cli is cross-compiled against glibc 2.28
-#    (`cargo zigbuild --target x86_64-unknown-linux-gnu.2.28`) so it starts on RHEL/Alma/Rocky 8+,
-#    Debian 10+ and Ubuntu 20.04+, not only on a host as new as this one. Pinned: zigbuild drives
-#    zig's linker flags, so an unpinned upgrade can silently change the produced floor.
-if ! command -v cargo-zigbuild >/dev/null 2>&1; then
-  log "installing cargo-zigbuild 0.24.1"
-  "$HOME/.cargo/bin/cargo" install --locked cargo-zigbuild --version 0.24.1
-fi
-command -v cargo-zigbuild >/dev/null 2>&1 || { log "cargo-zigbuild is not on PATH after install"; exit 1; }
-
-# 9. A first-build smoke test is deliberately NOT run here: it needs a worktree, and the
+# 8. A first-build smoke test is deliberately NOT run here: it needs a worktree, and the
 #    build-host rule keeps worktrees out of this script's scope. See AGENTS.md.
 log "done"

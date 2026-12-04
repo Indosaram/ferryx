@@ -372,7 +372,10 @@ pub async fn upload_temp_file(
 
 pub fn probe_command(path: &str) -> Result<String, IpcError> {
     validate_remote_path(path)?;
-    Ok(format!("cd {} && root=$(pwd -P) && printf 'FERRYX_REMOTE_V1\\0%s\\0' \"$root\" && if gitroot=$(git rev-parse --show-toplevel 2>/dev/null); then printf '%s\\0' \"$gitroot\"; else printf '\\0'; fi && if origin=$(git remote get-url origin 2>/dev/null); then printf '%s\\0' \"$origin\"; else printf '\\0'; fi", quote_posix(path)))
+    Ok(format!(
+        "p={}; [ -d \"$p\" ] || exit 1; root=$(readlink -f \"$p\" 2>/dev/null || (cd \"$p\" && pwd -P)) || exit 1; cd / 2>/dev/null || true; printf 'FERRYX_REMOTE_V1\\0%s\\0' \"$root\" && if gitroot=$(git -C \"$root\" rev-parse --show-toplevel 2>/dev/null); then printf '%s\\0' \"$gitroot\"; else printf '\\0'; fi && if origin=$(git -C \"$root\" remote get-url origin 2>/dev/null); then printf '%s\\0' \"$origin\"; else printf '\\0'; fi",
+        quote_posix(path)
+    ))
 }
 
 pub fn parse_probe(bytes: &[u8]) -> Result<(String, Option<String>, Option<String>), IpcError> {
