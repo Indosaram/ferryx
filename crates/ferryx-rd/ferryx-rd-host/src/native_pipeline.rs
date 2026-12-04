@@ -10,14 +10,14 @@ use std::time::Duration;
 use std::time::Instant;
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Controls {
+pub(crate) struct Controls {
     pub force_keyframe: bool,
     pub bitrate: Option<u32>,
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
 #[derive(Debug)]
-pub(super) struct Work<T> {
+pub(crate) struct Work<T> {
     pub frame: Option<T>,
     pub controls: Controls,
 }
@@ -29,7 +29,7 @@ struct State<T> {
     controls: Controls,
 }
 
-pub(super) struct Handoff<T> {
+pub(crate) struct Handoff<T> {
     state: Mutex<State<T>>,
     #[cfg(target_os = "linux")]
     audio_error: Mutex<Option<String>>,

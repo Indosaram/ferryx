@@ -182,6 +182,11 @@ impl HevcDecoder {
         let decoder = match kind {
             crate::CodecKind::Hevc => Self::new(&crate::hevc_parameter_set_blob(keyframe)?),
             crate::CodecKind::H264 => Self::new_h264(&crate::h264_parameter_set_blob(keyframe)?),
+            crate::CodecKind::Mjpeg => {
+                return Err(DecodeError::VideoToolbox(
+                    "VideoToolbox does not decode MJPEG".to_owned(),
+                ))
+            }
         }?;
         Ok((kind, decoder))
     }

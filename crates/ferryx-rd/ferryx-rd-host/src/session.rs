@@ -608,6 +608,18 @@ impl HostConfig {
     }
 
     #[cfg(target_os = "linux")]
+    pub fn linux_probe_capable() -> bool {
+        let probe_output =
+            reprobe_output_if_missing(None, probe_hyprland_monitors().as_ref());
+        let config = LinuxCaptureConfig {
+            output_name: probe_output,
+            ..LinuxCaptureConfig::default()
+        };
+        LinuxCapture::probe_output(config).is_ok()
+            || crate::capture_linux_x11::is_x11_or_xvfb_capable()
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn linux_default(
         bootstrap_pin: Option<String>,
         pairing_store: PairingStore,
@@ -623,16 +635,31 @@ impl HostConfig {
             output_name: probe_output,
             ..LinuxCaptureConfig::default()
         };
-        let output = LinuxCapture::probe_output(config)
-            .map_err(|error| SessionError::Io(io::Error::other(error.to_string())))?;
+        let (pixel_width, pixel_height, scale_factor_milli) = match LinuxCapture::probe_output(
+            config,
+        ) {
+            Ok(output) => (
+                output.pixel_width,
+                output.pixel_height,
+                (output.scale.max(1) as u32) * 1_000,
+            ),
+            Err(wayland_err) => match crate::capture_linux_x11::probe_display() {
+                Ok((w, h)) => (w, h, 1_000),
+                Err(x11_err) => {
+                    return Err(SessionError::Io(io::Error::other(format!(
+                        "{wayland_err}; X11/Xvfb fallback unavailable: {x11_err}"
+                    ))));
+                }
+            },
+        };
         let display = DisplayInfo {
             desktop_x: 0,
             desktop_y: 0,
-            logical_width: output.pixel_width,
-            logical_height: output.pixel_height,
-            pixel_width: output.pixel_width,
-            pixel_height: output.pixel_height,
-            scale_factor_milli: (output.scale.max(1) as u32) * 1_000,
+            logical_width: pixel_width,
+            logical_height: pixel_height,
+            pixel_width,
+            pixel_height,
+            scale_factor_milli,
         };
         Ok(Self {
             tcp_addr: SocketAddr::from(([0, 0, 0, 0], DEFAULT_TCP_PORT)),
@@ -2615,7 +2642,7 @@ impl MediaHandle for SyntheticMediaHandle {
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
 #[path = "native_pipeline.rs"]
-mod native_pipeline;
+pub(crate) mod native_pipeline;
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 fn native_media_error<T>(
@@ -2676,7 +2703,7 @@ mod media_gpu_windows;
 
 #[cfg(target_os = "linux")]
 #[path = "linux_capture_pipeline.rs"]
-mod linux_capture_pipeline;
+pub(crate) mod linux_capture_pipeline;
 #[cfg(target_os = "linux")]
 #[path = "media_gpu_linux.rs"]
 mod media_gpu_linux;
@@ -3280,12 +3307,12 @@ fn downscale_bgra_nearest(
 }
 
 #[cfg(target_os = "linux")]
-struct LinuxRawFrame {
-    bgra: Vec<u8>,
-    stride: usize,
-    width: u32,
-    height: u32,
-    captured_at: Instant,
+pub(crate) struct LinuxRawFrame {
+    pub(crate) bgra: Vec<u8>,
+    pub(crate) stride: usize,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) captured_at: Instant,
 }
 
 #[cfg(target_os = "linux")]
@@ -3411,6 +3438,7 @@ impl MediaSource for LinuxMediaSource {
                                 let _ = codec_tx.send(match encoder.codec() {
                                     LinuxVideoCodec::Hevc => StreamCodecPreference::Hevc,
                                     LinuxVideoCodec::H264 => StreamCodecPreference::H264,
+                                    LinuxVideoCodec::Mjpeg => StreamCodecPreference::Auto,
                                 });
                                 LinuxSessionEncoder {
                                     encoder,

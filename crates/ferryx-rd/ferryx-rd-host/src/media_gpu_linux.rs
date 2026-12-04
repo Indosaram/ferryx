@@ -73,6 +73,7 @@ impl MediaHandle for GpuMediaHandle {
         match self.codec {
             LinuxVideoCodec::Hevc => StreamCodecPreference::Hevc,
             LinuxVideoCodec::H264 => StreamCodecPreference::H264,
+            LinuxVideoCodec::Mjpeg => StreamCodecPreference::Auto,
         }
     }
     fn force_key_frame(&self) -> Result<(), SessionError> {

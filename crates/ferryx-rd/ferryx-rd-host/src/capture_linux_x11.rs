@@ -1,0 +1,637 @@
+//! Dynamic X11 / headless Xvfb capture and XTest input fallback for Linux hosts
+//! without a Wayland compositor or `/dev/uinput`. Loaded via `libloading` so the
+//! binary has zero compile-time X11 C-library link dependencies.
+
+use std::ffi::{c_char, c_int, c_uint, c_ulong, CStr, CString};
+use std::io;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use ferryx_rd_proto::{InputEvent as WireInputEvent, InputEventType, Modifiers};
+
+use crate::inject_linux::{
+    ascii_to_evdev, decode_utf16_unit, macos_keycode_to_evdev, map_normalized_to_output,
+    modifier_key, OutputGeometry,
+};
+use crate::session::{linux_capture_pipeline, native_pipeline, LinuxRawFrame};
+
+const ZPIXMAP: c_int = 2;
+const ALL_PLANES: c_ulong = !0;
+const CURRENT_TIME: c_ulong = 0;
+
+#[repr(C)]
+struct XImageFuncs {
+    create_image: Option<unsafe extern "C" fn()>,
+    destroy_image: Option<unsafe extern "C" fn(*mut XImage) -> c_int>,
+    get_pixel: Option<unsafe extern "C" fn()>,
+    put_pixel: Option<unsafe extern "C" fn()>,
+    sub_image: Option<unsafe extern "C" fn()>,
+    add_pixel: Option<unsafe extern "C" fn()>,
+}
+
+#[repr(C)]
+struct XImage {
+    width: c_int,
+    height: c_int,
+    xoffset: c_int,
+    format: c_int,
+    data: *mut c_char,
+    byte_order: c_int,
+    bitmap_unit: c_int,
+    bitmap_bit_order: c_int,
+    bitmap_pad: c_int,
+    depth: c_int,
+    bytes_per_line: c_int,
+    bits_per_pixel: c_int,
+    red_mask: c_ulong,
+    green_mask: c_ulong,
+    blue_mask: c_ulong,
+    obdata: *mut std::ffi::c_void,
+    f: XImageFuncs,
+}
+
+type DisplayPtr = *mut std::ffi::c_void;
+type Window = c_ulong;
+
+struct X11Lib {
+    _lib: libloading::Library,
+    open_display: unsafe extern "C" fn(*const c_char) -> DisplayPtr,
+    close_display: unsafe extern "C" fn(DisplayPtr) -> c_int,
+    default_screen: unsafe extern "C" fn(DisplayPtr) -> c_int,
+    default_root_window: unsafe extern "C" fn(DisplayPtr) -> Window,
+    display_width: unsafe extern "C" fn(DisplayPtr, c_int) -> c_int,
+    display_height: unsafe extern "C" fn(DisplayPtr, c_int) -> c_int,
+    get_image: unsafe extern "C" fn(
+        DisplayPtr,
+        Window,
+        c_int,
+        c_int,
+        c_uint,
+        c_uint,
+        c_ulong,
+        c_int,
+    ) -> *mut XImage,
+    flush: unsafe extern "C" fn(DisplayPtr) -> c_int,
+}
+
+struct XTestLib {
+    _lib: libloading::Library,
+    fake_motion_event: unsafe extern "C" fn(DisplayPtr, c_int, c_int, c_int, c_ulong) -> c_int,
+    fake_button_event: unsafe extern "C" fn(DisplayPtr, c_uint, c_int, c_ulong) -> c_int,
+    fake_key_event: unsafe extern "C" fn(DisplayPtr, c_uint, c_int, c_ulong) -> c_int,
+}
+
+unsafe impl Send for X11Lib {}
+unsafe impl Sync for X11Lib {}
+unsafe impl Send for XTestLib {}
+unsafe impl Sync for XTestLib {}
+
+impl X11Lib {
+    fn load() -> Result<&'static Self, String> {
+        static LIB: OnceLock<Result<X11Lib, String>> = OnceLock::new();
+        LIB.get_or_init(|| unsafe {
+            let lib = libloading::Library::new("libX11.so.6")
+                .map_err(|e| format!("failed to load libX11.so.6: {e}"))?;
+            let open_display = *lib
+                .get::<unsafe extern "C" fn(*const c_char) -> DisplayPtr>(b"XOpenDisplay\0")
+                .map_err(|e| format!("XOpenDisplay missing: {e}"))?;
+            let close_display = *lib
+                .get::<unsafe extern "C" fn(DisplayPtr) -> c_int>(b"XCloseDisplay\0")
+                .map_err(|e| format!("XCloseDisplay missing: {e}"))?;
+            let default_screen = *lib
+                .get::<unsafe extern "C" fn(DisplayPtr) -> c_int>(b"XDefaultScreen\0")
+                .map_err(|e| format!("XDefaultScreen missing: {e}"))?;
+            let default_root_window = *lib
+                .get::<unsafe extern "C" fn(DisplayPtr) -> Window>(b"XDefaultRootWindow\0")
+                .map_err(|e| format!("XDefaultRootWindow missing: {e}"))?;
+            let display_width = *lib
+                .get::<unsafe extern "C" fn(DisplayPtr, c_int) -> c_int>(b"XDisplayWidth\0")
+                .map_err(|e| format!("XDisplayWidth missing: {e}"))?;
+            let display_height = *lib
+                .get::<unsafe extern "C" fn(DisplayPtr, c_int) -> c_int>(b"XDisplayHeight\0")
+                .map_err(|e| format!("XDisplayHeight missing: {e}"))?;
+            let get_image = *lib
+                .get::<unsafe extern "C" fn(
+                    DisplayPtr,
+                    Window,
+                    c_int,
+                    c_int,
+                    c_uint,
+                    c_uint,
+                    c_ulong,
+                    c_int,
+                ) -> *mut XImage>(b"XGetImage\0")
+                .map_err(|e| format!("XGetImage missing: {e}"))?;
+            let flush = *lib
+                .get::<unsafe extern "C" fn(DisplayPtr) -> c_int>(b"XFlush\0")
+                .map_err(|e| format!("XFlush missing: {e}"))?;
+            Ok(Self {
+                _lib: lib,
+                open_display,
+                close_display,
+                default_screen,
+                default_root_window,
+                display_width,
+                display_height,
+                get_image,
+                flush,
+            })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+    }
+}
+
+impl XTestLib {
+    fn load() -> Result<&'static Self, String> {
+        static LIB: OnceLock<Result<XTestLib, String>> = OnceLock::new();
+        LIB.get_or_init(|| unsafe {
+            let lib = libloading::Library::new("libXtst.so.6")
+                .map_err(|e| format!("failed to load libXtst.so.6: {e}"))?;
+            let fake_motion_event = *lib
+                .get::<unsafe extern "C" fn(DisplayPtr, c_int, c_int, c_int, c_ulong) -> c_int>(
+                    b"XTestFakeMotionEvent\0",
+                )
+                .map_err(|e| format!("XTestFakeMotionEvent missing: {e}"))?;
+            let fake_button_event = *lib
+                .get::<unsafe extern "C" fn(DisplayPtr, c_uint, c_int, c_ulong) -> c_int>(
+                    b"XTestFakeButtonEvent\0",
+                )
+                .map_err(|e| format!("XTestFakeButtonEvent missing: {e}"))?;
+            let fake_key_event = *lib
+                .get::<unsafe extern "C" fn(DisplayPtr, c_uint, c_int, c_ulong) -> c_int>(
+                    b"XTestFakeKeyEvent\0",
+                )
+                .map_err(|e| format!("XTestFakeKeyEvent missing: {e}"))?;
+            Ok(Self {
+                _lib: lib,
+                fake_motion_event,
+                fake_button_event,
+                fake_key_event,
+            })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+    }
+}
+
+struct ManagedXvfb {
+    display_name: CString,
+    child: Child,
+    _session_children: Vec<Child>,
+}
+
+static MANAGED_XVFB: OnceLock<Mutex<Option<ManagedXvfb>>> = OnceLock::new();
+
+fn can_open_display(lib: &X11Lib, display: &CStr) -> bool {
+    let ptr = unsafe { (lib.open_display)(display.as_ptr()) };
+    if ptr.is_null() {
+        return false;
+    }
+    unsafe {
+        (lib.close_display)(ptr);
+    }
+    true
+}
+
+fn find_free_display_number() -> Option<u32> {
+    (99..=199).find(|n| !Path::new(&format!("/tmp/.X11-unix/X{n}")).exists())
+}
+
+fn spawn_optional_desktop_apps(display_str: &str) -> Vec<Child> {
+    let mut children = Vec::new();
+    for (bin, args) in [
+        ("openbox", &[][..]),
+        ("xterm", &["-fa", "Monospace", "-fs", "12"][..]),
+    ] {
+        if let Ok(child) = Command::new(bin)
+            .args(args)
+            .env("DISPLAY", display_str)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            children.push(child);
+        }
+    }
+    children
+}
+
+pub fn ensure_display() -> Result<CString, String> {
+    let lib = X11Lib::load()?;
+    if let Some(raw) = std::env::var_os("DISPLAY") {
+        let s = raw.to_string_lossy();
+        if !s.trim().is_empty() {
+            if let Ok(c) = CString::new(s.as_ref()) {
+                if can_open_display(lib, &c) {
+                    return Ok(c);
+                }
+            }
+        }
+    }
+
+    let slot = MANAGED_XVFB.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().map_err(|_| "xvfb lock poisoned".to_owned())?;
+    if let Some(existing) = guard.as_mut() {
+        if existing.child.try_wait().ok().flatten().is_none()
+            && can_open_display(lib, &existing.display_name)
+        {
+            return Ok(existing.display_name.clone());
+        }
+        *guard = None;
+    }
+
+    let num = find_free_display_number().ok_or("no free X11 display number (:99..:199)")?;
+    let display_str = format!(":{num}");
+    let display_name = CString::new(display_str.as_str()).map_err(|e| e.to_string())?;
+    let mut child = Command::new("Xvfb")
+        .args([
+            &display_str,
+            "-screen",
+            "0",
+            "1280x800x24",
+            "-nolisten",
+            "tcp",
+            "-ac",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to launch Xvfb on {display_str}: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("Xvfb exited early with status {status}"));
+        }
+        if can_open_display(lib, &display_name) {
+            let apps = spawn_optional_desktop_apps(&display_str);
+            *guard = Some(ManagedXvfb {
+                display_name: display_name.clone(),
+                child,
+                _session_children: apps,
+            });
+            return Ok(display_name);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(format!("timed out waiting for Xvfb on {display_str}"))
+}
+
+pub fn is_x11_or_xvfb_capable() -> bool {
+    let Ok(lib) = X11Lib::load() else {
+        return false;
+    };
+    if let Some(raw) = std::env::var_os("DISPLAY") {
+        let s = raw.to_string_lossy();
+        if !s.trim().is_empty() {
+            if let Ok(c) = CString::new(s.as_ref()) {
+                if can_open_display(lib, &c) {
+                    return true;
+                }
+            }
+        }
+    }
+    if XTestLib::load().is_err() {
+        return false;
+    }
+    Command::new("Xvfb")
+        .arg("-help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+}
+
+pub fn probe_display() -> Result<(u32, u32), String> {
+    let lib = X11Lib::load()?;
+    let display_name = ensure_display()?;
+    let display = unsafe { (lib.open_display)(display_name.as_ptr()) };
+    if display.is_null() {
+        return Err("XOpenDisplay returned null".into());
+    }
+    let screen = unsafe { (lib.default_screen)(display) };
+    let width = unsafe { (lib.display_width)(display, screen) };
+    let height = unsafe { (lib.display_height)(display, screen) };
+    unsafe {
+        (lib.close_display)(display);
+    }
+    if width <= 0 || height <= 0 {
+        return Err(format!("invalid X11 screen dimensions {width}x{height}"));
+    }
+    Ok(((width as u32) & !1, (height as u32) & !1))
+}
+
+pub(crate) fn run_x11(
+    handoff: &native_pipeline::Handoff<LinuxRawFrame>,
+    fps: u32,
+    scale_permille: u16,
+) -> Result<(), String> {
+    let lib = X11Lib::load()?;
+    let display_name = ensure_display()?;
+    let display = unsafe { (lib.open_display)(display_name.as_ptr()) };
+    if display.is_null() {
+        return Err("XOpenDisplay returned null".into());
+    }
+    struct DisplayGuard {
+        lib: &'static X11Lib,
+        display: DisplayPtr,
+    }
+    impl Drop for DisplayGuard {
+        fn drop(&mut self) {
+            unsafe {
+                (self.lib.close_display)(self.display);
+            }
+        }
+    }
+    let _guard = DisplayGuard { lib, display };
+
+    let screen = unsafe { (lib.default_screen)(display) };
+    let root = unsafe { (lib.default_root_window)(display) };
+    let interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
+
+    while !handoff.is_stopped() {
+        let started = Instant::now();
+        let width = (unsafe { (lib.display_width)(display, screen) }).max(0) as u32 & !1;
+        let height = (unsafe { (lib.display_height)(display, screen) }).max(0) as u32 & !1;
+        if width < 2 || height < 2 {
+            return Err("invalid X11 root dimensions".into());
+        }
+        let img = unsafe {
+            (lib.get_image)(
+                display,
+                root,
+                0,
+                0,
+                width as c_uint,
+                height as c_uint,
+                ALL_PLANES,
+                ZPIXMAP,
+            )
+        };
+        if img.is_null() {
+            return Err("XGetImage returned null".into());
+        }
+        let frame = unsafe {
+            let ximg = &*img;
+            let bpp = ximg.bits_per_pixel;
+            let src_stride = ximg.bytes_per_line as usize;
+            let row_bytes = width as usize * 4;
+            let mut bgra = vec![0u8; row_bytes * height as usize];
+            if bpp == 32 && !ximg.data.is_null() {
+                let src = std::slice::from_raw_parts(
+                    ximg.data as *const u8,
+                    src_stride * height as usize,
+                );
+                for y in 0..height as usize {
+                    let s = &src[y * src_stride..y * src_stride + row_bytes];
+                    let d = &mut bgra[y * row_bytes..y * row_bytes + row_bytes];
+                    d.copy_from_slice(s);
+                    for px in d.chunks_exact_mut(4) {
+                        px[3] = 0xFF;
+                    }
+                }
+            } else if bpp == 24 && !ximg.data.is_null() {
+                let src = std::slice::from_raw_parts(
+                    ximg.data as *const u8,
+                    src_stride * height as usize,
+                );
+                for y in 0..height as usize {
+                    let s = &src[y * src_stride..y * src_stride + width as usize * 3];
+                    let d = &mut bgra[y * row_bytes..y * row_bytes + row_bytes];
+                    for (sx, dx) in s.chunks_exact(3).zip(d.chunks_exact_mut(4)) {
+                        dx[0] = sx[0];
+                        dx[1] = sx[1];
+                        dx[2] = sx[2];
+                        dx[3] = 0xFF;
+                    }
+                }
+            }
+            if let Some(destroy) = ximg.f.destroy_image {
+                destroy(img);
+            }
+            crate::capture_linux::CapturedFrame {
+                bgra,
+                width,
+                height,
+                stride: row_bytes as u32,
+                damage: Vec::new(),
+                presentation_time_ns: 0,
+            }
+        };
+        linux_capture_pipeline::publish_captured(handoff, frame, scale_permille);
+        handoff.pace_until(started + interval);
+    }
+
+    Ok(())
+}
+
+pub struct X11InputInjector {
+    x11: &'static X11Lib,
+    xtest: &'static XTestLib,
+    display: DisplayPtr,
+    geometry: OutputGeometry,
+    modifiers: Modifiers,
+    held_keys: std::collections::HashSet<u16>,
+    pending_surrogate: Option<u16>,
+}
+
+unsafe impl Send for X11InputInjector {}
+
+impl Drop for X11InputInjector {
+    fn drop(&mut self) {
+        if !self.display.is_null() {
+            unsafe {
+                (self.x11.close_display)(self.display);
+            }
+        }
+    }
+}
+
+impl X11InputInjector {
+    pub fn new(geometry: OutputGeometry) -> io::Result<Self> {
+        let x11 = X11Lib::load().map_err(io::Error::other)?;
+        let xtest = XTestLib::load().map_err(io::Error::other)?;
+        let display_name = ensure_display().map_err(io::Error::other)?;
+        let display = unsafe { (x11.open_display)(display_name.as_ptr()) };
+        if display.is_null() {
+            return Err(io::Error::other("XOpenDisplay returned null"));
+        }
+        Ok(Self {
+            x11,
+            xtest,
+            display,
+            geometry,
+            modifiers: Modifiers::empty(),
+            held_keys: std::collections::HashSet::new(),
+            pending_surrogate: None,
+        })
+    }
+
+    pub fn update_geometry(&mut self, geometry: OutputGeometry) {
+        self.geometry = geometry;
+    }
+
+    fn fake_key_evdev(&self, evdev_code: u16, down: bool) {
+        let x11_keycode = c_uint::from(evdev_code) + 8;
+        unsafe {
+            (self.xtest.fake_key_event)(
+                self.display,
+                x11_keycode,
+                if down { 1 } else { 0 },
+                CURRENT_TIME,
+            );
+        }
+    }
+
+    fn sync_modifiers(&mut self, next: Modifiers) {
+        for modifier in [
+            Modifiers::SHIFT,
+            Modifiers::CONTROL,
+            Modifiers::OPTION,
+            Modifiers::COMMAND,
+            Modifiers::CAPS_LOCK,
+        ] {
+            let was = self.modifiers.contains(modifier);
+            let now = next.contains(modifier);
+            if was != now {
+                if let Some(key) = modifier_key(modifier) {
+                    self.fake_key_evdev(key.code(), now);
+                }
+            }
+        }
+        self.modifiers = next;
+    }
+
+    pub fn inject(&mut self, event: &WireInputEvent) -> io::Result<()> {
+        if !event.x.is_finite()
+            || !event.y.is_finite()
+            || !event.scroll_dx.is_finite()
+            || !event.scroll_dy.is_finite()
+        {
+            return Ok(());
+        }
+        match event.event_type {
+            InputEventType::MouseMove
+            | InputEventType::LeftMouseDragged
+            | InputEventType::RightMouseDragged
+            | InputEventType::LeftMouseDown
+            | InputEventType::LeftMouseUp
+            | InputEventType::RightMouseDown
+            | InputEventType::RightMouseUp
+            | InputEventType::MiddleMouseDown
+            | InputEventType::MiddleMouseUp
+            | InputEventType::PenMove
+            | InputEventType::PenDown
+            | InputEventType::PenUp => {
+                let (px, py) = map_normalized_to_output(event.x, event.y, self.geometry);
+                unsafe {
+                    (self.xtest.fake_motion_event)(
+                        self.display,
+                        -1,
+                        px as c_int,
+                        py as c_int,
+                        CURRENT_TIME,
+                    );
+                }
+                let button = match event.event_type {
+                    InputEventType::LeftMouseDown | InputEventType::PenDown => Some((1u32, 1)),
+                    InputEventType::LeftMouseUp | InputEventType::PenUp => Some((1u32, 0)),
+                    InputEventType::RightMouseDown => Some((3u32, 1)),
+                    InputEventType::RightMouseUp => Some((3u32, 0)),
+                    InputEventType::MiddleMouseDown => Some((2u32, 1)),
+                    InputEventType::MiddleMouseUp => Some((2u32, 0)),
+                    _ => None,
+                };
+                if let Some((btn, down)) = button {
+                    unsafe {
+                        (self.xtest.fake_button_event)(self.display, btn, down, CURRENT_TIME);
+                    }
+                }
+            }
+            InputEventType::ScrollWheel => {
+                let dy = event.scroll_dy.round() as i32;
+                let dx = event.scroll_dx.round() as i32;
+                let steps_y = dy.abs().clamp(0, 10);
+                let btn_y = if dy > 0 { 4u32 } else { 5u32 };
+                for _ in 0..steps_y {
+                    unsafe {
+                        (self.xtest.fake_button_event)(self.display, btn_y, 1, CURRENT_TIME);
+                        (self.xtest.fake_button_event)(self.display, btn_y, 0, CURRENT_TIME);
+                    }
+                }
+                let steps_x = dx.abs().clamp(0, 10);
+                let btn_x = if dx > 0 { 7u32 } else { 6u32 };
+                for _ in 0..steps_x {
+                    unsafe {
+                        (self.xtest.fake_button_event)(self.display, btn_x, 1, CURRENT_TIME);
+                        (self.xtest.fake_button_event)(self.display, btn_x, 0, CURRENT_TIME);
+                    }
+                }
+            }
+            InputEventType::KeyDown | InputEventType::KeyUp => {
+                let is_down = event.event_type == InputEventType::KeyDown;
+                if let Some(key) = macos_keycode_to_evdev(event.key_code) {
+                    let is_mod = matches!(
+                        key.code(),
+                        42 | 54 | 29 | 97 | 56 | 100 | 125 | 126 | 58
+                    );
+                    if !is_mod {
+                        self.sync_modifiers(event.modifiers);
+                    }
+                    self.fake_key_evdev(key.code(), is_down);
+                    if is_down {
+                        self.held_keys.insert(key.code());
+                    } else {
+                        self.held_keys.remove(&key.code());
+                    }
+                }
+            }
+            InputEventType::FlagsChanged => {
+                self.sync_modifiers(event.modifiers);
+            }
+            InputEventType::UnicodeChar => {
+                if let Some(ch) = decode_utf16_unit(&mut self.pending_surrogate, event.key_code)? {
+                    if let Some((key, shift)) = ascii_to_evdev(ch) {
+                        if shift {
+                            self.fake_key_evdev(42, true);
+                        }
+                        self.fake_key_evdev(key.code(), true);
+                        self.fake_key_evdev(key.code(), false);
+                        if shift {
+                            self.fake_key_evdev(42, false);
+                        }
+                    }
+                }
+            }
+            InputEventType::Reset => {
+                for btn in [1u32, 2, 3] {
+                    unsafe {
+                        (self.xtest.fake_button_event)(self.display, btn, 0, CURRENT_TIME);
+                    }
+                }
+                let held: Vec<u16> = self.held_keys.drain().collect();
+                for code in held {
+                    self.fake_key_evdev(code, false);
+                }
+                self.sync_modifiers(Modifiers::empty());
+            }
+            InputEventType::RelativeMove
+            | InputEventType::GamepadAxis
+            | InputEventType::GamepadButtonDown
+            | InputEventType::GamepadButtonUp => {}
+        }
+        unsafe {
+            (self.x11.flush)(self.display);
+        }
+        Ok(())
+    }
+}
