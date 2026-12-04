@@ -66,10 +66,11 @@ pub fn load_var(key: &str) -> Option<String> {
 
 /// Resolves one key from the vault, then the legacy file.
 ///
-/// The vault half is a cache lookup, not a store read: values are decrypted in the process that
-/// opened the vault, after OS presence, and published by
-/// [`crate::vault::cloud_secrets::cache_install`]. A process with no cache (a fresh `ferryx-cli`
-/// call) still reads the plaintext file, which is why the warning below exists.
+/// The vault half is a cache lookup, not a store read: the daemon decrypts values after OS
+/// presence and publishes them through [`crate::vault::cloud_secrets::cache_install`]. A fresh
+/// `ferryx-cli cloud` call with a vault home first fills its cache through the daemon owner op,
+/// starting the headless daemon if absent. Broker failures stop the call before this resolver
+/// can consult the legacy file. Environment overrides remain first in [`load_var`].
 pub fn load_var_from_sources(
     key: &str,
     vault_cached: impl Fn(&str) -> Option<String>,
@@ -93,8 +94,8 @@ fn warn_legacy_plaintext_once() {
     WARNED.call_once(|| {
         eprintln!(
             "ferryx: cloud provider keys were read from a plaintext file; \
-             move them into the vault (Settings -> Remote -> Move cloud keys into the vault) \
-             and delete that file"
+             move them into the vault (Settings -> Remote -> Move cloud keys into the vault); \
+             migration leaves the file unchanged"
         );
     });
 }
@@ -111,7 +112,10 @@ pub fn parse_env_map(contents: &str) -> BTreeMap<String, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let stripped = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
+        let stripped = line
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(line);
         let Some((k, v)) = stripped.split_once('=') else {
             continue;
         };
@@ -152,7 +156,9 @@ pub fn save_var_in(path: &Path, key: &str, value: Option<&str>) -> Result<(), St
         Some("") | None => None,
         Some(v) => {
             if v.chars().any(|c| c == '\n' || c == '\r' || c == '\0') {
-                return Err(format!("value for `{key}` must be a single line without control characters"));
+                return Err(format!(
+                    "value for `{key}` must be a single line without control characters"
+                ));
             }
             Some(v)
         }
@@ -168,10 +174,11 @@ pub fn save_var_in(path: &Path, key: &str, value: Option<&str>) -> Result<(), St
     let mut replaced = false;
     for raw in existing.lines() {
         let trimmed = raw.trim();
-        let entry = trimmed.strip_prefix("export ").map(str::trim_start).unwrap_or(trimmed);
-        let matches_key = entry
-            .split_once('=')
-            .is_some_and(|(k, _)| k.trim() == key);
+        let entry = trimmed
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        let matches_key = entry.split_once('=').is_some_and(|(k, _)| k.trim() == key);
         if matches_key {
             if let Some(val) = clean_value {
                 if !replaced {
@@ -248,7 +255,9 @@ pub fn provider_statuses() -> Vec<ProviderStatus> {
 ///
 /// The daemon-owned caller passes a resolver that reads a revealed vault map, so status reflects
 /// a key that lives only in the vault. A caller with no vault resolver passes [`load_var`].
-pub fn provider_statuses_with(mut resolve: impl FnMut(&str) -> Option<String>) -> Vec<ProviderStatus> {
+pub fn provider_statuses_with(
+    mut resolve: impl FnMut(&str) -> Option<String>,
+) -> Vec<ProviderStatus> {
     let mut check_keys = |keys: &[&str]| -> Vec<String> {
         keys.iter()
             .copied()
@@ -383,9 +392,18 @@ EMPTY_KEY=
 not a valid line
 ";
         let map = parse_env_map(text);
-        assert_eq!(map.get("DAYTONA_API_KEY").map(String::as_str), Some("dtn_test_123"));
-        assert_eq!(map.get("E2B_API_KEY").map(String::as_str), Some("e2b_test_456"));
-        assert_eq!(map.get("FREESTYLE_API_KEY").map(String::as_str), Some("fs_plain"));
+        assert_eq!(
+            map.get("DAYTONA_API_KEY").map(String::as_str),
+            Some("dtn_test_123")
+        );
+        assert_eq!(
+            map.get("E2B_API_KEY").map(String::as_str),
+            Some("e2b_test_456")
+        );
+        assert_eq!(
+            map.get("FREESTYLE_API_KEY").map(String::as_str),
+            Some("fs_plain")
+        );
         assert!(!map.contains_key("EMPTY_KEY"));
     }
 
@@ -396,16 +414,31 @@ not a valid line
 
         save_var_in(&path, "DAYTONA_API_KEY", Some("val-1")).unwrap();
         save_var_in(&path, "E2B_API_KEY", Some("val-2")).unwrap();
-        assert_eq!(load_var_from(&path, "DAYTONA_API_KEY").as_deref(), Some("val-1"));
-        assert_eq!(load_var_from(&path, "E2B_API_KEY").as_deref(), Some("val-2"));
+        assert_eq!(
+            load_var_from(&path, "DAYTONA_API_KEY").as_deref(),
+            Some("val-1")
+        );
+        assert_eq!(
+            load_var_from(&path, "E2B_API_KEY").as_deref(),
+            Some("val-2")
+        );
 
         save_var_in(&path, "DAYTONA_API_KEY", Some("val-1-new")).unwrap();
-        assert_eq!(load_var_from(&path, "DAYTONA_API_KEY").as_deref(), Some("val-1-new"));
-        assert_eq!(load_var_from(&path, "E2B_API_KEY").as_deref(), Some("val-2"));
+        assert_eq!(
+            load_var_from(&path, "DAYTONA_API_KEY").as_deref(),
+            Some("val-1-new")
+        );
+        assert_eq!(
+            load_var_from(&path, "E2B_API_KEY").as_deref(),
+            Some("val-2")
+        );
 
         save_var_in(&path, "DAYTONA_API_KEY", None).unwrap();
         assert_eq!(load_var_from(&path, "DAYTONA_API_KEY"), None);
-        assert_eq!(load_var_from(&path, "E2B_API_KEY").as_deref(), Some("val-2"));
+        assert_eq!(
+            load_var_from(&path, "E2B_API_KEY").as_deref(),
+            Some("val-2")
+        );
 
         #[cfg(unix)]
         {
