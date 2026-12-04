@@ -177,7 +177,44 @@ const NB_IPYNB_CONTENT = JSON.stringify(
   2,
 );
 
+const HTML_PAGE_CONTENT = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Ferryx HTML preview fixture</title>
+    <style>
+      body { font: 16px/1.6 ui-sans-serif, system-ui; margin: 0; padding: 32px; color: #111; }
+      h1 { font-size: 28px; margin: 0 0 8px; }
+      p.lede { color: #555; margin: 0 0 20px; }
+      .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+      .card { border: 1px solid #e3e3e3; border-radius: 10px; padding: 14px; }
+      .card strong { display: block; margin-bottom: 4px; }
+      #stamp { margin-top: 24px; font-size: 13px; color: #0a7d32; }
+    </style>
+  </head>
+  <body>
+    <h1>HTML file preview</h1>
+    <p class="lede">This page is served by the preview itself, not by the app origin.</p>
+    <div class="cards">
+      <div class="card"><strong>Rendered</strong>Styles and layout apply.</div>
+      <div class="card"><strong>Sandboxed</strong>No same-origin access.</div>
+      <div class="card"><strong>Scripted</strong>The stamp below is written by script.</div>
+    </div>
+    <p id="stamp">waiting for script</p>
+    <script>document.getElementById('stamp').textContent = 'script ran inside the sandbox';</script>
+  </body>
+</html>
+`;
+
 const FIXTURES: Record<string, FixtureEntry> = {
+  "/repo/preview.html": {
+    kind: "html",
+    text: HTML_PAGE_CONTENT,
+  },
+  "preview.html": {
+    kind: "html",
+    text: HTML_PAGE_CONTENT,
+  },
   "/repo/src/main.ts": {
     kind: "text",
     text: MAIN_TS_CONTENT,
@@ -471,6 +508,19 @@ function FileOpenQaApp(): JSX.Element {
           }}
         >
           Open main.ts
+        </button>
+        <button
+          type="button"
+          data-testid="qa-open-html"
+          className="rounded border border-border bg-secondary px-2.5 py-1 font-medium text-secondary-foreground hover:bg-secondary/80"
+          onClick={() => {
+            void openTerminalToken(
+              { type: "file", path: "/repo/preview.html", raw: "/repo/preview.html" },
+              { source: QA_SOURCE },
+            );
+          }}
+        >
+          Open preview.html
         </button>
         <button
           type="button"

@@ -130,6 +130,23 @@ describe("sessionPersistence v3 serialization and migration", () => {
     expect(paneLayout?.sessionIdsByLeafId[leafId]).toBe("");
   });
 
+  it("round trips the mail tab without inventing a terminal session", () => {
+    const state = workspaceState();
+    state.layout = layoutReducer(state.layout, {
+      type: "ADD_TAB",
+      tab: { kind: "mail", id: "tab-mail", label: "Mail", sessionId: "" },
+    });
+    const saved = serializeWorkspaceState("default", "/workspace/main", state);
+    const restored = deserializeWorkspaceState("default", saved, ["backend-1", "backend-2", "backend-3"]);
+    expect(restored?.layout.tabs.find((tab) => tab.id === "tab-mail")).toEqual({
+      kind: "mail", id: "tab-mail", label: "Mail", sessionId: "", pinned: false,
+    });
+    const paneLayout = restored?.layout.layoutsByTabId["tab-mail"];
+    const leafId = paneLayout?.activeLeafId ?? "";
+    expect(paneLayout?.contentsByLeafId?.[leafId]).toEqual({ kind: "mail" });
+    expect(paneLayout?.sessionIdsByLeafId[leafId]).toBe("");
+  });
+
   it.each(["ssh:host:project", `daemon:${"a".repeat(64)}`])("restores confirmed-gone %s panes with their conversation ready to resume", (workspaceId) => {
     const state = workspaceState();
     const providerSession = { key: "session_id" as const, id: "saved-conversation", launcher: "mhc" as const };

@@ -424,7 +424,7 @@ pub fn audit_session(op: &AgentControlOp) -> Option<String> {
         | AgentControlOp::Answer { session_id, .. }
         | AgentControlOp::Stop { session_id, .. }
         | AgentControlOp::Wait { session_id, .. }
-        | AgentControlOp::Acknowledge { session_id } => Some(session_id.clone()),
+        | AgentControlOp::Acknowledge { session_id, .. } => Some(session_id.clone()),
         AgentControlOp::Spawn { parent_session_id, .. } => parent_session_id.clone(),
         AgentControlOp::List | AgentControlOp::Events { .. } => None,
     }

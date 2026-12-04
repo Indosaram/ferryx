@@ -8,7 +8,7 @@ use ferryx_lib::cli::{
     run_session_cli, AccountCliError, LaunchMode, SESSION_EXIT_INVALID_OR_UNAVAILABLE,
 };
 
-const USAGE: &str = "ferryx-cli <up [--key-stdin|--key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]|service <install|status|uninstall> [--json]|daemon crash-report [--ips <path>] [--dsym <dir>] [--out <dir>] [--json]|agents|supervisor goal <set|show|mode|approve|discard|accept-revision|reject-revision>|supervisor setup --owner <p> --project <name> --repo-identity <id> --host <id> --git-common-dir <dir>|mcp|hub migrate --from-omo <db>|account <enroll|login>|cloud <create|list|stop|resume|delete|socket|exec|reconcile>|pair|remote|session <list|send --id <sessionId> <text>> [--json]|direct-trust|browser|file cp <src> <dst> [--json]|exec --host <id> -- <cmd...>|tunnel --host <id> -L <local:remote_host:remote_port>|theme <show|set|clear|guide>|api <list|describe <command>>|--daemon>";
+const USAGE: &str = "ferryx-cli <up [--key-stdin|--key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]|service <install|status|uninstall> [--json]|daemon crash-report [--ips <path>] [--dsym <dir>] [--out <dir>] [--json]|agents|supervisor goal <set|show|mode|approve|discard|accept-revision|reject-revision>|supervisor setup --owner <p> --project <name> --repo-identity <id> --host <id> --git-common-dir <dir>|mcp|hub migrate --from-omo <db>|account <enroll|login>|cloud <create|list|stop|resume|delete|socket|exec|reconcile>|pair|remote|session <list|send --id <sessionId> <text>> [--json]|direct-trust|browser|file cp <src> <dst> [--json]|exec --host <id> -- <cmd...>|tunnel --host <id> -L <local:remote_host:remote_port>|theme <show|set|clear|guide>|mail import-maho [--from <dir>]|api <list|describe <command>>|--daemon>";
 
 fn main() {
     // The daemon, the hub runtime and every relay command run from this binary; install the
@@ -75,6 +75,9 @@ fn main() {
     }
     if group == Some("supervisor") {
         std::process::exit(ferryx_lib::cli::supervisor_goal::run_supervisor_cli(&args));
+    }
+    if group == Some("mail") {
+        std::process::exit(ferryx_lib::cli::mail::run_mail_cli(&args));
     }
     if group == Some("hub") {
         std::process::exit(ferryx_lib::hub_runtime::run_hub_cli(&args));

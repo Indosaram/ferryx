@@ -224,4 +224,29 @@ describe("FilePreviewPane chrome", () => {
 
     expect(screen.getByTestId("file-preview-path")).toHaveTextContent("/repo/a.txt");
   });
+
+  it("dispatches html payloads to the sandboxed HTML renderer", () => {
+    currentState = {
+      ...readyState,
+      payload: {
+        ...readyPayload,
+        displayName: "index.html",
+        kind: "html",
+        text: "<h1>hi</h1>",
+      },
+    };
+    render(
+      <FilePreviewPane
+        previewId="preview-1"
+        path="index.html"
+        backendSessionId="back-1"
+        line={null}
+        col={null}
+        workspaceId={null}
+      />,
+    );
+
+    expect(screen.getByTestId("file-preview-html")).toBeInTheDocument();
+    expect(screen.getByTestId("file-preview-html-frame")).toHaveAttribute("sandbox", "allow-scripts");
+  });
 });

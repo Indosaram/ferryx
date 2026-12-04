@@ -20,6 +20,11 @@ export default defineConfig({
   test: {
     environment: "jsdom",
     setupFiles: ["./src/test/setup.ts"],
+    // The mail client's ported suite reads rendered English copy and its own jsdom stubs.
+    projects: [
+      { extends: true, test: { name: "app", exclude: ["src/mail/**", "**/node_modules/**", "**/dist/**", "src/remote/input-latency-soak/**"] } },
+      { extends: true, test: { name: "mail", include: ["src/mail/**/*.test.{ts,tsx}"], setupFiles: ["./src/mail/app/__tests__/setup.ts"] } },
+    ],
     clearMocks: true,
     restoreMocks: true,
     fileParallelism: false,

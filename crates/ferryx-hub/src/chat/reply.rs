@@ -90,11 +90,15 @@ pub struct PostedMessage {
     pub ts: Option<String>,
 }
 
-/// [`publish`] that returns where the message landed. Only Slack reports it; another
-/// platform that posted reports its session channel with no ts.
+/// [`publish`] that returns where the message landed: the channel and message id the platform
+/// reports, so an owner alert can remember which message carried it and a reply to that message
+/// can be routed back to the pane.
 async fn publish_posted(session: &SessionKey, text: &str) -> Result<Option<PostedMessage>> {
     if session.platform.eq_ignore_ascii_case("slack") && !has_test_transport() {
         return super::slack::publish_posted(session, text).await;
+    }
+    if session.platform.eq_ignore_ascii_case("discord") && !has_test_transport() {
+        return super::discord::publish_posted(session, text).await;
     }
     Ok(publish(session, text).await?.then(|| PostedMessage {
         channel: session.channel_id.clone(),
@@ -693,13 +697,13 @@ mod tests {
                 .await.unwrap().unwrap().unwrap();
             crate::report_feedback::posted_from_outbox(&pool, id.unwrap(), &posted).await.unwrap();
             assert_eq!(slack.posts.load(std::sync::atomic::Ordering::SeqCst), 1);
-            crate::report_feedback::handle_owner_message(&pool, &crate::judge::Judge::forced("mute_kind"),
+            crate::report_feedback::handle_owner_message(&pool, &crate::judge::Judge::forced("mute_kind"), "slack",
                 &posted.channel, posted.ts.as_deref(), "이거 그만 보내").await.unwrap().unwrap();
             let next = PendingAlert { item_id: "second".into(), title: Some("Your code 791362 for sign-in".into()), ..alert.clone() };
             assert_eq!(queue(&pool, &key, &alert_report(&next, Some(&brief)), false).await.unwrap().0, Decision::Muted);
             let unrelated = PendingAlert { item_id: "payment".into(), title: Some("Payment approval required".into()), ..alert };
             assert_eq!(queue(&pool, &key, &alert_report(&unrelated, Some(&brief)), false).await.unwrap().0, Decision::Sent);
-            crate::report_feedback::handle_owner_message(&pool, &crate::judge::Judge::forced("send_kind"),
+            crate::report_feedback::handle_owner_message(&pool, &crate::judge::Judge::forced("send_kind"), "slack",
                 &posted.channel, posted.ts.as_deref(), "이건 다시 보내").await.unwrap().unwrap();
             assert_eq!(queue(&pool, &key, &alert_report(&next, Some(&brief)), false).await.unwrap().0, Decision::Sent);
         }

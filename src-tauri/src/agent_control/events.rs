@@ -133,6 +133,12 @@ pub struct AgentObservation {
     /// completion it last reached). The bus stamps it from its read store; a draft never has it.
     #[serde(default)]
     pub read: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at_ms: Option<i64>,
 }
 
 impl AgentObservation {
@@ -150,6 +156,9 @@ impl AgentObservation {
             "stateSince": self.state_since_ms,
             "screenChangedAt": self.screen_changed_at_ms,
             "read": self.read,
+            "completedAtMs": self.completed_at_ms,
+            "lastSeenAtMs": self.last_seen_at_ms,
+            "leaseExpiresAtMs": self.lease_expires_at_ms,
         })
     }
 
@@ -168,6 +177,8 @@ impl AgentObservation {
             && self.prompt_id == other.prompt_id
             && self.kind == other.kind
             && self.screen_revision == other.screen_revision
+            && self.lease_expires_at_ms == other.lease_expires_at_ms
+            && !(other.outcome.is_some() && self.completed_at_ms.is_none())
     }
 }
 
@@ -182,6 +193,9 @@ pub struct ObservationDraft {
     pub kind: Option<String>,
     pub screen_revision: Option<String>,
     pub workspace_id: Option<String>,
+    pub outcome: Option<crate::daemon::protocol::AgentOutcome>,
+    pub interrupted: bool,
+    pub lease_expires_at_ms: Option<i64>,
 }
 
 /// What `events` returns. A gap carries the current snapshot instead of a partial tail.
@@ -291,6 +305,7 @@ pub type ObservationSink = Arc<dyn Fn(&str, &AgentObservation) + Send + Sync>;
 /// One durable write the journal's single writer performs for the bus.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JournalUpdate {
+    Removed(String),
     /// A session's newest stamps changed.
     Stamps(String, SessionStamps),
     /// One observation was logged under the bus epoch.
@@ -300,6 +315,7 @@ pub enum JournalUpdate {
 /// One batch of journal updates, gathered for a single journal write.
 #[derive(Debug, Clone, Default)]
 pub struct JournalBatch {
+    pub removed: std::collections::BTreeSet<String>,
     /// The newest stamps per session this batch carried.
     pub stamps: std::collections::BTreeMap<String, SessionStamps>,
     /// Observations to append, oldest first, at most [`AGENT_EVENT_RETAIN`] of them.
@@ -338,6 +354,12 @@ struct Log {
 pub struct ReadMark {
     pub episode: Option<String>,
     pub read: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at_ms: Option<i64>,
 }
 
 /// What a session's state and screen timestamps depend on: the state and screen revision they
@@ -354,6 +376,12 @@ pub struct SessionStamps {
     /// acknowledgement. Absent in journals written before read state existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<ReadMark>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at_ms: Option<i64>,
 }
 
 impl SessionStamps {
@@ -364,6 +392,9 @@ impl SessionStamps {
             state_since_ms: observation.state_since_ms,
             screen_changed_at_ms: observation.screen_changed_at_ms,
             read: read.cloned(),
+            completed_at_ms: observation.completed_at_ms,
+            last_seen_at_ms: observation.last_seen_at_ms,
+            lease_expires_at_ms: observation.lease_expires_at_ms,
         }
     }
 }
@@ -371,11 +402,20 @@ impl SessionStamps {
 /// Receives a session's stamps whenever a reading changes them.
 pub type StampSink = Arc<dyn Fn(&str, &SessionStamps) + Send + Sync>;
 
+/// Receives the session id whenever `remove_session` clears a pane from the bus.
+pub type RemovalSink = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// One update folded into the batch: stamps keep only the newest per session, observations keep
 /// every row in arrival order (a replay is a sequence, not a set).
 fn push_update(batch: &mut JournalBatch, update: JournalUpdate) {
     match update {
+        JournalUpdate::Removed(id) => {
+            batch.stamps.remove(&id);
+            batch.observations.retain(|(_, row)| row.session_id != id);
+            batch.removed.insert(id);
+        }
         JournalUpdate::Stamps(id, stamps) => {
+            batch.removed.remove(&id);
             batch.stamps.insert(id, stamps);
         }
         JournalUpdate::Observed(instance, observation) => {
@@ -441,11 +481,14 @@ struct LastMark {
 /// Retained agent-control observations. Publishing also forwards a slim machine event when the
 /// machine stream is attached.
 pub struct AgentEventBus {
+    /// Ephemeral, verified observer liveness; never restored from durable state.
+    leases: Mutex<HashMap<String, i64>>,
     log: Mutex<Log>,
     stamp_sink: Mutex<Option<StampSink>>,
     /// The durable journal's receiver of logged observations. Installed by the same writer that
     /// takes the stamps, so the journal keeps one writer.
     observation_sink: Mutex<Option<ObservationSink>>,
+    removal_sink: Mutex<Option<RemovalSink>>,
     tx: broadcast::Sender<AgentObservation>,
     /// Advisory `referenceHistoryChanged` frames. A relay forwards these bytes opaquely.
     history_tx: broadcast::Sender<String>,
@@ -504,13 +547,18 @@ fn opened_episode(
     draft: &ObservationDraft,
     state_since_ms: Option<i64>,
 ) -> Option<String> {
+    if draft.interrupted && draft.outcome.is_none() { return None; }
+    if draft.outcome.is_some() {
+        return Some(format!("{DONE_EPISODE}{}", state_since_ms.unwrap_or_default()));
+    }
     if let Some(prompt_id) = &draft.prompt_id {
         return Some(format!("prompt:{prompt_id}"));
     }
     let done = draft.state == AgentControlState::Idle
         || (draft.state == AgentControlState::Unknown
             && draft.state_source != AgentStateSource::None);
-    if done && previous == Some(AgentControlState::Working) {
+    if (done && previous == Some(AgentControlState::Working))
+        || (draft.state == AgentControlState::Idle && previous == Some(AgentControlState::Blocked)) {
         return Some(format!("{DONE_EPISODE}{}", state_since_ms.unwrap_or_default()));
     }
     None
@@ -522,27 +570,46 @@ fn opened_episode(
 fn next_read(
     log: &Log,
     draft: &ObservationDraft,
-    state_since_ms: Option<i64>,
+    _state_since_ms: Option<i64>,
     ack: Option<&Option<String>>,
+    now: i64,
 ) -> Option<ReadMark> {
     let previous = effective_stamps(log, &draft.session_id).map(|seen| seen.state);
     let current = log.reads.get(&draft.session_id);
-    let mark = match opened_episode(previous, draft, state_since_ms) {
+    let continuing_outcome = draft.outcome.is_some()
+        && previous == Some(draft.state)
+        && current.is_some_and(|mark| mark.episode.as_deref().is_some_and(|ep| ep.starts_with(DONE_EPISODE)));
+    let opening = if ack.is_some() || continuing_outcome { None } else { opened_episode(previous, draft, Some(now)) };
+    let mut mark = match opening {
         // A done edge always leaves `working`, so it is a new completion even when its time
         // repeats the last one's; a prompt is new only under a new id.
         Some(episode)
             if episode.starts_with(DONE_EPISODE)
                 || current.and_then(|mark| mark.episode.as_ref()) != Some(&episode) =>
         {
-            Some(ReadMark { episode: Some(episode), read: false })
+            Some(ReadMark {
+                completed_at_ms: if episode.starts_with(DONE_EPISODE) { Some(now) } else { current.and_then(|mark| mark.completed_at_ms) },
+                last_seen_at_ms: current.and_then(|mark| mark.last_seen_at_ms),
+                lease_expires_at_ms: draft.lease_expires_at_ms,
+                episode: Some(episode), read: false,
+            })
         }
-        _ => current.cloned(),
+        _ => current.cloned().or_else(|| ack.map(|_| ReadMark {
+            episode: None, read: false, completed_at_ms: None,
+            last_seen_at_ms: None, lease_expires_at_ms: draft.lease_expires_at_ms,
+        })),
     };
-    let episode = mark.as_ref().and_then(|mark| mark.episode.clone());
-    match ack {
-        Some(acked) if *acked == episode => Some(ReadMark { episode, read: true }),
-        _ => mark,
+    if let Some(mark) = mark.as_mut() {
+        if draft.state == AgentControlState::Working && previous != Some(AgentControlState::Working) {
+            mark.completed_at_ms = None;
+        }
+        mark.lease_expires_at_ms = draft.lease_expires_at_ms;
+        if ack.is_some_and(|acked| *acked == mark.episode) {
+            mark.read = true;
+            mark.last_seen_at_ms = Some(mark.last_seen_at_ms.unwrap_or(now).max(now));
+        }
     }
+    mark
 }
 
 /// The draft that reproduces `observation`, for re-recording it.
@@ -556,7 +623,15 @@ fn draft_of(observation: &AgentObservation) -> ObservationDraft {
         kind: observation.kind.clone(),
         screen_revision: observation.screen_revision.clone(),
         workspace_id: None,
+        outcome: None,
+        interrupted: false,
+        lease_expires_at_ms: observation.lease_expires_at_ms,
     }
+}
+
+fn mark_is_read(mark: &ReadMark) -> bool {
+    mark.read || (mark.episode.as_deref().is_some_and(|ep| ep.starts_with(DONE_EPISODE))
+        && mark.completed_at_ms.zip(mark.last_seen_at_ms).is_some_and(|(done, seen)| seen >= done))
 }
 
 impl AgentEventBus {
@@ -564,7 +639,7 @@ impl AgentEventBus {
         Self::with_clock(capacity, Box::new(system_now_ms))
     }
 
-    fn with_clock(capacity: usize, now_ms: Box<dyn Fn() -> i64 + Send + Sync>) -> Self {
+    pub(crate) fn with_clock(capacity: usize, now_ms: Box<dyn Fn() -> i64 + Send + Sync>) -> Self {
         let capacity = capacity.max(1);
         let (tx, _) = broadcast::channel(capacity);
         let (history_tx, _) = broadcast::channel(64);
@@ -580,6 +655,7 @@ impl AgentEventBus {
             }),
             stamp_sink: Mutex::new(None),
             observation_sink: Mutex::new(None),
+            removal_sink: Mutex::new(None),
             tx,
             history_tx,
             machine_events: Mutex::new(None),
@@ -587,6 +663,7 @@ impl AgentEventBus {
             inputs: Mutex::new(InputLedger::default()),
             instance: OnceLock::new(),
             now_ms,
+            leases: Mutex::new(HashMap::new()),
         }
     }
 
@@ -760,6 +837,33 @@ impl AgentEventBus {
         Some(since.parse().ok())
     }
 
+    pub fn episode_id(&self, session_id: &str) -> Option<String> {
+        self.log.lock().reads.get(session_id)?.episode.clone()
+    }
+
+    pub fn completed_at_ms(&self, session_id: &str) -> Option<i64> {
+        effective_stamps(&self.log.lock(), session_id)?.completed_at_ms
+    }
+
+    pub fn last_seen_at_ms(&self, session_id: &str) -> Option<i64> {
+        effective_stamps(&self.log.lock(), session_id)?.last_seen_at_ms
+    }
+
+    pub fn remove_session(&self, session_id: &str) -> bool {
+        let mut log = self.log.lock();
+        let latest = log.latest.remove(session_id).is_some();
+        let seed = log.seeds.remove(session_id).is_some();
+        let read = log.reads.remove(session_id).is_some();
+        log.retained.retain(|row| row.session_id != session_id);
+        drop(log);
+        let input = self.inputs.lock().sessions.remove(session_id).is_some();
+        let sink = self.removal_sink.lock().clone();
+        if let Some(sink) = sink {
+            sink(session_id);
+        }
+        latest || seed || read || input
+    }
+
     /// Loads the stamps a previous run persisted. Call before the observers start: a seed only
     /// stands in for a session's first reading of this run, and a session with no seed (and no
     /// reading) has no stamps.
@@ -778,7 +882,7 @@ impl AgentEventBus {
     /// Whether the owner acknowledged the session's current episode. A session with no episode
     /// yet, or one this bus never saw, is unread.
     pub fn read_state(&self, session_id: &str) -> bool {
-        self.log.lock().reads.get(session_id).is_some_and(|mark| mark.read)
+        self.log.lock().reads.get(session_id).is_some_and(mark_is_read)
     }
 
     /// Marks the session's current episode read and republishes its latest reading under a new
@@ -786,21 +890,51 @@ impl AgentEventBus {
     /// prompt id or a new completion opens an unread episode again. `None` when the session has
     /// no reading yet (the mark is still kept for its first one).
     pub fn acknowledge(&self, session_id: &str) -> Option<AgentObservation> {
+        self.acknowledge_episode(session_id, None)
+    }
+
+    pub fn acknowledge_episode(&self, session_id: &str, expected_episode: Option<&str>) -> Option<AgentObservation> {
         let (latest, episode) = {
-            let mut log = self.log.lock();
-            let latest = log.latest.get(session_id).cloned();
-            if latest.is_none() {
-                log.reads
-                    .entry(session_id.to_string())
-                    .or_insert(ReadMark { episode: None, read: false })
-                    .read = true;
+            let log = self.log.lock();
+            if expected_episode.is_some_and(|expected| log.reads.get(session_id).and_then(|mark| mark.episode.as_deref()) != Some(expected)) {
+                return None;
             }
-            (latest?, log.reads.get(session_id).and_then(|mark| mark.episode.clone()))
+            let latest = log.latest.get(session_id).cloned();
+            (latest, log.reads.get(session_id).and_then(|mark| mark.episode.clone()))
+        };
+        let now = (self.now_ms)();
+        let Some(latest) = latest else {
+            let stamps = {
+                let mut log = self.log.lock();
+                if expected_episode.is_some_and(|expected| log.reads.get(session_id).and_then(|mark| mark.episode.as_deref()) != Some(expected)) {
+                    return None;
+                }
+                let mark = log.reads.entry(session_id.to_string()).or_insert(ReadMark {
+                    episode: None, read: false, completed_at_ms: None,
+                    last_seen_at_ms: None, lease_expires_at_ms: None,
+                });
+                mark.read = true;
+                mark.last_seen_at_ms = Some(mark.last_seen_at_ms.unwrap_or(now).max(now));
+                let mark = mark.clone();
+                log.seeds.get_mut(session_id).map(|stamps| {
+                    stamps.last_seen_at_ms = mark.last_seen_at_ms;
+                    stamps.read = Some(mark);
+                    stamps.clone()
+                })
+            };
+            if let Some(stamps) = stamps {
+                let sink = self.stamp_sink.lock().clone();
+                if let Some(sink) = sink { sink(session_id, &stamps); }
+            }
+            return None;
         };
         let draft = draft_of(&latest);
-        let now = (self.now_ms)();
         let sequence = self.allocate(&draft, now, Some(&episode));
-        Some(self.record_read(sequence, draft, now, Some(&episode)))
+        let observation = self.record_read(sequence, draft, now, Some(&episode));
+        if expected_episode.is_some() && self.episode_id(session_id).as_deref() != expected_episode {
+            return None;
+        }
+        Some(observation)
     }
 
     /// Installs the receiver of stamp changes (the journal writer). It runs on the publishing
@@ -815,12 +949,17 @@ impl AgentEventBus {
         *self.observation_sink.lock() = Some(sink);
     }
 
+    pub fn set_removal_sink(&self, sink: RemovalSink) {
+        *self.removal_sink.lock() = Some(sink);
+    }
+
     /// Drops both installed sinks, which closes the writer's queue so the writer drains what it
     /// holds and ends. The gateway calls it to retire the writer when it is dropped; clearing
     /// only one sink would leave the queue open and the writer waiting on it.
     pub(crate) fn clear_stamp_sink(&self) {
         *self.stamp_sink.lock() = None;
         *self.observation_sink.lock() = None;
+        *self.removal_sink.lock() = None;
     }
 
     /// The session's newest stamps: its latest reading, else its persisted seed. An entry listed
@@ -960,7 +1099,7 @@ impl AgentEventBus {
             }
             let (state_since_ms, screen_changed_at_ms) = stamps(&log, &draft, now);
             let previous = effective_stamps(&log, &draft.session_id);
-            let read = next_read(&log, &draft, state_since_ms, ack);
+            let read = next_read(&log, &draft, state_since_ms, ack, now);
             observation = AgentObservation {
                 sequence,
                 session_id: draft.session_id,
@@ -972,7 +1111,10 @@ impl AgentEventBus {
                 screen_revision: draft.screen_revision,
                 state_since_ms,
                 screen_changed_at_ms,
-                read: read.as_ref().is_some_and(|mark| mark.read),
+                completed_at_ms: read.as_ref().and_then(|mark| mark.completed_at_ms),
+                last_seen_at_ms: read.as_ref().and_then(|mark| mark.last_seen_at_ms),
+                lease_expires_at_ms: draft.lease_expires_at_ms,
+                read: read.as_ref().is_some_and(mark_is_read),
             };
             if let Some(read) = &read {
                 log.reads.insert(observation.session_id.clone(), read.clone());
@@ -1019,7 +1161,7 @@ impl AgentEventBus {
                     _ => draft.clone(),
                 };
                 let (state_since_ms, screen_changed_at_ms) = stamps(&log, &draft, now);
-                let read = next_read(&log, &draft, state_since_ms, ack).is_some_and(|mark| mark.read);
+                let read = next_read(&log, &draft, state_since_ms, ack, now);
                 (draft, state_since_ms, screen_changed_at_ms, read)
             };
             return events.publish_sequenced(
@@ -1037,7 +1179,10 @@ impl AgentEventBus {
                     screen_revision: draft.screen_revision.clone(),
                     state_since_ms,
                     screen_changed_at_ms,
-                    read,
+                    completed_at_ms: read.as_ref().and_then(|mark| mark.completed_at_ms),
+                    last_seen_at_ms: read.as_ref().and_then(|mark| mark.last_seen_at_ms),
+                    lease_expires_at_ms: draft.lease_expires_at_ms,
+                    read: read.as_ref().is_some_and(mark_is_read),
                 }
                 .slim(),
             );
@@ -1220,22 +1365,42 @@ pub async fn wait_for(
     }
 }
 
+impl AgentEventBus {
+    pub fn set_verified_lease(&self, session_id: &str, lease_expires_at_ms: Option<i64>) {
+        let mut leases = self.leases.lock();
+        if let Some(expires) = lease_expires_at_ms {
+            leases.insert(session_id.to_string(), expires);
+        } else {
+            leases.remove(session_id);
+        }
+    }
+
+    pub fn verified_lease(&self, session_id: &str) -> Option<i64> {
+        self.leases.lock().get(session_id).copied()
+    }
+
+    pub(crate) fn lease_deadline(&self, stale_ms: i64) -> i64 {
+        (self.now_ms)().saturating_add(stale_ms)
+    }
+}
+
 /// Screen + provider reading the observer publishes.
 ///
 /// A self-reported provider state is left alone. A prompt on the screen is blocked. For every
-/// other screen-only reading, `quiet_elapsed` (the quiet timer, not a poll) moves Working and
-/// Unknown to Idle.
+/// unmatched screen-only reading, `quiet_elapsed` (the quiet timer, not a poll) moves Unknown
+/// to Idle. A current Working rule is positive evidence even without new output.
 pub fn classify_screen(
     provider: Option<&ProviderReport>,
     cols: u16,
     rows: u16,
     text: &str,
+    title: &str,
     quiet_elapsed: bool,
 ) -> ObservationDraft {
     let detection = crate::agent_detect::default_engine().detect(
         &crate::agent_detect::ScreenInput {
             rows: text.lines().map(str::to_string).collect(),
-            title: String::new(),
+            title: title.to_string(),
         },
         None,
     );
@@ -1258,6 +1423,9 @@ pub fn classify_screen(
     if quiet_elapsed
         && status.source != AgentStateSource::Provider
         && pending.is_none()
+        && !detection
+            .as_ref()
+            .is_some_and(|found| found.state == crate::agent_detect::AgentActivity::Working)
         && !matches!(
             status.state,
             AgentControlState::Blocked | AgentControlState::Idle
@@ -1277,6 +1445,9 @@ pub fn classify_screen(
         kind: pending.map(|prompt| prompt_kind(&prompt.kind)),
         screen_revision: Some(revision),
         workspace_id: None,
+        outcome: provider.and_then(|report| report.outcome),
+        interrupted: false,
+        lease_expires_at_ms: None,
     }
 }
 
@@ -1301,6 +1472,9 @@ mod tests {
             kind: None,
             screen_revision: Some("rev".into()),
             workspace_id: None,
+            outcome: None,
+            lease_expires_at_ms: None,
+            interrupted: false,
         }
     }
 
@@ -1319,6 +1493,9 @@ mod tests {
             state_since_ms: None,
             screen_changed_at_ms: None,
             read: false,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
         };
         filter.remember_exposure("s0", true);
         for index in 0..=PROMPT_FILTER_SESSIONS {
@@ -1471,6 +1648,86 @@ mod tests {
     }
 
     #[test]
+    fn blocked_to_idle_opens_a_completion_and_stale_prompt_ack_is_refused() {
+        let (bus, clock) = clocked_bus();
+        bus.publish(draft("s", AgentControlState::Working));
+        let mut prompt = draft("s", AgentControlState::Blocked);
+        prompt.prompt_id = Some("p1".into());
+        bus.publish(prompt);
+        clock.store(2_000, std::sync::atomic::Ordering::SeqCst);
+        let done = bus.publish(draft("s", AgentControlState::Idle));
+        assert_eq!(bus.episode_id("s").as_deref(), Some("done:2000"));
+        assert_eq!(done.completed_at_ms, Some(2_000));
+        assert!(!done.read && !bus.read_state("s"));
+        assert!(bus.acknowledge_episode("s", Some("prompt:p1")).is_none());
+        assert!(!bus.read_state("s"));
+        clock.store(3_000, std::sync::atomic::Ordering::SeqCst);
+        let acked = bus.acknowledge_episode("s", Some("done:2000")).unwrap();
+        assert!(acked.read);
+        assert_eq!(acked.last_seen_at_ms, Some(3_000));
+        bus.publish(draft("s", AgentControlState::Working));
+        assert_eq!(bus.completed_at_ms("s"), None);
+        assert_eq!(bus.last_seen_at_ms("s"), Some(3_000));
+    }
+
+    #[test]
+    fn explicit_outcomes_complete_without_a_working_reading() {
+        for outcome in [crate::daemon::protocol::AgentOutcome::Done, crate::daemon::protocol::AgentOutcome::Error] {
+            let (bus, _) = clocked_bus();
+            let mut reading = draft("s", AgentControlState::Idle);
+            reading.outcome = Some(outcome);
+            assert_eq!(bus.publish(reading).completed_at_ms, Some(1_000));
+            assert_eq!(bus.episode_id("s").as_deref(), Some("done:1000"));
+            assert!(!bus.read_state("s"));
+        }
+    }
+
+    #[test]
+    fn interrupted_or_manual_release_does_not_complete_a_turn() {
+        let (bus, _) = clocked_bus();
+        bus.publish(draft("s", AgentControlState::Working));
+        let mut release = draft("s", AgentControlState::Idle);
+        release.interrupted = true;
+        bus.publish(release);
+        assert_eq!(bus.completion("s"), None);
+        assert_eq!(bus.completed_at_ms("s"), None);
+    }
+
+    #[test]
+    fn explicit_removal_evicts_readings_seeds_marks_and_inputs() {
+        let (bus, _) = clocked_bus();
+        bus.seed_stamps([("seed".into(), seed(AgentControlState::Idle, "r", 1, 2))]);
+        bus.publish(draft("s", AgentControlState::Working));
+        bus.publish(draft("s", AgentControlState::Idle));
+        bus.note_input("s", None);
+        assert!(bus.remove_session("s"));
+        assert!(bus.remove_session("seed"));
+        assert!(!bus.remove_session("s"));
+        assert!(bus.snapshot().is_empty());
+        assert!(bus.latest("s").is_none());
+        assert!(bus.stamps("s").is_none() && bus.stamps("seed").is_none());
+        assert!(bus.episode_id("s").is_none() && bus.completion("s").is_none());
+        assert!(bus.completed_at_ms("s").is_none());
+        assert!(!bus.inputs.lock().sessions.contains_key("s"));
+    }
+
+    #[test]
+    fn last_seen_is_monotonic_and_reads_only_completed_episodes() {
+        let (bus, clock) = clocked_bus();
+        bus.publish(draft("s", AgentControlState::Working));
+        bus.publish(draft("s", AgentControlState::Idle));
+        bus.acknowledge("s");
+        clock.store(500, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(bus.acknowledge("s").unwrap().last_seen_at_ms, Some(1_000));
+        let mut log = bus.log.lock();
+        let mark = log.reads.get_mut("s").unwrap();
+        mark.read = false;
+        assert!(mark_is_read(mark));
+        mark.episode = Some("prompt:p1".into());
+        assert!(!mark_is_read(mark));
+    }
+
+    #[test]
     fn a_revision_change_in_the_same_state_moves_only_screen_changed_at() {
         let (bus, clock) = clocked_bus();
         bus.publish(revised("s", AgentControlState::Working, "r1"));
@@ -1494,6 +1751,9 @@ mod tests {
             state_since_ms: Some(1_000),
             screen_changed_at_ms: Some(2_000),
             read: false,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
         };
         let slim = observation.slim();
         assert_eq!(slim["stateSince"], 1_000);
@@ -1508,10 +1768,10 @@ mod tests {
 
     #[test]
     fn quiet_time_makes_a_screen_only_unknown_idle_and_leaves_a_provider_alone() {
-        let quiet = classify_screen(None, 80, 24, "hello", true);
+        let quiet = classify_screen(None, 80, 24, "hello", "", true);
         assert_eq!(quiet.state, AgentControlState::Idle);
         assert_eq!(quiet.state_source, AgentStateSource::Screen);
-        let fresh = classify_screen(None, 80, 24, "hello", false);
+        let fresh = classify_screen(None, 80, 24, "hello", "", false);
         assert_eq!(fresh.state, AgentControlState::Unknown);
 
         let provider = ProviderReport {
@@ -1521,7 +1781,7 @@ mod tests {
             detail: None,
             outcome: None,
         };
-        let held = classify_screen(Some(&provider), 80, 24, "hello", true);
+        let held = classify_screen(Some(&provider), 80, 24, "hello", "", true);
         assert_eq!(held.state, AgentControlState::Working);
         assert_eq!(held.state_source, AgentStateSource::Provider);
         assert_eq!(held.tier, AgentTier::Native);
@@ -1531,7 +1791,7 @@ mod tests {
     fn a_prompt_on_the_screen_stays_blocked_through_the_quiet_timer() {
         let screen =
             include_str!("../remote/reference_chat/fixtures/claude/prompt/approval-command.screen");
-        let reading = classify_screen(None, 100, 30, screen, true);
+        let reading = classify_screen(None, 100, 30, screen, "", true);
         assert_eq!(reading.state, AgentControlState::Blocked);
         assert!(reading.prompt_id.is_some(), "the approval card has an id");
         assert_eq!(reading.kind.as_deref(), Some("approval"));
@@ -1587,6 +1847,9 @@ mod tests {
             state_since_ms: Some(since),
             screen_changed_at_ms: Some(changed),
             read: None,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
         }
     }
 
@@ -1665,7 +1928,7 @@ mod tests {
         bus.publish(revised("s", AgentControlState::Working, "r2"));
         let heard = heard.lock();
         // The new prompt opened an unread episode, which the journal keeps with the stamps.
-        let episode = Some(ReadMark { episode: Some("prompt:p".into()), read: false });
+        let episode = Some(ReadMark { episode: Some("prompt:p".into()), read: false , completed_at_ms: None, last_seen_at_ms: None, lease_expires_at_ms: None });
         assert_eq!(heard.len(), 3, "{heard:?}");
         assert_eq!(heard[0].1, seed(AgentControlState::Working, "r1", 1_000, 1_000));
         assert_eq!(heard[1].1, SessionStamps { read: episode.clone(), ..seed(AgentControlState::Working, "r1", 1_000, 1_000) });
@@ -1797,7 +2060,9 @@ mod tests {
             bus.publish(prompt("s", "p1"));
             bus.acknowledge("s");
             let persisted = heard.lock().clone().expect("the ack was journaled");
-            assert_eq!(persisted.read, Some(ReadMark { episode: Some("prompt:p1".into()), read: true }));
+            assert_eq!(persisted.read.as_ref().and_then(|mark| mark.episode.as_deref()), Some("prompt:p1"));
+            assert!(persisted.read.as_ref().unwrap().read);
+            assert!(persisted.last_seen_at_ms.is_some());
             let restarted = AgentEventBus::new(8);
             restarted.seed_stamps([("s".to_string(), persisted)]);
             assert!(restarted.read_state("s"));
@@ -1858,6 +2123,9 @@ mod tests {
                     state_since_ms: None,
                     screen_changed_at_ms: None,
                     read: false,
+                    completed_at_ms: None,
+                    last_seen_at_ms: None,
+                    lease_expires_at_ms: None,
                 },
             )
         };
@@ -1943,6 +2211,9 @@ mod tests {
                     state_since_ms: Some(1_000),
                     screen_changed_at_ms: Some(1_000),
                     read: false,
+                    completed_at_ms: None,
+                    last_seen_at_ms: None,
+                    lease_expires_at_ms: None,
                 },
             }
         }

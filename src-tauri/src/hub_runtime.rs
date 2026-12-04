@@ -4251,6 +4251,11 @@ pub fn publish_panel_session(session: &ferryx_hub::supervisor::panel_contract::F
     }));
 }
 
+/// A successful remote inventory no longer contains this session.
+pub fn publish_panel_session_removed(session_ref: &ferryx_hub::supervisor::panel_contract::SessionRef) {
+    let _ = PANEL_EVENTS.send(json!({ "type": "panel.sessionRemoved", "sessionRef": session_ref }));
+}
+
 /// An action-log entry was created or updated in place.
 pub fn publish_panel_action(action: &ferryx_hub::supervisor::panel_contract::ActionEntry) {
     let _ = PANEL_EVENTS.send(json!({ "type": PANEL_ACTION_EVENT, "action": action }));
@@ -5596,6 +5601,11 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
     }
     #[cfg(feature = "hub-discord")]
     if ferryx_hub::chat::discord::active_bot_token().is_some() {
+        let discord_owner = launch
+            .config
+            .owner_discord_id
+            .clone()
+            .unwrap_or_default();
         let discord_bridge = launch.bridge.clone();
         let discord_profiles = launch.profiles.clone();
         let discord_meta = launch.meta_session_id.clone();
@@ -5606,16 +5616,18 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
                 let profiles = discord_profiles.clone();
                 let meta = discord_meta.clone();
                 let pool = discord_pool.clone();
+                let owner = discord_owner.clone();
                 async move {
                     if let Ok(ferryx_hub::chat::discord::DiscordDispatch::Inbound(inbound)) =
                         ferryx_hub::chat::discord::handle_dispatch(&frame)
                     {
-                        // The hub config has no owner Discord id, so only author-less frames are skipped.
-                        if let Err(error) = ferryx_hub::inbox_watch::note_gateway(&pool, &inbound, "").await {
+                        if let Err(error) =
+                            ferryx_hub::inbox_watch::note_gateway(&pool, &inbound, &owner).await
+                        {
                             tracing::warn!(%error, "discord message was not recorded for the inbox");
                         }
                     }
-                    if let Err(error) = ferryx_hub::chat::discord::apply_dispatch(&pool, &frame, &meta, &profiles, bridge.as_ref()).await {
+                    if let Err(error) = ferryx_hub::chat::discord::apply_dispatch(&pool, &frame, &meta, &owner, &profiles, bridge.as_ref()).await {
                         tracing::warn!(%error, "discord frame was not applied");
                     }
                 }
@@ -5627,6 +5639,8 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         }));
     }
     if ferryx_hub::inbox_watch::inbox_enabled() {
+        // The inbox reads mail from this daemon's mail backend.
+        ferryx_hub::inbox_mail::install(Box::new(crate::daemon::mail_service::HubMailSource));
         let inbox_pool = launch.hub.pool.clone();
         tasks.push(tokio::spawn(async move {
             if let Err(error) = ferryx_hub::inbox_watch::spawn(inbox_pool).await {
@@ -5643,12 +5657,18 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         .meta_session_id
         .clone()
         .unwrap_or_else(|| "meta".into());
-    let lead_owner = launch
-        .config
-        .owner_slack_id
-        .clone()
-        .filter(|owner| !owner.trim().is_empty())
-        .unwrap_or_default();
+    // The lead is the owner DM on the home platform: a Discord owner DMs by user id exactly as a
+    // Slack owner does, and passing the Slack id on a Discord hub would address nobody.
+    let lead_owner = if ferryx_hub::config::home_platform(
+        launch.config.home_platform.as_deref(),
+    ) == "discord"
+    {
+        launch.config.owner_discord_id.clone()
+    } else {
+        launch.config.owner_slack_id.clone()
+    }
+    .filter(|owner| !owner.trim().is_empty())
+    .unwrap_or_default();
     if ferryx_hub::autonomy::action_loop_enabled() {
         let action_pool = launch.hub.pool.clone();
         let (owner, fallback) = (lead_owner.clone(), lead_fallback.clone());

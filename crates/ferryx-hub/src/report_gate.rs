@@ -898,7 +898,7 @@ async fn queue_content_in(
             "INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?, ?, ?, ?)",
         )
         .bind(session)
-        .bind(platform)
+        .bind(&platform)
         .bind(text)
         .bind(&now)
         .execute(&mut *conn)
@@ -908,9 +908,10 @@ async fn queue_content_in(
             .bind(id).bind(&report.id).bind(serde_json::to_string(report).map_err(|error| crate::HubError::message(error.to_string()))?)
             .execute(&mut *conn).await?;
         sqlx::query(
-            "INSERT INTO delivered_alerts(slack_channel, slack_ts, source, sender, subject, topic_key, alert_ref, created_at)
-             VALUES('outbox', ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO delivered_alerts(platform, channel, message_id, source, sender, subject, topic_key, alert_ref, created_at)
+             VALUES(?, 'outbox', ?, ?, ?, ?, ?, ?, ?)",
         )
+        .bind(&platform)
         .bind(id.to_string())
         .bind(&report.source)
         .bind(&report.sender)
@@ -1268,7 +1269,7 @@ pub(crate) async fn prepare_delivery_with(
         }
         sqlx::query("DELETE FROM report_delivery_parts WHERE outbox_id = ? AND report_id = ?")
             .bind(id).bind(&report.id).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM delivered_alerts WHERE slack_channel = 'outbox' AND slack_ts = ? AND alert_ref = ?")
+        sqlx::query("DELETE FROM delivered_alerts WHERE channel = 'outbox' AND message_id = ? AND alert_ref = ?")
             .bind(id.to_string()).bind(&report.id).execute(&mut *tx).await?;
         sqlx::query("UPDATE delivery_obligations SET state = 'suppressed', updated_at = ? WHERE report_id = ? AND state = 'pending'")
             .bind(Utc::now().to_rfc3339()).bind(&report.id).execute(&mut *tx).await?;
@@ -1434,16 +1435,16 @@ pub async fn queue_digest(pool: &SqlitePool, session: &str, at: DateTime<Utc>) -
     let platform = crate::chat::session::SessionKey::from_storage_key(session)
         .map_or_else(|_| "slack".to_owned(), |key| key.platform);
     let id = sqlx::query("INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?, ?, ?, ?)")
-        .bind(session).bind(platform).bind(&body).bind(&now).execute(&mut *tx).await?.last_insert_rowid();
+        .bind(session).bind(&platform).bind(&body).bind(&now).execute(&mut *tx).await?.last_insert_rowid();
     sqlx::query("INSERT INTO report_digest_deliveries(day, outbox_id) VALUES(?, ?)")
         .bind(&day).bind(id).execute(&mut *tx).await?;
     for report in reports {
         sqlx::query("INSERT INTO report_delivery_parts(outbox_id, report_id, report_json) VALUES(?, ?, ?)")
             .bind(id).bind(&report.id).bind(serde_json::to_string(&report).map_err(|error| crate::HubError::message(error.to_string()))?)
             .execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO delivered_alerts(slack_channel, slack_ts, source, sender, subject, topic_key, alert_ref, created_at)
-            VALUES('outbox', ?, ?, ?, ?, ?, ?, ?)")
-            .bind(id.to_string()).bind(&report.source).bind(&report.sender)
+        sqlx::query("INSERT INTO delivered_alerts(platform, channel, message_id, source, sender, subject, topic_key, alert_ref, created_at)
+            VALUES(?, 'outbox', ?, ?, ?, ?, ?, ?, ?)")
+            .bind(&platform).bind(id.to_string()).bind(&report.source).bind(&report.sender)
             .bind(report.quote.as_deref().unwrap_or(&report.body)).bind(&report.topic_key)
             .bind(&report.id).bind(&now).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO report_topics(topic_key, last_state_hash, last_sent_at, salience) VALUES(?, ?, ?, 'fyi')
@@ -1828,7 +1829,7 @@ mod tests {
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(rows, 1);
-        let feedback: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM delivered_alerts WHERE slack_channel = 'outbox'")
+        let feedback: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM delivered_alerts WHERE channel = 'outbox'")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(feedback, 1);
     }
@@ -2111,7 +2112,7 @@ mod tests {
         assert!(!text.contains(&first.body));
         assert!(text.contains(&second.body));
         assert_eq!(prepare_delivery(&pool, id).await.unwrap(), Some(text));
-        let refs = crate::report_feedback::alerts_for_thread(&pool, "outbox", &id.to_string()).await.unwrap();
+        let refs = crate::report_feedback::alerts_for_thread(&pool, "slack", "outbox", &id.to_string()).await.unwrap();
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].alert_ref, "second");
     }

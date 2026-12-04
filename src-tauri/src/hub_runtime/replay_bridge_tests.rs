@@ -19,6 +19,9 @@ fn reading(revision: &str) -> ObservationDraft {
         kind: None,
         screen_revision: Some(revision.into()),
         workspace_id: None,
+        outcome: None,
+        lease_expires_at_ms: None,
+        interrupted: false,
     }
 }
 
@@ -31,7 +34,7 @@ async fn execute_gaps_a_refused_durable_epoch_but_replays_the_retained_current_t
         .map(|n| (previous.instance().to_owned(), previous.publish(reading(&format!("old-{n}")))))
         .collect();
     let journal = MachineOperationJournal::open(path.clone());
-    journal.record_journal(JournalBatch { stamps: Default::default(), observations })
+    journal.record_journal(JournalBatch { stamps: Default::default(), observations, removed: Default::default() })
         .expect("persist foreign epoch");
     drop(journal);
     let history = MachineOperationJournal::open(path).observation_history()
@@ -132,6 +135,7 @@ async fn execute_replays_persisted_observations_after_restart_unfenced() {
         .record_journal(JournalBatch {
             stamps: Default::default(),
             observations: vec![(previous.instance().to_owned(), prior.clone())],
+            removed: Default::default(),
         })
         .expect("persist pre-restart observation");
     drop(gateway);

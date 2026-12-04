@@ -72,7 +72,7 @@ function writeArtifact(artifactPath, members, { endMarker = true } = {}) {
 /**
  * Writes the ordinary case: one member at the exact path the producer creates.
  *
- * The producer is `tar --no-xattrs -czf <run>/artifacts/darwin/Ferryx.app.tar.gz -C <dir> Ferryx.app`
+ * The producer is `tar --no-xattrs -czf <run>/artifacts/darwin/Ferryx_aarch64.app.tar.gz -C <dir> Ferryx.app`
  * with `COPYFILE_DISABLE=1`, which yields bare `Ferryx.app/...` names and no AppleDouble siblings.
  */
 function writePackagedArtifact(artifactPath, content, memberPath = PACKAGED_MEMBER) {
@@ -111,7 +111,7 @@ function fixture(
   const root = mkdtempSync(join(tmpdir(), "symbolication-gate-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   // Every run directory ships an artifact; the gate requires the accepted binary to be inside it.
-  const artifactPath = join(root, "artifacts", "darwin", "Ferryx.app.tar.gz");
+  const artifactPath = join(root, "artifacts", "darwin", "Ferryx_aarch64.app.tar.gz");
   if (write) write(artifactPath);
   else if (artifactName) writeArtifact(artifactPath, [tarMember({ name: artifactName, content: packagedContent })]);
   else writePackagedArtifact(artifactPath, packagedContent, memberPath);
@@ -405,7 +405,7 @@ test("a packaged artifact without the expected member is refused", (t) => {
 test("an unreadable packaged artifact is refused as unreadable", (t) => {
   const releaseDir = fixture(t);
   writeArchive(releaseDir);
-  writeFileSync(join(releaseDir, "artifacts", "darwin", "Ferryx.app.tar.gz"), "not gzip");
+  writeFileSync(join(releaseDir, "artifacts", "darwin", "Ferryx_aarch64.app.tar.gz"), "not gzip");
   writeReport(releaseDir, passingReport());
   refusal("SYMBOLICATION_ARTIFACT_UNREADABLE", () => assertSymbolicationGate({ releaseDir }));
 });

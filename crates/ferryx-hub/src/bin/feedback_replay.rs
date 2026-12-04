@@ -21,7 +21,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Synthetic transport receipt: tests rule linkage, not delivery to a live person.
         report_feedback::posted_from_outbox(&pool, id.ok_or("missing outbox")?,
             &ferryx_hub::chat::reply::PostedMessage { channel: "DTEST".into(), ts: Some(source.into()) }).await?;
-        let mute = report_feedback::handle_owner_message(&pool, &judge, "DTEST", Some(source), "이거는 이제 그만 보내. 앞으로 이런 알림은 보내지 마.").await?;
+        let mute = report_feedback::handle_owner_message(&pool, &judge, "slack", "DTEST", Some(source), "이거는 이제 그만 보내. 앞으로 이런 알림은 보내지 마.").await?;
         if mute.is_none() { return Err(format!("{source}: real judge did not recognize mute feedback").into()); }
         let rules = report_rules::active_rules(&pool).await?;
         if !rules.iter().any(|rule| rule.scope.source == source && rule.effect == report_rules::Effect::Mute) {
@@ -37,7 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(format!("{source}: unrelated action was suppressed").into());
         }
         let judge = Judge::from_config(ferryx_hub::judge::typesafe_from_env()).with_pool(pool.clone());
-        let restored = report_feedback::handle_owner_message(&pool, &judge, "DTEST", Some(source), "이건 다시 보내. 앞으로 이런 알림은 꼭 알려 줘.").await?;
+        let restored = report_feedback::handle_owner_message(&pool, &judge, "slack", "DTEST", Some(source), "이건 다시 보내. 앞으로 이런 알림은 꼭 알려 줘.").await?;
         if restored.is_none() { return Err(format!("{source}: real judge did not recognize send-again feedback").into()); }
         if report_gate::queue(&pool, "owner", &alert_report(&next, None), false).await?.0 != report_gate::Decision::Sent {
             return Err(format!("{source}: new send rule did not supersede mute").into());

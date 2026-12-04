@@ -39,6 +39,8 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   listenDagRunUpdated: async () => () => undefined,
   publishFocusedTerminal: async () => undefined,
   setBadgeCount: async () => ({ supported: false, count: 0 }),
+  getSupervisorPanel: async () => ({ decisions: [], handling: [], sessions: [], log: [], rules: [], paused: false, setupRequired: true }),
+  onSupervisorPanelEvent: async () => () => undefined,
 }));
 vi.mock("./lib/remoteDirectories", () => ({
   listRemoteDirectories: vi.fn(async (_host: string, path: string | null) => ({
@@ -119,6 +121,8 @@ import { resetWorkspaceRestore } from "./state/workspaceRestore";
 import { remoteHostStore } from "./state/remoteHostStore";
 import { clearWorkspaceSnapshot } from "./state/workspaceSnapshotCache";
 import { clearHmrWorkspaceState } from "./state/hmrWorkspaceState";
+import { resetDaemonAttentionForTest } from "./lib/attentionFeed";
+import { resetNotificationLeaderForTests } from "./lib/notificationLeader";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -139,6 +143,7 @@ async function showWorktrees() { await act(async () => { fireEvent.click(screen.
 beforeEach(() => {
   localStorage.clear(); resetWorkspaceRestore(); vi.clearAllMocks(); hosts.current = [];
   clearWorkspaceSnapshot(); clearHmrWorkspaceState(); remoteHostStore.reset();
+  resetDaemonAttentionForTest(); resetNotificationLeaderForTests();
   native.listPairedProjectWorktrees.mockReset();
   native.listPairedProjectWorktrees.mockResolvedValue([]);
   // clearAllMocks keeps implementations; a connected status from one test must not settle the next.
@@ -174,6 +179,9 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   remoteHostStore.reset(); clearWorkspaceSnapshot(); clearHmrWorkspaceState();
+  resetDaemonAttentionForTest(); resetNotificationLeaderForTests();
+  vi.clearAllTimers();
+  vi.useRealTimers();
 });
 
 describe("App SSH project lifecycle", () => {
@@ -1123,7 +1131,11 @@ describe("App SSH project lifecycle", () => {
       expect(native.spawnTerminal).not.toHaveBeenCalled();
       expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
 
-      await act(async () => { closePending.resolve(); await closePending.promise; });
+      await act(async () => {
+        closePending.resolve();
+        await closePending.promise;
+        await Promise.resolve();
+      });
 
       // Debounced session persistence must save the now-empty workspace so the closed SSH tab
       // does not come back on restart.

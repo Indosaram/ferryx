@@ -156,6 +156,19 @@ pub struct FleetSession {
     /// branch. Absent from older peers, remote/SSH panes and a detached HEAD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at_ms: Option<i64>,
+    /// The turn's outcome: `done` or `error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
 }
 
 /// What the session waits on the owner for.
@@ -240,13 +253,18 @@ impl Attention {
 
 /// The only judgment of a session's attention group; every surface renders its result.
 ///
-/// In order: (1) a session the supervisor handles needs nobody (an escalation hands it back to
-/// the owner before this runs); (2) an open demand needs the owner until its episode is read,
-/// and is seen after that until a new episode, without being answered; (3) a running turn is
+/// In order: (1) a session the supervisor handles is working or seen, never an owner ping (an
+/// escalation hands it back to the owner before this runs); (2) an open demand needs the owner
+/// until its episode is read, and is seen after that until a new episode, without being
+/// answered; (3) a running turn is
 /// working; (4) a reported completion is unread until read; (5) everything else is seen.
 pub fn attention_group(axes: &AttentionAxes) -> AttentionGroup {
     if axes.ownership == AttentionOwnership::Supervisor {
-        return AttentionGroup::Seen;
+        return if axes.activity == AttentionActivity::Working {
+            AttentionGroup::Working
+        } else {
+            AttentionGroup::Seen
+        };
     }
     if axes.demand != AttentionDemand::None {
         return match axes.read {
@@ -538,6 +556,12 @@ mod tests {
             attention: None,
             reason: None,
             branch: None,
+            episode_id: None,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
+            outcome: None,
+            workspace_id: None,
         }
     }
 
@@ -573,6 +597,42 @@ mod tests {
         );
         let back: FleetSession = serde_json::from_value(value).unwrap();
         assert_eq!(back, fleet_session());
+    }
+
+    #[test]
+    fn legacy_fleet_session_defaults_episode_metadata_to_none() {
+        let session: FleetSession = serde_json::from_value(json!({
+            "sessionRef": "mac:s1", "hostId": "mac", "hostLabel": "Mac",
+            "title": "task", "cwd": "/work", "agent": "claude", "state": "idle",
+            "stateSource": "provider", "updatedAtMs": 1, "stale": false
+        })).unwrap();
+        assert_eq!(session.episode_id, None);
+        assert_eq!(session.completed_at_ms, None);
+        assert_eq!(session.last_seen_at_ms, None);
+        assert_eq!(session.lease_expires_at_ms, None);
+        assert_eq!(session.outcome, None);
+        assert_eq!(session.workspace_id, None);
+    }
+
+    #[test]
+    fn fleet_session_episode_metadata_round_trips_in_camel_case() {
+        for outcome in ["done", "error"] {
+            let mut session = fleet_session();
+            session.episode_id = Some("episode-1".into());
+            session.completed_at_ms = Some(3_000);
+            session.last_seen_at_ms = Some(4_000);
+            session.lease_expires_at_ms = Some(5_000);
+            session.outcome = Some(outcome.into());
+            session.workspace_id = Some("workspace-1".into());
+            let value = serde_json::to_value(&session).unwrap();
+            assert_eq!(value["episodeId"], json!("episode-1"));
+            assert_eq!(value["completedAtMs"], json!(3_000));
+            assert_eq!(value["lastSeenAtMs"], json!(4_000));
+            assert_eq!(value["leaseExpiresAtMs"], json!(5_000));
+            assert_eq!(value["outcome"], json!(outcome));
+            assert_eq!(value["workspaceId"], json!("workspace-1"));
+            assert_eq!(serde_json::from_value::<FleetSession>(value).unwrap(), session);
+        }
     }
 
     #[test]
@@ -675,7 +735,8 @@ mod tests {
         use AttentionRead as R;
         fn expected(d: D, a: A, c: C, r: R, o: O) -> G {
             match (o, d, r, a, c) {
-                (O::Supervisor, ..) => G::Seen,
+                (O::Supervisor, _, _, A::Working, _) => G::Working,
+                (O::Supervisor, _, _, A::Stopped | A::Unknown, _) => G::Seen,
                 (_, D::Question | D::Approval | D::Error, R::Unread, _, _) => G::NeedsYou,
                 (_, D::Question | D::Approval | D::Error, R::Read, _, _) => G::Seen,
                 (_, D::None, _, A::Working, _) => G::Working,

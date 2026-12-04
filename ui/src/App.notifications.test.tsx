@@ -57,6 +57,17 @@ const grantedPermission = {
   canOpenSettings: true, description: "",
 };
 
+// Legacy wiring assertions exercise immediate dispatch; grace coverage uses the real default.
+let completionSettleMs = 0;
+vi.mock("./lib/notificationCoordinator", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./lib/notificationCoordinator")>();
+  return { ...actual, NotificationCoordinator: class extends actual.NotificationCoordinator {
+    constructor(options: import("./lib/notificationCoordinator").NotificationCoordinatorOptions) {
+      super({ ...options, completionSettleMs });
+    }
+  } };
+});
+
 // The Supervisor panel's snapshot and event feed, which the collapsed sidebar's badge counts.
 const panel = {
   load: vi.fn<() => Promise<import("./lib/supervisorPanel/contract").PanelSnapshot>>(),
@@ -388,6 +399,8 @@ vi.mock("./lib/paneFlash", async (importOriginal) => ({
 
 const { emptyPanelSnapshot } = await import("./lib/supervisorPanel/emptySnapshot");
 const { panelSnapshotFixture } = await import("./lib/supervisorPanel/fixtures");
+const { resetDaemonAttentionForTest } = await import("./lib/attentionFeed");
+const { resetNotificationLeaderForTests } = await import("./lib/notificationLeader");
 const { App } = await import("./App");
 const { getWorkspaceRestoreStatus, resetWorkspaceRestore } = await import("./state/workspaceRestore");
 const { getWorkspaceSnapshot, setWorkspaceSnapshot, clearWorkspaceSnapshot } = await import("./state/workspaceSnapshotCache");
@@ -448,6 +461,10 @@ function seedTwoProjects() {
 
 describe("App notification coordinator wiring", () => {
   beforeEach(() => {
+    completionSettleMs = 0;
+    resetDaemonAttentionForTest();
+    resetNotificationLeaderForTests();
+    native.acknowledgeAgentOutcome.mockReset().mockResolvedValue(undefined);
     flashedSessions.length = 0;
     resetWorkspaceRestore();
     setLaneLifecycleTransport(laneLifecycleEndpoint);
@@ -588,6 +605,9 @@ describe("App notification coordinator wiring", () => {
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
+    resetDaemonAttentionForTest();
+    resetNotificationLeaderForTests();
     setLaneLifecycleTransport(null);
     clearHmrWorkspaceState();
     clearWorkspaceSnapshot();
@@ -699,6 +719,94 @@ describe("App notification coordinator wiring", () => {
       expect(Boolean(hook.result.current.state.activityBySessionId?.[`sess-${index}`])).toBe(index <= failures);
       expect(hook.result.current.state.sessions[`sess-${index}`].backendSessionId).toBe(`backend-${index}`);
     }
+  });
+
+  it("withdraws a non-agent terminal bell through the session acknowledgment feed", async () => {
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    await act(async () => { render(<App />); });
+    await nativeFocusTrackingReady;
+    act(() => { nativeFocusChanged?.({ payload: false }); });
+    await act(async () => {
+      emitTerminalBell("sess-1", "tab-1", {
+        workspaceId: "default", sessionId: "sess-1", tabId: "tab-1",
+        worktreePath: "/repo/main", worktreeLabel: "main", terminalTitle: "shell",
+        agentLabel: undefined, state: "done",
+      });
+    });
+    expect(native.dispatchNotification).toHaveBeenCalledWith(expect.objectContaining({
+      source: "terminal-bell", notificationId: expect.any(String),
+      target: { workspaceId: "default", sessionId: "sess-1" },
+    }));
+    await act(async () => { emitSessionActivitySeen("default", "sess-1"); });
+    expect(native.withdrawNotification).toHaveBeenCalledWith({ workspaceId: "default", sessionId: "sess-1" });
+  });
+
+  it("settles a background completion for 2s and cancels a working bounce", async () => {
+    vi.useFakeTimers();
+    completionSettleMs = 2000;
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    await act(async () => { render(<App />); });
+    await nativeFocusTrackingReady;
+    act(() => { nativeFocusChanged?.({ payload: false }); });
+    const edge: ActivityNotificationEvent = {
+      workspaceId: "default", sessionId: "sess-1", tabId: "tab-1",
+      worktreePath: "/repo/main", worktreeLabel: "main", terminalTitle: "codex",
+      agentLabel: "Codex", previousState: "working", state: "done",
+    };
+    const emit = (event: ActivityNotificationEvent) => act(() => {
+      for (const listener of activityListeners) listener(event);
+    });
+    emit(edge);
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    emit({ ...edge, previousState: "done", state: "working" });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(native.dispatchNotification).not.toHaveBeenCalled();
+    expect(native.playNotificationSound).not.toHaveBeenCalled();
+    emit(edge);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1999); });
+    expect(native.dispatchNotification).not.toHaveBeenCalled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(native.dispatchNotification).toHaveBeenCalledTimes(1);
+    expect(native.playNotificationSound).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["native", "dom"])("%s focus acknowledges only the active split episode despite permission denial", async (surface) => {
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    nativeFocusChanged?.({ payload: false });
+    const statusStore = await import("./lib/sessionStatusStore");
+    statusStore.resetSessionStatusStoreForTests();
+    panel.load.mockResolvedValue({ ...emptyPanelSnapshot(), setupRequired: false });
+    const hook = resetFixture(2);
+    const original = storeSpy.getMockImplementation();
+    storeSpy.mockImplementation((options: { workspaceId: string }) => ({
+      ...original(options), state: hook.result.current.state,
+      markSessionActivitySeen: hook.result.current.markSessionActivitySeen,
+    }));
+    native.acknowledgeAgentOutcome.mockRejectedValue(new Error("offline"));
+    native.withdrawNotification.mockRejectedValue(new Error("permission denied"));
+    native.dispatchNotification.mockResolvedValue({ submitted: false, reason: "blocked-by-system" });
+    await act(async () => { render(<App />); });
+    await nativeFocusTrackingReady;
+    act(() => { nativeFocusChanged?.({ payload: false }); });
+    const session: import("./lib/supervisorPanel/contract").FleetSession = {
+      ...panelSnapshotFixture.sessions[0], sessionRef: "local:backend-1",
+      episodeId: "episode-active", pendingPrompt: null, updatedAtMs: Date.now(),
+      attention: { axes: panelSnapshotFixture.sessions[0].attention?.axes ?? {
+        demand: "none", activity: "stopped", completion: "none", read: "read", ownership: "owner",
+      }, group: "unread" },
+    };
+    act(() => { statusStore.applySessionStatusEvent({ type: "panel.session", session }); });
+    native.acknowledgeAgentOutcome.mockClear();
+    await act(async () => {
+      if (surface === "native") nativeFocusChanged?.({ payload: true });
+      else window.dispatchEvent(new Event("focus"));
+    });
+    expect(native.acknowledgeAgentOutcome).toHaveBeenCalledWith("backend-1", "episode-active");
+    expect(native.acknowledgeAgentOutcome.mock.calls.every(([id]) => id === "backend-1")).toBe(true);
+    expect(native.withdrawNotification).toHaveBeenCalledWith({ workspaceId: "default", sessionId: "sess-1" });
+    expect(hook.result.current.state.activityBySessionId?.["sess-1"]?.seen).toBe(true);
+    expect(hook.result.current.state.activityBySessionId?.["sess-2"]?.seen).toBe(false);
+    expect(statusStore.getSessionStatusSnapshot().sessionsByRef.get(session.sessionRef)?.attention?.group).toBe("seen");
   });
 
   it("CRITERION 2: clicking the bell button while the window is UNFOCUSED calls dispatchNotification with source: 'terminal-bell' and marks tab and worktree unread", async () => {

@@ -224,18 +224,26 @@ fn publish_failed_session(server: &Arc<DaemonServer>, session_id: &str) {
 const PROMPT_MOVED_SESSIONS: usize = 256;
 
 /// Sends `session_id`'s fresh local fleet entry to the desktop as a `panel.session`
-/// `supervisor_panel_event`. A session that cannot be read (gone, or the read timed out) sends
-/// nothing; the panel re-reads on its next load.
+/// `supervisor_panel_event`. A timed-out read emits `panel.resync` so the panel can reload.
 async fn relay_panel_session(
     state: Arc<RemoteGatewayState>,
     session_id: String,
     desktop: broadcast::Sender<DaemonRemoteEvent>,
+    transitions: Arc<parking_lot::Mutex<crate::remote::machine_events::PanelTransitions>>,
 ) {
     let read = tokio::time::timeout(
         crate::remote::machine_events::PANEL_SESSION_READ,
         crate::hub_runtime::local_fleet_session(&state, &session_id),
     );
-    let Ok(Some(session)) = read.await else { return };
+    let session = match read.await {
+        Ok(Some(session)) => session,
+        Ok(None) => return,
+        Err(_) => {
+            transitions.lock().clear();
+            emit_panel_resync(&desktop, "sessionReadTimeout");
+            return;
+        }
+    };
     let payload = serde_json::json!({
         "type": "panel.session",
         "sessionRef": session.session_ref,
@@ -248,6 +256,13 @@ async fn relay_panel_session(
     // Notify the push decision gate when a local pane leaves `needsYou` (e.g., acknowledged or
     // answered on the desktop) so any batched phone push for this session is cancelled.
     let _ = state.handle_panel_frame(&payload).await;
+}
+
+fn emit_panel_resync(desktop: &broadcast::Sender<DaemonRemoteEvent>, reason: &str) {
+    let _ = desktop.send(DaemonRemoteEvent {
+        event: SUPERVISOR_PANEL_EVENT.to_owned(),
+        payload: serde_json::json!({ "type": "panel.resync", "reason": reason }),
+    });
 }
 
 /// The desktop event name the UI's `onSupervisorPanelEvent` listens for.
@@ -277,6 +292,26 @@ mod prompt_changed_event_tests {
     use super::*;
 
     #[test]
+    fn timeout_and_lagged_resync_reach_desktop_subscribers() {
+        let (desktop, mut events) = broadcast::channel(4);
+        for reason in ["sessionReadTimeout", "observationsLagged"] {
+            emit_panel_resync(&desktop, reason);
+            let event = events.try_recv().unwrap();
+            assert_eq!(event.event, SUPERVISOR_PANEL_EVENT);
+            assert_eq!(event.payload["type"], "panel.resync");
+            assert_eq!(event.payload["reason"], reason);
+        }
+    }
+
+    #[tokio::test]
+    async fn ssh_no_mirror_ack_records_the_local_read_watermark() {
+        let server = DaemonServer::new();
+        assert!(crate::remote::server::agent_control_service::acknowledge_read_episode(
+            &server.remote_state, "ssh-no-mirror", None));
+        assert!(server.remote_state.agent_events.read_state("ssh-no-mirror"));
+    }
+
+    #[test]
     fn a_malformed_prompt_frame_is_not_relayed_as_null() {
         assert!(prompt_changed_event("{not json").is_none());
         assert!(prompt_changed_event("null").is_none());
@@ -297,6 +332,9 @@ mod prompt_changed_event_tests {
             state_since_ms: None,
             screen_changed_at_ms: None,
             read: false,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
         };
         let frame = crate::agent_control::events::PromptChangeFilter::default()
             .frame(&observation)
@@ -321,6 +359,9 @@ mod prompt_changed_event_tests {
             kind: None,
             screen_revision: Some("relay-rev".into()),
             workspace_id: None,
+            outcome: None,
+            lease_expires_at_ms: None,
+            interrupted: false,
         });
         let event = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -369,6 +410,12 @@ mod prompt_changed_event_tests {
             attention: None,
             reason: None,
             branch: None,
+            episode_id: None,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
+            outcome: None,
+            workspace_id: None,
         });
         let event = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -404,6 +451,9 @@ mod prompt_changed_event_tests {
             state_since_ms: None,
             screen_changed_at_ms: None,
             read: false,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
         };
         let mut shown = HashMap::new();
         assert!(prompt_moved(&mut shown, &observation(Some("p"), "r1")), "a first prompt is news");
@@ -4263,7 +4313,7 @@ enum StreamStatusSource {
     Paired {
         updates: tokio::sync::watch::Receiver<crate::terminal::paired_runtime::PairedRecoveryOutcome>,
         descriptor: crate::terminal::paired_daemon::Descriptor,
-        initial: crate::terminal::paired_runtime::PairedRecoveryOutcome,
+        initial: Box<crate::terminal::paired_runtime::PairedRecoveryOutcome>,
     },
     Remote {
         updates: tokio::sync::watch::Receiver<crate::terminal::remote::RemoteSessionDetails>,
@@ -4471,6 +4521,7 @@ impl DaemonServer {
             remote_event_tx: remote_event_tx.clone(),
             agent_states: Arc::new(AgentStateHub::default()),
             agent_watch: parking_lot::Mutex::new(None),
+            session_removed_sink: parking_lot::Mutex::new(None),
             spawn_idempotency_cache: Arc::new(Mutex::new(HashMap::new())),
             spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
             split_admission: Mutex::new(HashMap::new()),
@@ -4621,7 +4672,7 @@ impl DaemonServer {
                                 payload,
                             });
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Lagged(_)) => emit_panel_resync(&panel_tx, "panelLagged"),
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -4633,16 +4684,37 @@ impl DaemonServer {
             let panel_state = Arc::downgrade(&remote_state);
             let prune_sessions = Arc::downgrade(&session_service);
             let session_tx = remote_event_tx.clone();
+            let transitions = Arc::new(parking_lot::Mutex::new(crate::remote::machine_events::PanelTransitions::default()));
+            let removed_panel = transitions.clone();
+            let removed_tx = session_tx.clone();
+            let removed_state = Arc::downgrade(&remote_state);
+            let removed_bus = remote_state.agent_events.clone();
+            let removed_runtime = runtime.clone();
+            session_service.set_session_removed_sink(Arc::new(move |id| {
+                removed_bus.remove_session(id);
+                removed_panel.lock().remove(id);
+                let payload = serde_json::json!({
+                    "type": "panel.sessionRemoved",
+                    "sessionRef": ferryx_hub::supervisor::panel_contract::SessionRef::new(
+                        &crate::remote::reference_chat::files::reference_host_id(), id),
+                });
+                let _ = removed_tx.send(DaemonRemoteEvent {
+                    event: SUPERVISOR_PANEL_EVENT.to_owned(), payload: payload.clone(),
+                });
+                if let Some(state) = removed_state.upgrade() {
+                    removed_runtime.spawn(async move { let _ = state.handle_panel_frame(&payload).await; });
+                }
+            }));
             runtime.spawn(async move {
                 let mut filter = crate::agent_control::events::PromptChangeFilter::default();
                 let mut shown = std::collections::HashMap::<String, Option<String>>::new();
-                let mut panel = crate::remote::machine_events::PanelTransitions::default();
+                let panel = transitions;
                 let mut observations_seen: u64 = 0;
                 loop {
                     match observations.recv().await {
                         Ok(observation) => {
                             observations_seen = observations_seen.wrapping_add(1);
-                            if observations_seen % 64 == 0 && !shown.is_empty() {
+                            if observations_seen.is_multiple_of(64) && !shown.is_empty() {
                                 if let Some(sessions) = prune_sessions.upgrade() {
                                     let current = observation.session_id.as_str();
                                     shown.retain(|session_id, _| {
@@ -4653,12 +4725,13 @@ impl DaemonServer {
                                     break;
                                 }
                             }
-                            if panel.moved(&observation) {
+                            if panel.lock().moved(&observation) {
                                 if let Some(state) = panel_state.upgrade() {
                                     tokio::spawn(relay_panel_session(
                                         state,
                                         observation.session_id.clone(),
                                         session_tx.clone(),
+                                        panel.clone(),
                                     ));
                                 }
                             }
@@ -4674,7 +4747,8 @@ impl DaemonServer {
                         }
                         // Lost pushes: the next reading of every session is a transition again.
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            panel.clear();
+                            panel.lock().clear();
+                            emit_panel_resync(&session_tx, "observationsLagged");
                             shown.clear();
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
@@ -7578,6 +7652,7 @@ impl DaemonServer {
                             | Ok(DaemonRequest::SubscribeDag { .. })
                             | Ok(DaemonRequest::PairedExecAttach { .. })
                             | Ok(DaemonRequest::PairedTcpForwardAttach { .. })
+                            | Ok(DaemonRequest::SubscribeMail)
                             // The handover exchange itself never holds a guard: the commit waits
                             // for every guarded request to finish, so CommitHandover holding one
                             // would wait on itself.
@@ -8300,28 +8375,16 @@ impl DaemonServer {
                         daemon_session_not_found(&session_id, "daemon_discover_agent")
                     }
                 }
-                Ok(DaemonRequest::AcknowledgeAgentOutcome { session_id }) => {
-                    // Desktop focus: one read state for every client, and the program's OSC 7501
-                    // outcome is still dropped. A pane without that mirror is acknowledged too.
-                    let read = self.session_router.is_local_session(&session_id)
-                        && crate::remote::server::agent_control_service::acknowledge_read(
-                            &self.remote_state,
-                            &session_id,
-                        );
-                    match crate::remote::backend::RemoteSessionBackend::acknowledge_agent_outcome(
-                        self.session_router.as_ref(), &session_id,
+                Ok(DaemonRequest::AcknowledgeAgentOutcome { session_id, expected_episode }) => {
+                    match crate::remote::server::agent_control_service::acknowledge_outcome_episode(
+                        &self.remote_state, &session_id, expected_episode.as_deref(),
                     ).await {
                         Ok(()) => DaemonResponse::AcknowledgeAgentOutcomeOk,
-                        Err(crate::remote::backend::OutcomeAckError::NoMirror) if read => {
-                            DaemonResponse::AcknowledgeAgentOutcomeOk
-                        }
                         Err(crate::remote::backend::OutcomeAckError::UnknownSession) => {
                             daemon_session_not_found(&session_id, "daemon_acknowledge_outcome")
                         }
                         Err(error) => DaemonResponse::Error {
-                            message: error.to_string(),
-                            code: Some(error.code().to_string()),
-                            details: None,
+                            message: error.to_string(), code: Some(error.code().to_string()), details: None,
                         },
                     }
                 }
@@ -9196,11 +9259,15 @@ impl DaemonServer {
                     capabilities.push(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY.into());
                     capabilities.push(crate::agent_control::AGENT_CONTROL_RECEIPTS_CAPABILITY.into());
                     capabilities.push(crate::agent_control::AGENT_CONTROL_ACK_CAPABILITY.into());
+                    capabilities.push(crate::agent_control::AGENT_CONTROL_EPISODE_ACK_CAPABILITY.into());
                     capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY.into());
                     capabilities.push(crate::hub_runtime::SUPERVISOR_DISPATCH_CAPABILITY.into());
                     capabilities.push(crate::hub_runtime::SUPERVISOR_GOAL_CAPABILITY.into());
                     capabilities.push(crate::hub_runtime::SUPERVISOR_REQUEST_CAPABILITY.into());
                     capabilities.push(crate::hub_runtime::SUPERVISOR_READ_CAPABILITY.into());
+                    if is_local {
+                        capabilities.push(super::mail_service::MAIL_CAPABILITY.into());
+                    }
                     capabilities.push(crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY.into());
                     capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY.into());
                     capabilities.push(crate::hub_runtime::SUPERVISOR_SETUP_CAPABILITY.into());
@@ -10050,6 +10117,59 @@ impl DaemonServer {
                 Ok(DaemonRequest::UnsubscribeDag { .. }) => {
                     DaemonResponse::UnsubscribeDagOk
                 }
+                // Mail is this machine's owner's: a paired peer never reads or sends it.
+                Ok(DaemonRequest::Mail { .. } | DaemonRequest::SubscribeMail | DaemonRequest::MailImportLegacy { .. }) if !is_local => {
+                    DaemonResponse::Error {
+                        message: "Mail is available only over the local owner socket".into(),
+                        code: Some("MAIL_LOCAL_ONLY".into()),
+                        details: None,
+                    }
+                }
+                Ok(DaemonRequest::Mail { method, args }) => {
+                    match super::mail_service::call(&method, args).await {
+                        Ok(value) => DaemonResponse::MailOk { value },
+                        Err(error) => DaemonResponse::Error {
+                            message: error.message,
+                            code: Some(error.code.to_string()),
+                            details: error.details,
+                        },
+                    }
+                }
+                Ok(DaemonRequest::MailImportLegacy { plain_copy, legacy_key }) => {
+                    match super::mail_service::import_legacy(plain_copy, legacy_key).await {
+                        Ok(value) => DaemonResponse::MailOk { value },
+                        Err(error) => DaemonResponse::Error {
+                            message: error.message,
+                            code: Some(error.code.to_string()),
+                            details: error.details,
+                        },
+                    }
+                }
+                Ok(DaemonRequest::SubscribeMail) => {
+                    let events = match super::mail_service::ensure_open().await {
+                        Ok(events) => events,
+                        Err(error) => {
+                            let refusal = DaemonResponse::Error {
+                                message: error.message,
+                                code: Some(error.code.to_string()),
+                                details: error.details,
+                            };
+                            if let Ok(mut json) = serde_json::to_string(&refusal) {
+                                json.push('\n');
+                                let _ = write_half.write_all(json.as_bytes()).await;
+                                let _ = write_half.flush().await;
+                            }
+                            return;
+                        }
+                    };
+                    let mut ok = serde_json::to_string(&DaemonResponse::SubscribeMailOk).unwrap_or_default();
+                    ok.push('\n');
+                    if write_half.write_all(ok.as_bytes()).await.is_err() || write_half.flush().await.is_err() {
+                        return;
+                    }
+                    self.serve_mail_stream(&mut reader, &mut write_half, events.subscribe()).await;
+                    return;
+                }
                 Ok(DaemonRequest::Shutdown) => {
                     tracing::info!("Daemon shutdown requested over the control socket");
                     match self.persist_remote_sessions_at(self.remote_sessions_path.clone()).await {
@@ -10344,6 +10464,45 @@ impl DaemonServer {
         // Closing the socket is what stops the remote watcher; dropping alone would
         // leave the host streaming until its own transfer timeout.
         let _ = stream.socket.close(None).await;
+    }
+
+    /// Writes every mail event as a `DaemonStreamMessage::Mail` line until the client closes
+    /// its half or a write fails. A subscriber that falls behind the channel misses the
+    /// skipped events and is told so in the log; the UI re-reads its lists on the next event.
+    async fn serve_mail_stream<R, W>(
+        &self,
+        reader: &mut R,
+        write_half: &mut W,
+        mut events: tokio::sync::broadcast::Receiver<ferryx_mail::host::MailEvent>,
+    ) where
+        R: tokio::io::AsyncBufReadExt + Unpin,
+        W: tokio::io::AsyncWriteExt + Unpin,
+    {
+        let mut client_lines = reader.lines();
+        loop {
+            tokio::select! {
+                event = events.recv() => {
+                    let event = match event {
+                        Ok(event) => event,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "mail subscriber fell behind");
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    let Ok(mut json) = serde_json::to_string(&DaemonStreamMessage::Mail { event }) else { continue };
+                    json.push('\n');
+                    if write_half.write_all(json.as_bytes()).await.is_err() || write_half.flush().await.is_err() {
+                        break;
+                    }
+                }
+                line = client_lines.next_line() => {
+                    if !matches!(line, Ok(Some(_))) {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     async fn serve_dag_stream<R, W>(
@@ -11097,7 +11256,7 @@ impl DaemonServer {
             Some(StreamStatusSource::Paired {
                 updates,
                 descriptor,
-                initial,
+                initial: Box::new(initial),
             })
         } else if let Ok(updates) = self.terminal_service.remote().subscribe(&session_id) {
             Some(StreamStatusSource::Remote { updates })
@@ -11512,6 +11671,7 @@ mod remote_ssh_tests;
 #[cfg(all(test, unix))]
 mod protocol_release_tests {
     use super::*;
+    use crate::daemon::AgentStateOrigin;
 
     /// Plan task 9 QA (line 159: "the session leaves Working", not "the PTY exits"): with no hub
     /// open, an agent-control Stop reaches a real pane, whose program answers ESC by reporting
@@ -11627,6 +11787,9 @@ mod protocol_release_tests {
             kind: None,
             screen_revision: Some("late-rev".into()),
             workspace_id: None,
+            outcome: None,
+            lease_expires_at_ms: None,
+            interrupted: false,
         });
         let wanted = format!("{}:{id}", crate::remote::reference_chat::files::reference_host_id());
         let event = tokio::time::timeout(Duration::from_secs(10), async {
@@ -11880,6 +12043,587 @@ mod protocol_release_tests {
         server.terminal_service.write_input(&id, b"exit\n").unwrap();
         server.terminal_service.close_session(&id).await.unwrap();
         drop(directory);
+    }
+
+    /// Plan Todo 14 Part A: isolated real-daemon E2E verifying the full unified status and inbox
+    /// badge lifecycle across all 6 transitions, episode-bound acknowledgement + journal survival,
+    /// mid-turn failure retention, and pane removal.
+    #[tokio::test]
+    async fn unified_status_inbox_badge_e2e() {
+        use crate::agent_control::{AgentControlOp, AgentControlState};
+        use crate::daemon::agent_observer::{AgentObserverHub, ObserverTiming};
+        use crate::daemon::client::DaemonClient;
+        use crate::remote::machine_operation_journal::MachineOperationJournal;
+        use crate::remote::reference_chat::types::ReferencePromptAnswer;
+        use crate::remote::server::agent_control_service::handle;
+        use ferryx_hub::supervisor::panel_contract::{AttentionGroup, FleetSession, SessionRef};
+        use std::os::unix::fs::PermissionsExt;
+
+        const APPROVAL_SCREEN: &str =
+            include_str!("../remote/reference_chat/fixtures/claude/prompt/approval-command.screen");
+        const IDLE_TURN_SCREEN: &str = "❯ list it\n\n⏺ Listed the directory.\n  It has README.md and src.\n\n✻ Baked for 4s · done 4:03 PM\n\n\n────────────────────────────────────────\n❯\n────────────────────────────────────────\n  ⏸ manual mode on · ? for shortcuts · ← for agents\n";
+
+        let (root, data_dir) = crate::ipc::run_blocking(|| {
+            let root = tempfile::Builder::new()
+                .prefix("fx-sib-e2e")
+                .tempdir_in("/tmp")
+                .unwrap();
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let data_dir = root.path().join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Ok((root, data_dir))
+        })
+        .await
+        .unwrap();
+        let config_path = data_dir.join("config");
+        let auth_path = data_dir.join("auth");
+
+        let server = Arc::new(DaemonServer::new_with_paths(
+            Some(config_path.clone()),
+            Some(auth_path.clone()),
+        ));
+        // Controlled observer timing: quiet > 3s (3.2s) and heartbeat renewal shortly after (4.0s)
+        // so silent-working persistence and lease renewal are verified without flaky sleeps.
+        let observer_hub = Arc::new(AgentObserverHub::with_timing(
+            Arc::clone(&server.terminal_service),
+            Arc::clone(&server.remote_state.agent_events),
+            ObserverTiming {
+                debounce: Duration::from_millis(50),
+                quiet: Duration::from_millis(3_200),
+                heartbeat: Duration::from_millis(4_000),
+            },
+        ));
+        observer_hub.attach(
+            server.session_service.agent_state_hub(),
+            Arc::clone(&server.session_service.workspace_service.machine_events),
+        );
+        server
+            .session_service
+            .install_agent_watch(Arc::clone(&observer_hub));
+
+        let repo = crate::ipc::run_blocking(|| Ok(super::tests::init_test_git_repo()))
+            .await
+            .unwrap();
+        let workspace_id = format!("sib-e2e-{}", uuid::Uuid::new_v4());
+        server
+            .handle_register_workspace(&workspace_id, repo.path().to_str().unwrap())
+            .unwrap();
+
+        let socket = root.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let serving = Arc::clone(&server);
+        let accept_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let serving = Arc::clone(&serving);
+                tokio::spawn(async move { serving.handle_client(stream).await });
+            }
+        });
+        let client = DaemonClient::new_with_socket(socket);
+
+        // Subscribe to the real daemon panel stream BEFORE spawning any PTY or triggering transitions.
+        let mut panel_events = client.subscribe_remote_events().await.unwrap();
+
+        let driver_script = root.path().join("driver.sh");
+        let omo_script = root.path().join("omo");
+        {
+            let driver_path = driver_script.clone();
+            let omo_path = omo_script.clone();
+            crate::ipc::run_blocking(move || {
+                let script = format!(
+                    concat!(
+                        "printf '\\033]2;⠋ Claude Code\\007\\033[2J\\033[HWorking on task...\\r\\n'\n",
+                        "read step1_done\n",
+                        "printf '\\033]2;Claude Code\\007\\033[2J\\033[H'\n",
+                        "cat <<'__FERRYX_APPROVAL__'\n{approval}\n__FERRYX_APPROVAL__\n",
+                        "read answer\n",
+                        "printf '\\033]2;✳ Claude Code\\007\\033[2J\\033[H'\n",
+                        "cat <<'__FERRYX_TURN__'\n{turn}\n__FERRYX_TURN__\n",
+                        "read step4_done\n",
+                    ),
+                    approval = APPROVAL_SCREEN.trim_end(),
+                    turn = IDLE_TURN_SCREEN.trim_end(),
+                );
+                std::fs::write(&driver_path, script).unwrap();
+                std::fs::write(
+                    &omo_path,
+                    "printf 'AGENT_PID=%s;PIDEND' $$\nread answer\n",
+                )
+                .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+
+        // 1. Spawn a real PTY session in the temp worktree -> emit OSC title + working output.
+        let spawn_resp = client
+            .send_request(DaemonRequest::Spawn {
+                client_request_id: format!("spawn-{}", uuid::Uuid::new_v4()),
+                workspace_id,
+                worktree: None,
+                cwd: None,
+                cols: 100,
+                rows: 30,
+                shell: Some("/bin/sh".to_string()),
+                startup: None,
+                local_split: None,
+                session_id: None,
+            })
+            .await
+            .unwrap();
+        let id = match spawn_resp {
+            DaemonResponse::SpawnOk { session_id, .. } => session_id,
+            other => panic!("expected SpawnOk, got {other:?}"),
+        };
+        let host_id = crate::remote::reference_chat::files::reference_host_id();
+        let wanted_ref = SessionRef::new(&host_id, &id).to_string();
+
+        let (_history, mut pty_output) = server
+            .terminal_service
+            .output_hub()
+            .observe_for_test(&id)
+            .unwrap();
+        server
+            .terminal_service
+            .write_input(&id, b"stty -echo; PS1='SHELL_''READY>'\n")
+            .unwrap();
+        output_until(&mut pty_output, "SHELL_READY>").await;
+
+        async fn next_panel_frame(
+            rx: &mut tokio::sync::mpsc::Receiver<DaemonRemoteEvent>,
+            target_ref: &str,
+        ) -> serde_json::Value {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let event = rx
+                        .recv()
+                        .await
+                        .expect("panel event stream closed unexpectedly");
+                    if event.event == SUPERVISOR_PANEL_EVENT
+                        && event.payload["sessionRef"] == target_ref
+                    {
+                        return event.payload;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for supervisor_panel_event")
+        }
+
+        let now_before_work = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        server
+            .terminal_service
+            .write_input(
+                &id,
+                format!("/bin/sh '{}'\n", driver_script.display()).as_bytes(),
+            )
+            .unwrap();
+
+        let working_payload = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let payload = next_panel_frame(&mut panel_events, &wanted_ref).await;
+                if payload["type"] == "panel.session"
+                    && payload["session"]["state"] == "working"
+                    && payload["session"]["attention"]["group"] == "working"
+                {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for working panel.session");
+        let working_fleet: FleetSession =
+            serde_json::from_value(working_payload["session"].clone()).unwrap();
+        assert_eq!(
+            working_fleet.attention.as_ref().map(|a| a.group),
+            Some(AttentionGroup::Working)
+        );
+        let lease1 = working_fleet
+            .lease_expires_at_ms
+            .expect("working session must carry leaseExpiresAtMs");
+        assert!(
+            lease1 > now_before_work,
+            "leaseExpiresAtMs ({lease1}) should exceed now ({now_before_work})"
+        );
+
+        // 2. Hold output silent for >3s while title/process remains working: must NOT drop at 3s,
+        //    and heartbeat must renew leaseExpiresAtMs.
+        let silent_since = tokio::time::Instant::now();
+        let renewed_payload = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let payload = next_panel_frame(&mut panel_events, &wanted_ref).await;
+                assert_eq!(payload["type"], "panel.session", "unexpected frame: {payload}");
+                assert_eq!(
+                    payload["session"]["state"], "working",
+                    "working must remain active across >3s silence: {payload}"
+                );
+                assert_eq!(
+                    payload["session"]["attention"]["group"], "working",
+                    "group must remain Working across >3s silence: {payload}"
+                );
+                let lease = payload["session"]["leaseExpiresAtMs"]
+                    .as_i64()
+                    .expect("renewed leaseExpiresAtMs");
+                if lease >= lease1 + 3_500 {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for heartbeat lease renewal after >3s silence");
+        assert!(
+            silent_since.elapsed() >= Duration::from_secs(3),
+            "silence hold must span >3s, elapsed {:?}",
+            silent_since.elapsed()
+        );
+        let lease2 = renewed_payload["session"]["leaseExpiresAtMs"]
+            .as_i64()
+            .unwrap();
+        assert!(
+            lease2 > lease1,
+            "heartbeat must renew leaseExpiresAtMs ({lease2} > {lease1})"
+        );
+
+        // 3. Emit pending prompt (Blocked) -> assert panel.session emits needsYou with promptId.
+        server.terminal_service.write_input(&id, b"\n").unwrap();
+        let blocked_payload = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let payload = next_panel_frame(&mut panel_events, &wanted_ref).await;
+                if payload["type"] == "panel.session"
+                    && payload["session"]["state"] == "blocked"
+                    && payload["session"]["attention"]["group"] == "needsYou"
+                {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for blocked needsYou panel.session");
+        let blocked_fleet: FleetSession =
+            serde_json::from_value(blocked_payload["session"].clone()).unwrap();
+        assert_eq!(
+            blocked_fleet.attention.as_ref().map(|a| a.group),
+            Some(AttentionGroup::NeedsYou)
+        );
+        let pending = blocked_fleet
+            .pending_prompt
+            .as_ref()
+            .expect("blocked panel.session must include pendingPrompt");
+        let prompt_id = pending.prompt_id.clone();
+        let screen_revision = pending
+            .screen_revision
+            .clone()
+            .expect("pendingPrompt must carry screenRevision");
+        assert!(!prompt_id.is_empty());
+
+        // 4. Resolve prompt -> finish (Idle) -> assert panel.session emits unread with completedAtMs + episodeId.
+        let answer_res = handle(
+            &server.remote_state,
+            AgentControlOp::Answer {
+                session_id: id.clone(),
+                prompt_id,
+                screen_revision,
+                answer: ReferencePromptAnswer {
+                    option_index: Some(0),
+                    ..Default::default()
+                },
+                request_id: None,
+            },
+        )
+        .await
+        .expect("answering pending prompt should succeed");
+        assert_eq!(answer_res["receipt"]["stage"], "accepted", "{answer_res}");
+
+        let unread_payload = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let payload = next_panel_frame(&mut panel_events, &wanted_ref).await;
+                if payload["type"] == "panel.session"
+                    && payload["session"]["state"] == "idle"
+                    && payload["session"]["attention"]["group"] == "unread"
+                {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for unread panel.session");
+        let unread_fleet: FleetSession =
+            serde_json::from_value(unread_payload["session"].clone()).unwrap();
+        assert_eq!(
+            unread_fleet.attention.as_ref().map(|a| a.group),
+            Some(AttentionGroup::Unread)
+        );
+        assert_eq!(
+            server.remote_state.agent_events.latest(&id).map(|obs| obs.state),
+            Some(AgentControlState::Idle)
+        );
+        let completed_at_ms = unread_fleet
+            .completed_at_ms
+            .expect("unread session must have completedAtMs");
+        let episode_id = unread_fleet
+            .episode_id
+            .clone()
+            .expect("unread session must have episodeId");
+
+        // 5. AcknowledgeAgentOutcome: stale-episode rejection first, then matching episode -> seen,
+        //    plus durable survival in machine_operation_journal / restart stamp seeding.
+        let stale_ack = client
+            .send_request(DaemonRequest::AcknowledgeAgentOutcome {
+                session_id: id.clone(),
+                expected_episode: Some("done:stale-mismatch".to_string()),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(stale_ack, DaemonResponse::AcknowledgeAgentOutcomeOk));
+        assert!(
+            !server.remote_state.agent_events.read_state(&id),
+            "stale expected_episode must not mark unread episode as read"
+        );
+        assert_eq!(
+            server.remote_state.agent_events.last_seen_at_ms(&id),
+            None
+        );
+        let read_after_stale = handle(
+            &server.remote_state,
+            AgentControlOp::Read {
+                session_id: id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_after_stale["session"]["attention"]["group"], "unread",
+            "unread must not be cleared on stale episode ack: {read_after_stale}"
+        );
+
+        let matching_ack = client
+            .send_request(DaemonRequest::AcknowledgeAgentOutcome {
+                session_id: id.clone(),
+                expected_episode: Some(episode_id.clone()),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(matching_ack, DaemonResponse::AcknowledgeAgentOutcomeOk));
+
+        let seen_payload = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let payload = next_panel_frame(&mut panel_events, &wanted_ref).await;
+                if payload["type"] == "panel.session"
+                    && payload["session"]["attention"]["group"] == "seen"
+                {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for seen panel.session after matching ack");
+        let seen_fleet: FleetSession =
+            serde_json::from_value(seen_payload["session"].clone()).unwrap();
+        assert_eq!(
+            seen_fleet.attention.as_ref().map(|a| a.group),
+            Some(AttentionGroup::Seen)
+        );
+        let last_seen_at_ms = seen_fleet
+            .last_seen_at_ms
+            .expect("seen session must carry lastSeenAtMs");
+        assert!(
+            last_seen_at_ms >= completed_at_ms,
+            "lastSeenAtMs ({last_seen_at_ms}) must be >= completedAtMs ({completed_at_ms})"
+        );
+        assert_eq!(seen_fleet.completed_at_ms, Some(completed_at_ms));
+        assert_eq!(seen_fleet.episode_id.as_deref(), Some(episode_id.as_str()));
+
+        // Flush stamp writer and verify durable survival in MachineOperationJournal + restarted seed.
+        server.remote_state.finish_agent_stamp_writer();
+        let journal = MachineOperationJournal::open(data_dir.join("machine-operations.v1.json"));
+        let persisted_stamps = journal.agent_stamps().unwrap();
+        let session_stamps = persisted_stamps
+            .get(&id)
+            .expect("acknowledged session stamps must be persisted in machine_operation_journal");
+        assert_eq!(session_stamps.last_seen_at_ms, Some(last_seen_at_ms));
+        assert_eq!(session_stamps.completed_at_ms, Some(completed_at_ms));
+        assert!(
+            session_stamps
+                .read
+                .as_ref()
+                .is_some_and(|mark| mark.read && mark.episode.as_deref() == Some(episode_id.as_str())),
+            "persisted read mark must retain episode and read=true: {session_stamps:?}"
+        );
+
+        let restarted = Arc::new(DaemonServer::new_with_paths(
+            Some(config_path),
+            Some(auth_path),
+        ));
+        assert!(
+            restarted.remote_state.agent_events.read_state(&id),
+            "restarted daemon must preserve read_state from seeded stamps"
+        );
+        assert_eq!(
+            restarted.remote_state.agent_events.last_seen_at_ms(&id),
+            Some(last_seen_at_ms)
+        );
+        assert_eq!(
+            restarted.remote_state.agent_events.completed_at_ms(&id),
+            Some(completed_at_ms)
+        );
+        assert_eq!(
+            restarted.remote_state.agent_events.episode_id(&id).as_deref(),
+            Some(episode_id.as_str())
+        );
+        restarted.remote_state.finish_agent_stamp_writer();
+        drop(restarted);
+
+        // 6. Trigger mid-turn agent death / error outcome inside open PTY -> stays failed/needsYou
+        //    until pane close -> close pane -> panel.sessionRemoved + snapshot() excludes session.
+        server.terminal_service.write_input(&id, b"\n").unwrap();
+        output_until(&mut pty_output, "SHELL_READY>").await;
+
+        server
+            .terminal_service
+            .write_input(
+                &id,
+                format!("/bin/sh '{}'\n", omo_script.display()).as_bytes(),
+            )
+            .unwrap();
+        let pid_text = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut text = String::new();
+            loop {
+                match pty_output.recv().await {
+                    Ok(chunk) => text.push_str(&String::from_utf8_lossy(&chunk)),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => panic!("PTY closed before PIDEND"),
+                }
+                if text.contains("PIDEND") {
+                    return text;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for omo agent PIDEND");
+        let pid_start = pid_text.find("AGENT_PID=").unwrap() + "AGENT_PID=".len();
+        let agent_pid: i32 = pid_text[pid_start..]
+            .split(';')
+            .next()
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        server.agent_states.publish_canonical(AgentState {
+            session_id: id.clone(),
+            state: "working".into(),
+            agent: Some("omo".into()),
+            provider_session: None,
+            detail: None,
+            origin: AgentStateOrigin::Agent,
+            outcome: None,
+            kind: None,
+        });
+
+        let (listed_tx, mut listed_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        server.spawn_foreground_observer_with(Arc::new(move || {
+            let _ = listed_tx.send(());
+            crate::terminal::foreground::capture_process_snapshot()
+        }));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            listed_rx.recv().await.unwrap();
+            listed_rx.recv().await.unwrap();
+        })
+        .await
+        .expect("foreground observer must sample agent process twice");
+
+        // SAFETY: `agent_pid` is the child script spawned inside our own test PTY.
+        assert_eq!(unsafe { libc::kill(agent_pid, libc::SIGKILL) }, 0);
+
+        let failed_payload = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let payload = next_panel_frame(&mut panel_events, &wanted_ref).await;
+                if payload["type"] == "panel.session"
+                    && payload["session"]["health"]["type"] == "failed"
+                    && payload["session"]["attention"]["group"] == "needsYou"
+                    && payload["session"]["outcome"] == "error"
+                {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for failed needsYou panel.session");
+        let failed_fleet: FleetSession =
+            serde_json::from_value(failed_payload["session"].clone()).unwrap();
+        assert_eq!(
+            failed_fleet.attention.as_ref().map(|a| a.group),
+            Some(AttentionGroup::NeedsYou)
+        );
+        assert_eq!(failed_fleet.outcome.as_deref(), Some("error"));
+
+        // Verify failed state stays visible while the PTY remains open.
+        assert!(server.terminal_service.get_session(&id).is_some());
+        let read_failed = handle(
+            &server.remote_state,
+            AgentControlOp::Read {
+                session_id: id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_failed["session"]["health"]["type"], "failed");
+        assert_eq!(read_failed["session"]["attention"]["group"], "needsYou");
+        assert_eq!(read_failed["session"]["outcome"], "error");
+        assert!(
+            server
+                .remote_state
+                .agent_events
+                .snapshot()
+                .iter()
+                .any(|obs| obs.session_id == id),
+            "snapshot must still contain session before pane close"
+        );
+
+        // Close pane -> panel.sessionRemoved emitted and AgentEventBus::snapshot() excludes session.
+        let close_resp = client
+            .send_request(DaemonRequest::Close {
+                session_id: id.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(close_resp, DaemonResponse::CloseOk));
+
+        let removed_payload = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let payload = next_panel_frame(&mut panel_events, &wanted_ref).await;
+                if payload["type"] == "panel.sessionRemoved" {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for panel.sessionRemoved");
+        assert_eq!(removed_payload["sessionRef"], wanted_ref.as_str());
+        assert!(
+            !server
+                .remote_state
+                .agent_events
+                .snapshot()
+                .iter()
+                .any(|obs| obs.session_id == id),
+            "AgentEventBus::snapshot() must exclude the closed session"
+        );
+
+        accept_task.abort();
+        let _ = accept_task.await;
+        drop(pty_output);
+        crate::ipc::run_blocking(move || {
+            drop(repo);
+            drop(root);
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }
 
@@ -12384,7 +13128,7 @@ mod tests {
         }
     }
 
-    fn init_test_git_repo() -> tempfile::TempDir {
+    pub(super) fn init_test_git_repo() -> tempfile::TempDir {
         let dir = tempdir().unwrap();
         let _ = std::process::Command::new("git")
             .args(["init"])

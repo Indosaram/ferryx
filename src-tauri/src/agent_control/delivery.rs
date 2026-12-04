@@ -673,6 +673,9 @@ mod tests {
             kind: None,
             screen_revision: Some(format!("rev-{state:?}")),
             workspace_id: None,
+            outcome: None,
+            lease_expires_at_ms: None,
+            interrupted: false,
         }
     }
 

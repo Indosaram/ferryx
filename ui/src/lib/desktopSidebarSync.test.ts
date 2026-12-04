@@ -246,6 +246,28 @@ describe("useDesktopSidebarPublisher", () => {
     unreadWorktreePaths: {}, agents: [],
   };
 
+  it("publishes failure counts with the activity the remote rows are drawn from", async () => {
+    const worktree = { path: "/repo/hook", head: "abc", branch: "main", bare: false, detached: false, locked: null, prunable: null };
+    await act(async () => {
+      renderHook(() => useDesktopSidebarPublisher({
+        ...input,
+        worktrees: [worktree],
+        activityByWorktreePath: {
+          [worktree.path]: {
+            workingCount: 0, waitingCount: 0, doneCount: 0, runningCount: 0, hasWorking: false, hasWaiting: false,
+            hasDone: false, hasUnread: false, failedCount: 1, hasFailed: true, outcome: "error",
+          },
+        },
+      }));
+    });
+
+    const sent = tauri.invoke.mock.calls.at(-1)?.[1] as { model: SidebarModel };
+    const summary = sent.model.signals?.activityByWorktreePath?.[worktree.path];
+    expect(summary).toMatchObject({ failedCount: 1, hasFailed: true, outcome: "error" });
+    // The wire carries it unchanged through JSON.
+    expect(JSON.parse(JSON.stringify(sent.model)).signals.activityByWorktreePath[worktree.path]).toMatchObject({ failedCount: 1, hasFailed: true });
+  });
+
   it.each([null, "STALE_EPOCH"])("forces publication after a missed resync and initial result %s", async (code) => {
     const attached = deferred<() => void>();
     tauri.listen.mockReturnValue(attached.promise);

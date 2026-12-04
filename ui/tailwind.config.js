@@ -1,4 +1,5 @@
 import tailwindcssAnimate from "tailwindcss-animate";
+import plugin from "tailwindcss/plugin";
 
 /** @type {import('tailwindcss').Config} */
 const opaque = (token) => `rgb(var(--${token}-rgb) / <alpha-value>)`;
@@ -62,6 +63,9 @@ export default {
           "warning-border": opaque("status-warning-border"),
           "success-border": opaque("status-success-border"),
           "idle-border": opaque("status-idle-border"),
+          "working-solid": opaque("status-working-solid"),
+          "warning-solid": opaque("status-warning-solid"),
+          "success-solid": opaque("status-success-solid"),
           "working-on": opaque("status-working-on-container"),
           "warning-on": opaque("status-warning-on-container"),
           "success-on": opaque("status-success-on-container"),
@@ -167,5 +171,9 @@ export default {
       },
     },
   },
-  plugins: [tailwindcssAnimate],
+  plugins: [
+    tailwindcssAnimate,
+    // `pointer-coarse:` styles a touch screen's targets (44px) without changing pointer layouts.
+    plugin(({ addVariant }) => addVariant("pointer-coarse", "@media (pointer: coarse)")),
+  ],
 };

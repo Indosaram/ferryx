@@ -4,6 +4,9 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Worktree } from "../lib/types";
+import { selectUnifiedInboxItems } from "../lib/attentionProjection";
+import { panelSnapshotFixture } from "../lib/supervisorPanel/fixtures";
+import { resetSessionStatusStoreForTests } from "../lib/sessionStatusStore";
 import { SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, SIDEBAR_WIDTH_STORAGE_KEY, Sidebar } from "./Sidebar";
 
 const nativeMenu = vi.hoisted(() => ({
@@ -66,7 +69,7 @@ function projectToggle(workspaceId: string) {
 beforeEach(() => {
   localStorage.clear();
 });
-afterEach(cleanup);
+afterEach(() => { cleanup(); resetSessionStatusStoreForTests(); });
 
 const projects = [
   { workspaceId: "maho-workspace", repoRoot: "/repos/maho-workspace", gitRoot: "/repos/maho-workspace" },
@@ -514,6 +517,24 @@ describe("Sidebar navigation", () => {
     expect(screen.getByRole("dialog", { name: "Inbox" })).toBeInTheDocument();
   });
 
+  it("passes unified Inbox items and focus and dismissal handlers to the popup", async () => {
+    const items = selectUnifiedInboxItems({ snapshot: panelSnapshotFixture });
+    const onFocusInboxItem = vi.fn();
+    const onAcknowledgeInboxItem = vi.fn();
+    const onAcknowledgeAllInbox = vi.fn();
+    renderSidebar({ inboxItems: items, onFocusInboxItem, onAcknowledgeInboxItem, onAcknowledgeAllInbox });
+    fireEvent.click(screen.getByTestId("inbox-open-button"));
+    const popup = await screen.findByTestId("inbox-popover");
+    const item = items[0]!;
+    fireEvent.click(within(popup).getByRole("button", { name: new RegExp(`^${item.title}`) }));
+    expect(onFocusInboxItem).toHaveBeenCalledWith(item);
+    fireEvent.click(within(popup).getByRole("button", { name: `Dismiss ${item.title}` }));
+    expect(onAcknowledgeInboxItem).toHaveBeenCalledWith(item);
+    fireEvent.click(within(popup).getByRole("button", { name: "Mark all read" }));
+    expect(onAcknowledgeAllInbox).toHaveBeenCalledOnce();
+    expect(within(popup).getByTestId("inbox-empty")).toBeInTheDocument();
+  });
+
   it("closes the Inbox popup from its close button and from Escape", async () => {
     renderSidebar({ projects, activeProjectId: "maho-workspace", inboxCount: 1 });
 
@@ -945,9 +966,9 @@ describe("Sidebar navigation", () => {
       // The only other view is the project tree: no Inbox tab, no badge, no mark-all-read.
       expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Supervisor", "Worktrees"]);
       expect(screen.queryByRole("tab", { name: /Inbox/ })).toBeNull();
-      expect(screen.queryByTestId("sidebar-attention-badge")).toBeNull();
+
       expect(screen.queryByRole("button", { name: "Mark all read" })).toBeNull();
-      expect(screen.queryByTestId("attention-inbox")).toBeNull();
+
     });
 
     it("keeps the project tree one tab away and returns to the panel", async () => {

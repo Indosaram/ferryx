@@ -1,6 +1,7 @@
 //! The daemon hosting the hub runs with launchd's PATH (`/usr/bin:/bin`). Inbox watchers must
-//! still find `imsg` (found only through the login shell here) and `zele` (only in
-//! `~/.bun/bin`, a well-known fallback directory), start, report `running`, and ingest items.
+//! still find `imsg` (found only through the login shell here), cron scripts `bun` and the
+//! judge (only in `~/.bun/bin` and `~/.cargo/bin`, well-known fallback directories), start,
+//! report `running`, and ingest items. Mail comes from the installed mail source, not a CLI.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -35,18 +36,6 @@ esac"#,
             calls = calls.display()
         ),
     );
-    // zele: reachable only through the ~/.bun/bin fallback.
-    script(
-        &home.join(".bun/bin/zele"),
-        &format!(
-            r#"echo "zele $*" >> '{calls}'
-case "$2" in
-  watch) exec sleep 600 ;;
-  list) echo '{{"items":[{{"thread_id":"t1","snippet":"stub mail","internal_date":"{now}","from":"a@b.c","subject":"Stub"}}]}}' ;;
-esac"#,
-            calls = calls.display()
-        ),
-    );
     // typesafe-judge and bun: only in ~/.cargo/bin and ~/.bun/bin.
     script(
         &home.join(".cargo/bin/typesafe-judge"),
@@ -73,8 +62,6 @@ esac"#,
         std::env::remove_var("FERRYX_HUB_ENV_FILE");
         std::env::remove_var("OMON_JEV_ENABLED");
         std::env::remove_var("OMON_INBOX_ENABLED");
-        // The mail source is off unless an account is configured.
-        std::env::set_var("OMON_MAIL_ACCOUNT", "owner@example.test");
         std::env::set_var("OMON_PIRATETALK_URL", "http://127.0.0.1:9");
     }
     let path = tokio::task::spawn_blocking(ferryx_hub::child_env::init)
@@ -88,9 +75,10 @@ esac"#,
         Some(login_bin.join("imsg"))
     );
     assert_eq!(
-        ferryx_hub::child_env::which("zele"),
-        Some(home.join(".bun/bin/zele"))
+        ferryx_hub::child_env::which("bun"),
+        Some(home.join(".bun/bin/bun"))
     );
+    assert!(ferryx_hub::inbox_mail::install(Box::new(StubMail)));
 
     let pool = ferryx_hub::storage::memory().await.unwrap();
     let watch_pool = pool.clone();
@@ -137,8 +125,6 @@ esac"#,
     for call in [
         "imsg watch --json",
         "imsg chats",
-        "zele mail watch",
-        "zele mail list",
     ] {
         assert!(log.contains(call), "{call} not run: {log}");
     }
@@ -172,6 +158,36 @@ esac"#,
     assert!(tool.contains("login-bin/imsg"), "{tool}");
     watchers.abort();
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// One inbox message, then no further arrivals.
+struct StubMail;
+
+#[async_trait::async_trait]
+impl ferryx_hub::inbox_mail::MailSource for StubMail {
+    async fn inbox_since(
+        &self,
+        _after: Option<chrono::DateTime<chrono::Utc>>,
+        _limit: usize,
+    ) -> ferryx_hub::error::Result<Vec<ferryx_hub::inbox_mail::MailMessage>> {
+        Ok(vec![ferryx_hub::inbox_mail::MailMessage {
+            account_id: "acc".into(),
+            account_email: "owner@example.test".into(),
+            email_id: "e1".into(),
+            message_id: "<e1@x>".into(),
+            sender: "a@b.c".into(),
+            subject: "Stub".into(),
+            snippet: "stub mail".into(),
+            received_at: chrono::Utc::now(),
+            category: None,
+        }])
+    }
+    async fn body(&self, _email_id: &str) -> ferryx_hub::error::Result<Option<String>> {
+        Ok(None)
+    }
+    async fn arrival(&self) {
+        std::future::pending::<()>().await
+    }
 }
 
 struct NoModel;

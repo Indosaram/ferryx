@@ -18,6 +18,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { toast } from "sonner";
 
 import type { ActivitySummary } from "../lib/activity";
+import type { UnifiedInboxItem } from "../lib/attentionProjection";
 import { projectRootWorktree } from "../lib/projectIdentity";
 import { groupProjects } from "../lib/projectGrouping";
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
@@ -171,6 +172,10 @@ type SidebarProps = {
   trafficLightClearancePx?: number;
   /** Decisions waiting on the owner, shown on the titlebar's Inbox button. */
   inboxCount?: number;
+  inboxItems?: readonly UnifiedInboxItem[];
+  onFocusInboxItem?: (item: UnifiedInboxItem) => void;
+  onAcknowledgeInboxItem?: (item: UnifiedInboxItem) => void;
+  onAcknowledgeAllInbox?: () => void;
 };
 
 /**
@@ -221,6 +226,10 @@ export function Sidebar({
   hideRailControls = false,
   trafficLightClearancePx,
   inboxCount = 0,
+  inboxItems,
+  onFocusInboxItem,
+  onAcknowledgeInboxItem,
+  onAcknowledgeAllInbox,
 }: SidebarProps) {
   // The autonomy panel is the sidebar's Supervisor view: it opens by default and is not behind
   // advanced features. The project tree is the other view; the Inbox is a popup, not a view.
@@ -785,7 +794,9 @@ export function Sidebar({
         {footerSlot}
 
         {inboxOpen ? (
-          <InboxPopover onClose={() => setInboxOpen(false)} onFocusSession={onFocusSupervisorSession ?? noop} />
+          <InboxPopover onClose={() => setInboxOpen(false)} onFocusSession={onFocusSupervisorSession ?? noop}
+            items={inboxItems} onFocusItem={onFocusInboxItem}
+            onAcknowledgeItem={onAcknowledgeInboxItem} onAcknowledgeAll={onAcknowledgeAllInbox} />
         ) : null}
 
         <div

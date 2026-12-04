@@ -1,0 +1,337 @@
+/* Mail pane styles. Colors come from Ferryx's theme tokens (ui/src/index.css), so the pane
+   follows the app theme; nothing here styles anything outside `.mail-root`. */
+
+.mail-navigation {
+  background: color-mix(in srgb, var(--card) 82%, transparent);
+  box-shadow: inset -1px 0 color-mix(in srgb, var(--border) 58%, transparent);
+}
+
+.mail-list-pane {
+  background: color-mix(in srgb, var(--card) 66%, var(--background));
+  box-shadow: inset -1px 0 color-mix(in srgb, var(--border) 50%, transparent);
+}
+
+.mail-reader-pane {
+  background: var(--background);
+}
+
+/* Ergonomic interaction layer. */
+.mail-root {
+  --mail-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --mail-dur-fast: 120ms;
+  --mail-dur-base: 180ms;
+}
+
+/* 8px grab area (24px on touch), 1px hairline that fades in on hover and stays while dragging. */
+.mail-resize-handle {
+  position: relative;
+  z-index: 20;
+  background: transparent;
+  touch-action: none;
+}
+
+.mail-resize-handle::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%) scaleX(1);
+  background: var(--primary);
+  opacity: 0;
+  transition: opacity var(--mail-dur-base) var(--mail-ease-out),
+              transform var(--mail-dur-base) var(--mail-ease-out);
+}
+
+.mail-resize-handle:hover::after,
+.mail-resize-handle:focus-visible::after {
+  opacity: 0.45;
+}
+
+.mail-resize-handle.is-resizing::after {
+  opacity: 0.8;
+  transform: translateX(-50%) scaleX(2);
+}
+
+/* List rows: calm background wash, no layout-affecting transitions. */
+.mail-row {
+  transition: background-color var(--mail-dur-fast) var(--mail-ease-out);
+}
+
+.mail-row-actions {
+  transform: translateX(4px);
+  transition: opacity var(--mail-dur-fast) var(--mail-ease-out),
+              transform var(--mail-dur-base) var(--mail-ease-out);
+}
+
+.mail-row:hover .mail-row-actions,
+.mail-row:focus-within .mail-row-actions {
+  transform: translateX(0);
+}
+
+.mail-row-date {
+  transition: opacity var(--mail-dur-fast) var(--mail-ease-out);
+}
+
+/* Physical press feedback on action buttons. */
+.mail-pressable {
+  transition: background-color var(--mail-dur-fast) var(--mail-ease-out),
+              color var(--mail-dur-fast) var(--mail-ease-out),
+              transform var(--mail-dur-fast) var(--mail-ease-out);
+}
+
+.mail-pressable:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+/* Disclosure chevrons rotate instead of swapping glyphs. */
+.mail-disclosure {
+  transition: transform var(--mail-dur-base) var(--mail-ease-out);
+}
+
+.mail-list-pane,
+.mail-reader-pane {
+  scroll-behavior: smooth;
+}
+
+/* Dialogs, menus and tooltips render in portals outside `.mail-root` and carry `.mail-portal`. */
+@media (prefers-reduced-motion: reduce) {
+  .mail-root *,
+  .mail-root *::before,
+  .mail-root *::after,
+  .mail-portal,
+  .mail-portal *,
+  .mail-portal *::before,
+  .mail-portal *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Layout steps follow the mail pane's own width (`data-mail-width`, set by MailPane), because a
+   Ferryx pane can be much narrower than the window. Without it (tests, popouts) the window decides. */
+.mail-wide-only { display: block; }
+.mail-list-pane { display: flex; }
+.mail-list-pane--listing { flex: none; }
+.mail-reader-pane { display: flex; }
+.mail-navigation-trigger { display: none; }
+.mail-narrow-only { display: none; }
+[data-mail-width="narrow"] .mail-narrow-only { display: flex; }
+@media (max-width: 767px) {
+  .mail-root:not([data-mail-width]) .mail-narrow-only { display: flex; }
+}
+/* Inside the phone drawer the sidebar's collapse toggle has no job (the drawer closes itself) and
+   would sit on the backdrop past the drawer's edge. */
+.mail-navigation-drawer [data-sidebar-collapse] { display: none; }
+
+[data-mail-width="medium"] .mail-navigation { width: 56px !important; }
+[data-mail-width="medium"] .mail-list-pane { width: min(360px, 42%) !important; }
+/* Widths are fixed at this step, so the resize handles would report and change nothing visible. */
+[data-mail-width="medium"] .mail-resize-handle { display: none !important; }
+
+[data-mail-width="compact"] .mail-navigation-trigger,
+[data-mail-width="narrow"] .mail-navigation-trigger { display: flex; }
+[data-mail-width="compact"] .mail-navigation-drawer > div,
+[data-mail-width="narrow"] .mail-navigation-drawer > div { display: block; }
+[data-mail-width="compact"] .mail-wide-only,
+[data-mail-width="narrow"] .mail-wide-only { display: none !important; }
+[data-mail-width="compact"] .mail-list-pane { width: min(380px, 46%) !important; }
+
+[data-mail-width="narrow"] .mail-list-pane { width: 100% !important; }
+[data-mail-width="narrow"] .mail-list-pane--listing { flex: 1 1 0%; }
+[data-mail-width="narrow"] .mail-list-pane--reading,
+[data-mail-width="narrow"] .mail-reader-pane--idle { display: none; }
+
+.mail-root:not([data-mail-width]) .mail-wide-only { display: none; }
+@media (min-width: 768px) {
+  .mail-root:not([data-mail-width]) .mail-wide-only { display: block; }
+}
+@media (max-width: 1100px) {
+  .mail-root:not([data-mail-width]) .mail-navigation { width: 56px !important; }
+  .mail-root:not([data-mail-width]) .mail-list-pane { width: min(360px, 42vw) !important; }
+  .mail-root:not([data-mail-width]) .mail-resize-handle { display: none !important; }
+}
+@media (max-width: 850px) {
+  .mail-root:not([data-mail-width]) .mail-navigation-trigger { display: flex; }
+  .mail-root:not([data-mail-width]) .mail-navigation-drawer > div { display: block; }
+  .mail-root:not([data-mail-width]) .mail-wide-only { display: none !important; }
+  .mail-root:not([data-mail-width]) .mail-list-pane { width: min(380px, 46vw) !important; }
+}
+@media (max-width: 767px) {
+  .mail-root:not([data-mail-width]) .mail-list-pane { width: 100% !important; }
+  .mail-root:not([data-mail-width]) .mail-list-pane--listing { flex: 1 1 0%; }
+  .mail-root:not([data-mail-width]) .mail-list-pane--reading,
+  .mail-root:not([data-mail-width]) .mail-reader-pane--idle { display: none; }
+}
+
+
+/* Korean, Japanese and Chinese wrap between words, not inside them; a string too long for its line still breaks. */
+.mail-root,
+.mail-portal {
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+
+.mail-root,
+.mail-root * {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+
+.mail-root *,
+.mail-root *::before,
+.mail-root *::after {
+  border-color: rgb(var(--border-rgb) / var(--border-alpha, 1));
+}
+
+.mail-root :focus-visible,
+.mail-portal :focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.mail-root :focus:not(:focus-visible),
+.mail-portal :focus:not(:focus-visible) {
+  outline: none;
+}
+
+.mail-root .skip-to-content {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  z-index: 100;
+  padding: 0.5rem 1rem;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font-size: 0.875rem;
+  border-radius: 0 0 0.375rem 0;
+}
+
+.mail-root .skip-to-content:focus {
+  left: 0;
+}
+
+.mail-root *::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.mail-root *::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.mail-root *::-webkit-scrollbar-thumb {
+  background-color: var(--border);
+  border-radius: 3px;
+}
+
+.mail-root *::-webkit-scrollbar-thumb:hover {
+  background-color: var(--muted-foreground);
+}
+
+/* Keyframes */
+@keyframes mail-toast-in {
+  from { opacity: 0; transform: translateX(12px) translateY(6px) scale(0.98); }
+  to { opacity: 1; transform: translateX(0) translateY(0) scale(1); }
+}
+
+@keyframes mail-dialog-in {
+  from { opacity: 0; transform: scale(0.96) translateY(10px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+
+@keyframes mail-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes mail-fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+@keyframes mail-scale-in {
+  from { opacity: 0; transform: scale(0.95); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes mail-slide-in-right {
+  from { opacity: 0; transform: translateX(1rem); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes mail-slide-down {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes mail-progress {
+  0% { transform: translateX(-100%); }
+  50% { transform: translateX(200%); }
+  100% { transform: translateX(-100%); }
+}
+
+.mail-root .toast-enter { animation: mail-toast-in 160ms ease-out; }
+.mail-root .dialog-enter { animation: mail-dialog-in 160ms ease-out; }
+.mail-root .animate-fade-in { animation: mail-fade-in 200ms ease-out; }
+.mail-root .animate-scale-in { animation: mail-scale-in 200ms ease-out; }
+.mail-root .animate-slide-in-right { animation: mail-slide-in-right 200ms ease-out; }
+.mail-root .animate-slide-down { animation: mail-slide-down var(--mail-dur-base) var(--mail-ease-out); }
+
+/* ProseMirror (rich text editor) */
+.mail-root .ProseMirror {
+  outline: none;
+  min-height: 200px;
+}
+
+.mail-root .ProseMirror p { margin: 0.25em 0; }
+.mail-root .ProseMirror blockquote { border-left: 3px solid var(--border); padding-left: 1em; color: var(--muted-foreground); }
+.mail-root .ProseMirror ul, .ProseMirror ol { padding-left: 1.5em; }
+.mail-root .ProseMirror a { color: var(--primary); text-decoration: underline; }
+/* Node selections (e.g. a node-selected quote header) must be visible. */
+.mail-root .ProseMirror .ProseMirror-selectednode { outline: 2px solid var(--primary); }
+
+/* Desktop-native: disable text selection on UI chrome, opt-in on content */
+.mail-root {
+  user-select: none;
+  -webkit-user-select: none;
+  font-size: var(--maho-base-font-size, 14px);
+}
+
+/* Context menu */
+.mail-root .context-menu-item,
+.mail-portal .context-menu-item {
+  display: block;
+  width: 100%;
+  min-height: 2rem;
+  border-radius: 0.375rem;
+  padding: 0.375rem 0.75rem;
+  text-align: left;
+  font-size: 0.8125rem;
+  color: var(--foreground);
+  transition: background-color 0.1s, color 0.1s;
+}
+
+.mail-root .context-menu-item:hover,
+.mail-root .context-menu-item:focus-visible,
+.mail-portal .context-menu-item:hover,
+.mail-portal .context-menu-item:focus-visible {
+  background-color: var(--surface-hover);
+  color: var(--foreground);
+}
+
+/* A touch screen's menu rows and single-line form fields are 44px targets; other controls size
+   themselves with `pointer-coarse:`. Checkboxes keep their glyph and are tapped through their label. */
+@media (pointer: coarse) {
+  .mail-root .context-menu-item,
+  .mail-portal .context-menu-item { min-height: 2.75rem; }
+  .mail-resize-handle { width: 1.5rem; margin-inline: -0.75rem; }
+  .mail-root input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="range"]):not([type="color"]):not([type="file"]),
+  .mail-portal input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="range"]):not([type="color"]):not([type="file"]),
+  .mail-root select,
+  .mail-portal select {
+    min-height: 2.75rem;
+  }
+}

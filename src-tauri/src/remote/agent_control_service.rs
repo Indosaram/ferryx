@@ -36,15 +36,57 @@ pub(crate) fn note_raw_write(bus: &events::AgentEventBus, session_id: &str) {
 }
 
 /// Mark `session_id`'s current attention episode read in this daemon's read store and publish
-/// the flip. Returns `false` only for a paired host's pane, whose owner daemon tracks its own
-/// read state and receives the acknowledgement over the machine channel. SSH panes are observed
-/// by this daemon's own `agent_events` bus, so acknowledging them here keeps `read` in sync.
+/// the flip. SSH panes are observed by this daemon's own `agent_events` bus, so acknowledging
+/// them here keeps `read` in sync. Paired panes also retain a safe local watermark when their
+/// owner cannot accept episode-bound acknowledgments.
 pub(crate) fn acknowledge_read(state: &RemoteGatewayState, session_id: &str) -> bool {
-    if crate::terminal::paired_runtime::Runtime::owns(session_id) {
-        return false;
-    }
-    state.agent_events.acknowledge(session_id);
+    acknowledge_read_episode(state, session_id, None)
+}
+
+pub(crate) fn acknowledge_read_episode(state: &RemoteGatewayState, session_id: &str, expected_episode: Option<&str>) -> bool {
+    state.agent_events.acknowledge_episode(session_id, expected_episode);
     true
+}
+
+/// Episode-bound acknowledgments never fall back to the unguarded terminal-control wire.
+pub(crate) async fn acknowledge_outcome_episode(
+    state: &RemoteGatewayState,
+    session_id: &str,
+    expected_episode: Option<&str>,
+) -> Result<(), crate::remote::backend::OutcomeAckError> {
+    use crate::remote::backend::OutcomeAckError;
+    acknowledge_read_episode(state, session_id, expected_episode);
+    if let Some(episode) = expected_episode {
+        if crate::terminal::paired_runtime::Runtime::owns(session_id) {
+            if let (Some(hosts), Some(descriptor)) = (
+                state.paired_hosts(), state.terminal_service.paired().descriptor(session_id),
+            ) {
+                let operation = AgentControlOp::Acknowledge {
+                    session_id: descriptor.target.session_id,
+                    expected_episode: Some(episode.to_owned()),
+                };
+                // MachineClient checks the episode capability before POST. An old or unavailable
+                // owner keeps its own unread episode; only this daemon's watermark is recorded.
+                match tokio::time::timeout(std::time::Duration::from_secs(2),
+                    forward_once(&hosts, &descriptor.host_id, operation, None)).await {
+                    Ok(Ok(_)) => {},
+                    Ok(Err(error)) => tracing::debug!(code = %error.code, "paired episode ack not forwarded"),
+                    Err(_) => tracing::debug!("paired episode ack timed out"),
+                }
+            }
+            return Ok(());
+        }
+        if state.agent_events.episode_id(session_id).as_deref() != Some(episode) {
+            return Ok(());
+        }
+        // The unguarded SSH mirror wire must not erase a newer remote outcome.
+        // Its read watermark is authoritative on this observing daemon.
+        return Ok(());
+    }
+    match state.session_backend.acknowledge_agent_outcome(session_id).await {
+        Err(OutcomeAckError::NoMirror) => Ok(()),
+        result => result,
+    }
 }
 
 /// How long an SSH provider-reported `working` state may remain completely silent (no state
@@ -212,7 +254,7 @@ async fn observe_entry(
     let detection = screen.as_ref().and_then(|snapshot| {
         let input = crate::agent_detect::ScreenInput {
             rows: snapshot.text.lines().map(str::to_string).collect(),
-            title: String::new(),
+            title: snapshot.title.clone(),
         };
         crate::agent_detect::default_engine().detect(&input, None)
     });
@@ -300,12 +342,32 @@ async fn observe_entry(
         (Some(path), true) => WORKTREE_BRANCHES.branch(path, worktree_branch).await,
         _ => None,
     };
+    let failed = state.machine_services.as_ref().is_some_and(|services| services.sessions.agent_control_failed(session_id));
+    let completed_at_ms = state.agent_events.completed_at_ms(session_id)
+        .or_else(|| failed.then_some(state_since).flatten());
+    // Only the observer renews leases after verifying activity. A passive read must retain
+    // the stored deadline, even after it expired, rather than manufacture fresh liveness.
+    let lease_expires_at_ms = match status.state {
+        AgentControlState::Working | AgentControlState::Blocked => state.agent_events.verified_lease(session_id),
+        _ => None,
+    };
+    let outcome = match provider_outcome {
+        _ if failed => Some("error"),
+        Some(crate::daemon::protocol::AgentOutcome::Error) => Some("error"),
+        Some(crate::daemon::protocol::AgentOutcome::Done) => Some("done"),
+        _ => None,
+    };
     let mut entry = serde_json::json!({
         "sessionId": session_id,
         "running": details.running,
         "cols": details.cols,
         "rows": details.rows,
         "workspaceId": details.workspace_id,
+        "episodeId": state.agent_events.episode_id(session_id),
+        "completedAtMs": completed_at_ms,
+        "lastSeenAtMs": state.agent_events.last_seen_at_ms(session_id),
+        "leaseExpiresAtMs": lease_expires_at_ms,
+        "outcome": outcome,
         "cwd": details.worktree_path.map(|path| path.to_string_lossy().into_owned()),
         "agent": agent,
         "tier": status.tier,
@@ -329,7 +391,6 @@ async fn observe_entry(
     entry["parent"] = serde_json::json!(lineage.as_ref().map(|lineage| lineage.parent.clone()));
     entry["depth"] = serde_json::json!(lineage.as_ref().map_or(0, |lineage| lineage.depth));
     entry["ownership"] = serde_json::json!(if lineage.is_some() { "delegated" } else { "owner" });
-    let failed = state.machine_services.as_ref().is_some_and(|services| services.sessions.agent_control_failed(session_id));
     if failed {
         entry["health"] = serde_json::json!({ "type": "failed", "reason": "the agent exited in the middle of a turn" });
     }
@@ -340,13 +401,14 @@ async fn observe_entry(
         .agent_events
         .latest(session_id)
         .is_some_and(|seen| seen.state_source == AgentStateSource::Provider);
+    let completion_reported = state.agent_events.completion(session_id).is_some();
     let has_agent_signal = agent.is_some()
         || provider_outcome.is_some()
+        || completion_reported
         || provider_reported
         || status.state != AgentControlState::Unknown
         || status.source != AgentStateSource::None;
-    let completed = has_agent_signal
-        && (state.agent_events.completion(session_id).is_some() || provider_outcome.is_some());
+    let completed = has_agent_signal && (completion_reported || provider_outcome.is_some());
     if with_last_line {
         // A remote or non-native session has no transcript line; the screen's last line stands
         // in for it, but only in a pane an agent runs in.
@@ -1040,25 +1102,13 @@ async fn dispatch_with_runtime(
             state.agent_events.replay_in_instance(after, instance.as_deref()),
             state.agent_events.instance(),
         )),
-        AgentControlOp::Acknowledge { session_id } => {
+        AgentControlOp::Acknowledge { session_id, expected_episode } => {
             live(state, &session_id).await?;
             if crate::terminal::paired_runtime::Runtime::owns(&session_id) {
-                // A paired pane: its owner keeps the read state and marks it on this ack.
-                state.session_backend.acknowledge_agent_outcome(&session_id).await.map_err(|error| {
-                    let code = match error {
-                        crate::remote::backend::OutcomeAckError::UnknownSession => ScopeErrorCode::NotFound,
-                        crate::remote::backend::OutcomeAckError::Uncertain(_) => ScopeErrorCode::OperationOutcomeUnknown,
-                        _ => ScopeErrorCode::Unsupported,
-                    };
-                    reference_chat_scope(code, error.to_string())
-                })?;
-                return Ok(serde_json::json!({ "session": { "sessionId": session_id, "read": true } }));
-            }
-            if !acknowledge_read(state, &session_id) {
-                return Err(reference_chat_scope(
-                    ScopeErrorCode::Unsupported,
-                    "an SSH or remote-helper pane keeps no read state; it stays unread until its next episode",
-                ));
+                acknowledge_outcome_episode(state, &session_id, expected_episode.as_deref()).await
+                    .map_err(|error| reference_chat_scope(ScopeErrorCode::Unsupported, error.to_string()))?;
+            } else {
+                acknowledge_read_episode(state, &session_id, expected_episode.as_deref());
             }
             Ok(serde_json::json!({
                 "session": { "sessionId": session_id, "read": state.agent_events.read_state(&session_id) }
@@ -2602,16 +2652,30 @@ pub(crate) async fn http_events(
     )
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AckRequestBody {
+    #[serde(default)]
+    expected_episode: Option<String>,
+}
+
 pub(crate) async fn http_ack(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
+    body: axum::body::Bytes,
 ) -> Response {
     let device = match http_device(&state, &headers, true) {
         Ok(device) => device,
         Err(response) => return response,
     };
-    control_finish(handle_as(&state, AgentControlOp::Acknowledge { session_id }, &device.id, None).await)
+    let expected_episode = if body.is_empty() { None } else {
+        match serde_json::from_slice::<AckRequestBody>(&body) {
+            Ok(body) => body.expected_episode,
+            Err(error) => return (axum::http::StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+        }
+    };
+    control_finish(handle_as(&state, AgentControlOp::Acknowledge { session_id, expected_episode }, &device.id, None).await)
 }
 
 pub(crate) async fn http_wait(
@@ -3344,6 +3408,12 @@ mod tests {
             attention: None,
             reason: None,
             branch: None,
+            episode_id: None,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
+            outcome: None,
+            workspace_id: None,
         }
     }
 
@@ -3576,7 +3646,125 @@ mod tests {
             kind: None,
             screen_revision: None,
             workspace_id: None,
+            outcome: None,
+            lease_expires_at_ms: None,
+            interrupted: false,
         }
+    }
+
+    #[tokio::test]
+    async fn a_plain_shell_has_no_return_or_lease_metadata() {
+        let id = "fleet-plain-shell";
+        let (_backend, state) = pane(id, "$ ");
+        let observed = observe(&state, id).await.unwrap();
+        assert_eq!(observed.entry["attention"]["group"], "seen");
+        for key in ["episodeId", "completedAtMs", "lastSeenAtMs", "leaseExpiresAtMs", "outcome"] {
+            assert_eq!(observed.entry.get(key), Some(&serde_json::Value::Null), "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn passive_reads_preserve_the_verified_lease_even_after_expiry() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let id = "fleet-verified-lease";
+        let (_backend, mut state) = pane(id, "$ ");
+        let now = Arc::new(AtomicI64::new(observed_at_ms()));
+        let clock = Arc::clone(&now);
+        Arc::get_mut(&mut state).unwrap().agent_events = Arc::new(events::AgentEventBus::with_clock(
+            16, Box::new(move || clock.load(Ordering::SeqCst)),
+        ));
+        let revision = observe(&state, id).await.unwrap().entry["screenRevision"].as_str().unwrap().to_string();
+        let expires = now.load(Ordering::SeqCst) + 5_000;
+        state.agent_events.publish(events::ObservationDraft {
+            screen_revision: Some(revision),
+            lease_expires_at_ms: Some(expires),
+            ..reading(id, AgentControlState::Working, AgentStateSource::Provider)
+        });
+        state.agent_events.set_verified_lease(id, Some(expires));
+        let before = observe(&state, id).await.unwrap();
+        assert_eq!(before.entry["state"], "working");
+        assert_eq!(before.entry["leaseExpiresAtMs"], expires);
+        now.store(expires + 1, Ordering::SeqCst);
+        let after = observe(&state, id).await.unwrap();
+        assert_eq!(after.entry["leaseExpiresAtMs"], expires);
+        assert_eq!(state.agent_events.verified_lease(id), Some(expires));
+        let fleet = ferryx_hub::fleet::merge_sessions(
+            &std::collections::HashMap::new(),
+            &[ferryx_hub::fleet::InventoryEntry {
+                host_id: "h".into(), sessions: vec![after.entry], error: None, stale: false,
+            }],
+            1,
+        );
+        assert_eq!(fleet[0].lease_expires_at_ms, Some(expires));
+        state.agent_events.set_verified_lease(id, None);
+        assert!(observe(&state, id).await.unwrap().entry["leaseExpiresAtMs"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_mid_turn_failure_has_an_error_outcome_and_return_timestamp() {
+        let id = "fleet-mid-turn-failure";
+        let (root, _backend, state) = durable_prompt_pane(id, "$ ").await;
+        let revision = observe(&state, id).await.unwrap().entry["screenRevision"].as_str().unwrap().to_string();
+        let seen = state.agent_events.publish(events::ObservationDraft {
+            screen_revision: Some(revision),
+            ..reading(id, AgentControlState::Idle, AgentStateSource::Provider)
+        });
+        state.machine_services.as_ref().unwrap().sessions.agent_state_hub().publish_canonical(
+            crate::daemon::agent_state::AgentState {
+                session_id: id.into(), state: "idle".into(), agent: Some("omo".into()),
+                provider_session: None, detail: None,
+                origin: crate::daemon::protocol::AgentStateOrigin::ProcessReleased,
+                outcome: Some(crate::daemon::protocol::AgentOutcome::Error), kind: None,
+            },
+        );
+        assert!(state.machine_services.as_ref().unwrap().sessions.agent_control_failed(id));
+        assert_eq!(state.agent_events.completed_at_ms(id), None, "exercise the failure fallback");
+        let observed = observe(&state, id).await.unwrap();
+        assert_eq!(observed.entry["outcome"], "error");
+        assert!(seen.state_since_ms.is_some());
+        assert_eq!(observed.entry["completedAtMs"], serde_json::json!(seen.state_since_ms));
+        assert_eq!(observed.entry["attention"]["group"], "needsYou");
+        let fleet = ferryx_hub::fleet::merge_sessions(
+            &std::collections::HashMap::new(),
+            &[ferryx_hub::fleet::InventoryEntry {
+                host_id: "h".into(), sessions: vec![observed.entry], error: None, stale: false,
+            }],
+            1,
+        );
+        assert_eq!(fleet[0].outcome.as_deref(), Some("error"));
+        assert_eq!(fleet[0].completed_at_ms, seen.state_since_ms);
+        crate::ipc::run_blocking(move || { drop(root); Ok(()) }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_blocked_turn_completes_with_episode_and_return_metadata() {
+        let id = "fleet-blocked-return";
+        let (_backend, state) = pane(id, "$ ");
+        for status in [AgentControlState::Working, AgentControlState::Blocked, AgentControlState::Idle] {
+            state.agent_events.publish(reading(id, status, AgentStateSource::Provider));
+        }
+        let observed = observe(&state, id).await.unwrap();
+        let completed = state.agent_events.completed_at_ms(id).expect("the turn completed");
+        let episode = state.agent_events.episode_id(id).expect("a completion episode");
+        assert_eq!(observed.entry["completedAtMs"], completed);
+        assert_eq!(observed.entry["episodeId"], episode);
+        assert_eq!(observed.entry["attention"]["group"], "unread");
+        assert!(observed.entry["leaseExpiresAtMs"].is_null());
+        state.agent_events.acknowledge(id);
+        let acknowledged = observe(&state, id).await.unwrap();
+        assert_eq!(acknowledged.entry["lastSeenAtMs"], serde_json::json!(state.agent_events.last_seen_at_ms(id)));
+        assert!(acknowledged.entry["lastSeenAtMs"].is_i64());
+        let fleet = ferryx_hub::fleet::merge_sessions(
+            &std::collections::HashMap::new(),
+            &[ferryx_hub::fleet::InventoryEntry {
+                host_id: "h".into(), sessions: vec![acknowledged.entry.clone()], error: None, stale: false,
+            }],
+            1,
+        );
+        assert_eq!(fleet[0].episode_id.as_deref(), Some(episode.as_str()));
+        assert_eq!(fleet[0].completed_at_ms, Some(completed));
+        assert_eq!(fleet[0].last_seen_at_ms, state.agent_events.last_seen_at_ms(id));
+        assert_eq!(fleet[0].workspace_id, None);
     }
 
     #[tokio::test]
@@ -3603,6 +3791,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delayed_episode_ack_keeps_the_new_completion_unread() {
+        let id = "episode-ack-race";
+        let (_backend, state) = pane(id, "$ ");
+        state.agent_events.publish(events::ObservationDraft {
+            prompt_id: Some("a".into()),
+            ..reading(id, AgentControlState::Blocked, AgentStateSource::Provider)
+        });
+        let episode_a = state.agent_events.episode_id(id).unwrap();
+        state.agent_events.publish(reading(id, AgentControlState::Working, AgentStateSource::Provider));
+        state.agent_events.publish(reading(id, AgentControlState::Idle, AgentStateSource::Provider));
+        let episode_b = state.agent_events.episode_id(id).unwrap();
+        assert_ne!(episode_a, episode_b);
+        let body: AckRequestBody = serde_json::from_value(serde_json::json!({ "expectedEpisode": episode_a })).unwrap();
+        acknowledge_outcome_episode(&state, id, body.expected_episode.as_deref()).await.unwrap();
+        assert!(!state.agent_events.read_state(id), "B was never seen by the caller");
+        acknowledge_outcome_episode(&state, id, Some(&episode_b)).await.unwrap();
+        assert!(state.agent_events.read_state(id));
+    }
+
+    #[tokio::test]
+    async fn no_mirror_ack_still_marks_the_observing_daemon_read() {
+        let id = "episode-ack-no-mirror";
+        let (_backend, state) = pane(id, "$ ");
+        state.agent_events.publish(reading(id, AgentControlState::Working, AgentStateSource::Provider));
+        state.agent_events.publish(reading(id, AgentControlState::Idle, AgentStateSource::Provider));
+        assert!(acknowledge_read_episode(&state, id, None));
+        assert!(state.agent_events.read_state(id));
+    }
+
+    #[tokio::test]
     async fn an_acknowledged_completion_is_seen_until_the_next_one() {
         let session_id = "agent-control-attention-acked-completion";
         let (_backend, state) = pane(session_id, "$ ");
@@ -3614,7 +3832,7 @@ mod tests {
         state.agent_events.publish(reading(session_id, AgentControlState::Idle, AgentStateSource::Provider));
         assert_eq!(read(Arc::clone(&state)).await["group"], "unread");
 
-        let acked = handle(&state, AgentControlOp::Acknowledge { session_id: session_id.to_string() }).await.expect("ack");
+        let acked = handle(&state, AgentControlOp::Acknowledge { session_id: session_id.to_string(), expected_episode: None }).await.expect("ack");
         assert_eq!(acked["session"]["read"], true, "{acked}");
         let seen = read(Arc::clone(&state)).await;
         assert_eq!(seen["axes"]["completion"], "reported", "{seen}");
@@ -3645,7 +3863,7 @@ mod tests {
         state.agent_events.publish(prompt("p1"));
         assert_eq!(read(Arc::clone(&state)).await["attention"]["group"], "needsYou");
 
-        handle(&state, AgentControlOp::Acknowledge { session_id: session_id.to_string() }).await.expect("ack");
+        handle(&state, AgentControlOp::Acknowledge { session_id: session_id.to_string(), expected_episode: None }).await.expect("ack");
         let seen = read(Arc::clone(&state)).await;
         assert_eq!(seen["attention"]["axes"]["demand"], "approval", "the prompt stays open: {seen}");
         assert!(seen["pending"].is_object(), "an ack never answers the prompt: {seen}");
@@ -3719,16 +3937,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_shell_without_agent_signal_is_not_stuck_unread_from_old_completion() {
+    async fn an_explicit_completion_survives_the_provider_signal_clearing() {
         let session_id = "agent-control-empty-shell-no-unread";
         let (_backend, state) = pane(session_id, "$ ");
         state.agent_events.publish(reading(session_id, AgentControlState::Working, AgentStateSource::Provider));
         state.agent_events.publish(reading(session_id, AgentControlState::Idle, AgentStateSource::Provider));
-        // Now the screen/status settles back to an unknown shell with no agent signal.
+        // The provider signal clears, but the explicit completion is still a genuine signal.
         state.agent_events.publish(reading(session_id, AgentControlState::Unknown, AgentStateSource::None));
         let after = handle(&state, AgentControlOp::Read { session_id: session_id.to_string() }).await.expect("read");
-        assert_eq!(after["session"]["attention"]["axes"]["completion"], "none", "{after}");
-        assert_eq!(after["session"]["attention"]["group"], "seen", "{after}");
+        assert_eq!(after["session"]["attention"]["axes"]["completion"], "reported", "{after}");
+        assert_eq!(after["session"]["attention"]["group"], "unread", "{after}");
     }
 
     struct InertControl;
@@ -4723,6 +4941,9 @@ mod tests {
                 kind: None,
                 screen_revision: Some(format!("rev-{index}")),
                 workspace_id: None,
+                outcome: None,
+                lease_expires_at_ms: None,
+                interrupted: false,
             });
         }
 

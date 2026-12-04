@@ -942,6 +942,10 @@ impl RemoteGatewayState {
         self.session_backend = sessions.clone();
         *self.agent_stamp_writer.lock() =
             install_agent_stamp_persistence(&self.agent_events, &workspaces);
+        let bus = Arc::clone(&self.agent_events);
+        sessions.set_session_removed_sink(Arc::new(move |id| {
+            bus.remove_session(id);
+        }));
         self.machine_services = Some(Arc::new(crate::daemon::MachineServices {
             sessions,
             workspaces,
@@ -2072,6 +2076,14 @@ fn install_agent_stamp_persistence(
                     instance.to_string(),
                     observation.clone(),
                 ));
+            }
+        }));
+    }
+    {
+        let removal_queue = Arc::clone(&sink_queue);
+        bus.set_removal_sink(Arc::new(move |session_id| {
+            if let Ok(queue) = removal_queue.lock() {
+                let _ = queue.send(JournalUpdate::Removed(session_id.to_string()));
             }
         }));
     }

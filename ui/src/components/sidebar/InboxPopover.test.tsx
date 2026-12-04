@@ -1,13 +1,15 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import type { PanelEvent, PanelSnapshot } from "../../lib/supervisorPanel/contract";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { emptyPanelSnapshot } from "../../lib/supervisorPanel/emptySnapshot";
+import { selectUnifiedInboxItems } from "../../lib/attentionProjection";
+import { isEpisodeOptimisticallyAcked, resetSessionStatusStoreForTests } from "../../lib/sessionStatusStore";
 import { InboxPopover } from "./InboxPopover";
 
-afterEach(cleanup);
+afterEach(() => { cleanup(); resetSessionStatusStoreForTests(); });
 
 function actions(overrides: Partial<PanelActions> = {}): PanelActions {
   return {
@@ -72,7 +74,7 @@ describe("InboxPopover", () => {
       expect(within(popup).getAllByTestId("decision-card")).toHaveLength(panelSnapshotFixture.decisions.length),
     );
     expect(within(popup).getByText("Run the relay database migration?")).toBeInTheDocument();
-    expect(within(popup).getByText("2 waiting")).toBeInTheDocument();
+    expect(within(popup).getAllByRole("region", { name: /^Inbox item for/ })).toHaveLength(2);
   });
 
   it("answers through the panel's guarded route with the option index the owner clicked", async () => {
@@ -106,28 +108,25 @@ describe("InboxPopover", () => {
   });
 
   it("says the inbox is clear when the panel holds no decision", async () => {
-    renderInbox({ snapshot: { ...panelSnapshotFixture, decisions: [] } });
+    renderInbox({ snapshot: { ...panelSnapshotFixture, decisions: [], sessions: [] } });
 
     const popup = await screen.findByTestId("inbox-popover");
     await waitFor(() => expect(within(popup).getByTestId("inbox-empty")).toBeInTheDocument());
     expect(within(popup).getByTestId("inbox-empty")).toHaveTextContent("Nothing is waiting on you.");
     expect(within(popup).queryAllByTestId("decision-card")).toHaveLength(0);
-    expect(within(popup).getByText("Nothing waiting")).toBeInTheDocument();
+
   });
 
-  it("asks for the supervisor instead of claiming an empty inbox while setup is required", async () => {
+  it("shows an empty inbox with supervisor off when there is no actionable attention", async () => {
     renderInbox({ load: async () => emptyPanelSnapshot() });
 
     const popup = await screen.findByTestId("inbox-popover");
-    await waitFor(() =>
-      expect(within(popup).getByText("Turn the supervisor on to collect decisions here.")).toBeInTheDocument(),
-    );
-    expect(within(popup).queryByTestId("inbox-empty")).toBeNull();
+    expect(within(popup).getByTestId("inbox-empty")).toBeInTheDocument();
   });
 
   it("follows a panel decision frame without reading the hub again", async () => {
     const channel = feed();
-    const load = vi.fn(async () => ({ ...panelSnapshotFixture, decisions: [] }));
+    const load = vi.fn(async () => ({ ...panelSnapshotFixture, decisions: [], sessions: [] }));
     render(
       <InboxPopover
         onClose={vi.fn()}
@@ -143,7 +142,7 @@ describe("InboxPopover", () => {
     await waitFor(() => expect(within(popup).getByTestId("inbox-empty")).toBeInTheDocument());
 
     const decision = panelSnapshotFixture.decisions[0]!;
-    channel.handlers.forEach((handler) => handler({ type: "panel.decision", sessionRef: decision.sessionRef, decision }));
+    act(() => channel.handlers.forEach((handler) => handler({ type: "panel.decision", sessionRef: decision.sessionRef, decision })));
 
     await waitFor(() => expect(within(popup).getAllByTestId("decision-card")).toHaveLength(1));
     expect(within(popup).getByText("Run the relay database migration?")).toBeInTheDocument();
@@ -182,5 +181,47 @@ describe("InboxPopover", () => {
     const popup = await screen.findByTestId("inbox-popover");
     expect(popup).toHaveAttribute("aria-modal", "true");
     expect(popup.parentElement?.parentElement).toBe(document.body);
+  });
+
+  it("renders waiting, failed, completed and bell items with supervisor off and clears all immediately", async () => {
+    const snapshot = emptyPanelSnapshot();
+    const items = selectUnifiedInboxItems({ snapshot, workspaces: [{
+      workspaceId: "project", locationLabel: "Project / branch",
+      sessions: [{ sessionId: "wait" }, { sessionId: "fail" }, { sessionId: "done" }],
+      activityBySessionId: {
+        wait: { state: "waiting", title: "Waiting", isAgent: true },
+        fail: { state: "done", title: "Failed", failed: true, isAgent: true },
+        done: { state: "done", title: "Completed", isAgent: true },
+      },
+      tabs: [{ id: "bell", title: "Bell", unread: true, bellEpisodeId: "ring" }],
+    }] });
+    const acknowledgeAll = vi.fn();
+    const focus = vi.fn();
+    render(<InboxPopover onClose={vi.fn()} onFocusSession={vi.fn()} items={items}
+      onFocusItem={focus} onAcknowledgeAll={acknowledgeAll}
+      load={async () => snapshot} subscribe={async () => () => undefined} actionsFor={() => actions()} />);
+    const popup = await screen.findByTestId("inbox-popover");
+    expect(within(popup).getAllByRole("region", { name: /^Inbox item for/ })).toHaveLength(4);
+    fireEvent.click(within(popup).getByRole("button", { name: /^Waiting/ }));
+    expect(focus).toHaveBeenCalledWith(items.find((item) => item.title === "Waiting"));
+    fireEvent.click(within(popup).getByRole("button", { name: "Mark all read" }));
+    expect(within(popup).getByTestId("inbox-empty")).toBeInTheDocument();
+    expect(acknowledgeAll).toHaveBeenCalledOnce();
+  });
+
+  it("dismisses an escalated occurrence immediately and only a new prompt can re-enter", async () => {
+    const snapshot = { ...panelSnapshotFixture, decisions: [panelSnapshotFixture.decisions[0]!], sessions: [panelSnapshotFixture.sessions[0]!] };
+    const { channel } = renderInbox({ snapshot });
+    await screen.findByRole("button", { name: "Allow" });
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss Fix relay reconnect" }));
+    expect(screen.getByTestId("inbox-empty")).toBeInTheDocument();
+    expect(isEpisodeOptimisticallyAcked("mac:relay", null, "prompt-relay-1")).toBe(true);
+    const decision = snapshot.decisions[0]!;
+    act(() => channel.handlers.forEach((handler) => handler({ type: "panel.decision", sessionRef: decision.sessionRef, decision })));
+    expect(screen.getByTestId("inbox-empty")).toBeInTheDocument();
+    act(() => channel.handlers.forEach((handler) => handler({ type: "panel.decision", sessionRef: decision.sessionRef,
+      decision: { ...decision, prompt: { ...decision.prompt, promptId: "new-prompt" } } })));
+    expect(await screen.findByRole("button", { name: "Allow" })).toBeInTheDocument();
+    expect(screen.getAllByRole("region", { name: /^Inbox item for/ })).toHaveLength(1);
   });
 });

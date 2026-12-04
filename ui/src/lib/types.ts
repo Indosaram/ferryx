@@ -479,10 +479,26 @@ export type RemoteDesktopTab = {
   pinned?: boolean;
 };
 
-export type WorkspaceTab = TerminalTab | BrowserTab | FileTab | ChangesTab | RemoteDesktopTab;
+/** The mail client (one per window: every account, one daemon-owned store). Holds no PTY session. */
+export type MailTab = {
+  kind: "mail";
+  id: string;
+  label: string;
+  /** Always "", like `RemoteDesktopTab.sessionId`. */
+  sessionId: "";
+  pinned?: boolean;
+};
+
+export type WorkspaceTab = TerminalTab | BrowserTab | FileTab | ChangesTab | RemoteDesktopTab | MailTab;
 
 export function isTerminalTab(tab: WorkspaceTab): tab is TerminalTab {
-  return tab.kind !== "browser" && tab.kind !== "file" && tab.kind !== "changes" && tab.kind !== "remoteDesktop";
+  return (
+    tab.kind !== "browser" &&
+    tab.kind !== "file" &&
+    tab.kind !== "changes" &&
+    tab.kind !== "remoteDesktop" &&
+    tab.kind !== "mail"
+  );
 }
 
 export type CreateBrowserRequest = {
@@ -647,13 +663,22 @@ export type RemoteDesktopPaneContent = {
   readonly hostId: string;
 };
 
+export type MailPaneContent = {
+  readonly kind: "mail";
+};
+
 export type PaneContent =
   | TerminalPaneContent
   | BrowserPaneContent
   | DagPaneContent
   | FilePaneContent
   | ChangesPaneContent
-  | RemoteDesktopPaneContent;
+  | RemoteDesktopPaneContent
+  | MailPaneContent;
+
+export function createMailPaneContent(): MailPaneContent {
+  return { kind: "mail" };
+}
 
 export function createRemoteDesktopPaneContent(hostId: string): RemoteDesktopPaneContent {
   return { kind: "remoteDesktop", hostId };
@@ -1009,7 +1034,7 @@ export interface PersistedBrowserTabState {
 export interface PersistedTab {
   id: string;
   label: string;
-  kind?: "terminal" | "browser" | "file" | "changes" | "remoteDesktop";
+  kind?: "terminal" | "browser" | "file" | "changes" | "remoteDesktop" | "mail";
   remoteDesktop?: {
     hostId: string;
   };

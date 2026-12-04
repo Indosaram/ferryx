@@ -4,14 +4,15 @@ import { initialGridFields, measureInitialGeometry, type InitialGeometryTarget, 
 
 import {
   activityStateToAgentState,
+  combineActivitySummaries,
   summarizeActivities,
   type ActivitySummary,
   type TerminalActivity,
   type TerminalActivityState,
 } from "../lib/activity";
 import { resolveAgentLogo } from "../lib/agentIcon";
-import { withAttention, type AttentionBySessionId } from "../lib/attentionGroup";
-import { usePanelAttention } from "../lib/supervisorPanel/usePanelAttention";
+import { attentionBySessionIdOf, backendSessionIdOf, withAttention, type AttentionBySessionId } from "../lib/attentionGroup";
+import { effectiveSessionAttentionGroup, useSessionStatusSnapshot } from "../lib/sessionStatusStore";
 import { agentDisplayNameForType, classifyTerminalTitleActivity, formatTabLabelFromTitle, isBareAgentTitle, normalizeTerminalTitle, parseAgentTitle } from "../lib/agentTitle";
 import { workspaceName } from "../lib/branchFilter";
 import { browserTabIdForBrowserId, closeBrowser, createBrowser, createPopupBrowser, navigateBrowser, onBrowserStateChanged, reloadBrowser, type BrowserReloadOptions, type BrowserSessionCreatedPayload } from "../lib/browserTauri";
@@ -38,7 +39,7 @@ import { isWindowForegroundFocused } from "../lib/notificationCoordinator";
 import { getDaemonAttention, listDaemonAttentions, subscribeDaemonAttention } from "../lib/attentionFeed";
 import { groupOf } from "../lib/attentionGroup";
 import { worktreeActivityKey } from "../components/sidebar/sidebarModel";
-import type { AttentionGroup } from "../lib/supervisorPanel/contract";
+import type { AttentionGroup, FleetSession } from "../lib/supervisorPanel/contract";
 import { listFilePreviewIds, releaseFilePreview, retainFilePreview } from "../lib/filePreviewTabRegistry";
 import type { FilePreviewOpenRequest, FilePreviewSource } from "../lib/filePreviewTypes";
 import {
@@ -77,6 +78,7 @@ import type {
   ChangesTab,
   FileTab,
   RemoteDesktopTab,
+  MailTab,
   SessionRecoveryState,
   TerminalSession,
   TerminalSessionSummary,
@@ -991,7 +993,7 @@ export type WorkspaceAction =
       observed?: boolean;
     }
   | { type: "RESET_AGENT_STATE"; sessionId: string }
-  | { type: "MARK_TAB_UNREAD"; tabId: string; observed?: boolean }
+  | { type: "MARK_TAB_UNREAD"; tabId: string; observed?: boolean; bell?: boolean }
   | { type: "CLEAR_TAB_UNREAD"; tabId: string }
   | { type: "MARK_WORKTREE_UNREAD"; worktreePath: string }
   | { type: "CLEAR_WORKTREE_UNREAD"; worktreePath: string }
@@ -1003,7 +1005,12 @@ type UseWorkspaceStoreOptions = {
   workspaceId?: string;
   initialWorktrees?: Worktree[];
   services?: WorkspaceServices;
+  registeredProjects?: readonly RegisteredProject[];
+  inactiveProjectWorktrees?: Readonly<Record<string, readonly Worktree[]>>;
 };
+
+const EMPTY_REGISTERED_PROJECTS: readonly RegisteredProject[] = [];
+const EMPTY_INACTIVE_WORKTREES: Readonly<Record<string, readonly Worktree[]>> = {};
 
 // Optional tauri IPC additions (M8/M9) resolved lazily so test doubles that mock
 // "../lib/tauri" without them keep working; production always has both.
@@ -1046,6 +1053,8 @@ export function useWorkspaceStore({
   workspaceId = DEFAULT_WORKSPACE_ID,
   initialWorktrees = [],
   services = defaultServices,
+  registeredProjects = EMPTY_REGISTERED_PROJECTS,
+  inactiveProjectWorktrees = EMPTY_INACTIVE_WORKTREES,
 }: UseWorkspaceStoreOptions = {}) {
   const initialRef = useRef<{ state: WorkspaceState; recoveredFromHmr: boolean } | null>(null);
   if (!initialRef.current) {
@@ -1079,7 +1088,29 @@ export function useWorkspaceStore({
   // The daemon's attention group per backend session (supervisor panel snapshot + panel.session
   // frames). Tabs and sidebar rows draw it through groupOf; a pane it has no entry for keeps the
   // old-peer mapping of its local activity.
-  const attentionBySessionId = usePanelAttention();
+  const sessionStatus = useSessionStatusSnapshot();
+  const attentionBySessionId = useMemo(() => {
+    const entries = { ...attentionBySessionIdOf(sessionStatus.sessions) };
+    // Keep backend-id entries for callers, but all workspace selectors use scoped entries.
+    for (const session of sessionStatus.sessions) {
+      const backendId = backendSessionIdOf(session.sessionRef);
+      const entry = attentionBySessionIdOf([session])[backendId];
+      if (!entry) continue;
+      const effectiveEntry = { ...entry, group: effectiveSessionAttentionGroup(session) };
+      entries[backendId] = effectiveEntry;
+      entries[`${session.hostId}\0${backendId}`] = effectiveEntry;
+    }
+    for (const project of registeredProjects) {
+      const hostId = workspaceHostId(project.workspaceId, registeredProjects);
+      for (const session of sessionStatus.sessions) {
+        if (session.hostId !== hostId) continue;
+        const backendId = backendSessionIdOf(session.sessionRef);
+        const entry = entries[`${hostId}\0${backendId}`];
+        if (entry) entries[`${project.workspaceId}\0${backendId}`] = entry;
+      }
+    }
+    return entries;
+  }, [sessionStatus, registeredProjects]);
   // Provenance belongs to the workspace currently mounted; keeping the first
   // one would make restore pick the wrong HMR-vs-disk path after a switch. It is
   // state (not a ref) so the swap below can set it during render without mutating
@@ -1146,9 +1177,7 @@ export function useWorkspaceStore({
 
   // The daemon's group is the badge's and the notifications' source: a group change re-counts the
   // badge, and entering a group is announced once. A reason change alone announces nothing.
-  const [daemonAttentionVersion, setDaemonAttentionVersion] = useState(0);
   useEffect(() => subscribeDaemonAttention((changes, baseline) => {
-    setDaemonAttentionVersion((value) => value + 1);
     if (baseline) return;
     const mounted = stateRef.current;
     const mountedWorkspaceId = mounted.workspaceId ?? mountedWorkspaceIdRef.current;
@@ -1184,7 +1213,7 @@ export function useWorkspaceStore({
       const previous = stateRef.current;
       // A frontmost window with nobody at it is not watching, so the pane keeps its frame.
       const contextualAction = action.type === "SESSION_TITLE_ACTIVITY" || action.type === "SESSION_SCREEN_ACTIVITY" || action.type === "MARK_TAB_UNREAD"
-        ? { ...action, observed: (getNativeWindowFocused() ?? isWindowForegroundFocused()) && hasRecentObservationInteraction() }
+        ? { ...action, observed: action.observed ?? ((getNativeWindowFocused() ?? isWindowForegroundFocused()) && hasRecentObservationInteraction()) }
         : action;
       // One mint, two reductions: the synchronous pre-reduce below and React's commit reduction
       // (twice under StrictMode) must produce the same tree, or the leaf/group id a follow-up
@@ -1248,7 +1277,12 @@ export function useWorkspaceStore({
     const collectUnseen = (ownerWorkspaceId: string, activityBySessionId: WorkspaceState["activityBySessionId"]) => {
       const unseen = new Set<string>();
       for (const [sessionId, activity] of Object.entries(activityBySessionId ?? {})) {
-        if ((activity.state === "waiting" || activity.state === "done") && !activity.seen) unseen.add(sessionId);
+        const isAttention =
+          activity.state === "waiting" || activity.state === "done" || activity.failed === true || activity.outcome === "error";
+        const unacked =
+          !activity.seen ||
+          (activity.completedAtMs != null && (activity.lastSeenAtMs == null || activity.lastSeenAtMs < activity.completedAtMs));
+        if (isAttention && unacked) unseen.add(sessionId);
       }
       unseenByWorkspaceId.set(ownerWorkspaceId, unseen);
     };
@@ -1370,15 +1404,21 @@ export function useWorkspaceStore({
     const fallbackProbesByAgent = new Map<string, { inFlight: boolean; startedAt: number }>();
     let subscribed = true;
 
-    // Keystroke-rate: it always touches the module-level clocks, and dispatches only when the pane
-    // still shows unseen attention, so typing into an already-active pane clears its frame (the
-    // inbox acknowledges the same event) without a re-render per keystroke.
+    // Keystroke-rate: dispatch only when the active leaf still shows unseen attention, so typing
+    // clears its frame without a re-render per keystroke or acknowledging a stale sibling event.
     const onSessionInteractedForAttention = (event: Event) => {
       const sessionId = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
       if (!sessionId) return;
-      markSessionEngagementForAttention(sessionId);
+      const tabId = findTabIdForSession(stateRef.current, sessionId);
+      if (!tabId || !isSessionActivelyObserved(stateRef.current, tabId, sessionId)) return;
       const activity = stateRef.current.activityBySessionId?.[sessionId];
-      if (activity && !activity.seen && (activity.state === "done" || activity.state === "waiting")) {
+      const isAcknowledgeable = Boolean(
+        activity && (activity.state === "done" || activity.state === "waiting" || activity.failed === true || activity.outcome === "error"),
+      );
+      const needsAck = Boolean(
+        activity && (!activity.seen || (activity.completedAtMs != null && (activity.lastSeenAtMs == null || activity.lastSeenAtMs < activity.completedAtMs))),
+      );
+      if (isAcknowledgeable && needsAck) {
         dispatch({ type: "MARK_SESSION_ACTIVITY_SEEN", sessionId });
       }
     };
@@ -1395,7 +1435,8 @@ export function useWorkspaceStore({
         }));
         return;
       }
-      dispatch({ type: "SESSION_TITLE_ACTIVITY", tabId: resolved.tabId, sessionId: resolved.sessionId, title: payload.title });
+      dispatch({ type: "SESSION_TITLE_ACTIVITY", tabId: resolved.tabId, sessionId: resolved.sessionId, title: payload.title,
+        observed: Boolean(getNativeWindowFocused() ?? isWindowForegroundFocused()) });
     })
       .then((unlisten) => {
         if (subscribed) unlistenTitle = unlisten;
@@ -1443,6 +1484,7 @@ export function useWorkspaceStore({
         type: "SESSION_SCREEN_ACTIVITY",
         tabId: resolved.tabId,
         sessionId: resolved.sessionId,
+        observed: Boolean(getNativeWindowFocused() ?? isWindowForegroundFocused()),
         state: payload.state,
         ruleId: payload.ruleId,
         manifestId: payload.manifestId,
@@ -3171,6 +3213,19 @@ export function useWorkspaceStore({
     [dispatch],
   );
 
+  /** Opens (or focuses) the mail client. One mail tab per window: every account lives in it. */
+  const openMailTab = useCallback((): string => {
+    const existing = stateRef.current.layout.tabs.find((tab) => tab.kind === "mail");
+    if (existing) {
+      dispatch({ type: "ACTIVATE_TAB", tabId: existing.id });
+      return existing.id;
+    }
+    const tabId = createId("tab");
+    const tab: MailTab = { kind: "mail", id: tabId, label: "Mail", sessionId: "" };
+    dispatch({ type: "ADD_TAB_WITH_SESSION", tab });
+    return tabId;
+  }, [dispatch]);
+
   /** Opens (or focuses) the remote desktop viewer of a paired host in the active layout. */
   const openRemoteDesktopTab = useCallback(
     (hostId: string, label: string): string => {
@@ -3409,7 +3464,7 @@ export function useWorkspaceStore({
   );
   // Rows for other projects come from their snapshots and are overlaid by the live workspace, so a
   // worktree the user switched away from keeps reporting its agent instead of going blank.
-  const worktreeActivity = useMemo(
+  const mountedSummaries = useMemo(
     () => ({
       ...selectWorktreeActivitySummariesAcrossWorkspaces(renderedState.workspaceId ?? workspaceId, attentionBySessionId),
       ...selectWorktreeActivitySummaries(renderedState, attentionBySessionId),
@@ -3420,7 +3475,7 @@ export function useWorkspaceStore({
   );
   // Workspace-scoped worktree activity (`<workspaceId>\0<path>`) prevents path collisions across
   // local, SSH, and paired machines and lets paired (`daemon:`) rows light up with their own state.
-  const worktreeActivityByKey = useMemo(
+  const scopedSummaries = useMemo(
     () => ({
       ...selectScopedWorktreeActivitySummariesAcrossWorkspaces(renderedState.workspaceId ?? workspaceId, attentionBySessionId),
       ...selectScopedWorktreeActivitySummaries(renderedState, attentionBySessionId, renderedState.workspaceId ?? workspaceId),
@@ -3429,6 +3484,23 @@ export function useWorkspaceStore({
     // signal for the snapshot cache, which useMemo cannot observe directly.
     [renderedState.layout, renderedState.worktreeLayouts, renderedState.sessions, renderedState.worktrees, renderedState.activityBySessionId, renderedState.unreadTabIds, renderedState.unreadWorktreePaths, renderedState.workspaceId, workspaceId, parkedActivityVersion, attentionBySessionId],
   );
+  const { worktreeActivity, worktreeActivityByKey } = useMemo(() => {
+    const boundBackendKeys = new Set<string>();
+    const mountedId = renderedState.workspaceId ?? workspaceId;
+    for (const [ownerId, snapshot] of [[mountedId, renderedState] as const, ...listWorkspaceSnapshots()]) {
+      if (ownerId === mountedId && snapshot !== renderedState) continue;
+      const hostId = workspaceHostId(ownerId, registeredProjects);
+      for (const tab of getAllTabs(snapshot)) {
+        for (const sessionId of getTabSessionIds(snapshot, tab.id)) {
+          const backendId = snapshot.sessions[sessionId]?.backendSessionId;
+          if (backendId) boundBackendKeys.add(`${hostId}\0${backendId}`);
+        }
+      }
+    }
+    return mergeUnmountedDaemonWorktreeActivities({ mountedSummaries, scopedSummaries,
+      daemonSessions: sessionStatus.sessions, registeredProjects, inactiveProjectWorktrees, boundBackendKeys });
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- parked cache changes are announced by parkedActivityVersion
+  }, [renderedState, workspaceId, mountedSummaries, scopedSummaries, sessionStatus, registeredProjects, inactiveProjectWorktrees, parkedActivityVersion]);
   const activityNotificationTargets = useMemo(
     () => selectActivityNotificationTargets(renderedState),
     [renderedState.layout, renderedState.worktreeLayouts, renderedState.worktrees, renderedState.activityBySessionId, renderedState.sessions],
@@ -3436,8 +3508,8 @@ export function useWorkspaceStore({
   const unreadBadgeCount = useMemo(
     () => selectGlobalUnreadBadgeCount(renderedState, workspaceId),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- parkedActivityVersion and
-    // daemonAttentionVersion are external change signals useMemo cannot observe from renderedState.
-    [renderedState, workspaceId, parkedActivityVersion, daemonAttentionVersion],
+    // sessionStatus are external change signals useMemo cannot observe from renderedState.
+    [renderedState, workspaceId, parkedActivityVersion, sessionStatus],
   );
 
   return {
@@ -3455,6 +3527,7 @@ export function useWorkspaceStore({
     openFilePreviewTab,
     openChangesTab,
     openRemoteDesktopTab,
+    openMailTab,
     openBrowserPane,
     adoptBrowserSession,
     adoptBackendSession,
@@ -3567,6 +3640,7 @@ export function useWorkspaceStore({
     subscribeSessionActivitySeen,
     parkedActivityVersion,
     markTabUnread: (tabId: string, owner?: string) => dispatchToOwner({ type: "MARK_TAB_UNREAD", tabId }, owner),
+    markTabAgentUnread: (tabId: string, owner?: string) => dispatchToOwner({ type: "MARK_TAB_UNREAD", tabId, bell: false }, owner),
     clearTabUnread: (tabId: string) => dispatch({ type: "CLEAR_TAB_UNREAD", tabId }),
     markWorktreeUnread: (worktreePath: string, owner?: string) => dispatchToOwner({ type: "MARK_WORKTREE_UNREAD", worktreePath }, owner),
     clearWorktreeUnread: (worktreePath: string) => dispatch({ type: "CLEAR_WORKTREE_UNREAD", worktreePath }),
@@ -3756,7 +3830,7 @@ export function selectSessionActivity(
   const backendSessionId = state.sessions[sessionId]?.backendSessionId;
   return withAttention(
     state.activityBySessionId?.[sessionId],
-    backendSessionId ? attentionBySessionId[backendSessionId] : undefined,
+    backendSessionId ? workspaceSessionAttention(attentionBySessionId, state.workspaceId ?? state.sessions[sessionId]?.workspaceId, backendSessionId) : undefined,
   );
 }
 
@@ -3795,7 +3869,7 @@ export function selectWorktreeActivitySummaries(
     for (const sessionId of sessionIds) {
       const session = state.sessions[sessionId];
       if (!session) continue;
-      const worktreePath = sessionWorktreePath(session);
+      const worktreePath = canonicalWorktreeKey(sessionWorktreePath(session));
       worktreePaths.add(worktreePath);
       const bucket = sessionIdsByWorktree.get(worktreePath) ?? new Set<string>();
       bucket.add(sessionId);
@@ -3807,13 +3881,14 @@ export function selectWorktreeActivitySummaries(
   }
 
   for (const worktree of state.worktrees) {
-    const sessionIds = sessionIdsByWorktree.get(worktree.path) ?? new Set<string>();
+    const key = canonicalWorktreeKey(worktree.path);
+    const sessionIds = sessionIdsByWorktree.get(key) ?? new Set<string>();
     const activities = [...sessionIds]
       .map((sessionId) => selectSessionActivity(state, sessionId, attentionBySessionId))
       .filter((activity): activity is TerminalActivity => Boolean(activity));
     result[worktree.path] = summarizeActivities(
       activities,
-      Boolean(state.unreadWorktreePaths[worktree.path] || unreadTabsByWorktree.has(worktree.path)),
+      Boolean(Object.keys(state.unreadWorktreePaths).some((path) => canonicalWorktreeKey(path) === key) || unreadTabsByWorktree.has(key)),
     );
   }
 
@@ -3855,7 +3930,7 @@ export function selectScopedWorktreeActivitySummaries(
 ): Record<string, ActivitySummary> {
   const ownerId = state.workspaceId ?? fallbackWorkspaceId;
   if (!ownerId) return {};
-  const byPath = selectWorktreeActivitySummaries(state, attentionBySessionId);
+  const byPath = selectWorktreeActivitySummaries({ ...state, workspaceId: ownerId }, attentionBySessionId);
   const scoped: Record<string, ActivitySummary> = {};
   for (const [path, summary] of Object.entries(byPath)) {
     scoped[worktreeActivityKey(ownerId, path)] = summary;
@@ -3874,6 +3949,65 @@ export function selectScopedWorktreeActivitySummariesAcrossWorkspaces(
     Object.assign(merged, selectScopedWorktreeActivitySummaries(snapshot, attentionBySessionId, workspaceId));
   }
   return merged;
+}
+
+/** Backend bindings are host-scoped: backend ids may repeat on different machines. */
+function workspaceHostId(workspaceId: string, projects: readonly RegisteredProject[] = []): string {
+  const target = projects.find((project) => project.workspaceId === workspaceId)?.target;
+  if (target && target.kind !== "local") return target.hostId;
+  if (isPairedWorkspaceId(workspaceId)) return workspaceId.slice("daemon:".length);
+  if (isRemoteWorkspaceId(workspaceId)) return workspaceId.slice("ssh:".length);
+  return "local";
+}
+
+function workspaceSessionAttention(entries: AttentionBySessionId, workspaceId: string | undefined, backendId: string) {
+  const scoped = entries[`${workspaceId}\0${backendId}`] ?? entries[`${workspaceHostId(workspaceId ?? "default")}\0${backendId}`];
+  // Legacy callers supply only backend ids. A scoped map must never fall back across hosts.
+  return scoped ?? (Object.keys(entries).some((key) => key.includes("\0")) ? undefined : entries[backendId]);
+}
+
+/** Add live sessions with no mounted or parked tab to both sidebar activity projections. */
+export function mergeUnmountedDaemonWorktreeActivities({
+  mountedSummaries, scopedSummaries, daemonSessions, registeredProjects, inactiveProjectWorktrees, boundBackendKeys,
+}: {
+  mountedSummaries: Readonly<Record<string, ActivitySummary>>;
+  scopedSummaries: Readonly<Record<string, ActivitySummary>>;
+  daemonSessions: readonly FleetSession[];
+  registeredProjects: readonly RegisteredProject[];
+  inactiveProjectWorktrees: Readonly<Record<string, readonly Worktree[]>>;
+  boundBackendKeys: ReadonlySet<string>;
+}): { worktreeActivity: Record<string, ActivitySummary>; worktreeActivityByKey: Record<string, ActivitySummary> } {
+  const worktreeActivity = { ...mountedSummaries };
+  const worktreeActivityByKey = { ...scopedSummaries };
+  const projected = new Set<string>();
+  for (const session of daemonSessions) {
+    const binding = `${session.hostId}\0${backendSessionIdOf(session.sessionRef)}`;
+    if (boundBackendKeys.has(binding) || projected.has(binding)) continue;
+    const group = effectiveSessionAttentionGroup(session);
+    if (group === "seen") continue;
+    const project = registeredProjects.find((candidate) => {
+      if (workspaceHostId(candidate.workspaceId, registeredProjects) !== session.hostId) return false;
+      if (session.workspaceId && session.workspaceId !== candidate.workspaceId && session.workspaceId !== candidate.remoteWorkspaceId) return false;
+      const cwd = canonicalWorktreeKey(session.cwd);
+      return canonicalWorktreeKey(candidate.repoRoot) === cwd
+        || inactiveProjectWorktrees[candidate.workspaceId]?.some((worktree) => canonicalWorktreeKey(worktree.path) === cwd);
+    });
+    if (!project) continue;
+    const path = inactiveProjectWorktrees[project.workspaceId]?.find((worktree) => canonicalWorktreeKey(worktree.path) === canonicalWorktreeKey(session.cwd))?.path ?? project.repoRoot;
+    const activity: TerminalActivity = {
+      state: activityStateForGroup(group, "done"), title: session.title, isAgent: true,
+      agentType: session.agent, seen: false,
+      ...(session.outcome ? { outcome: session.outcome } : {}),
+      ...(session.health?.type === "failed" ? { failed: true } : {}),
+      ...(session.pendingPrompt ? { kind: session.pendingPrompt.kind === "question" ? "question" : "permission" } as const : {}),
+    };
+    const summary = summarizeActivities([activity], group === "needsYou" || group === "unread");
+    const key = worktreeActivityKey(project.workspaceId, path);
+    worktreeActivity[path] = combineActivitySummaries([...(worktreeActivity[path] ? [worktreeActivity[path]] : []), summary]);
+    worktreeActivityByKey[key] = combineActivitySummaries([...(worktreeActivityByKey[key] ? [worktreeActivityByKey[key]] : []), summary]);
+    projected.add(binding);
+  }
+  return { worktreeActivity, worktreeActivityByKey };
 }
 
 /**
@@ -4337,7 +4471,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       return {
         ...state,
         unreadTabIds: { ...state.unreadTabIds, [action.tabId]: true },
-        bellUnreadTabIds: { ...state.bellUnreadTabIds, [action.tabId]: true },
+        ...(action.bell !== false ? { bellUnreadTabIds: { ...state.bellUnreadTabIds, [action.tabId]: true } } : {}),
         unreadWorktreePaths: worktreePath
           ? { ...state.unreadWorktreePaths, [worktreePath]: true }
           : state.unreadWorktreePaths,
@@ -5359,30 +5493,57 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       };
     }
     case "MARK_SESSION_ACTIVITY_SEEN": {
-      // Acknowledging is user engagement: production acks ride pane clicks/focus that also fire
-      // `ferryx:session-interacted`, so record the clock here too — the completion after fresh
-      // post-ack work is user-attended, not an automation turn. Map write is idempotent.
-      lastSessionEngagementAtBySession.set(action.sessionId, Date.now());
       const activity = state.activityBySessionId?.[action.sessionId];
-      if (
-        !activity ||
-        (activity.state !== "done" && activity.state !== "waiting") ||
-        activity.seen
-      ) return state;
-      return {
+      const isAcknowledgeable = Boolean(
+        activity &&
+          (activity.state === "done" ||
+            activity.state === "waiting" ||
+            activity.failed === true ||
+            activity.outcome === "error"),
+      );
+      const needsLastSeenAdvance = Boolean(
+        activity &&
+          activity.completedAtMs != null &&
+          (activity.lastSeenAtMs == null || activity.lastSeenAtMs < activity.completedAtMs),
+      );
+      if (!activity || !isAcknowledgeable || (activity.seen === true && !needsLastSeenAdvance)) return state;
+      const lastSeenAtMs = Math.max(Date.now(), activity.completedAtMs ?? 0, activity.lastSeenAtMs ?? 0);
+      let nextState: WorkspaceState = {
         ...state,
         activityBySessionId: {
           ...state.activityBySessionId,
-          [action.sessionId]: { ...activity, seen: true },
+          [action.sessionId]: { ...activity, seen: true, lastSeenAtMs },
         },
       };
+      const tabId = findTabIdForSession(nextState, action.sessionId);
+      if (tabId && nextState.unreadTabIds[tabId] && isTabVisible(nextState, tabId)) {
+        const tabSessionIds = getTabSessionIds(nextState, tabId);
+        const hasOtherUnseenSessionInTab = [...tabSessionIds].some((sId) => {
+          if (sId === action.sessionId) return false;
+          const other = nextState.activityBySessionId?.[sId];
+          if (!other) return false;
+          const otherAck =
+            other.state === "done" || other.state === "waiting" || other.failed === true || other.outcome === "error";
+          if (!otherAck) return false;
+          return (
+            other.seen !== true ||
+            (other.completedAtMs != null && (other.lastSeenAtMs == null || other.lastSeenAtMs < other.completedAtMs))
+          );
+        });
+        const hasBellUnread = Boolean(nextState.bellUnreadTabIds?.[tabId]);
+        if (!hasOtherUnseenSessionInTab && !hasBellUnread) {
+          const unreadTabIds = { ...nextState.unreadTabIds };
+          delete unreadTabIds[tabId];
+          nextState = clearWorktreeUnreadWhenRead({ ...nextState, unreadTabIds }, tabId);
+        }
+      }
+      return nextState;
     }
     case "RESET_AGENT_STATE": {
       let nextState = state;
       const attentionEpisodeAtBySession = { ...state.attentionEpisodeAtBySession };
       delete attentionEpisodeAtBySession[action.sessionId];
       nextState = { ...nextState, attentionEpisodeAtBySession };
-      lastSessionEngagementAtBySession.delete(action.sessionId);
       if (state.activityBySessionId?.[action.sessionId]) {
         const activityBySessionId = { ...(nextState.activityBySessionId ?? {}) };
         delete activityBySessionId[action.sessionId];
@@ -5491,7 +5652,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
 }
 
 /**
- * Marks every completion the given tab owns as seen.
+ * Marks the active leaf's completion in the given tab as seen.
  *
  * Opening a tab is how the user reads its completion, so the green dot must go out — the same way
  * activating a tab already clears its unread flag. The entries are kept so the tab retains its agent
@@ -5510,14 +5671,21 @@ function acknowledgeTabCompletions(state: WorkspaceState, tabId: string): Worksp
 
   for (const sessionId of getTabSessionIds(state, tabId)) {
     const activity = activityBySessionId[sessionId];
-    if (!activity || (activity.state !== "done" && activity.state !== "waiting") || activity.seen) continue;
-    if (tabLayout && tabLayout.root.type === "split" && activeSessionId && sessionId !== activeSessionId) {
+    const isAcknowledgeable = Boolean(
+      activity &&
+        (activity.state === "done" || activity.state === "waiting" || activity.failed === true || activity.outcome === "error"),
+    );
+    const needsLastSeenAdvance = Boolean(
+      activity &&
+        activity.completedAtMs != null &&
+        (activity.lastSeenAtMs == null || activity.lastSeenAtMs < activity.completedAtMs),
+    );
+    if (!activity || !isAcknowledgeable || (activity.seen && !needsLastSeenAdvance)) continue;
+    if (tabLayout && tabLayout.root.type === "split" && sessionId !== activeSessionId) {
       continue;
     }
-    next[sessionId] = { ...activity, seen: true };
-    // Reading the completion is engagement: the completion after fresh post-ack work is
-    // user-attended, not an automation turn re-driving itself.
-    lastSessionEngagementAtBySession.set(sessionId, Date.now());
+    const lastSeenAtMs = Math.max(Date.now(), activity.completedAtMs ?? 0, activity.lastSeenAtMs ?? 0);
+    next[sessionId] = { ...activity, seen: true, lastSeenAtMs };
     changed = true;
   }
 
@@ -5631,27 +5799,9 @@ function isSessionBackendDead(state: WorkspaceState, sessionId: string): boolean
   return session.backendSessionId === null || session.lifecycle === "exited" || session.lifecycle === "failed";
 }
 
-/**
- * Engagement clocks, keyed by frontend session id.
- *
- * `ferryx:session-interacted` (input, paste, pane focus, navigation) records the last moment the
- * user was part of a session's loop; every fresh attention episode records when it began. A
- * `done` that starts without any engagement after the previous episode is an automation turn
- * re-driving itself, so it is stored quietly instead of re-arming attention. Engagement stays
- * module-level to avoid keystroke-rate dispatches; episode clocks belong to reducer state so
- * replaying an action cannot change whether its completion is suppressed.
- */
-const lastSessionEngagementAtBySession = new Map<string, number>();
-
-/** Record that the user just engaged with a session (input, paste, pane focus, navigation). */
-export function markSessionEngagementForAttention(sessionId: string): void {
-  lastSessionEngagementAtBySession.set(sessionId, Date.now());
-}
-
-/** Test hook: clears the engagement clocks. */
-export function resetAttentionEngagementClocksForTests(): void {
-  lastSessionEngagementAtBySession.clear();
-}
+/** Compatibility hooks: attention no longer depends on volatile engagement clocks. */
+export function markSessionEngagementForAttention(_sessionId: string): void {}
+export function resetAttentionEngagementClocksForTests(): void {}
 
 function applySessionActivity(
   state: WorkspaceState,
@@ -5702,37 +5852,22 @@ function applySessionActivity(
     suppressionAgeMs <= ATTENTION_SUPPRESSION_WINDOW_MS &&
     isAttentionState;
   const hasSuppressionFlag = suppressionAgeMs !== null;
-  // An automation loop re-drives its own turns: a fresh `done` that lands without any user
-  // engagement (input, focus, navigation) since the previous attention episode means the user
-  // was never part of this round-trip, so it is stored quietly (seen + suppressed) instead of
-  // re-arming the pane frame, tab dots and the notification center. `waiting` is never quieted
-  // — an agent asking for input is a real request regardless of who drove the run — and the
-  // armed resume-blip suppression keeps its own, narrower contract alongside this one.
-  const previousAttentionAt = state.attentionEpisodeAtBySession?.[sessionId];
-  const lastEngagementAt = lastSessionEngagementAtBySession.get(sessionId);
   const freshAttentionEpisode = isAttentionState && (!wasAttentionState || previous?.state !== activity.state);
-  const automationQuietDone =
-    freshAttentionEpisode &&
-    activity.state === "done" &&
-    !suppression &&
-    previousAttentionAt !== undefined &&
-    (lastEngagementAt === undefined || lastEngagementAt < previousAttentionAt);
   const acknowledged =
     isAttentionState &&
     (activity.seen === true ||
       (isSameAttentionState && previous?.seen === true) ||
       suppression ||
-      automationQuietDone ||
       (observed && isSessionActivelyObserved(state, tabId, sessionId)));
   const stored: TerminalActivity = {
     ...activity,
+    ...(freshAttentionEpisode ? { episodeAtMs: Date.now() } : previous?.episodeAtMs !== undefined ? { episodeAtMs: previous.episodeAtMs } : {}),
     ...(isAttentionState ? { seen: acknowledged } : {}),
     ...(isAttentionState
       ? {
           notificationSuppressed:
             activity.notificationSuppressed === true ||
             suppression ||
-            automationQuietDone ||
             (isSameAttentionState && previous?.notificationSuppressed === true),
         }
       : {}),

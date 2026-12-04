@@ -1484,6 +1484,8 @@ pub enum DaemonRequest {
     #[serde(rename_all = "camelCase")]
     AcknowledgeAgentOutcome {
         session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_episode: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     Attach {
@@ -1811,6 +1813,22 @@ pub enum DaemonRequest {
         file_name: String,
         #[serde(with = "base64_serde")]
         data: Vec<u8>,
+    },
+    /// One mail UI method (`method` with its positional `args` array), served by the
+    /// daemon-owned mail backend. Local owner socket only. Gated by `mailV1`.
+    #[serde(rename_all = "camelCase")]
+    Mail { method: String, args: serde_json::Value },
+    /// Streams the mail backend's events (new mail, accounts changed, re-authentication
+    /// required) as `DaemonStreamMessage::Mail` frames until the client disconnects. Local owner
+    /// socket only. Gated by `mailV1`.
+    SubscribeMail,
+    /// One-time import of a decrypted Maho Mail store before this machine's mail store exists.
+    /// Local owner socket only. Gated by `mailV1`.
+    #[serde(rename_all = "camelCase")]
+    MailImportLegacy {
+        plain_copy: std::path::PathBuf,
+        #[serde(with = "base64_serde")]
+        legacy_key: Vec<u8>,
     },
     #[serde(rename_all = "camelCase")]
     SubscribeDag {
@@ -2593,6 +2611,10 @@ pub enum DaemonResponse {
     },
     SubscribeDagOk,
     UnsubscribeDagOk,
+    /// The JSON result of a `Mail` method.
+    #[serde(rename_all = "camelCase")]
+    MailOk { value: serde_json::Value },
+    SubscribeMailOk,
     #[serde(rename_all = "camelCase")]
     RemoteDesktopHostState {
         state: RdHostState,
@@ -2735,6 +2757,8 @@ pub enum DaemonStreamMessage<'a> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         incarnation: Option<Cow<'a, str>>,
     },
+    /// One mail backend event, on a `SubscribeMail` stream.
+    Mail { event: ferryx_mail::host::MailEvent },
     #[serde(rename_all = "camelCase")]
     DagRunUpdated {
         workspace_id: Cow<'a, str>,
@@ -3524,6 +3548,23 @@ mod tests {
             serde_json::from_str::<DaemonResponse>(&text).unwrap(),
             DaemonResponse::SupervisorRequestV1Ok { receipt } if receipt["revision"] == 4
         ));
+    }
+
+    #[test]
+    fn mail_requests_and_events_round_trip_on_the_daemon_wire() {
+        let call = DaemonRequest::Mail { method: "ListEmails".into(), args: serde_json::json!(["a", "f", 50, 0]) };
+        let wire = serde_json::to_value(&call).unwrap();
+        assert_eq!(wire, serde_json::json!({"type": "mail", "method": "ListEmails", "args": ["a", "f", 50, 0]}));
+        assert!(matches!(serde_json::from_value::<DaemonRequest>(wire).unwrap(), DaemonRequest::Mail { .. }));
+        assert_eq!(serde_json::to_value(DaemonRequest::SubscribeMail).unwrap(), serde_json::json!({"type": "subscribeMail"}));
+        let ok = DaemonResponse::MailOk { value: serde_json::json!([]) };
+        assert_eq!(serde_json::to_value(&ok).unwrap(), serde_json::json!({"type": "mailOk", "value": []}));
+        let frame = DaemonStreamMessage::Mail {
+            event: ferryx_mail::host::MailEvent::AccountsChanged { account_id: "a".into() },
+        };
+        let text = serde_json::to_string(&frame).unwrap();
+        assert_eq!(text, r#"{"type":"mail","event":{"kind":"accountsChanged","accountId":"a"}}"#);
+        assert_eq!(serde_json::from_str::<DaemonStreamMessage<'static>>(&text).unwrap(), frame);
     }
 
     #[test]

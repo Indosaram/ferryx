@@ -724,6 +724,8 @@ pub struct DaemonSessionService {
     /// Installed once the gateway's observer exists. Sessions spawned before that are caught by
     /// `watch_live` at install time.
     pub(super) agent_watch: Mutex<Option<Arc<crate::daemon::agent_observer::AgentObserverHub>>>,
+    /// Explicit pane removal, never an agent exit inside a still-open shell.
+    pub(super) session_removed_sink: Mutex<Option<crate::agent_control::events::RemovalSink>>,
     #[cfg(test)]
     pub(super) test_shell_command: parking_lot::Mutex<Option<portable_pty::CommandBuilder>>,
 }
@@ -906,6 +908,20 @@ impl DaemonSessionService {
     pub(crate) fn unwatch_agent_session(&self, session_id: &str) {
         if let Some(hub) = self.agent_watch.lock().clone() {
             hub.unwatch(session_id);
+        }
+    }
+
+    pub(crate) fn set_session_removed_sink(&self, sink: crate::agent_control::events::RemovalSink) {
+        *self.session_removed_sink.lock() = Some(sink);
+    }
+
+    fn session_removed(&self, session_id: &str) {
+        if let Some(hub) = self.agent_watch.lock().clone() {
+            hub.unwatch(session_id);
+        }
+        let sink = self.session_removed_sink.lock().clone();
+        if let Some(sink) = sink {
+            sink(session_id);
         }
     }
 
@@ -3788,7 +3804,7 @@ impl DaemonSessionService {
                         };
                         if crate::ipc::agents::resolve_binary(
                             &plan.program,
-                            &crate::ipc::agents::search_paths(),
+                            crate::ipc::agents::search_paths(),
                         )
                         .is_none()
                         {
@@ -4355,7 +4371,7 @@ impl DaemonSessionService {
             return closed;
         }
         self.release_session_ownership(session_id);
-        self.unwatch_agent_session(session_id);
+        self.session_removed(session_id);
         self.agent_states.remove(session_id);
         if remote {
             self.persist_remote_sessions_at(self.remote_sessions_path.clone())

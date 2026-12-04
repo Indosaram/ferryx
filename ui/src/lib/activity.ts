@@ -1,4 +1,4 @@
-import { groupOf, type Attention } from "./attentionGroup";
+import { groupOf, type SessionAttention } from "./attentionGroup";
 import type { AgentBlockedKind, AgentOutcome, AgentState } from "./types";
 
 export type TerminalActivityState = "working" | "waiting" | "done";
@@ -31,20 +31,27 @@ export type TerminalActivity = {
   detail?: string;
   /** How the program said its turn ended; kept only on a `done` entry. */
   outcome?: AgentOutcome;
+  failed?: boolean;
+  episodeId?: string | null;
+  completedAtMs?: number | null;
+  lastSeenAtMs?: number | null;
+  episodeAtMs?: number;
   /** What a `waiting` entry needs from the user, when the program said so. */
   kind?: AgentBlockedKind;
   /**
    * The daemon's attention judgment for this pane's session, overlaid by the store from the
-   * supervisor panel feed. When present it decides the pane's group; `state`/`seen` are then only
-   * the old-peer fallback inside `groupOf`.
+   * supervisor panel feed. `groupOf` fuses it with live local terminal evidence.
    */
-  attention?: Pick<Attention, "group">;
+  attention?: SessionAttention;
 };
 
 export type ActivitySummary = {
   workingCount: number;
   waitingCount: number;
   doneCount: number;
+  /** Optional for legacy producers; summary functions always populate these fields. */
+  failedCount?: number;
+  hasFailed?: boolean;
   runningCount: number;
   hasWorking: boolean;
   hasWaiting: boolean;
@@ -55,7 +62,7 @@ export type ActivitySummary = {
   outcome?: AgentOutcome;
 };
 
-export type ActivityIndicatorState = TerminalActivityState | "unread" | null;
+export type ActivityIndicatorState = TerminalActivityState | "failed" | "unread" | null;
 
 function stateRank(state: TerminalActivityState): number {
   if (state === "waiting") return 3;
@@ -76,13 +83,20 @@ export function summarizeActivities(
   let waitingCount = 0;
   let doneCount = 0;
   let bestRank = 0;
+  let failedCount = 0;
   let agentType: string | undefined = undefined;
   let outcome: AgentOutcome | undefined = undefined;
 
   for (const activity of activities) {
     const group = groupOf(activity);
+    const failed = group !== "seen" && (activity.failed === true || activity.attention?.failed === true
+      || (group === "needsYou" && (activity.outcome === "error" || activity.attention?.outcome === "error")));
+    if (failed) {
+      failedCount += 1;
+      outcome = mergeOutcome(outcome, "error");
+    }
     if (group === "working") workingCount += 1;
-    else if (group === "needsYou") waitingCount += 1;
+    else if (group === "needsYou" && (!failed || activity.kind !== undefined)) waitingCount += 1;
     else if (group === "unread") {
       doneCount += 1;
       outcome = mergeOutcome(outcome, activity.outcome);
@@ -106,6 +120,8 @@ export function summarizeActivities(
     hasWaiting: waitingCount > 0,
     hasDone: doneCount > 0,
     hasUnread,
+    failedCount,
+    hasFailed: failedCount > 0,
     agentType,
     ...(outcome ? { outcome } : {}),
   };
@@ -126,6 +142,8 @@ export function combineActivitySummaries(
   let waitingCount = 0;
   let doneCount = 0;
   let unread = hasUnread;
+  let failedCount = 0;
+  let hasFailed = false;
   let bestRank = 0;
   let agentType: string | undefined = undefined;
   let outcome: AgentOutcome | undefined = undefined;
@@ -134,6 +152,8 @@ export function combineActivitySummaries(
     workingCount += summary.workingCount;
     waitingCount += summary.waitingCount;
     doneCount += summary.doneCount;
+    failedCount += summary.failedCount ?? 0;
+    hasFailed ||= Boolean(summary.hasFailed) || (summary.failedCount ?? 0) > 0;
     unread ||= summary.hasUnread;
     outcome = mergeOutcome(outcome, summary.outcome);
 
@@ -155,22 +175,23 @@ export function combineActivitySummaries(
     hasWaiting: waitingCount > 0,
     hasDone: doneCount > 0,
     hasUnread: unread,
+    failedCount,
+    hasFailed,
     agentType,
     ...(outcome ? { outcome } : {}),
   };
 }
 
 /**
- * Visual precedence mirrors Orca: user attention wins over live work. A finished (unseen) session
- * must flip its tab/worktree to an attention state even while another session in the same tab or
- * worktree is still running, so unseen `done` ranks above `working`. A completed-but-read agent is
- * shown last, and a bell-unread tab without completion stays below live work.
+ * Needs input > live work > failure > unseen completion > bell. Completion counts remain
+ * available to Inbox/badges even while the row shows another session's live work.
  */
 export function resolveActivityIndicator(summary: ActivitySummary | undefined): ActivityIndicatorState {
   if (!summary) return null;
   if (summary.hasWaiting) return "waiting";
-  if (summary.hasDone) return summary.hasUnread ? "unread" : "done";
   if (summary.hasWorking) return "working";
+  if (summary.hasFailed || (summary.failedCount ?? 0) > 0) return "failed";
+  if (summary.hasDone) return "done";
   if (summary.hasUnread) return "unread";
   return null;
 }

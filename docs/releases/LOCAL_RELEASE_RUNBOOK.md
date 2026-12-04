@@ -433,7 +433,7 @@ symbolicated. Run the acceptance harness on `macbook` against the built artifact
 # The shipped bytes, exactly as packed: the harness refuses /Applications/... and must not be
 # pointed at the live install.
 QA_APP="$RUN/.dsym-acceptance/Ferryx.app"
-mkdir -p "$RUN/.dsym-acceptance" && tar -xzf "$RUN/artifacts/darwin/Ferryx.app.tar.gz" -C "$RUN/.dsym-acceptance"
+mkdir -p "$RUN/.dsym-acceptance" && tar -xzf "$RUN/artifacts/darwin/Ferryx_aarch64.app.tar.gz" -C "$RUN/.dsym-acceptance"
 
 bun scripts/qa/dsym-symbolication-acceptance.mjs \
   --binary "$QA_APP/Contents/MacOS/ferryx" \

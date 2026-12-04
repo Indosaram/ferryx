@@ -246,6 +246,10 @@ fn preview_kind_and_media_type_follow_the_frozen_extension_allowlist() {
     assert_eq!(classify_extension("a.ico"), Some(FilePreviewKind::Image));
     // SVG is an image element, not an active document.
     assert_eq!(classify_extension("a.svg"), Some(FilePreviewKind::Image));
+    // Active documents get their own kind; they render in a sandboxed frame.
+    assert_eq!(classify_extension("a.html"), Some(FilePreviewKind::Html));
+    assert_eq!(classify_extension("a.htm"), Some(FilePreviewKind::Html));
+    assert_eq!(classify_extension("A.XHTML"), Some(FilePreviewKind::Html));
     assert_eq!(classify_extension("a.rs"), Some(FilePreviewKind::Text));
     // containers the webview cannot decode stay refused
     assert_eq!(classify_extension("a.heic"), None);
@@ -450,6 +454,34 @@ async fn open_decodes_bounded_text_without_a_media_capability() {
         .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     // the opaque handle leaks no filesystem path
     assert!(!payload.handle.contains("notes"));
+}
+
+#[tokio::test]
+async fn open_renders_html_source_without_a_media_capability() {
+    let dir = TempDir::new().expect("tempdir");
+    let page = "<!doctype html><h1>hi</h1>\n<script>1+1</script>\n";
+    write_file(dir.path(), "index.html", page.as_bytes());
+    let service = service().await;
+
+    let payload = service
+        .open(request(dir.path(), "index.html"))
+        .await
+        .expect("html payload");
+
+    // The page travels as decoded source on the text fields, never through a
+    // loopback capability URL: the webview renders it inside a sandboxed frame.
+    assert_eq!(payload.kind, FilePreviewKind::Html);
+    assert_eq!(payload.display_name, "index.html");
+    assert_eq!(payload.byte_length, page.len() as u64);
+    assert_eq!(payload.encoding, Some(FilePreviewEncoding::Utf8));
+    assert_eq!(payload.text.as_deref(), Some(page));
+    assert_eq!(payload.line_count, Some(2));
+    assert_eq!(payload.media_url, None);
+    assert_eq!(payload.media_type, None);
+    // The handle carries no path, but the main window gets the canonical one back.
+    let resolved = Path::new(payload.resolved_path.as_deref().expect("resolved path"));
+    assert_eq!(resolved.file_name().and_then(|n| n.to_str()), Some("index.html"));
+    assert!(resolved.is_absolute(), "{resolved:?}");
 }
 
 #[tokio::test]

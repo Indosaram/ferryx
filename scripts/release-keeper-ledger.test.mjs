@@ -102,7 +102,7 @@ const BINARY_UUID = "11111111-2222-3333-4444-555555555555";
  * One ustar member, built here so the packaged artifact is byte-identical on every machine.
  *
  * The symbolication gate binds its evidence to the bytes inside
- * `artifacts/darwin/Ferryx.app.tar.gz`, so the fixture has to ship a real archive with the member
+ * `artifacts/darwin/Ferryx_aarch64.app.tar.gz`, so the fixture has to ship a real archive with the member
  * the gate hashes rather than only a report claiming it does.
  */
 function tarMember(name, bytes) {
@@ -135,7 +135,7 @@ function writeSymbolicationFixture(runDir) {
   const artifactDir = join(runDir, "artifacts", "darwin");
   mkdirSync(artifactDir, { recursive: true });
   writeFileSync(
-    join(artifactDir, "Ferryx.app.tar.gz"),
+    join(artifactDir, "Ferryx_aarch64.app.tar.gz"),
     gzipSync(
       Buffer.concat([tarMember("Ferryx.app/Contents/MacOS/ferryx", binaryBytes), Buffer.alloc(1024)]),
     ),

@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 
-import { resolveActivityIndicator } from "../lib/activity";
-import type { Worktree } from "../lib/types";
+import { resolveActivityIndicator, summarizeActivities } from "../lib/activity";
+import type { FleetSession } from "../lib/supervisorPanel/contract";
+import type { RegisteredProject, Worktree } from "../lib/types";
+import { worktreeActivityKey } from "../components/sidebar/sidebarModel";
 import {
   selectTabActivitySummaries,
   selectWorktreeActivitySummaries,
   selectWorktreeActivitySummariesAcrossWorkspaces,
+  selectScopedWorktreeActivitySummaries,
+  mergeUnmountedDaemonWorktreeActivities,
   workspaceReducer,
   type WorkspaceState,
 } from "./workspaceStore";
@@ -66,6 +70,44 @@ function stateWithAgentInAlpha(): WorkspaceState {
 }
 
 describe("worktree activity survives a worktree switch", () => {
+  it("joins trailing slashes without merging distinct POSIX case", () => {
+    const base = stateWithAgentInAlpha();
+    const state: WorkspaceState = {
+      ...base,
+      worktrees: [{ ...alpha, path: "/repo/A" }, { ...beta, path: "/repo/a/" }],
+      sessions: { "session-alpha": { ...base.sessions["session-alpha"], worktreePath: "/repo/A/" } },
+      activityBySessionId: { "session-alpha": { state: "working", title: "", isAgent: true } },
+    };
+    const summary = selectWorktreeActivitySummaries(state);
+    expect(summary["/repo/A"].workingCount).toBe(1);
+    expect(summary["/repo/a/"].workingCount).toBe(0);
+  });
+
+  it("joins Windows drive casing and separator variants", () => {
+    const base = stateWithAgentInAlpha();
+    const state: WorkspaceState = {
+      ...base, worktrees: [{ ...alpha, path: "C:/Repo/Alpha/" }],
+      sessions: { "session-alpha": { ...base.sessions["session-alpha"], worktreePath: "c:\\repo\\alpha" } },
+      activityBySessionId: { "session-alpha": { state: "working", title: "", isAgent: true } },
+    };
+    expect(selectWorktreeActivitySummaries(state)["C:/Repo/Alpha/"].workingCount).toBe(1);
+  });
+
+  it("isolates identical paths and backend ids across local, SSH and paired workspaces", () => {
+    const base = stateWithAgentInAlpha();
+    const entries = {
+      "local\0backend-alpha": { group: "working" as const },
+      "ssh:host-a\0backend-alpha": { group: "unread" as const },
+      "daemon:host-b\0backend-alpha": { group: "needsYou" as const },
+    };
+    const local = selectScopedWorktreeActivitySummaries({ ...base, workspaceId: "project-a" }, entries);
+    const ssh = selectScopedWorktreeActivitySummaries({ ...base, workspaceId: "ssh:host-a" }, entries);
+    const paired = selectScopedWorktreeActivitySummaries({ ...base, workspaceId: "daemon:host-b" }, entries);
+    expect(local[worktreeActivityKey("project-a", alpha.path)]).toMatchObject({ workingCount: 1, doneCount: 0, waitingCount: 0 });
+    expect(ssh[worktreeActivityKey("ssh:host-a", alpha.path)]).toMatchObject({ workingCount: 0, doneCount: 1, waitingCount: 0 });
+    expect(paired[worktreeActivityKey("daemon:host-b", alpha.path)]).toMatchObject({ workingCount: 0, doneCount: 0, waitingCount: 1 });
+  });
+
   it("keeps the working spinner on the row of a worktree the user switched away from", () => {
     let state = stateWithAgentInAlpha();
     state = workspaceReducer(state, {
@@ -156,5 +198,62 @@ describe("worktree activity survives a worktree switch", () => {
 
     const summaries = selectWorktreeActivitySummariesAcrossWorkspaces("project-a");
     expect(summaries[alpha.path]).toBeUndefined();
+  });
+});
+
+function daemonSession(overrides: Partial<FleetSession> = {}): FleetSession {
+  return {
+    sessionRef: "local:backend-cli", hostId: "local", hostLabel: "Local", title: "CLI agent",
+    cwd: `${alpha.path}/`, agent: "omo", state: "working", stateSource: "daemon",
+    stateSinceMs: 1, screenChangedAtMs: 1, pendingPrompt: null, lastAssistantLine: null,
+    updatedAtMs: 1, stale: false, workspaceId: "unopened", ...overrides,
+  };
+}
+
+describe("unmounted daemon worktree projection", () => {
+  const local: RegisteredProject = { workspaceId: "unopened", repoRoot: "/repo", target: { kind: "local" } };
+  const paired: RegisteredProject = {
+    workspaceId: "daemon:paired-project", remoteWorkspaceId: "remote-project", repoRoot: "/repo",
+    target: { kind: "pairedDaemon", hostId: "host-a" },
+  };
+  const input = {
+    mountedSummaries: {}, scopedSummaries: {}, registeredProjects: [local, paired],
+    inactiveProjectWorktrees: { unopened: [alpha], [paired.workspaceId]: [alpha] }, boundBackendKeys: new Set<string>(),
+  };
+
+  it("lights up an unopened project's worktree row for a working CLI session", () => {
+    const result = mergeUnmountedDaemonWorktreeActivities({ ...input, daemonSessions: [daemonSession()] });
+    expect(resolveActivityIndicator(result.worktreeActivity[alpha.path])).toBe("working");
+    expect(result.worktreeActivityByKey[worktreeActivityKey("unopened", alpha.path)].workingCount).toBe(1);
+  });
+
+  it("projects paired sessions only into their host's owning workspace", () => {
+    const session = daemonSession({ hostId: "host-a", sessionRef: "host-a:backend-cli", workspaceId: "remote-project" });
+    const result = mergeUnmountedDaemonWorktreeActivities({ ...input, daemonSessions: [session] });
+    expect(result.worktreeActivityByKey[worktreeActivityKey(paired.workspaceId, alpha.path)].workingCount).toBe(1);
+    expect(result.worktreeActivityByKey[worktreeActivityKey("unopened", alpha.path)]).toBeUndefined();
+  });
+
+  it("combines unbound sessions without double-counting mounted or parked backend bindings", () => {
+    const summary = summarizeActivities([{ state: "working", title: "", isAgent: true }]);
+    const key = worktreeActivityKey("unopened", alpha.path);
+    const session = daemonSession();
+    const result = mergeUnmountedDaemonWorktreeActivities({ ...input,
+      mountedSummaries: { [alpha.path]: summary }, scopedSummaries: { [key]: summary },
+      boundBackendKeys: new Set(["local\0already-bound", "host-a\0backend-cli"]),
+      daemonSessions: [session, session, daemonSession({ sessionRef: "local:already-bound" })],
+    });
+    expect(result.worktreeActivity[alpha.path].workingCount).toBe(2);
+    expect(result.worktreeActivityByKey[key].workingCount).toBe(2);
+  });
+
+  it("does not project stale leases or match a differently cased POSIX worktree", () => {
+    const result = mergeUnmountedDaemonWorktreeActivities({ ...input, daemonSessions: [
+      daemonSession({ leaseExpiresAtMs: 0 }),
+      daemonSession({ sessionRef: "local:other", cwd: "/repo/Alpha" }),
+      daemonSession({ hostId: "unknown-host", sessionRef: "unknown-host:backend-cli" }),
+    ] });
+    expect(result.worktreeActivity).toEqual({});
+    expect(result.worktreeActivityByKey).toEqual({});
   });
 });
