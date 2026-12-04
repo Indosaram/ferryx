@@ -6,6 +6,7 @@ pub mod debounce;
 pub mod discord;
 pub mod fence;
 pub mod mrkdwn;
+pub mod notice_reply;
 #[cfg(all(test, unix, feature = "hub-slack"))]
 mod omo_parity_e2e;
 pub mod reply;

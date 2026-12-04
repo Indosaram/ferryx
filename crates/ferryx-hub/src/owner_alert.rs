@@ -319,6 +319,7 @@ pub async fn sweep(pool: &SqlitePool, owner_session: &str, now: DateTime<Utc>) -
 struct Anchor {
     outbox_id: i64,
     session: String,
+    platform: String,
     text: String,
     channel: Option<String>,
     ts: Option<String>,
@@ -326,7 +327,16 @@ struct Anchor {
     first_sender: Option<String>,
 }
 
-type AnchorRow = (i64, String, String, Option<String>, Option<String>, bool, Option<String>);
+type AnchorRow = (
+    i64,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    bool,
+    Option<String>,
+);
 
 /// The owner alert of the same conversation (source and thread) queued for this owner session
 /// less than [`COALESCE_WINDOW_MINUTES`] ago, while none of the items it carries was settled
@@ -347,7 +357,7 @@ async fn coalesce_target(
     };
     let since = (now - Duration::minutes(COALESCE_WINDOW_MINUTES)).to_rfc3339();
     let row: Option<AnchorRow> = sqlx::query_as(
-        "SELECT o.id, o.session_key, o.text, o.posted_channel, o.posted_ts, o.delivered_at IS NOT NULL,
+        "SELECT o.id, o.session_key, o.platform, o.text, o.posted_channel, o.posted_ts, o.delivered_at IS NOT NULL,
                 json_extract((SELECT q.report_json FROM report_delivery_parts q
                                WHERE q.outbox_id = o.id ORDER BY q.rowid LIMIT 1), '$.sender')
            FROM inbox_items i
@@ -374,8 +384,8 @@ async fn coalesce_target(
     .fetch_optional(pool)
     .await?;
     Ok(row
-        .map(|(outbox_id, session, text, channel, ts, delivered, first_sender)| Anchor {
-            outbox_id, session, text, channel, ts, delivered, first_sender,
+        .map(|(outbox_id, session, platform, text, channel, ts, delivered, first_sender)| Anchor {
+            outbox_id, session, platform, text, channel, ts, delivered, first_sender,
         })
         .filter(|anchor| anchor.text.lines().count() < MAX_COALESCED_LINES))
 }
@@ -447,7 +457,8 @@ async fn coalesce(
     let alert_ref = [report_alert(report)];
     match (anchor.delivered, anchor.channel.as_deref(), anchor.ts.as_deref()) {
         (true, Some(channel), Some(ts)) => {
-            crate::report_feedback::remember_delivered(pool, channel, ts, &alert_ref).await?;
+            crate::report_feedback::remember_delivered(pool, &anchor.platform, channel, ts, &alert_ref)
+                .await?;
         }
         _ => {
             crate::report_feedback::queue_for_outbox(pool, anchor.outbox_id, &alert_ref).await?;
@@ -1343,7 +1354,7 @@ mod tests {
         assert!(delivered(&pool, "k2").await.unwrap());
         // A reply to the edited message names the conversation's alerts.
         let refs: Vec<String> = sqlx::query_scalar(
-            "SELECT alert_ref FROM delivered_alerts WHERE slack_channel = 'UOWNER' AND slack_ts = ? ORDER BY alert_ref",
+            "SELECT alert_ref FROM delivered_alerts WHERE channel = 'UOWNER' AND message_id = ? ORDER BY alert_ref",
         )
         .bind(&posted_ts)
         .fetch_all(&pool).await.unwrap();
@@ -1407,7 +1418,7 @@ mod tests {
     #[cfg(feature = "hub-slack")]
     async fn delivered_alert_rows(pool: &SqlitePool) -> Vec<(String, String, String)> {
         sqlx::query_as(
-            "SELECT slack_channel, slack_ts, alert_ref FROM delivered_alerts ORDER BY alert_ref",
+            "SELECT channel, message_id, alert_ref FROM delivered_alerts ORDER BY alert_ref",
         )
         .fetch_all(pool)
         .await
@@ -1448,7 +1459,7 @@ mod tests {
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert!(rows.iter().all(|(channel, ts, _)| channel == "UOWNER" && ts.starts_with("1700000000.")));
         assert_ne!(rows[0].1, rows[1].1);
-        let alert = crate::report_feedback::alert_for_thread(&pool, "UOWNER", &rows[0].1)
+        let alert = crate::report_feedback::alert_for_thread(&pool, "slack", "UOWNER", &rows[0].1)
             .await
             .unwrap()
             .unwrap();
@@ -1511,7 +1522,7 @@ mod tests {
         // No transport: not posted, but its alert waits on the outbox row.
         assert!(!notify_report(&pool, "owner-dm", &report).await.unwrap());
         let row: (String, String, Option<String>) = sqlx::query_as(
-            "SELECT source, alert_ref, topic_key FROM delivered_alerts WHERE slack_channel = 'outbox'",
+            "SELECT source, alert_ref, topic_key FROM delivered_alerts WHERE channel = 'outbox'",
         )
         .fetch_one(&pool)
         .await

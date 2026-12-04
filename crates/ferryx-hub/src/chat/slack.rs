@@ -175,6 +175,10 @@ fn inbound_from_event(payload: &Value) -> Option<Inbound> {
             .to_owned(),
         text,
         parent_chat_id: None,
+        reply_to_message_id: event
+            .get("thread_ts")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         event_id: event
             .get("client_msg_id")
             .or_else(|| event.get("ts"))
@@ -1304,6 +1308,12 @@ pub async fn finish_outbox_post(session: &super::session::SessionKey, text: &str
     {
         let _ = (session, text, tables);
     }
+}
+
+#[cfg(not(feature = "hub-slack"))]
+pub async fn deliver_omo(channel: &str, thread: Option<&str>, text: &str) -> Result<bool> {
+    let _ = (channel, thread, text);
+    Ok(false)
 }
 
 /// omo-gateway's Slack send (`egress::send`): tables become images first, then each
