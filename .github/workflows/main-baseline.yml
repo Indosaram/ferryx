@@ -1,0 +1,23 @@
+name: main baseline probe
+on:
+  push:
+    branches:
+      - ci/main-baseline-20261203
+jobs:
+  probe:
+    name: origin main ssh activity baseline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install UI dependencies
+        run: |
+          bun install --cwd ui --frozen-lockfile
+      - name: Run the two SSH activity suites only
+        run: |
+          bun --bun --cwd ui vitest run --maxWorkers=1 \
+            src/components/Sidebar.sshActivity.test.tsx \
+            src/state/sshActivity.integration.test.tsx
