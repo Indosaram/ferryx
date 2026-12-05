@@ -7,6 +7,9 @@ use std::{
 
 /// Legacy default soft capacity; `FrameQueue::new` keeps its exact behavior.
 pub const FRAME_QUEUE_CAPACITY: usize = 4;
+/// While dependents are suppressed, ask for a keyframe again this often. It
+/// matches the host's reactive IDR budget, so a retry is never wasted on it.
+const RECOVERY_REREQUEST_INTERVAL: Duration = Duration::from_millis(500);
 /// Upper bound for FPS-scaled capacity.
 pub const FRAME_QUEUE_MAX_CAPACITY: usize = 16;
 /// Preserve the receive instant across asynchronous decoding.
@@ -95,6 +98,9 @@ struct FrameQueueState {
     /// Receive instant at which overload recovery began; the keyframe
     /// request fires once recovery has lasted `idr_defer`.
     pending_request_since: Option<Instant>,
+    /// Last keyframe request issued while recovering. A lost request or a
+    /// lost answering keyframe must not leave the stream waiting forever.
+    last_recovery_request: Option<Instant>,
     /// Previous admitted (receive instant, host timestamp_ms) for jitter.
     last_arrival: Option<(Instant, u32)>,
     /// RFC 3550 style smoothed inter-arrival jitter, in seconds.
@@ -175,6 +181,7 @@ impl FrameQueue {
                 recovering: false,
                 stopped: false,
                 pending_request_since: None,
+                last_recovery_request: None,
                 last_arrival: None,
                 jitter: 0.0,
             }),
@@ -296,6 +303,19 @@ impl FrameQueue {
             state.pending_request_since = None;
         }
         if state.recovering && !key {
+            match state.last_recovery_request {
+                _ if request_keyframe => state.last_recovery_request = Some(received),
+                None => state.last_recovery_request = Some(received),
+                Some(last)
+                    if state.pending_request_since.is_none()
+                        && received.saturating_duration_since(last)
+                            >= RECOVERY_REREQUEST_INTERVAL =>
+                {
+                    request_keyframe = true;
+                    state.last_recovery_request = Some(received);
+                }
+                Some(_) => {}
+            }
             // A retained-prefix lost tail stays attributed as overflow; the
             // legacy drop path already traced its overflow record.
             if drop_backlog || record.event != crate::ReceiverTraceEvent::QueueOverflow {
@@ -312,6 +332,7 @@ impl FrameQueue {
         };
         self.trace.record(now, record);
         state.recovering = false;
+        state.last_recovery_request = None;
         state.frames.push_back(frame);
         self.ready.notify_one();
         Ok(request_keyframe)
@@ -374,6 +395,9 @@ impl FrameQueue {
         state.frames.clear();
         // A deferred overload request is due now: no decodable picture remains.
         let request = !state.recovering || state.pending_request_since.take().is_some();
+        if request {
+            state.last_recovery_request = Some(Instant::now());
+        }
         let mut record = crate::ReceiverTraceRecord::new(crate::ReceiverTraceEvent::DecodeFailed);
         record.result = i32::from(request);
         self.trace.record(Instant::now(), record);
@@ -544,6 +568,48 @@ mod tests {
         assert_eq!(ids(&queue), [0, 1, 2, 3]);
         assert!(!queue.push(frame_at(8, true, t0)).unwrap());
         assert!(!queue.push(frame_at(9, false, t0)).unwrap());
+        assert_eq!(ids(&queue), [8, 9]);
+    }
+
+    #[test]
+    fn recovery_re_requests_keyframe_until_one_arrives() {
+        let t0 = Instant::now();
+        let queue = deferred(2, PlayoutMode::Immediate);
+        assert!(!queue.push(frame_at(0, true, t0)).unwrap());
+        // A gap drops the reference: one immediate request.
+        assert!(queue.push(frame_at(2, false, t0)).unwrap());
+        // The answering keyframe is lost too; dependents keep arriving.
+        assert!(!queue
+            .push(frame_at(3, false, t0 + Duration::from_millis(100)))
+            .unwrap());
+        assert!(!queue
+            .push(frame_at(
+                4,
+                false,
+                t0 + RECOVERY_REREQUEST_INTERVAL - Duration::from_millis(1)
+            ))
+            .unwrap());
+        // Still waiting after the interval: ask again, then pace the next ask.
+        assert!(queue
+            .push(frame_at(5, false, t0 + RECOVERY_REREQUEST_INTERVAL))
+            .unwrap());
+        assert!(!queue
+            .push(frame_at(
+                6,
+                false,
+                t0 + RECOVERY_REREQUEST_INTERVAL + Duration::from_millis(10)
+            ))
+            .unwrap());
+        assert!(queue
+            .push(frame_at(7, false, t0 + RECOVERY_REREQUEST_INTERVAL * 2))
+            .unwrap());
+        assert_eq!(ids(&queue), Vec::<u32>::new());
+        // A keyframe ends recovery; later dependents never trigger a request.
+        let t1 = t0 + RECOVERY_REREQUEST_INTERVAL * 2;
+        assert!(!queue.push(frame_at(8, true, t1)).unwrap());
+        assert!(!queue
+            .push(frame_at(9, false, t1 + RECOVERY_REREQUEST_INTERVAL * 4))
+            .unwrap());
         assert_eq!(ids(&queue), [8, 9]);
     }
 

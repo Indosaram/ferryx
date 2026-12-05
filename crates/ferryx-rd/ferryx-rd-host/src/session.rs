@@ -7083,6 +7083,7 @@ impl UdpSender {
         if pending.frame.is_key_frame {
             self.needs_keyframe = false;
             self.last_idr_request = None;
+            self.idr_limiter.keyframe_sent();
         }
         Ok(())
     }
@@ -7129,6 +7130,9 @@ impl UdpSender {
     }
 
     fn request_recovery(&mut self, pipeline: &PipelineSlot, now: Instant) {
+        if self.idr_limiter.owed() {
+            self.needs_keyframe = true;
+        }
         if self.needs_keyframe
             && self
                 .last_idr_request
@@ -7138,9 +7142,15 @@ impl UdpSender {
                 .as_ref()
                 .is_some_and(|pending| pending.frame.is_key_frame)
         {
-            self.last_idr_request = Some(now);
-            if let Err(error) = request_forced_idr(&self.idr_limiter, pipeline, now) {
-                warn!(%error, "transport IDR request failed");
+            match request_forced_idr(&self.idr_limiter, pipeline, now) {
+                // Only a granted request starts the retry clock; a rejected one is
+                // owed by the limiter and retried as soon as its budget opens.
+                Ok(true) => self.last_idr_request = Some(now),
+                Ok(false) => {}
+                Err(error) => {
+                    self.last_idr_request = Some(now);
+                    warn!(%error, "transport IDR request failed");
+                }
             }
         }
     }
@@ -8488,6 +8498,64 @@ mod tests {
         }
         event.event_type = ferryx_rd_proto::InputEventType::KeyUp;
         assert!(input_ack(7, &event, true).unwrap().success);
+    }
+
+    #[test]
+    fn client_request_rejected_by_budget_is_retried_until_a_keyframe_is_sent() {
+        struct Recovery(Arc<AtomicUsize>);
+        impl MediaHandle for Recovery {
+            fn force_key_frame(&self) -> Result<(), SessionError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn update_bitrate(&self, _: u32) -> Result<(), SessionError> {
+                Ok(())
+            }
+            fn stop(&mut self) {}
+        }
+        let requests = Arc::new(AtomicUsize::new(0));
+        let pipeline: PipelineSlot =
+            Arc::new(Mutex::new(Some(Box::new(Recovery(requests.clone())))));
+        let limiter = Arc::new(crate::idr::ForcedIdrLimiter::default());
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = tx.local_addr().unwrap();
+        let mut cipher =
+            DatagramCipher::derive(&[1; 32], &[2; 16], Direction::HostToClient).unwrap();
+        let mut sender = UdpSender {
+            idr_limiter: Arc::clone(&limiter),
+            ..Default::default()
+        };
+        let now = Instant::now();
+        // The host's own recovery IDR spends the shared budget and is sent.
+        assert!(request_forced_idr(&limiter, &pipeline, now).unwrap());
+        let key = |at: Instant| VideoFrame {
+            data: vec![1],
+            is_key_frame: true,
+            capture_at: at,
+            encode_started_at: at,
+            encode_completed_at: Instant::now(),
+        };
+        sender
+            .send_frame(&tx, peer, &mut cipher, 1, 1, key(now), now)
+            .unwrap();
+        // The client lost that keyframe and asks again inside the budget window.
+        assert!(!request_forced_idr(&limiter, &pipeline, now + Duration::from_millis(40)).unwrap());
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        // The sender owes it a keyframe: nothing more inside the window, one once it opens.
+        sender.request_recovery(&pipeline, now + Duration::from_millis(100));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        sender.request_recovery(&pipeline, now + IDR_RETRY_INTERVAL);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert!(sender.needs_keyframe);
+        // Sending the answering keyframe settles the debt; no further requests.
+        let later = now + IDR_RETRY_INTERVAL;
+        sender
+            .send_frame(&tx, peer, &mut cipher, 1, 1, key(later), later)
+            .unwrap();
+        assert!(!sender.needs_keyframe);
+        assert!(!limiter.owed());
+        sender.request_recovery(&pipeline, now + IDR_RETRY_INTERVAL * 3);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
     }
 
     #[test]
