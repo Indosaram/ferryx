@@ -338,6 +338,7 @@ function KeyButton({
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const repeatIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const holdTriggeredRef = useRef(false);
+  const activePointerIdRef = useRef<number | null>(null);
   const interruptCleanupRef = useRef<(() => void) | null>(null);
 
   const onClickRef = useRef(onClick);
@@ -347,7 +348,15 @@ function KeyButton({
   onRepeatTickRef.current = onRepeatTick;
   onHoldRef.current = onHold;
 
-  const stopHold = useCallback(() => {
+  const stopHold = useCallback((pointerId?: number): boolean => {
+    if (
+      pointerId !== undefined &&
+      activePointerIdRef.current !== null &&
+      activePointerIdRef.current !== pointerId
+    ) {
+      return false;
+    }
+    activePointerIdRef.current = null;
     if (holdTimerRef.current !== null) {
       clearTimeout(holdTimerRef.current);
       holdTimerRef.current = null;
@@ -360,13 +369,17 @@ function KeyButton({
       interruptCleanupRef.current();
       interruptCleanupRef.current = null;
     }
+    return true;
   }, []);
 
-  useEffect(() => stopHold, [stopHold]);
+  useEffect(() => () => stopHold(), [stopHold]);
 
   const attachInterruptListeners = () => {
     if (interruptCleanupRef.current !== null) return;
-    const onInterrupt = () => stopHold();
+    const onInterrupt = () => {
+      stopHold();
+      holdTriggeredRef.current = false;
+    };
     window.addEventListener("blur", onInterrupt);
     document.addEventListener("visibilitychange", onInterrupt);
     interruptCleanupRef.current = () => {
@@ -391,6 +404,7 @@ function KeyButton({
         stopHold();
         holdTriggeredRef.current = false;
         if (!onRepeatTickRef.current && !onHoldRef.current) return;
+        activePointerIdRef.current = e.pointerId;
         attachInterruptListeners();
         if (onRepeatTickRef.current) {
           holdTimerRef.current = setTimeout(() => {
@@ -409,9 +423,15 @@ function KeyButton({
           }, HOLD_ENTER_DELAY_MS);
         }
       }}
-      onPointerUp={stopHold}
-      onPointerCancel={stopHold}
-      onPointerLeave={stopHold}
+      onPointerUp={(e) => {
+        stopHold(e.pointerId);
+      }}
+      onPointerCancel={(e) => {
+        if (stopHold(e.pointerId)) holdTriggeredRef.current = false;
+      }}
+      onPointerLeave={(e) => {
+        if (stopHold(e.pointerId)) holdTriggeredRef.current = false;
+      }}
       title={title}
       aria-label={ariaLabel}
       aria-pressed={pressed}

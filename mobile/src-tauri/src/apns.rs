@@ -249,31 +249,35 @@ mod ios {
                 extern "C-unwind" fn did_register(
                     _this: &AnyObject,
                     _cmd: Sel,
+                    _application: *mut AnyObject,
                     device_token: *mut AnyObject,
                 ) {
                     if device_token.is_null() {
                         handle_failure("APNs returned an empty device token".into());
                         return;
                     }
-                    // SAFETY: the delegate passes a live NSData for the token.
+                    // SAFETY: the delegate passes a live NSData for the token as the second
+                    // Objective-C argument (`application:didRegisterForRemoteNotificationsWithDeviceToken:`).
                     let data = unsafe { &*(device_token as *const objc2_foundation::NSData) };
                     handle_token(&nsdata_bytes(data));
                 }
                 extern "C-unwind" fn did_fail(
                     _this: &AnyObject,
                     _cmd: Sel,
+                    _application: *mut AnyObject,
                     error: *mut AnyObject,
                 ) {
                     let reason = if error.is_null() {
                         "APNs registration failed".to_string()
                     } else {
-                        // SAFETY: the delegate passes a live NSError on failure.
+                        // SAFETY: the delegate passes a live NSError as the second Objective-C
+                        // argument (`application:didFailToRegisterForRemoteNotificationsWithError:`).
                         let error = unsafe { &*(error as *const objc2_foundation::NSError) };
                         format!("APNs registration failed: {}", error.localizedDescription())
                     };
                     handle_failure(reason);
                 }
-                const VOID_OBJECT: &CStr = c"v@:@";
+                const VOID_APP_OBJECT: &CStr = c"v@:@@";
                 let registered_sel =
                     Sel::register(c"application:didRegisterForRemoteNotificationsWithDeviceToken:");
                 let failed_sel = Sel::register(c"application:didFailToRegisterForRemoteNotificationsWithError:");
@@ -284,19 +288,19 @@ mod ios {
                     raw,
                     registered_sel,
                     std::mem::transmute::<
-                        extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject),
+                        extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject, *mut AnyObject),
                         objc2::runtime::Imp,
                     >(did_register),
-                    VOID_OBJECT.as_ptr(),
+                    VOID_APP_OBJECT.as_ptr(),
                 );
                 let added_failed = objc2::ffi::class_addMethod(
                     raw,
                     failed_sel,
                     std::mem::transmute::<
-                        extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject),
+                        extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject, *mut AnyObject),
                         objc2::runtime::Imp,
                     >(did_fail),
-                    VOID_OBJECT.as_ptr(),
+                    VOID_APP_OBJECT.as_ptr(),
                 );
                 record_launch_note(&format!(
                     "class_addMethod didRegisterForRemoteNotificationsWithDeviceToken: {}",

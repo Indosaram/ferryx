@@ -29,6 +29,28 @@ pub(super) struct TcpForwardQuery {
     token: Option<String>,
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let normalized = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if normalized == "localhost" {
+        return true;
+    }
+    normalized
+        .parse::<std::net::IpAddr>()
+        .map_or(false, |ip| ip.is_loopback())
+}
+
+fn allow_non_loopback_forward() -> bool {
+    matches!(
+        std::env::var("FERRYX_ALLOW_NON_LOOPBACK_TCP_FORWARD")
+            .ok()
+            .as_deref(),
+        Some("1") | Some("true")
+    )
+}
+
 pub fn validate_forward_target(host: Option<&str>, port: u16) -> Result<(String, u16), &'static str> {
     if port == 0 {
         return Err("Target port must be between 1 and 65535");
@@ -39,6 +61,13 @@ pub fn validate_forward_target(host: Option<&str>, port: u16) -> Result<(String,
         return Err("Invalid target host");
     }
     Ok((trimmed.to_owned(), port))
+}
+
+fn validate_server_forward_policy(host: &str) -> Result<(), &'static str> {
+    if !is_loopback_host(host) && !allow_non_loopback_forward() {
+        return Err("Only loopback targets are allowed for TCP forwarding by default");
+    }
+    Ok(())
 }
 
 pub(super) async fn ws_tcp_forward_handler(
@@ -67,6 +96,8 @@ pub(super) async fn ws_tcp_forward_handler(
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
     let (target_host, target_port) = validate_forward_target(query.host.as_deref(), query.port)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg.into()))?;
+    validate_server_forward_policy(&target_host)
+        .map_err(|msg| (StatusCode::FORBIDDEN, msg.into()))?;
 
     let tcp_stream = match tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -116,6 +147,11 @@ mod tests {
     async fn tcp_forward_validates_auth_and_bridges_bidirectional_bytes() {
         assert!(validate_forward_target(Some("127.0.0.1"), 0).is_err());
         assert!(validate_forward_target(Some("bad host"), 8080).is_err());
+        assert!(validate_server_forward_policy("169.254.169.254").is_err());
+        assert!(validate_server_forward_policy("10.0.0.1").is_err());
+        assert!(validate_server_forward_policy("127.0.0.1").is_ok());
+        assert!(validate_server_forward_policy("localhost").is_ok());
+        assert!(validate_server_forward_policy("::1").is_ok());
         assert_eq!(
             validate_forward_target(None, 5432).unwrap(),
             ("127.0.0.1".into(), 5432)

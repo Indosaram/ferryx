@@ -618,39 +618,46 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             .unwrap();
         let capabilities: serde_json::Value =
             serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+        let mut expected_capabilities = vec![
+            "directoryBrowseV1",
+            "machineWorkspaceV1",
+            "managedWorktreesV1",
+            "pairedPasteUploadV1",
+            "pairedPasteUploadV2",
+            "pairedFileReadV1",
+            "pairedFileWriteV1",
+            "pairedFileListV1",
+            "pairedFileMkdirV1",
+            "layoutSyncV1",
+            "repoDiscoveryV1",
+            "resourceUsageV1",
+            "terminalCreateV1",
+            "terminalStreamV1",
+            "terminalContinueV1",
+            "referenceHistoryDeltaV1",
+            "referencePayloadV1",
+            "referenceComposerControlV1",
+            "dagStreamingV1",
+            "socket_forward_v1",
+            "execV1",
+            "tcp_forward_v1",
+            "agentControlV1",
+            "agentControlRemoteV1",
+            "agentControlEpochCursorV1",
+            "agentControlReceiptsV1",
+            "agentControlAckV1",
+            "agentControlEpisodeAckV1",
+            "supervisorFenceV1",
+            "agentControlSpawnV1",
+            "browserRemoteV1",
+        ];
+        #[cfg(feature = "remote-desktop")]
+        if request_state.remote_desktop.is_capable().await {
+            expected_capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
+        }
         assert_eq!(
             capabilities["capabilities"],
-            serde_json::json!([
-                "directoryBrowseV1",
-                "machineWorkspaceV1",
-                "managedWorktreesV1",
-                "pairedPasteUploadV1",
-                "pairedPasteUploadV2",
-                "pairedFileReadV1",
-                "pairedFileWriteV1",
-                "pairedFileListV1",
-                "pairedFileMkdirV1",
-                "layoutSyncV1",
-                "repoDiscoveryV1",
-                "resourceUsageV1",
-                "terminalCreateV1",
-                "terminalStreamV1",
-                "terminalContinueV1",
-                "referenceHistoryDeltaV1",
-                "referencePayloadV1",
-                "referenceComposerControlV1",
-                "dagStreamingV1",
-                "socket_forward_v1",
-                "agentControlV1",
-                "agentControlRemoteV1",
-                "agentControlEpochCursorV1",
-                "agentControlReceiptsV1",
-                "agentControlAckV1",
-                "agentControlEpisodeAckV1",
-                "supervisorFenceV1",
-                "agentControlSpawnV1",
-                "browserRemoteV1"
-            ])
+            serde_json::json!(expected_capabilities)
         );
         // Subscribe before triggering work; revocation must win while enumeration is blocked.
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();

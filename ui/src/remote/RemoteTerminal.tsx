@@ -2080,6 +2080,8 @@ export function RemoteTerminal({
         remoteDeltaY = stepDeltaY;
       }
 
+      const rawScrollDeltaY = remoteDeltaY;
+
       if (touchGestureRef.current === "scroll" && remoteDeltaY !== 0 && keyboardOpen && !followHostSize && grid && cellMetrics.height > 0) {
         const surface = surfaceRef.current;
         const visibleHeight = surface?.clientHeight ?? 0;
@@ -2100,7 +2102,7 @@ export function RemoteTerminal({
 
       if (touchGestureRef.current === "scroll") {
         if (moveDt > 0 && moveDt < 100) {
-          const instantVelocity = remoteDeltaY / moveDt;
+          const instantVelocity = rawScrollDeltaY / moveDt;
           touchVelocityYRef.current =
             touchVelocityYRef.current === 0
               ? instantVelocity
@@ -2202,8 +2204,28 @@ export function RemoteTerminal({
           const now = Date.now();
           const dt = Math.min(64, Math.max(1, now - prevFrameMs));
           prevFrameMs = now;
-          remainderPx += velocity * dt;
+          let stepPx = velocity * dt;
           velocity *= Math.pow(0.94, dt / 16.67);
+
+          if (keyboardOpen && !followHostSize && grid && stepPx !== 0) {
+            const surface = surfaceRef.current;
+            const visibleHeight = surface?.clientHeight ?? 0;
+            const maxLocalTop = visibleHeight > 0 ? Math.max(0, grid.rows * cellHeight - visibleHeight) : 0;
+            if (surface && maxLocalTop > 0) {
+              const currentTop = surface.scrollTop;
+              const nextTop = Math.min(maxLocalTop, Math.max(0, currentTop - stepPx));
+              const consumedPx = currentTop - nextTop;
+              surface.scrollTop = nextTop;
+              const cursorTargetTop = Math.min(
+                maxLocalTop,
+                Math.max(0, (grid.cursor.y + 1) * cellHeight - visibleHeight),
+              );
+              localScrollPinnedRef.current = nextTop < cursorTargetTop - 1;
+              stepPx -= consumedPx;
+            }
+          }
+
+          remainderPx += stepPx;
 
           if (now - lastEmitMs >= 33) {
             const rawRows = Math.trunc(-remainderPx / cellHeight);

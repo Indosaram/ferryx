@@ -178,7 +178,16 @@ describe("remote sidebar on a phone", () => {
     const machine = section("this-mac", "ok", true);
     const row = machine.model?.projects[0]?.worktrees[0];
     if (!row) throw new Error("expected worktree fixture");
-    row.pullRequest = { prNumber: 42, state: "open", url: "https://github.com/Indosaram/ferryx/pull/42" };
+    row.pullRequest = {
+      laneKey: "lane-1",
+      repo: "Indosaram/ferryx",
+      prNumber: 42,
+      title: "Fix mobile layout",
+      state: "open",
+      headBranch: "feat/mobile",
+      url: "https://github.com/Indosaram/ferryx/pull/42",
+      observedAt: "2026-12-05T00:00:00Z",
+    };
     render(<RemoteSidebar sections={[machine]} density="touch" groupedTouch pending={null} onSelect={() => undefined} view="worktrees" />);
 
     const link = screen.getByRole("link", { name: "#42" });

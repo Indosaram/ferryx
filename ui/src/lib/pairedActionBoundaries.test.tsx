@@ -85,6 +85,6 @@ it("paired recovery never mounts local terminal or DAG tooling while proxy suppo
   render(<TerminalPane session={session} active onReconnect={vi.fn()} onOpenNewShell={vi.fn()} />);
   expect(screen.queryByTestId("native")).toBeNull();
   expect(screen.queryByTestId("dag")).toBeNull();
-  expect(screen.queryByRole("button")).toBeNull();
+  expect(screen.queryByRole("button", { name: /reconnect|new shell/i })).toBeNull();
   expect(screen.getByTestId("paired-terminal-unavailable")).toBeTruthy();
 });

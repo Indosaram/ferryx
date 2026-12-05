@@ -219,6 +219,15 @@ describe("RemoteClient event stream lifecycle & mobile foreground recovery", () 
     expect(firstSocket.close).toHaveBeenCalledTimes(1);
     expect(MockSocket.instances).toHaveLength(2);
 
+    // A rapid online event right after the replacement socket opens must not churn it.
+    const secondSocket = MockSocket.instances[1];
+    secondSocket.onopen?.();
+    window.dispatchEvent(new Event("online"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(secondSocket.close).not.toHaveBeenCalled();
+    expect(MockSocket.instances).toHaveLength(2);
+
     unsub();
     client.dispose();
   });

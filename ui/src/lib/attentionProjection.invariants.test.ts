@@ -559,6 +559,7 @@ describe("UI single-source attention projection architectural invariants", () =>
       nowMs: NOW,
       snapshot,
       workspaces,
+      expectedKeys: [],
       peerWindows: [{
         windowId: "ws-closing",
         updatedAtMs: NOW - 1_000,
