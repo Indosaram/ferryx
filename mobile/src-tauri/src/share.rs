@@ -3,6 +3,16 @@
 //! download handler, so this is the supervisor transcript's export route on the iPhone.
 //! Resolves `true` only when the user completed a share or save; a dismissed sheet is `false`.
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_EXPORT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Returns a per-invocation staging directory so overlapping exports never share or delete
+/// another open share sheet's file.
+fn unique_export_dir() -> PathBuf {
+    let seq = NEXT_EXPORT_ID.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("ferryx-export-{}-{seq}", std::process::id()))
+}
 
 /// A plain file name: no path parts, no leading dot, short, ASCII-safe.
 pub fn plain_file_name(name: &str) -> bool {
@@ -48,7 +58,7 @@ fn present(window: &tauri::WebviewWindow, path: PathBuf) -> Result<tauri::async_
             if controller.is_null() {
                 let _ = sender.try_send(false);
                 return;
-            }
+            };
             // SAFETY: the pointer is the live UIViewController Tauri owns for this window.
             let controller: &UIViewController = unsafe { &*(controller as *const UIViewController) };
             let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
@@ -80,7 +90,7 @@ pub async fn share_text_file(
     file_name: String,
     text: String,
 ) -> Result<bool, String> {
-    let dir = std::env::temp_dir().join(format!("ferryx-export-{}", std::process::id()));
+    let dir = unique_export_dir();
     let path = stage(&dir, &file_name, &text)?;
     let outcome = share_staged(&window, path).await;
     let _ = std::fs::remove_dir_all(&dir);
@@ -113,8 +123,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn each_export_gets_its_own_staging_directory() {
+        let first = unique_export_dir();
+        let second = unique_export_dir();
+        assert_ne!(first, second);
+        let p1 = stage(&first, "transcript.txt", "one").unwrap();
+        let p2 = stage(&second, "transcript.txt", "two").unwrap();
+        std::fs::remove_dir_all(&first).unwrap();
+        assert!(!p1.exists());
+        assert_eq!(
+            std::fs::read_to_string(&p2).ok().as_deref(),
+            Some("two"),
+            "removing one export's staging directory must leave concurrent exports intact"
+        );
+        let _ = std::fs::remove_dir_all(&second);
+    }
+
     fn tempdir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ferryx-share-test-{}", std::process::id()));
+        let dir = unique_export_dir();
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }

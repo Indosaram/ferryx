@@ -7,7 +7,7 @@ import {
   Lock,
   SlidersHorizontal,
 } from "lucide-react";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 
 export type DockModifierState = "off" | "oneshot" | "locked";
 
@@ -19,6 +19,15 @@ export const NO_DOCK_MODIFIERS: DockModifiers = { ctrl: "off", alt: "off", shift
 
 /** A second tap on a one-shot modifier within this window locks it. */
 export const MODIFIER_LOCK_WINDOW_MS = 350;
+
+/** Delay before a held navigation key starts repeating. */
+export const HOLD_REPEAT_DELAY_MS = 380;
+
+/** Cadence between repeated navigation key emissions while held. */
+export const HOLD_REPEAT_INTERVAL_MS = 65;
+
+/** Hold threshold on Enter for opening multi-line input. */
+export const HOLD_ENTER_DELAY_MS = 380;
 
 /** Advance one modifier through off -> one-shot -> (double tap) locked -> off. */
 export function nextModifierState(
@@ -83,6 +92,8 @@ type MobileKeyDockProps = {
   /** Shows the Line input toggle when both are provided. */
   inputMode?: TerminalInputMode;
   onInputModeChange?: (mode: TerminalInputMode) => void;
+  /** Invoked when Enter is held past HOLD_ENTER_DELAY_MS; defaults to opening Line input when available. */
+  onHoldEnter?: () => void;
   /** One row only (navigation keys move behind More), for when a text field already takes space. */
   compact?: boolean;
   /** The soft keyboard already sits over the home indicator, so the bottom safe-area inset is dropped. */
@@ -100,6 +111,7 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
   onModifiersChange,
   inputMode,
   onInputModeChange,
+  onHoldEnter,
   compact = false,
   keyboardOpen = false,
 }) => {
@@ -107,8 +119,11 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
   const [ownModifiers, setOwnModifiers] = useState<DockModifiers>(NO_DOCK_MODIFIERS);
   const lastTapRef = useRef<Record<DockModifierName, number>>({ ctrl: 0, alt: 0, shift: 0 });
   const modifiers = controlledModifiers ?? ownModifiers;
+  const modifiersRef = useRef<DockModifiers>(modifiers);
+  modifiersRef.current = modifiers;
 
   const updateModifiers = (next: DockModifiers) => {
+    modifiersRef.current = next;
     if (controlledModifiers === undefined) setOwnModifiers(next);
     onModifiersChange?.(next);
   };
@@ -124,23 +139,37 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
   };
 
   const toggleModifier = (name: DockModifierName) => {
+    const current = modifiersRef.current;
     vibrate();
     const now = Date.now();
     const sinceLastTap = now - lastTapRef.current[name];
     lastTapRef.current[name] = now;
-    updateModifiers({ ...modifiers, [name]: nextModifierState(modifiers[name], sinceLastTap) });
+    updateModifiers({ ...current, [name]: nextModifierState(current[name], sinceLastTap) });
   };
 
-  const triggerKey = (action: string) => {
-    vibrate();
+  const triggerKey = (action: string, options?: { haptic?: boolean }) => {
+    if (options?.haptic !== false) vibrate();
     if (FIXED_CHORD_ACTIONS.has(action)) {
       onSendKey(action);
       return;
     }
-    const prefix = modifierPrefix(modifiers);
-    if (prefix.length > 0) updateModifiers(releaseOneShotModifiers(modifiers));
+    const current = modifiersRef.current;
+    const prefix = modifierPrefix(current);
+    if (prefix.length > 0) updateModifiers(releaseOneShotModifiers(current));
     onSendKey(`${prefix}${action}`);
   };
+
+  const holdEnterAction = onHoldEnter
+    ? () => {
+        vibrate();
+        onHoldEnter();
+      }
+    : inputMode === "direct" && onInputModeChange
+    ? () => {
+        vibrate();
+        onInputModeChange("line");
+      }
+    : undefined;
 
   const showNavigationRow = !compact || isExpanded;
 
@@ -154,13 +183,22 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
           <KeyButton label="~" onClick={() => triggerKey("~")} />
           <KeyButton label="`" onClick={() => triggerKey("`")} />
           <KeyButton label="|" onClick={() => triggerKey("|")} />
-          <KeyButton label="/" onClick={() => triggerKey("/")} />
           <KeyButton label="\" onClick={() => triggerKey("\\")} />
           <KeyButton label="-" onClick={() => triggerKey("-")} />
           <KeyButton label="_" onClick={() => triggerKey("_")} />
           <KeyButton label="=" onClick={() => triggerKey("=")} />
-          <KeyButton label="PgUp" ariaLabel="Page up" onClick={() => triggerKey("pageup")} />
-          <KeyButton label="PgDn" ariaLabel="Page down" onClick={() => triggerKey("pagedown")} />
+          <KeyButton
+            label="PgUp"
+            ariaLabel="Page up"
+            onClick={() => triggerKey("pageup")}
+            onRepeatTick={() => triggerKey("pageup", { haptic: false })}
+          />
+          <KeyButton
+            label="PgDn"
+            ariaLabel="Page down"
+            onClick={() => triggerKey("pagedown")}
+            onRepeatTick={() => triggerKey("pagedown", { haptic: false })}
+          />
           <KeyButton label="Home" onClick={() => triggerKey("home")} />
           <KeyButton label="End" onClick={() => triggerKey("end")} />
           <KeyButton label="Ctrl-Z" onClick={() => triggerKey("ctrl-z")} />
@@ -200,16 +238,37 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
 
       {showNavigationRow ? (
         <div data-testid="mobile-key-dock-navigation" className="grid grid-cols-[repeat(auto-fill,minmax(2.75rem,1fr))] gap-1 px-2 pt-1">
-          <KeyButton icon={<ArrowLeft className={ARROW_ICON} aria-hidden="true" />} ariaLabel="Left" onClick={() => triggerKey("left")} />
-          <KeyButton icon={<ArrowUp className={ARROW_ICON} aria-hidden="true" />} ariaLabel="Up" onClick={() => triggerKey("up")} />
-          <KeyButton icon={<ArrowDown className={ARROW_ICON} aria-hidden="true" />} ariaLabel="Down" onClick={() => triggerKey("down")} />
-          <KeyButton icon={<ArrowRight className={ARROW_ICON} aria-hidden="true" />} ariaLabel="Right" onClick={() => triggerKey("right")} />
+          <KeyButton
+            icon={<ArrowLeft className={ARROW_ICON} aria-hidden="true" />}
+            ariaLabel="Left"
+            onClick={() => triggerKey("left")}
+            onRepeatTick={() => triggerKey("left", { haptic: false })}
+          />
+          <KeyButton
+            icon={<ArrowUp className={ARROW_ICON} aria-hidden="true" />}
+            ariaLabel="Up"
+            onClick={() => triggerKey("up")}
+            onRepeatTick={() => triggerKey("up", { haptic: false })}
+          />
+          <KeyButton
+            icon={<ArrowDown className={ARROW_ICON} aria-hidden="true" />}
+            ariaLabel="Down"
+            onClick={() => triggerKey("down")}
+            onRepeatTick={() => triggerKey("down", { haptic: false })}
+          />
+          <KeyButton
+            icon={<ArrowRight className={ARROW_ICON} aria-hidden="true" />}
+            ariaLabel="Right"
+            onClick={() => triggerKey("right")}
+            onRepeatTick={() => triggerKey("right", { haptic: false })}
+          />
+          <KeyButton label="/" title="Slash" onClick={() => triggerKey("/")} />
           <KeyButton
             icon={<CornerDownLeft className={ARROW_ICON} aria-hidden="true" />}
             ariaLabel="Enter"
-            title="Enter"
+            title={holdEnterAction ? "Enter (hold for multi-line input)" : "Enter"}
             onClick={() => triggerKey("enter")}
-            className="col-span-2"
+            onHold={holdEnterAction}
           />
         </div>
       ) : null}
@@ -252,6 +311,8 @@ function KeyButton({
   icon,
   active,
   onClick,
+  onRepeatTick,
+  onHold,
   className = "",
   title,
   ariaLabel,
@@ -264,6 +325,8 @@ function KeyButton({
   icon?: React.ReactNode;
   active?: boolean;
   onClick: () => void;
+  onRepeatTick?: () => void;
+  onHold?: () => void;
   className?: string;
   title?: string;
   ariaLabel?: string;
@@ -272,13 +335,83 @@ function KeyButton({
   testId?: string;
   indicator?: React.ReactNode;
 }) {
+  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const repeatIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const holdTriggeredRef = useRef(false);
+  const interruptCleanupRef = useRef<(() => void) | null>(null);
+
+  const onClickRef = useRef(onClick);
+  const onRepeatTickRef = useRef(onRepeatTick);
+  const onHoldRef = useRef(onHold);
+  onClickRef.current = onClick;
+  onRepeatTickRef.current = onRepeatTick;
+  onHoldRef.current = onHold;
+
+  const stopHold = useCallback(() => {
+    if (holdTimerRef.current !== null) {
+      clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    if (repeatIntervalRef.current !== null) {
+      clearInterval(repeatIntervalRef.current);
+      repeatIntervalRef.current = null;
+    }
+    if (interruptCleanupRef.current !== null) {
+      interruptCleanupRef.current();
+      interruptCleanupRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => stopHold, [stopHold]);
+
+  const attachInterruptListeners = () => {
+    if (interruptCleanupRef.current !== null) return;
+    const onInterrupt = () => stopHold();
+    window.addEventListener("blur", onInterrupt);
+    document.addEventListener("visibilitychange", onInterrupt);
+    interruptCleanupRef.current = () => {
+      window.removeEventListener("blur", onInterrupt);
+      document.removeEventListener("visibilitychange", onInterrupt);
+    };
+  };
+
   return (
     <button
       type="button"
-      onClick={onClick}
+      onClick={() => {
+        if (holdTriggeredRef.current) {
+          holdTriggeredRef.current = false;
+          return;
+        }
+        onClick();
+      }}
       onPointerDown={(e) => {
         e.preventDefault();
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+        stopHold();
+        holdTriggeredRef.current = false;
+        if (!onRepeatTickRef.current && !onHoldRef.current) return;
+        attachInterruptListeners();
+        if (onRepeatTickRef.current) {
+          holdTimerRef.current = setTimeout(() => {
+            holdTimerRef.current = null;
+            holdTriggeredRef.current = true;
+            onClickRef.current();
+            repeatIntervalRef.current = setInterval(() => {
+              onRepeatTickRef.current?.();
+            }, HOLD_REPEAT_INTERVAL_MS);
+          }, HOLD_REPEAT_DELAY_MS);
+        } else if (onHoldRef.current) {
+          holdTimerRef.current = setTimeout(() => {
+            holdTimerRef.current = null;
+            holdTriggeredRef.current = true;
+            onHoldRef.current?.();
+          }, HOLD_ENTER_DELAY_MS);
+        }
       }}
+      onPointerUp={stopHold}
+      onPointerCancel={stopHold}
+      onPointerLeave={stopHold}
       title={title}
       aria-label={ariaLabel}
       aria-pressed={pressed}

@@ -624,6 +624,47 @@ describe("mobile terminal input lifecycle", () => {
     expect(Socket.latest.send).toHaveBeenCalledWith(JSON.stringify({ type: "resize", cols: 80, rows: 30 }));
   });
 
+  it("lets touch drag inspect upper rows clipped by an open soft keyboard, holds position across streaming frames, and resumes cursor follow on input", () => {
+    const listeners = new Set<() => void>();
+    const viewport = {
+      height: 300,
+      addEventListener: (_: string, listener: () => void) => listeners.add(listener),
+      removeEventListener: (_: string, listener: () => void) => listeners.delete(listener),
+    };
+    vi.stubGlobal("visualViewport", viewport);
+    vi.stubGlobal("innerHeight", 800);
+
+    render(<RemoteTerminal sessionId="a" token="token-a" />);
+    const surfaceEl = grid();
+    Object.defineProperty(surfaceEl, "clientHeight", { configurable: true, get: () => 200 });
+
+    establishReady(19);
+    // 20 rows * 20px = 400px total height inside 200px visible height -> cursor at y=19 pins scrollTop=200.
+    expect(surfaceEl.scrollTop).toBe(200);
+
+    // Drag downward (+120px) to inspect hidden upper rows: pans local scrollTop from 200 -> 80 without remote scroll.
+    fireEvent.touchStart(surfaceEl, { touches: touch(100) });
+    fireEvent.touchMove(surfaceEl, { touches: touch(220) });
+    fireEvent.touchEnd(surfaceEl, { touches: [], changedTouches: touch(220) });
+
+    expect(surfaceEl.scrollTop).toBe(80);
+    expect(Socket.latest.send).not.toHaveBeenCalledWith(expect.stringMatching(/"type":"scroll"/));
+
+    // A streaming grid update at cursor y=19 does not yank scrollTop away from the user's inspection position.
+    frame(19);
+    expect(surfaceEl.scrollTop).toBe(80);
+
+    // Typing resumes following the cursor above the keyboard.
+    fireEvent.input(sink(), { target: { value: "a" }, inputType: "insertText" });
+    frame(19);
+    expect(surfaceEl.scrollTop).toBe(200);
+
+    // Closing the keyboard resets scrollTop to 0.
+    viewport.height = 800;
+    act(() => listeners.forEach((listener) => listener()));
+    expect(surfaceEl.scrollTop).toBe(0);
+  });
+
   it("copies the visible screen text from the options sheet", async () => {
     // Given: a grid with two rows of output
     const writeText = vi.fn(async () => {});
