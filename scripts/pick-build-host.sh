@@ -126,14 +126,14 @@ PY
   esac
 }
 
-best=""; best_score=999999
+best=""; best_score=999999; best_prio=-1
 if [ ! -f "$HOSTS_FILE" ]; then
   echo "no build-host config at $HOSTS_FILE" >&2
   echo "create it with one host per line: <name> <transport> <target>" >&2
   exit 4
 fi
 
-while read -r h transport target disk_gb ram_gb _rest; do
+while read -r h transport target f4 f5 _rest; do
   case "$h" in ''|'#'*) continue ;; esac
   [ -n "${target:-}" ] || { echo "$h: malformed line in $HOSTS_FILE" >&2; continue; }
   fx_valid_host "$h" || { echo "$h: invalid host name in $HOSTS_FILE" >&2; continue; }
@@ -141,8 +141,16 @@ while read -r h transport target disk_gb ram_gb _rest; do
   # A roster line may end with its own free-disk and free-RAM floors. instabox
   # has a 20 GB /data and 7 GB of RAM in total, so the fleet defaults would
   # exclude it forever however much was cleaned: the floor belongs to the host.
-  md=${disk_gb:-$MIN_DISK_GB}
-  mr=${ram_gb:-$MIN_FREE_GB}
+  # Bare numbers take the floors positionally (disk, then RAM). A `priority=<n>`
+  # field may appear anywhere in that tail: a higher priority beats a host that
+  # is merely less loaded, so a preferred box is taken first whenever it is
+  # genuinely idle. Equal priorities fall back to load, as before.
+  #
+  # The fields are `_rest` only: splitting them into separate read variables
+  # would shift every floor past the fourth, and a roster line may repeat them
+  # for clarity. `_rest` is never re-split by read, so it stays one field.
+  fx_roster_fields ${f4:-} ${f5:-} ${_rest:-}
+  md=$MD; mr=$MR; prio=$PRIO
 
   lock="$LOCKDIR/$h"; if claimed "$lock"; then echo "$h: claimed ($(cat "$lock"))" >&2; continue; fi
   read -r cores load ram disk busy extra < <(probe "$transport" "$target") || true
@@ -153,12 +161,14 @@ while read -r h transport target disk_gb ram_gb _rest; do
     continue
   fi
   ok=$(awk -v c="$cores" -v l="$load" -v r="$ram" -v d="$disk" -v b="$busy" -v mr="$mr" -v md="$md" -v ml="$MAX_LOAD_PER_CORE" 'BEGIN{print (c>0 && l/c<ml && r>=mr && d>=md && b==0)?1:0}')
-  echo "$h: cores=$cores load=$load freeRAM=${ram}G/min=${mr}G freeDisk=${disk}G/min=${md}G builds=$busy idle=$ok" >&2
+  echo "$h: cores=$cores load=$load freeRAM=${ram}G/min=${mr}G freeDisk=${disk}G/min=${md}G builds=$busy prio=$prio idle=$ok" >&2
   if [ "$ok" = 1 ]; then
     s=$(awk -v c="$cores" -v l="$load" 'BEGIN{printf "%d", l/c*1000}')
 
     [ "$transport" = instabox ] && s=$((s+10000))
-    [ "$s" -lt "$best_score" ] && { best=$h; best_score=$s; }
+    if fx_roster_better "$prio" "$s" "$best_prio" "$best_score"; then
+      best=$h; best_score=$s; best_prio=$prio
+    fi
   fi
   unset cores load ram disk busy extra
 done < "$HOSTS_FILE"

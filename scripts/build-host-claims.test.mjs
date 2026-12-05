@@ -614,3 +614,56 @@ test("build-remote surfaces a refused release instead of exiting clean", async t
   const claim = readFileSync(join(dir, "stubhost"), "utf8").trim();
   assert.match(claim, /^until \d+$/, "the claim that replaced ours is untouched");
 });
+
+// --- roster fields (floor overrides and priority) ---
+
+const roster = async (tail) => {
+  const r = await run("/nonexistent", `. "${LIB}"
+fx_roster_fields ${tail}
+printf '%s %s %s %s\n' "$MD" "$MR" "$PRIO" "$FLOORS"`);
+  assert.equal(r.code, 0, r.err);
+  return r.out.trim();
+};
+
+test("no tail keeps the fleet defaults and priority 0", async () => {
+  assert.equal(await roster(""), "15 8 0 0");
+});
+
+test("one bare number overrides the disk floor only", async () => {
+  assert.equal(await roster("3"), "3 8 0 1");
+});
+
+test("two bare numbers override disk then RAM", async () => {
+  assert.equal(await roster("3 4"), "3 4 0 2");
+});
+
+test("a priority field does not consume a floor position", async () => {
+  assert.equal(await roster("priority=100 3 4"), "3 4 100 2");
+  assert.equal(await roster("3 4 priority=100"), "3 4 100 2");
+});
+
+test("a malformed priority falls back to 0 instead of failing the line", async () => {
+  assert.equal(await roster("3 4 priority=high"), "3 4 0 2");
+});
+
+test("an unknown tail field is ignored rather than shifting the floors", async () => {
+  assert.equal(await roster("3 4 bogus=1"), "3 4 0 2");
+});
+
+test("higher priority wins over a lower load", async () => {
+  // candidate: prio 100, score 900 (busier) - best: prio 0, score 100 (idler)
+  const r = await run("/nonexistent", "fx_roster_better 100 900 0 100");
+  assert.equal(r.code, 0, "a preferred host is taken first whenever it is idle");
+});
+
+test("equal priority compares load, so an idle preferred host still loses to an idler one", async () => {
+  const better = await run("/nonexistent", "fx_roster_better 5 100 5 900");
+  assert.equal(better.code, 0);
+  const worse = await run("/nonexistent", "fx_roster_better 5 900 5 100");
+  assert.equal(worse.code, 1);
+});
+
+test("lower priority loses however idle it is", async () => {
+  const r = await run("/nonexistent", "fx_roster_better 0 0 100 9999");
+  assert.equal(r.code, 1);
+});

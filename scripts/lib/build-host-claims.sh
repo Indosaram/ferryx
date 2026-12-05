@@ -25,9 +25,40 @@ fx_pid_alive() {
 }
 
 # The host name becomes a path component and an rm target, so it is restricted to
-# one lowercase filename with no traversal. The allowed set is spelled out rather
+# one lowercase filename with no traversal. The allowed set is spelled out rather 
 # than written as a range: in a UTF-8 collation `[a-z]` also accepts upper case,
 # which would make this check depend on the caller's locale.
+
+# Roster field parsing shared by the picker. A roster line is
+#   <name> <transport> <target> [<free-disk-gb> [<free-ram-gb>]] [priority=<n>]
+# Bare numbers take the two floors positionally; `priority=<n>` may appear
+# anywhere in the tail. fx_roster_fields sets MD/MR/PRIO/FLOORS in the caller.
+fx_roster_fields() {
+  local tok
+  MD=${MIN_DISK_GB:-15}; MR=${MIN_FREE_GB:-8}; PRIO=0; FLOORS=0
+  for tok in "$@"; do
+    case "$tok" in
+      '')
+        ;;
+      priority=*)
+        PRIO=${tok#priority=}
+        case "$PRIO" in ''|*[!0-9]*) PRIO=0 ;; esac
+        ;;
+      *[!0-9]*)
+        ;;
+      *)
+        FLOORS=$((FLOORS+1))
+        if [ "$FLOORS" = 1 ]; then MD=$tok; else MR=$tok; fi
+        ;;
+    esac
+  done
+}
+
+# fx_roster_better <candidate-priority> <candidate-score> <best-priority> <best-score>
+# A higher priority wins over a lower load; equal priorities compare load.
+fx_roster_better() {
+  [ "$1" -gt "$3" ] || { [ "$1" -eq "$3" ] && [ "$2" -lt "$4" ]; }
+}
 fx_valid_host() {
   local h=${1:-}
   [ -n "$h" ] || return 1
