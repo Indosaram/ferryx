@@ -63,7 +63,7 @@ describe("nativeTerminalLifecycle presentation budget", () => {
     expect(nativeBindingRemainingMs("missing", 2_000)).toBe(0);
   });
 
-  it("cancels retries only for a matching current exit incarnation", () => {
+  it("cancels retries only for a matching current exit incarnation", async () => {
     expect(registerDurableNativeBinding(tuple)).toBe(true);
     expect(settleNativeTerminalExit(tuple.frontendSessionId, { ...tuple, incarnation: "old-life" })).toBe(false);
     expect(getDurableNativeBinding(tuple.backendSessionId)).toEqual(tuple);
@@ -72,7 +72,7 @@ describe("nativeTerminalLifecycle presentation budget", () => {
     expect(settleNativeTerminalExit(tuple.frontendSessionId, tuple)).toBe(true);
     expect(getDurableNativeBinding(tuple.backendSessionId)).toBeUndefined();
     expect(settleNativeTerminalExit(tuple.frontendSessionId, { ...tuple, attemptGeneration: 4 })).toBe(false);
-    expect(attachNativeTerminalLifecycle(tuple.backendSessionId, async () => {})).resolves.toBeUndefined();
+    await expect(attachNativeTerminalLifecycle(tuple.backendSessionId, async () => {})).resolves.toBeUndefined();
   });
 
   it("does not refresh an expired unready attempt or accept its late receipt", () => {

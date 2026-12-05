@@ -179,6 +179,27 @@ fn default_home_or_tmp() -> PathBuf {
     std::env::temp_dir()
 }
 
+#[cfg(unix)]
+struct ProcessGroupGuard(Option<u32>);
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            unsafe {
+                let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+    }
+}
+
 fn send_child_signal(child: &mut tokio::process::Child, signal: &str) {
     #[cfg(unix)]
     {
@@ -189,7 +210,11 @@ fn send_child_signal(child: &mut tokio::process::Child, signal: &str) {
                 _ => libc::SIGTERM,
             };
             unsafe {
-                libc::kill(pid as libc::pid_t, sig);
+                // Target the child's dedicated process group first so grandchildren spawned via
+                // `sh -c` or build tools do not survive as orphans holding stdout/stderr pipes.
+                if libc::kill(-(pid as libc::pid_t), sig) != 0 {
+                    libc::kill(pid as libc::pid_t, sig);
+                }
             }
             return;
         }
@@ -319,6 +344,8 @@ async fn serve_exec(socket: WebSocket, machine: Arc<crate::daemon::MachineServic
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -336,6 +363,8 @@ async fn serve_exec(socket: WebSocket, machine: Arc<crate::daemon::MachineServic
             return;
         }
     };
+    #[cfg(unix)]
+    let mut pgid_guard = ProcessGroupGuard(child.id());
 
     let mut stdin = child.stdin.take();
     let stdout = child.stdout.take();
@@ -384,6 +413,8 @@ async fn serve_exec(socket: WebSocket, machine: Arc<crate::daemon::MachineServic
     let exit_status = loop {
         tokio::select! {
             status = child.wait() => {
+                #[cfg(unix)]
+                pgid_guard.disarm();
                 break status;
             }
             incoming = ws_rx.next() => {
@@ -412,7 +443,14 @@ async fn serve_exec(socket: WebSocket, machine: Arc<crate::daemon::MachineServic
                         }
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                        send_child_signal(&mut child, "KILL");
                         let _ = child.kill().await;
+                        if let Some(t) = stdout_task {
+                            t.abort();
+                        }
+                        if let Some(t) = stderr_task {
+                            t.abort();
+                        }
                         drop(out_tx);
                         let _ = writer_task.await;
                         return;

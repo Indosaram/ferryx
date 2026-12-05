@@ -10,6 +10,9 @@ const LEGACY_TOKEN_KEY = "rorca_remote_token";
 /** Background duration after which an apparently-OPEN mobile WebSocket is treated as stale and replaced on resume. */
 export const STALE_HIDDEN_SOCKET_MS = 15_000;
 
+/** Minimum age before a freshly-opened socket can be torn down by back-to-back visibility/online handoff events. */
+export const RECENT_OPEN_GRACE_MS = 2_000;
+
 export function getRemoteAuthToken(hostId?: string): string | null {
   if (hostId !== undefined) return localStorage.getItem(`${TOKEN_KEY}_${hostId}`);
   const unscoped = localStorage.getItem(TOKEN_KEY) ?? localStorage.getItem(LEGACY_TOKEN_KEY);
@@ -74,6 +77,7 @@ export class RemoteClient {
   private reconnectAttempts = 0;
   private hadListeners = false;
   private hiddenAtMs: number | null = null;
+  private openedAtMs: number | null = null;
   private recoveryCleanup: (() => void) | null = null;
   private connectEpoch = 0;
 
@@ -141,12 +145,19 @@ export class RemoteClient {
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     const current = this.ws;
     const socketDead = !current || current.readyState === WebSocket.CLOSING || current.readyState === WebSocket.CLOSED;
-    if (!socketDead && !replaceOpenSocket) return;
+    if (!socketDead) {
+      if (!replaceOpenSocket) return;
+      if (current.readyState === WebSocket.CONNECTING) return;
+      if (this.openedAtMs !== null && Date.now() - this.openedAtMs < RECENT_OPEN_GRACE_MS) {
+        return;
+      }
+    }
 
     this.clearReconnectTimer();
     this.reconnectAttempts = 0;
     this.connectEpoch += 1;
     this.connectingPromise = null;
+    this.openedAtMs = null;
     if (current) {
       this.ws = null;
       try {
@@ -320,11 +331,13 @@ export class RemoteClient {
         socket.onclose = () => {
           if (this.ws !== socket) return;
           this.ws = null;
+          this.openedAtMs = null;
           this.scheduleEventReconnect();
         };
         socket.onopen = () => {
           if (this.ws === socket) {
             this.reconnectAttempts = 0;
+            this.openedAtMs = Date.now();
           }
         };
       } catch {
@@ -362,6 +375,7 @@ export class RemoteClient {
   dispose() {
     this.connectEpoch += 1;
     this.connectingPromise = null;
+    this.openedAtMs = null;
     this.eventListeners.clear();
     this.hadListeners = true;
     this.syncRecoveryListeners();

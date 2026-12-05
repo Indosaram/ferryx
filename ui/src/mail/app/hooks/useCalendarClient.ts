@@ -512,7 +512,7 @@ export function useCalendarClient({
         unlistenFn = unlisten;
       }
     };
-    void setup();
+    void setup().catch(() => undefined);
     return () => {
       cancelled = true;
       if (unlistenFn) unlistenFn();
@@ -581,7 +581,7 @@ export function useCalendarClient({
       unlisten3 = u3;
     };
 
-    void setup();
+    void setup().catch(() => undefined);
     return () => {
       cancelled = true;
       if (unlisten1) unlisten1();
