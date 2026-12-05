@@ -42,6 +42,10 @@ pub(super) fn run(
             )
             .map_err(|error| format!("portal capture: {error:#}"))
         },
+        |error| {
+            warn!(%error, "Wayland capture unavailable; trying X11 / headless Xvfb capture");
+            crate::capture_linux_x11::run_x11(handoff, fps, scale_permille)
+        },
     )
 }
 
@@ -81,13 +85,15 @@ impl CursorEmitter {
 
 fn fallback(
     wlr: impl FnOnce() -> Result<(), WlrError>,
-    stopped: impl FnOnce() -> bool,
+    stopped: impl Fn() -> bool,
     portal: impl FnOnce(CaptureError) -> Result<(), String>,
+    x11: impl FnOnce(CaptureError) -> Result<(), String>,
 ) -> Result<(), String> {
     match wlr() {
         Err(WlrError::Connect(error @ CaptureError::PortalRequired(_))) if !stopped() => {
             portal(error)
         }
+        Err(WlrError::Connect(error)) if !stopped() => x11(error),
         Err(WlrError::Connect(error) | WlrError::Stream(error)) => Err(error.to_string()),
         Ok(()) => Ok(()),
     }
@@ -127,6 +133,14 @@ fn run_wlr(
         }
     }
     Ok(())
+}
+
+pub(crate) fn publish_captured(
+    handoff: &native_pipeline::Handoff<LinuxRawFrame>,
+    frame: crate::capture_linux::CapturedFrame,
+    scale_permille: u16,
+) {
+    publish(handoff, frame, scale_permille);
 }
 
 fn publish(
@@ -211,7 +225,13 @@ mod tests {
 
     #[test]
     fn screencopy_success_never_opens_portal() {
-        fallback(|| Ok(()), || false, |_| panic!("portal must not open")).unwrap();
+        fallback(
+            || Ok(()),
+            || false,
+            |_| panic!("portal must not open"),
+            |_| panic!("x11 must not open"),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -230,6 +250,7 @@ mod tests {
                 order.borrow_mut().push("portal");
                 Ok(())
             },
+            |_| panic!("x11 must not open when the portal is available"),
         )
         .unwrap();
         assert_eq!(*order.borrow(), ["wlr", "portal"]);
@@ -242,7 +263,8 @@ mod tests {
                 "screencopy"
             ))),
             || true,
-            |_| panic!("portal must not open")
+            |_| panic!("portal must not open"),
+            |_| panic!("x11 must not open")
         )
         .is_err());
     }
@@ -257,21 +279,29 @@ mod tests {
                 || Err(WlrError::Stream(error)),
                 || false,
                 |_| panic!("connected screencopy must not open portal"),
+                |_| panic!("connected screencopy must not open x11"),
             )
             .is_err());
         }
     }
 
     #[test]
-    fn non_portal_connect_error_does_not_open_portal() {
-        assert!(fallback(
+    fn non_portal_connect_error_falls_back_to_x11() {
+        let order = RefCell::new(Vec::new());
+        fallback(
             || Err(WlrError::Connect(CaptureError::OutputNotFound(Some(
-                "HDMI-A-2".into()
+                "HDMI-A-2".into(),
             )))),
             || false,
-            |_| panic!("non-protocol connect error must not open portal"),
+            |_| panic!("a non-protocol connect error must not open the portal"),
+            |error| {
+                assert!(matches!(error, CaptureError::OutputNotFound(_)));
+                order.borrow_mut().push("x11");
+                Ok(())
+            },
         )
-        .is_err());
+        .unwrap();
+        assert_eq!(*order.borrow(), ["x11"]);
     }
 
     #[test]
@@ -283,6 +313,7 @@ mod tests {
                 ))),
                 || false,
                 |_| Err("denied".into()),
+                |_| panic!("x11 must not open when the portal is available"),
             ),
             Err("denied".into())
         );

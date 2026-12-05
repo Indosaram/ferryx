@@ -6479,6 +6479,7 @@ function WorkspaceApp({
           widthMode={worktreeDrawerMode}
           view={worktreeDrawerMode}
           hideViewTabs
+          hideRailControls
           // The 48px rail clears the first 48px horizontally; the drawer clears the remaining
           // macOS traffic-light overhang so its titlebar buttons sit right of the green button.
           isMac={false}
@@ -6511,7 +6512,6 @@ function WorkspaceApp({
           onManageDisk={setDiskManageProject}
           onOpenHistory={setHistoryProject}
           onOpenSettings={handleOpenSettings}
-          onOpenResources={() => setIsResourcesOpen(true)}
 
           onFocusSupervisorSession={handleFocusSupervisorSession}
           inboxCount={unifiedCounts.inboxCount}
@@ -6532,7 +6532,6 @@ function WorkspaceApp({
               />
             ) : null
           }
-          onToggle={toggleSidebar}
         />
       ) : null}
       {mahoBrowser.drawer}

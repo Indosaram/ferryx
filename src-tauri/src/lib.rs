@@ -107,6 +107,25 @@ pub fn file_descriptor_limit_target(current: u64, hard: u64) -> u64 {
     }
 }
 
+/// Installs the process-wide rustls `CryptoProvider`.
+///
+/// rustls 0.23 only infers a provider when the crate features name exactly one of `ring` and
+/// `aws-lc-rs` and `custom-provider` is off; otherwise `from_crate_features()` returns `None`
+/// and the first handshake panics instead of returning an error. The shipped daemon hit that
+/// panic on every relay reconnect (`relayConnected=false`, 213 occurrences in `daemon.log` on
+/// 2026-12-04), so the supervisor lease could never be queried. Feature resolution there
+/// depended on the whole dependency graph and is not reproducible from this tree alone, so
+/// instead of relying on it, the provider is installed once at process start; every later TLS
+/// use — relay client, relay server, paired-host QUIC — then resolves deterministically.
+///
+/// Safe to call more than once and from any thread: rustls ignores a lost install race.
+pub fn install_crypto_provider() {
+    // Both providers can be compiled in at once (quinn enables rustls-ring, the relay enables
+    // rustls-acme), so the features alone cannot answer this. Ring is the repo's single
+    // provider everywhere else: `relay_tls::crypto_provider()` builds ring configs by hand.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// Raises this process's soft `RLIMIT_NOFILE` to the target computed above.
 ///
 /// macOS gives every launchd-spawned process a soft limit of 256. A terminal daemon spends
@@ -222,6 +241,27 @@ mod test_descriptor_limit {
 #[cfg(test)]
 mod file_descriptor_limit_tests {
     use super::{file_descriptor_limit_target, FILE_DESCRIPTOR_LIMIT_CAP};
+
+    #[test]
+    fn the_process_default_crypto_provider_is_installed() {
+        // This is the exact call that panicked on every relay reconnect: it resolves the
+        // process-default provider and aborts when the crate features are ambiguous. A test
+        // that only checked `get_default()` would pass while the client path still panicked,
+        // so build a real client config through the default-provider constructor.
+        super::install_crypto_provider();
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_some(),
+            "the process default CryptoProvider must be installed"
+        );
+        let roots = rustls::RootCertStore::empty();
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        assert!(
+            config.alpn_protocols.is_empty(),
+            "a freshly built client config carries no ALPN"
+        );
+    }
 
     #[test]
     fn launchd_default_is_raised_to_the_cap() {

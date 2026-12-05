@@ -70,3 +70,11 @@ keystore.properties
 
 # Local notarization scratch (build-notarized-local.mjs)
 .notary-run/
+
+# Local scratch: QA roster tempfiles, sandbox output, agent HTML pages and review shots
+.kfx-todo2-mac-qa-roster.*
+.box/
+.box.toml
+.senpi/review/
+.senpi/html-pages/
+hostmux-check.sh

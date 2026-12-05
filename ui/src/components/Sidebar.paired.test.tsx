@@ -69,6 +69,17 @@ it("makes a not-connected paired project slot a button that deep-links to that m
     page: "machines", filter: "all", machine: { kind: "pairedDaemon", hostId: "h", generation: "7" },
   });
 });
+it("still deep-links an offline paired project slot when hideRailControls hides the footer settings button", () => {
+  const project: RegisteredProject = { workspaceId: `daemon:${"d".repeat(64)}`, repoRoot: "/srv/app", gitRoot: "/srv/app", remoteWorkspaceId: "app", target: { kind: "pairedDaemon", hostId: "h" } };
+  remoteHostStore.setState(s => ({ ...s, nativeStatus: "ready", machineFeaturesEnabled: true, hosts: { h: { hostId: "h", name: "Gamma", address: "", transport: "relay", online: false, authStatus: "paired", grantScope: "machine", generation: "7" } } }));
+  const onOpenSettings = vi.fn();
+  render(<Sidebar projects={[project]} activeProjectId={project.workspaceId} activePath="" worktrees={[]} agents={[]} onSelectWorktree={vi.fn()} onCreateWorktree={vi.fn()} onOpenSettings={onOpenSettings} hideRailControls />);
+  expect(screen.queryByRole("button", { name: "Settings" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Offline: open remote settings for Gamma" }));
+  expect(onOpenSettings).toHaveBeenCalledExactlyOnceWith("remote", {
+    page: "machines", filter: "all", machine: { kind: "pairedDaemon", hostId: "h", generation: "7" },
+  });
+});
 it("renders a connected paired project slot as plain text, not a button", () => {
   const onOpenSettings = renderPairedProject(true);
   const header = screen.getByRole("button", { name: "app (Gamma)" });

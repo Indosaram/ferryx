@@ -423,6 +423,9 @@ fn classify_spawn_failure(error: SpawnError) -> SpawnPaneFailure {
                 failure(ScopeErrorCode::InventoryIncomplete, "MACHINE_SERVICE_UNAVAILABLE", message)
             }
             "WORKTREE_NOT_FOUND" | "PROJECT_NOT_FOUND" => failure(ScopeErrorCode::NotFound, "NOT_FOUND", message),
+            _ if message.starts_with("Workspace '") && message.ends_with("' is not registered") => {
+                failure(ScopeErrorCode::NotFound, "NOT_FOUND", message)
+            }
             "REQUEST_CONFLICT" => failure(ScopeErrorCode::RequestConflict, "REQUEST_CONFLICT", message),
             SPAWN_REFUSED_DRAINING => failure(ScopeErrorCode::InventoryIncomplete, "DAEMON_DRAINING", message),
             SPAWN_REFUSED_HANDOVER => failure(ScopeErrorCode::InventoryIncomplete, "HANDOVER_BUSY", message),
@@ -431,7 +434,9 @@ fn classify_spawn_failure(error: SpawnError) -> SpawnPaneFailure {
             }
             // A cwd the request named that does not exist, is not a directory or leaves the
             // workspace is the caller's mistake.
-            _ if message.starts_with("CWD ") || message.starts_with("clientRequestId cannot be empty") => {
+            _ if message.starts_with("CWD ")
+                || message.starts_with("Cannot canonicalize CWD ")
+                || message.starts_with("clientRequestId cannot be empty") => {
                 failure(ScopeErrorCode::InvalidRequest, "INVALID_REQUEST", message)
             }
             // Anything else failed on this daemon (the PTY did not start, the registry could
@@ -3710,9 +3715,35 @@ impl DaemonSessionService {
                     private_registry
                         .resolve_terminal_target(&workspace_id_owned, spawn_worktree.as_ref())
                 } else {
-                    workspace_service
+                    match workspace_service
                         .registry
                         .resolve_terminal_target(&workspace_id_owned, spawn_worktree.as_ref())
+                    {
+                        Ok(resolved) => Ok(resolved),
+                        Err(crate::worktree::WorktreeError::WorkspaceNotFound { .. }) => {
+                            // Headless daemons (and parent-inherited machine workspaces) register
+                            // roots in the machine catalog rather than the GUI registry.
+                            match workspace_service.worktree_manager(&workspace_id_owned, false) {
+                                Ok(manager) => {
+                                    let private_registry = crate::worktree::WorkspaceRegistry::new();
+                                    private_registry.publish(workspace_id_owned.clone(), manager);
+                                    private_registry.resolve_terminal_target(
+                                        &workspace_id_owned,
+                                        spawn_worktree.as_ref(),
+                                    )
+                                }
+                                Err(err) if err == "PROJECT_NOT_FOUND" => {
+                                    Err(crate::worktree::WorktreeError::WorkspaceNotFound {
+                                        workspace_id: workspace_id_owned.clone(),
+                                    })
+                                }
+                                Err(_) => Err(crate::worktree::WorktreeError::InvalidRepoRoot {
+                                    path: PathBuf::from(&workspace_id_owned),
+                                }),
+                            }
+                        }
+                        Err(err) => Err(err),
+                    }
                 }
                 .map_err(|e| {
                     if machine.is_some()

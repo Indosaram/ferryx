@@ -121,6 +121,12 @@ pub enum Operation {
     /// [`Self::DagStream`] the stream itself is a socket, opened by
     /// [`MachineClient::attach_socket_forward`], so the probe only reads the capability list.
     SocketForward,
+    /// Capability probe for non-interactive command execution (`execV1`). The stream itself is
+    /// opened by [`MachineClient::attach_exec`].
+    Exec,
+    /// Capability probe for generic TCP port forwarding (`tcp_forward_v1`). The stream itself
+    /// is opened by [`MachineClient::attach_tcp_forward`].
+    TcpForward,
     /// Agent control on the paired host. Send/Answer/Stop are mutations and are not retried.
     /// `fence` marks a supervisor's input: it rides the send/answer/stop body and the host
     /// refuses it when stale (`STALE_SUPERVISOR_FENCE`). A person's control carries none.
@@ -401,7 +407,17 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "MACHINE_IDENTITY_MISMATCH"
         | "ATTACH_KEY_MISSING"
         | "ATTACH_KEY_MISMATCH"
-        | "BROKER_UNAVAILABLE" => error.code.as_str(),
+        | "BROKER_UNAVAILABLE"
+        | "TARGET_EXPIRED"
+        | "PROVIDER_OWNED"
+        | "CAPTURE_UNSUPPORTED"
+        | "SPAWN_LIMIT"
+        | "AGENT_NOT_INSTALLED"
+        | "DAEMON_DRAINING"
+        | "DAEMON_RETIRING"
+        | "HANDOVER_BUSY"
+        | "SPAWN_FAILED"
+        | "STALE_SUPERVISOR_FENCE" => error.code.as_str(),
         _ => "PAIRED_HOST_REMOTE_ERROR",
     };
     let mut details = serde_json::Map::new();
@@ -735,6 +751,14 @@ impl Operation {
             Self::SocketForward => {
                 path = "capabilities";
                 r.capability = Some(crate::remote::cloud_socket::SOCKET_FORWARD_CAPABILITY);
+            }
+            Self::Exec => {
+                path = "capabilities";
+                r.capability = Some(crate::remote::exec_api::EXEC_CAPABILITY);
+            }
+            Self::TcpForward => {
+                path = "capabilities";
+                r.capability = Some(crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY);
             }
             Self::SupervisorFence { .. } => {
                 path = "supervisor/fence";
@@ -1188,6 +1212,19 @@ pub(crate) fn map_operation_http_error(
             ambiguous: false,
         };
     }
+    if let Ok(error) = serde_json::from_slice::<m::MachineError>(bytes) {
+        let error = project_remote_error(error);
+        return ClientError {
+            code: error.code.clone(),
+            request_id: if error.request_id.is_empty() {
+                None
+            } else {
+                Some(error.request_id.clone())
+            },
+            machine_error: Some(Box::new(error)),
+            ambiguous: false,
+        };
+    }
     // The relay answers 409 `{"code":"MACHINE_OFFLINE"}` when no live control channel can
     // check the device token: the host is unreachable, not failing (as secure_http maps it).
     let machine_offline = status.as_u16() == 409
@@ -1199,6 +1236,8 @@ pub(crate) fn map_operation_http_error(
         401 => "UNAUTHORIZED",
         403 => "PERMISSION_DENIED",
         404 => "NOT_FOUND",
+        410 => "TARGET_EXPIRED",
+        422 => "UNSUPPORTED",
         429 => "RATE_LIMITED",
         502 => "HOST_UNAVAILABLE",
         503 => "MACHINE_SERVICE_UNAVAILABLE",
@@ -1267,6 +1306,18 @@ async fn record_outcome(
 /// A live authenticated socket-forward stream. Holding the lease keeps the stream bound to the
 /// generation that authorized it: a forget or re-pair cancels it.
 pub struct PairedSocketForward {
+    pub socket: super::secure_http::PairedSocket,
+    pub lease: CredentialLease,
+}
+
+/// A live authenticated non-interactive command execution stream (`execV1`).
+pub struct PairedExecStream {
+    pub socket: super::secure_http::PairedSocket,
+    pub lease: CredentialLease,
+}
+
+/// A live authenticated generic TCP forward stream (`tcp_forward_v1`).
+pub struct PairedTcpForward {
     pub socket: super::secure_http::PairedSocket,
     pub lease: CredentialLease,
 }
@@ -1768,6 +1819,82 @@ impl MachineClient {
             .current_generation(host.host_id.clone(), generation)
             .await?;
         Ok(PairedSocketForward { socket, lease })
+    }
+
+    pub async fn attach_exec(
+        &self,
+        service: &PairedHostService,
+        host_id: String,
+        generation: Epoch,
+    ) -> Result<PairedExecStream> {
+        self.execute_with_capability(
+            service,
+            OperationRequest {
+                host_id: host_id.clone(),
+                generation,
+                operation: Operation::Exec,
+            },
+            Some(crate::remote::exec_api::EXEC_CAPABILITY),
+        )
+        .await?;
+
+        let (host, lease) = service.capture_operation(host_id, generation).await?;
+        let (socket, _) = self
+            .open_socket(
+                &host,
+                &lease,
+                &["api", "v1", "exec", "stream"].map(str::to_owned),
+                &[],
+                crate::remote::exec_api::EXEC_SOCKET_TARGET,
+                crate::remote::attach_crypto::MAX_ATTACH_FRAME,
+            )
+            .await?;
+        service
+            .current_generation(host.host_id.clone(), generation)
+            .await?;
+        Ok(PairedExecStream { socket, lease })
+    }
+
+    pub async fn attach_tcp_forward(
+        &self,
+        service: &PairedHostService,
+        host_id: String,
+        generation: Epoch,
+        remote_host: &str,
+        remote_port: u16,
+    ) -> Result<PairedTcpForward> {
+        let (target_host, target_port) =
+            crate::remote::tcp_forward::validate_forward_target(Some(remote_host), remote_port)
+                .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
+        self.execute_with_capability(
+            service,
+            OperationRequest {
+                host_id: host_id.clone(),
+                generation,
+                operation: Operation::TcpForward,
+            },
+            Some(crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY),
+        )
+        .await?;
+
+        let (host, lease) = service.capture_operation(host_id, generation).await?;
+        let (socket, _) = self
+            .open_socket(
+                &host,
+                &lease,
+                &["api", "v1", "tunnel", "tcp"].map(str::to_owned),
+                &[
+                    ("host".to_owned(), target_host),
+                    ("port".to_owned(), target_port.to_string()),
+                ],
+                crate::remote::tcp_forward::TCP_FORWARD_TARGET,
+                crate::remote::attach_crypto::MAX_ATTACH_FRAME,
+            )
+            .await?;
+        service
+            .current_generation(host.host_id.clone(), generation)
+            .await?;
+        Ok(PairedTcpForward { socket, lease })
     }
 
     /// Opens an authenticated DAG stream on the paired host.
@@ -2878,6 +3005,8 @@ fn map_result(
         // is opened separately over a socket.
         Operation::DagStream { .. } => OperationResult::Capabilities(decode(bytes)?),
         Operation::SocketForward => OperationResult::Capabilities(decode(bytes)?),
+        Operation::Exec => OperationResult::Capabilities(decode(bytes)?),
+        Operation::TcpForward => OperationResult::Capabilities(decode(bytes)?),
         Operation::AgentControl { .. } => OperationResult::AgentControl(decode(bytes)?),
         Operation::SupervisorFence { .. } => OperationResult::AgentControl(decode(bytes)?),
         Operation::Resources => OperationResult::Resources(decode(bytes)?),

@@ -77,6 +77,51 @@ PWSH
       [ -n "$q" ] && [ -n "$u" ] || return 1
       echo "0 0 0 $((q - u)) 1 headroom"
       ;;
+    relay|ferryx-relay)
+      tmo 15 python3 - "$2" <<'PY' 2>/dev/null
+import json, os, socket, sys
+
+target = sys.argv[1]
+rdir = os.environ.get("FERRYX_RUNTIME_DIR") or f"/tmp/ferryx-{os.getuid()}"
+sock_path = os.path.join(rdir, "daemon.sock")
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(12)
+s.connect(sock_path)
+f = s.makefile("rw", encoding="utf-8")
+
+def rpc(req):
+    f.write(json.dumps(req) + "\n")
+    f.flush()
+    line = f.readline()
+    if not line:
+        raise RuntimeError("eof")
+    return json.loads(line)
+
+if rpc({"type": "handshake", "version": 6, "token": None}).get("type") != "handshakeOk":
+    sys.exit(1)
+hosts = rpc({"type": "pairedHostList"}).get("hosts", [])
+host = next(
+    (h for h in hosts if target in (h.get("hostId"), h.get("displayLabel"), h.get("machineId"))),
+    None,
+)
+if not host or not host.get("online") or host.get("authStatus") != "paired":
+    sys.exit(1)
+res = rpc({
+    "type": "pairedHostOperation",
+    "request": {"hostId": host["hostId"], "generation": host["generation"], "operation": {"kind": "resources"}},
+})
+if res.get("type") != "pairedHostOperationOk":
+    sys.exit(1)
+d = res["response"]["result"]["data"]
+cores = int(d.get("cpuCount") or 0)
+load = float(d.get("loadAverage1m") or 0.0)
+mem_total = int(d.get("memoryTotalBytes") or 0)
+mem_used = int(d.get("memoryUsedBytes") or 0)
+free_ram = max(0, (mem_total - mem_used) // 1073741824)
+free_disk = max(0, int(d.get("diskFreeBytes") or 0) // 1073741824)
+print(f"{cores} {load:.2f} {free_ram} {free_disk} 0")
+PY
+      ;;
     *) return 1 ;;
   esac
 }

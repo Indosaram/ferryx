@@ -155,12 +155,14 @@ pub fn h264_parameter_set_blob(access_unit: &[u8]) -> Result<Vec<u8>, DecodeErro
 pub enum CodecKind {
     Hevc,
     H264,
+    Mjpeg,
 }
 
-/// Classifies the first parameter-set NAL of an access unit. H.264 SPS has
-/// nal_type 7 (mask 0x1F) while HEVC VPS/SPS/PPS are 32/33/34 after the
-/// 1-bit-zero + 6-bit-type shift.
+/// Classifies the first parameter-set NAL of an access unit (or JPEG SOI header).
 pub fn detect_codec(access_unit: &[u8]) -> Result<CodecKind, DecodeError> {
+    if access_unit.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Ok(CodecKind::Mjpeg);
+    }
     for nalu in parse_length_prefixed_nalus(access_unit)? {
         if nalu.data.is_empty() {
             continue;
@@ -243,6 +245,7 @@ mod ffmpeg_impl {
         scaler: Option<scaling::Context>,
         scaler_full_range: bool,
         acceleration: HardwareAcceleration,
+        is_raw_access_unit: bool,
     }
 
     unsafe impl Send for HevcDecoder {}
@@ -278,16 +281,36 @@ mod ffmpeg_impl {
             )
         }
 
+        pub fn new_mjpeg() -> Result<Self, DecodeError> {
+            Self::with_codec_raw(
+                &[],
+                codec::Id::MJPEG,
+                "MJPEG decoder is unavailable",
+                false,
+                true,
+            )
+        }
+
         fn with_codec(
             extradata: &[u8],
             codec_id: codec::Id,
             missing_message: &str,
             hardware: bool,
         ) -> Result<Self, DecodeError> {
-            ffmpeg::init().map_err(|error| DecodeError::FfmpegInit(error.to_string()))?;
             if extradata.is_empty() {
                 return Err(DecodeError::MissingParameterSets);
             }
+            Self::with_codec_raw(extradata, codec_id, missing_message, hardware, false)
+        }
+
+        fn with_codec_raw(
+            extradata: &[u8],
+            codec_id: codec::Id,
+            missing_message: &str,
+            hardware: bool,
+            is_raw_access_unit: bool,
+        ) -> Result<Self, DecodeError> {
+            ffmpeg::init().map_err(|error| DecodeError::FfmpegInit(error.to_string()))?;
             let codec = codec::decoder::find(codec_id)
                 .ok_or_else(|| DecodeError::Ffmpeg(missing_message.to_owned()))?;
             let mut context = codec::Context::new_with_codec(codec);
@@ -301,19 +324,21 @@ mod ffmpeg_impl {
                 (*context.as_mut_ptr()).thread_type = ffmpeg::ffi::FF_THREAD_SLICE;
                 (*context.as_mut_ptr()).thread_count = 4;
             }
-            let annex_b = to_annex_b(extradata);
-            let raw_len = annex_b.len();
-            let padded_len = raw_len + ffmpeg::ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize;
-            let buffer = unsafe { ffmpeg::ffi::av_mallocz(padded_len) as *mut u8 };
-            if buffer.is_null() {
-                return Err(DecodeError::Ffmpeg(
-                    "av_mallocz failed for extradata".to_owned(),
-                ));
-            }
-            unsafe {
-                ptr::copy_nonoverlapping(annex_b.as_ptr(), buffer, raw_len);
-                (*context.as_mut_ptr()).extradata = buffer;
-                (*context.as_mut_ptr()).extradata_size = raw_len as i32;
+            if !extradata.is_empty() {
+                let annex_b = to_annex_b(extradata);
+                let raw_len = annex_b.len();
+                let padded_len = raw_len + ffmpeg::ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize;
+                let buffer = unsafe { ffmpeg::ffi::av_mallocz(padded_len) as *mut u8 };
+                if buffer.is_null() {
+                    return Err(DecodeError::Ffmpeg(
+                        "av_mallocz failed for extradata".to_owned(),
+                    ));
+                }
+                unsafe {
+                    ptr::copy_nonoverlapping(annex_b.as_ptr(), buffer, raw_len);
+                    (*context.as_mut_ptr()).extradata = buffer;
+                    (*context.as_mut_ptr()).extradata_size = raw_len as i32;
+                }
             }
             if hardware {
                 configure_hardware(&mut context);
@@ -322,7 +347,13 @@ mod ffmpeg_impl {
                 Ok(decoder) => decoder,
                 Err(error) if hardware => {
                     tracing::warn!(%error, "hardware decoder open failed; retrying software");
-                    return Self::with_codec(extradata, codec_id, missing_message, false);
+                    return Self::with_codec_raw(
+                        extradata,
+                        codec_id,
+                        missing_message,
+                        false,
+                        is_raw_access_unit,
+                    );
                 }
                 Err(error) => return Err(DecodeError::Ffmpeg(error.to_string())),
             };
@@ -331,6 +362,7 @@ mod ffmpeg_impl {
                 scaler: None,
                 scaler_full_range: false,
                 acceleration: HardwareAcceleration::Software,
+                is_raw_access_unit,
             })
         }
 
@@ -350,6 +382,7 @@ mod ffmpeg_impl {
                 super::CodecKind::H264 => {
                     Self::new_h264(&super::h264_parameter_set_blob(keyframe)?)
                 }
+                super::CodecKind::Mjpeg => Self::new_mjpeg(),
             }?;
             Ok((kind, decoder))
         }
@@ -402,16 +435,28 @@ mod ffmpeg_impl {
             timestamp_ms: i64,
             consume: impl FnMut(&frame::Video, i64, Nv12ColorInfo) -> Result<T, DecodeError>,
         ) -> Result<Vec<T>, DecodeError> {
-            let nalus = parse_length_prefixed_nalus(access_unit)?;
-            let mut packet = ffmpeg::Packet::new(access_unit.len());
-            let output = packet.data_mut().expect("nonempty packet has storage");
-            let mut offset = 0;
-            for nalu in nalus {
-                output[offset..offset + 4].copy_from_slice(&[0, 0, 0, 1]);
-                offset += 4;
-                output[offset..offset + nalu.data.len()].copy_from_slice(nalu.data);
-                offset += nalu.data.len();
-            }
+            let mut packet = if self.is_raw_access_unit {
+                let mut packet = ffmpeg::Packet::new(access_unit.len());
+                if !access_unit.is_empty() {
+                    packet
+                        .data_mut()
+                        .expect("nonempty packet has storage")
+                        .copy_from_slice(access_unit);
+                }
+                packet
+            } else {
+                let nalus = parse_length_prefixed_nalus(access_unit)?;
+                let mut packet = ffmpeg::Packet::new(access_unit.len());
+                let output = packet.data_mut().expect("nonempty packet has storage");
+                let mut offset = 0;
+                for nalu in nalus {
+                    output[offset..offset + 4].copy_from_slice(&[0, 0, 0, 1]);
+                    offset += 4;
+                    output[offset..offset + nalu.data.len()].copy_from_slice(nalu.data);
+                    offset += nalu.data.len();
+                }
+                packet
+            };
             packet.set_pts(Some(timestamp_ms));
             packet.set_dts(Some(timestamp_ms));
             self.decoder
@@ -1301,6 +1346,8 @@ mod tests {
             detect_codec(&idr_au),
             Err(DecodeError::MissingParameterSets)
         ));
+
+        assert_eq!(detect_codec(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).unwrap(), CodecKind::Mjpeg);
     }
 }
 

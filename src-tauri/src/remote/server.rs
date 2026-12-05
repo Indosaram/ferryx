@@ -306,6 +306,8 @@ fn valid_socket_target(target: &str) -> bool {
         })
         || target == super::dag_api::DAG_SOCKET_TARGET
         || target == super::cloud_socket::SOCKET_FORWARD_TARGET
+        || target == super::exec_api::EXEC_SOCKET_TARGET
+        || target == super::tcp_forward::TCP_FORWARD_TARGET
 }
 
 /// Mints a single-use ticket for one WebSocket upgrade.
@@ -5519,6 +5521,8 @@ fn gateway_capability_names(
         // The forwarded RPC socket needs nothing but the machine Control scope this branch
         // already requires: it is the plainest route in the set, not the heaviest.
         capabilities.push(super::cloud_socket::SOCKET_FORWARD_CAPABILITY);
+        capabilities.push(super::exec_api::EXEC_CAPABILITY);
+        capabilities.push(super::tcp_forward::TCP_FORWARD_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_REMOTE_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
@@ -5705,6 +5709,13 @@ async fn get_capabilities(
         && state.vault_remote_lease_ready()
     {
         capability_names.push(crate::vault::VAULT_REMOTE_LEASE_CAPABILITY);
+    }
+    #[cfg(feature = "remote-desktop")]
+    if device.access_scope == DeviceAccessScope::Machine
+        && device.permission == DevicePermission::Control
+        && state.remote_desktop.is_capable().await
+    {
+        capability_names.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
     }
     let mut document = serde_json::json!({
         "apiVersion": 1,
@@ -12148,6 +12159,14 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route(
             "/api/v1/cloud/socket",
             get(super::cloud_socket::ws_socket_forward_handler),
+        )
+        .route(
+            "/api/v1/exec/stream",
+            get(super::exec_api::ws_exec_handler),
+        )
+        .route(
+            "/api/v1/tunnel/tcp",
+            get(super::tcp_forward::ws_tcp_forward_handler),
         )
         .route("/api/v1/push/test", post(push_test))
         .route("/api/v1/push/session-mute", post(push_session_mute))

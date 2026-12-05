@@ -85,6 +85,7 @@ function baseProps(overrides: Record<string, unknown> = {}) {
     onCreateWorktree: vi.fn(),
     onAddProject: vi.fn(),
     onOpenSettings: vi.fn(),
+    onToggle: vi.fn(),
     ...overrides,
   } as any;
 }
@@ -1018,6 +1019,41 @@ describe("Sidebar navigation", () => {
     fireEvent.click(button);
 
     expect(onOpenResources).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides shell-owned rail controls when hideRailControls is set or callbacks are omitted", () => {
+    const { rerender } = render(
+      <Sidebar
+        projects={projects}
+        activeProjectId="maho-workspace"
+        worktrees={[worktree]}
+        agents={[]}
+        activePath={worktree.path}
+        onSelectWorktree={vi.fn()}
+        onCreateWorktree={vi.fn()}
+        onAddProject={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Hide sidebar" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "System resources" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Settings" })).toBeNull();
+
+    rerender(
+      <Sidebar
+        {...baseProps({
+          projects,
+          activeProjectId: "maho-workspace",
+          onOpenResources: vi.fn(),
+          hideRailControls: true,
+        })}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Hide sidebar" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "System resources" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Settings" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Add project" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open inbox" })).toBeInTheDocument();
+    expect(screen.getByTestId("sidebar-status-footer")).toBeInTheDocument();
   });
 
   it("renders emptyState hint text when a project has zero worktrees", () => {

@@ -505,6 +505,35 @@ describe("Activity Bar shell integration", () => {
       input.remove();
     }
   });
+
+  it("keeps collapse, resources, and settings solely on the Activity Bar without duplicating them in the worktrees sidebar", async () => {
+    render(<App />);
+    await screen.findByTestId("workspace-surface");
+
+    const rail = screen.getByTestId("desktop-activity-bar");
+    const sidebar = document.querySelector('[data-slot="sidebar"]');
+    if (!(sidebar instanceof HTMLElement)) throw new Error("expected mounted worktrees sidebar");
+
+    expect(within(rail).getByRole("button", { name: "Collapse sidebar" })).toBeInTheDocument();
+    expect(within(rail).getByRole("button", { name: "System resources" })).toBeInTheDocument();
+    expect(within(rail).getByRole("button", { name: "Settings" })).toBeInTheDocument();
+
+    expect(within(sidebar).queryByRole("button", { name: "Hide sidebar" })).toBeNull();
+    expect(within(sidebar).queryByRole("button", { name: "System resources" })).toBeNull();
+    expect(within(sidebar).queryByRole("button", { name: "Settings" })).toBeNull();
+    expect(within(sidebar).getByRole("button", { name: "Add project" })).toBeInTheDocument();
+    expect(within(sidebar).getByRole("button", { name: "Open inbox" })).toBeInTheDocument();
+
+    expect(document.querySelectorAll('[data-shortcut="sidebar.left.toggle"]')).toHaveLength(1);
+    expect(document.querySelectorAll('[data-shortcut="settings.toggle"]')).toHaveLength(1);
+
+    act(() => { within(rail).getByRole("button", { name: "Settings" }).click(); });
+    expect(await screen.findByTestId("settings-dialog")).toBeInTheDocument();
+
+    act(() => { within(rail).getByRole("button", { name: "Collapse sidebar" }).click(); });
+    expect(document.querySelector('[data-slot="sidebar"]')).toBeNull();
+    expect(within(rail).getByRole("button", { name: "Show sidebar" })).toBeInTheDocument();
+  });
   // Rendering the whole App under jsdom takes several seconds on a cold shared runner, and this
   // case additionally waits on a lazy dynamic import. The deadline only moves past what a loaded
   // machine can exceed; it does not change what the case asserts.

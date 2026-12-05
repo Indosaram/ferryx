@@ -2496,3 +2496,45 @@ fn layout_operations_carry_their_contract_kind_names() {
         );
     }
 }
+
+#[test]
+fn agent_control_codes_survive_remote_error_projection_without_leaking_prose() {
+    let codes = [
+        "SPAWN_LIMIT",
+        "AGENT_NOT_INSTALLED",
+        "DAEMON_DRAINING",
+        "DAEMON_RETIRING",
+        "HANDOVER_BUSY",
+        "SPAWN_FAILED",
+        "TARGET_EXPIRED",
+        "PROVIDER_OWNED",
+        "CAPTURE_UNSUPPORTED",
+        "STALE_SUPERVISOR_FENCE",
+    ];
+    for code in codes {
+        let body = serde_json::to_vec(&json!({
+            "error": {
+                "code": code,
+                "message": "Bearer fixture-secret",
+                "retryable": false,
+                "requestId": "3941b9de-b16d-4d9a-ae0a-118f90fd91f4",
+                "details": {"secret": "fixture-secret"}
+            }
+        }))
+        .unwrap();
+        let err = map_operation_http_error(reqwest::StatusCode::CONFLICT, None, None, &body);
+        assert_eq!(err.code, code, "expected {code} to survive");
+        assert!(!format!("{err:?}").contains("fixture-secret"));
+
+        let bare = serde_json::to_vec(&json!({
+            "code": code,
+            "message": "Bearer fixture-secret",
+            "retryable": false,
+            "requestId": "3941b9de-b16d-4d9a-ae0a-118f90fd91f4",
+            "details": {}
+        }))
+        .unwrap();
+        let err2 = map_operation_http_error(reqwest::StatusCode::UNPROCESSABLE_ENTITY, None, None, &bare);
+        assert_eq!(err2.code, code, "expected bare {code} to survive");
+    }
+}

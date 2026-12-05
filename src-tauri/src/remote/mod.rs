@@ -18,6 +18,7 @@ pub mod dag_api;
 pub mod direct_api;
 pub mod direct_lease;
 pub mod discovery;
+pub mod exec_api;
 pub(crate) mod filesystem;
 pub mod machine_agent_state;
 pub mod machine_events;
@@ -34,6 +35,7 @@ pub mod security_settings;
 pub mod session_transport;
 pub mod relay_server;
 pub mod relay_tls;
+pub mod tcp_forward;
 #[cfg(feature = "remote-desktop")]
 pub mod remote_desktop;
 pub(crate) mod repo_discovery;

@@ -924,6 +924,8 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::QaRemoteOwnerReleaseFaultRoute { .. } => "qaRemoteOwnerReleaseFaultRoute",
         DaemonRequest::PairedTerminalDescriptor { .. } => "pairedTerminalDescriptor",
         DaemonRequest::PairedHostOperation { .. } => "pairedHostOperation",
+        DaemonRequest::PairedExecAttach { .. } => "pairedExecAttach",
+        DaemonRequest::PairedTcpForwardAttach { .. } => "pairedTcpForwardAttach",
         DaemonRequest::PairedHostRead { .. } => "pairedHostRead",
         DaemonRequest::PairedHostPair { .. } => "pairedHostPair",
         DaemonRequest::PairedHostMigrateLegacy { .. } => "pairedHostMigrateLegacy",
@@ -2717,6 +2719,8 @@ impl DaemonClient {
             | Operation::Session { .. }
             | Operation::DagStream { .. }
             | Operation::SocketForward
+            | Operation::Exec
+            | Operation::TcpForward
             | Operation::FileRead { .. }
             | Operation::FileWrite { .. }
             | Operation::FileList { .. }

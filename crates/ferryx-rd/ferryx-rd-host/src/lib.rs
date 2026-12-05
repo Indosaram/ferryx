@@ -7,6 +7,8 @@ pub mod audio_windows;
 pub mod capture_linux;
 #[cfg(target_os = "linux")]
 pub mod capture_linux_portal;
+#[cfg(target_os = "linux")]
+pub mod capture_linux_x11;
 #[cfg(target_os = "macos")]
 pub mod capture_macos;
 #[cfg(target_os = "windows")]

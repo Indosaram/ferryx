@@ -7768,6 +7768,8 @@ impl DaemonServer {
                             | Ok(DaemonRequest::LayoutGet { .. })
                             | Ok(DaemonRequest::SubscribeRemoteEvents)
                             | Ok(DaemonRequest::SubscribeDag { .. })
+                            | Ok(DaemonRequest::PairedExecAttach { .. })
+                            | Ok(DaemonRequest::PairedTcpForwardAttach { .. })
                             | Ok(DaemonRequest::SubscribeMail)
                             // The handover exchange itself never holds a guard: the commit waits
                             // for every guarded request to finish, so CommitHandover holding one
@@ -9232,6 +9234,55 @@ impl DaemonServer {
                     Ok(response) => DaemonResponse::PairedHostOperationOk { response },
                     Err(error) => DaemonResponse::PairedHostOperationError { error },
                 },
+                Ok(DaemonRequest::PairedExecAttach { host_id, generation }) => {
+                    match crate::paired_host::client::MachineClient::new()
+                        .attach_exec(&self.paired_hosts, host_id, generation)
+                        .await
+                    {
+                        Ok(stream) => {
+                            let mut resp_json =
+                                serde_json::to_string(&DaemonResponse::PairedExecAttachOk).unwrap();
+                            resp_json.push('\n');
+                            if write_half.write_all(resp_json.as_bytes()).await.is_err()
+                                || write_half.flush().await.is_err()
+                            {
+                                return;
+                            }
+                            bridge_paired_exec_stream(reader.into_inner(), write_half, stream).await;
+                            return;
+                        }
+                        Err(error) => DaemonResponse::PairedHostOperationError { error },
+                    }
+                }
+                Ok(DaemonRequest::PairedTcpForwardAttach {
+                    host_id,
+                    generation,
+                    remote_host,
+                    remote_port,
+                }) => {
+                    match crate::paired_host::client::MachineClient::new()
+                        .attach_tcp_forward(&self.paired_hosts, host_id, generation, &remote_host, remote_port)
+                        .await
+                    {
+                        Ok(forward) => {
+                            let mut resp_json =
+                                serde_json::to_string(&DaemonResponse::PairedTcpForwardAttachOk).unwrap();
+                            resp_json.push('\n');
+                            if write_half.write_all(resp_json.as_bytes()).await.is_err()
+                                || write_half.flush().await.is_err()
+                            {
+                                return;
+                            }
+                            let mut uds_stream = tokio::io::join(reader.into_inner(), write_half);
+                            let mut ws_stream =
+                                crate::remote::attach_crypto::WebSocketByteStream::new(forward.socket);
+                            let _ = tokio::io::copy_bidirectional(&mut uds_stream, &mut ws_stream).await;
+                            drop(forward.lease);
+                            return;
+                        }
+                        Err(error) => DaemonResponse::PairedHostOperationError { error },
+                    }
+                }
                 Ok(DaemonRequest::PairedHostRead { request }) => match self.paired_hosts.read(request).await {
                     Ok(host) => DaemonResponse::PairedHostReadOk { host },
                     Err(error) => DaemonResponse::PairedHostError { error },
@@ -12941,6 +12992,76 @@ mod live_relay_apply_tests {
             assert_listener(address, &token).await;
         }
     }
+}
+
+async fn bridge_paired_exec_stream<R, W>(
+    mut uds_read: R,
+    mut uds_write: W,
+    stream: crate::paired_host::client::PairedExecStream,
+) where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let (mut ws_tx, mut ws_rx) = stream.socket.split();
+    let _lease = stream.lease;
+
+    let inbound = tokio::spawn(async move {
+        let mut header = [0u8; 5];
+        loop {
+            if uds_read.read_exact(&mut header).await.is_err() {
+                break;
+            }
+            let kind = header[0];
+            let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+            if kind == 0x00 || len > crate::remote::attach_crypto::MAX_ATTACH_FRAME {
+                let _ = ws_tx.send(WsMessage::Close(None)).await;
+                break;
+            }
+            let mut payload = vec![0u8; len];
+            if uds_read.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            let msg = match kind {
+                0x01 => WsMessage::Binary(payload.into()),
+                0x02 => match String::from_utf8(payload) {
+                    Ok(text) => WsMessage::Text(text.into()),
+                    Err(_) => break,
+                },
+                _ => break,
+            };
+            if ws_tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(msg) = ws_rx.next().await {
+        let (kind, payload): (u8, Vec<u8>) = match msg {
+            Ok(WsMessage::Binary(bytes)) => (0x01, bytes.to_vec()),
+            Ok(WsMessage::Text(text)) => (0x02, text.as_bytes().to_vec()),
+            Ok(WsMessage::Close(_)) | Err(_) => {
+                let _ = uds_write.write_all(&[0u8; 5]).await;
+                let _ = uds_write.flush().await;
+                break;
+            }
+            Ok(_) => continue,
+        };
+        let Ok(len) = u32::try_from(payload.len()) else {
+            break;
+        };
+        let mut frame = Vec::with_capacity(5 + payload.len());
+        frame.push(kind);
+        frame.extend_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(&payload);
+        if uds_write.write_all(&frame).await.is_err() || uds_write.flush().await.is_err() {
+            break;
+        }
+    }
+    inbound.abort();
 }
 
 #[cfg(all(test, unix))]

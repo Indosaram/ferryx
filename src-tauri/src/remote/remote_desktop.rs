@@ -213,6 +213,32 @@ impl RemoteDesktopHost {
         *self.test_endpoints.lock() = Some((tcp, udp));
     }
 
+    pub async fn is_capable(&self) -> bool {
+        let (enabled, running) = {
+            let mut inner = self.inner.lock();
+            self.ensure_loaded(&mut inner);
+            (inner.settings.enabled, inner.running.is_some())
+        };
+        if !enabled {
+            return false;
+        }
+        if running {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            return crate::ipc::run_blocking(|| {
+                Ok(ferryx_rd_host::session::HostConfig::linux_probe_capable())
+            })
+            .await
+            .unwrap_or(false);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
+    }
+
     pub fn set_event_sink(&self, sink: RdEventSink) {
         *self.sink.write() = Some(sink);
     }
