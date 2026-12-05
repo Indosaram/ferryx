@@ -44,6 +44,7 @@ describe("generalSettings", () => {
       sessionIdleTimeoutMinutes: 45,
     }));
     expect(loadGeneralSettings()).toEqual({
+      ...DEFAULT_GENERAL_SETTINGS,
       confirmCloseTab: true,
       sessionRestorePolicy: "eager",
     });
@@ -62,6 +63,7 @@ describe("generalSettings", () => {
     });
     try {
       expect(updated).toEqual({
+        ...DEFAULT_GENERAL_SETTINGS,
         confirmCloseTab: true,
         sessionRestorePolicy: "activeOnly",
       });
@@ -86,6 +88,7 @@ describe("generalSettings", () => {
     localStorage.setItem("rorca.settings.general", JSON.stringify({ confirmCloseTab: true }));
     const settings = loadGeneralSettings();
     expect(settings).toEqual({
+      ...DEFAULT_GENERAL_SETTINGS,
       confirmCloseTab: true,
       sessionRestorePolicy: "lazy",
     });

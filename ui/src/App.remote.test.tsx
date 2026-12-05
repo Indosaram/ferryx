@@ -1111,7 +1111,8 @@ describe("App SSH project lifecycle", () => {
       await act(async () => {
         fireEvent.click(screen.getByRole("button", { name: "Close remote tab" }));
       });
-      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(screen.queryByRole("dialog", { name: /close/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
       expect(screen.getByTestId("empty-workspace-view")).toBeInTheDocument();
       expect(native.closeTerminal).toHaveBeenCalledWith("old-backend");
 

@@ -1,9 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearRemoteAuthToken,
   getRemoteAuthToken,
   RemoteClient,
   setRemoteAuthToken,
+  STALE_HIDDEN_SOCKET_MS,
 } from "./remoteClient";
 
 describe("remoteClient storage helpers", () => {
@@ -103,5 +104,131 @@ describe("RemoteClient listWorktrees (P15 regression)", () => {
     });
 
     await expect(client.listWorktrees("unknown-ws")).rejects.toThrow("404");
+  });
+});
+
+describe("RemoteClient event stream lifecycle & mobile foreground recovery", () => {
+  class MockSocket {
+    static readonly CONNECTING = 0;
+    static readonly OPEN = 1;
+    static readonly CLOSING = 2;
+    static readonly CLOSED = 3;
+    static instances: MockSocket[] = [];
+
+    readonly url: string;
+    readyState = MockSocket.OPEN;
+    onopen: (() => void) | null = null;
+    onclose: (() => void) | null = null;
+    onmessage: ((event: { data: string }) => void) | null = null;
+    close = vi.fn(() => {
+      this.readyState = MockSocket.CLOSED;
+      this.onclose?.();
+    });
+
+    constructor(url: string) {
+      this.url = url;
+      MockSocket.instances.push(this);
+    }
+  }
+
+  let visibility: DocumentVisibilityState;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    MockSocket.instances = [];
+    visibility = "visible";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility,
+    });
+    vi.stubGlobal("WebSocket", MockSocket);
+  });
+
+  afterEach(() => {
+    Reflect.deleteProperty(document, "visibilityState");
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("deduplicates concurrent listen() ticket mints onto one WebSocket", async () => {
+    let ticketCounter = 0;
+    global.fetch = vi.fn().mockImplementation(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ticket: `ticket-${++ticketCounter}` }),
+    }));
+
+    const client = new RemoteClient("https://relay.example.com", "test-token");
+    const unsubA = client.listen("session-update", vi.fn());
+    const unsubB = client.listen("workspace-update", vi.fn());
+
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(MockSocket.instances).toHaveLength(1);
+
+    unsubA();
+    unsubB();
+    client.dispose();
+  });
+
+  it("reconnects immediately on foreground visibility instead of sitting out a 30s backoff, and replaces zombie OPEN sockets after long background sleep", async () => {
+    let ticketCounter = 0;
+    let failTicket = true;
+    global.fetch = vi.fn().mockImplementation(async () => {
+      if (failTicket) {
+        return { ok: false, status: 502, text: async () => "Bad Gateway" };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ticket: `ticket-${++ticketCounter}` }),
+      };
+    });
+
+    const client = new RemoteClient("https://relay.example.com", "test-token");
+    const unsub = client.listen("session-update", vi.fn());
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(MockSocket.instances).toHaveLength(0);
+
+    // Network recovers and page returns to foreground before backoff fires -> connects at once.
+    failTicket = false;
+    visibility = "hidden";
+    document.dispatchEvent(new Event("visibilitychange"));
+    visibility = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(MockSocket.instances).toHaveLength(1);
+    const firstSocket = MockSocket.instances[0];
+
+    // Simulate mobile background freeze longer than STALE_HIDDEN_SOCKET_MS where OS left readyState OPEN.
+    visibility = "hidden";
+    document.dispatchEvent(new Event("visibilitychange"));
+    vi.advanceTimersByTime(STALE_HIDDEN_SOCKET_MS + 1000);
+    visibility = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(firstSocket.close).toHaveBeenCalledTimes(1);
+    expect(MockSocket.instances).toHaveLength(2);
+
+    // A rapid online event right after the replacement socket opens must not churn it.
+    const secondSocket = MockSocket.instances[1];
+    secondSocket.onopen?.();
+    window.dispatchEvent(new Event("online"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(secondSocket.close).not.toHaveBeenCalled();
+    expect(MockSocket.instances).toHaveLength(2);
+
+    unsub();
+    client.dispose();
   });
 });

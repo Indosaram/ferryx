@@ -272,13 +272,14 @@ describe("local terminal and daemon fusion", () => {
 
   it("uses daemon needs-input over local work in workspace selectors and the row", () => {
     const state = workspace();
-    state.activityBySessionId.a = { state: "working", source: "screen", title: "", isAgent: true };
+    const activityBySessionId = (state.activityBySessionId ??= {});
+    activityBySessionId.a = { state: "working", source: "screen", title: "", isAgent: true };
     const summary = selectWorktreeActivitySummaries(state, { "backend-a": { group: "needsYou" } })["/a"];
     expect(resolveActivityIndicator(summary)).toBe("waiting");
     expect(worktreeRowSlot({ activitySummary: summary, unread: false, agentState: undefined })).toBe("waiting");
     const live = selectWorktreeActivitySummaries(state, { "backend-a": { group: "seen" } })["/a"];
     expect(worktreeRowSlot({ activitySummary: live, unread: false, agentState: undefined })).toBe("working");
-    const mixed = summarizeActivities([state.activityBySessionId.a, { state: "done", title: "", isAgent: true }]);
+    const mixed = summarizeActivities([activityBySessionId.a, { state: "done", title: "", isAgent: true }]);
     expect(worktreeRowSlot({ activitySummary: mixed, unread: false, agentState: undefined })).toBe("working");
     expect(mixed.doneCount).toBe(1);
   });

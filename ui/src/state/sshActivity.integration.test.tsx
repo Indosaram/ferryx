@@ -64,7 +64,7 @@ function Harness({ project, services, capture }: {
     services,
   });
   capture(store);
-  const coordinator = useMemo(() => new NotificationCoordinator({ isWindowFocused: () => false }), []);
+  const coordinator = useMemo(() => new NotificationCoordinator({ isWindowFocused: () => false, completionSettleMs: 0 }), []);
   useEffect(() => store.subscribeActivityNotification((event) => {
     coordinator.handleAgentStateChange({ ...event, nextState: event.state });
   }), [store.subscribeActivityNotification, coordinator]);

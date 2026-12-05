@@ -259,7 +259,9 @@ async function realListen<T>(eventName: string, handler: EventCallback<T>): Prom
   }
 
   if (eventName === 'calendar-events-changed') {
-    const listenerId = callbackRouter.onCalendar.addListener((accountId: string, _payload: string) => {
+    const onCalendar = callbackRouter?.onCalendar;
+    if (!onCalendar?.addListener) return () => {};
+    const listenerId = onCalendar.addListener((accountId: string, _payload: string) => {
       dispatchEvent(handler, eventName, accountId);
     });
     return () => {
@@ -273,7 +275,9 @@ async function realListen<T>(eventName: string, handler: EventCallback<T>): Prom
     eventName === 'calendar-rsvp-reply-queued' ||
     eventName === 'calendar-rsvp-reply-drained'
   ) {
-    const listenerId = callbackRouter.onCalendar.addListener((_accountId: string, payload: string) => {
+    const onCalendar = callbackRouter?.onCalendar;
+    if (!onCalendar?.addListener) return () => {};
+    const listenerId = onCalendar.addListener((_accountId: string, payload: string) => {
       const p = safeParseJsonObject(payload);
       if (p.event === eventName) {
         dispatchEvent(handler, eventName, p.data);
@@ -285,7 +289,9 @@ async function realListen<T>(eventName: string, handler: EventCallback<T>): Prom
   }
 
   if (eventName === 'import-progress' || eventName === 'export-progress') {
-    const listenerId = callbackRouter.onImport.addListener((payload: string) => {
+    const onImport = callbackRouter?.onImport;
+    if (!onImport?.addListener) return () => {};
+    const listenerId = onImport.addListener((payload: string) => {
       const p = safeParseJsonObject(payload);
       if (p.event === eventName) {
         dispatchEvent(handler, eventName, p.data);
