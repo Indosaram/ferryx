@@ -14,6 +14,7 @@ pub const MAX_GRANTS: usize = 32;
 struct Grant {
     handle: String,
     item_id: String,
+    lease_id: Option<String>,
     origin: CredentialOrigin,
     action: VaultAction,
     expires: Instant,
@@ -49,9 +50,32 @@ impl CredentialGrants {
         };
         grants.insert(token.clone(), Grant {
             handle: if handle.is_empty() { token.clone() } else { handle.to_string() },
-            item_id: item_id.to_string(), origin, action, expires: now + GRANT_TTL,
+            item_id: item_id.to_string(), lease_id: None, origin, action, expires: now + GRANT_TTL,
         });
         token
+    }
+
+    /// Keeps the broker lease id behind the controller's one-shot local grant.
+    pub(crate) fn issue_leased(
+        &self, handle: &str, item_id: &str, origin: CredentialOrigin,
+        action: VaultAction, lease_id: String,
+    ) -> String {
+        let token = self.issue(handle, item_id, origin, action);
+        if let Some(grant) = self.grants.lock().get_mut(&token) {
+            grant.lease_id = Some(lease_id);
+        }
+        token
+    }
+
+    pub(crate) fn take_leased(
+        &self, token: &str, handle: &str, action: VaultAction, origin: &CredentialOrigin,
+    ) -> Option<(String, String)> {
+        let grant = self.grants.lock().remove(token)?;
+        if grant.handle != handle || grant.action != action || &grant.origin != origin
+            || Instant::now() >= grant.expires {
+            return None;
+        }
+        Some((grant.item_id, grant.lease_id?))
     }
 
     /// Removes even an incorrectly presented token: a capability gets one attempt.
@@ -92,6 +116,17 @@ impl CredentialGrants {
 mod tests {
     use super::*;
     fn origin(host: &str) -> CredentialOrigin { format!("https://{host}").try_into().unwrap() }
+    #[test]
+    fn leased_grant_keeps_the_broker_authority_bound_and_one_shot() {
+        let grants = CredentialGrants::default();
+        let token = grants.issue_leased("binding", "item", origin("a.test"), VaultAction::Fill, "lease".into());
+        assert_eq!(grants.take_leased(&token, "binding", VaultAction::Fill, &origin("a.test")), Some(("item".into(), "lease".into())));
+        assert!(grants.take_leased(&token, "binding", VaultAction::Fill, &origin("a.test")).is_none());
+        let token = grants.issue_leased("binding", "item", origin("a.test"), VaultAction::Fill, "lease".into());
+        assert!(grants.take_leased(&token, "binding", VaultAction::Fill, &origin("b.test")).is_none());
+        assert!(grants.take_leased(&token, "binding", VaultAction::Fill, &origin("a.test")).is_none());
+    }
+
     // F3/F4: a fill captures the generation before reading the secret and re-checks it right
     // before the write. Any invalidation in that window must be visible to the check.
     #[test]

@@ -469,6 +469,7 @@ fn keeper_owned_sessions_survive_a_predecessor_death_that_aborts_the_handover() 
                 generation: (owner == SessionOwner::Keeper).then(|| "gen-1".to_string()),
                 created_at: 1_700_000_000_000,
                 checkpoint_offset: 0,
+                vault_principal: None,
             })
             .unwrap();
     }
@@ -526,6 +527,7 @@ fn keeper_owned_sessions_survive_a_predecessor_death_that_aborts_the_handover() 
         generation: Some("gen-1".to_string()),
         created_at: 1_700_000_000_000,
         checkpoint_offset: 0,
+        vault_principal: None,
     })
     .unwrap();
     let discovery = reconcile_startup(&store, Vec::new()).unwrap();

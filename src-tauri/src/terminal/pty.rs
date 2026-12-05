@@ -140,6 +140,59 @@ where
     Some(("LANG", locale))
 }
 
+/// Rendezvous and capability for one pane. The capability is an identity token, not a secret:
+/// its theft only impersonates this session, and it grants no vault value by itself.
+#[derive(Clone, Debug)]
+pub struct VaultSessionEnv {
+    pub socket: PathBuf,
+    pub token: String,
+    pub principal: String,
+}
+
+/// Broker-side variables a pane must never learn: the broker's home and the QA presence script.
+const BROKER_ONLY_ENV: [&str; 2] = ["FERRYX_VAULT_HOME", "FERRYX_VAULT_QA_PRESENCE_SCRIPT"];
+
+/// `KEYFERRYX_` prefix test; env names are case-insensitive on Windows, so the prefix is too.
+fn is_keyferryx_env_name(name: &std::ffi::OsStr) -> bool {
+    const PREFIX: &[u8] = b"KEYFERRYX_";
+    let bytes = name.as_encoded_bytes();
+    bytes.len() >= PREFIX.len()
+        && if cfg!(windows) {
+            bytes[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+        } else {
+            &bytes[..PREFIX.len()] == PREFIX
+        }
+}
+
+/// Exports only the two broker rendezvous variables. Both are written or neither is: exporting a
+/// capability without its socket (or the reverse) would make an agent look configured while it
+/// cannot connect. No secret value or lease token is ever placed here.
+///
+/// Every other `KEYFERRYX_*` variable (e.g. the daemon's `KEYFERRYX_ALLOW_FILE_IDENTITY`) and the
+/// broker-only `FERRYX_VAULT_*` variables are removed on both branches, so nothing from the
+/// daemon's environment reaches the pane beyond the rendezvous pair.
+pub fn apply_vault_env(cmd: &mut CommandBuilder, vault_env: Option<&VaultSessionEnv>) {
+    // The builder's own view covers names it inherited at construction plus any set since;
+    // the process env covers inherited names `iter_full_env_as_str` skips as non-UTF-8.
+    let inherited: Vec<std::ffi::OsString> = cmd
+        .iter_full_env_as_str()
+        .map(|(key, _)| std::ffi::OsString::from(key))
+        .chain(std::env::vars_os().map(|(key, _)| key))
+        .filter(|key| is_keyferryx_env_name(key))
+        .collect();
+    for key in inherited {
+        cmd.env_remove(key);
+    }
+    for key in BROKER_ONLY_ENV {
+        cmd.env_remove(key);
+    }
+    let Some(env) = vault_env else {
+        return;
+    };
+    cmd.env("KEYFERRYX_SOCKET", &env.socket);
+    cmd.env("KEYFERRYX_SESSION_TOKEN", &env.token);
+}
+
 pub fn apply_session_env(
     cmd: &mut CommandBuilder,
     session_id: &str,
@@ -298,6 +351,274 @@ impl ResolvedSpawnContext {
 }
 
 #[cfg(test)]
+mod vault_env_tests {
+    use super::*;
+    use tokio::time::timeout;
+
+    #[test]
+    fn active_broker_exports_rendezvous_and_capability_only() {
+        let env = VaultSessionEnv {
+            socket: PathBuf::from("/tmp/ferryx-test/vault-agent.sock"),
+            token: "KFX-CANARY-7f3a9-capability".to_owned(),
+            principal: "ferryx:ws-test:session".to_owned(),
+        };
+        let mut cmd = CommandBuilder::new("shell");
+        cmd.env("KEYFERRYX_SOCKET", "/inherited/stale.sock");
+        cmd.env("KEYFERRYX_SESSION_TOKEN", "inherited-stale-token");
+        cmd.env("KEYFERRYX_SECRET", "KFX-CANARY-7f3a9");
+        cmd.env("KEYFERRYX_ALLOW_FILE_IDENTITY", "1");
+        cmd.env("FERRYX_VAULT_HOME", "/inherited/vault-home");
+        cmd.env("FERRYX_VAULT_QA_PRESENCE_SCRIPT", "/inherited/presence.sh");
+        apply_vault_env(&mut cmd, Some(&env));
+        assert_eq!(
+            cmd.get_env("KEYFERRYX_SOCKET"),
+            Some(env.socket.as_os_str())
+        );
+        assert_eq!(
+            cmd.get_env("KEYFERRYX_SESSION_TOKEN").unwrap(),
+            "KFX-CANARY-7f3a9-capability"
+        );
+        // Only the rendezvous pair survives: every other inherited KEYFERRYX_* variable and the
+        // broker-only FERRYX_VAULT_* variables are stripped, and no lease variable is introduced.
+        assert!(cmd.get_env("KEYFERRYX_SECRET").is_none());
+        assert!(cmd.get_env("KEYFERRYX_ALLOW_FILE_IDENTITY").is_none());
+        assert!(cmd.get_env("FERRYX_VAULT_HOME").is_none());
+        assert!(cmd.get_env("FERRYX_VAULT_QA_PRESENCE_SCRIPT").is_none());
+        assert!(cmd.get_env("KEYFERRYX_LEASE_TOKEN").is_none());
+        assert!(cmd
+            .iter_full_env_as_str()
+            .filter(|(key, _)| is_keyferryx_env_name(std::ffi::OsStr::new(key)))
+            .all(|(key, _)| key == "KEYFERRYX_SOCKET" || key == "KEYFERRYX_SESSION_TOKEN"));
+    }
+
+    #[test]
+    fn inactive_broker_removes_every_keyferryx_variable() {
+        let mut cmd = CommandBuilder::new("shell");
+        cmd.env("KEYFERRYX_SOCKET", "/inherited/stale.sock");
+        cmd.env("KEYFERRYX_SESSION_TOKEN", "inherited-stale-token");
+        cmd.env("KEYFERRYX_SECRET", "KFX-CANARY-7f3a9");
+        cmd.env("KEYFERRYX_ALLOW_FILE_IDENTITY", "1");
+        cmd.env("FERRYX_VAULT_HOME", "/inherited/vault-home");
+        cmd.env("FERRYX_VAULT_QA_PRESENCE_SCRIPT", "/inherited/presence.sh");
+        apply_vault_env(&mut cmd, None);
+        assert!(cmd.get_env("KEYFERRYX_SOCKET").is_none());
+        assert!(cmd.get_env("KEYFERRYX_SESSION_TOKEN").is_none());
+        assert!(cmd.get_env("KEYFERRYX_SECRET").is_none());
+        assert!(cmd.get_env("KEYFERRYX_ALLOW_FILE_IDENTITY").is_none());
+        assert!(cmd.get_env("FERRYX_VAULT_HOME").is_none());
+        assert!(cmd.get_env("FERRYX_VAULT_QA_PRESENCE_SCRIPT").is_none());
+        assert!(!cmd
+            .iter_full_env_as_str()
+            .any(|(key, _)| is_keyferryx_env_name(std::ffi::OsStr::new(key))));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn natural_exit_revokes_the_minted_session_capability_once() {
+        let manager = PtyManager::new();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("exit 0");
+        let session_id = Uuid::new_v4().to_string();
+        let (session_id, mut rx) = manager
+            .spawn_in_worktree_resolved(
+                session_id.clone(),
+                cmd,
+                80,
+                24,
+                std::env::temp_dir(),
+                Some("ws-exit".to_owned()),
+                Some(VaultSessionEnv {
+                    socket: PathBuf::from("/tmp/vault-agent.sock"),
+                    token: "capability-on-exit".to_owned(),
+                    principal: "ferryx:ws-exit:".to_owned() + &session_id,
+                }),
+            )
+            .expect("spawn a short-lived pane");
+        let expected = (
+            "ferryx:ws-exit:".to_owned() + &session_id,
+            session_id.clone(),
+            "capability-on-exit".to_owned(),
+        );
+        while rx.recv().await.is_some() {}
+        timeout(Duration::from_secs(5), async {
+            while manager.vault_revocations().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("natural exit revokes the capability");
+        assert_eq!(manager.vault_revocations(), vec![expected]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_close_revokes_the_minted_session_capability() {
+        let manager = PtyManager::new();
+        let cmd = CommandBuilder::new("/bin/sh");
+        let session_id = Uuid::new_v4().to_string();
+        let (session_id, _rx) = manager
+            .spawn_in_worktree_resolved(
+                session_id.clone(),
+                cmd,
+                80,
+                24,
+                std::env::temp_dir(),
+                Some("ws-close".to_owned()),
+                Some(VaultSessionEnv {
+                    socket: PathBuf::from("/tmp/vault-agent.sock"),
+                    token: "capability-on-close".to_owned(),
+                    principal: "ferryx:ws-close:".to_owned() + &session_id,
+                }),
+            )
+            .expect("spawn a persistent pane");
+        manager
+            .close_session(&session_id)
+            .await
+            .expect("close the pane");
+        assert_eq!(
+            manager.vault_revocations(),
+            vec![(
+                "ferryx:ws-close:".to_owned() + &session_id,
+                session_id,
+                "capability-on-close".to_owned(),
+            )]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handover_preserves_the_principal_and_successor_owns_the_revocation() {
+        let source = super::PtyManager::new();
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let principal = format!("ferryx:ws-handover:{session_id}");
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("sleep 30");
+        let (_spawned_id, _src_rx) = source
+            .spawn_in_worktree_resolved(
+                session_id.clone(),
+                cmd,
+                80,
+                24,
+                std::env::temp_dir(),
+                Some("ws-handover".to_owned()),
+                Some(VaultSessionEnv {
+                    socket: PathBuf::from("/tmp/vault-agent.sock"),
+                    token: "handover-capability-must-not-serialize".to_owned(),
+                    principal: principal.clone(),
+                }),
+            )
+            .expect("spawn source pane");
+
+        let export = source.export_session(&session_id).expect("export source pane");
+        let snapshot = export.snapshot();
+        assert_eq!(snapshot.vault_principal.as_deref(), Some(principal.as_str()));
+        let wire = serde_json::to_string(&snapshot).expect("serialize handover snapshot");
+        assert!(wire.contains(&principal));
+        assert!(!wire.contains("handover-capability-must-not-serialize"));
+        assert!(!wire.contains("capability"));
+
+        let successor = super::PtyManager::new();
+        successor.expect_transferred_owner(snapshot).expect("owner record");
+        let _successor_rx = successor.adopt_transferred_export(export).expect("successor adopts");
+        let adopted = successor.get_session(&session_id).expect("adopted session");
+        assert_eq!(adopted.vault_principal(), Some(principal.as_str()));
+        assert!(adopted.claim_vault_revocation(), "successor must own the final revocation");
+        assert!(!adopted.claim_vault_revocation(), "one revocation only");
+        source.close_session(&session_id).await.expect("close source pane");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_adopted_pane_revokes_its_principal_even_without_the_capability_token() {
+        let source = super::PtyManager::new();
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let principal = format!("ferryx:ws-adopted:{session_id}");
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("sleep 30");
+        let _src_rx = source
+            .spawn_in_worktree_resolved(
+                session_id.clone(),
+                cmd,
+                80,
+                24,
+                std::env::temp_dir(),
+                Some("ws-adopted".to_owned()),
+                Some(VaultSessionEnv {
+                    socket: PathBuf::from("/tmp/vault-agent.sock"),
+                    token: "capability-not-carried-across-handover".to_owned(),
+                    principal: principal.clone(),
+                }),
+            )
+            .expect("spawn source pane");
+
+        let export = source.export_session(&session_id).expect("export source pane");
+        let snapshot = export.snapshot();
+        let successor = super::PtyManager::new();
+        successor.expect_transferred_owner(snapshot).expect("owner record");
+        let _successor_rx = successor.adopt_transferred_export(export).expect("successor adopts");
+
+        // The token never crosses the handover, so the successor's revocation must be issued from
+        // the principal alone. Requiring the token here consumed the one-shot claim and returned
+        // before calling the revoker, leaving the capability live in the broker for good.
+        let adopted = successor.get_session(&session_id).expect("adopted session");
+        successor.revoke_vault_capability(&adopted);
+        assert_eq!(
+            successor.vault_revocations(),
+            vec![(principal.clone(), session_id.clone(), String::new())],
+            "an adopted pane must revoke by principal with no capability token"
+        );
+        // The claim is still one-shot, so a later exit path cannot revoke the same principal twice.
+        successor.revoke_vault_capability(&adopted);
+        assert_eq!(successor.vault_revocations().len(), 1);
+        source.close_session(&session_id).await.expect("close source pane");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn keeper_session_close_revokes_its_principal_once() {
+        let manager = super::PtyManager::new();
+        manager.keeper_vault_sessions.lock().insert(
+            "keeper-session".to_owned(),
+            (
+                "ferryx:ws-keeper:keeper-session".to_owned(),
+                "keeper-capability".to_owned(),
+            ),
+        );
+        manager.revoke_keeper_vault_capability("keeper-session");
+        let expected = vec![(
+            "ferryx:ws-keeper:keeper-session".to_owned(),
+            "keeper-session".to_owned(),
+            "keeper-capability".to_owned(),
+        )];
+        assert_eq!(manager.vault_revocations(), expected);
+        manager.revoke_keeper_vault_capability("keeper-session");
+        assert_eq!(manager.vault_revocations(), expected);
+    }
+
+    #[test]
+    fn injected_environment_never_contains_secret_canary_value() {
+        let env = VaultSessionEnv {
+            socket: PathBuf::from("/tmp/vault-agent.sock"),
+            token: "bound-session-capability".to_owned(),
+            principal: "ferryx:ws:session".to_owned(),
+        };
+        let mut cmd = CommandBuilder::new("shell");
+        apply_vault_env(&mut cmd, Some(&env));
+        let canary_secret = cmd
+            .iter_full_env_as_str()
+            .any(|(key, value)| key == "KEYFERRYX_SECRET" && value.contains("KFX-CANARY-7f3a9"));
+        assert!(!canary_secret);
+        assert_eq!(
+            cmd.get_env("KEYFERRYX_SESSION_TOKEN").unwrap(),
+            "bound-session-capability"
+        );
+    }
+}
+
+#[cfg(test)]
 mod preparation_context_tests {
     use super::*;
 
@@ -360,6 +681,9 @@ impl Drop for LifecycleWatcherGuard {
     }
 }
 
+/// Daemon callback that retires `(principal, session, capability)` when a pane ends.
+pub(crate) type VaultRevoker = Arc<dyn Fn(String, String, String) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct PtyManager {
     sessions: Arc<RwLock<HashMap<String, Arc<PtySession>>>>,
@@ -372,8 +696,19 @@ pub struct PtyManager {
     keeper: Arc<RwLock<Option<Arc<crate::daemon::keeper_session::KeeperRuntime>>>>,
     /// Whether new panes get the agent-state endpoint in their environment.
     agent_integration: Arc<crate::daemon::agent_extension::AgentIntegration>,
+    /// Daemon callback that revokes a pane's broker capability when the pane ends.
+    #[cfg(not(test))]
+    vault_revoker: Option<VaultRevoker>,
+    #[cfg(test)]
+    vault_revoker: Option<Option<VaultRevoker>>,
+    /// Recorded revocations, so a test can observe the exit seam without a live daemon.
+    #[cfg(test)]
+    vault_revocations: Arc<parking_lot::Mutex<Vec<(String, String, String)>>>,
     #[cfg(unix)]
     transfer_owners: Arc<Mutex<HashMap<String, PtySessionSnapshot>>>,
+    /// Principal/capability recorded for keeper-owned panes, which have no local `PtySession`.
+    #[cfg(unix)]
+    keeper_vault_sessions: Arc<Mutex<HashMap<String, (String, String)>>>,
     /// Single manager-level lifecycle watcher state (spawned lazily on 0->1, exits when empty).
     lifecycle_watcher_running: Arc<std::sync::atomic::AtomicBool>,
     lifecycle_wake: Arc<tokio::sync::Notify>,
@@ -403,8 +738,13 @@ impl PtyManager {
             agent_integration: Arc::new(crate::daemon::agent_extension::AgentIntegration::in_memory(
                 true,
             )),
+            vault_revoker: None,
+            #[cfg(test)]
+            vault_revocations: Arc::new(parking_lot::Mutex::new(Vec::new())),
             #[cfg(unix)]
             transfer_owners: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(unix)]
+            keeper_vault_sessions: Arc::new(Mutex::new(HashMap::new())),
             lifecycle_watcher_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lifecycle_wake: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
@@ -435,6 +775,72 @@ impl PtyManager {
         self.agent_integration.enabled()
     }
 
+    /// Installs the callback that retires `(principal, session, capability)` on pane exit.
+    pub fn with_vault_revoker(mut self, revoker: VaultRevoker) -> Self {
+        #[cfg(not(test))]
+        {
+            self.vault_revoker = Some(revoker);
+        }
+        #[cfg(test)]
+        {
+            self.vault_revoker = Some(Some(revoker));
+        }
+        self
+    }
+
+    #[cfg(test)]
+    fn vault_revocations(&self) -> Vec<(String, String, String)> {
+        self.vault_revocations.lock().clone()
+    }
+
+    fn invoke_vault_revoker(&self, principal: String, session_id: String, capability: String) {
+        let revoked = (principal, session_id, capability);
+        #[cfg(test)]
+        self.vault_revocations.lock().push(revoked.clone());
+        #[cfg(not(test))]
+        if let Some(revoker) = self.vault_revoker.as_deref() {
+            revoker(revoked.0, revoked.1, revoked.2);
+        }
+        #[cfg(test)]
+        if let Some(Some(revoker)) = self.vault_revoker.as_ref() {
+            revoker(revoked.0, revoked.1, revoked.2);
+        }
+    }
+
+    /// Revokes the broker capability of a pane that just ended.
+    ///
+    /// Only the principal is required, and the claim is consumed only once a revocation will
+    /// actually be issued. A handover carries the principal across but never the capability token
+    /// (`PtySession::adopt_from_transfer` sets `vault_capability: None`), so requiring both here
+    /// burned the successor's one-shot claim and then returned before calling the revoker: the
+    /// adopted pane's capability stayed live in the broker for the successor's whole lifetime.
+    /// Revocation is keyed by principal, so the empty token revokes exactly that pane's lease and
+    /// capability and nothing else.
+    fn revoke_vault_capability(&self, session: &PtySession) {
+        let Some(principal) = session.vault_principal() else {
+            return;
+        };
+        if !session.claim_vault_revocation() {
+            return;
+        }
+        self.invoke_vault_revoker(
+            principal.to_owned(),
+            session.id().to_owned(),
+            session.vault_capability().unwrap_or_default().to_owned(),
+        );
+    }
+
+    /// Revokes the capability of a keeper-owned pane when that pane ends. Keeper panes have no
+    /// local `PtySession`, so their principal is recorded at dispatch and consumed here.
+    #[cfg(unix)]
+    pub(crate) fn revoke_keeper_vault_capability(&self, session_id: &str) {
+        let Some((principal, capability)) = self.keeper_vault_sessions.lock().remove(session_id)
+        else {
+            return;
+        };
+        self.invoke_vault_revoker(principal, session_id.to_owned(), capability);
+    }
+
     pub fn set_output_hub(&self, hub: Arc<TerminalOutputHub>) {
         *self.output_hub.write() = Some(hub);
     }
@@ -460,7 +866,7 @@ impl PtyManager {
         rows: u16,
     ) -> Result<(String, mpsc::Receiver<Vec<u8>>), PtyError> {
         let session_id = Uuid::new_v4().to_string();
-        let rx = self.spawn_with_id_and_worktree(session_id.clone(), cmd, cols, rows, None)?;
+        let rx = self.spawn_with_id_and_worktree(session_id.clone(), cmd, cols, rows, None, None)?;
         Ok((session_id, rx))
     }
 
@@ -515,12 +921,14 @@ impl PtyManager {
             rows,
             canonical_worktree,
             workspace_id,
+            None,
         )
     }
 
     /// Spawn into a worktree whose canonical path and managed workspace id the caller has already
     /// resolved. Resolving them again here costs an extra `git worktree list` plus two `git
     /// rev-parse`/`symbolic-ref` subprocesses per spawn (measured 110-160 ms on a warm cache).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_in_worktree_resolved(
         &self,
         session_id: String,
@@ -529,6 +937,7 @@ impl PtyManager {
         rows: u16,
         canonical_worktree: PathBuf,
         workspace_id: Option<String>,
+        vault_env: Option<VaultSessionEnv>,
     ) -> Result<(String, mpsc::Receiver<Vec<u8>>), PtyError> {
         apply_session_env(
             &mut cmd,
@@ -536,6 +945,8 @@ impl PtyManager {
             &canonical_worktree.to_string_lossy(),
             workspace_id.as_deref(),
         );
+        let vault_metadata = vault_env.as_ref().map(|env| (env.principal.clone(), env.token.clone()));
+        apply_vault_env(&mut cmd, vault_env.as_ref());
         cmd.env("FERRYX_PTY_INCARNATION", Uuid::new_v4().to_string());
         let rx = self.spawn_with_id_and_worktree(
             session_id.clone(),
@@ -543,6 +954,7 @@ impl PtyManager {
             cols,
             rows,
             Some(canonical_worktree),
+            vault_metadata,
         )?;
         Ok((session_id, rx))
     }
@@ -556,7 +968,7 @@ impl PtyManager {
     ) -> Result<mpsc::Receiver<Vec<u8>>, PtyError> {
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         super::qa_liveness::ensure_local_owner_control();
-        self.spawn_with_id_and_worktree(session_id.into(), cmd, cols, rows, None)
+        self.spawn_with_id_and_worktree(session_id.into(), cmd, cols, rows, None, None)
     }
 
     #[cfg(test)]
@@ -575,6 +987,7 @@ impl PtyManager {
             cols,
             rows,
             Some(context.root),
+            None,
             SpawnPathPolicy::Inherited,
         )?;
         Ok((session_id, rx))
@@ -587,6 +1000,7 @@ impl PtyManager {
         cols: u16,
         rows: u16,
         worktree_path: Option<std::path::PathBuf>,
+        vault_metadata: Option<(String, String)>,
     ) -> Result<mpsc::Receiver<Vec<u8>>, PtyError> {
         self.spawn_with_path_policy(
             session_id,
@@ -594,10 +1008,12 @@ impl PtyManager {
             cols,
             rows,
             worktree_path,
+            vault_metadata,
             SpawnPathPolicy::LegacyDiscovery,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_with_path_policy(
         &self,
         session_id: String,
@@ -605,6 +1021,7 @@ impl PtyManager {
         cols: u16,
         rows: u16,
         worktree_path: Option<std::path::PathBuf>,
+        vault_metadata: Option<(String, String)>,
         path_policy: SpawnPathPolicy,
     ) -> Result<mpsc::Receiver<Vec<u8>>, PtyError> {
         if self.has_session(&session_id) {
@@ -638,6 +1055,7 @@ impl PtyManager {
             cols,
             rows,
             worktree_path,
+            vault_metadata,
             path_policy,
             std::sync::Arc::clone(&dispatched),
             request_id,
@@ -686,6 +1104,7 @@ impl PtyManager {
         cols: u16,
         rows: u16,
         worktree_path: Option<std::path::PathBuf>,
+        vault_metadata: Option<(String, String)>,
         path_policy: SpawnPathPolicy,
         dispatched: Arc<std::sync::atomic::AtomicBool>,
         // The logical spawn id, already durable in the reservation when a ledger exists. Passed in
@@ -787,6 +1206,12 @@ impl PtyManager {
         #[cfg(unix)]
         if let Some(keeper) = self.keeper() {
             if keeper.ownership().routes_new_sessions_to_keeper() {
+                if let Some((principal, capability)) = vault_metadata.as_ref() {
+                    self.keeper_vault_sessions.lock().insert(
+                        session_id.clone(),
+                        (principal.clone(), capability.clone()),
+                    );
+                }
                 let spec = crate::daemon::keeper_session::KeeperSpawnSpec::from_command_with_request_id(
                     session_id.clone(),
                     &cmd,
@@ -796,9 +1221,20 @@ impl PtyManager {
                 );
                 // From here the request can reach the keeper, so a failure may still fork.
                 dispatched.store(true, std::sync::atomic::Ordering::Release);
-                let (record, rx) = keeper
-                    .spawn(&spec)
-                    .map_err(|error| PtyError::SpawnError(error.to_string()))?;
+                let (record, rx) = match keeper.spawn(&spec) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        self.keeper_vault_sessions.lock().remove(&session_id);
+                        return Err(PtyError::SpawnError(error.to_string()));
+                    }
+                };
+                // Only now does the durable ownership record exist, and only that record crosses a
+                // generation boundary: recording the principal before the spawn would silently
+                // no-op against the absent record, leaving a live capability with nothing to revoke
+                // it by once this daemon is gone.
+                if let Some((principal, _)) = vault_metadata.as_ref() {
+                    keeper.remember_vault_principal(&session_id, principal);
+                }
                 tracing::debug!(
                     session_id = %record.session_id,
                     pid = record.pid,
@@ -936,6 +1372,8 @@ impl PtyManager {
             rows,
             tx,
             worktree_path,
+            vault_principal: vault_metadata.as_ref().map(|(principal, _)| principal.clone()),
+            vault_capability: vault_metadata.map(|(_, capability)| capability),
         })?);
 
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
@@ -1102,6 +1540,7 @@ impl PtyManager {
                                 let _ = Self::end_reader_after_close(&s).await;
                                 s.close_output();
                                 m.remove_from_registry(&session_id);
+                                m.revoke_vault_capability(&s);
                             });
                         }
                     }
@@ -1169,6 +1608,7 @@ impl PtyManager {
         session.mark_exited(code);
         session.close_output();
         self.remove_from_registry(session_id);
+        self.revoke_vault_capability(&session);
     }
 
     async fn join_reader_bounded(session: &Arc<PtySession>) -> Result<(), PtyError> {
@@ -1363,6 +1803,7 @@ impl PtyManager {
             ) {
                 session.close_output();
                 self.remove_from_registry(session_id);
+                self.revoke_vault_capability(&session);
                 return Ok(());
             }
 
@@ -1480,12 +1921,14 @@ impl PtyManager {
             session.mark_failed(error.to_string());
             session.close_output();
             self.remove_from_registry(session_id);
+            self.revoke_vault_capability(&session);
             return Err(error);
         }
 
         session.mark_exited(exit_code);
         session.close_output();
         self.remove_from_registry(session_id);
+        self.revoke_vault_capability(&session);
         Ok(())
     }
 
@@ -1823,6 +2266,10 @@ impl PtyManager {
         }
         session.close_io();
         self.remove_from_registry(session_id);
+        // A transferred local is relinquished on both aborted and committed handovers; neither
+        // side may revoke here. Consume this incarnation's claim so the surviving adopted session
+        // (or the resumed predecessor) remains the one that revokes on its final exit.
+        let _ = session.claim_vault_revocation();
         Ok(())
     }
 }
@@ -2020,6 +2467,7 @@ mod tests {
             worktree_path: Some(std::path::PathBuf::from("workspace")),
             state: crate::terminal::PtySessionState::Running, hub_snapshot: None,
             suspension_receipt: None,
+            vault_principal: None,
         };
         let mut export = expected.clone();
         export.incarnation = Some("owner-b".into());
@@ -2133,6 +2581,15 @@ mod tests {
 
         // Force the export to fail the way it fails in the field: the master descriptor is gone,
         // so there is nothing to hand the successor.
+        //
+        // `close_io` also drops the writer, and the writer's drop sends `\n` + VEOF so a closed
+        // pane's shell sees EOF. Here that EOF would make `/bin/sh` exit, the slave would close,
+        // and the reader would end on its own - a second, unrelated way for `reader_finished` to
+        // flip, racing the assertion below and winning whenever the host is loaded. Switching the
+        // EOF off leaves the export as the only thing that could stop the reader: the reader reads
+        // through its own duplicates of the master, so the shell stays alive and the reader stays
+        // in `poll` for as long as nothing stops it.
+        session.keep_writer_from_sending_eof();
         session.close_io();
         let failed = manager.export_session(&session_id);
         assert!(failed.is_err(), "exporting a session with no master must fail");
@@ -2142,7 +2599,11 @@ mod tests {
              predecessor, and stopping its reader silently strands it"
         );
 
-        manager.close_session(&session_id).await.expect("close session after failed export");
+        // The shell is still alive (see above), so this close runs its TERM/KILL phases.
+        let close = tokio::time::timeout(LOAD_TOLERANT_BOUND, manager.close_session(&session_id))
+            .await
+            .expect("close must be bounded");
+        assert_close_completed(close, "close session after failed export");
     }
 
     /// The other half of the same lifecycle: a session whose export FAILED is still this daemon's
@@ -2159,6 +2620,9 @@ mod tests {
         let session = manager.get_session(&session_id).expect("session registered");
 
         // Force the export to fail the way it fails in the field: the master descriptor is gone.
+        // No EOF from the dropped writer, so the shell cannot end the reader by exiting before the
+        // assertion below; only the export or the close may (see the test above).
+        session.keep_writer_from_sending_eof();
         session.close_io();
         let failed = manager.export_session(&session_id);
         assert!(failed.is_err(), "exporting a session with no master must fail");

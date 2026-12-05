@@ -183,6 +183,60 @@ async fn handshake(socket: &Path, expected_capabilities: &[&str]) -> anyhow::Res
     Ok(())
 }
 
+async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str> {
+    let mut capabilities = vec![
+        "machinePairingV1",
+        "sshPasswordV1",
+        "dagStreamingV1",
+        crate::daemon::protocol::SSH_TUNNEL_CAPABILITY,
+    ];
+    if server.paired_hosts.available().await {
+        capabilities.push("pairedHostInventoryV1");
+        capabilities.push(crate::paired_host::reachability::PAIRED_HOST_REACHABILITY_CAPABILITY);
+        capabilities.push(crate::paired_host::route_view::PAIRED_HOST_ROUTE_CAPABILITY);
+        capabilities.push("pairedHostE2EV1");
+    }
+    capabilities.push(crate::paired_host::file_read::PAIRED_FILE_READ_PROXY_CAPABILITY);
+    capabilities.push(crate::paired_host::file_write::PAIRED_FILE_WRITE_PROXY_CAPABILITY);
+    capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_LIST_PROXY_CAPABILITY);
+    capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_MKDIR_PROXY_CAPABILITY);
+    // Mirrors the daemon's GetCapabilities surface: handover advertises ownership transfer.
+    #[cfg(unix)]
+    capabilities.push("sessionOwnershipTransferV1");
+    capabilities.push(crate::agent_control::AGENT_CONTROL_CAPABILITY);
+    capabilities.push(crate::agent_control::AGENT_CONTROL_REMOTE_CAPABILITY);
+    capabilities.push(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
+    capabilities.push(crate::agent_control::AGENT_CONTROL_RECEIPTS_CAPABILITY);
+    capabilities.push(crate::agent_control::AGENT_CONTROL_ACK_CAPABILITY);
+    capabilities.push(crate::agent_control::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
+    capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);
+    capabilities.push(crate::hub_runtime::SUPERVISOR_DISPATCH_CAPABILITY);
+    capabilities.push(crate::hub_runtime::SUPERVISOR_GOAL_CAPABILITY);
+    capabilities.push(crate::hub_runtime::SUPERVISOR_REQUEST_CAPABILITY);
+    capabilities.push(crate::hub_runtime::SUPERVISOR_READ_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY);
+    capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY);
+    capabilities.push(crate::hub_runtime::SUPERVISOR_SETUP_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::PASTE_CANCEL_CAPABILITY);
+    capabilities.push(crate::hub_runtime::SUPERVISOR_ENGINE_CAPABILITY);
+    capabilities.push(crate::hub_runtime::SUPERVISOR_CONTROL_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::AGENT_PROMPT_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::AGENT_MEMORY_BLOCK_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY);
+    capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1);
+    capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1);
+    #[cfg(feature = "remote-desktop")]
+    capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
+    // Mirrors GetCapabilities: vaultBrokerV1 is present when the broker holds its writer lock
+    // (enabled via FERRYX_VAULT_HOME in tests) and absent when disabled or stopped.
+    if server.vault.is_ready() {
+        capabilities.push(crate::daemon::protocol::VAULT_BROKER_CAPABILITY);
+    }
+    capabilities
+}
+
 async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<()> {
     use crate::remote::auth::DeviceAccessScope;
     let runtime = root.join("runtime");
@@ -236,53 +290,25 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
         .await
     });
     let result = async {
+        let vault_enabled = crate::vault::broker_starts_in_this_process();
+        if vault_enabled {
+            server.vault.start(crate::vault::vault_home()).await;
+            ensure!(
+                server.vault.is_ready(),
+                "vault broker enabled via FERRYX_VAULT_HOME did not become ready: {:?}",
+                server.vault.status()
+            );
+        }
         server.configure_gateway(RemoteGatewayConfig {
             mode: RemoteNetworkMode::Relay, port: 0,
             relay_url: Some(relay_url.clone()), ..Default::default()
         }).await.map_err(anyhow::Error::msg)?;
-        let local_capabilities = {
-            let mut capabilities = vec!["machinePairingV1", "sshPasswordV1", "dagStreamingV1", crate::daemon::protocol::SSH_TUNNEL_CAPABILITY];
-            if server.paired_hosts.available().await {
-                capabilities.push("pairedHostInventoryV1");
-                capabilities.push(crate::paired_host::reachability::PAIRED_HOST_REACHABILITY_CAPABILITY);
-                capabilities.push(crate::paired_host::route_view::PAIRED_HOST_ROUTE_CAPABILITY);
-                capabilities.push("pairedHostE2EV1");
-            }
-            capabilities.push(crate::paired_host::file_read::PAIRED_FILE_READ_PROXY_CAPABILITY);
-            capabilities.push(crate::paired_host::file_write::PAIRED_FILE_WRITE_PROXY_CAPABILITY);
-            capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_LIST_PROXY_CAPABILITY);
-            capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_MKDIR_PROXY_CAPABILITY);
-            // Mirrors the daemon's GetCapabilities surface: handover advertises ownership transfer.
-            #[cfg(unix)]
-            capabilities.push("sessionOwnershipTransferV1");
-            capabilities.push(crate::agent_control::AGENT_CONTROL_CAPABILITY);
-            capabilities.push(crate::agent_control::AGENT_CONTROL_REMOTE_CAPABILITY);
-            capabilities.push(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
-            capabilities.push(crate::agent_control::AGENT_CONTROL_RECEIPTS_CAPABILITY);
-            capabilities.push(crate::agent_control::AGENT_CONTROL_ACK_CAPABILITY);
-            capabilities.push(crate::agent_control::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
-            capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);
-            capabilities.push(crate::hub_runtime::SUPERVISOR_DISPATCH_CAPABILITY);
-            capabilities.push(crate::hub_runtime::SUPERVISOR_GOAL_CAPABILITY);
-            capabilities.push(crate::hub_runtime::SUPERVISOR_REQUEST_CAPABILITY);
-            capabilities.push(crate::hub_runtime::SUPERVISOR_READ_CAPABILITY);
-            capabilities.push(crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY);
-            capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY);
-            capabilities.push(crate::hub_runtime::SUPERVISOR_SETUP_CAPABILITY);
-            capabilities.push(crate::daemon::protocol::PASTE_CANCEL_CAPABILITY);
-            capabilities.push(crate::hub_runtime::SUPERVISOR_ENGINE_CAPABILITY);
-            capabilities.push(crate::hub_runtime::SUPERVISOR_CONTROL_CAPABILITY);
-            capabilities.push(crate::daemon::protocol::AGENT_PROMPT_CAPABILITY);
-            capabilities.push(crate::daemon::protocol::AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY);
-            capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY);
-            capabilities.push(crate::daemon::protocol::AGENT_MEMORY_BLOCK_CAPABILITY);
-            capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY);
-            capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1);
-            capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1);
-            #[cfg(feature = "remote-desktop")]
-            capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
-            capabilities
-        };
+        let local_capabilities = expected_local_capabilities(&server).await;
+        ensure!(
+            local_capabilities.contains(&crate::daemon::protocol::VAULT_BROKER_CAPABILITY)
+                == (vault_enabled && server.vault.is_ready()),
+            "vaultBrokerV1 expectation disagrees with broker readiness"
+        );
         handshake(&socket, &local_capabilities).await?;
         let issued = owner_cli(binary, root, machine, &server.remote_state.auth_manager).await?;
         let expected = if machine { DeviceAccessScope::Machine } else { DeviceAccessScope::Mirror };
@@ -328,7 +354,7 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
         ensure!(value["accessScope"] == serde_json::to_value(expected)?, "capability scope mismatch");
         let machine_terminal_ready = server.remote_state.machine_services.as_ref().is_some_and(|services| services.workspaces.catalog().is_ok() && services.workspaces.journal.session_revision().is_ok());
         let expected_capabilities = if machine {
-            let mut capabilities = vec!["directoryBrowseV1", "machineWorkspaceV1", "managedWorktreesV1", "pairedPasteUploadV1", "pairedPasteUploadV2", "pairedFileReadV1", "pairedFileWriteV1", "pairedFileListV1", "pairedFileMkdirV1", "layoutSyncV1"];
+            let mut capabilities = vec!["directoryBrowseV1", "machineWorkspaceV1", "managedWorktreesV1", "pairedPasteUploadV1", "pairedPasteUploadV2", "pairedFileReadV1", "pairedFileWriteV1", "vaultSyncV1", "pairedFileListV1", "pairedFileMkdirV1", "layoutSyncV1"];
             capabilities.push(crate::remote::repo_discovery::REPO_DISCOVERY_CAPABILITY);
             capabilities.push(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
             if machine_terminal_ready { capabilities.push("terminalCreateV1"); capabilities.push("terminalStreamV1"); capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1); capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1); capabilities.push(crate::remote::reference_chat::control::REFERENCE_COMPOSER_CONTROL_CAPABILITY); }
@@ -415,6 +441,7 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
     let stopped = server
         .configure_gateway(RemoteGatewayConfig::default())
         .await;
+    server.vault.stop().await;
     let uds_signalled = stop_tx.send(());
     let relay_signalled = relay_stop.send(());
     let uds_joined = tokio::time::timeout(Duration::from_secs(5), uds).await;
@@ -566,4 +593,91 @@ fn a03_private_owner_cli_surface() -> anyhow::Result<()> {
         std::process::id()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn a03_vault_capability_tracks_broker_readiness() -> anyhow::Result<()> {
+    let root = tempfile::Builder::new()
+        .prefix("a03-vault-cap-")
+        .tempdir_in("/tmp")?;
+    let runtime = root.path().join("runtime");
+    let vault_home = root.path().join("vault");
+    std::fs::create_dir_all(&runtime)?;
+    std::fs::create_dir_all(&vault_home)?;
+    let socket = runtime.join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&socket)?;
+    let server = Arc::new(DaemonServer::new_with_paths(
+        Some(root.path().join("config.json")),
+        Some(root.path().join("auth.json")),
+    ));
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+    let owner = Arc::clone(&server);
+    let uds = tokio::spawn(async move {
+        let mut clients = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let (stream, _) = accepted?;
+                    let owner = Arc::clone(&owner);
+                    clients.spawn(async move { owner.handle_client(stream).await });
+                }
+            }
+        }
+        clients.shutdown().await;
+        Ok::<_, std::io::Error>(())
+    });
+
+    let result = async {
+        // Disabled / not ready: vaultBrokerV1 must be absent.
+        let disabled_caps = expected_local_capabilities(&server).await;
+        ensure!(
+            !disabled_caps.contains(&crate::daemon::protocol::VAULT_BROKER_CAPABILITY),
+            "vaultBrokerV1 must be absent when broker is not ready"
+        );
+        handshake(&socket, &disabled_caps).await?;
+
+        // Ready: vaultBrokerV1 must be explicitly expected and advertised.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            std::env::set_var("KEYFERRYX_ALLOW_FILE_IDENTITY", "1");
+        }
+        let presence: Arc<dyn keyferryx_core::presence::Presence> =
+            Arc::new(keyferryx_core::presence::ScriptedPresence::new(Vec::new()));
+        let host = crate::vault::VaultBrokerHost::start_in(
+            vault_home,
+            runtime,
+            presence,
+            Duration::ZERO,
+        )
+        .await;
+        server.vault.publish(host).await;
+        ensure!(
+            server.vault.is_ready(),
+            "isolated vault broker did not become ready: {:?}",
+            server.vault.status()
+        );
+        let ready_caps = expected_local_capabilities(&server).await;
+        ensure!(
+            ready_caps.contains(&crate::daemon::protocol::VAULT_BROKER_CAPABILITY),
+            "vaultBrokerV1 must be present when broker is ready"
+        );
+        handshake(&socket, &ready_caps).await?;
+
+        // Stopped: vaultBrokerV1 must disappear again.
+        server.vault.stop().await;
+        let stopped_caps = expected_local_capabilities(&server).await;
+        ensure!(
+            !stopped_caps.contains(&crate::daemon::protocol::VAULT_BROKER_CAPABILITY),
+            "vaultBrokerV1 must be absent after broker stop"
+        );
+        handshake(&socket, &stopped_caps).await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    server.vault.stop().await;
+    let _ = stop_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), uds).await;
+    result
 }
