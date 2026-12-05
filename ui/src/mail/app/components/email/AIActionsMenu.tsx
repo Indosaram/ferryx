@@ -95,7 +95,7 @@ export function AIActionsMenu(props: AIActionsMenuProps) {
           aria-label="AI actions"
           aria-haspopup="menu"
           aria-expanded={open}
-          className="flex items-center gap-1.5 mail-pressable flex h-8 rounded-lg border border-border bg-background/70 px-2.5 text-xs font-medium text-muted-foreground hover:border-foreground/20 hover:bg-surface-hover hover:text-foreground"
+          className="flex items-center gap-1.5 mail-pressable flex h-8 pointer-coarse:h-11 rounded-lg border border-border bg-background/70 px-2.5 text-xs font-medium text-muted-foreground hover:border-foreground/20 hover:bg-surface-hover hover:text-foreground"
         >
           <Sparkles size={14} className="text-primary" />
           AI
@@ -112,7 +112,7 @@ export function AIActionsMenu(props: AIActionsMenuProps) {
               aria-disabled={item.loading ? "true" : "false"}
               onClick={() => handleSelect(item)}
               disabled={item.loading}
-              className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-foreground transition-colors hover:bg-surface-hover disabled:opacity-50 disabled:cursor-not-allowed"
+              className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 pointer-coarse:min-h-11 text-left text-sm text-foreground transition-colors hover:bg-surface-hover disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {item.loading ? (
                 <Loader2 size={14} className="animate-spin" />

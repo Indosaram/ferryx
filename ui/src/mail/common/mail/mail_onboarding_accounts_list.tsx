@@ -25,7 +25,7 @@ export function MailOnboardingAccountsList({
     <Card className="flex flex-col gap-2 bg-background/60 p-3 shadow-sm border border-border">
       {accounts.map(account => (
         <div key={account.id} className="flex items-center gap-3 rounded-lg bg-muted/40 px-3 py-2">
-          <CheckCircle className="size-4 text-success" aria-hidden="true" />
+          <CheckCircle className="size-4 text-status-success-on" aria-hidden="true" />
           <span className="min-w-0 flex-1 truncate text-sm font-medium">{account.email}</span>
           <Button
             type="button"

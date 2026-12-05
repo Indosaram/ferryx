@@ -27,8 +27,14 @@ pub struct HubConfig {
     /// Slack channel for owner notices and approval cards (`SLACK_HOME_CHANNEL`).
     /// Absent means those posts go to the owner DM.
     pub slack_home_channel: Option<String>,
+    /// The owner's Discord user id (`FERRYX_HUB_DISCORD_OWNER`). With
+    /// `home_platform = "discord"` this is the DM owner notices go to.
+    pub owner_discord_id: Option<String>,
+    /// Discord channel for owner notices when `home_platform` is Discord
+    /// (`DISCORD_HOME_CHANNEL`). Absent means those posts go to the owner DM.
+    pub discord_home_channel: Option<String>,
     /// Where owner-facing traffic (lead, digest, alerts) goes. omo-gateway reads
-    /// `OMON_HOME_PLATFORM`; Discord is off here, so every value resolves to Slack.
+    /// `OMON_HOME_PLATFORM`: `discord` stays Discord, everything else is Slack.
     #[serde(default)]
     pub home_platform: Option<String>,
     pub tracker_addr: Option<String>,
@@ -97,15 +103,37 @@ impl HubConfig {
             config.owner_slack_id =
                 slack_owner_from(crate::hub_env::var("SLACK_ALLOWED_USERS").ok().as_deref());
         }
-        if config.owner_slack_id.is_none() {
+        if let Ok(id) = crate::hub_env::var("FERRYX_HUB_DISCORD_OWNER") {
+            config.owner_discord_id = Some(id);
+        }
+        if let Ok(channel) = crate::hub_env::var("DISCORD_HOME_CHANNEL") {
+            config.discord_home_channel = normalize_channel_home(&channel);
+        }
+        config.apply_slack_home_override(crate::hub_env::var("SLACK_HOME_CHANNEL").ok().as_deref());
+        config.home_platform = Some(
+            home_platform_from(
+                crate::hub_env::var("OMON_HOME_PLATFORM").ok().as_deref(),
+                config.home_platform.as_deref(),
+            )
+            .to_owned(),
+        );
+        // The hub has one owner, named on the platform that carries owner traffic: the id of the
+        // other platform is not a substitute, and the hub never falls back to a person.
+        if config.home_platform.as_deref() == Some("discord") {
+            if config
+                .owner_discord_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+            {
+                tracing::error!(
+                    "no hub owner is configured: set FERRYX_HUB_DISCORD_OWNER (or ownerDiscordId in the hub config file) to the owner's Discord user id, since OMON_HOME_PLATFORM is discord; owner DMs, approvals and notices are disabled until then"
+                );
+            }
+        } else if config.owner_slack_id.is_none() {
             tracing::error!(
                 "no hub owner is configured: set FERRYX_HUB_SLACK_OWNER (or SLACK_ALLOWED_USERS, or ownerSlackId in the hub config file) to the owner's Slack user id; owner DMs, approvals and button clicks are disabled until then"
             );
         }
-        config.apply_slack_home_override(crate::hub_env::var("SLACK_HOME_CHANNEL").ok().as_deref());
-        config.home_platform = Some(
-            home_platform(crate::hub_env::var("OMON_HOME_PLATFORM").ok().as_deref()).to_owned(),
-        );
         Ok(config)
     }
 
@@ -148,19 +176,39 @@ impl HubConfig {
     }
 }
 
-/// `OMON_HOME_PLATFORM`, resolved. omo-gateway sends owner traffic to Slack when the
-/// value is `slack` or no Discord transport is configured. Discord is turned off in
-/// ferryx (everything goes to Slack), so any value, `discord` included, is Slack.
+/// `OMON_HOME_PLATFORM`, resolved to a platform name. Owner traffic follows the configured
+/// platform: `discord` stays Discord, and Slack is the fallback for `slack`, an empty value
+/// and anything unrecognised, so a typo never silently moves the owner's alerts.
 pub fn home_platform(raw: Option<&str>) -> &'static str {
-    if let Some(value) = raw.map(str::trim).filter(|value| !value.is_empty()) {
-        if !value.eq_ignore_ascii_case("slack") {
-            tracing::info!(
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) if value.eq_ignore_ascii_case("discord") => "discord",
+        Some(value) if value.eq_ignore_ascii_case("slack") => "slack",
+        Some(value) => {
+            tracing::warn!(
                 value,
-                "OMON_HOME_PLATFORM names a platform other than Slack; Discord is off, using Slack"
+                "OMON_HOME_PLATFORM is not a known platform; owner traffic stays on Slack"
             );
+            "slack"
+        }
+        None => "slack",
+    }
+}
+
+/// The home platform to keep: `OMON_HOME_PLATFORM` when it names one, else the config file's
+/// `homePlatform`, else Slack. An unset variable must not discard the file's value, and a
+/// value naming neither platform is not a decision to move the owner's traffic.
+pub fn home_platform_from(env: Option<&str>, file: Option<&str>) -> &'static str {
+    fn trimmed(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|value| !value.is_empty())
+    }
+    let written = [trimmed(env), trimmed(file)];
+    for value in written.into_iter().flatten() {
+        if value.eq_ignore_ascii_case("discord") || value.eq_ignore_ascii_case("slack") {
+            return home_platform(Some(value));
         }
     }
-    "slack"
+    // Neither setting names a platform: warn about whichever one was written, and stay on Slack.
+    home_platform(written[0].or(written[1]))
 }
 
 /// First Slack channel id in a comma-separated list. A leading `#` is dropped.
@@ -172,6 +220,13 @@ pub fn normalize_slack_home(raw: &str) -> Option<String> {
         .trim_start_matches('#')
         .trim()
         .to_owned();
+    (!channel.is_empty()).then_some(channel)
+}
+
+/// One channel id from `DISCORD_HOME_CHANNEL`. A leading `#` (a copied channel link) and
+/// surrounding whitespace are dropped; an empty value means the owner DM.
+pub fn normalize_channel_home(raw: &str) -> Option<String> {
+    let channel = raw.trim().trim_start_matches('#').trim().to_owned();
     (!channel.is_empty()).then_some(channel)
 }
 
@@ -397,15 +452,34 @@ mod tests {
     }
 
     #[test]
-    fn every_home_platform_resolves_to_slack() {
-        for raw in [
-            None,
-            Some(""),
-            Some("slack"),
-            Some("Discord"),
-            Some("discord"),
-        ] {
+    fn home_platform_follows_the_configured_platform() {
+        assert_eq!(home_platform(Some("discord")), "discord");
+        assert_eq!(home_platform(Some("Discord")), "discord");
+        assert_eq!(home_platform(Some(" discord ")), "discord");
+        for raw in [None, Some(""), Some("slack"), Some("Slack")] {
             assert_eq!(home_platform(raw), "slack");
         }
+        // A platform the hub cannot post to keeps the owner's alerts where they work.
+        assert_eq!(home_platform(Some("telegram")), "slack");
+    }
+
+    #[test]
+    fn discord_home_channel_drops_the_hash_prefix() {
+        assert_eq!(
+            normalize_channel_home("#123456789012345678").as_deref(),
+            Some("123456789012345678")
+        );
+        assert_eq!(normalize_channel_home("  "), None);
+    }
+
+    /// The file's `homePlatform` is a decision of its own: an unset environment variable must
+    /// not silently move a Discord hub's owner traffic back to Slack.
+    #[test]
+    fn the_file_platform_survives_an_unset_environment() {
+        assert_eq!(home_platform_from(None, Some("discord")), "discord");
+        assert_eq!(home_platform_from(Some("  "), Some("Discord")), "discord");
+        assert_eq!(home_platform_from(Some("slack"), Some("discord")), "slack");
+        assert_eq!(home_platform_from(None, None), "slack");
+        assert_eq!(home_platform_from(Some("telegram"), Some("discord")), "discord");
     }
 }

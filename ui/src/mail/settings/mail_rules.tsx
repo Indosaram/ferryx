@@ -1,6 +1,7 @@
 // Copyright 2026 Maho Browser. All rights reserved.
 
 import {useCallback, useEffect, useRef, useState} from 'react';
+import { useConfirm } from '../app/components/ui/ConfirmDialog';
 import {Plus, Trash2, Loader2, ArrowUp, ArrowDown} from 'lucide-react';
 import {Button} from '../common/ui/button';
 import {Input} from '../common/ui/input';
@@ -20,6 +21,7 @@ interface MailRule {
 }
 
 export function MailRulesPane({pane, store}: {pane: PaneDefinition; store: MahoSettingsStore}) {
+  const confirm = useConfirm();
   const handler = store.getHandler();
   const router = store.getCallbackRouter();
   const mountedRef = useRef(true);
@@ -30,6 +32,8 @@ export function MailRulesPane({pane, store}: {pane: PaneDefinition; store: MahoS
 
 
   useEffect(() => {
+    // StrictMode mounts, unmounts and mounts again; a ref set false by the first cleanup must come back.
+    mountedRef.current = true;
     return () => {
       mountedRef.current = false;
 
@@ -88,7 +92,7 @@ export function MailRulesPane({pane, store}: {pane: PaneDefinition; store: MahoS
   };
 
   const deleteRule = async (rule: MailRule) => {
-    if (!window.confirm(`Delete the rule "${rule.name}"? This can't be undone.`)) return;
+    if (!(await confirm({title: `Delete the rule "${rule.name}"?`, message: "This can't be undone.", confirmLabel: 'Delete rule', danger: true}))) return;
     const {ok} = await handler.mailDeleteRule(rule.id);
     if (ok) {
       setError('');
@@ -178,7 +182,7 @@ export function MailRulesPane({pane, store}: {pane: PaneDefinition; store: MahoS
                 </div>
                 <div className="flex items-center gap-2">
                   <input type="checkbox" checked={editingRule.enabled || false} onChange={(e) => setEditingRule({...editingRule, enabled: e.target.checked})} id="is-enabled-rule" className="rounded border-border bg-background" />
-                  <label htmlFor="is-enabled-rule" className="text-xs font-medium select-none">Enabled</label>
+                  <label htmlFor="is-enabled-rule" className="text-xs font-medium select-none pointer-coarse:flex pointer-coarse:min-h-11 pointer-coarse:items-center">Enabled</label>
                 </div>
                 <div className="flex gap-2 justify-end">
                   <Button variant="outline" onClick={() => { setEditingRule(null); setError(''); }}>Cancel</Button>

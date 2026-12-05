@@ -385,8 +385,7 @@ fn token_expired(issued_at: u64, now: u64) -> bool {
 
 fn token_in_rotation_window(issued_at: u64, now: u64) -> bool {
     let age = now.saturating_sub(issued_at);
-    (TOKEN_ABSOLUTE_LIFETIME_SECS - TOKEN_ROTATION_WINDOW_SECS
-        ..TOKEN_ABSOLUTE_LIFETIME_SECS)
+    (TOKEN_ABSOLUTE_LIFETIME_SECS - TOKEN_ROTATION_WINDOW_SECS..TOKEN_ABSOLUTE_LIFETIME_SECS)
         .contains(&age)
 }
 
@@ -586,7 +585,11 @@ impl PairingWindow {
 
     fn record_failure(&mut self, source: &str, now: Instant) {
         self.extend_budget(now);
-        *self.failures.per_source.entry(source.to_owned()).or_default() += 1;
+        *self
+            .failures
+            .per_source
+            .entry(source.to_owned())
+            .or_default() += 1;
         self.failures.total += 1;
     }
 
@@ -600,10 +603,9 @@ impl PairingWindow {
     ) -> Result<PairingCode, AuthError> {
         // Look the code up before pruning, so a known code past its lifetime is reported as
         // expired rather than as an unknown code.
-        let known_expired = self
-            .codes
-            .get(code)
-            .is_some_and(|pairing| now.saturating_duration_since(pairing.created_at) >= pairing.lifetime);
+        let known_expired = self.codes.get(code).is_some_and(|pairing| {
+            now.saturating_duration_since(pairing.created_at) >= pairing.lifetime
+        });
         self.refresh(now);
         if !self.failures.admits(source) {
             return Err(AuthError::PairingRateLimited);
@@ -739,7 +741,8 @@ impl AuthManager {
 
     #[cfg(test)]
     pub(crate) fn set_test_clock(&self, unix_secs: u64) {
-        self.clock.store(unix_secs, std::sync::atomic::Ordering::SeqCst);
+        self.clock
+            .store(unix_secs, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Generates a new Machine Token authenticating this daemon's reverse
@@ -874,7 +877,13 @@ impl AuthManager {
         account_machine_id: Option<String>,
     ) -> Result<(), MachineGrantError> {
         validate_machine_grant(permission, access_scope)?;
-        self.issue_pairing_capability(token, permission, access_scope, attach_public_key, account_machine_id);
+        self.issue_pairing_capability(
+            token,
+            permission,
+            access_scope,
+            attach_public_key,
+            account_machine_id,
+        );
         Ok(())
     }
 
@@ -928,7 +937,7 @@ impl AuthManager {
         device_name: &str,
         installation_id: Option<&str>,
     ) -> Result<(String, DeviceInfo), AuthError> {
-        self.exchange_pairing_code_from(code, device_name, installation_id, None)
+        self.exchange_pairing_code_from(code, device_name, installation_id, None, None)
     }
 
     /// Exchanges a pairing code on behalf of the network peer `source`.
@@ -936,17 +945,23 @@ impl AuthManager {
     /// Each source spends its own failure budget, so one guessing client cannot
     /// lock out another; a global ceiling still caps all sources together.
     /// `None` is an in-process caller without a peer.
+    ///
+    /// `attach_public_key` is the client's attach key. It is kept only for a machine-scope code
+    /// that does not already carry one (an account grant binds its own), and only when it is a
+    /// well-formed 32-byte key.
     pub fn exchange_pairing_code_from(
         &self,
         code: &str,
         device_name: &str,
         installation_id: Option<&str>,
+        attach_public_key: Option<&str>,
         source: Option<IpAddr>,
     ) -> Result<(String, DeviceInfo), AuthError> {
         self.exchange_pairing_code_at(
             code,
             device_name,
             installation_id,
+            attach_public_key,
             &pairing_source_key(source),
             Instant::now(),
         )
@@ -959,6 +974,27 @@ impl AuthManager {
             .read()
             .failures
             .remaining(&pairing_source_key(source), Instant::now())
+    }
+
+    /// The device a re-pair with this `installationId` may take over: only one whose bound
+    /// attach key equals the new pairing's (both absent included). A device id carries remote vault
+    /// pins and sealed-lease addressing, so a fresh PIN with a guessed installation id must not
+    /// inherit a device bound to another key, or bind a key to a keyless one; that exchange gets a
+    /// new device instead. Requiring the exact key also makes the match unique among duplicates.
+    fn reusable_installation_device(
+        &self,
+        installation_id: Option<&str>,
+        attach_public_key: Option<&str>,
+    ) -> Option<DeviceInfo> {
+        let installation_id = installation_id?;
+        self.devices
+            .read()
+            .values()
+            .find(|device| {
+                device.installation_id.as_deref() == Some(installation_id)
+                    && device.attach_public_key.as_deref() == attach_public_key
+            })
+            .cloned()
     }
 
     /// Spends one attempt from `source` against the budget, persisting any failure
@@ -984,11 +1020,19 @@ impl AuthManager {
         code: &str,
         device_name: &str,
         installation_id: Option<&str>,
+        attach_public_key: Option<&str>,
         source: &str,
         now: Instant,
     ) -> Result<(String, DeviceInfo), AuthError> {
         let _transaction = self.begin_transaction()?;
-        let pairing = self.take_pairing_code(code, source, now)?;
+        let mut pairing = self.take_pairing_code(code, source, now)?;
+        if pairing.attach_public_key.is_none() && pairing.access_scope == DeviceAccessScope::Machine
+        {
+            pairing.attach_public_key = attach_public_key
+                .map(str::trim)
+                .filter(|key| STANDARD.decode(key).is_ok_and(|bytes| bytes.len() == 32))
+                .map(str::to_owned);
+        }
 
         let trimmed_name = device_name.trim();
         let effective_name = if trimmed_name.is_empty() {
@@ -1005,13 +1049,10 @@ impl AuthManager {
         let now = self.now();
 
         if let Some(token) = pairing.approved_token.clone() {
-            let existing_device = effective_installation_id.as_deref().and_then(|inst_id| {
-                self.devices
-                    .read()
-                    .values()
-                    .find(|d| d.installation_id.as_deref() == Some(inst_id))
-                    .cloned()
-            });
+            let existing_device = self.reusable_installation_device(
+                effective_installation_id.as_deref(),
+                pairing.attach_public_key.as_deref(),
+            );
 
             let info = if let Some(existing) = existing_device {
                 if let Some(cli_dev_id) = self.tokens.read().get(&token).cloned() {
@@ -1076,13 +1117,10 @@ impl AuthManager {
             return Ok((token, info));
         }
 
-        let existing_device = effective_installation_id.as_deref().and_then(|inst_id| {
-            self.devices
-                .read()
-                .values()
-                .find(|d| d.installation_id.as_deref() == Some(inst_id))
-                .cloned()
-        });
+        let existing_device = self.reusable_installation_device(
+            effective_installation_id.as_deref(),
+            pairing.attach_public_key.as_deref(),
+        );
 
         let token = mint_bearer_token();
 
@@ -1316,7 +1354,8 @@ impl AuthManager {
         Ok(Some(fresh))
     }
 
-    pub fn device_for_attach_key(&self, attach_public_key: &str) -> Option<DeviceInfo> {        let key = attach_public_key.trim();
+    pub fn device_for_attach_key(&self, attach_public_key: &str) -> Option<DeviceInfo> {
+        let key = attach_public_key.trim();
         if key.is_empty() {
             return None;
         }
@@ -1563,7 +1602,8 @@ impl AuthManager {
         if let Some(device) = self.devices.write().get_mut(device_id) {
             device.permission = permission;
         }
-        self.persist_durable().expect("persist forced device permission");
+        self.persist_durable()
+            .expect("persist forced device permission");
     }
 
     /// Test-only hook: backdates an active pairing PIN's creation time so
@@ -1612,7 +1652,9 @@ impl AuthManager {
                 {
                     let mut window = self.pairing_window.write();
                     window.codes = state.pairing_codes;
-                    window.failures.merge(state.pairing_failures, Instant::now());
+                    window
+                        .failures
+                        .merge(state.pairing_failures, Instant::now());
                 }
                 *self.devices.write() = state.devices;
                 *self.tokens.write() = state.tokens;
@@ -2206,7 +2248,10 @@ mod tests {
 
     /// Writes one pairing code of `scope` to a fresh store, rewrites its on-disk issue time to
     /// `ago` before now, and returns a gateway that reloads that store.
-    fn reloaded_with_code_issued(scope: DeviceAccessScope, ago: Duration) -> (tempfile::TempDir, AuthManager, String) {
+    fn reloaded_with_code_issued(
+        scope: DeviceAccessScope,
+        ago: Duration,
+    ) -> (tempfile::TempDir, AuthManager, String) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("remote-auth.json");
         let issuer = AuthManager::with_persistence(Some(path.clone()));
@@ -2236,7 +2281,7 @@ mod tests {
             DeviceAccessScope::Mirror,
             PAIRING_EXPIRY + Duration::from_secs(10),
         );
-        let result = gateway.exchange_pairing_code_from(&code, "late phone", None, None);
+        let result = gateway.exchange_pairing_code_from(&code, "late phone", None, None, None);
         assert!(
             matches!(result, Err(AuthError::ExpiredPairingCode)),
             "expired mirror code: {:?}",
@@ -2251,7 +2296,7 @@ mod tests {
             DeviceAccessScope::Machine,
             LONGEST_PAIRING_LIFETIME + Duration::from_secs(10),
         );
-        let result = gateway.exchange_pairing_code_from(&code, "late machine", None, None);
+        let result = gateway.exchange_pairing_code_from(&code, "late machine", None, None, None);
         assert!(
             matches!(result, Err(AuthError::ExpiredPairingCode)),
             "expired machine code: {:?}",
@@ -2271,8 +2316,105 @@ mod tests {
             "remaining lifetime {lifetime:?}"
         );
         assert!(gateway
-            .exchange_pairing_code_from(&code, "in time", None, None)
+            .exchange_pairing_code_from(&code, "in time", None, None, None)
             .is_ok());
+    }
+
+    /// A machine-scope PIN exchange binds the client's well-formed attach key to the device, so a
+    /// later sealed lease can be addressed to it; a mirror PIN or a malformed key binds nothing.
+    #[test]
+    fn a_machine_pin_exchange_binds_the_clients_attach_key() {
+        let key = STANDARD.encode([7_u8; 32]);
+        let manager = AuthManager::new();
+        let machine = manager
+            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .expect("machine code");
+        let (_, device) = manager
+            .exchange_pairing_code_from(&machine, "remote", None, Some(&key), None)
+            .expect("machine exchange");
+        assert_eq!(device.attach_public_key.as_deref(), Some(key.as_str()));
+        assert!(manager.authorizes_attach_key(&key));
+
+        let mirror = manager.create_pairing_code(DevicePermission::Control);
+        let (_, phone) = manager
+            .exchange_pairing_code_from(
+                &mirror,
+                "phone",
+                None,
+                Some(&STANDARD.encode([8_u8; 32])),
+                None,
+            )
+            .expect("mirror exchange");
+        assert_eq!(
+            phone.attach_public_key, None,
+            "a mirror device is never addressable for leases"
+        );
+
+        let malformed = manager
+            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .expect("machine code");
+        let (_, short) = manager
+            .exchange_pairing_code_from(&malformed, "short key", None, Some("AAAA"), None)
+            .expect("exchange with a malformed key");
+        assert_eq!(short.attach_public_key, None);
+    }
+
+    #[test]
+    fn a_re_pair_with_another_attach_key_never_takes_over_the_installations_device() {
+        let key_a = STANDARD.encode([7_u8; 32]);
+        let key_b = STANDARD.encode([9_u8; 32]);
+        let manager = AuthManager::new();
+        let pair = |key: Option<&str>| {
+            let code = manager
+                .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+                .expect("machine code");
+            manager
+                .exchange_pairing_code_from(&code, "remote", Some("install-1"), key, None)
+                .expect("machine exchange")
+                .1
+        };
+        let victim = pair(Some(&key_a));
+        let again = pair(Some(&key_a));
+        assert_eq!(
+            again.id, victim.id,
+            "the same key re-pairs onto its own device"
+        );
+
+        let attacker = pair(Some(&key_b));
+        assert_ne!(attacker.id, victim.id);
+        let keyless = pair(None);
+        assert_ne!(
+            keyless.id, victim.id,
+            "dropping the key must not unbind the victim"
+        );
+        let devices = manager.list_devices();
+        let kept = devices
+            .iter()
+            .find(|d| d.id == victim.id)
+            .expect("victim kept");
+        assert_eq!(kept.attach_public_key.as_deref(), Some(key_a.as_str()));
+        assert_eq!(
+            pair(Some(&key_a)).id,
+            victim.id,
+            "duplicates never capture the victim's re-pair"
+        );
+
+        let legacy = manager
+            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .expect("machine code");
+        let (_, legacy) = manager
+            .exchange_pairing_code_from(&legacy, "legacy", Some("install-2"), None, None)
+            .expect("keyless exchange");
+        let keyed = manager
+            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .expect("machine code");
+        let (_, keyed) = manager
+            .exchange_pairing_code_from(&keyed, "legacy", Some("install-2"), Some(&key_b), None)
+            .expect("keyed exchange");
+        assert_ne!(
+            keyed.id, legacy.id,
+            "a key is never bound onto a keyless legacy device"
+        );
     }
 
     #[test]
@@ -3372,16 +3514,16 @@ mod persistence_tests {
         let code = manager.create_pairing_code(DevicePermission::View);
         for _ in 0..PAIRING_FAILURE_BUDGET {
             assert!(matches!(
-                manager.exchange_pairing_code_from("000000", "guess", None, peer(2)),
+                manager.exchange_pairing_code_from("000000", "guess", None, None, peer(2)),
                 Err(AuthError::InvalidPairingCode)
             ));
         }
         assert!(matches!(
-            manager.exchange_pairing_code_from(&code, "attacker", None, peer(2)),
+            manager.exchange_pairing_code_from(&code, "attacker", None, None, peer(2)),
             Err(AuthError::PairingRateLimited)
         ));
         let (token, device) = manager
-            .exchange_pairing_code_from(&code, "owner", None, peer(3))
+            .exchange_pairing_code_from(&code, "owner", None, None, peer(3))
             .expect("a different source keeps its own budget");
         assert_eq!(device.permission, DevicePermission::View);
         assert_eq!(manager.validate_token(&token).unwrap().id, device.id);
@@ -3391,15 +3533,21 @@ mod persistence_tests {
     fn remaining_attempts_count_down_per_source() {
         let manager = AuthManager::new();
         manager.create_pairing_code(DevicePermission::View);
-        assert_eq!(manager.pairing_attempts_remaining_from(peer(2)), PAIRING_FAILURE_BUDGET);
+        assert_eq!(
+            manager.pairing_attempts_remaining_from(peer(2)),
+            PAIRING_FAILURE_BUDGET
+        );
         assert!(manager
-            .exchange_pairing_code_from("000000", "guess", None, peer(2))
+            .exchange_pairing_code_from("000000", "guess", None, None, peer(2))
             .is_err());
         assert_eq!(manager.pairing_attempts_remaining_from(peer(2)), 4);
-        assert_eq!(manager.pairing_attempts_remaining_from(peer(3)), PAIRING_FAILURE_BUDGET);
+        assert_eq!(
+            manager.pairing_attempts_remaining_from(peer(3)),
+            PAIRING_FAILURE_BUDGET
+        );
         for _ in 1..PAIRING_FAILURE_BUDGET {
             assert!(manager
-                .exchange_pairing_code_from("000000", "guess", None, peer(2))
+                .exchange_pairing_code_from("000000", "guess", None, None, peer(2))
                 .is_err());
         }
         assert_eq!(manager.pairing_attempts_remaining_from(peer(2)), 0);
@@ -3413,18 +3561,18 @@ mod persistence_tests {
         let code = manager.create_pairing_code(DevicePermission::Control);
         for _ in 0..PAIRING_FAILURE_BUDGET {
             assert!(manager
-                .exchange_pairing_code_from("000000", "guess", None, peer(2))
+                .exchange_pairing_code_from("000000", "guess", None, None, peer(2))
                 .is_err());
         }
         drop(manager);
 
         let restarted = AuthManager::with_persistence(Some(path));
         assert!(matches!(
-            restarted.exchange_pairing_code_from(&code, "after restart", None, peer(2)),
+            restarted.exchange_pairing_code_from(&code, "after restart", None, None, peer(2)),
             Err(AuthError::PairingRateLimited)
         ));
         assert!(restarted
-            .exchange_pairing_code_from(&code, "owner", None, peer(3))
+            .exchange_pairing_code_from(&code, "owner", None, None, peer(3))
             .is_ok());
     }
 
@@ -3444,6 +3592,7 @@ mod persistence_tests {
             manager.exchange_pairing_code_at(
                 "000000",
                 "distributed",
+                None,
                 None,
                 &pairing_source_key(Some(ip)),
                 issued_at + at,

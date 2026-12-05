@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { useTranslation } from "react-i18next";
 import type { EmailSummary } from "../../types";
 
 interface ContextMenuProps {
@@ -15,6 +17,9 @@ interface ContextMenuProps {
   onReply?: (id: string) => void;
   onForward?: (id: string) => void;
   onBlockSender?: (id: string) => void;
+  /** Set by a row's "More actions" button: opens the menu at that point (a phone has no right-click). */
+  openAt?: MenuPosition | null;
+  onOpenChange?: (open: boolean) => void;
 }
 
 interface MenuPosition {
@@ -36,9 +41,23 @@ export function ContextMenu({
   onReply,
   onForward,
   onBlockSender,
+  openAt,
+  onOpenChange,
 }: ContextMenuProps) {
+  const { t } = useTranslation();
   const [position, setPosition] = useState<MenuPosition | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  // Focus goes back to whatever opened the menu (the row, or its More actions button) when it closes.
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!openAt) return;
+    returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setPosition(openAt);
+  }, [openAt]);
+  useEffect(() => {
+    onOpenChange?.(position !== null);
+  }, [onOpenChange, position]);
 
   useEffect(() => {
     if (!position || !menuRef.current) return;
@@ -62,7 +81,12 @@ export function ContextMenu({
     }
   }, [position]);
 
-  const close = useCallback(() => setPosition(null), []);
+  const close = useCallback(() => {
+    setPosition(null);
+    const target = returnFocusRef.current;
+    returnFocusRef.current = null;
+    if (target?.isConnected) target.focus();
+  }, []);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
     const items = menuRef.current?.querySelectorAll('[role="menuitem"]');
@@ -77,7 +101,7 @@ export function ContextMenu({
       e.preventDefault();
       const prev = currentIndex > 0 ? currentIndex - 1 : items.length - 1;
       (items[prev] as HTMLElement).focus();
-    } else if (e.key === "Escape") {
+    } else if (e.key === "Escape" || e.key === "Tab") {
       e.preventDefault();
       close();
     }
@@ -85,6 +109,8 @@ export function ContextMenu({
 
   const handleContextMenu = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
+    const row = (e.target as HTMLElement).closest<HTMLElement>('[role="row"]');
+    returnFocusRef.current = row ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     setPosition({ x: e.clientX, y: e.clientY });
   }, []);
 
@@ -101,70 +127,71 @@ export function ContextMenu({
   return (
     <>
       <div onContextMenu={handleContextMenu}>{children}</div>
-      {position && (
-        <>
+      {position && createPortal(
+        <div className="mail-portal">
           <div className="fixed inset-0 z-40" onClick={close} />
           <div
             ref={menuRef}
             role="menu"
             onKeyDown={handleKeyDown}
-            className="fixed z-50 min-w-[160px] rounded-xl border border-border bg-card py-1 shadow-xl"
+            className="fixed z-50 min-w-[160px] rounded-xl border border-border bg-popover py-1 text-popover-foreground shadow-xl"
             style={{ left: position.x, top: position.y }}
           >
             {onReply && (
               <button type="button" onClick={() => action(onReply)} className="context-menu-item" role="menuitem" tabIndex={-1}>
-                Reply
+                {t("email.row.reply")}
               </button>
             )}
             {onForward && (
               <button type="button" onClick={() => action(onForward)} className="context-menu-item" role="menuitem" tabIndex={-1}>
-                Forward
+                {t("email.row.forward")}
               </button>
             )}
             <div className="my-1 border-t border-border" role="separator" />
             {email.is_read && onMarkUnread && (
               <button type="button" onClick={() => action(onMarkUnread)} className="context-menu-item" role="menuitem" tabIndex={-1}>
-                Mark as unread
+                {t("email.row.markUnread")}
               </button>
             )}
             {!email.is_read && onMarkRead && (
               <button type="button" onClick={() => action(onMarkRead)} className="context-menu-item" role="menuitem" tabIndex={-1}>
-                Mark as read
+                {t("email.row.markRead")}
               </button>
             )}
             {onToggleStar && (
               <button type="button" onClick={() => action(onToggleStar)} className="context-menu-item" role="menuitem" tabIndex={-1}>
-                {email.is_starred ? "Unstar" : "Star"}
+                {email.is_starred ? t("email.row.unstar") : t("email.row.star")}
               </button>
             )}
             {onPin && (
               <button type="button" onClick={() => pinAction(onPin)} className="context-menu-item" role="menuitem" tabIndex={-1}>
-                {isPinned ? "Unpin" : "Pin"}
+                {isPinned ? t("email.row.unpin") : t("email.row.pin")}
               </button>
             )}
             {onSnooze && (
               <button type="button" onClick={() => action(onSnooze)} className="context-menu-item" role="menuitem" tabIndex={-1}>
-                Snooze
+                {t("email.row.snooze")}
               </button>
             )}
             <div className="my-1 border-t border-border" role="separator" />
             {onArchive && (
               <button type="button" onClick={() => action(onArchive)} className="context-menu-item" role="menuitem" tabIndex={-1}>
-                Archive
+                {t("email.row.archive")}
               </button>
             )}
             {onBlockSender && (
               <button type="button" onClick={() => action(onBlockSender)} className="context-menu-item" role="menuitem" tabIndex={-1}>
-                Block {email.from_address}
+                {t("email.row.blockSender", { address: email.from_address })}
               </button>
             )}
             {onDelete && (
               <button type="button" onClick={() => action(onDelete)} className="context-menu-item text-destructive hover:text-destructive" role="menuitem" tabIndex={-1}>
-                Delete
+                {t("email.row.delete")}
               </button>
             )}
           </div>
-        </>
+        </div>,
+        document.body,
       )}
     </>
   );

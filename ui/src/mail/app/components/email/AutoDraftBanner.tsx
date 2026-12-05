@@ -49,7 +49,7 @@ export function AutoDraftBanner({ emailId, accountId, onAccept }: AutoDraftBanne
       <button
         onClick={() => void handleGenerate()}
         disabled={loading}
-        className="rounded-lg border border-primary/30 px-2.5 py-1 text-xs font-medium text-primary disabled:opacity-50"
+        className="rounded-lg border border-primary/30 px-2.5 py-1 text-xs font-medium text-primary pointer-coarse:min-h-11 disabled:opacity-50"
       >
         {loading ? "Generating..." : "Generate AI reply"}
       </button>
@@ -80,21 +80,21 @@ export function AutoDraftBanner({ emailId, accountId, onAccept }: AutoDraftBanne
         </span>
         <button
           onClick={() => setExpanded(!expanded)}
-          className="flex items-center gap-1 mail-pressable flex h-7 rounded-lg border border-primary/30 bg-primary/10 px-2.5 text-xs font-medium text-primary hover:bg-primary/15"
+          className="mail-pressable flex h-7 items-center gap-1 rounded-lg pointer-coarse:min-h-11 border border-primary/30 bg-primary/10 px-2.5 text-xs font-medium text-primary hover:bg-primary/15"
         >
           {expanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
           Preview
         </button>
         <button
           onClick={handleAccept}
-          className="flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-600 dark:text-emerald-400 transition-colors hover:bg-emerald-500/20"
+          className="flex items-center gap-1 rounded-lg border border-status-success-border/30 bg-status-success-container px-2.5 py-1 pointer-coarse:min-h-11 text-xs font-medium text-status-success-on dark:text-status-success-on transition-colors hover:bg-status-success-container"
         >
           <Check size={12} />
           Accept
         </button>
         <button
           onClick={() => void handleDismiss()}
-          className="mail-pressable flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ml-auto h-7 w-7"
+          className="mail-pressable flex h-8 w-8 items-center justify-center rounded-lg pointer-coarse:h-11 pointer-coarse:w-11 text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ml-auto"
           aria-label="Dismiss"
           title="Dismiss"
         >

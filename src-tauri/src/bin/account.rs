@@ -12,6 +12,7 @@ fn required<T>(value: Option<T>, message: &str) -> Result<T, String> {
 }
 
 fn main() {
+    ferryx_lib::install_crypto_provider();
     if let Err(error) = run() {
         eprintln!("ferryx-account: {error}");
         std::process::exit(1);

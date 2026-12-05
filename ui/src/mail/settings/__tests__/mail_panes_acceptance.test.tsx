@@ -7,6 +7,7 @@ import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import type {PaneDefinition} from '../models';
 import {MailBehaviorUpdateStatus, MailNotificationPermission} from '../models';
 import {MailAccountsPane} from '../mail_accounts';
+import {ConfirmProvider} from '../../app/components/ui/ConfirmDialog';
 import {MailBehaviorPane} from '../mail_behavior';
 import {DEFAULT_BEHAVIOR_PREFS, type BehaviorPrefs} from '../mail_behavior_prefs';
 import {MailCalendarPane} from '../mail_calendar';
@@ -225,7 +226,7 @@ afterEach(() => {
 
 function renderPane(entry: PaneCase, harness: ReturnType<typeof createHarness>): void {
   const Component = entry.component;
-  act(() => root.render(<Component pane={paneDefinition(entry)} store={harness.store} />));
+  act(() => root.render(<ConfirmProvider><Component pane={paneDefinition(entry)} store={harness.store} /></ConfirmProvider>));
 }
 
 async function flush(): Promise<void> {

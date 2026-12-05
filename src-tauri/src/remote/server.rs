@@ -1,15 +1,15 @@
-#[path = "machine_owner_socket.rs"]
-mod machine_owner_socket;
 #[path = "agent_control_service.rs"]
 pub(crate) mod agent_control_service;
+#[path = "machine_owner_socket.rs"]
+mod machine_owner_socket;
 #[path = "supervisor_api.rs"]
 pub(crate) mod supervisor_api;
 #[path = "voice_api.rs"]
 pub(crate) mod voice_api;
 use crate::remote::auth::{AuthError, DeviceAccessScope, DeviceInfo, DevicePermission};
-use crate::remote::backend::{RecoveryStream, RemoteRecoveryStatus, RemoteSessionBackend};
 #[cfg(test)]
 use crate::remote::backend::RemoteSessionDetails;
+use crate::remote::backend::{RecoveryStream, RemoteRecoveryStatus, RemoteSessionBackend};
 use crate::remote::browser_admission::AdmissionController;
 use crate::remote::browser_backend::{DesktopScope, RemoteBrowserBackend, RemoteBrowserError};
 use crate::remote::browser_protocol::ServerMessage;
@@ -202,6 +202,10 @@ struct PairExchangeRequest {
     device_name: String,
     #[serde(default)]
     installation_id: Option<String>,
+    /// The pairing client's attach public key (base64 X25519). Bound to a machine-scope device
+    /// so a later sealed vault lease can be addressed to it; the PIN is what authorizes it.
+    #[serde(default)]
+    attach_public_key: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -302,6 +306,8 @@ fn valid_socket_target(target: &str) -> bool {
         })
         || target == super::dag_api::DAG_SOCKET_TARGET
         || target == super::cloud_socket::SOCKET_FORWARD_TARGET
+        || target == super::exec_api::EXEC_SOCKET_TARGET
+        || target == super::tcp_forward::TCP_FORWARD_TARGET
 }
 
 /// Mints a single-use ticket for one WebSocket upgrade.
@@ -441,6 +447,7 @@ async fn pair_exchange(
             &payload.code,
             &payload.device_name,
             payload.installation_id.as_deref(),
+            payload.attach_public_key.as_deref(),
             source,
         )
         .map_err(|e| match e {
@@ -470,9 +477,7 @@ async fn pair_exchange(
             )
                 .into_response(),
             AuthError::Unauthorized => (StatusCode::UNAUTHORIZED, "Unauthorized").into_response(),
-            AuthError::TokenExpired => {
-                machine_error(StatusCode::UNAUTHORIZED, "TOKEN_EXPIRED")
-            }
+            AuthError::TokenExpired => machine_error(StatusCode::UNAUTHORIZED, "TOKEN_EXPIRED"),
             AuthError::Storage(err) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Auth storage error: {err}"),
@@ -906,16 +911,17 @@ pub(crate) async fn get_active_running_sessions(
         let is_live_remote = remote_details
             .as_ref()
             .is_some_and(|details| ssh_runtime_is_live(details.state));
-        let is_live_local_pty = state
-            .terminal_service
-            .get_session(&session_id)
-            .is_some_and(|session| {
-                matches!(
-                    session.state(),
-                    crate::terminal::PtySessionState::Running
-                        | crate::terminal::PtySessionState::Starting
-                )
-            });
+        let is_live_local_pty =
+            state
+                .terminal_service
+                .get_session(&session_id)
+                .is_some_and(|session| {
+                    matches!(
+                        session.state(),
+                        crate::terminal::PtySessionState::Running
+                            | crate::terminal::PtySessionState::Starting
+                    )
+                });
 
         if !(is_live_remote || active.is_none() && is_live_local_pty) {
             continue;
@@ -935,9 +941,10 @@ pub(crate) async fn get_active_running_sessions(
             })
         });
         let (workspace_id, worktree_label) = match ssh_project {
-            Some((project_id, Some(project))) => {
-                (Some(project_id.to_string()), Some(super::ssh::label(project)))
-            }
+            Some((project_id, Some(project))) => (
+                Some(project_id.to_string()),
+                Some(super::ssh::label(project)),
+            ),
             Some((_, None)) => continue,
             None => {
                 let worktree_path = state
@@ -1004,8 +1011,9 @@ async fn published_session_is_registry_live(state: &RemoteGatewayState, session_
 /// Local pane inventory and the separate Machine projection keep their existing semantics.
 fn mirror_lists_session(state: &RemoteGatewayState, id: &str, selected: Option<&str>) -> bool {
     let id = parse_host_scoped_session_id(id).map_or(id, |(_, raw)| raw);
-    selected == Some(id) || (state.terminal_service.remote().details(id).is_none()
-        && !state.terminal_service.paired().contains(id))
+    selected == Some(id)
+        || (state.terminal_service.remote().details(id).is_none()
+            && !state.terminal_service.paired().contains(id))
 }
 
 async fn list_legacy_sessions(
@@ -1068,15 +1076,19 @@ async fn get_workspace_state(
     });
     let active_selection_for_epoch = active_selection.clone();
     let mut projects = cache.projects(active_selection.as_ref());
-    projects.extend(ssh_projects.iter().map(|(project, host_label)| RemoteProjectInfo {
-        workspace_id: project.workspace_id.clone(),
-        worktrees: vec![RemoteWorktreeInfo {
-            worktree_slug: None,
-            worktree_label: Some(super::ssh::label(project)),
-            attention: None,
-        }],
-        host_label: host_label.clone(),
-    }));
+    projects.extend(
+        ssh_projects
+            .iter()
+            .map(|(project, host_label)| RemoteProjectInfo {
+                workspace_id: project.workspace_id.clone(),
+                worktrees: vec![RemoteWorktreeInfo {
+                    worktree_slug: None,
+                    worktree_label: Some(super::ssh::label(project)),
+                    attention: None,
+                }],
+                host_label: host_label.clone(),
+            }),
+    );
     let mut active_ws = active_selection
         .as_ref()
         .and_then(|sel| sel.workspace_id.clone())
@@ -1096,12 +1108,18 @@ async fn get_workspace_state(
             terminal_tabs: Vec::new(),
         });
 
-    let declared = active_selection.as_ref().and_then(|a| a.session_id.as_deref());
+    let declared = active_selection
+        .as_ref()
+        .and_then(|a| a.session_id.as_deref());
     if device.access_scope != DeviceAccessScope::Machine {
-        active_context.terminal_tabs.retain(|tab| tab.session_id.as_deref()
-            .is_none_or(|id| mirror_lists_session(&state, id, declared)));
-        active_context.session_attention.retain(|entry|
-            mirror_lists_session(&state, &entry.backend_session_id, declared));
+        active_context.terminal_tabs.retain(|tab| {
+            tab.session_id
+                .as_deref()
+                .is_none_or(|id| mirror_lists_session(&state, id, declared))
+        });
+        active_context
+            .session_attention
+            .retain(|entry| mirror_lists_session(&state, &entry.backend_session_id, declared));
         if let Some(services) = state.machine_services.as_ref() {
             if let Some(ref sid) = active_context.session_id {
                 if !matches!(services.sessions.machine_only_async(sid).await, Ok(false)) {
@@ -1112,7 +1130,9 @@ async fn get_workspace_state(
             let mut filtered_tabs = Vec::new();
             for tab in active_context.terminal_tabs {
                 let is_desktop = match tab.session_id.as_deref() {
-                    Some(sid) => matches!(services.sessions.machine_only_async(sid).await, Ok(false)),
+                    Some(sid) => {
+                        matches!(services.sessions.machine_only_async(sid).await, Ok(false))
+                    }
                     None => true,
                 };
                 if is_desktop {
@@ -1143,12 +1163,12 @@ async fn get_workspace_state(
             .await;
             match machine_catalog {
                 Ok(catalog) => {
-                    active_context.attention_inventory.retain(|item| {
-                        !catalog.workspaces.contains_key(&item.workspace_id)
-                    });
-                    active_context.session_attention.retain(|item| {
-                        !catalog.workspaces.contains_key(&item.workspace_id)
-                    });
+                    active_context
+                        .attention_inventory
+                        .retain(|item| !catalog.workspaces.contains_key(&item.workspace_id));
+                    active_context
+                        .session_attention
+                        .retain(|item| !catalog.workspaces.contains_key(&item.workspace_id));
                     if let Some(ref ws) = active_context.workspace_id {
                         if catalog.workspaces.contains_key(ws) {
                             active_context.workspace_id = None;
@@ -1189,7 +1209,9 @@ async fn get_workspace_state(
         let mut backend_sessions = Vec::new();
         for sid in raw_backend_sessions {
             if device.access_scope != DeviceAccessScope::Machine {
-                if !mirror_lists_session(&state, &sid, declared) { continue; }
+                if !mirror_lists_session(&state, &sid, declared) {
+                    continue;
+                }
                 if let Some(services) = &state.machine_services {
                     if !matches!(services.sessions.machine_only_async(&sid).await, Ok(false)) {
                         continue;
@@ -1201,7 +1223,9 @@ async fn get_workspace_state(
         let mut terminal_sessions = Vec::new();
         for sid in raw_terminal_sessions {
             if device.access_scope != DeviceAccessScope::Machine {
-                if !mirror_lists_session(&state, &sid, declared) { continue; }
+                if !mirror_lists_session(&state, &sid, declared) {
+                    continue;
+                }
                 if let Some(services) = &state.machine_services {
                     if !matches!(services.sessions.machine_only_async(&sid).await, Ok(false)) {
                         continue;
@@ -1279,7 +1303,10 @@ async fn get_workspace_state(
     }
 
     let worktrees = cache.worktrees_for(&active_ws, active_selection.as_ref());
-    let ssh_rows: Vec<_> = ssh_projects.iter().map(|(project, _)| project.clone()).collect();
+    let ssh_rows: Vec<_> = ssh_projects
+        .iter()
+        .map(|(project, _)| project.clone())
+        .collect();
     for tab in active_context.terminal_tabs.iter_mut() {
         let Some(session_id) = tab.session_id.clone() else {
             continue;
@@ -1333,19 +1360,25 @@ async fn get_workspace_state(
         }
     }
 
-    let daemon_epoch = if let (Some(selection), Some(services)) =
-        (active_selection_for_epoch.as_ref(), state.machine_services.as_ref())
-    {
+    let daemon_epoch = if let (Some(selection), Some(services)) = (
+        active_selection_for_epoch.as_ref(),
+        state.machine_services.as_ref(),
+    ) {
         match (
             selection.session_id.as_deref(),
             selection.workspace_id.as_deref(),
         ) {
             (Some(session_id), Some(workspace_id))
                 if !session_id.starts_with("standby:")
-                    && state.daemon_epoch.load(std::sync::atomic::Ordering::Acquire) != 0 =>
+                    && state
+                        .daemon_epoch
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        != 0 =>
             {
                 let epoch = crate::scoped_contracts::Epoch(
-                    state.daemon_epoch.load(std::sync::atomic::Ordering::Acquire),
+                    state
+                        .daemon_epoch
+                        .load(std::sync::atomic::Ordering::Acquire),
                 );
                 match services
                     .sessions
@@ -1358,7 +1391,10 @@ async fn get_workspace_state(
                     ) if session.target.session_id == session_id
                         && session.workspace_id == workspace_id
                         && session.target.daemon_epoch == epoch
-                        && session.worktree.as_ref().map(|worktree| worktree.slug.as_str())
+                        && session
+                            .worktree
+                            .as_ref()
+                            .map(|worktree| worktree.slug.as_str())
                             == selection.worktree_slug.as_deref() =>
                     {
                         Some(epoch)
@@ -1423,7 +1459,14 @@ async fn read_remote_conversation(
     session_id: &str,
     limit: usize,
     before: Option<usize>,
-) -> Result<(Vec<crate::agent_transcript::ConversationMessage>, usize, bool), String> {
+) -> Result<
+    (
+        Vec<crate::agent_transcript::ConversationMessage>,
+        usize,
+        bool,
+    ),
+    String,
+> {
     let not_found = || "TRANSCRIPT_NOT_FOUND".to_string();
     let Some(services) = state.machine_services.clone() else {
         return Err(not_found());
@@ -1434,7 +1477,8 @@ async fn read_remote_conversation(
     })
     .await
     .map_err(|_| not_found())?;
-    let target = crate::agent_transcript::remote_target_from_store(&raw, session_id).ok_or_else(not_found)?;
+    let target = crate::agent_transcript::remote_target_from_store(&raw, session_id)
+        .ok_or_else(not_found)?;
     let host: crate::ssh::SshHost = serde_json::from_value(target.host).map_err(|_| not_found())?;
     let dir = target.dir;
 
@@ -1466,13 +1510,14 @@ async fn read_remote_conversation(
         return Err(not_found());
     }
 
-    let (true_bytes, body) = crate::agent_transcript::split_remote_size_line(&bytes)
-        .ok_or_else(not_found)?;
+    let (true_bytes, body) =
+        crate::agent_transcript::split_remote_size_line(&bytes).ok_or_else(not_found)?;
     let truncated = true_bytes > budget;
     if body.is_empty() {
         return Err(not_found());
     }
-    let (items, malformed) = crate::agent_transcript::read_conversation_from_bytes(body, limit, before);
+    let (items, malformed) =
+        crate::agent_transcript::read_conversation_from_bytes(body, limit, before);
     Ok((items, malformed, truncated))
 }
 
@@ -1501,8 +1546,15 @@ async fn reference_chat_remote_history_page(
             identity,
             format!("{reason}; showing this pane's own output"),
         );
-        reference_history::reference_history_page_from_window(&stream, identity, 0, &[], limit, cursor)
-            .map(|page| (stream.clone(), page))
+        reference_history::reference_history_page_from_window(
+            &stream,
+            identity,
+            0,
+            &[],
+            limit,
+            cursor,
+        )
+        .map(|page| (stream.clone(), page))
     };
     let kind = identity.native_kind();
     if !reference_history::remote_reference_history_kind_is_tail_readable(kind) {
@@ -1539,11 +1591,13 @@ async fn reference_chat_remote_history_page(
     // The first line is the resolved path, the second the store's true size; then the tail.
     let locate = match (&named, &provider) {
         (Some(path), _) => format!("f={}", crate::ssh::direct::quote_posix(path)),
-        (None, Some(id)) if reference_history::remote_reference_history_reads_omo_root(kind) => format!(
-            "f=$(ls -t {dir}/*_{id}.jsonl {dir}/{id}.jsonl 2>/dev/null | head -n 1)",
-            dir = crate::ssh::direct::quote_posix(&target.dir),
-            id = id,
-        ),
+        (None, Some(id)) if reference_history::remote_reference_history_reads_omo_root(kind) => {
+            format!(
+                "f=$(ls -t {dir}/*_{id}.jsonl {dir}/{id}.jsonl 2>/dev/null | head -n 1)",
+                dir = crate::ssh::direct::quote_posix(&target.dir),
+                id = id,
+            )
+        }
         _ => return scrollback("the pane's conversation on the paired host is not identified yet"),
     };
     let script = format!(
@@ -1569,7 +1623,8 @@ async fn reference_chat_remote_history_page(
         return scrollback("the pane's conversation on the paired host has no transcript yet");
     };
     let remote_path = String::from_utf8_lossy(&bytes[..split]).into_owned();
-    let Some((true_bytes, body)) = crate::agent_transcript::split_remote_size_line(&bytes[split + 1..])
+    let Some((true_bytes, body)) =
+        crate::agent_transcript::split_remote_size_line(&bytes[split + 1..])
     else {
         return scrollback("the paired host's transcript read was incomplete");
     };
@@ -1623,7 +1678,11 @@ async fn get_agent_history(
         .describe_session(&target_session_id)
         .await
         .ok()
-        .and_then(|details| details.worktree_path.map(|p| p.to_string_lossy().into_owned()));
+        .and_then(|details| {
+            details
+                .worktree_path
+                .map(|p| p.to_string_lossy().into_owned())
+        });
     // A newest-in-cwd guess is only safe when no other live session shares this cwd;
     // otherwise the phone could show another agent's conversation.
     let cwd_is_unique = match cwd.as_deref() {
@@ -1674,19 +1733,23 @@ async fn get_agent_history(
                         }
                         crate::agent_transcript::transcript_path_for_session(&home, &provider.id)
                     });
-                    let transcript = match preferred.or_else(|| {
-                        crate::agent_transcript::transcript_path_for_session(
-                            &home,
-                            &target_session_id,
-                        )
-                    }).or_else(|| {
-                        // A daemon that took over by handover knows no agent's conversation until
-                        // that agent next changes state; the agent's own process says which it is.
-                        crate::ipc::agents::omo_session_id_for_ferryx_session(&target_session_id)
+                    let transcript = match preferred
+                        .or_else(|| {
+                            crate::agent_transcript::transcript_path_for_session(
+                                &home,
+                                &target_session_id,
+                            )
+                        })
+                        .or_else(|| {
+                            // A daemon that took over by handover knows no agent's conversation until
+                            // that agent next changes state; the agent's own process says which it is.
+                            crate::ipc::agents::omo_session_id_for_ferryx_session(
+                                &target_session_id,
+                            )
                             .and_then(|id| {
                                 crate::agent_transcript::transcript_path_for_session(&home, &id)
                             })
-                    }) {
+                        }) {
                         Some(transcript_path) => Some(transcript_path),
                         None => {
                             if cwd_is_unique {
@@ -1703,9 +1766,11 @@ async fn get_agent_history(
                         }
                     };
                     match transcript {
-                        Some(transcript_path) => {
-                            crate::agent_transcript::read_conversation(&transcript_path, limit, before)
-                        }
+                        Some(transcript_path) => crate::agent_transcript::read_conversation(
+                            &transcript_path,
+                            limit,
+                            before,
+                        ),
                         None => Err("TRANSCRIPT_NOT_FOUND".to_string()),
                     }
                 }
@@ -1721,14 +1786,20 @@ async fn get_agent_history(
             )
         })?;
 
-    let result: Result<(Vec<crate::agent_transcript::ConversationMessage>, usize, bool), String> =
-        match local {
-            Ok(found) => Ok((found.0, found.1, false)),
-            Err(code) if code == "TRANSCRIPT_NOT_FOUND" => {
-                read_remote_conversation(&remote_state, &remote_session_id, limit, before).await
-            }
-            Err(other) => Err(other),
-        };
+    let result: Result<
+        (
+            Vec<crate::agent_transcript::ConversationMessage>,
+            usize,
+            bool,
+        ),
+        String,
+    > = match local {
+        Ok(found) => Ok((found.0, found.1, false)),
+        Err(code) if code == "TRANSCRIPT_NOT_FOUND" => {
+            read_remote_conversation(&remote_state, &remote_session_id, limit, before).await
+        }
+        Err(other) => Err(other),
+    };
 
     match result {
         Ok((items, malformed_count, remote_truncated)) => {
@@ -2049,8 +2120,12 @@ async fn set_device_permission(
             "View-only device cannot change device permissions".into(),
         ));
     }
-    let request: SetDevicePermissionRequest = serde_json::from_slice(&body)
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid permission request: {e}")))?;
+    let request: SetDevicePermissionRequest = serde_json::from_slice(&body).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("Invalid permission request: {e}"),
+        )
+    })?;
     if request.permission == DevicePermission::Control {
         return Err((
             StatusCode::FORBIDDEN,
@@ -2307,8 +2382,10 @@ async fn ws_terminal_handler(
         .device_revocation(&device.id)
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
     if device.access_scope == DeviceAccessScope::Machine {
-        let json_refusal = headers.get("x-ferryx-refusal-format")
-            .and_then(|value| value.to_str().ok()) == Some("json");
+        let json_refusal = headers
+            .get("x-ferryx-refusal-format")
+            .and_then(|value| value.to_str().ok())
+            == Some("json");
         if let Some(peer) = state.machine_services.as_ref().and_then(|services| {
             services
                 .sessions
@@ -2316,10 +2393,26 @@ async fn ws_terminal_handler(
                 .find_legacy_peer_for_session(&requested_session_id)
         }) {
             return machine_owner_socket::upgrade(
-                ws, peer, requested_session_id, query, token, revocation, json_refusal,
-            ).await;
+                ws,
+                peer,
+                requested_session_id,
+                query,
+                token,
+                revocation,
+                json_refusal,
+            )
+            .await;
         }
-        return machine_terminal_upgrade(ws, requested_session_id, query, device, revocation, state, json_refusal).await;
+        return machine_terminal_upgrade(
+            ws,
+            requested_session_id,
+            query,
+            device,
+            revocation,
+            state,
+            json_refusal,
+        )
+        .await;
     }
     let session_id = parse_host_scoped_session_id(&requested_session_id)
         .map(|(_, id)| id.to_string())
@@ -2390,7 +2483,11 @@ async fn ws_terminal_handler(
             requested_geometry.filter(|_| device.permission == DevicePermission::Control)
         {
             if state.session_backend.recovery(&session_id).await?.is_none()
-                && state.session_backend.resize(&session_id, cols, rows).await.is_ok()
+                && state
+                    .session_backend
+                    .resize(&session_id, cols, rows)
+                    .await
+                    .is_ok()
             {
                 initial_resized = true;
             }
@@ -2412,7 +2509,10 @@ async fn ws_terminal_handler(
                 socket,
                 session_id.clone(),
                 attachment,
-                GatewaySocketContext { device, state: Arc::clone(&state) },
+                GatewaySocketContext {
+                    device,
+                    state: Arc::clone(&state),
+                },
                 render_grid,
                 requested_geometry,
                 Arc::clone(&resized),
@@ -2420,7 +2520,10 @@ async fn ws_terminal_handler(
         )
         .await;
         if resized.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = state.session_backend.restore_desktop_geometry(&session_id).await;
+            let _ = state
+                .session_backend
+                .restore_desktop_geometry(&session_id)
+                .await;
         }
     }))
 }
@@ -2428,15 +2531,21 @@ async fn ws_terminal_handler(
 /// Only an opted-in client receives JSON; older terminal clients read the code on line one.
 fn machine_occupancy_response(holder: Option<&str>, json: bool) -> Response {
     const CODE: &str = "CONTROL_CONFLICT";
-    let name = holder.map(sanitize_holder_display_name).filter(|name| !name.trim().is_empty());
+    let name = holder
+        .map(sanitize_holder_display_name)
+        .filter(|name| !name.trim().is_empty());
     if json {
         let details = match name {
             Some(holder) => serde_json::json!({ "holder": holder, "takeover": true }),
             None => serde_json::json!({ "takeover": true }),
         };
-        return (StatusCode::CONFLICT, Json(serde_json::json!({
-            "code": CODE, "message": CODE, "details": details
-        }))).into_response();
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": CODE, "message": CODE, "details": details
+            })),
+        )
+            .into_response();
     }
     let body = name.map_or_else(|| CODE.to_owned(), |name| format!("{CODE}\n{name}"));
     (StatusCode::CONFLICT, body).into_response()
@@ -2459,16 +2568,22 @@ fn sanitize_holder_display_name(raw: &str) -> String {
         .collect()
 }
 
-fn machine_paired_outcome(id: &str, outcome: crate::terminal::paired_runtime::PairedRecoveryOutcome) -> axum::extract::ws::Message {
-    terminal_outcome_message(id, crate::remote::backend::RemotePairedRecoveryOutcome {
-        backend_session_id: outcome.backend_session_id,
-        daemon_epoch: outcome.daemon_epoch,
-        incarnation: outcome.incarnation,
-        generation: outcome.generation,
-        state: outcome.state,
-        blocked_reason: outcome.blocked_reason,
-        exit_code: outcome.exit_code,
-    })
+fn machine_paired_outcome(
+    id: &str,
+    outcome: crate::terminal::paired_runtime::PairedRecoveryOutcome,
+) -> axum::extract::ws::Message {
+    terminal_outcome_message(
+        id,
+        crate::remote::backend::RemotePairedRecoveryOutcome {
+            backend_session_id: outcome.backend_session_id,
+            daemon_epoch: outcome.daemon_epoch,
+            incarnation: outcome.incarnation,
+            generation: outcome.generation,
+            state: outcome.state,
+            blocked_reason: outcome.blocked_reason,
+            exit_code: outcome.exit_code,
+        },
+    )
 }
 
 pub(crate) fn machine_frame_mutates_input(message: &axum::extract::ws::Message) -> bool {
@@ -2485,13 +2600,14 @@ pub(crate) fn machine_frame_mutates_input(message: &axum::extract::ws::Message) 
 
 fn machine_socket_error(code: &str) -> (StatusCode, String) {
     let status = match code {
-
         "UNAUTHORIZED" => StatusCode::UNAUTHORIZED,
         "MACHINE_ACCESS_REQUIRED" => StatusCode::FORBIDDEN,
         "SESSION_NOT_FOUND" => StatusCode::NOT_FOUND,
-        "CONTROL_CONFLICT" | "STALE_EPOCH" | "STALE_GENERATION" | "SESSION_EXPIRED" | "SESSION_OWNERSHIP_CHANGED" => {
-            StatusCode::CONFLICT
-        }
+        "CONTROL_CONFLICT"
+        | "STALE_EPOCH"
+        | "STALE_GENERATION"
+        | "SESSION_EXPIRED"
+        | "SESSION_OWNERSHIP_CHANGED" => StatusCode::CONFLICT,
         "MACHINE_SERVICE_UNAVAILABLE" | "HOST_UNAVAILABLE" => StatusCode::SERVICE_UNAVAILABLE,
         "MACHINE_OWNER_UNSUPPORTED" => StatusCode::UNPROCESSABLE_ENTITY,
         "TIMEOUT" => StatusCode::GATEWAY_TIMEOUT,
@@ -2544,9 +2660,14 @@ async fn machine_terminal_upgrade(
     };
     let mut displaced_holder: Option<String> = None;
     let admission = async {
-        let input_generation = services.sessions.machine_input_generation(&target.session_id);
+        let input_generation = services
+            .sessions
+            .machine_input_generation(&target.session_id);
         let session = services.sessions.validate_machine_target(&target).await?;
-        services.sessions.validate_session_ssh_target(&target.session_id).await
+        services
+            .sessions
+            .validate_session_ssh_target(&target.session_id)
+            .await
             .map_err(|error| error.to_string())?;
         let attachment = services
             .sessions
@@ -2569,7 +2690,11 @@ async fn machine_terminal_upgrade(
             }
         };
         // Output/status admission is independent of the input fence.
-        if services.sessions.machine_input_generation(&target.session_id) != input_generation {
+        if services
+            .sessions
+            .machine_input_generation(&target.session_id)
+            != input_generation
+        {
             return Err("STALE_GENERATION".into());
         }
         let lease = match DaemonSessionService::acquire_machine_controller_with(
@@ -2604,7 +2729,10 @@ async fn machine_terminal_upgrade(
         Ok(admission) => admission,
         Err(code) if code == "CONTROL_CONFLICT" => {
             let holder = displaced_holder.as_deref().map(|id| {
-                state.auth_manager.live_device(id).map(|device| device.name)
+                state
+                    .auth_manager
+                    .live_device(id)
+                    .map(|device| device.name)
                     .unwrap_or_else(|| "another device".to_string())
             });
             return Ok(machine_occupancy_response(holder.as_deref(), json_refusal));
@@ -2630,7 +2758,10 @@ async fn machine_terminal_upgrade(
                 socket,
                 session,
                 attachment,
-                GatewaySocketContext { device, state: Arc::clone(&state) },
+                GatewaySocketContext {
+                    device,
+                    state: Arc::clone(&state),
+                },
                 MachineSocketScope {
                     generation,
                     input_generation,
@@ -2648,16 +2779,25 @@ async fn machine_terminal_upgrade(
             // upgrades also drop the captured lease without closing the PTY.
             drop(lease);
             if let Some(services) = state.machine_services.as_ref() {
-                let _ = services.sessions.release_remote_size(&session_id, &device_id, generation);
+                let _ = services
+                    .sessions
+                    .release_remote_size(&session_id, &device_id, generation);
             }
             #[cfg(test)]
             let teardown_finished = machine_teardown_probe::before(&session_id).await;
             if resized.load(std::sync::atomic::Ordering::Acquire) {
                 if let Some(services) = state.machine_services.as_ref() {
                     let restore = async {
-                        let fence = services.sessions.machine_controllers.lock().await
-                            .get(&session_id).map(|controller| controller.geometry_fence.clone());
-                        let Some(fence) = fence else { return Ok::<_, String>(()); };
+                        let fence = services
+                            .sessions
+                            .machine_controllers
+                            .lock()
+                            .await
+                            .get(&session_id)
+                            .map(|controller| controller.geometry_fence.clone());
+                        let Some(fence) = fence else {
+                            return Ok::<_, String>(());
+                        };
                         let _geometry = fence.lock_owned().await;
                         let controllers = services.sessions.machine_controllers.lock().await;
                         let current = controllers
@@ -2666,19 +2806,32 @@ async fn machine_terminal_upgrade(
                         drop(controllers);
                         if current {
                             #[cfg(test)]
-                            let restore_finished = machine_teardown_probe::before(&format!("restore:{session_id}")).await;
+                            let restore_finished =
+                                machine_teardown_probe::before(&format!("restore:{session_id}"))
+                                    .await;
                             let operation = async {
                                 if crate::terminal::paired_runtime::Runtime::owns(&session_id) {
-                                    let baseline = services.sessions.desktop_geometry(&session_id)
-                                        .or_else(|| state.terminal_service.output_hub().initial_size(&session_id));
+                                    let baseline = services
+                                        .sessions
+                                        .desktop_geometry(&session_id)
+                                        .or_else(|| {
+                                            state
+                                                .terminal_service
+                                                .output_hub()
+                                                .initial_size(&session_id)
+                                        });
                                     if let Some((cols, rows)) = baseline {
                                         // Desktop restoration owns geometry under this fence; unlike
                                         // phone input, it must survive a paired transport reconnect.
-                                        match state.terminal_service.paired().resize(&session_id, 0, cols, rows)
-                                            .map_err(|error| error.to_string())?.await
+                                        match state
+                                            .terminal_service
+                                            .paired()
+                                            .resize(&session_id, 0, cols, rows)
+                                            .map_err(|error| error.to_string())?
+                                            .await
                                         {
-                                            Ok(()) => {},
-                                            Err(error) if error.message == "PAIRED_NOT_SENT" => {},
+                                            Ok(()) => {}
+                                            Err(error) if error.message == "PAIRED_NOT_SENT" => {}
                                             Err(error) => return Err(error.to_string()),
                                         }
                                     }
@@ -2688,14 +2841,33 @@ async fn machine_terminal_upgrade(
                                     // opens at, exactly as the paired branch above and
                                     // projection_geometry resolve it. Without the fallback the
                                     // restore was skipped and the phone-sized PTY stayed behind.
-                                    let baseline = services.sessions.desktop_geometry(&session_id)
-                                        .or_else(|| state.terminal_service.output_hub().initial_size(&session_id));
+                                    let baseline = services
+                                        .sessions
+                                        .desktop_geometry(&session_id)
+                                        .or_else(|| {
+                                            state
+                                                .terminal_service
+                                                .output_hub()
+                                                .initial_size(&session_id)
+                                        });
                                     if let Some((cols, rows)) = baseline {
-                                        let current_input = services.sessions.machine_input_generation(&session_id);
-                                        services.sessions.resize_machine_input(&session_id, current_input, cols, rows).await?;
+                                        let current_input =
+                                            services.sessions.machine_input_generation(&session_id);
+                                        services
+                                            .sessions
+                                            .resize_machine_input(
+                                                &session_id,
+                                                current_input,
+                                                cols,
+                                                rows,
+                                            )
+                                            .await?;
                                     }
                                 } else {
-                                    state.session_backend.restore_desktop_geometry(&session_id).await?;
+                                    state
+                                        .session_backend
+                                        .restore_desktop_geometry(&session_id)
+                                        .await?;
                                 }
                                 Ok::<_, String>(())
                             };
@@ -2706,7 +2878,7 @@ async fn machine_terminal_upgrade(
                                     // current generation, so a displaced socket that also owed a
                                     // restore cannot clear it for the holder that inherited it.
                                     resized.swap(false, std::sync::atomic::Ordering::AcqRel);
-                                },
+                                }
                                 Err(_) => return Err("machine geometry restore timed out".into()),
                             }
                             #[cfg(test)]
@@ -2717,8 +2889,10 @@ async fn machine_terminal_upgrade(
                         Ok::<_, String>(())
                     };
                     match restore.await {
-                        Ok(()) => {},
-                        Err(error) => tracing::warn!(%session_id, %error, "machine geometry restore failed"),
+                        Ok(()) => {}
+                        Err(error) => {
+                            tracing::warn!(%session_id, %error, "machine geometry restore failed")
+                        }
                     }
                 }
             }
@@ -2752,11 +2926,27 @@ pub(crate) mod machine_teardown_probe {
     static PROBES: LazyLock<parking_lot::Mutex<HashMap<String, Probe>>> =
         LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
 
-    pub(crate) fn register(id: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>, oneshot::Receiver<()>) {
+    pub(crate) fn register(
+        id: &str,
+    ) -> (
+        oneshot::Receiver<()>,
+        oneshot::Sender<()>,
+        oneshot::Receiver<()>,
+    ) {
         let (entered, entry) = oneshot::channel();
         let (release, resume) = oneshot::channel();
         let (finished, completion) = oneshot::channel();
-        assert!(PROBES.lock().insert(id.into(), Probe { entered, release: resume, finished }).is_none());
+        assert!(PROBES
+            .lock()
+            .insert(
+                id.into(),
+                Probe {
+                    entered,
+                    release: resume,
+                    finished
+                }
+            )
+            .is_none());
         (entry, release, completion)
     }
 
@@ -2784,7 +2974,9 @@ async fn send_machine_agent_state<S>(
     sender: &mut S,
     state: &crate::daemon::agent_state::AgentState,
     target: &crate::remote::machine_protocol::RemoteTerminalTarget,
-    termination: &mut tokio::sync::watch::Receiver<Option<crate::terminal::output_hub::machine_output::MachineOutputError>>,
+    termination: &mut tokio::sync::watch::Receiver<
+        Option<crate::terminal::output_hub::machine_output::MachineOutputError>,
+    >,
 ) -> Result<(), ()>
 where
     S: futures_util::Sink<Message> + Unpin,
@@ -2806,19 +2998,21 @@ where
         Ok(control) => control,
         Err(()) => {
             let bounded_provider = state.provider_session.as_ref().map(|ps| {
-                crate::daemon::protocol::AgentProviderSession { launcher: ps.launcher,
+                crate::daemon::protocol::AgentProviderSession {
+                    launcher: ps.launcher,
                     key: ps.key,
                     id: ps.id.clone(),
                     transcript_path: None, // Exclude oversized transcript paths; root badge requires key+id
                 }
             });
-            let compact_msg = crate::remote::machine_agent_state::MachineAgentStateMessage::truncated(
-                target.clone(),
-                state.state.clone(),
-                state.agent.clone(),
-                bounded_provider,
-            )
-            .with_report_marks(state);
+            let compact_msg =
+                crate::remote::machine_agent_state::MachineAgentStateMessage::truncated(
+                    target.clone(),
+                    state.state.clone(),
+                    state.agent.clone(),
+                    bounded_provider,
+                )
+                .with_report_marks(state);
             let compact_json = serde_json::to_string(&compact_msg).map_err(|_| ())?;
             match machine_control(Message::Text(compact_json.into())) {
                 Ok(control) => {
@@ -2871,8 +3065,14 @@ async fn handle_machine_terminal_socket(
     use crate::scoped_contracts::Epoch;
     let services = state.machine_services.as_ref().expect("admitted services");
     let target = &session.target;
-    let mut input_recovery = services.sessions.subscribe_machine_input_recovery(&target.session_id);
-    let mut ssh_recovery = state.terminal_service.remote().subscribe(&target.session_id).ok();
+    let mut input_recovery = services
+        .sessions
+        .subscribe_machine_input_recovery(&target.session_id);
+    let mut ssh_recovery = state
+        .terminal_service
+        .remote()
+        .subscribe(&target.session_id)
+        .ok();
     let stale_input = std::sync::atomic::AtomicBool::new(false);
     // An SSH-backed session has no local `PtySession`: its terminal lives in the remote
     // runtime. Admission and output replay are already session-agnostic, so requiring a
@@ -2920,11 +3120,17 @@ async fn handle_machine_terminal_socket(
         return;
     };
     let retained_output = input_recovery.is_some()
-        && *termination.borrow() != Some(crate::terminal::output_hub::machine_output::MachineOutputError::Overflow);
+        && *termination.borrow()
+            != Some(crate::terminal::output_hub::machine_output::MachineOutputError::Overflow);
     let boundary_sent = if retained_output {
-        matches!(tokio::time::timeout(Duration::from_secs(3), sender.send(boundary)).await, Ok(Ok(())))
+        matches!(
+            tokio::time::timeout(Duration::from_secs(3), sender.send(boundary)).await,
+            Ok(Ok(()))
+        )
     } else {
-        machine_send(&mut sender, boundary, &mut termination).await.is_ok()
+        machine_send(&mut sender, boundary, &mut termination)
+            .await
+            .is_ok()
     };
     if !boundary_sent {
         return;
@@ -2935,7 +3141,10 @@ async fn handle_machine_terminal_socket(
     if let Some(recovery) = input_recovery.as_ref() {
         let outcome = recovery.borrow().clone();
         let message = machine_paired_outcome(&target.session_id, outcome);
-        if !matches!(tokio::time::timeout(Duration::from_secs(3), sender.send(message)).await, Ok(Ok(()))) {
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(3), sender.send(message)).await,
+            Ok(Ok(()))
+        ) {
             return;
         }
     }
@@ -2943,8 +3152,14 @@ async fn handle_machine_terminal_socket(
     // Send initial authoritative agent state snapshot immediately after the boundary
     if let Some(initial_state) = agent_subscription.snapshot.as_ref() {
         if initial_state.session_id == target.session_id
-            && services.sessions.validate_machine_target(target).await.is_ok()
-            && send_machine_agent_state(&mut sender, initial_state, target, &mut termination).await.is_err()
+            && services
+                .sessions
+                .validate_machine_target(target)
+                .await
+                .is_ok()
+            && send_machine_agent_state(&mut sender, initial_state, target, &mut termination)
+                .await
+                .is_err()
         {
             return;
         }
@@ -3140,7 +3355,8 @@ async fn handle_machine_terminal_socket(
                         let frame_res = {
                             let mut m = mirror.lock();
                             if chunk.replay_gap.is_some() {
-                                let (cols, rows) = m.dimensions().unwrap_or((session.cols, session.rows));
+                                let (cols, rows) =
+                                    m.dimensions().unwrap_or((session.cols, session.rows));
                                 let mut replacement = match RemoteTerminalMirror::new(cols, rows) {
                                     Ok(rep) => rep,
                                     Err(_) => return,
@@ -3319,20 +3535,37 @@ async fn handle_machine_terminal_socket(
             );
             let operation = async {
                 if machine_frame_mutates_input(&message) {
-                    services.sessions.validate_machine_input_generation(&target.session_id, input_generation)?;
+                    services
+                        .sessions
+                        .validate_machine_input_generation(&target.session_id, input_generation)?;
                 }
                 match message {
                     Message::Binary(bytes) if bytes.len() <= 64 * 1024 => {
                         // Typing here makes this viewer the size driver, so its size takes over.
                         if !crate::daemon::session_service::is_terminal_report(&bytes)
-                            && services.sessions.claim_remote_size(&target.session_id, &device.id, generation)
+                            && services.sessions.claim_remote_size(
+                                &target.session_id,
+                                &device.id,
+                                generation,
+                            )
                         {
                             let requested = *requested_size.lock();
                             if let Some((cols, rows)) = requested {
-                                if services.sessions.resize_machine_input(&target.session_id, input_generation, cols, rows).await.is_ok() {
+                                if services
+                                    .sessions
+                                    .resize_machine_input(
+                                        &target.session_id,
+                                        input_generation,
+                                        cols,
+                                        rows,
+                                    )
+                                    .await
+                                    .is_ok()
+                                {
                                     resized.store(true, std::sync::atomic::Ordering::Release);
                                     if let Some(mirror) = &recv_mirror {
-                                        let resized_mirror = mirror.lock().resize(cols, rows).is_ok();
+                                        let resized_mirror =
+                                            mirror.lock().resize(cols, rows).is_ok();
                                         if resized_mirror {
                                             recv_grid_notify.notify_one();
                                         }
@@ -3341,13 +3574,23 @@ async fn handle_machine_terminal_socket(
                             }
                         }
                         #[cfg(feature = "local-split-qa")]
-                        let obs_seq = machine_delivery_observer::record_ingress(target, generation, "write", &bytes, None);
-                        let input = services.sessions.write_machine_input(&target.session_id, input_generation, &bytes);
+                        let obs_seq = machine_delivery_observer::record_ingress(
+                            target, generation, "write", &bytes, None,
+                        );
+                        let input = services.sessions.write_machine_input(
+                            &target.session_id,
+                            input_generation,
+                            &bytes,
+                        );
                         #[cfg(test)]
                         let input = machine_input_probe::observe(&target.session_id, input);
                         let res = input.await.map_err(|error| error.to_string());
                         #[cfg(feature = "local-split-qa")]
-                        machine_delivery_observer::record_delivery(obs_seq, res.is_ok(), res.as_ref().err().cloned());
+                        machine_delivery_observer::record_delivery(
+                            obs_seq,
+                            res.is_ok(),
+                            res.as_ref().err().cloned(),
+                        );
                         res
                     }
                     Message::Text(text) if text.len() <= 16 * 1024 => {
@@ -3356,9 +3599,20 @@ async fn handle_machine_terminal_socket(
                                 generation: supplied,
                             }) if supplied.0 == generation => {
                                 // The owner of a paired pane keeps its read state.
-                                let read = agent_control_service::acknowledge_read(&state, &target.session_id);
-                                match state.session_backend.acknowledge_agent_outcome(&target.session_id).await {
-                                    Err(crate::remote::backend::OutcomeAckError::NoMirror) if read => Ok(()),
+                                let read = agent_control_service::acknowledge_read(
+                                    &state,
+                                    &target.session_id,
+                                );
+                                match state
+                                    .session_backend
+                                    .acknowledge_agent_outcome(&target.session_id)
+                                    .await
+                                {
+                                    Err(crate::remote::backend::OutcomeAckError::NoMirror)
+                                        if read =>
+                                    {
+                                        Ok(())
+                                    }
                                     other => other.map_err(|error| error.to_string()),
                                 }
                             }
@@ -3372,13 +3626,24 @@ async fn handle_machine_terminal_socket(
                                 && cols <= 1000
                                 && rows <= 1000
                                 && (recv_mirror.is_none()
-                                    || (cols <= REMOTE_GRID_MAX_COLS && rows <= REMOTE_GRID_MAX_ROWS)) =>
+                                    || (cols <= REMOTE_GRID_MAX_COLS
+                                        && rows <= REMOTE_GRID_MAX_ROWS)) =>
                             {
                                 *requested_size.lock() = Some((cols, rows));
-                                let _ = services.sessions.claim_remote_size(&target.session_id, &device.id, generation);
+                                let _ = services.sessions.claim_remote_size(
+                                    &target.session_id,
+                                    &device.id,
+                                    generation,
+                                );
                                 resized.store(true, std::sync::atomic::Ordering::Release);
-                                services.sessions
-                                    .resize_machine_input(&target.session_id, input_generation, cols, rows)
+                                services
+                                    .sessions
+                                    .resize_machine_input(
+                                        &target.session_id,
+                                        input_generation,
+                                        cols,
+                                        rows,
+                                    )
                                     .await?;
                                 if let Some(mirror) = &recv_mirror {
                                     {
@@ -3395,12 +3660,23 @@ async fn handle_machine_terminal_socket(
                                 intent_id: _intent_id,
                             }) if supplied.0 == generation && signal == "interrupt" => {
                                 #[cfg(feature = "local-split-qa")]
-                                let obs_seq = machine_delivery_observer::record_ingress(target, generation, "signal", signal.as_bytes(), _intent_id.as_deref());
-                                let res = services.sessions
+                                let obs_seq = machine_delivery_observer::record_ingress(
+                                    target,
+                                    generation,
+                                    "signal",
+                                    signal.as_bytes(),
+                                    _intent_id.as_deref(),
+                                );
+                                let res = services
+                                    .sessions
                                     .interrupt_machine_input(&target.session_id, input_generation)
                                     .await;
                                 #[cfg(feature = "local-split-qa")]
-                                machine_delivery_observer::record_delivery(obs_seq, res.is_ok(), res.as_ref().err().cloned());
+                                machine_delivery_observer::record_delivery(
+                                    obs_seq,
+                                    res.is_ok(),
+                                    res.as_ref().err().cloned(),
+                                );
                                 res
                             }
                             Ok(MachineTerminalControl::Ping) => {
@@ -3483,7 +3759,8 @@ async fn handle_machine_terminal_socket(
             if let Some(recovery) = input_recovery.as_ref() {
                 let outcome = recovery.borrow().clone();
                 paired_read_only = outcome.state != "proxy_attached";
-                let message = terminal_outcome_message(&target.session_id,
+                let message = terminal_outcome_message(
+                    &target.session_id,
                     crate::remote::backend::RemotePairedRecoveryOutcome {
                         backend_session_id: outcome.backend_session_id,
                         daemon_epoch: outcome.daemon_epoch,
@@ -3492,12 +3769,20 @@ async fn handle_machine_terminal_socket(
                         state: outcome.state,
                         blocked_reason: outcome.blocked_reason,
                         exit_code: outcome.exit_code,
-                    });
-                let Ok(message) = machine_control(message) else { return; };
-                if controls.send(message).await.is_err() { return; }
+                    },
+                );
+                let Ok(message) = machine_control(message) else {
+                    return;
+                };
+                if controls.send(message).await.is_err() {
+                    return;
+                }
             }
             if !paired_read_only
-                && services.sessions.machine_input_generation(&target.session_id) != input_generation
+                && services
+                    .sessions
+                    .machine_input_generation(&target.session_id)
+                    != input_generation
             {
                 stale_input.store(true, std::sync::atomic::Ordering::Release);
                 return;
@@ -3531,16 +3816,18 @@ async fn handle_machine_terminal_socket(
     // Controller displacement takes precedence over a simultaneous transport change.
     let displaced = displaced || *fence_state.borrow();
     if !displaced && stale_input.load(std::sync::atomic::Ordering::Acquire) {
-        let refusal = machine_control_message(serde_json::json!({"type":"error","code":"STALE_GENERATION"}));
+        let refusal =
+            machine_control_message(serde_json::json!({"type":"error","code":"STALE_GENERATION"}));
         match tokio::time::timeout(Duration::from_secs(3), sender.send(refusal)).await {
-            Ok(Ok(())) => {},
+            Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(%error, "machine recovery refusal send failed"),
             Err(_) => tracing::warn!("machine recovery refusal send timed out"),
         }
         return;
     }
     if displaced {
-        let outcome = terminal_outcome_message(&target.session_id,
+        let outcome = terminal_outcome_message(
+            &target.session_id,
             crate::remote::backend::RemotePairedRecoveryOutcome {
                 backend_session_id: target.session_id.clone(),
                 daemon_epoch: target.daemon_epoch.0.to_string(),
@@ -3549,9 +3836,10 @@ async fn handle_machine_terminal_socket(
                 state: "blocked".into(),
                 blocked_reason: Some("SESSION_OWNERSHIP_CHANGED".into()),
                 exit_code: None,
-            });
+            },
+        );
         match tokio::time::timeout(Duration::from_secs(3), sender.send(outcome)).await {
-            Ok(Ok(())) => {},
+            Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(%error, "machine ownership outcome send failed"),
             Err(_) => tracing::warn!("machine ownership outcome send timed out"),
         }
@@ -3564,7 +3852,7 @@ async fn handle_machine_terminal_socket(
     if let Some(recovery) = input_recovery.as_ref() {
         let message = machine_paired_outcome(&target.session_id, recovery.borrow().clone());
         match tokio::time::timeout(Duration::from_secs(3), sender.send(message)).await {
-            Ok(Ok(())) => {},
+            Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(%error, "machine final recovery outcome send failed"),
             Err(_) => tracing::warn!("machine final recovery outcome send timed out"),
         }
@@ -3725,16 +4013,22 @@ async fn handle_terminal_socket(
                         agent_control_service::note_raw_write(&input_marks, &session_id_clone);
                         let _ = session_backend.write_input(&session_id_clone, &bytes).await;
                         // A chat submit right behind these keys waits for the pane to read them.
-                        reference_chat_runtime()
-                            .input
-                            .note_raw_input(&session_id_clone, reference_input::SystemReferenceClock.now_ms());
+                        reference_chat_runtime().input.note_raw_input(
+                            &session_id_clone,
+                            reference_input::SystemReferenceClock.now_ms(),
+                        );
                     }
                 }
                 Message::Text(text) => {
                     if let Ok(ctrl) = serde_json::from_str::<ClientControlMessage>(&text) {
                         if is_ssh {
-                            if can_control && matches!(ctrl, ClientControlMessage::RemoteWrite { .. }) {
-                                agent_control_service::note_raw_write(&input_marks, &session_id_clone);
+                            if can_control
+                                && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
+                            {
+                                agent_control_service::note_raw_write(
+                                    &input_marks,
+                                    &session_id_clone,
+                                );
                             }
                             let ok = ssh_control(
                                 &session_backend,
@@ -3743,10 +4037,17 @@ async fn handle_terminal_socket(
                                 can_control,
                             )
                             .await;
-                            if can_control && matches!(&ctrl, ClientControlMessage::Signal { signal } if signal == "interrupt") {
-                                let generation = recv_recovery_state.read().as_ref().map(|status| status.generation);
+                            if can_control
+                                && matches!(&ctrl, ClientControlMessage::Signal { signal } if signal == "interrupt")
+                            {
+                                let generation = recv_recovery_state
+                                    .read()
+                                    .as_ref()
+                                    .map(|status| status.generation);
                                 if let Some(generation) = generation {
-                                    let _ = session_backend.write_generation(&session_id_clone, generation, b"\x03").await;
+                                    let _ = session_backend
+                                        .write_generation(&session_id_clone, generation, b"\x03")
+                                        .await;
                                 }
                             }
                             if ok && matches!(ctrl, ClientControlMessage::RemoteResize { .. }) {
@@ -3754,7 +4055,8 @@ async fn handle_terminal_socket(
                             }
                             if !matches!(
                                 ctrl,
-                                ClientControlMessage::Scroll { .. } | ClientControlMessage::Ping
+                                ClientControlMessage::Scroll { .. }
+                                    | ClientControlMessage::Ping
                                     | ClientControlMessage::AcknowledgeAgentOutcome
                             ) {
                                 continue;
@@ -3765,11 +4067,19 @@ async fn handle_terminal_socket(
                                 if !can_control {
                                     continue;
                                 }
-                                let read = agent_control_service::acknowledge_read(&read_state, &session_id_clone);
+                                let read = agent_control_service::acknowledge_read(
+                                    &read_state,
+                                    &session_id_clone,
+                                );
                                 if let Err(error) = session_backend
-                                    .acknowledge_agent_outcome(&session_id_clone).await
+                                    .acknowledge_agent_outcome(&session_id_clone)
+                                    .await
                                     .or_else(|error| match error {
-                                        crate::remote::backend::OutcomeAckError::NoMirror if read => Ok(()),
+                                        crate::remote::backend::OutcomeAckError::NoMirror
+                                            if read =>
+                                        {
+                                            Ok(())
+                                        }
                                         other => Err(other),
                                     })
                                 {
@@ -3898,19 +4208,23 @@ pub(crate) fn terminal_outcome_message(
     session_id: &str,
     outcome: crate::remote::backend::RemotePairedRecoveryOutcome,
 ) -> Message {
-    Message::Text(serde_json::json!({
-        "type": "terminalOutcome",
-        "target": {
-            "sessionId": session_id,
-            "backendSessionId": outcome.backend_session_id,
-            "daemonEpoch": outcome.daemon_epoch,
-        },
-        "incarnation": outcome.incarnation,
-        "generation": outcome.generation.map(|generation| generation.to_string()),
-        "state": outcome.state,
-        "blockedReason": outcome.blocked_reason,
-        "exitCode": outcome.exit_code,
-    }).to_string().into())
+    Message::Text(
+        serde_json::json!({
+            "type": "terminalOutcome",
+            "target": {
+                "sessionId": session_id,
+                "backendSessionId": outcome.backend_session_id,
+                "daemonEpoch": outcome.daemon_epoch,
+            },
+            "incarnation": outcome.incarnation,
+            "generation": outcome.generation.map(|generation| generation.to_string()),
+            "state": outcome.state,
+            "blockedReason": outcome.blocked_reason,
+            "exitCode": outcome.exit_code,
+        })
+        .to_string()
+        .into(),
+    )
 }
 
 const GRID_OUTBOUND_CAPACITY: usize = 64;
@@ -3963,8 +4277,19 @@ async fn handle_terminal_grid_socket(
 ) {
     let GatewaySocketContext { device, state } = context;
     let is_ssh = recovery_state.read().is_some();
-    if let Ok(Some(outcome)) = state.session_backend.paired_recovery_outcome(&session_id).await {
-        if outcome.backend_session_id == session_id && socket.send(terminal_outcome_message(&session_id, outcome)).await.is_err() { return; }
+    if let Ok(Some(outcome)) = state
+        .session_backend
+        .paired_recovery_outcome(&session_id)
+        .await
+    {
+        if outcome.backend_session_id == session_id
+            && socket
+                .send(terminal_outcome_message(&session_id, outcome))
+                .await
+                .is_err()
+        {
+            return;
+        }
     }
     let (mut sender, mut receiver) = socket.split();
     let SessionAttachment {
@@ -3993,9 +4318,7 @@ async fn handle_terminal_grid_socket(
         } else if !snapshot.history.is_empty() && mirror.feed(&snapshot.history).is_err() {
             return;
         }
-        if mirror.dimensions().ok() != Some((cols, rows))
-            && mirror.resize(cols, rows).is_err()
-        {
+        if mirror.dimensions().ok() != Some((cols, rows)) && mirror.resize(cols, rows).is_err() {
             return;
         }
         match mirror.full_frame() {
@@ -4016,7 +4339,10 @@ async fn handle_terminal_grid_socket(
         if outcome.backend_session_id == session_id
             && !outcome.incarnation.is_empty()
             && !outcome.daemon_epoch.is_empty()
-            && sender.send(terminal_outcome_message(&session_id, outcome)).await.is_err()
+            && sender
+                .send(terminal_outcome_message(&session_id, outcome))
+                .await
+                .is_err()
         {
             return;
         }
@@ -4149,13 +4475,14 @@ async fn handle_terminal_grid_socket(
                                 break;
                             }
                         }
-                        let (cols, rows) = match session_backend.describe_session(&send_session_id).await {
-                            Ok(details) => (
-                                details.cols.clamp(1, REMOTE_GRID_MAX_COLS),
-                                details.rows.clamp(1, REMOTE_GRID_MAX_ROWS),
-                            ),
-                            Err(_) => break,
-                        };
+                        let (cols, rows) =
+                            match session_backend.describe_session(&send_session_id).await {
+                                Ok(details) => (
+                                    details.cols.clamp(1, REMOTE_GRID_MAX_COLS),
+                                    details.rows.clamp(1, REMOTE_GRID_MAX_ROWS),
+                                ),
+                                Err(_) => break,
+                            };
                         let mut replacement = match RemoteTerminalMirror::new(cols, rows) {
                             Ok(mirror) => mirror,
                             Err(_) => break,
@@ -4167,31 +4494,62 @@ async fn handle_terminal_grid_socket(
                             .is_some_and(|start| start > chunk.sequence);
                         if !post_gap_snapshot {
                             if !snapshot.history_segments.is_empty() {
-                                if replacement.feed_segments(&snapshot.history_segments).is_err() { break; }
-                            } else if !snapshot.history.is_empty() && replacement.feed(&snapshot.history).is_err() {
+                                if replacement
+                                    .feed_segments(&snapshot.history_segments)
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            } else if !snapshot.history.is_empty()
+                                && replacement.feed(&snapshot.history).is_err()
+                            {
                                 break;
                             }
                         }
-                        let chunk_covered = snapshot.history_end_sequence.is_some_and(|end| chunk.sequence <= end);
-                        if !chunk_covered && !chunk.bytes.is_empty() && replacement.feed(&chunk.bytes).is_err() {
-                            break;
-                        }
-                        if replacement.dimensions().ok() != Some((cols, rows)) && replacement.resize(cols, rows).is_err() {
-                            break;
-                        }
-                        let frame = match replacement.full_frame() { Ok(frame) => frame, Err(_) => break };
-                        *send_mirror.lock() = replacement;
-                        if !send_bounded_grid_message(&send_tx, grid_text_message(frame)).await { break; }
-                        if post_gap_snapshot
-                            && !snapshot.history.is_empty()
-                            && !enqueue_grid_operation(&send_mirror, &send_tx, |mirror| mirror.feed(&snapshot.history)).await
+                        let chunk_covered = snapshot
+                            .history_end_sequence
+                            .is_some_and(|end| chunk.sequence <= end);
+                        if !chunk_covered
+                            && !chunk.bytes.is_empty()
+                            && replacement.feed(&chunk.bytes).is_err()
                         {
                             break;
                         }
-                        last_emitted_sequence = Some(snapshot.history_end_sequence.unwrap_or(chunk.sequence).max(chunk.sequence));
+                        if replacement.dimensions().ok() != Some((cols, rows))
+                            && replacement.resize(cols, rows).is_err()
+                        {
+                            break;
+                        }
+                        let frame = match replacement.full_frame() {
+                            Ok(frame) => frame,
+                            Err(_) => break,
+                        };
+                        *send_mirror.lock() = replacement;
+                        if !send_bounded_grid_message(&send_tx, grid_text_message(frame)).await {
+                            break;
+                        }
+                        if post_gap_snapshot
+                            && !snapshot.history.is_empty()
+                            && !enqueue_grid_operation(&send_mirror, &send_tx, |mirror| {
+                                mirror.feed(&snapshot.history)
+                            })
+                            .await
+                        {
+                            break;
+                        }
+                        last_emitted_sequence = Some(
+                            snapshot
+                                .history_end_sequence
+                                .unwrap_or(chunk.sequence)
+                                .max(chunk.sequence),
+                        );
                         if let Some(resumed_chunk) = resumed_chunk {
                             if resumed_chunk.sequence > last_emitted_sequence.unwrap_or(0) {
-                                if !enqueue_grid_operation(&send_mirror, &send_tx, |mirror| mirror.feed(&resumed_chunk.bytes)).await {
+                                if !enqueue_grid_operation(&send_mirror, &send_tx, |mirror| {
+                                    mirror.feed(&resumed_chunk.bytes)
+                                })
+                                .await
+                                {
                                     break;
                                 }
                                 last_emitted_sequence = Some(resumed_chunk.sequence);
@@ -4320,16 +4678,22 @@ async fn handle_terminal_grid_socket(
                         agent_control_service::note_raw_write(&input_marks, &session_id_clone);
                         let _ = session_backend.write_input(&session_id_clone, &bytes).await;
                         // A chat submit right behind these keys waits for the pane to read them.
-                        reference_chat_runtime()
-                            .input
-                            .note_raw_input(&session_id_clone, reference_input::SystemReferenceClock.now_ms());
+                        reference_chat_runtime().input.note_raw_input(
+                            &session_id_clone,
+                            reference_input::SystemReferenceClock.now_ms(),
+                        );
                     }
                 }
                 Message::Text(text) => {
                     if let Ok(ctrl) = serde_json::from_str::<ClientControlMessage>(&text) {
                         if is_ssh {
-                            if can_control && matches!(ctrl, ClientControlMessage::RemoteWrite { .. }) {
-                                agent_control_service::note_raw_write(&input_marks, &session_id_clone);
+                            if can_control
+                                && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
+                            {
+                                agent_control_service::note_raw_write(
+                                    &input_marks,
+                                    &session_id_clone,
+                                );
                             }
                             let ok = ssh_control(
                                 &session_backend,
@@ -4338,10 +4702,17 @@ async fn handle_terminal_grid_socket(
                                 can_control,
                             )
                             .await;
-                            if can_control && matches!(&ctrl, ClientControlMessage::Signal { signal } if signal == "interrupt") {
-                                let generation = recv_recovery_state.read().as_ref().map(|status| status.generation);
+                            if can_control
+                                && matches!(&ctrl, ClientControlMessage::Signal { signal } if signal == "interrupt")
+                            {
+                                let generation = recv_recovery_state
+                                    .read()
+                                    .as_ref()
+                                    .map(|status| status.generation);
                                 if let Some(generation) = generation {
-                                    let _ = session_backend.write_generation(&session_id_clone, generation, b"\x03").await;
+                                    let _ = session_backend
+                                        .write_generation(&session_id_clone, generation, b"\x03")
+                                        .await;
                                 }
                             }
                             if let ClientControlMessage::RemoteResize { cols, rows, .. } = ctrl {
@@ -4363,7 +4734,8 @@ async fn handle_terminal_grid_socket(
                             }
                             if !matches!(
                                 ctrl,
-                                ClientControlMessage::Scroll { .. } | ClientControlMessage::Ping
+                                ClientControlMessage::Scroll { .. }
+                                    | ClientControlMessage::Ping
                                     | ClientControlMessage::AcknowledgeAgentOutcome
                             ) {
                                 continue;
@@ -4374,11 +4746,19 @@ async fn handle_terminal_grid_socket(
                                 if !can_control {
                                     continue;
                                 }
-                                let read = agent_control_service::acknowledge_read(&read_state, &session_id_clone);
+                                let read = agent_control_service::acknowledge_read(
+                                    &read_state,
+                                    &session_id_clone,
+                                );
                                 if let Err(error) = session_backend
-                                    .acknowledge_agent_outcome(&session_id_clone).await
+                                    .acknowledge_agent_outcome(&session_id_clone)
+                                    .await
                                     .or_else(|error| match error {
-                                        crate::remote::backend::OutcomeAckError::NoMirror if read => Ok(()),
+                                        crate::remote::backend::OutcomeAckError::NoMirror
+                                            if read =>
+                                        {
+                                            Ok(())
+                                        }
                                         other => Err(other),
                                     })
                                 {
@@ -4762,7 +5142,12 @@ async fn push_apns_subscribe(
         ApnsEnvironment::Production
     };
     push_store_write(&state, move |store| {
-        store.subscribe_apns(&device.id, &payload.token, environment, payload.phone_needs_input)
+        store.subscribe_apns(
+            &device.id,
+            &payload.token,
+            environment,
+            payload.phone_needs_input,
+        )
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -4774,7 +5159,10 @@ async fn push_unsubscribe(
     Json(payload): Json<PushUnsubscribeRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let device = push_device(&state, &headers)?;
-    push_store_write(&state, move |store| store.unsubscribe(&device.id, &payload.endpoint)).await?;
+    push_store_write(&state, move |store| {
+        store.unsubscribe(&device.id, &payload.endpoint)
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4797,10 +5185,15 @@ async fn push_preferences(
     Json(payload): Json<crate::remote::push::PushPreferences>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let device = push_device(&state, &headers)?;
-    let updated =
-        push_store_write(&state, move |store| store.set_preferences(&device.id, &payload)).await?;
+    let updated = push_store_write(&state, move |store| {
+        store.set_preferences(&device.id, &payload)
+    })
+    .await?;
     if updated == 0 {
-        return Err((StatusCode::NOT_FOUND, "No push subscription for this device".into()));
+        return Err((
+            StatusCode::NOT_FOUND,
+            "No push subscription for this device".into(),
+        ));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -4873,10 +5266,19 @@ async fn push_test(
     // An iOS install has no PushManager and registers only an APNs token, so a Web Push only
     // lookup would answer 404 to exactly the phone whose settings button asked.
     let apns_targets = state.push.store.apns_for_device(&device.id);
-    let apns = if apns_targets.is_empty() { None } else { state.push.apns().await };
+    let apns = if apns_targets.is_empty() {
+        None
+    } else {
+        state.push.apns().await
+    };
     let any_apns = apns.is_some();
-    if (targets.is_empty() && apns_targets.is_empty()) || state.auth_manager.live_device(&device.id).is_none() {
-        return Err((StatusCode::NOT_FOUND, "No push subscription for this device".into()));
+    if (targets.is_empty() && apns_targets.is_empty())
+        || state.auth_manager.live_device(&device.id).is_none()
+    {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "No push subscription for this device".into(),
+        ));
     }
     let notification = AgentStateNotification {
         agent_id: String::new(),
@@ -4888,7 +5290,9 @@ async fn push_test(
         url: None,
     };
     let mut outcomes = futures_util::future::join_all(
-        targets.iter().map(|sub| state.push.send(sub, &notification)),
+        targets
+            .iter()
+            .map(|sub| state.push.send(sub, &notification)),
     )
     .await;
     if let Some(sender) = &apns {
@@ -4901,7 +5305,10 @@ async fn push_test(
             .await,
         );
     }
-    let delivered = outcomes.iter().filter(|o| **o == SendOutcome::Delivered).count();
+    let delivered = outcomes
+        .iter()
+        .filter(|o| **o == SendOutcome::Delivered)
+        .count();
     let removed = outcomes.iter().filter(|o| **o == SendOutcome::Gone).count();
     if delivered == 0 {
         // A token is registered but this daemon holds no Apple key, so nothing could be sent to
@@ -4923,7 +5330,11 @@ async fn push_test(
             return Err((StatusCode::BAD_GATEWAY, reason));
         }
     }
-    Ok(Json(PushTestResponse { sent: outcomes.len(), delivered, removed }))
+    Ok(Json(PushTestResponse {
+        sent: outcomes.len(),
+        delivered,
+        removed,
+    }))
 }
 
 pub(super) fn machine_error(status: StatusCode, code: &str) -> Response {
@@ -5087,6 +5498,12 @@ fn gateway_capability_names(
             crate::paired_host::file_read::PAIRED_FILE_READ_CAPABILITY,
             crate::paired_host::file_write::PAIRED_FILE_WRITE_CAPABILITY,
         ]);
+        // Advertised whenever a machine peer with Control may call it. The broker's readiness is
+        // deliberately not part of this decision: a host that drops the capability while its
+        // broker restarts would make a paired device treat the vault as unsupported and stop
+        // retrying, while each route already answers `VAULT_BROKER_UNAVAILABLE` and is
+        // retryable until the successor generation takes the writer lock.
+        capabilities.push(crate::vault::VAULT_SYNC_CAPABILITY);
         capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_LIST_CAPABILITY);
         capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_MKDIR_CAPABILITY);
         capabilities.push(super::machine_protocol::LAYOUT_SYNC_CAPABILITY);
@@ -5104,6 +5521,8 @@ fn gateway_capability_names(
         // The forwarded RPC socket needs nothing but the machine Control scope this branch
         // already requires: it is the plainest route in the set, not the heaviest.
         capabilities.push(super::cloud_socket::SOCKET_FORWARD_CAPABILITY);
+        capabilities.push(super::exec_api::EXEC_CAPABILITY);
+        capabilities.push(super::tcp_forward::TCP_FORWARD_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_REMOTE_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
@@ -5160,18 +5579,22 @@ mod published_origin_tests {
         assert!(published_origins_for(&DirectGatewayGateStatus::LoopbackOnly).is_empty());
 
         // A gated LAN listener refused to serve, so it must not be offered either.
-        assert!(published_origins_for(&DirectGatewayGateStatus::InsecureLanGated {
-            address: addr("192.168.1.9:43821"),
-            reason: "insecure direct is disabled".into(),
-        })
-        .is_empty());
+        assert!(
+            published_origins_for(&DirectGatewayGateStatus::InsecureLanGated {
+                address: addr("192.168.1.9:43821"),
+                reason: "insecure direct is disabled".into(),
+            })
+            .is_empty()
+        );
 
         // The zero-address and loopback spellings never leak, whatever the gate claimed.
         for leak in ["127.0.0.1:43821", "[::1]:43821"] {
-            assert!(published_origins_for(&DirectGatewayGateStatus::InsecureLanAllowed {
-                address: addr(leak),
-            })
-            .is_empty());
+            assert!(
+                published_origins_for(&DirectGatewayGateStatus::InsecureLanAllowed {
+                    address: addr(leak),
+                })
+                .is_empty()
+            );
         }
 
         let overlay = published_origins_for(&DirectGatewayGateStatus::OverlaySecure {
@@ -5198,9 +5621,7 @@ mod published_origin_tests {
 mod gateway_capability_name_tests {
     use super::gateway_capability_names;
     use crate::remote::reference_chat::control::REFERENCE_COMPOSER_CONTROL_CAPABILITY;
-    use crate::remote::reference_chat::types::{
-        REFERENCE_HISTORY_DELTA_V1, REFERENCE_PAYLOAD_V1,
-    };
+    use crate::remote::reference_chat::types::{REFERENCE_HISTORY_DELTA_V1, REFERENCE_PAYLOAD_V1};
 
     #[test]
     fn mirror_control_sees_reference_chat_and_not_machine_powers() {
@@ -5246,7 +5667,10 @@ mod gateway_capability_name_tests {
         assert!(names.contains(&"terminalContinueV1"));
         assert!(names.contains(&REFERENCE_HISTORY_DELTA_V1));
         assert_eq!(
-            names.iter().filter(|name| **name == REFERENCE_HISTORY_DELTA_V1).count(),
+            names
+                .iter()
+                .filter(|name| **name == REFERENCE_HISTORY_DELTA_V1)
+                .count(),
             1
         );
     }
@@ -5265,7 +5689,7 @@ async fn get_capabilities(
     // The reference-chat host id this host publishes for itself. A mutation target names it;
     // `machineId` is a different value and never stands in for it.
     let reference_host_id = crate::remote::reference_chat::files::reference_host_id();
-    let capability_names = gateway_capability_names(
+    let mut capability_names = gateway_capability_names(
         state.machine_services.is_some(),
         device.access_scope == DeviceAccessScope::Machine,
         device.permission == DevicePermission::Control,
@@ -5276,6 +5700,23 @@ async fn get_capabilities(
             .is_some_and(|services| services.workspaces.catalog().is_ok()),
         crate::hub_runtime::supervisor_available(),
     );
+    // Sealed remote leases are offered only by a master that holds the vault writer lock, and
+    // only to a machine peer that may control it. A peer that does not see this answers
+    // `VAULT_REMOTE_UNSUPPORTED` before building any lease request.
+    if state.machine_services.is_some()
+        && device.access_scope == DeviceAccessScope::Machine
+        && device.permission == DevicePermission::Control
+        && state.vault_remote_lease_ready()
+    {
+        capability_names.push(crate::vault::VAULT_REMOTE_LEASE_CAPABILITY);
+    }
+    #[cfg(feature = "remote-desktop")]
+    if device.access_scope == DeviceAccessScope::Machine
+        && device.permission == DevicePermission::Control
+        && state.remote_desktop.is_capable().await
+    {
+        capability_names.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
+    }
     let mut document = serde_json::json!({
         "apiVersion": 1,
         "daemonEpoch": state.daemon_epoch.load(std::sync::atomic::Ordering::Acquire).to_string(),
@@ -5351,10 +5792,11 @@ async fn list_sessions(
         Ok((|| -> Result<DeviceInfo, Refusal> {
             let token = extract_token(&auth_headers)
                 .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Missing auth token").into_response())?;
-            auth_state
-                .auth_manager
-                .validate_token(&token)
-                .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token").into_response().into())
+            auth_state.auth_manager.validate_token(&token).map_err(|_| {
+                (StatusCode::UNAUTHORIZED, "Invalid or revoked token")
+                    .into_response()
+                    .into()
+            })
         })())
     })
     .await
@@ -5488,25 +5930,28 @@ async fn worktree_mutation_boundary(
     .map_err(|_| machine_error(StatusCode::GATEWAY_TIMEOUT, "TIMEOUT"))?
     .map_err(|_| machine_error(StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE"))?;
     let worker = crate::ipc::run_blocking(move || {
-        Ok(crate::worktree::git::with_git_budget(budget, || -> Result<Response, Refusal> {
-            let auth_state = state.clone();
-            let token = extract_token(&headers)
-                .ok_or_else(|| machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED"))?;
-            let response = if delete {
-                let payload = serde_json::from_slice::<RemoteDeleteWorktreeRequest>(&body)
-                    .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
-                delete_worktree_blocking(State(state), headers, Json(payload)).into_response()
-            } else {
-                let payload = serde_json::from_slice::<RemoteCreateWorktreeRequest>(&body)
-                    .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
-                create_worktree_blocking(State(state), headers, Json(payload)).into_response()
-            };
-            auth_state
-                .auth_manager
-                .validate_token(&token)
-                .map_err(|_| machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED"))?;
-            Ok(response)
-        }))
+        Ok(crate::worktree::git::with_git_budget(
+            budget,
+            || -> Result<Response, Refusal> {
+                let auth_state = state.clone();
+                let token = extract_token(&headers)
+                    .ok_or_else(|| machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED"))?;
+                let response = if delete {
+                    let payload = serde_json::from_slice::<RemoteDeleteWorktreeRequest>(&body)
+                        .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
+                    delete_worktree_blocking(State(state), headers, Json(payload)).into_response()
+                } else {
+                    let payload = serde_json::from_slice::<RemoteCreateWorktreeRequest>(&body)
+                        .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
+                    create_worktree_blocking(State(state), headers, Json(payload)).into_response()
+                };
+                auth_state
+                    .auth_manager
+                    .validate_token(&token)
+                    .map_err(|_| machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED"))?;
+                Ok(response)
+            },
+        ))
     });
     tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), worker)
         .await
@@ -5765,20 +6210,13 @@ async fn unregister_project_boundary(
 
 /// Authenticates without an admission slot: the layout GET long-polls for 25 s and the layout
 /// PUT only touches an in-memory map, so neither may hold a project read/mutation permit.
-fn layout_device(
-    state: &RemoteGatewayState,
-    headers: &HeaderMap,
-) -> Result<DeviceInfo, Refusal> {
+fn layout_device(state: &RemoteGatewayState, headers: &HeaderMap) -> Result<DeviceInfo, Refusal> {
     let device = authenticate_machine_request(state, headers)
         .map_err(|response| Refusal::from(*response))?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {
-        return Err(machine_error(
-            StatusCode::FORBIDDEN,
-            "MACHINE_ACCESS_REQUIRED",
-        )
-        .into());
+        return Err(machine_error(StatusCode::FORBIDDEN, "MACHINE_ACCESS_REQUIRED").into());
     }
     if state.machine_services.is_none() {
         return Err(machine_error(
@@ -5806,9 +6244,12 @@ async fn layout_put_boundary(
     request: axum::extract::Request,
 ) -> Result<Response, Refusal> {
     layout_device(&state, &headers)?;
-    let body = axum::body::to_bytes(request.into_body(), super::machine_protocol::MACHINE_JSON_MAX_BYTES)
-        .await
-        .map_err(|_| machine_error(StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE"))?;
+    let body = axum::body::to_bytes(
+        request.into_body(),
+        super::machine_protocol::MACHINE_JSON_MAX_BYTES,
+    )
+    .await
+    .map_err(|_| machine_error(StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE"))?;
     Ok(super::workspace_api::layout::put(State(state), headers, body).await)
 }
 
@@ -5895,7 +6336,8 @@ async fn paste_upload_boundary(
             return Err(machine_error(
                 StatusCode::BAD_REQUEST,
                 "INVALID_REQUEST: offset and totalBytes must both be present or both absent",
-            ).into());
+            )
+            .into());
         }
     };
 
@@ -5931,19 +6373,29 @@ async fn file_read_boundary(
     let mut req = req;
     let session_base = file_read_session_base(state.session_backend.as_ref(), &req).await?;
     apply_file_read_session_base(&mut req, session_base.as_deref());
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .map(PathBuf::from);
+    let home =
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
     let outcome = crate::ipc::run_blocking(move || {
-        Ok(fr::serve_host_read(&req, home.as_deref(), session_base.as_deref()))
+        Ok(fr::serve_host_read(
+            &req,
+            home.as_deref(),
+            session_base.as_deref(),
+        ))
     })
     .await
-    .map_err(|_| machine_error(StatusCode::INTERNAL_SERVER_ERROR, "MACHINE_SERVICE_UNAVAILABLE"))?;
+    .map_err(|_| {
+        machine_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "MACHINE_SERVICE_UNAVAILABLE",
+        )
+    })?;
     match outcome {
         Ok(result) => Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response()),
         Err(error) => Err(machine_error(
             StatusCode::from_u16(error.status()).unwrap_or(StatusCode::BAD_REQUEST),
             error.code(),
-        ).into()),
+        )
+        .into()),
     }
 }
 
@@ -5967,18 +6419,28 @@ async fn file_write_boundary(
         super::machine_protocol::MACHINE_JSON_MAX_BYTES,
     )
     .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    let home =
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
     let outcome = crate::ipc::run_blocking(move || {
-        Ok(crate::paired_host::file_write::serve_host_write(&req, home.as_deref()))
+        Ok(crate::paired_host::file_write::serve_host_write(
+            &req,
+            home.as_deref(),
+        ))
     })
     .await
-    .map_err(|_| machine_error(StatusCode::INTERNAL_SERVER_ERROR, "MACHINE_SERVICE_UNAVAILABLE"))?;
+    .map_err(|_| {
+        machine_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "MACHINE_SERVICE_UNAVAILABLE",
+        )
+    })?;
     match outcome {
         Ok(result) => Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response()),
         Err(error) => Err(machine_error(
             StatusCode::from_u16(error.status()).unwrap_or(StatusCode::BAD_REQUEST),
             error.code(),
-        ).into()),
+        )
+        .into()),
     }
 }
 
@@ -6001,18 +6463,28 @@ async fn file_list_boundary(
         super::machine_protocol::MACHINE_JSON_MAX_BYTES,
     )
     .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    let home =
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
     let outcome = crate::ipc::run_blocking(move || {
-        Ok(crate::paired_host::file_tree::serve_host_list(&req, home.as_deref()))
+        Ok(crate::paired_host::file_tree::serve_host_list(
+            &req,
+            home.as_deref(),
+        ))
     })
     .await
-    .map_err(|_| machine_error(StatusCode::INTERNAL_SERVER_ERROR, "MACHINE_SERVICE_UNAVAILABLE"))?;
+    .map_err(|_| {
+        machine_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "MACHINE_SERVICE_UNAVAILABLE",
+        )
+    })?;
     match outcome {
         Ok(result) => Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response()),
         Err(error) => Err(machine_error(
             StatusCode::from_u16(error.status()).unwrap_or(StatusCode::BAD_REQUEST),
             error.code(),
-        ).into()),
+        )
+        .into()),
     }
 }
 
@@ -6035,18 +6507,28 @@ async fn file_mkdir_boundary(
         super::machine_protocol::MACHINE_JSON_MAX_BYTES,
     )
     .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    let home =
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
     let outcome = crate::ipc::run_blocking(move || {
-        Ok(crate::paired_host::file_tree::serve_host_mkdir(&req, home.as_deref()))
+        Ok(crate::paired_host::file_tree::serve_host_mkdir(
+            &req,
+            home.as_deref(),
+        ))
     })
     .await
-    .map_err(|_| machine_error(StatusCode::INTERNAL_SERVER_ERROR, "MACHINE_SERVICE_UNAVAILABLE"))?;
+    .map_err(|_| {
+        machine_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "MACHINE_SERVICE_UNAVAILABLE",
+        )
+    })?;
     match outcome {
         Ok(result) => Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response()),
         Err(error) => Err(machine_error(
             StatusCode::from_u16(error.status()).unwrap_or(StatusCode::BAD_REQUEST),
             error.code(),
-        ).into()),
+        )
+        .into()),
     }
 }
 
@@ -6160,13 +6642,26 @@ mod file_read_session_base_tests {
         ) -> BoxFuture<'a, Result<SessionAttachment, String>> {
             Box::pin(async { Err("attach unsupported".into()) })
         }
-        fn write_input<'a>(&'a self, _id: &'a str, _data: &'a [u8]) -> BoxFuture<'a, Result<(), String>> {
+        fn write_input<'a>(
+            &'a self,
+            _id: &'a str,
+            _data: &'a [u8],
+        ) -> BoxFuture<'a, Result<(), String>> {
             Box::pin(async { Ok(()) })
         }
-        fn resize<'a>(&'a self, _id: &'a str, _c: u16, _r: u16) -> BoxFuture<'a, Result<(), String>> {
+        fn resize<'a>(
+            &'a self,
+            _id: &'a str,
+            _c: u16,
+            _r: u16,
+        ) -> BoxFuture<'a, Result<(), String>> {
             Box::pin(async { Ok(()) })
         }
-        fn signal<'a>(&'a self, _id: &'a str, _s: TerminalSignal) -> BoxFuture<'a, Result<(), String>> {
+        fn signal<'a>(
+            &'a self,
+            _id: &'a str,
+            _s: TerminalSignal,
+        ) -> BoxFuture<'a, Result<(), String>> {
             Box::pin(async { Ok(()) })
         }
     }
@@ -6195,13 +6690,21 @@ mod file_read_session_base_tests {
         ) -> BoxFuture<'a, Result<SessionAttachment, String>> {
             self.0.attach_with_sequence(session_id, after_sequence)
         }
-        fn write_input<'a>(&'a self, id: &'a str, data: &'a [u8]) -> BoxFuture<'a, Result<(), String>> {
+        fn write_input<'a>(
+            &'a self,
+            id: &'a str,
+            data: &'a [u8],
+        ) -> BoxFuture<'a, Result<(), String>> {
             self.0.write_input(id, data)
         }
         fn resize<'a>(&'a self, id: &'a str, c: u16, r: u16) -> BoxFuture<'a, Result<(), String>> {
             self.0.resize(id, c, r)
         }
-        fn signal<'a>(&'a self, id: &'a str, s: TerminalSignal) -> BoxFuture<'a, Result<(), String>> {
+        fn signal<'a>(
+            &'a self,
+            id: &'a str,
+            s: TerminalSignal,
+        ) -> BoxFuture<'a, Result<(), String>> {
             self.0.signal(id, s)
         }
     }
@@ -6230,13 +6733,21 @@ mod file_read_session_base_tests {
         ) -> BoxFuture<'a, Result<SessionAttachment, String>> {
             self.0.attach_with_sequence(session_id, after_sequence)
         }
-        fn write_input<'a>(&'a self, id: &'a str, data: &'a [u8]) -> BoxFuture<'a, Result<(), String>> {
+        fn write_input<'a>(
+            &'a self,
+            id: &'a str,
+            data: &'a [u8],
+        ) -> BoxFuture<'a, Result<(), String>> {
             self.0.write_input(id, data)
         }
         fn resize<'a>(&'a self, id: &'a str, c: u16, r: u16) -> BoxFuture<'a, Result<(), String>> {
             self.0.resize(id, c, r)
         }
-        fn signal<'a>(&'a self, id: &'a str, s: TerminalSignal) -> BoxFuture<'a, Result<(), String>> {
+        fn signal<'a>(
+            &'a self,
+            id: &'a str,
+            s: TerminalSignal,
+        ) -> BoxFuture<'a, Result<(), String>> {
             self.0.signal(id, s)
         }
     }
@@ -6262,13 +6773,19 @@ mod file_read_session_base_tests {
             worktree,
             live: Some(live.clone()),
         };
-        let base = file_read_session_base(&backend, &req("shot.png", None)).await.ok().flatten();
+        let base = file_read_session_base(&backend, &req("shot.png", None))
+            .await
+            .ok()
+            .flatten();
         assert_eq!(base, Some(live), "live cwd must win over worktree_path");
     }
 
     #[tokio::test]
     async fn relative_path_refuses_worktree_and_stale_supplied_cwd_without_live_cwd() {
-        let backend = LiveCwdBackend { worktree: PathBuf::from("/wt"), live: None };
+        let backend = LiveCwdBackend {
+            worktree: PathBuf::from("/wt"),
+            live: None,
+        };
         for cwd in [None, Some("/other")] {
             let refusal = match file_read_session_base(&backend, &req("shot.png", cwd)).await {
                 Err(refusal) => refusal,
@@ -6276,13 +6793,18 @@ mod file_read_session_base_tests {
             };
             let response = refusal.into_response();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["error"]["code"], "REMOTE_CWD_UNKNOWN");
         }
         let absolute = std::env::temp_dir().join("file-preview.txt");
         for path in [absolute.to_str().unwrap(), "~/file-preview.txt"] {
-            assert!(matches!(file_read_session_base(&backend, &req(path, None)).await, Ok(None)));
+            assert!(matches!(
+                file_read_session_base(&backend, &req(path, None)).await,
+                Ok(None)
+            ));
         }
     }
 
@@ -6294,32 +6816,68 @@ mod file_read_session_base_tests {
             live: None,
         };
         let backend = SshWorkspace(backend);
-        for (path, cwd) in [("shot.png", None), ("/etc/hosts", None), ("~/.bashrc", None), ("a.txt", Some("/remote/proj"))] {
+        for (path, cwd) in [
+            ("shot.png", None),
+            ("/etc/hosts", None),
+            ("~/.bashrc", None),
+            ("a.txt", Some("/remote/proj")),
+        ] {
             let refused = ensure_file_read_session_is_host_local(&backend, &req(path, cwd)).await;
-            assert!(refused.is_err(), "{path} must be refused for an SSH session");
+            assert!(
+                refused.is_err(),
+                "{path} must be refused for an SSH session"
+            );
         }
         // A session-less request (absolute path or explicit cwd) is unaffected.
         let mut sessionless = req("/etc/hosts", None);
         sessionless.session_id = None;
-        assert!(ensure_file_read_session_is_host_local(&backend, &sessionless).await.is_ok());
+        assert!(
+            ensure_file_read_session_is_host_local(&backend, &sessionless)
+                .await
+                .is_ok()
+        );
         // A host-local PTY session is unaffected.
-        let local = LiveCwdBackend { worktree: PathBuf::from("/wt"), live: None };
-        assert!(ensure_file_read_session_is_host_local(&local, &req("shot.png", None)).await.is_ok());
+        let local = LiveCwdBackend {
+            worktree: PathBuf::from("/wt"),
+            live: None,
+        };
+        assert!(
+            ensure_file_read_session_is_host_local(&local, &req("shot.png", None))
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
     async fn an_unresolvable_or_relayed_session_is_refused_not_served_from_this_host() {
-        let backend = LiveCwdBackend { worktree: PathBuf::from("/wt"), live: None };
+        let backend = LiveCwdBackend {
+            worktree: PathBuf::from("/wt"),
+            live: None,
+        };
         // The lookup fails (e.g. the SSH project no longer resolves): fail closed.
         let mut unknown = req("/etc/hosts", None);
         unknown.session_id = Some("gone".into());
-        assert!(ensure_file_read_session_is_host_local(&backend, &unknown).await.is_err());
+        assert!(ensure_file_read_session_is_host_local(&backend, &unknown)
+            .await
+            .is_err());
         // A session relayed from another paired host runs its shell on a third machine.
         let mut relayed = req("shot.png", Some("/wt"));
         relayed.session_id = Some("daemon-session:abc".into());
-        assert!(ensure_file_read_session_is_host_local(&backend, &relayed).await.is_err());
-        let paired = SshWorkspaceNamed(LiveCwdBackend { worktree: PathBuf::from("/wt"), live: None }, "daemon:host-b");
-        assert!(ensure_file_read_session_is_host_local(&paired, &req("shot.png", None)).await.is_err());
+        assert!(ensure_file_read_session_is_host_local(&backend, &relayed)
+            .await
+            .is_err());
+        let paired = SshWorkspaceNamed(
+            LiveCwdBackend {
+                worktree: PathBuf::from("/wt"),
+                live: None,
+            },
+            "daemon:host-b",
+        );
+        assert!(
+            ensure_file_read_session_is_host_local(&paired, &req("shot.png", None))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -6334,7 +6892,10 @@ mod file_read_session_base_tests {
             live: Some(live.clone()),
         };
         let mut request = req("shot.png", Some(&worktree_text));
-        let base = file_read_session_base(&backend, &request).await.ok().flatten();
+        let base = file_read_session_base(&backend, &request)
+            .await
+            .ok()
+            .flatten();
         assert_eq!(base, Some(live.clone()));
         apply_file_read_session_base(&mut request, base.as_deref());
         let resolved = crate::paired_host::file_read::resolve_host_path(
@@ -6348,7 +6909,13 @@ mod file_read_session_base_tests {
         // Absolute and home paths never consult the session.
         let absolute = worktree.join("abs").join("x.png");
         let absolute = absolute.to_str().expect("UTF-8 temp dir");
-        assert_eq!(file_read_session_base(&backend, &req(absolute, Some(&worktree_text))).await.ok().flatten(), None);
+        assert_eq!(
+            file_read_session_base(&backend, &req(absolute, Some(&worktree_text)))
+                .await
+                .ok()
+                .flatten(),
+            None
+        );
     }
 }
 
@@ -6472,7 +7039,10 @@ fn browser_http_error(err: RemoteBrowserError) -> (StatusCode, String) {
         // A typed input refusal is a client-side capability limit, never a server fault.
         RemoteBrowserError::InputRefused(explanation) => (
             StatusCode::BAD_REQUEST,
-            format!("UNSUPPORTED: {}", sanitize_public_string(&explanation.reason)),
+            format!(
+                "UNSUPPORTED: {}",
+                sanitize_public_string(&explanation.reason)
+            ),
         ),
         other => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -6683,7 +7253,10 @@ async fn ws_browser_handler(
             run_browser_ws_session(
                 socket,
                 browser_id,
-                GatewaySocketContext { device, state: auth_state },
+                GatewaySocketContext {
+                    device,
+                    state: auth_state,
+                },
                 service_epoch,
                 backend,
                 admission,
@@ -7086,7 +7659,6 @@ async fn remote_method_not_allowed() -> Response {
     machine_error(StatusCode::METHOD_NOT_ALLOWED, "METHOD_NOT_ALLOWED")
 }
 
-
 // =============================================================================================
 // Reference chat (plan task 13) — the authored lanes, registered on the EXISTING gateway
 // =============================================================================================
@@ -7196,12 +7768,17 @@ impl ReferenceChatRuntime {
     pub(crate) async fn await_preview_capacity(&self) -> tokio::sync::OwnedSemaphorePermit {
         Arc::clone(self.preview_budget.get().expect("budget initialized"))
             .acquire_many_owned(reference_files::REFERENCE_PREVIEW_HANDLE_LIMIT as u32)
-            .await.expect("budget remains open")
+            .await
+            .expect("budget remains open")
     }
 
-    pub(crate) fn reserve_preview(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ScopeErrorCode> {
+    pub(crate) fn reserve_preview(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, ScopeErrorCode> {
         Arc::clone(self.preview_budget.get_or_init(|| {
-            Arc::new(tokio::sync::Semaphore::new(reference_files::REFERENCE_PREVIEW_HANDLE_LIMIT))
+            Arc::new(tokio::sync::Semaphore::new(
+                reference_files::REFERENCE_PREVIEW_HANDLE_LIMIT,
+            ))
         }))
         .try_acquire_owned()
         .map_err(|_| ScopeErrorCode::ControlConflict)
@@ -7490,9 +8067,7 @@ fn reference_chat_target(
     if owner != daemon_owner {
         return Err(reference_chat_scope(
             ScopeErrorCode::TargetExpired,
-            format!(
-                "the request names owner {owner}; this gateway serves owner {daemon_owner}"
-            ),
+            format!("the request names owner {owner}; this gateway serves owner {daemon_owner}"),
         ));
     }
     let epoch_value = match epoch.map(str::trim).filter(|value| !value.is_empty()) {
@@ -7527,7 +8102,10 @@ fn reference_chat_target(
         backend_session_id: session_id.to_string(),
     };
     Ok(
-        match provider_session_id.map(str::trim).filter(|value| !value.is_empty()) {
+        match provider_session_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
             Some(provider) => {
                 reference_types::ReferenceTargetRef::with_provider_session(target, provider)
             }
@@ -7656,7 +8234,8 @@ async fn reference_chat_read_context_with(
             return Err(reference_chat_error(
                 ScopeErrorCode::Forbidden,
                 "the query names a different backend session than the route",
-            ).into());
+            )
+            .into());
         }
     }
     let target = reference_chat_target(
@@ -7682,7 +8261,8 @@ async fn reference_chat_read_context_with(
         return Err(reference_chat_error(
             ScopeErrorCode::InvalidRequest,
             "the session id is not a session id",
-        ).into());
+        )
+        .into());
     }
     let registry_id = query
         .registry_id
@@ -7693,10 +8273,15 @@ async fn reference_chat_read_context_with(
         return Err(reference_chat_error(
             ScopeErrorCode::InvalidRequest,
             "the request names no registry id for this pane",
-        ).into());
+        )
+        .into());
     }
     let identity = reference_chat_identity(state, &target, registry_id).await;
-    Ok(ReferenceChatRead { device, target, identity })
+    Ok(ReferenceChatRead {
+        device,
+        target,
+        identity,
+    })
 }
 
 /// The authenticated target of one mutation, from the frozen envelope.
@@ -7711,7 +8296,8 @@ async fn reference_chat_mutation_context<P>(
         return Err(reference_chat_error(
             ScopeErrorCode::InvalidRequest,
             "a mutation names no request id",
-        ).into());
+        )
+        .into());
     }
     let named = body.target.as_ref().ok_or_else(|| {
         reference_chat_error(ScopeErrorCode::InvalidRequest, "a mutation names no target")
@@ -7720,7 +8306,8 @@ async fn reference_chat_mutation_context<P>(
         return Err(reference_chat_error(
             ScopeErrorCode::Forbidden,
             "the mutation target names a different backend session than the route",
-        ).into());
+        )
+        .into());
     }
     let named_epoch = named.epoch.0.to_string();
     let target = reference_chat_target(
@@ -7754,7 +8341,9 @@ fn reference_chat_ensure_provider(
     if let (Some(named), Some(current)) = (
         target.provider_session_id.as_deref(),
         state.machine_services.as_ref().and_then(|services| {
-            services.sessions.session_provider_session(&target.target.backend_session_id)
+            services
+                .sessions
+                .session_provider_session(&target.target.backend_session_id)
         }),
     ) {
         if named != current.id {
@@ -7834,7 +8423,10 @@ async fn reference_chat_siblings(
             .ok()
             .and_then(|details| details.worktree_path)
             .map(|path| path.to_string_lossy().into_owned());
-        siblings.push(reference_history::ReferenceHistorySibling { session_id: other, cwd });
+        siblings.push(reference_history::ReferenceHistorySibling {
+            session_id: other,
+            cwd,
+        });
     }
     siblings
 }
@@ -7911,9 +8503,10 @@ async fn reference_chat_snapshot_screen(
     // The VT replay is synchronous CPU work over the whole retained history: off the reactor.
     crate::ipc::run_blocking(move || {
         Ok::<_, crate::ipc::error::IpcError>((|| -> Result<_, ScopeError> {
-            let mut mirror = RemoteTerminalMirror::new(details.cols, details.rows).map_err(
-                |error| reference_chat_scope(ScopeErrorCode::Unsupported, error.to_string()),
-            )?;
+            let mut mirror =
+                RemoteTerminalMirror::new(details.cols, details.rows).map_err(|error| {
+                    reference_chat_scope(ScopeErrorCode::Unsupported, error.to_string())
+                })?;
             let segments = whole.then_some(history_segments.as_slice());
             reference_screen::snapshot_reference_screen_segments(&mut mirror, segments)
                 .map_err(|message| reference_chat_scope(ScopeErrorCode::Unsupported, message))
@@ -7997,8 +8590,11 @@ pub(crate) async fn reference_chat_session_jsonl(
     identity: &reference_history::ReferenceHistoryIdentity,
 ) -> Option<String> {
     reference_chat_session_jsonl_with_resolver(
-        state, identity, reference_history::resolve_reference_history_stream,
-    ).await
+        state,
+        identity,
+        reference_history::resolve_reference_history_stream,
+    )
+    .await
 }
 
 pub(crate) async fn reference_chat_session_jsonl_with_resolver<F>(
@@ -8007,9 +8603,13 @@ pub(crate) async fn reference_chat_session_jsonl_with_resolver<F>(
     resolver: F,
 ) -> Option<String>
 where
-    F: FnOnce(&Path, &reference_history::ReferenceHistoryIdentity,
-        &[reference_history::ReferenceHistorySibling])
-        -> Result<reference_history::ReferenceHistoryStream, ScopeError> + Send + 'static,
+    F: FnOnce(
+            &Path,
+            &reference_history::ReferenceHistoryIdentity,
+            &[reference_history::ReferenceHistorySibling],
+        ) -> Result<reference_history::ReferenceHistoryStream, ScopeError>
+        + Send
+        + 'static,
 {
     // A remote session's store is on its own host: no local cwd or backend-id fallback may stand
     // in for it, or the prompt detectors plan from an unrelated session's records.
@@ -8018,14 +8618,17 @@ where
     }
     let home = reference_chat_history_home(state)?;
     let siblings = reference_chat_siblings(state, &identity.target.target.backend_session_id).await;
-    let stream = reference_chat_resolve_history(
-        home, identity.clone(), siblings, resolver,
-    ).await.ok()?;
+    let stream = reference_chat_resolve_history(home, identity.clone(), siblings, resolver)
+        .await
+        .ok()?;
     let path = stream.file_path()?.to_path_buf();
     // Only the tail is read: the store has no size bound, and the prompt detectors need its end.
     let bounded = crate::ipc::run_blocking(move || {
-        reference_history::read_reference_history_tail_file(&path, REFERENCE_PROMPT_SESSION_MAX_BYTES)
-            .map_err(|error| crate::ipc::error::IpcError::internal(error.to_string()))
+        reference_history::read_reference_history_tail_file(
+            &path,
+            REFERENCE_PROMPT_SESSION_MAX_BYTES,
+        )
+        .map_err(|error| crate::ipc::error::IpcError::internal(error.to_string()))
     })
     .await
     .ok()?;
@@ -8041,14 +8644,20 @@ pub(crate) async fn reference_chat_resolve_history<F>(
     resolver: F,
 ) -> Result<reference_history::ReferenceHistoryStream, ScopeError>
 where
-    F: FnOnce(&Path, &reference_history::ReferenceHistoryIdentity,
-        &[reference_history::ReferenceHistorySibling])
-        -> Result<reference_history::ReferenceHistoryStream, ScopeError> + Send + 'static,
+    F: FnOnce(
+            &Path,
+            &reference_history::ReferenceHistoryIdentity,
+            &[reference_history::ReferenceHistorySibling],
+        ) -> Result<reference_history::ReferenceHistoryStream, ScopeError>
+        + Send
+        + 'static,
 {
     // Keep resolver refusals as data: only a failed blocking task becomes an internal error.
     crate::ipc::run_blocking(move || Ok(resolver(&home, &identity, &siblings)))
         .await
-        .map_err(|error| reference_chat_scope(ScopeErrorCode::InventoryIncomplete, error.to_string()))?
+        .map_err(|error| {
+            reference_chat_scope(ScopeErrorCode::InventoryIncomplete, error.to_string())
+        })?
 }
 
 /// What this route's own screen read says about a prompt the pane may be holding.
@@ -8273,10 +8882,7 @@ async fn reference_chat_note_history_watch(
     target: &reference_types::ReferenceTargetRef,
     stream: &reference_history::ReferenceHistoryStream,
 ) {
-    let paired = reference_chat_session_has_paired_owner(
-        state,
-        &target.target.backend_session_id,
-    );
+    let paired = reference_chat_session_has_paired_owner(state, &target.target.backend_session_id);
     let admit = reference_watch::admit_reference_history_watch(
         target,
         &reference_files::reference_host_id(),
@@ -8366,8 +8972,13 @@ async fn reference_chat_history(
     headers: HeaderMap,
 ) -> Response {
     reference_chat_history_with_resolver(
-        state, session_id, query, headers, reference_history::resolve_reference_history_stream,
-    ).await
+        state,
+        session_id,
+        query,
+        headers,
+        reference_history::resolve_reference_history_stream,
+    )
+    .await
 }
 
 pub(crate) async fn reference_chat_history_with_resolver<F>(
@@ -8378,9 +8989,13 @@ pub(crate) async fn reference_chat_history_with_resolver<F>(
     resolver: F,
 ) -> Response
 where
-    F: FnOnce(&Path, &reference_history::ReferenceHistoryIdentity,
-        &[reference_history::ReferenceHistorySibling])
-        -> Result<reference_history::ReferenceHistoryStream, ScopeError> + Send + 'static,
+    F: FnOnce(
+            &Path,
+            &reference_history::ReferenceHistoryIdentity,
+            &[reference_history::ReferenceHistorySibling],
+        ) -> Result<reference_history::ReferenceHistoryStream, ScopeError>
+        + Send
+        + 'static,
 {
     let query = match reference_chat_read_query(query) {
         Ok(query) => query,
@@ -8433,9 +9048,15 @@ where
         // No local file backs this stream, so there is nothing for the watch to follow; the
         // client's poll reads the paired host again.
         state.history_watch.forget(&read.target);
-        let page_cursor = if after.is_some() { None } else { cursor.as_ref() };
+        let page_cursor = if after.is_some() {
+            None
+        } else {
+            cursor.as_ref()
+        };
         let (stream, page) =
-            match reference_chat_remote_history_page(&state, &read.identity, limit, page_cursor).await {
+            match reference_chat_remote_history_page(&state, &read.identity, limit, page_cursor)
+                .await
+            {
                 Ok(read) => read,
                 Err(error) => return reference_chat_refusal(&error),
             };
@@ -8448,9 +9069,9 @@ where
             Ok(crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Page(_)) => {
                 ([(header::CACHE_CONTROL, "no-store")], Json(&page)).into_response()
             }
-            Ok(crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Negotiated(body)) => {
-                ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
-            }
+            Ok(crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Negotiated(
+                body,
+            )) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
             Err(error) => reference_chat_refusal(&error),
         };
     }
@@ -8461,29 +9082,33 @@ where
         );
     };
     let siblings = reference_chat_siblings(&state, &session_id).await;
-    let stream = match reference_chat_resolve_history(
-        home,
-        read.identity.clone(),
-        siblings,
-        resolver,
-    ).await {
-        Ok(stream) => stream,
-        Err(error) => return (
-            reference_chat_status(error.code),
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(serde_json::json!({"error": {
-                "code": reference_chat_wire_code(error.code),
-                "message": error.message,
-                "retryable": error.retryable,
-                "details": error.details,
-                "requestId": uuid::Uuid::new_v4().to_string(),
-            }})),
-        ).into_response(),
-    };
+    let stream =
+        match reference_chat_resolve_history(home, read.identity.clone(), siblings, resolver).await
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                return (
+                    reference_chat_status(error.code),
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(serde_json::json!({"error": {
+                        "code": reference_chat_wire_code(error.code),
+                        "message": error.message,
+                        "retryable": error.retryable,
+                        "details": error.details,
+                        "requestId": uuid::Uuid::new_v4().to_string(),
+                    }})),
+                )
+                    .into_response()
+            }
+        };
     reference_chat_note_history_watch(&state, &read.target, &stream).await;
     // An `after` query is answered from the newest page of this same window. The request
     // cursor, not the page's older-page cursor, is what negotiation refuses alongside `after`.
-    let page_cursor = if after.is_some() { None } else { cursor.as_ref() };
+    let page_cursor = if after.is_some() {
+        None
+    } else {
+        cursor.as_ref()
+    };
     match reference_history::read_reference_history_page(
         &stream,
         &read.identity,
@@ -8503,9 +9128,11 @@ where
                 Ok(crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Page(_)) => {
                     ([(header::CACHE_CONTROL, "no-store")], Json(&page)).into_response()
                 }
-                Ok(crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Negotiated(body)) => {
-                    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
-                }
+                Ok(
+                    crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Negotiated(
+                        body,
+                    ),
+                ) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
                 Err(error) => reference_chat_refusal(&error),
             }
         }
@@ -8581,7 +9208,8 @@ async fn reference_chat_payload(
         Ok(query) => query,
         Err(response) => return *response,
     };
-    let read = match reference_chat_read_context(&state, &headers, &session_id, &query, true).await {
+    let read = match reference_chat_read_context(&state, &headers, &session_id, &query, true).await
+    {
         Ok(read) => read,
         Err(response) => return response.into(),
     };
@@ -8642,9 +9270,7 @@ async fn reference_chat_payload(
     let identity = read.identity.clone();
     let resolved = crate::ipc::run_blocking(move || {
         Ok::<_, crate::ipc::error::IpcError>(reference_payload::read_and_resolve_reference_payload(
-            &stream,
-            &identity,
-            &raw_ref,
+            &stream, &identity, &raw_ref,
         ))
     })
     .await;
@@ -8690,7 +9316,8 @@ async fn reference_chat_acknowledge_outcome(
         Ok(query) => query,
         Err(response) => return *response,
     };
-    let read = match reference_chat_read_context(&state, &headers, &session_id, &query, false).await {
+    let read = match reference_chat_read_context(&state, &headers, &session_id, &query, false).await
+    {
         Ok(read) => read,
         Err(response) => return response.into(),
     };
@@ -8706,7 +9333,11 @@ async fn reference_chat_acknowledge_outcome(
     // The phone's acknowledgement marks the daemon's read state too; a pane without a program
     // status mirror is then still acknowledged.
     let read = agent_control_service::acknowledge_read(&state, &session_id);
-    match state.session_backend.acknowledge_agent_outcome(&session_id).await {
+    match state
+        .session_backend
+        .acknowledge_agent_outcome(&session_id)
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(crate::remote::backend::OutcomeAckError::NoMirror) if read => {
             StatusCode::NO_CONTENT.into_response()
@@ -8744,22 +9375,81 @@ mod acknowledge_outcome_status_tests {
     #[test]
     fn acknowledgement_failures_map_to_accurate_statuses() {
         for (error, status, code) in [
-            (OutcomeAckError::UnknownSession, StatusCode::NOT_FOUND, "NOT_FOUND"),
-            (OutcomeAckError::from_daemon_code(Some("SESSION_NOT_FOUND"), "Session 's' not found".into()), StatusCode::NOT_FOUND, "NOT_FOUND"),
-            (OutcomeAckError::paired("PAIRED_NOT_SENT".into()), StatusCode::BAD_GATEWAY, "HOST_UNAVAILABLE"),
-            (OutcomeAckError::paired("PAIRED_PROXY_UNAVAILABLE".into()), StatusCode::BAD_GATEWAY, "HOST_UNAVAILABLE"),
-            (OutcomeAckError::paired("HOST_UNAVAILABLE".into()), StatusCode::BAD_GATEWAY, "HOST_UNAVAILABLE"),
-            (OutcomeAckError::paired("PAIRED_UNCERTAIN_SEND".into()), StatusCode::GATEWAY_TIMEOUT, "TIMEOUT"),
-            (OutcomeAckError::paired("TIMEOUT".into()), StatusCode::GATEWAY_TIMEOUT, "TIMEOUT"),
-            (OutcomeAckError::Unsupported, StatusCode::UNPROCESSABLE_ENTITY, "UNSUPPORTED"),
-            (OutcomeAckError::NoMirror, StatusCode::UNPROCESSABLE_ENTITY, "UNSUPPORTED"),
+            (
+                OutcomeAckError::UnknownSession,
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+            ),
+            (
+                OutcomeAckError::from_daemon_code(
+                    Some("SESSION_NOT_FOUND"),
+                    "Session 's' not found".into(),
+                ),
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+            ),
+            (
+                OutcomeAckError::paired("PAIRED_NOT_SENT".into()),
+                StatusCode::BAD_GATEWAY,
+                "HOST_UNAVAILABLE",
+            ),
+            (
+                OutcomeAckError::paired("PAIRED_PROXY_UNAVAILABLE".into()),
+                StatusCode::BAD_GATEWAY,
+                "HOST_UNAVAILABLE",
+            ),
+            (
+                OutcomeAckError::paired("HOST_UNAVAILABLE".into()),
+                StatusCode::BAD_GATEWAY,
+                "HOST_UNAVAILABLE",
+            ),
+            (
+                OutcomeAckError::paired("PAIRED_UNCERTAIN_SEND".into()),
+                StatusCode::GATEWAY_TIMEOUT,
+                "TIMEOUT",
+            ),
+            (
+                OutcomeAckError::paired("TIMEOUT".into()),
+                StatusCode::GATEWAY_TIMEOUT,
+                "TIMEOUT",
+            ),
+            (
+                OutcomeAckError::Unsupported,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "UNSUPPORTED",
+            ),
+            (
+                OutcomeAckError::NoMirror,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "UNSUPPORTED",
+            ),
             // Classification follows the structured kind, never the message text.
-            (OutcomeAckError::Unreachable("SSH workspace path not found".into()), StatusCode::BAD_GATEWAY, "HOST_UNAVAILABLE"),
-            (OutcomeAckError::from_daemon_code(None, "Session 's' not found".into()), StatusCode::BAD_GATEWAY, "HOST_UNAVAILABLE"),
-            (OutcomeAckError::from_daemon_code(Some("OUTCOME_ACK_NO_MIRROR"), "x".into()), StatusCode::UNPROCESSABLE_ENTITY, "UNSUPPORTED"),
-            (OutcomeAckError::from_daemon_code(Some("OUTCOME_ACK_UNCERTAIN"), "TIMEOUT".into()), StatusCode::GATEWAY_TIMEOUT, "TIMEOUT"),
+            (
+                OutcomeAckError::Unreachable("SSH workspace path not found".into()),
+                StatusCode::BAD_GATEWAY,
+                "HOST_UNAVAILABLE",
+            ),
+            (
+                OutcomeAckError::from_daemon_code(None, "Session 's' not found".into()),
+                StatusCode::BAD_GATEWAY,
+                "HOST_UNAVAILABLE",
+            ),
+            (
+                OutcomeAckError::from_daemon_code(Some("OUTCOME_ACK_NO_MIRROR"), "x".into()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "UNSUPPORTED",
+            ),
+            (
+                OutcomeAckError::from_daemon_code(Some("OUTCOME_ACK_UNCERTAIN"), "TIMEOUT".into()),
+                StatusCode::GATEWAY_TIMEOUT,
+                "TIMEOUT",
+            ),
         ] {
-            assert_eq!(acknowledge_outcome_failure_status(&error), (status, code), "{error:?}");
+            assert_eq!(
+                acknowledge_outcome_failure_status(&error),
+                (status, code),
+                "{error:?}"
+            );
         }
     }
 
@@ -8773,10 +9463,15 @@ mod acknowledge_outcome_status_tests {
             OutcomeAckError::Uncertain("TIMEOUT".into()),
         ] {
             let message = match &error {
-                OutcomeAckError::Unreachable(detail) | OutcomeAckError::Uncertain(detail) => detail.clone(),
+                OutcomeAckError::Unreachable(detail) | OutcomeAckError::Uncertain(detail) => {
+                    detail.clone()
+                }
                 _ => error.to_string(),
             };
-            assert_eq!(OutcomeAckError::from_daemon_code(Some(error.code()), message), error);
+            assert_eq!(
+                OutcomeAckError::from_daemon_code(Some(error.code()), message),
+                error
+            );
         }
     }
 
@@ -8789,7 +9484,10 @@ mod acknowledge_outcome_status_tests {
         assert_eq!(unmirrored, Err(OutcomeAckError::NoMirror));
         let vanished = RemoteSessionBackend::acknowledge_agent_outcome(&service, "gone").await;
         assert_eq!(vanished, Err(OutcomeAckError::UnknownSession));
-        assert_eq!(acknowledge_outcome_failure_status(&vanished.unwrap_err()).0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            acknowledge_outcome_failure_status(&vanished.unwrap_err()).0,
+            StatusCode::NOT_FOUND
+        );
     }
 }
 
@@ -8916,8 +9614,7 @@ async fn reference_chat_prompt(
     // above, so the row this read just wrote is the one consulted.
     let mut prompt = prompt;
     if let Some(card) = prompt.as_mut() {
-        card.answer_status =
-            reference_card_answer_status(&state, &session_id, &card.id).await;
+        card.answer_status = reference_card_answer_status(&state, &session_id, &card.id).await;
     }
     (
         [(header::CACHE_CONTROL, "no-store")],
@@ -8951,8 +9648,13 @@ pub(crate) async fn reference_chat_submit_with_runtime(
     runtime: &'static ReferenceChatRuntime,
 ) -> Response {
     reference_chat_submit_with_clock(
-        state, session_id, request, runtime, Arc::new(reference_input::SystemReferenceClock),
-    ).await
+        state,
+        session_id,
+        request,
+        runtime,
+        Arc::new(reference_input::SystemReferenceClock),
+    )
+    .await
 }
 
 pub(crate) async fn reference_chat_submit_with_clock(
@@ -9020,23 +9722,38 @@ pub(crate) async fn reference_chat_submit_with_clock(
             let mut staged = runtime.staged.lock();
             let mut keys = Vec::new();
             for word in body.params.text.split_whitespace() {
-                let Some(path) = word.strip_prefix('@') else { continue };
-                let Some(relative) = path.strip_prefix(&format!("{}/", reference_files::REFERENCE_STAGING_DIR_NAME)) else { continue };
-                let Some((id, _)) = relative.split_once('/') else { continue };
+                let Some(path) = word.strip_prefix('@') else {
+                    continue;
+                };
+                let Some(relative) =
+                    path.strip_prefix(&format!("{}/", reference_files::REFERENCE_STAGING_DIR_NAME))
+                else {
+                    continue;
+                };
+                let Some((id, _)) = relative.split_once('/') else {
+                    continue;
+                };
                 let key = reference_chat_staged_key(&target, id);
                 if !staged.get(&key).is_some_and(|entry| {
-                    entry.target_key == target_key && !entry.pending
+                    entry.target_key == target_key
+                        && !entry.pending
                         && entry.mention_text.trim_end() == word
                 }) {
                     return reference_input::ReferenceInputOutcome::NotTyped {
-                        error: reference_chat_scope(ScopeErrorCode::NotFound,
-                            "a mentioned staged file is no longer available; nothing was typed"),
+                        error: reference_chat_scope(
+                            ScopeErrorCode::NotFound,
+                            "a mentioned staged file is no longer available; nothing was typed",
+                        ),
                     };
                 }
-                if !keys.contains(&key) { keys.push(key); }
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
             }
             for key in &keys {
-                if let Some(entry) = staged.get_mut(key) { entry.submitting += 1; }
+                if let Some(entry) = staged.get_mut(key) {
+                    entry.submitting += 1;
+                }
             }
             keys
         };
@@ -9069,7 +9786,10 @@ pub(crate) async fn reference_chat_submit_with_clock(
         for key in reserved {
             if let Some(entry) = staged.get_mut(&key) {
                 entry.submitting -= 1;
-                entry.referenced |= !matches!(outcome, reference_input::ReferenceInputOutcome::NotTyped { .. });
+                entry.referenced |= !matches!(
+                    outcome,
+                    reference_input::ReferenceInputOutcome::NotTyped { .. }
+                );
             }
         }
         outcome
@@ -9198,7 +9918,8 @@ pub(crate) async fn reference_chat_stage_file(
     AxumPath(session_id): AxumPath<String>,
     request: axum::extract::Request,
 ) -> Response {
-    reference_chat_stage_file_with_runtime(state, session_id, request, reference_chat_runtime()).await
+    reference_chat_stage_file_with_runtime(state, session_id, request, reference_chat_runtime())
+        .await
 }
 
 pub(crate) async fn reference_chat_stage_file_with_runtime(
@@ -9279,12 +10000,14 @@ pub(crate) async fn reference_chat_stage_file_with_runtime(
     };
     let ledger = reference_chat_staging_ledger(&state);
     reference_chat_prune_staged(runtime, &worktree, ledger.clone()).await;
-    let preview_permit = match runtime.reserve_preview() {
-        Ok(permit) => permit,
-        Err(code) => return reference_chat_refusal(&reference_chat_scope(
-            code, "the gateway preview handle budget is full; retry after a preview lease expires",
-        )),
-    };
+    let preview_permit =
+        match runtime.reserve_preview() {
+            Ok(permit) => permit,
+            Err(code) => return reference_chat_refusal(&reference_chat_scope(
+                code,
+                "the gateway preview handle budget is full; retry after a preview lease expires",
+            )),
+        };
     let target_key = reference_types::reference_draft_key(&target);
     // Check and reserve under ONE lock, so concurrent stages cannot all observe a free slot.
     let reservation = format!("{target_key}\u{1f}pending-{}", uuid::Uuid::new_v4());
@@ -9337,11 +10060,18 @@ pub(crate) async fn reference_chat_stage_file_with_runtime(
         let stage_root = worktree.clone();
         let ledger_base = reference_files::reference_staging_base_dir(&worktree);
         let staged = crate::ipc::run_blocking(move || {
-            let staged = reference_files::stage_reference_file_with_preview_in(&host_id, &stage_root, &payload);
+            let staged = reference_files::stage_reference_file_with_preview_in(
+                &host_id,
+                &stage_root,
+                &payload,
+            );
             if let (Ok(_), Some(ledger)) = (&staged, ledger.as_deref()) {
-                if let Err(error) = reference_files::reference_record_staging_base(ledger, &ledger_base)
+                if let Err(error) =
+                    reference_files::reference_record_staging_base(ledger, &ledger_base)
                 {
-                    tracing::warn!("reference chat: staging base not recorded for the sweep: {error}");
+                    tracing::warn!(
+                        "reference chat: staging base not recorded for the sweep: {error}"
+                    );
                 }
             }
             Ok::<_, crate::ipc::error::IpcError>(staged)
@@ -9373,7 +10103,10 @@ pub(crate) async fn reference_chat_stage_file_with_runtime(
             ReferenceStagedFile {
                 target_key,
                 dir,
-                preview: Some(reference_files::ReferencePreviewLease::new(preview, preview_permit)),
+                preview: Some(reference_files::ReferencePreviewLease::new(
+                    preview,
+                    preview_permit,
+                )),
                 display_name: receipt.display_name.clone(),
                 receipt: receipt.receipt.clone(),
                 staged_at_ms: reference_input::SystemReferenceClock.now_ms(),
@@ -9538,19 +10271,13 @@ async fn reference_chat_delete_file(
     };
     // No liveness check: a staged file of an exited session must stay releasable, and the
     // registry key below already ties the file to its own target.
-    let read = match reference_chat_read_context_with(
-        &state,
-        &headers,
-        &session_id,
-        &query,
-        false,
-        false,
-    )
-    .await
-    {
-        Ok(read) => read,
-        Err(response) => return response.into(),
-    };
+    let read =
+        match reference_chat_read_context_with(&state, &headers, &session_id, &query, false, false)
+            .await
+        {
+            Ok(read) => read,
+            Err(response) => return response.into(),
+        };
     if read.device.permission != DevicePermission::Control {
         return reference_chat_error(
             ScopeErrorCode::Forbidden,
@@ -9676,12 +10403,22 @@ async fn desktop_reference_chat_route(
         };
         return match request.kind {
             Kind::History => {
-                reference_chat_history(State(state), AxumPath(session_id), Ok(Query(query)), HeaderMap::new())
-                    .await
+                reference_chat_history(
+                    State(state),
+                    AxumPath(session_id),
+                    Ok(Query(query)),
+                    HeaderMap::new(),
+                )
+                .await
             }
             _ => {
-                reference_chat_prompt(State(state), AxumPath(session_id), Ok(Query(query)), HeaderMap::new())
-                    .await
+                reference_chat_prompt(
+                    State(state),
+                    AxumPath(session_id),
+                    Ok(Query(query)),
+                    HeaderMap::new(),
+                )
+                .await
             }
         };
     }
@@ -9768,19 +10505,20 @@ async fn desktop_reference_chat_reply(
     response: Response,
 ) -> crate::daemon::protocol::DesktopReferenceChatReply {
     let status = response.status().as_u16();
-    let body = match axum::body::to_bytes(response.into_body(), REFERENCE_CHAT_MUTATION_MAX_BYTES).await {
-        Ok(bytes) if bytes.is_empty() => serde_json::Value::Null,
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())
-        }),
-        Err(error) => serde_json::json!({
-            "error": {
-                "code": "INTERNAL_ERROR",
-                "message": format!("the reference-chat response could not be read: {error}"),
-                "retryable": false,
-            }
-        }),
-    };
+    let body =
+        match axum::body::to_bytes(response.into_body(), REFERENCE_CHAT_MUTATION_MAX_BYTES).await {
+            Ok(bytes) if bytes.is_empty() => serde_json::Value::Null,
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())
+            }),
+            Err(error) => serde_json::json!({
+                "error": {
+                    "code": "INTERNAL_ERROR",
+                    "message": format!("the reference-chat response could not be read: {error}"),
+                    "retryable": false,
+                }
+            }),
+        };
     crate::daemon::protocol::DesktopReferenceChatReply { status, body }
 }
 
@@ -9801,9 +10539,7 @@ fn web_origin(url: &str) -> Option<String> {
         parsed.set_scheme(&scheme).ok()?;
     }
     let origin = parsed.origin();
-    origin
-        .is_tuple()
-        .then(|| origin.ascii_serialization())
+    origin.is_tuple().then(|| origin.ascii_serialization())
 }
 
 /// Whether a cross-origin browser call may read this gateway's response.
@@ -9900,15 +10636,13 @@ async fn reference_chat_control(
     AxumPath(session_id): AxumPath<String>,
     request: axum::extract::Request,
 ) -> Response {
-    let (headers, body) = match reference_chat_mutation_body::<reference_control::ControlRequest>(
-        request,
-        &state,
-    )
-    .await
-    {
-        Ok(parsed) => parsed,
-        Err(response) => return response.into(),
-    };
+    let (headers, body) =
+        match reference_chat_mutation_body::<reference_control::ControlRequest>(request, &state)
+            .await
+        {
+            Ok(parsed) => parsed,
+            Err(response) => return response.into(),
+        };
     let device = match authenticate_machine_request(&state, &headers) {
         Ok(device) => device,
         Err(response) => return *response,
@@ -10071,7 +10805,12 @@ fn structured_chat_error(error: crate::structured_chat::StructuredChatError) -> 
 }
 
 fn structured_chat_ok(data: serde_json::Value) -> Response {
-    (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(data)).into_response()
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(data),
+    )
+        .into_response()
 }
 
 /// The device a structured-chat request runs as, with Control required for mutations.
@@ -10120,8 +10859,13 @@ async fn structured_chat_create(
     structured_chat_admit_mutation(&state, &headers)?;
     let body: CreateSessionBody = structured_chat_body(request).await?;
     let store = structured_chat_store().await?;
-    let summary = store.create_session(&body).await.map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(serde_json::to_value(summary).expect("summary serializes")))
+    let summary = store
+        .create_session(&body)
+        .await
+        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
+    Ok(structured_chat_ok(
+        serde_json::to_value(summary).expect("summary serializes"),
+    ))
 }
 
 /// GET /api/v1/structured-chat/sessions
@@ -10131,7 +10875,9 @@ async fn structured_chat_list_sessions(
 ) -> Result<Response, Refusal> {
     authenticate_machine_request(&state, &headers).map_err(|response| *response)?;
     let store = structured_chat_store().await?;
-    Ok(structured_chat_ok(serde_json::json!({"sessions": store.list_sessions().await})))
+    Ok(structured_chat_ok(
+        serde_json::json!({"sessions": store.list_sessions().await}),
+    ))
 }
 
 /// POST /api/v1/structured-chat/sessions/{sessionId}/turns
@@ -10192,13 +10938,15 @@ pub(crate) struct StructuredChatEventsQuery {
 fn structured_chat_query<T>(
     query: Result<axum::extract::Query<T>, axum::extract::rejection::QueryRejection>,
 ) -> Result<T, Refusal> {
-    query.map(|axum::extract::Query(query)| query).map_err(|rejection| {
-        Refusal::from(structured_chat_error(
-            crate::structured_chat::StructuredChatError::InvalidRequest(format!(
-                "the query is not readable: {rejection}"
-            )),
-        ))
-    })
+    query
+        .map(|axum::extract::Query(query)| query)
+        .map_err(|rejection| {
+            Refusal::from(structured_chat_error(
+                crate::structured_chat::StructuredChatError::InvalidRequest(format!(
+                    "the query is not readable: {rejection}"
+                )),
+            ))
+        })
 }
 
 /// GET /api/v1/structured-chat/sessions/{sessionId}/events?after=<seq>
@@ -10250,7 +10998,10 @@ async fn structured_chat_interrupt(
 ) -> Result<Response, Refusal> {
     structured_chat_admit_mutation(&state, &headers)?;
     let store = structured_chat_store().await?;
-    store.interrupt(&session_id).await.map_err(|error| Refusal::from(structured_chat_error(error)))?;
+    store
+        .interrupt(&session_id)
+        .await
+        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
     Ok(structured_chat_ok(serde_json::json!({"ok": true})))
 }
 
@@ -10332,7 +11083,10 @@ async fn structured_chat_clear(
 ) -> Result<Response, Refusal> {
     structured_chat_admit_mutation(&state, &headers)?;
     let store = structured_chat_store().await?;
-    let seq = store.clear(&session_id).await.map_err(|error| Refusal::from(structured_chat_error(error)))?;
+    let seq = store
+        .clear(&session_id)
+        .await
+        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
     Ok(structured_chat_ok(serde_json::json!({"seq": seq})))
 }
 
@@ -10364,7 +11118,9 @@ async fn structured_chat_commands(
         .commands(&session_id)
         .await
         .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(serde_json::json!({"commands": commands})))
+    Ok(structured_chat_ok(
+        serde_json::json!({"commands": commands}),
+    ))
 }
 
 async fn structured_chat_answer_extension_ui(
@@ -10553,8 +11309,7 @@ async fn structured_chat_model_preferences(
     request: axum::extract::Request,
 ) -> Result<Response, Refusal> {
     structured_chat_admit_mutation(&state, &headers)?;
-    let body: crate::structured_chat::ModelPreferencesBody =
-        structured_chat_body(request).await?;
+    let body: crate::structured_chat::ModelPreferencesBody = structured_chat_body(request).await?;
     let store = structured_chat_store().await?;
     store
         .set_model_preferences(&session_id, &body)
@@ -10597,6 +11352,250 @@ async fn structured_chat_close_session(
     Ok(structured_chat_ok(serde_json::json!({"ok": true})))
 }
 
+fn vault_remote_lease_machine_error(status: axum::http::StatusCode, code: &str) -> Refusal {
+    Refusal::from(machine_error(status, code))
+}
+
+fn verify_remote_lease_device_binding(
+    device: &crate::remote::auth::DeviceInfo,
+    request: &crate::vault::remote_lease::VaultLeaseRequestV1,
+) -> Result<(), Refusal> {
+    let expected_machine_id = device
+        .account_machine_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(device.id.as_str());
+    if request.remote_machine_id != expected_machine_id {
+        return Err(vault_remote_lease_machine_error(
+            axum::http::StatusCode::FORBIDDEN,
+            "MACHINE_IDENTITY_MISMATCH",
+        ));
+    }
+    let Some(expected_attach_pubkey) = device
+        .attach_public_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Err(vault_remote_lease_machine_error(
+            axum::http::StatusCode::FORBIDDEN,
+            "ATTACH_KEY_MISSING",
+        ));
+    };
+    if request.remote_attach_pubkey_b64 != expected_attach_pubkey {
+        return Err(vault_remote_lease_machine_error(
+            axum::http::StatusCode::FORBIDDEN,
+            "ATTACH_KEY_MISMATCH",
+        ));
+    }
+    Ok(())
+}
+
+async fn vault_remote_lease_request(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, Refusal> {
+    let device = authenticate_machine_request(&state, &headers).map_err(Refusal)?;
+    if device.access_scope != DeviceAccessScope::Machine
+        || device.permission != DevicePermission::Control
+    {
+        return Err(vault_remote_lease_machine_error(
+            axum::http::StatusCode::FORBIDDEN,
+            "MACHINE_ACCESS_REQUIRED",
+        ));
+    }
+    let request: crate::vault::remote_lease::VaultLeaseRequestV1 =
+        super::machine_protocol::decode_json(
+            &body,
+            super::machine_protocol::MACHINE_JSON_MAX_BYTES,
+        )
+        .map_err(|_| {
+            vault_remote_lease_machine_error(axum::http::StatusCode::BAD_REQUEST, "INVALID_REQUEST")
+        })?;
+    verify_remote_lease_device_binding(&device, &request)?;
+    let Some(slot) = state.vault_broker() else {
+        return Err(vault_remote_lease_machine_error(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "BROKER_UNAVAILABLE",
+        ));
+    };
+    let Some(broker) = slot.broker().await else {
+        return Err(vault_remote_lease_machine_error(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "BROKER_UNAVAILABLE",
+        ));
+    };
+    let principal = format!("ferryx:remote:{}", request.remote_machine_id);
+    let home = crate::vault::broker_host::vault_home();
+    // The key read touches the filesystem or the OS keystore, so it runs off the async workers.
+    let key_home = home.clone();
+    let pin_key = match tokio::task::spawn_blocking(move || {
+        crate::vault::remote_lease::existing_pin_file_key(&key_home)
+    })
+    .await
+    .unwrap_or(Err(
+        crate::vault::remote_lease::RemoteLeaseError::BrokerUnavailable,
+    )) {
+        Ok(Some(key)) => key,
+        Ok(None) => {
+            return Err(vault_remote_lease_machine_error(
+                axum::http::StatusCode::FORBIDDEN,
+                "DENIED",
+            ));
+        }
+        Err(error) => {
+            return Err(vault_remote_lease_machine_error(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                error.code(),
+            ));
+        }
+    };
+    match crate::vault::remote_lease::handle_remote_lease_request(
+        &broker, &home, &pin_key, &principal, &request,
+    )
+    .await
+    {
+        Ok(grant) => Ok((axum::http::StatusCode::OK, axum::Json(grant)).into_response()),
+        Err(err) => {
+            let status = match err.code() {
+                "VAULT_REMOTE_UNSUPPORTED"
+                | "VAULT_REMOTE_UNSUPPORTED_PURPOSE"
+                | "HTTP_EXECUTED_ON_MASTER_ONLY" => axum::http::StatusCode::NOT_IMPLEMENTED,
+                "BROKER_UNAVAILABLE" => axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "INVALID_REQUEST" => axum::http::StatusCode::BAD_REQUEST,
+                "DENIED" | "REJECTED" | "OWNER_APPROVAL_REQUIRED" => {
+                    axum::http::StatusCode::FORBIDDEN
+                }
+                _ => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            Err(vault_remote_lease_machine_error(status, err.code()))
+        }
+    }
+}
+
+/// Cursor for `GET /api/v1/vault/revocations/page`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct VaultRevocationPageQuery {
+    after: u64,
+    #[serde(default)]
+    epoch: Option<String>,
+}
+
+/// `GET /api/v1/vault/revocations/page`: revocations issued after `after`, for a remote that polls
+/// over the paired-host channel instead of holding the NDJSON stream open.
+///
+/// A cursor from an earlier ring, or one past what this ring issued, answers `truncated` so the
+/// remote stops serving rather than run with a gap in its revocation history.
+async fn vault_remote_revocations_page(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    query: Result<Query<VaultRevocationPageQuery>, QueryRejection>,
+) -> Result<Response, Refusal> {
+    let device = authenticate_machine_request(&state, &headers).map_err(Refusal)?;
+    if device.access_scope != DeviceAccessScope::Machine
+        || device.permission != DevicePermission::Control
+    {
+        return Err(vault_remote_lease_machine_error(
+            axum::http::StatusCode::FORBIDDEN,
+            "MACHINE_ACCESS_REQUIRED",
+        ));
+    }
+    let Query(query) = query.map_err(|_| {
+        vault_remote_lease_machine_error(axum::http::StatusCode::BAD_REQUEST, "INVALID_REQUEST")
+    })?;
+    let Some(slot) = state.vault_broker() else {
+        return Err(vault_remote_lease_machine_error(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "BROKER_UNAVAILABLE",
+        ));
+    };
+    let page = slot
+        .remote_revocations()
+        .since_in_epoch(query.after, query.epoch.as_deref());
+    Ok((axum::http::StatusCode::OK, axum::Json(page)).into_response())
+}
+
+async fn vault_remote_revocations_stream(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let device = authenticate_machine_request(&state, &headers).map_err(Refusal)?;
+    if device.access_scope != DeviceAccessScope::Machine
+        || device.permission != DevicePermission::Control
+    {
+        return Err(vault_remote_lease_machine_error(
+            axum::http::StatusCode::FORBIDDEN,
+            "MACHINE_ACCESS_REQUIRED",
+        ));
+    }
+    let revoked_watch = state
+        .auth_manager
+        .device_revocation(&device.id)
+        .map_err(|_| {
+            vault_remote_lease_machine_error(axum::http::StatusCode::UNAUTHORIZED, "UNAUTHORIZED")
+        })?;
+    let Some(slot) = state.vault_broker() else {
+        return Err(vault_remote_lease_machine_error(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "BROKER_UNAVAILABLE",
+        ));
+    };
+    let rx = slot.remote_revocations().subscribe();
+    let stream = futures_util::stream::unfold(
+        (rx, revoked_watch),
+        |(mut rx, mut revoked_watch)| async move {
+            loop {
+                if *revoked_watch.borrow() {
+                    return None;
+                }
+                let next_revoke = tokio::select! {
+                    biased;
+                    changed = revoked_watch.changed() => {
+                        if changed.is_err() || *revoked_watch.borrow() {
+                            return None;
+                        }
+                        continue;
+                    }
+                    received = rx.recv() => match received {
+                        Ok(revoke) => revoke,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            crate::vault::remote_lease::VaultRevokeV1::all()
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                    },
+                };
+                match serde_json::to_vec(&next_revoke) {
+                    Ok(mut line) => {
+                        line.push(b'\n');
+                        return Some((
+                            Ok::<axum::body::Bytes, std::convert::Infallible>(
+                                axum::body::Bytes::from(line),
+                            ),
+                            (rx, revoked_watch),
+                        ));
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "Failed to serialize vault revocation frame");
+                        continue;
+                    }
+                }
+            }
+        },
+    );
+    Ok((
+        axum::http::StatusCode::OK,
+        [
+            (axum::http::header::CONTENT_TYPE, "application/x-ndjson"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response())
+}
+
 pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
     let cors_state = Arc::clone(&state);
     let cors = CorsLayer::new()
@@ -10610,9 +11609,14 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
     let mut router = Router::new()
         .route("/api/v1/health", get(health_check))
         .route("/api/v1/capabilities", get(get_capabilities))
-        .route("/api/v1/direct/offer", post(super::direct_api::direct_offer_handler).layer(
-            axum::extract::DefaultBodyLimit::max(crate::paired_host::direct_wire::MAX_DIRECT_BODY_BYTES),
-        ))
+        .route(
+            "/api/v1/direct/offer",
+            post(super::direct_api::direct_offer_handler).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    crate::paired_host::direct_wire::MAX_DIRECT_BODY_BYTES,
+                ),
+            ),
+        )
         .route(
             "/api/v1/fs/directories",
             get(super::filesystem::directories),
@@ -10644,14 +11648,8 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
                     super::machine_protocol::MACHINE_JSON_MAX_BYTES,
                 )),
         )
-        .route(
-            "/api/v1/workspace/state",
-            get(get_workspace_state),
-        )
-        .route(
-            "/api/v1/agent-history/{sessionId}",
-            get(get_agent_history),
-        )
+        .route("/api/v1/workspace/state", get(get_workspace_state))
+        .route("/api/v1/agent-history/{sessionId}", get(get_agent_history))
         // Reference chat. The same authenticated gateway, listener, and bearer policy as the
         // routes above. Composer control is POST .../control (T09). Nothing here resizes a pane
         // or signals a process.
@@ -10703,14 +11701,17 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         // route above; sessions own their provider processes, not a terminal pane.
         .route(
             "/api/v1/structured-chat/sessions",
-            get(structured_chat_list_sessions).post(structured_chat_create).layer(
-                axum::extract::DefaultBodyLimit::max(STRUCTURED_CHAT_BODY_MAX),
-            ),
+            get(structured_chat_list_sessions)
+                .post(structured_chat_create)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    STRUCTURED_CHAT_BODY_MAX,
+                )),
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}/turns",
-            post(structured_chat_turn)
-                .layer(axum::extract::DefaultBodyLimit::max(STRUCTURED_CHAT_BODY_MAX)),
+            post(structured_chat_turn).layer(axum::extract::DefaultBodyLimit::max(
+                STRUCTURED_CHAT_BODY_MAX,
+            )),
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}/history",
@@ -10722,8 +11723,9 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}/steer",
-            post(structured_chat_steer)
-                .layer(axum::extract::DefaultBodyLimit::max(STRUCTURED_CHAT_BODY_MAX)),
+            post(structured_chat_steer).layer(axum::extract::DefaultBodyLimit::max(
+                STRUCTURED_CHAT_BODY_MAX,
+            )),
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}/interrupt",
@@ -10731,18 +11733,21 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}/rollback",
-            post(structured_chat_rollback)
-                .layer(axum::extract::DefaultBodyLimit::max(STRUCTURED_CHAT_BODY_MAX)),
+            post(structured_chat_rollback).layer(axum::extract::DefaultBodyLimit::max(
+                STRUCTURED_CHAT_BODY_MAX,
+            )),
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}/approvals/{requestId}",
-            post(structured_chat_answer_approval)
-                .layer(axum::extract::DefaultBodyLimit::max(STRUCTURED_CHAT_BODY_MAX)),
+            post(structured_chat_answer_approval).layer(axum::extract::DefaultBodyLimit::max(
+                STRUCTURED_CHAT_BODY_MAX,
+            )),
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}/settings",
-            put(structured_chat_update_settings)
-                .layer(axum::extract::DefaultBodyLimit::max(STRUCTURED_CHAT_BODY_MAX)),
+            put(structured_chat_update_settings).layer(axum::extract::DefaultBodyLimit::max(
+                STRUCTURED_CHAT_BODY_MAX,
+            )),
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}/capabilities",
@@ -10754,8 +11759,9 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}/compact",
-            post(structured_chat_compact)
-                .layer(axum::extract::DefaultBodyLimit::max(STRUCTURED_CHAT_BODY_MAX)),
+            post(structured_chat_compact).layer(axum::extract::DefaultBodyLimit::max(
+                STRUCTURED_CHAT_BODY_MAX,
+            )),
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}/resume",
@@ -10767,8 +11773,9 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}/extension-ui/{requestId}",
-            post(structured_chat_answer_extension_ui)
-                .layer(axum::extract::DefaultBodyLimit::max(STRUCTURED_CHAT_BODY_MAX)),
+            post(structured_chat_answer_extension_ui).layer(axum::extract::DefaultBodyLimit::max(
+                STRUCTURED_CHAT_BODY_MAX,
+            )),
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}/tree",
@@ -10776,13 +11783,15 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}/navigate-tree",
-            post(structured_chat_navigate_tree)
-                .layer(axum::extract::DefaultBodyLimit::max(STRUCTURED_CHAT_BODY_MAX)),
+            post(structured_chat_navigate_tree).layer(axum::extract::DefaultBodyLimit::max(
+                STRUCTURED_CHAT_BODY_MAX,
+            )),
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}/fork",
-            post(structured_chat_fork)
-                .layer(axum::extract::DefaultBodyLimit::max(STRUCTURED_CHAT_BODY_MAX)),
+            post(structured_chat_fork).layer(axum::extract::DefaultBodyLimit::max(
+                STRUCTURED_CHAT_BODY_MAX,
+            )),
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}/clone",
@@ -10790,13 +11799,15 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}/edit-message",
-            post(structured_chat_edit_message)
-                .layer(axum::extract::DefaultBodyLimit::max(STRUCTURED_CHAT_BODY_MAX)),
+            post(structured_chat_edit_message).layer(axum::extract::DefaultBodyLimit::max(
+                STRUCTURED_CHAT_BODY_MAX,
+            )),
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}/name",
-            put(structured_chat_rename)
-                .layer(axum::extract::DefaultBodyLimit::max(STRUCTURED_CHAT_BODY_MAX)),
+            put(structured_chat_rename).layer(axum::extract::DefaultBodyLimit::max(
+                STRUCTURED_CHAT_BODY_MAX,
+            )),
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}/stats",
@@ -10816,8 +11827,9 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}/models/preferences",
-            put(structured_chat_model_preferences)
-                .layer(axum::extract::DefaultBodyLimit::max(STRUCTURED_CHAT_BODY_MAX)),
+            put(structured_chat_model_preferences).layer(axum::extract::DefaultBodyLimit::max(
+                STRUCTURED_CHAT_BODY_MAX,
+            )),
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}",
@@ -10830,13 +11842,15 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route("/api/v1/voice/status", get(voice_api::http_status))
         .route(
             "/api/v1/voice/transcribe",
-            post(voice_api::http_transcribe)
-                .layer(axum::extract::DefaultBodyLimit::max(voice_api::VOICE_TRANSCRIBE_BODY_MAX)),
+            post(voice_api::http_transcribe).layer(axum::extract::DefaultBodyLimit::max(
+                voice_api::VOICE_TRANSCRIBE_BODY_MAX,
+            )),
         )
         .route(
             "/api/v1/voice/speak",
-            post(voice_api::http_speak)
-                .layer(axum::extract::DefaultBodyLimit::max(voice_api::VOICE_TRANSCRIBE_BODY_MAX)),
+            post(voice_api::http_speak).layer(axum::extract::DefaultBodyLimit::max(
+                voice_api::VOICE_TRANSCRIBE_BODY_MAX,
+            )),
         )
         .route(
             "/api/v1/agent-control/events",
@@ -10881,7 +11895,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route("/api/v1/supervisor", get(supervisor_api::http_snapshot))
         .route("/api/v1/supervisor/panel", get(supervisor_api::http_panel))
         .route("/api/v1/supervisor/prs", get(supervisor_api::http_prs))
-        .route("/api/v1/fleet/sessions", get(supervisor_api::http_fleet_sessions))
+        .route(
+            "/api/v1/fleet/sessions",
+            get(supervisor_api::http_fleet_sessions),
+        )
         .route("/api/v1/supervisor/start", post(supervisor_api::http_start))
         .route(
             "/api/v1/supervisor/move",
@@ -10895,7 +11912,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
                 crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
             )),
         )
-        .route("/api/v1/supervisor/checkpoint", get(supervisor_api::http_checkpoint))
+        .route(
+            "/api/v1/supervisor/checkpoint",
+            get(supervisor_api::http_checkpoint),
+        )
         .route(
             "/api/v1/supervisor/adopt-archived",
             post(supervisor_api::http_adopt_archived).layer(axum::extract::DefaultBodyLimit::max(
@@ -10916,7 +11936,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
                 .post(supervisor_api::http_setup_run)
                 .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
-        .route("/api/v1/supervisor/adopt-all", post(supervisor_api::http_adopt_all))
+        .route(
+            "/api/v1/supervisor/adopt-all",
+            post(supervisor_api::http_adopt_all),
+        )
         .route(
             "/api/v1/supervisor/request",
             post(supervisor_api::http_request).layer(axum::extract::DefaultBodyLimit::max(
@@ -11021,6 +12044,55 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             "/api/v1/workspace/operations/{requestId}",
             get(operation_boundary),
         )
+        // `vaultSyncV1`: enrollment and sync for a paired device. Every route is Control-gated
+        // and refuses while the broker does not hold the writer lock, so a caller retries
+        // instead of acting unowned.
+        .route(
+            "/api/v1/vault/join",
+            post(super::vault_sync_api::join).layer(axum::extract::DefaultBodyLimit::max(
+                super::vault_sync_api::VAULT_JOIN_JSON_MAX_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/vault/join/approve",
+            post(super::vault_sync_api::join_approve).layer(axum::extract::DefaultBodyLimit::max(
+                super::vault_sync_api::VAULT_JOIN_JSON_MAX_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/vault/join/reject",
+            post(super::vault_sync_api::join_reject),
+        )
+        .route(
+            "/api/v1/vault/sync/apply",
+            post(super::vault_sync_api::sync_apply).layer(axum::extract::DefaultBodyLimit::max(
+                crate::vault::device_sync::MAX_SYNC_BATCH_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/vault/sync/snapshot",
+            get(super::vault_sync_api::sync_snapshot),
+        )
+        .route(
+            "/api/v1/vault/device/remove",
+            post(super::vault_sync_api::device_remove).layer(axum::extract::DefaultBodyLimit::max(
+                super::vault_sync_api::VAULT_JOIN_JSON_MAX_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/vault/lease",
+            post(vault_remote_lease_request).layer(axum::extract::DefaultBodyLimit::max(
+                super::machine_protocol::MACHINE_JSON_MAX_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/vault/revocations",
+            get(vault_remote_revocations_stream),
+        )
+        .route(
+            "/api/v1/vault/revocations/page",
+            get(vault_remote_revocations_page),
+        )
         .route(
             "/api/v1/workspace/paste-upload",
             post(paste_upload_boundary).layer(axum::extract::DefaultBodyLimit::max(
@@ -11072,7 +12144,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         .route("/api/v1/devices", get(list_devices))
         .route("/api/v1/devices/{id}/revoke", post(revoke_device))
-        .route("/api/v1/devices/{id}/permission", post(set_device_permission))
+        .route(
+            "/api/v1/devices/{id}/permission",
+            post(set_device_permission),
+        )
         .route("/api/v1/socket-ticket", post(issue_socket_ticket))
         .route("/api/v1/events", get(ws_events_handler))
         .route("/api/v1/terminal/{sessionId}", get(ws_terminal_handler))
@@ -11080,13 +12155,18 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route("/api/v1/browser/command", post(browser_command))
         .route("/api/v1/browser/identify", get(identify_browser_session))
         .route("/api/v1/browser/{browserId}", get(ws_browser_handler))
-        .route(
-            "/api/v1/workspace/dag",
-            get(super::dag_api::ws_dag_handler),
-        )
+        .route("/api/v1/workspace/dag", get(super::dag_api::ws_dag_handler))
         .route(
             "/api/v1/cloud/socket",
             get(super::cloud_socket::ws_socket_forward_handler),
+        )
+        .route(
+            "/api/v1/exec/stream",
+            get(super::exec_api::ws_exec_handler),
+        )
+        .route(
+            "/api/v1/tunnel/tcp",
+            get(super::tcp_forward::ws_tcp_forward_handler),
         )
         .route("/api/v1/push/test", post(push_test))
         .route("/api/v1/push/session-mute", post(push_session_mute))
@@ -11167,9 +12247,7 @@ async fn token_lifetime_middleware(
     let rotates = is_reconnect_route(request.uri().path());
     let mut response = next.run(request).await;
     let Some(token) = token.filter(|token| {
-        rotates
-            && response.status().is_success()
-            && state.auth_manager.token_near_expiry(token)
+        rotates && response.status().is_success() && state.auth_manager.token_near_expiry(token)
     }) else {
         return response;
     };
@@ -11384,11 +12462,11 @@ async fn bind_and_serve(
             listener,
             router.into_make_service_with_connect_info::<SocketAddr>(),
         )
-            .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
-            })
-            .await
-            .ok();
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+        .ok();
 
         if track_bound_address {
             *state_clone.is_running.write() = false;
@@ -11549,8 +12627,7 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
                 // an OS-assigned port (0), so the external listener matches it.
                 let extra_router = create_remote_router(Arc::clone(&state));
                 let extra_bind_addr = external_listener_bind_addr(extra_addr);
-                match bind_and_serve(extra_bind_addr, Arc::clone(&state), extra_router, false)
-                    .await
+                match bind_and_serve(extra_bind_addr, Arc::clone(&state), extra_router, false).await
                 {
                     Ok((_extra_local_addr, extra_shutdown_tx)) => {
                         extra_shutdown_txs.push(extra_shutdown_tx);
@@ -11748,14 +12825,23 @@ mod reference_card_answer_status_tests {
     fn only_an_unresolved_claim_reports_outcome_unknown() {
         // The phone shows live buttons off this card, so it must be able to refuse a second
         // answer: an unset outcome is the crash window, and `outcomeUnknown` is its name.
-        assert_eq!(answer_status_from_attempt(Some(&attempt(None))).as_deref(), Some("outcomeUnknown"));
+        assert_eq!(
+            answer_status_from_attempt(Some(&attempt(None))).as_deref(),
+            Some("outcomeUnknown")
+        );
         assert_eq!(
             answer_status_from_attempt(Some(&attempt(Some("outcomeUnknown")))).as_deref(),
             Some("outcomeUnknown")
         );
         // A settled attempt and a card with no attempt at all offer the ordinary answer.
-        assert_eq!(answer_status_from_attempt(Some(&attempt(Some("typed")))), None);
-        assert_eq!(answer_status_from_attempt(Some(&attempt(Some("notTyped")))), None);
+        assert_eq!(
+            answer_status_from_attempt(Some(&attempt(Some("typed")))),
+            None
+        );
+        assert_eq!(
+            answer_status_from_attempt(Some(&attempt(Some("notTyped")))),
+            None
+        );
         assert_eq!(answer_status_from_attempt(None), None);
     }
 }
@@ -12790,7 +13876,8 @@ mod tests {
         ));
         let response = get_capabilities(State(state), HeaderMap::new())
             .await
-            .unwrap_err().into_response();
+            .unwrap_err()
+            .into_response();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
             response
@@ -12878,7 +13965,8 @@ mod tests {
         assert_eq!(
             get_capabilities(State(state), headers)
                 .await
-                .unwrap_err().into_response()
+                .unwrap_err()
+                .into_response()
                 .status(),
             StatusCode::UNAUTHORIZED
         );
@@ -12910,7 +13998,8 @@ mod tests {
             .unwrap();
         let response = super::super::session_api::create(State(state), headers, request)
             .await
-            .unwrap_err().into_response();
+            .unwrap_err()
+            .into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             response.headers().get(header::CACHE_CONTROL).unwrap(),
@@ -13084,10 +14173,12 @@ mod tests {
                     + 'a,
             >,
         > {
-            Box::pin(std::future::pending::<Result<
-                Arc<dyn crate::terminal::remote::Transport>,
-                crate::ssh::bridge::BridgeError,
-            >>())
+            Box::pin(std::future::pending::<
+                Result<
+                    Arc<dyn crate::terminal::remote::Transport>,
+                    crate::ssh::bridge::BridgeError,
+                >,
+            >())
         }
         fn delay(&self, _: u32) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
             Box::pin(std::future::pending())
@@ -13228,7 +14319,11 @@ mod tests {
                 row.running,
                 "{shape}: a restored session must project as running"
             );
-            assert_eq!(row.workspace_id.as_deref(), Some("ssh:project-a"), "{shape}");
+            assert_eq!(
+                row.workspace_id.as_deref(),
+                Some("ssh:project-a"),
+                "{shape}"
+            );
             assert_eq!(row.worktree_label.as_deref(), Some("api"), "{shape}");
             rows_by_shape.push((shape, row.title.clone(), row.workspace_id.clone()));
         }
@@ -13545,7 +14640,11 @@ mod tests {
                     request.send()
                 };
                 let anonymous = request(None).await.unwrap().status();
-                assert_eq!(anonymous, StatusCode::UNAUTHORIZED, "{path} without a token");
+                assert_eq!(
+                    anonymous,
+                    StatusCode::UNAUTHORIZED,
+                    "{path} without a token"
+                );
                 let paired = request(Some(&token)).await.unwrap().status();
                 assert_eq!(paired, *authorized, "{path} with a paired token");
             }
@@ -13567,7 +14666,10 @@ mod tests {
         ));
         let pair = |permission| {
             let code = state.auth_manager.create_pairing_code(permission);
-            state.auth_manager.exchange_pairing_code(&code, "Phone").unwrap()
+            state
+                .auth_manager
+                .exchange_pairing_code(&code, "Phone")
+                .unwrap()
         };
         let (control, _) = pair(crate::remote::auth::DevicePermission::Control);
         let (view, _) = pair(crate::remote::auth::DevicePermission::View);
@@ -13579,7 +14681,9 @@ mod tests {
         });
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let post = |path: &'static str, bearer: Option<&str>, body: serde_json::Value| {
-            let mut request = http.post(format!("http://{addr}/api/v1/push/{path}")).json(&body);
+            let mut request = http
+                .post(format!("http://{addr}/api/v1/push/{path}"))
+                .json(&body);
             if let Some(bearer) = bearer {
                 request = request.bearer_auth(bearer);
             }
@@ -13587,28 +14691,64 @@ mod tests {
         };
         let mute = serde_json::json!({"sessionRef": "mac:s1", "muted": true});
 
-        assert_eq!(post("session-mute", None, mute.clone()).await, StatusCode::UNAUTHORIZED);
-        assert_eq!(post("session-mute", Some(view.as_str()), mute.clone()).await, StatusCode::FORBIDDEN);
-        assert!(!state.push.store.is_session_muted("mac:s1"), "a View device cannot mute");
         assert_eq!(
-            post("session-mute", Some(control.as_str()), serde_json::json!({"sessionRef": "nocolon", "muted": true})).await,
+            post("session-mute", None, mute.clone()).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post("session-mute", Some(view.as_str()), mute.clone()).await,
+            StatusCode::FORBIDDEN
+        );
+        assert!(
+            !state.push.store.is_session_muted("mac:s1"),
+            "a View device cannot mute"
+        );
+        assert_eq!(
+            post(
+                "session-mute",
+                Some(control.as_str()),
+                serde_json::json!({"sessionRef": "nocolon", "muted": true})
+            )
+            .await,
             StatusCode::BAD_REQUEST
         );
-        assert_eq!(post("session-mute", Some(control.as_str()), mute).await, StatusCode::NO_CONTENT);
+        assert_eq!(
+            post("session-mute", Some(control.as_str()), mute).await,
+            StatusCode::NO_CONTENT
+        );
         assert!(state.push.store.is_session_muted("mac:s1"));
         assert_eq!(
-            post("session-mute", Some(control.as_str()), serde_json::json!({"sessionRef": "mac:s1", "muted": false})).await,
+            post(
+                "session-mute",
+                Some(control.as_str()),
+                serde_json::json!({"sessionRef": "mac:s1", "muted": false})
+            )
+            .await,
             StatusCode::NO_CONTENT
         );
         assert!(!state.push.store.is_session_muted("mac:s1"));
 
         let shown = serde_json::json!({"visible": true});
-        assert_eq!(post("panel-presence", None, shown.clone()).await, StatusCode::UNAUTHORIZED);
-        assert!(!state.panel_shown(std::time::Instant::now()));
-        assert_eq!(post("panel-presence", Some(control.as_str()), shown).await, StatusCode::NO_CONTENT);
-        assert!(state.panel_shown(std::time::Instant::now()), "the report holds pushes back");
         assert_eq!(
-            post("panel-presence", Some(control.as_str()), serde_json::json!({"visible": false})).await,
+            post("panel-presence", None, shown.clone()).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(!state.panel_shown(std::time::Instant::now()));
+        assert_eq!(
+            post("panel-presence", Some(control.as_str()), shown).await,
+            StatusCode::NO_CONTENT
+        );
+        assert!(
+            state.panel_shown(std::time::Instant::now()),
+            "the report holds pushes back"
+        );
+        assert_eq!(
+            post(
+                "panel-presence",
+                Some(control.as_str()),
+                serde_json::json!({"visible": false})
+            )
+            .await,
             StatusCode::NO_CONTENT
         );
         assert!(!state.panel_shown(std::time::Instant::now()));
@@ -13690,19 +14830,20 @@ mod tests {
         );
 
         let (live_id, _rx) = terminal_service.spawn_shell(80, 24).expect("live shell");
-        let live_selection: RemoteActiveDesktopSelection = serde_json::from_value(serde_json::json!({
-            "workspaceId": "default",
-            "sessionId": live_id,
-            "terminalTabs": [{
-                "id": "tab-live",
-                "label": "claude",
+        let live_selection: RemoteActiveDesktopSelection =
+            serde_json::from_value(serde_json::json!({
+                "workspaceId": "default",
                 "sessionId": live_id,
-                "agentType": "claude",
-                "running": false,
-                "providerSession": { "key": "session_id", "id": "prov-live" }
-            }]
-        }))
-        .expect("live publication decodes");
+                "terminalTabs": [{
+                    "id": "tab-live",
+                    "label": "claude",
+                    "sessionId": live_id,
+                    "agentType": "claude",
+                    "running": false,
+                    "providerSession": { "key": "session_id", "id": "prov-live" }
+                }]
+            }))
+            .expect("live publication decodes");
         state.set_active_selection(live_selection);
         let live = get_workspace_state(State(Arc::clone(&state)), headers.clone())
             .await
@@ -13720,23 +14861,27 @@ mod tests {
             .iter()
             .find(|tab| tab.session_id.as_deref() == Some(live_id.as_str()))
             .expect("live tab");
-        assert_eq!(live_tab.running, None, "desktop cannot publish a live backend as exited");
+        assert_eq!(
+            live_tab.running, None,
+            "desktop cannot publish a live backend as exited"
+        );
         let _ = terminal_service.close_session(&live_id).await;
 
         let gone = "pty-gone";
-        let exited_selection: RemoteActiveDesktopSelection = serde_json::from_value(serde_json::json!({
-            "workspaceId": "default",
-            "sessionId": gone,
-            "terminalTabs": [{
-                "id": "tab-gone",
-                "label": "claude",
+        let exited_selection: RemoteActiveDesktopSelection =
+            serde_json::from_value(serde_json::json!({
+                "workspaceId": "default",
                 "sessionId": gone,
-                "agentType": "claude",
-                "running": false,
-                "providerSession": { "key": "session_id", "id": "prov-exited" }
-            }]
-        }))
-        .expect("exited publication decodes");
+                "terminalTabs": [{
+                    "id": "tab-gone",
+                    "label": "claude",
+                    "sessionId": gone,
+                    "agentType": "claude",
+                    "running": false,
+                    "providerSession": { "key": "session_id", "id": "prov-exited" }
+                }]
+            }))
+            .expect("exited publication decodes");
         assert_eq!(exited_selection.terminal_tabs[0].running, Some(false));
         state.set_active_selection(exited_selection);
         let exited = get_workspace_state(State(Arc::clone(&state)), headers)
@@ -13748,11 +14893,16 @@ mod tests {
             .iter()
             .find(|row| row.session_id == gone)
             .expect("absent published session is synthesized");
-        assert!(!row.running, "an absent published session keeps running false");
+        assert!(
+            !row.running,
+            "an absent published session keeps running false"
+        );
         let tab = &exited.active_context.terminal_tabs[0];
         assert_eq!(tab.running, Some(false));
         assert_eq!(
-            tab.provider_session.as_ref().map(|provider| provider.id.as_str()),
+            tab.provider_session
+                .as_ref()
+                .map(|provider| provider.id.as_str()),
             Some("prov-exited")
         );
     }
@@ -14413,11 +15563,7 @@ mod tests {
         drop(listener);
         let _ = std::fs::remove_file(&path);
 
-        let pty = fixture
-            .owner
-            .terminal_service()
-            .get_session(id)
-            .unwrap();
+        let pty = fixture.owner.terminal_service().get_session(id).unwrap();
         assert_eq!(pty.pid(), Some(pid));
 
         let fd = pty.raw_master_fd().unwrap();
@@ -14530,7 +15676,8 @@ mod tests {
             tokio::time::timeout(
                 Duration::from_secs(5),
                 socket.close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                    code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
+                    code:
+                        tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
                     reason: "client clean close".into(),
                 })),
             )
@@ -14567,17 +15714,29 @@ mod tests {
                 "gateway must send close acknowledgement frame; socket drain error: {:?}",
                 drain_error
             );
-            assert_eq!(ack_code, Some(1000), "ack close code must match client frame");
+            assert_eq!(
+                ack_code,
+                Some(1000),
+                "ack close code must match client frame"
+            );
 
             // PTY session must remain running and registered on the daemon service.
             let pty = fixture.owner.terminal_service().get_session(&id);
-            assert!(pty.is_some(), "PTY session must survive client socket close");
+            assert!(
+                pty.is_some(),
+                "PTY session must survive client socket close"
+            );
             let pty = pty.unwrap();
-            assert!(!pty.is_reaped(), "PTY process must not be reaped by socket close");
+            assert!(
+                !pty.is_reaped(),
+                "PTY process must not be reaped by socket close"
+            );
         };
 
         let result = std::panic::AssertUnwindSafe(test_body).catch_unwind().await;
-        let cleanup_result = std::panic::AssertUnwindSafe(fixture.cleanup()).catch_unwind().await;
+        let cleanup_result = std::panic::AssertUnwindSafe(fixture.cleanup())
+            .catch_unwind()
+            .await;
         if let Err(payload) = result {
             if let Err(cleanup_err) = cleanup_result {
                 eprintln!("test panicked and cleanup also panicked: {:?}", cleanup_err);
@@ -14622,11 +15781,7 @@ mod tests {
         drop(listener);
         let _ = std::fs::remove_file(&path);
 
-        let pty = fixture
-            .owner
-            .terminal_service()
-            .get_session(&id)
-            .unwrap();
+        let pty = fixture.owner.terminal_service().get_session(&id).unwrap();
         let fd = pty.raw_master_fd().unwrap();
         let fill = [b'x'; 65536];
         loop {
@@ -14643,9 +15798,18 @@ mod tests {
         let mut observation = machine_input_probe::Observation::register(&id);
 
         // Saturate input buffer
-        socket.send(Message::Binary(b"S1\n".to_vec().into())).await.unwrap();
-        socket.send(Message::Binary(b"S2\n".to_vec().into())).await.unwrap();
-        socket.send(Message::Binary(b"S3\n".to_vec().into())).await.unwrap();
+        socket
+            .send(Message::Binary(b"S1\n".to_vec().into()))
+            .await
+            .unwrap();
+        socket
+            .send(Message::Binary(b"S2\n".to_vec().into()))
+            .await
+            .unwrap();
+        socket
+            .send(Message::Binary(b"S3\n".to_vec().into()))
+            .await
+            .unwrap();
 
         tokio::time::timeout(
             Duration::from_secs(3),
@@ -14688,11 +15852,21 @@ mod tests {
 
         let reaped = pty.is_reaped();
         fixture.cleanup().await;
-        assert!(observed_ack, "gateway must send close acknowledgement frame under saturation");
-        assert_eq!(ack_code, Some(1000), "ack close code must match client frame");
+        assert!(
+            observed_ack,
+            "gateway must send close acknowledgement frame under saturation"
+        );
+        assert_eq!(
+            ack_code,
+            Some(1000),
+            "ack close code must match client frame"
+        );
 
         // PTY must survive
-        assert!(!reaped, "PTY process must not be reaped by saturated socket close");
+        assert!(
+            !reaped,
+            "PTY process must not be reaped by saturated socket close"
+        );
     }
 
     #[test]
@@ -14743,7 +15917,9 @@ mod tests {
             WorkspaceRegistry::new(),
         ));
         *state.agent_history_home.write() = Some(home.clone());
-        let pin = state.auth_manager.create_pairing_code(DevicePermission::Control);
+        let pin = state
+            .auth_manager
+            .create_pairing_code(DevicePermission::Control);
         let (token, _device) = state
             .auth_manager
             .exchange_pairing_code(&pin, "agent-remote-miss-device")
@@ -14797,12 +15973,20 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        let sessions = home.join(".omo").join("agent").join("sessions").join("--proj--");
+        let sessions = home
+            .join(".omo")
+            .join("agent")
+            .join("sessions")
+            .join("--proj--");
         std::fs::create_dir_all(&sessions).expect("create sessions dir");
         let session_id = "01a0d650-db7a-7817-a21b-7be552a81e89";
         let transcript = sessions.join(format!("2026-09-25T00-00-00-000Z_{session_id}.jsonl"));
         let mut file = std::fs::File::create(&transcript).expect("create transcript");
-        writeln!(file, r#"{{"type":"session","id":"{session_id}","cwd":"/proj"}}"#).unwrap();
+        writeln!(
+            file,
+            r#"{{"type":"session","id":"{session_id}","cwd":"/proj"}}"#
+        )
+        .unwrap();
         writeln!(
             file,
             r#"{{"type":"message","id":"u1","message":{{"role":"user","content":[{{"type":"text","text":"what changed in the parser?"}}]}}}}"#
@@ -14825,7 +16009,9 @@ mod tests {
         let registry = WorkspaceRegistry::new();
         let state = Arc::new(RemoteGatewayState::new(terminal_service, registry));
         *state.agent_history_home.write() = Some(home.clone());
-        let pin = state.auth_manager.create_pairing_code(DevicePermission::Control);
+        let pin = state
+            .auth_manager
+            .create_pairing_code(DevicePermission::Control);
         let (token, _device) = state
             .auth_manager
             .exchange_pairing_code(&pin, "agent-history-device")
@@ -14855,7 +16041,11 @@ mod tests {
         assert_eq!(ok.status(), StatusCode::OK);
         let body: serde_json::Value = ok.json().await.expect("json body");
         let items = body["items"].as_array().expect("items array");
-        assert_eq!(items.len(), 2, "only the two message records are the conversation");
+        assert_eq!(
+            items.len(),
+            2,
+            "only the two message records are the conversation"
+        );
         assert_eq!(items[0]["role"], "user");
         assert_eq!(items[0]["text"], "what changed in the parser?");
         assert_eq!(items[1]["role"], "assistant");
@@ -14875,7 +16065,9 @@ mod tests {
         assert_eq!(traversal.status(), StatusCode::BAD_REQUEST);
 
         let missing = client
-            .get(format!("http://{addr}/api/v1/agent-history/00000000-0000-0000-0000-000000000000"))
+            .get(format!(
+                "http://{addr}/api/v1/agent-history/00000000-0000-0000-0000-000000000000"
+            ))
             .header("Authorization", format!("Bearer {token}"))
             .send()
             .await
@@ -14983,7 +16175,9 @@ mod tests {
             WorkspaceRegistry::new(),
         ));
         *state.agent_history_home.write() = Some(home.clone());
-        let pin = state.auth_manager.create_pairing_code(DevicePermission::Control);
+        let pin = state
+            .auth_manager
+            .create_pairing_code(DevicePermission::Control);
         let (token, _device) = state
             .auth_manager
             .exchange_pairing_code(&pin, "agent-cwd-device")
@@ -15026,7 +16220,9 @@ mod tests {
         );
 
         let response = client
-            .get(format!("http://{addr}/api/v1/agent-history/{ferryx_session_id}"))
+            .get(format!(
+                "http://{addr}/api/v1/agent-history/{ferryx_session_id}"
+            ))
             .header("Authorization", format!("Bearer {token}"))
             .send()
             .await
@@ -15147,7 +16343,9 @@ mod tests {
             WorkspaceRegistry::new(),
         ));
         *state1.agent_history_home.write() = Some(home.clone());
-        let pin1 = state1.auth_manager.create_pairing_code(DevicePermission::Control);
+        let pin1 = state1
+            .auth_manager
+            .create_pairing_code(DevicePermission::Control);
         let (token1, _device1) = state1
             .auth_manager
             .exchange_pairing_code(&pin1, "agent-shared-cwd-device-1")
@@ -15171,7 +16369,9 @@ mod tests {
         // 1. When two sessions share the cwd, resolving a non-matching session id must NOT return 200 OK
         // and must not return the transcript text.
         let response1 = client
-            .get(format!("http://{addr1}/api/v1/agent-history/{ferryx_session_1}"))
+            .get(format!(
+                "http://{addr1}/api/v1/agent-history/{ferryx_session_1}"
+            ))
             .header("Authorization", format!("Bearer {token1}"))
             .send()
             .await
@@ -15200,7 +16400,9 @@ mod tests {
             WorkspaceRegistry::new(),
         ));
         *state2.agent_history_home.write() = Some(home.clone());
-        let pin2 = state2.auth_manager.create_pairing_code(DevicePermission::Control);
+        let pin2 = state2
+            .auth_manager
+            .create_pairing_code(DevicePermission::Control);
         let (token2, _device2) = state2
             .auth_manager
             .exchange_pairing_code(&pin2, "agent-shared-cwd-device-2")
@@ -15220,7 +16422,9 @@ mod tests {
         });
 
         let response2 = client
-            .get(format!("http://{addr2}/api/v1/agent-history/{ferryx_session_1}"))
+            .get(format!(
+                "http://{addr2}/api/v1/agent-history/{ferryx_session_1}"
+            ))
             .header("Authorization", format!("Bearer {token2}"))
             .send()
             .await
@@ -15252,7 +16456,11 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        let sessions = home.join(".omo").join("agent").join("sessions").join("--proj--");
+        let sessions = home
+            .join(".omo")
+            .join("agent")
+            .join("sessions")
+            .join("--proj--");
         std::fs::create_dir_all(&sessions).expect("create sessions dir");
         let session_id = "01a0d650-db7a-7817-a21b-7be552a81e89";
         let transcript = sessions.join(format!("2026-09-25T00-00-00-000Z_{session_id}.jsonl"));
@@ -15270,7 +16478,9 @@ mod tests {
         let registry = WorkspaceRegistry::new();
         let state = Arc::new(RemoteGatewayState::new(terminal_service, registry));
         *state.agent_history_home.write() = Some(home.clone());
-        let pin = state.auth_manager.create_pairing_code(DevicePermission::Control);
+        let pin = state
+            .auth_manager
+            .create_pairing_code(DevicePermission::Control);
         let (token, _device) = state
             .auth_manager
             .exchange_pairing_code(&pin, "agent-pager-device")
@@ -15302,10 +16512,25 @@ mod tests {
             .await
             .expect("first json body");
         let first_items = first_body["items"].as_array().expect("items array");
-        assert_eq!(first_items.len(), 2, "limit=2 must return the newest two messages");
-        assert_eq!(first_items[0]["ordinal"].as_u64(), Some(3_u64), "ordinal 3 expected");
-        assert_eq!(first_items[1]["ordinal"].as_u64(), Some(4_u64), "ordinal 4 expected");
-        assert!(first_body["partial"].as_bool() == Some(true), "older history remains");
+        assert_eq!(
+            first_items.len(),
+            2,
+            "limit=2 must return the newest two messages"
+        );
+        assert_eq!(
+            first_items[0]["ordinal"].as_u64(),
+            Some(3_u64),
+            "ordinal 3 expected"
+        );
+        assert_eq!(
+            first_items[1]["ordinal"].as_u64(),
+            Some(4_u64),
+            "ordinal 4 expected"
+        );
+        assert!(
+            first_body["partial"].as_bool() == Some(true),
+            "older history remains"
+        );
         assert!(
             first_body["nextCursor"].as_u64() == Some(3_u64),
             "nextCursor is the oldest returned ordinal"
@@ -15322,10 +16547,25 @@ mod tests {
             .await
             .expect("second json body");
         let second_items = second_body["items"].as_array().expect("items array");
-        assert_eq!(second_items.len(), 2, "cursor=3 must return the two older messages");
-        assert_eq!(second_items[0]["ordinal"].as_u64(), Some(1_u64), "ordinal 1 expected");
-        assert_eq!(second_items[1]["ordinal"].as_u64(), Some(2_u64), "ordinal 2 expected");
-        assert!(second_body["partial"].as_bool() == Some(true), "older history remains");
+        assert_eq!(
+            second_items.len(),
+            2,
+            "cursor=3 must return the two older messages"
+        );
+        assert_eq!(
+            second_items[0]["ordinal"].as_u64(),
+            Some(1_u64),
+            "ordinal 1 expected"
+        );
+        assert_eq!(
+            second_items[1]["ordinal"].as_u64(),
+            Some(2_u64),
+            "ordinal 2 expected"
+        );
+        assert!(
+            second_body["partial"].as_bool() == Some(true),
+            "older history remains"
+        );
         assert!(
             second_body["nextCursor"].as_u64() == Some(1_u64),
             "nextCursor is the oldest returned ordinal"
@@ -15342,10 +16582,24 @@ mod tests {
             .await
             .expect("final json body");
         let final_items = final_body["items"].as_array().expect("items array");
-        assert_eq!(final_items.len(), 1, "cursor=1 must return only the oldest message");
-        assert_eq!(final_items[0]["ordinal"].as_u64(), Some(0_u64), "ordinal 0 expected");
-        assert!(final_body["partial"].as_bool() == Some(false), "oldest message included");
-        assert!(final_body["nextCursor"].is_null(), "no older history means no cursor");
+        assert_eq!(
+            final_items.len(),
+            1,
+            "cursor=1 must return only the oldest message"
+        );
+        assert_eq!(
+            final_items[0]["ordinal"].as_u64(),
+            Some(0_u64),
+            "ordinal 0 expected"
+        );
+        assert!(
+            final_body["partial"].as_bool() == Some(false),
+            "oldest message included"
+        );
+        assert!(
+            final_body["nextCursor"].is_null(),
+            "no older history means no cursor"
+        );
 
         let _ = stop_tx.send(());
         let _ = server_task.await;
@@ -15364,7 +16618,11 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        let sessions = home.join(".omo").join("agent").join("sessions").join("--proj--");
+        let sessions = home
+            .join(".omo")
+            .join("agent")
+            .join("sessions")
+            .join("--proj--");
         std::fs::create_dir_all(&sessions).expect("create sessions dir");
         let session_id = "01a0d650-db7a-7817-a21b-7be552a81e90";
         let transcript = sessions.join(format!("2026-09-25T00-00-00-000Z_{session_id}.jsonl"));
@@ -15382,7 +16640,9 @@ mod tests {
         let registry = WorkspaceRegistry::new();
         let state = Arc::new(RemoteGatewayState::new(terminal_service, registry));
         *state.agent_history_home.write() = Some(home.clone());
-        let pin = state.auth_manager.create_pairing_code(DevicePermission::Control);
+        let pin = state
+            .auth_manager
+            .create_pairing_code(DevicePermission::Control);
         let (token, _device) = state
             .auth_manager
             .exchange_pairing_code(&pin, "agent-long-pager-device")
@@ -15404,7 +16664,8 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
         let mut collected_ordinals: Vec<u64> = Vec::new();
-        let mut text_by_ordinal: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+        let mut text_by_ordinal: std::collections::HashMap<u64, String> =
+            std::collections::HashMap::new();
         let mut next_cursor: Option<u64> = None;
         let mut page_count: usize = 0;
 
@@ -15482,7 +16743,10 @@ mod tests {
             }
         }
 
-        assert_eq!(page_count, 16, "exactly 16 pages expected for 3200 messages / 200 per page");
+        assert_eq!(
+            page_count, 16,
+            "exactly 16 pages expected for 3200 messages / 200 per page"
+        );
 
         let mut sorted_ordinals = collected_ordinals.clone();
         sorted_ordinals.sort_unstable();
@@ -15568,13 +16832,16 @@ mod tests {
         let (active_supervision_tx, active_supervision_rx) = tokio::sync::oneshot::channel();
         let mock_server_task = tokio::spawn(async move {
             if let Ok((stream, _)) = listener.accept().await {
-                let has_auth_header = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let has_auth_header =
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let has_auth_header_cb = std::sync::Arc::clone(&has_auth_header);
-                let callback = crate::remote::InspectHandshake(move |req: &tokio_tungstenite::tungstenite::handshake::server::Request| {
-                    if req.headers().contains_key("authorization") {
-                        has_auth_header_cb.store(true, std::sync::atomic::Ordering::SeqCst);
-                    }
-                });
+                let callback = crate::remote::InspectHandshake(
+                    move |req: &tokio_tungstenite::tungstenite::handshake::server::Request| {
+                        if req.headers().contains_key("authorization") {
+                            has_auth_header_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    },
+                );
                 if let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await {
                     let is_token = has_auth_header.load(std::sync::atomic::Ordering::SeqCst);
                     let mut authed = is_token;
@@ -15583,12 +16850,26 @@ mod tests {
                             "nonce": "test-nonce-12345",
                             "timestamp": 1_700_000_000u64,
                         });
-                        if ws.send(tokio_tungstenite::tungstenite::Message::Text(challenge.to_string().into())).await.is_ok() {
-                            if let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_auth))) = ws.next().await {
+                        if ws
+                            .send(tokio_tungstenite::tungstenite::Message::Text(
+                                challenge.to_string().into(),
+                            ))
+                            .await
+                            .is_ok()
+                        {
+                            if let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_auth))) =
+                                ws.next().await
+                            {
                                 let resp = serde_json::json!({
                                     "success": true,
                                 });
-                                if ws.send(tokio_tungstenite::tungstenite::Message::Text(resp.to_string().into())).await.is_ok() {
+                                if ws
+                                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                                        resp.to_string().into(),
+                                    ))
+                                    .await
+                                    .is_ok()
+                                {
                                     authed = true;
                                 }
                             }
@@ -15600,15 +16881,23 @@ mod tests {
                         while let Some(Ok(msg)) = ws.next().await {
                             if let tokio_tungstenite::tungstenite::Message::Text(txt) = msg {
                                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
-                                    let pin = val.get("pin").and_then(|v| v.as_str()).unwrap_or("123456");
-                                    let machine_id = val.get("machineId").and_then(|v| v.as_str()).unwrap_or("m-test");
+                                    let pin =
+                                        val.get("pin").and_then(|v| v.as_str()).unwrap_or("123456");
+                                    let machine_id = val
+                                        .get("machineId")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("m-test");
                                     let ack = serde_json::json!({
                                         "generation": 1,
                                         "pin": pin,
                                         "machineId": machine_id,
                                         "status": "registered",
                                     });
-                                    let _ = ws.send(tokio_tungstenite::tungstenite::Message::Text(ack.to_string().into())).await;
+                                    let _ = ws
+                                        .send(tokio_tungstenite::tungstenite::Message::Text(
+                                            ack.to_string().into(),
+                                        ))
+                                        .await;
                                     let _ = active_supervision_tx.send(());
                                     // Service socket until closed
                                     while let Some(Ok(_)) = ws.next().await {}
@@ -15623,13 +16912,10 @@ mod tests {
         cleanup_guard.tasks.push(mock_server_task);
 
         // 2. prepare_relay validates relay URL, loads identity, and builds client.
-        let client_1 = RemoteServerHandle::prepare_relay(
-            Arc::clone(&state),
-            Some(&relay_url),
-            gateway_addr,
-        )
-        .await
-        .expect("prepare_relay must succeed with owned loopback URL");
+        let client_1 =
+            RemoteServerHandle::prepare_relay(Arc::clone(&state), Some(&relay_url), gateway_addr)
+                .await
+                .expect("prepare_relay must succeed with owned loopback URL");
 
         assert_eq!(
             client_1.pairing_coordinator().state(),
@@ -15654,7 +16940,10 @@ mod tests {
             let p = pairing.as_ref().expect("pairing coordinator published");
             (p.coordinator.clone(), p.epoch)
         };
-        assert!(state.relay_client.read().is_some(), "relay_client published");
+        assert!(
+            state.relay_client.read().is_some(),
+            "relay_client published"
+        );
         assert!(handle.relay_task.is_some(), "relay_task active");
 
         // 4. Trigger pairing generation; prove client consumed auth success, received internal
@@ -15670,25 +16959,31 @@ mod tests {
                 )
                 .await
         });
-        cleanup_guard.tasks.push(tokio::spawn(async move { let _ = reg_task.await; }));
+        cleanup_guard.tasks.push(tokio::spawn(async move {
+            let _ = reg_task.await;
+        }));
 
-        let supervision_res = tokio::time::timeout(std::time::Duration::from_secs(5), active_supervision_rx).await;
-        assert!(supervision_res.is_ok(), "active supervision post-auth event timed out");
+        let supervision_res =
+            tokio::time::timeout(std::time::Duration::from_secs(5), active_supervision_rx).await;
+        assert!(
+            supervision_res.is_ok(),
+            "active supervision post-auth event timed out"
+        );
 
         // 5. Second registration replaces supervisor, aborts active task, advances epoch.
-        let client_2 = RemoteServerHandle::prepare_relay(
-            Arc::clone(&state),
-            Some(&relay_url),
-            gateway_addr,
-        )
-        .await
-        .expect("second prepare_relay succeeds");
+        let client_2 =
+            RemoteServerHandle::prepare_relay(Arc::clone(&state), Some(&relay_url), gateway_addr)
+                .await
+                .expect("second prepare_relay succeeds");
 
         let prev_task = handle.replace_relay(Arc::clone(&state), client_2);
         assert!(prev_task.is_some(), "second replace returns previous task");
-        let join_res = tokio::time::timeout(std::time::Duration::from_secs(5), prev_task.unwrap()).await;
+        let join_res =
+            tokio::time::timeout(std::time::Duration::from_secs(5), prev_task.unwrap()).await;
         assert!(join_res.is_ok(), "previous task join timed out");
-        let join_err = join_res.unwrap().expect_err("previous task must be aborted");
+        let join_err = join_res
+            .unwrap()
+            .expect_err("previous task must be aborted");
         assert!(join_err.is_cancelled(), "previous task was cancelled");
 
         let epoch_2 = {
@@ -15696,7 +16991,10 @@ mod tests {
             let p = pairing.as_ref().expect("pairing coordinator updated");
             p.epoch
         };
-        assert!(epoch_2 > epoch_1, "epoch must monotonically advance on replacement");
+        assert!(
+            epoch_2 > epoch_1,
+            "epoch must monotonically advance on replacement"
+        );
 
         // 6. Teardown clears both pairing coordinator and relay_client under epoch ownership.
         let last_task = handle.stop();
@@ -15707,8 +17005,14 @@ mod tests {
             assert!(join_err.is_cancelled(), "last task was cancelled");
         }
 
-        assert!(state.relay_pairing.read().is_none(), "relay_pairing cleared on stop");
-        assert!(state.relay_client.read().is_none(), "relay_client cleared on stop");
+        assert!(
+            state.relay_pairing.read().is_none(),
+            "relay_pairing cleared on stop"
+        );
+        assert!(
+            state.relay_client.read().is_none(),
+            "relay_client cleared on stop"
+        );
 
         // 7. Stale epoch isolation: a retired predecessor handle cannot clear newer state.
         let (stale_shutdown_tx, _) = tokio::sync::oneshot::channel();
@@ -15726,13 +17030,21 @@ mod tests {
             epoch: next_epoch,
         });
         *state.relay_client.write() = Some(crate::remote::relay_client::RelayClient::with_gateway(
-            &relay_url, "dummy", gateway_addr.to_string(),
+            &relay_url,
+            "dummy",
+            gateway_addr.to_string(),
         ));
 
         let _ = stale_handle.stop();
 
-        assert!(state.relay_pairing.read().is_some(), "stale handle must not clear newer pairing");
-        assert!(state.relay_client.read().is_some(), "stale handle must not clear newer client");
+        assert!(
+            state.relay_pairing.read().is_some(),
+            "stale handle must not clear newer pairing"
+        );
+        assert!(
+            state.relay_client.read().is_some(),
+            "stale handle must not clear newer client"
+        );
 
         *state.relay_pairing.write() = None;
         *state.relay_client.write() = None;
@@ -15787,7 +17099,9 @@ mod tests {
 
         // Control: a local pane with this cwd still binds the lone store via the cwd fallback.
         assert!(
-            reference_chat_session_jsonl(&state, &identity).await.is_some(),
+            reference_chat_session_jsonl(&state, &identity)
+                .await
+                .is_some(),
             "the fixture must reach the cwd fallback for a local session"
         );
 
@@ -15824,7 +17138,10 @@ mod tests {
 
     #[tokio::test]
     async fn prepare_relay_failure_preserves_existing_supervisor_and_state() {
-        let temp_dir = std::env::temp_dir().join(format!("test_prepare_err_preserves_{}", uuid::Uuid::new_v4()));
+        let temp_dir = std::env::temp_dir().join(format!(
+            "test_prepare_err_preserves_{}",
+            uuid::Uuid::new_v4()
+        ));
         std::fs::create_dir_all(&temp_dir).unwrap();
 
         // The auth store's parent directory doubles as the identity directory, so the
@@ -15887,9 +17204,13 @@ mod tests {
             Arc::clone(&state),
             Some("not-a-valid-url"),
             dummy_addr,
-        ).await;
+        )
+        .await;
 
-        assert!(result.is_err(), "Invalid relay url should fail prepare_relay");
+        assert!(
+            result.is_err(),
+            "Invalid relay url should fail prepare_relay"
+        );
         // State must remain unmutated on error: existing coordinator and epoch preserved
         let current_epoch = state
             .relay_pairing
@@ -15899,7 +17220,10 @@ mod tests {
             .epoch;
         assert_eq!(current_epoch, initial_epoch);
         // Initial relay task must still be running (abort notifier not fired)
-        assert!(abort_notify_rx.try_recv().is_err(), "initial task must not have been dropped");
+        assert!(
+            abort_notify_rx.try_recv().is_err(),
+            "initial task must not have been dropped"
+        );
         assert!(handle.relay_task.as_ref().is_some_and(|t| !t.is_finished()));
 
         // Clean up: stopping the handle must abort the supervisor task, whose drop guard then
@@ -15914,7 +17238,10 @@ mod tests {
 
     #[tokio::test]
     async fn prepare_and_replace_relay_preserves_listener_continuity() {
-        let temp_dir = std::env::temp_dir().join(format!("test_prepare_replace_existing_{}", uuid::Uuid::new_v4()));
+        let temp_dir = std::env::temp_dir().join(format!(
+            "test_prepare_replace_existing_{}",
+            uuid::Uuid::new_v4()
+        ));
         std::fs::create_dir_all(&temp_dir).unwrap();
 
         // Same identity isolation as the failure test: auth store inside the temp dir.
@@ -15935,10 +17262,16 @@ mod tests {
         let fake_relay_url = format!("ws://{fake_relay_addr}");
 
         // Spawn mock relay accepting control WS and completing challenge handshake
-        let (handshake_completed_tx, handshake_completed_rx) = tokio::sync::oneshot::channel::<()>();
+        let (handshake_completed_tx, handshake_completed_rx) =
+            tokio::sync::oneshot::channel::<()>();
         let fake_relay_server = tokio::spawn(async move {
-            let (tcp, _) = fake_relay_listener.accept().await.expect("relay listener accept");
-            let mut socket = tokio_tungstenite::accept_async(tcp).await.expect("relay ws accept");
+            let (tcp, _) = fake_relay_listener
+                .accept()
+                .await
+                .expect("relay listener accept");
+            let mut socket = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("relay ws accept");
             let now_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -15963,7 +17296,7 @@ mod tests {
                 .expect("control auth frame ok");
             let auth: crate::remote::protocol::ControlAuth =
                 serde_json::from_str(frame.to_text().expect("auth text"))
-                .expect("deserialize auth");
+                    .expect("deserialize auth");
             assert!(!auth.machine_id.is_empty(), "machine_id must be populated");
             assert!(crate::remote::auth::verify_control_challenge(
                 &auth.public_key,
@@ -15986,7 +17319,9 @@ mod tests {
                 .await
                 .expect("send auth response");
 
-            handshake_completed_tx.send(()).expect("send handshake done");
+            handshake_completed_tx
+                .send(())
+                .expect("send handshake done");
             // Hold the control channel open until the test aborts this task. Classify the
             // terminal event explicitly: the aborted client drops its socket without a close
             // handshake (tungstenite reports that as a protocol reset), while any other error
@@ -16083,7 +17418,10 @@ mod tests {
         .expect("prepare_relay should succeed for local fake relay");
 
         // Prior to replace, state pairing remains the initial one
-        assert_eq!(state.relay_pairing.read().as_ref().unwrap().epoch, initial_epoch);
+        assert_eq!(
+            state.relay_pairing.read().as_ref().unwrap().epoch,
+            initial_epoch
+        );
 
         // 3. Replace relay: this must abort old task and replace coordinator & epoch
         handle.replace_relay(Arc::clone(&state), new_client);
@@ -16125,7 +17463,10 @@ mod tests {
 
         // 4. Stopping handle must clear pairing only when matching epoch, and stop listener
         handle.stop();
-        assert!(state.relay_pairing.read().is_none(), "pairing must be cleared on stop");
+        assert!(
+            state.relay_pairing.read().is_none(),
+            "pairing must be cleared on stop"
+        );
 
         // Server task must actually finish on the handle's shutdown signal: discarding the
         // timeout result would leave listener continuity cleanup unproven.

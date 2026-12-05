@@ -11,6 +11,7 @@ import { MailSecurityPane } from "./mail_security";
 import { MailSignaturesPane } from "./mail_signatures";
 import type { PaneDefinition, SettingValue } from "./models";
 import { mailSettingsStore } from "./store";
+import { ConfirmProvider } from "../app/components/ui/ConfirmDialog";
 
 /** The Mail settings panes, in Maho's order and with its titles. */
 export const MAIL_SETTINGS_PANES: readonly PaneDefinition[] = [
@@ -41,12 +42,17 @@ export function MailSettings({ initialPane, onClose }: { initialPane: string; on
   const pane = MAIL_SETTINGS_PANES.find((candidate) => candidate.key === current) ?? MAIL_SETTINGS_PANES[1];
   const store = mailSettingsStore;
   return (
-    <div className="absolute inset-0 z-50 flex bg-background" data-testid="mail-settings" role="dialog" aria-label="Mail settings">
-      <nav className="flex w-52 shrink-0 flex-col gap-0.5 border-r border-border p-3" aria-label="Mail settings sections">
+    <ConfirmProvider>
+    <div className="absolute inset-0 z-50 flex flex-col bg-background md:flex-row" data-testid="mail-settings" role="dialog" aria-label="Mail settings">
+      {/* A phone stacks the sections as one scrolling row above the pane; wider panes keep a sidebar. */}
+      <nav
+        className="flex shrink-0 gap-0.5 overflow-x-auto border-b border-border p-2 md:w-52 md:flex-col md:overflow-visible md:border-b-0 md:border-r md:p-3"
+        aria-label="Mail settings sections"
+      >
         <button
           type="button"
           onClick={onClose}
-          className="mb-2 flex items-center gap-2 rounded-md px-2 py-1.5 text-sm text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+          className="flex shrink-0 items-center gap-2 rounded-md px-2 py-1.5 text-sm text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:min-h-11 md:mb-2"
         >
           <ArrowLeft className="size-4" aria-hidden="true" />
           Back to mail
@@ -58,7 +64,7 @@ export function MailSettings({ initialPane, onClose }: { initialPane: string; on
             aria-current={candidate.key === pane.key ? "page" : undefined}
             onClick={() => setCurrent(candidate.key)}
             className={cn(
-              "rounded-md px-2 py-1.5 text-left text-sm",
+              "shrink-0 whitespace-nowrap rounded-md px-2 py-1.5 text-left text-sm pointer-coarse:min-h-11 pointer-coarse:min-w-11",
               candidate.key === pane.key ? "bg-primary/12 text-foreground" : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
             )}
           >
@@ -76,5 +82,6 @@ export function MailSettings({ initialPane, onClose }: { initialPane: string; on
         {pane.key === "mail-security" ? <MailSecurityPane pane={pane} store={store} /> : null}
       </div>
     </div>
+    </ConfirmProvider>
   );
 }

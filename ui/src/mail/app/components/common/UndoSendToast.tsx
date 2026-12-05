@@ -81,7 +81,7 @@ export function UndoSendToast({ delaySeconds, onUndo, onComplete, offsetIndex = 
         <button
           type="button"
           onClick={handleUndo}
-          className="mail-pressable flex h-8 items-center rounded-lg bg-primary px-3.5 text-xs font-semibold text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+          className="mail-pressable flex h-8 items-center rounded-lg bg-primary px-3.5 text-xs font-semibold text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 pointer-coarse:h-11"
         >
           Undo
         </button>

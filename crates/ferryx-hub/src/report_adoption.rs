@@ -127,8 +127,8 @@ async fn adopt(pool: &SqlitePool, request: &Request, found: OwnMessage) -> Resul
         .execute(&mut *tx).await?.last_insert_rowid();
     sqlx::query("INSERT INTO report_delivery_parts(outbox_id, report_id, report_json) VALUES(?, ?, ?)")
         .bind(id).bind(&report.id).bind(encoded).execute(&mut *tx).await?;
-    sqlx::query("INSERT OR IGNORE INTO delivered_alerts(slack_channel, slack_ts, source, sender, subject,
-            topic_key, alert_ref, created_at) VALUES(?, ?, ?, NULL, ?, ?, ?, ?)")
+    sqlx::query("INSERT OR IGNORE INTO delivered_alerts(platform, channel, message_id, source, sender, subject,
+            topic_key, alert_ref, created_at) VALUES('slack', ?, ?, ?, NULL, ?, ?, ?, ?)")
         .bind(&message.channel).bind(&message.ts).bind(&report.source).bind(&report.body)
         .bind(&report.topic_key).bind(&report.id).bind(&now).execute(&mut *tx).await?;
     tx.commit().await?;

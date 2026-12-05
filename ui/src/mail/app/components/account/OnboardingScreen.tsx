@@ -10,7 +10,7 @@ export function OnboardingScreen({ onAccountAdded }: OnboardingScreenProps) {
   const { t } = useTranslation();
 
   return (
-    <main className="relative flex min-h-screen bg-background text-foreground">
+    <main className="relative flex min-h-full bg-background text-foreground">
       <div className="absolute inset-x-0 top-0 h-8 shrink-0" data-tauri-drag-region />
       <div className="flex w-full justify-center overflow-y-auto px-4 pb-6 pt-12 sm:px-6 sm:pb-8 sm:pt-14">
         <div className="flex w-full max-w-md flex-col justify-center gap-6">

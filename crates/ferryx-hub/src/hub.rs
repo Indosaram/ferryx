@@ -139,21 +139,35 @@ impl Hub {
         })
     }
 
-    fn owner_id(&self) -> String {
+    /// The platform owner traffic goes to: `discord` when configured, Slack otherwise.
+    fn home_platform(&self) -> String {
         self.config
-            .owner_slack_id
-            .clone()
+            .home_platform
+            .as_deref()
+            .unwrap_or("slack")
+            .to_owned()
+    }
+
+    /// The owner's id on the home platform. Discord DMs address the user id as the channel,
+    /// exactly as Slack DMs address the user id, so both platforms post the same way.
+    fn owner_id(&self) -> String {
+        let configured = if self.home_platform().eq_ignore_ascii_case("discord") {
+            self.config.owner_discord_id.clone()
+        } else {
+            self.config.owner_slack_id.clone()
+        };
+        configured
             .filter(|id| !id.trim().is_empty())
             .unwrap_or_else(|| "owner".into())
     }
 
     /// Where anything that needs the owner to act goes: approval cards, questions, auto-answer
-    /// escalations, cron needs-you, credential and security alerts. Always the owner DM (the
-    /// owner id as the channel, which is how Slack accepts a DM post).
+    /// escalations, cron needs-you, credential and security alerts. Always the owner DM on the
+    /// home platform (the owner id as the channel).
     pub fn owner_session(&self) -> SessionKey {
         let owner = self.owner_id();
         SessionKey::new(
-            "slack",
+            self.home_platform(),
             None::<String>,
             owner.clone(),
             None::<String>,
@@ -161,17 +175,23 @@ impl Hub {
         )
     }
 
-    /// Where informational notices go (failures, results, auto-recovered cron jobs): the Slack
-    /// home channel, or the owner DM when no home channel is set, so nothing is lost.
+    /// Where informational notices go (failures, results, auto-recovered cron jobs): the home
+    /// channel of the home platform, or the owner DM when it has none, so nothing is lost.
     pub fn home_session(&self) -> SessionKey {
         let owner = self.owner_id();
-        let channel = self
-            .config
-            .slack_home_channel
-            .as_deref()
-            .and_then(crate::config::normalize_slack_home)
+        let platform = self.home_platform();
+        let configured = if platform.eq_ignore_ascii_case("discord") {
+            self.config.discord_home_channel.clone()
+        } else {
+            self.config
+                .slack_home_channel
+                .as_deref()
+                .and_then(crate::config::normalize_slack_home)
+        };
+        let channel = configured
+            .filter(|channel| !channel.trim().is_empty())
             .unwrap_or_else(|| owner.clone());
-        SessionKey::new("slack", None::<String>, channel, None::<String>, owner)
+        SessionKey::new(platform, None::<String>, channel, None::<String>, owner)
     }
 
     /// Apply one observer event. A notice that is not yet due arms a timer for its release
@@ -228,7 +248,12 @@ impl Hub {
         let report = notice_report(notice);
         let text = format!("{}\n{}", report.body, notice.text);
         let mut tx = self.pool.begin_write().await?;
-        let blocks = notice.approval.as_ref()
+        // Approval buttons are Slack Block Kit JSON; another platform posts the notice as text
+        // and its options are still answerable from the pane.
+        let blocks = notice
+            .approval
+            .as_ref()
+            .filter(|_| session.platform.eq_ignore_ascii_case("slack"))
             .and_then(|card| crate::chat::slack::approval_blocks(&text, card));
         let (_, id) = match blocks.as_ref().and_then(serde_json::Value::as_array) {
             Some(blocks) => crate::report_gate::queue_card_in(
@@ -241,7 +266,8 @@ impl Hub {
         if let (Some(id), true) = (id, owner_actionable(&notice.kind)) {
             // The notice's own message is where the owner answers it: record which pane the
             // reply belongs to in this same transaction, so a reply can never outrun the row.
-            crate::report_feedback::bind_notice(&mut tx, &report, id, notice).await?;
+            crate::report_feedback::bind_notice(&mut tx, &session.platform, &report, id, notice)
+                .await?;
         }
         tx.commit().await?;
         if let Some(id) = id {
@@ -506,6 +532,41 @@ mod tests {
         assert_eq!(session.channel_id, "C0C9XG5FP8W");
         assert_eq!(session.user_id, "UOWNER");
         assert_eq!(home.owner_session().channel_id, "UOWNER");
+    }
+
+    /// A Discord hub addresses its owner by Discord user id, and an unset home channel falls
+    /// back to that DM instead of the Slack one, so a Discord owner is never sent to Slack.
+    #[tokio::test]
+    async fn a_discord_hub_addresses_its_owner_on_discord() {
+        let pool = crate::storage::memory().await.unwrap();
+        let hub = hub_with(
+            pool,
+            std::time::Duration::ZERO,
+            HubConfig {
+                owner_slack_id: Some("UOWNER".into()),
+                owner_discord_id: Some("D123".into()),
+                home_platform: Some("discord".into()),
+                ..HubConfig::default()
+            },
+        );
+        let owner = hub.owner_session();
+        assert_eq!(owner.platform, "discord");
+        assert_eq!(owner.channel_id, "D123");
+        let home = hub.home_session();
+        assert_eq!(home.platform, "discord");
+        assert_eq!(home.channel_id, "D123", "no Discord home channel: the DM");
+        let channel = hub_with(
+            crate::storage::memory().await.unwrap(),
+            std::time::Duration::ZERO,
+            HubConfig {
+                owner_discord_id: Some("D123".into()),
+                home_platform: Some("discord".into()),
+                discord_home_channel: Some("C456".into()),
+                ..HubConfig::default()
+            },
+        );
+        assert_eq!(channel.home_session().channel_id, "C456");
+        assert_eq!(channel.owner_session().channel_id, "D123");
     }
 
     #[tokio::test]

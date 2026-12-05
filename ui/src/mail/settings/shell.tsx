@@ -21,6 +21,8 @@ function useMountedRef(): React.MutableRefObject<boolean> {
   const mountedRef = useRef(true);
 
   useEffect(() => {
+    // StrictMode mounts, unmounts and mounts again; a ref set false by the first cleanup must come back.
+    mountedRef.current = true;
     return () => {
       mountedRef.current = false;
     };

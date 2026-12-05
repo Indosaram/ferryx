@@ -328,6 +328,9 @@ pub struct Inbound {
     pub user_id: String,
     pub text: String,
     pub parent_chat_id: Option<String>,
+    /// The earlier message this one replies to, when the platform names one (Discord's
+    /// `message_reference`, Slack's `thread_ts`). A reply to a notice is that pane's answer.
+    pub reply_to_message_id: Option<String>,
     /// Platform id of this one message. A retry of the same message keeps the same agent-control request id.
     pub event_id: Option<String>,
 }
@@ -492,6 +495,7 @@ mod tests {
             user_id: "U1".into(),
             text: "status?".into(),
             parent_chat_id: None,
+            reply_to_message_id: None,
             event_id: Some("1.0".into()),
         };
         let op = route_inbound(&inbound, &profiles, "meta-pane", &control)

@@ -62,7 +62,7 @@ export function SchedulePicker({ isOpen, onClose, onSchedule }: SchedulePickerPr
         <DialogDescription className="sr-only">{t("compose.scheduleSendDescription")}</DialogDescription>
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <Clock size={16} className="text-amber-400" />
+            <Clock size={16} className="text-status-warning-on" />
             <DialogTitle className="text-sm font-semibold text-foreground">{t("compose.scheduleSendTitle")}</DialogTitle>
           </div>
           <button
@@ -70,7 +70,7 @@ export function SchedulePicker({ isOpen, onClose, onSchedule }: SchedulePickerPr
             onClick={handleClose}
             aria-label={t("common.close")}
             title={t("common.close")}
-            className="mail-pressable flex h-8 w-8 items-center justify-center rounded-full text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="mail-pressable flex h-8 w-8 items-center justify-center rounded-full text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:h-11 pointer-coarse:w-11"
           >
             <X size={14} />
           </button>
@@ -82,7 +82,7 @@ export function SchedulePicker({ isOpen, onClose, onSchedule }: SchedulePickerPr
               key={option.labelKey}
               type="button"
               onClick={() => onSchedule(computeScheduleDate(option))}
-              className="flex min-h-10 w-full items-center rounded-lg px-3 text-left text-sm text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              className="flex min-h-10 pointer-coarse:min-h-11 w-full items-center rounded-lg px-3 text-left text-sm text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             >
               {t(option.labelKey)}
             </button>
@@ -96,20 +96,20 @@ export function SchedulePicker({ isOpen, onClose, onSchedule }: SchedulePickerPr
               type="date"
               value={customDate}
               onChange={(e) => setCustomDate(e.target.value)}
-              className="flex-1 rounded-lg border border-border bg-card px-2 py-1.5 text-xs text-foreground focus:border-ring focus:outline-none"
+              className="min-w-0 flex-1 rounded-lg border border-border bg-card px-2 py-1.5 text-xs text-foreground focus:border-ring focus:outline-none"
             />
             <input
               type="time"
               value={customTime}
               onChange={(e) => setCustomTime(e.target.value)}
-              className="w-24 rounded-lg border border-border bg-card px-2 py-1.5 text-xs text-foreground focus:border-ring focus:outline-none"
+              className="w-32 shrink-0 rounded-lg border border-border bg-card px-2 py-1.5 text-xs text-foreground focus:border-ring focus:outline-none"
             />
           </div>
           <button
             type="button"
             onClick={handleCustomSchedule}
             disabled={!customDate}
-            className="mail-pressable mt-2 flex h-9 w-full items-center justify-center rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+            className="mail-pressable mt-2 flex h-9 w-full items-center justify-center rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50 pointer-coarse:h-11"
           >
             {t("compose.scheduleSendButton")}
           </button>

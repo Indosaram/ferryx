@@ -114,6 +114,9 @@ pub mod theme;
 pub mod pane_liveness_contract;
 #[cfg(feature = "desktop")]
 pub mod updater;
+pub mod vault_mcp;
+#[cfg(feature = "desktop")]
+pub mod vault_owner;
 pub mod voice_call;
 #[cfg(feature = "desktop")]
 pub mod window;

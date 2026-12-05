@@ -9,8 +9,8 @@ const alertVariants = cva(
       variant: {
         default: "bg-background text-foreground",
         destructive: "border-destructive/50 text-destructive dark:border-destructive [&>svg]:text-destructive",
-        warning: "border-warning/50 text-warning dark:border-warning [&>svg]:text-warning",
-        success: "border-success/50 text-success dark:border-success [&>svg]:text-success",
+        warning: "border-status-warning/50 text-status-warning-on dark:border-status-warning [&>svg]:text-status-warning-on",
+        success: "border-status-success/50 text-status-success-on dark:border-status-success [&>svg]:text-status-success-on",
       },
     },
     defaultVariants: {

@@ -63,6 +63,7 @@ fn make_frame_writable(frame: &mut frame::Video) -> Result<(), EncodeError> {
 pub enum VideoCodec {
     Hevc,
     H264,
+    Mjpeg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +71,7 @@ pub enum EncoderBackend {
     Nvenc,
     Vaapi,
     OpenH264,
+    Mjpeg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,12 +234,13 @@ impl LinuxVideoEncoder {
         let config = config.validate()?;
         ffmpeg::init()?;
 
-        let attempts = match config.preferred_codec {
-            VideoCodec::Hevc => [VideoCodec::Hevc, VideoCodec::H264],
-            VideoCodec::H264 => [VideoCodec::H264, VideoCodec::Hevc],
+        let attempts: &[VideoCodec] = match config.preferred_codec {
+            VideoCodec::Hevc => &[VideoCodec::Hevc, VideoCodec::H264],
+            VideoCodec::H264 => &[VideoCodec::H264, VideoCodec::Hevc],
+            VideoCodec::Mjpeg => &[],
         };
         // Priority 1: Hardware NVENC on NVIDIA
-        for codec in attempts {
+        for &codec in attempts {
             match open_nvenc(config, codec) {
                 Ok(open) => {
                     tracing::info!(backend = ?open.backend, codec = ?open.codec, "Initialized Linux NVENC encoder");
@@ -257,7 +260,7 @@ impl LinuxVideoEncoder {
             }
         }
         // Priority 2: VAAPI
-        for codec in attempts {
+        for &codec in attempts {
             match open_vaapi(config, codec) {
                 Ok(open) => {
                     return Ok(Self {
@@ -275,23 +278,35 @@ impl LinuxVideoEncoder {
                 }
             }
         }
-        match open_openh264(config) {
-            Ok(open) => Ok(Self {
-                config,
-                open,
-                next_pts: 0,
-                force_keyframe: true,
-                parameter_sets: Vec::new(),
-                pending_bitrate: None,
-                last_bitrate_pts: None,
-            }),
+        if config.preferred_codec != VideoCodec::Mjpeg {
+            if let Ok(open) = open_openh264(config) {
+                return Ok(Self {
+                    config,
+                    open,
+                    next_pts: 0,
+                    force_keyframe: true,
+                    parameter_sets: Vec::new(),
+                    pending_bitrate: None,
+                    last_bitrate_pts: None,
+                });
+            }
+            tracing::warn!(backend = "libopenh264", "Linux encoder backend unavailable");
+        }
+        match open_mjpeg(config) {
+            Ok(open) => {
+                tracing::info!(backend = ?open.backend, codec = ?open.codec, "Initialized Linux MJPEG software encoder");
+                Ok(Self {
+                    config,
+                    open,
+                    next_pts: 0,
+                    force_keyframe: true,
+                    parameter_sets: Vec::new(),
+                    pending_bitrate: None,
+                    last_bitrate_pts: None,
+                })
+            }
             Err(error) => {
-                tracing::warn!(backend = "libopenh264", %error, "Linux encoder backend unavailable");
-                // Each hardware attempt fails with a raw FFmpeg device error (for
-                // example EIO from av_hwdevice_ctx_create) that names neither the
-                // missing fallback nor the shipped SDK's lack of a software encoder.
-                // The session forwards this text to the client, so report the
-                // actionable summary and keep the per-backend detail in the log.
+                tracing::warn!(backend = "mjpeg", %error, "Linux encoder backend unavailable");
                 Err(EncodeError::EncoderUnavailable)
             }
         }
@@ -331,6 +346,7 @@ impl LinuxVideoEncoder {
             EncoderBackend::Nvenc => self.reopen_nvenc(config)?,
             EncoderBackend::Vaapi => open_vaapi(config, self.open.codec)?,
             EncoderBackend::OpenH264 => open_openh264(config)?,
+            EncoderBackend::Mjpeg => open_mjpeg(config)?,
         };
         let drained = self.drain()?;
         self.open = replacement;
@@ -374,6 +390,7 @@ impl LinuxVideoEncoder {
             EncoderBackend::Nvenc => self.reopen_nvenc(config),
             EncoderBackend::Vaapi => open_vaapi(config, self.open.codec),
             EncoderBackend::OpenH264 => open_openh264(config),
+            EncoderBackend::Mjpeg => open_mjpeg(config),
         };
         let replacement = match replacement {
             Ok(replacement) => replacement,
@@ -574,6 +591,15 @@ impl LinuxVideoEncoder {
             match self.open.encoder.receive_packet(&mut packet) {
                 Ok(()) => {
                     let bytes = packet.data().ok_or(EncodeError::InvalidBitstream)?;
+                    if self.open.codec == VideoCodec::Mjpeg {
+                        output.push(EncodedFrame {
+                            data: bytes.to_vec(),
+                            is_key_frame: true,
+                            codec: VideoCodec::Mjpeg,
+                            pts: packet_timestamp(&packet)?,
+                        });
+                        continue;
+                    }
                     let nal_units = parse_nal_units(bytes)?;
                     let is_key = packet.is_key();
                     if is_key {
@@ -647,9 +673,14 @@ fn base_video_context(
     });
     encoder.set_max_b_frames(0);
     encoder.set_threading(codec::threading::Config::count(1));
-    // SAFETY: encoder owns a valid live AVCodecContext pointer; color properties are populated prior to open.
+    // SAFETY: encoder owns a valid live AVCodecContext pointer; color properties and the
+    // rate-control buffer are populated prior to open. MJPEG refuses a context that names a
+    // max rate without a buffer size ("Either both buffer size and max rate or neither must
+    // be specified"), and avcodec_open2 failed with EINVAL because of it, which made the
+    // software fallback headless Linux needs unusable.
     unsafe {
         let ptr = encoder.as_mut_ptr();
+        (*ptr).rc_buffer_size = config.bitrate as i32;
         (*ptr).color_range = ffmpeg::ffi::AVColorRange::AVCOL_RANGE_JPEG;
         (*ptr).colorspace = ffmpeg::ffi::AVColorSpace::AVCOL_SPC_SMPTE170M;
         (*ptr).color_primaries = ffmpeg::ffi::AVColorPrimaries::AVCOL_PRI_SMPTE170M;
@@ -670,6 +701,7 @@ fn open_nvenc_frames(
     let name = match video_codec {
         VideoCodec::Hevc => "hevc_nvenc",
         VideoCodec::H264 => "h264_nvenc",
+        VideoCodec::Mjpeg => return Err(EncodeError::EncoderUnavailable),
     };
     let codec = codec::encoder::find_by_name(name).ok_or(EncodeError::EncoderUnavailable)?;
     let mut encoder = base_video_context(
@@ -719,6 +751,7 @@ fn open_vaapi(config: EncoderConfig, video_codec: VideoCodec) -> Result<OpenEnco
     let name = match video_codec {
         VideoCodec::Hevc => "hevc_vaapi",
         VideoCodec::H264 => "h264_vaapi",
+        VideoCodec::Mjpeg => return Err(EncodeError::EncoderUnavailable),
     };
     let codec = codec::encoder::find_by_name(name).ok_or(EncodeError::EncoderUnavailable)?;
     let mut encoder = base_video_context(config, codec, Pixel::VAAPI)?;
@@ -826,6 +859,36 @@ fn open_openh264(config: EncoderConfig) -> Result<OpenEncoder, EncodeError> {
     })
 }
 
+fn open_mjpeg(config: EncoderConfig) -> Result<OpenEncoder, EncodeError> {
+    let codec = codec::encoder::find(codec::Id::MJPEG).ok_or(EncodeError::EncoderUnavailable)?;
+    let mut encoder = base_video_context(config, codec, Pixel::YUVJ420P)?;
+    encoder.set_gop(0);
+    unsafe {
+        let ptr = encoder.as_mut_ptr();
+        (*ptr).qmin = 2;
+        (*ptr).qmax = 16;
+    }
+    let encoder = encoder.open_as(codec)?;
+    let scaler = ScaleContext::get(
+        Pixel::BGRA,
+        config.width,
+        config.height,
+        Pixel::YUVJ420P,
+        config.width,
+        config.height,
+        ScaleFlags::FAST_BILINEAR,
+    )?;
+    Ok(OpenEncoder {
+        encoder,
+        backend: EncoderBackend::Mjpeg,
+        codec: VideoCodec::Mjpeg,
+        scaler,
+        software: allocate_software_frame(Pixel::YUVJ420P, config.width, config.height),
+        source: allocate_software_frame(Pixel::BGRA, config.width, config.height),
+        vaapi: None,
+    })
+}
+
 fn append_avcc_nalu(output: &mut Vec<u8>, nalu: &[u8]) -> Result<(), EncodeError> {
     let length = u32::try_from(nalu.len()).map_err(|_| EncodeError::InvalidBitstream)?;
     output.extend_from_slice(&length.to_be_bytes());
@@ -918,6 +981,7 @@ fn extract_parameter_sets(codec: VideoCodec, nalus: &[&[u8]]) -> Vec<Vec<u8>> {
                 nalu.len() >= 2
                     && matches!(nalu.first().map(|byte| (byte >> 1) & 0x3f), Some(32..=34))
             }
+            VideoCodec::Mjpeg => false,
         })
         .map(|nalu| nalu.to_vec())
         .collect()
@@ -1282,5 +1346,27 @@ mod tests {
             parse_nal_units(&avcc).unwrap(),
             vec![&avcc[4..6], &avcc[10..11]]
         );
+    }
+
+    #[test]
+    fn mjpeg_encoder_encodes_bgra_frame_with_jpeg_soi_marker() {
+        ffmpeg::init().unwrap();
+        let config = EncoderConfig {
+            width: 32,
+            height: 32,
+            bitrate: 400_000,
+            fps: 30,
+            keyframe_interval: 0,
+            preferred_codec: VideoCodec::Mjpeg,
+        };
+        let mut encoder = LinuxVideoEncoder::new(config).expect("mjpeg encoder should open");
+        assert_eq!(encoder.backend(), EncoderBackend::Mjpeg);
+        assert_eq!(encoder.codec(), VideoCodec::Mjpeg);
+        let pixels = vec![128; 32 * 32 * 4];
+        let packets = encoder.encode_bgra(&pixels, 128).unwrap();
+        assert!(!packets.is_empty());
+        assert!(packets[0].is_key_frame);
+        assert_eq!(packets[0].codec, VideoCodec::Mjpeg);
+        assert!(packets[0].data.starts_with(&[0xFF, 0xD8, 0xFF]));
     }
 }

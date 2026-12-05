@@ -5539,13 +5539,10 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
     }
     let cron_pool = launch.hub.pool.clone();
     tasks.push(tokio::spawn(async move {
-        let mut idle_zero_waits: u32 = 0;
         loop {
-            let mut ran_any = false;
-            match ferryx_hub::schedule::drive_due_now_outcome(&cron_pool).await {
-                Ok(outcome) => {
-                    ran_any = outcome.claimed > 0;
-                    for item in outcome.deliveries {
+            match ferryx_hub::schedule::drive_due_now(&cron_pool).await {
+                Ok(deliveries) => {
+                    for item in deliveries {
                         let error = post_cron_delivery(&item).await;
                         if let Err(error) = ferryx_hub::schedule::remember_delivery(
                             &cron_pool,
@@ -5560,17 +5557,9 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
                 }
                 Err(error) => tracing::warn!(%error, "cron drive failed"),
             }
-            let mut wait = ferryx_hub::schedule::next_wait_now(&cron_pool)
+            let wait = ferryx_hub::schedule::next_wait_now(&cron_pool)
                 .await
                 .unwrap_or(std::time::Duration::from_secs(60 * 60));
-            if wait.is_zero() && !ran_any {
-                idle_zero_waits = idle_zero_waits.saturating_add(1);
-                if idle_zero_waits >= 2 {
-                    wait = std::time::Duration::from_millis(250);
-                }
-            } else {
-                idle_zero_waits = 0;
-            }
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
                 _ = ferryx_hub::schedule::scheduler_wake().notified() => {}
@@ -5612,6 +5601,11 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
     }
     #[cfg(feature = "hub-discord")]
     if ferryx_hub::chat::discord::active_bot_token().is_some() {
+        let discord_owner = launch
+            .config
+            .owner_discord_id
+            .clone()
+            .unwrap_or_default();
         let discord_bridge = launch.bridge.clone();
         let discord_profiles = launch.profiles.clone();
         let discord_meta = launch.meta_session_id.clone();
@@ -5622,16 +5616,18 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
                 let profiles = discord_profiles.clone();
                 let meta = discord_meta.clone();
                 let pool = discord_pool.clone();
+                let owner = discord_owner.clone();
                 async move {
                     if let Ok(ferryx_hub::chat::discord::DiscordDispatch::Inbound(inbound)) =
                         ferryx_hub::chat::discord::handle_dispatch(&frame)
                     {
-                        // The hub config has no owner Discord id, so only author-less frames are skipped.
-                        if let Err(error) = ferryx_hub::inbox_watch::note_gateway(&pool, &inbound, "").await {
+                        if let Err(error) =
+                            ferryx_hub::inbox_watch::note_gateway(&pool, &inbound, &owner).await
+                        {
                             tracing::warn!(%error, "discord message was not recorded for the inbox");
                         }
                     }
-                    if let Err(error) = ferryx_hub::chat::discord::apply_dispatch(&pool, &frame, &meta, &profiles, bridge.as_ref()).await {
+                    if let Err(error) = ferryx_hub::chat::discord::apply_dispatch(&pool, &frame, &meta, &owner, &profiles, bridge.as_ref()).await {
                         tracing::warn!(%error, "discord frame was not applied");
                     }
                 }
@@ -5661,12 +5657,18 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         .meta_session_id
         .clone()
         .unwrap_or_else(|| "meta".into());
-    let lead_owner = launch
-        .config
-        .owner_slack_id
-        .clone()
-        .filter(|owner| !owner.trim().is_empty())
-        .unwrap_or_default();
+    // The lead is the owner DM on the home platform: a Discord owner DMs by user id exactly as a
+    // Slack owner does, and passing the Slack id on a Discord hub would address nobody.
+    let lead_owner = if ferryx_hub::config::home_platform(
+        launch.config.home_platform.as_deref(),
+    ) == "discord"
+    {
+        launch.config.owner_discord_id.clone()
+    } else {
+        launch.config.owner_slack_id.clone()
+    }
+    .filter(|owner| !owner.trim().is_empty())
+    .unwrap_or_default();
     if ferryx_hub::autonomy::action_loop_enabled() {
         let action_pool = launch.hub.pool.clone();
         let (owner, fallback) = (lead_owner.clone(), lead_fallback.clone());

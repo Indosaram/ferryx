@@ -130,17 +130,17 @@ export function CalendarEventDetail({
               </Badge>
             )}
             {event.travel_time_minutes ? (
-              <Badge variant="outline" className="border-indigo-500/40 text-indigo-600 dark:text-indigo-400 text-[10px] font-semibold h-5">
+              <Badge variant="outline" className="border-status-working-border/40 text-status-working-on text-xs font-semibold h-5">
                 <Car size={10} aria-hidden="true" /> Travel: {event.travel_time_minutes}m
               </Badge>
             ) : null}
             {isOoo && (
-              <Badge variant="outline" className="border-rose-500/40 text-rose-600 dark:text-rose-400 text-[10px] font-semibold h-5">
+              <Badge variant="outline" className="border-status-warning-border/40 text-status-warning-on text-xs font-semibold h-5">
                 <Ban size={10} aria-hidden="true" /> Out of Office
               </Badge>
             )}
             {isFocus && (
-              <Badge variant="outline" className="border-purple-500/40 text-purple-600 dark:text-purple-400 text-[10px] font-semibold h-5">
+              <Badge variant="outline" className="border-status-working-border/40 text-status-working-on dark:text-status-working-on text-[10px] font-semibold h-5">
                 <Target size={10} aria-hidden="true" /> Focus Time
               </Badge>
             )}
@@ -266,13 +266,13 @@ export function CalendarEventDetail({
                     let rsvpColor = "text-muted-foreground";
                     if (att.responseStatus === "accepted") {
                       rsvpIcon = "✓";
-                      rsvpColor = "text-emerald-500 font-bold";
+                      rsvpColor = "text-status-success-on font-bold";
                     } else if (att.responseStatus === "declined") {
                       rsvpIcon = "✕";
                       rsvpColor = "text-destructive font-bold";
                     } else if (att.responseStatus === "tentative") {
                       rsvpIcon = "?";
-                      rsvpColor = "text-amber-500 font-bold";
+                      rsvpColor = "text-status-warning-on font-bold";
                     }
 
                     const name = att.displayName || att.email || t("calendar.unknownAttendee") || "Unknown";

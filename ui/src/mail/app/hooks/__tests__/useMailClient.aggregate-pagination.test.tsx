@@ -589,4 +589,36 @@ describe("useMailClient aggregate pagination with per-account offsets", () => {
     // proving aggregateOffsets was reset to reflect the synced data rather than left stale.
     expect(loadMoreCall).not.toEqual(["acc-1", "inbox-1", 50, 2]);
   });
+
+  it("reports an account whose aggregate sync failed and keeps the rows it already showed", async () => {
+    const accounts = [
+      { id: "acc-1", email: "alice@example.com", display_name: "Alice", auth_type: "password" as const },
+      { id: "acc-2", email: "bob@example.com", display_name: "Bob", auth_type: "password" as const },
+    ];
+    const folders = (accountId: string) => [
+      { id: `inbox-${accountId}`, account_id: accountId, name: "Inbox", path: "INBOX", folder_type: "Inbox" as const, unread_count: 0, total_count: 1 },
+    ];
+    const row = (id: string, accountId: string, date: string) => ({
+      id, account_id: accountId, folder_id: `inbox-${accountId}`, uid: 1, message_id: `<${id}@test>`, subject: id,
+      from_address: "a@example.com", from_name: "A", date, snippet: "", is_read: true, is_starred: false, is_draft: false, has_attachments: false,
+    });
+    vi.mocked(api.listAccounts).mockResolvedValue(accounts);
+    vi.mocked(api.listFolders).mockImplementation(async (accountId: string) => folders(accountId));
+    vi.mocked(api.listEmails).mockImplementation(async (accountId: string) =>
+      accountId === "acc-1" ? [row("a1", "acc-1", "2026-01-02T00:00:00Z")] : [row("b1", "acc-2", "2026-01-01T00:00:00Z")]);
+    vi.mocked(api.syncFolder).mockImplementation(async (accountId: string) => {
+      if (accountId === "acc-2") throw new Error("IMAP server closed the connection");
+      return [row("a1", "acc-1", "2026-01-02T00:00:00Z"), row("a2", "acc-1", "2026-01-03T00:00:00Z")];
+    });
+
+    const { result } = renderHook(() => useMailClient());
+    await waitFor(() => expect(result.current.accounts).toHaveLength(2));
+    await act(async () => { await result.current.loadAllFolders(); });
+    await waitFor(() => expect(result.current.emails).toHaveLength(2));
+
+    await act(async () => { await result.current.syncCurrentFolder(); });
+
+    expect(result.current.emails.map((email) => email.id).sort()).toEqual(["a1", "a2", "b1"]);
+    expect(result.current.error).toBe("IMAP server closed the connection");
+  });
 });

@@ -136,7 +136,7 @@ export function YearView({ date, onNavigate, onViewChange, events, weekStartsOn 
           <button
             type="button"
             onClick={handlePrevYear}
-            className="mail-pressable flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="mail-pressable flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:h-11 pointer-coarse:w-11"
             aria-label="Previous year"
           >
             <ChevronLeft size={16} />
@@ -144,7 +144,7 @@ export function YearView({ date, onNavigate, onViewChange, events, weekStartsOn 
           <button
             type="button"
             onClick={handleNextYear}
-            className="mail-pressable flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="mail-pressable flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:h-11 pointer-coarse:w-11"
             aria-label="Next year"
           >
             <ChevronRight size={16} />

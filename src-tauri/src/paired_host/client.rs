@@ -121,6 +121,12 @@ pub enum Operation {
     /// [`Self::DagStream`] the stream itself is a socket, opened by
     /// [`MachineClient::attach_socket_forward`], so the probe only reads the capability list.
     SocketForward,
+    /// Capability probe for non-interactive command execution (`execV1`). The stream itself is
+    /// opened by [`MachineClient::attach_exec`].
+    Exec,
+    /// Capability probe for generic TCP port forwarding (`tcp_forward_v1`). The stream itself
+    /// is opened by [`MachineClient::attach_tcp_forward`].
+    TcpForward,
     /// Agent control on the paired host. Send/Answer/Stop are mutations and are not retried.
     /// `fence` marks a supervisor's input: it rides the send/answer/stop body and the host
     /// refuses it when stale (`STALE_SUPERVISOR_FENCE`). A person's control carries none.
@@ -143,7 +149,10 @@ pub enum Operation {
     },
     /// A new supervisor lease holder raises the host's fence for its account
     /// (`POST supervisor/fence`, `supervisorFenceV1`).
-    SupervisorFence { account: String, fence: u64 },
+    SupervisorFence {
+        account: String,
+        fence: u64,
+    },
     /// One supervisor request envelope for the machine holding the supervisor lease
     /// (`POST supervisor/request`), sent by a standby on behalf of its owner's CLI or MCP.
     SupervisorRequest {
@@ -159,6 +168,18 @@ pub enum Operation {
     LaneLifecycle {
         operation: String,
         body: serde_json::Value,
+    },
+    /// Sealed remote vault lease request (`POST /api/v1/vault/lease`, `vaultRemoteLeaseV1`).
+    VaultLeaseRequest {
+        request: crate::vault::remote_lease::VaultLeaseRequestV1,
+    },
+    /// Revocations a vault-owning master issued after `after`
+    /// (`GET /api/v1/vault/revocations/page`, `vaultRemoteLeaseV1`). `epoch` is the ring identity
+    /// the caller last saw, so a master restart is reported as truncation instead of a silent gap.
+    VaultRevocationPage {
+        after: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch: Option<String>,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +222,10 @@ pub enum OperationResult {
     Resources(crate::daemon::resource_usage::HostResourceSnapshot),
     /// The holder's answer to a supervisor request or observation.
     Supervisor(serde_json::Value),
+    /// Sealed lease grant returned by a vault-owning master (`vaultRemoteLeaseV1`).
+    VaultLeaseGrant(crate::vault::remote_lease::VaultLeaseGrantV1),
+    /// One page of a master's revocation ring (`vaultRemoteLeaseV1`).
+    VaultRevocationPage(crate::vault::remote_lease::RevocationPage),
 }
 /// Desktop projection of [m::Repositories]: a registered row carries the desktop
 /// workspace id (`daemon:<sha256>`) next to the host's own id, so the caller can open
@@ -363,13 +388,43 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "FORBIDDEN"
         | "NOT_DIRECTORY"
         | "STAGING_LOST"
-        | "INVENTORY_INCOMPLETE" => error.code.as_str(),
+        | "INVENTORY_INCOMPLETE"
+        // Remote vault lease refusals (vault/remote_lease.rs RemoteLeaseError::code): the remote
+        // broker maps them back, so its agent sees why the master refused instead of a generic
+        // unavailable.
+        | "VAULT_REMOTE_UNSUPPORTED"
+        | "HTTP_EXECUTED_ON_MASTER_ONLY"
+        | "VAULT_REMOTE_UNSUPPORTED_PURPOSE"
+        | "INTERPRETER_NOT_APPROVED"
+        | "DENIED"
+        | "OWNER_APPROVAL_REQUIRED"
+        | "REJECTED"
+        | "REVOKED"
+        | "EXPIRED"
+        | "MAX_USES_EXCEEDED"
+        | "PROGRAM_CHANGED"
+        | "SEAL_FAILED"
+        | "MACHINE_IDENTITY_MISMATCH"
+        | "ATTACH_KEY_MISSING"
+        | "ATTACH_KEY_MISMATCH"
+        | "BROKER_UNAVAILABLE"
+        | "TARGET_EXPIRED"
+        | "PROVIDER_OWNED"
+        | "CAPTURE_UNSUPPORTED"
+        | "SPAWN_LIMIT"
+        | "AGENT_NOT_INSTALLED"
+        | "DAEMON_DRAINING"
+        | "DAEMON_RETIRING"
+        | "HANDOVER_BUSY"
+        | "SPAWN_FAILED"
+        | "STALE_SUPERVISOR_FENCE" => error.code.as_str(),
         _ => "PAIRED_HOST_REMOTE_ERROR",
     };
     let mut details = serde_json::Map::new();
     // The agent-control access refusal's fixed marker (no remote prose): a standby keys its
     // grant repair on it.
-    if code == "FORBIDDEN" && crate::agent_control::policy::is_agent_control_refusal(&error.details) {
+    if code == "FORBIDDEN" && crate::agent_control::policy::is_agent_control_refusal(&error.details)
+    {
         details.insert(
             crate::agent_control::policy::REFUSAL_DETAIL.into(),
             crate::agent_control::policy::AGENT_CONTROL_REFUSAL.into(),
@@ -697,9 +752,29 @@ impl Operation {
                 path = "capabilities";
                 r.capability = Some(crate::remote::cloud_socket::SOCKET_FORWARD_CAPABILITY);
             }
+            Self::Exec => {
+                path = "capabilities";
+                r.capability = Some(crate::remote::exec_api::EXEC_CAPABILITY);
+            }
+            Self::TcpForward => {
+                path = "capabilities";
+                r.capability = Some(crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY);
+            }
             Self::SupervisorFence { .. } => {
                 path = "supervisor/fence";
                 r.capability = Some(crate::agent_control::fence::SUPERVISOR_FENCE_CAPABILITY);
+            }
+            Self::VaultLeaseRequest { .. } => {
+                path = "vault/lease";
+                r.capability = Some(crate::vault::VAULT_REMOTE_LEASE_CAPABILITY);
+            }
+            Self::VaultRevocationPage { after, epoch } => {
+                path = "vault/revocations/page";
+                r.capability = Some(crate::vault::VAULT_REMOTE_LEASE_CAPABILITY);
+                r.query.push(("after".into(), after.to_string()));
+                if let Some(epoch) = epoch {
+                    r.query.push(("epoch".into(), epoch.clone()));
+                }
             }
             Self::AgentControl { op, .. } => {
                 path = "agent-control/sessions";
@@ -719,17 +794,19 @@ impl Operation {
                     }
                     crate::agent_control::AgentControlOp::Events { instance, after } => {
                         path = "agent-control/events";
-                        r.capability = Some(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
+                        r.capability =
+                            Some(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
                         r.query.push(("after".into(), after.to_string()));
                         if let Some(instance) = instance {
                             r.query.push(("instance".into(), instance.clone()));
                         }
                     }
-                    crate::agent_control::AgentControlOp::Spawn { parent_session_id, .. } => {
-                        if parent_session_id
-                            .as_deref()
-                            .is_some_and(|parent| !crate::agent_transcript::is_valid_session_id(parent))
-                        {
+                    crate::agent_control::AgentControlOp::Spawn {
+                        parent_session_id, ..
+                    } => {
+                        if parent_session_id.as_deref().is_some_and(|parent| {
+                            !crate::agent_transcript::is_valid_session_id(parent)
+                        }) {
                             return Err(ClientError::local("INVALID_REQUEST"));
                         }
                         path = "agent-control/spawn";
@@ -752,7 +829,9 @@ impl Operation {
                     r.budget_secs = Some(
                         submit
                             .div_ceil(1000)
-                            .saturating_add(crate::agent_control::delivery::PANE_READY_WAIT.as_secs())
+                            .saturating_add(
+                                crate::agent_control::delivery::PANE_READY_WAIT.as_secs(),
+                            )
                             .saturating_add(observe.as_secs())
                             .saturating_add(15)
                             .min(315),
@@ -770,7 +849,8 @@ impl Operation {
                     if !crate::agent_control::events::until_is_known(until) || *timeout_ms == 0 {
                         return Err(ClientError::local("INVALID_REQUEST"));
                     }
-                    r.capability = Some(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
+                    r.capability =
+                        Some(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
                     let timeout_ms = (*timeout_ms)
                         .min(crate::agent_control::policy::AGENT_CONTROL_TIMEOUT_MAX_MS);
                     r.query.push(("until".into(), until.clone()));
@@ -813,7 +893,8 @@ impl Operation {
                         r.segments.push("answer".into());
                     } else if matches!(op, crate::agent_control::AgentControlOp::Stop { .. }) {
                         r.segments.push("stop".into());
-                    } else if matches!(op, crate::agent_control::AgentControlOp::Acknowledge { .. }) {
+                    } else if matches!(op, crate::agent_control::AgentControlOp::Acknowledge { .. })
+                    {
                         r.segments.push("ack".into());
                     }
                 }
@@ -929,6 +1010,13 @@ impl Operation {
                         .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
             }
+            Self::VaultLeaseRequest { request } => {
+                r.method = Method::POST;
+                r.body = Some(
+                    serde_json::to_vec(request)
+                        .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
+            }
             Self::SupervisorFence { account, fence } => {
                 r.method = Method::POST;
                 r.body = Some(
@@ -978,7 +1066,12 @@ fn is_relay_transport(url: &Url) -> bool {
 fn classify_content_type(header: Option<&reqwest::header::HeaderValue>) -> &'static str {
     match header.and_then(|v| v.to_str().ok()) {
         Some(v) => {
-            let primary = v.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            let primary = v
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
             if primary == "application/json" {
                 "json"
             } else if primary.starts_with("text/") {
@@ -1119,6 +1212,19 @@ pub(crate) fn map_operation_http_error(
             ambiguous: false,
         };
     }
+    if let Ok(error) = serde_json::from_slice::<m::MachineError>(bytes) {
+        let error = project_remote_error(error);
+        return ClientError {
+            code: error.code.clone(),
+            request_id: if error.request_id.is_empty() {
+                None
+            } else {
+                Some(error.request_id.clone())
+            },
+            machine_error: Some(Box::new(error)),
+            ambiguous: false,
+        };
+    }
     // The relay answers 409 `{"code":"MACHINE_OFFLINE"}` when no live control channel can
     // check the device token: the host is unreachable, not failing (as secure_http maps it).
     let machine_offline = status.as_u16() == 409
@@ -1130,6 +1236,8 @@ pub(crate) fn map_operation_http_error(
         401 => "UNAUTHORIZED",
         403 => "PERMISSION_DENIED",
         404 => "NOT_FOUND",
+        410 => "TARGET_EXPIRED",
+        422 => "UNSUPPORTED",
         429 => "RATE_LIMITED",
         502 => "HOST_UNAVAILABLE",
         503 => "MACHINE_SERVICE_UNAVAILABLE",
@@ -1198,6 +1306,18 @@ async fn record_outcome(
 /// A live authenticated socket-forward stream. Holding the lease keeps the stream bound to the
 /// generation that authorized it: a forget or re-pair cancels it.
 pub struct PairedSocketForward {
+    pub socket: super::secure_http::PairedSocket,
+    pub lease: CredentialLease,
+}
+
+/// A live authenticated non-interactive command execution stream (`execV1`).
+pub struct PairedExecStream {
+    pub socket: super::secure_http::PairedSocket,
+    pub lease: CredentialLease,
+}
+
+/// A live authenticated generic TCP forward stream (`tcp_forward_v1`).
+pub struct PairedTcpForward {
     pub socket: super::secure_http::PairedSocket,
     pub lease: CredentialLease,
 }
@@ -1365,16 +1485,17 @@ impl MachineClient {
             None => {
                 let relay = Url::parse(&crate::remote::relay_client::live_relay_url(&host.host_id))
                     .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
-                let socket = self.open_relay_socket(
-                    &host,
-                    &lease,
-                    &relay,
-                    &segments,
-                    &[],
-                    REMOTE_DESKTOP_STREAM_TARGET,
-                    REMOTE_DESKTOP_MAX_FRAME_BYTES,
-                )
-                .await?;
+                let socket = self
+                    .open_relay_socket(
+                        &host,
+                        &lease,
+                        &relay,
+                        &segments,
+                        &[],
+                        REMOTE_DESKTOP_STREAM_TARGET,
+                        REMOTE_DESKTOP_MAX_FRAME_BYTES,
+                    )
+                    .await?;
                 RdStreamConnection {
                     socket,
                     transport: RdBridgeTransport::Relay,
@@ -1467,7 +1588,8 @@ impl MachineClient {
 /// `/api/v1/{segments}?{query}` exactly as the gateway sees it, percent-encoded the same
 /// way the network path encodes it.
 fn gateway_path(segments: &[String], query: &[(String, String)]) -> Result<String> {
-    let mut url = Url::parse("http://localhost/").map_err(|_| ClientError::local("INVALID_REQUEST"))?;
+    let mut url =
+        Url::parse("http://localhost/").map_err(|_| ClientError::local("INVALID_REQUEST"))?;
     url.path_segments_mut()
         .map_err(|_| ClientError::local("INVALID_REQUEST"))?
         .pop_if_empty()
@@ -1597,11 +1719,20 @@ impl MachineClient {
             .await?;
         let remote_pid = match response.result {
             OperationResult::Session(m::SessionDetail::Running { session })
-                if session.target == descriptor.target => session.pid,
+                if session.target == descriptor.target =>
+            {
+                session.pid
+            }
             OperationResult::Session(m::SessionDetail::Exited { session, .. })
-                if session.target == descriptor.target => return Err(ClientError::local("PAIRED_SESSION_EXITED")),
+                if session.target == descriptor.target =>
+            {
+                return Err(ClientError::local("PAIRED_SESSION_EXITED"))
+            }
             OperationResult::Session(m::SessionDetail::Expired { target })
-                if target == descriptor.target => return Err(ClientError::local("SESSION_EXPIRED")),
+                if target == descriptor.target =>
+            {
+                return Err(ClientError::local("SESSION_EXPIRED"))
+            }
             _ => return Err(ClientError::local("PAIRED_HOST_WRONG_MACHINE")),
         };
         let (host, lease) = service
@@ -1690,6 +1821,82 @@ impl MachineClient {
         Ok(PairedSocketForward { socket, lease })
     }
 
+    pub async fn attach_exec(
+        &self,
+        service: &PairedHostService,
+        host_id: String,
+        generation: Epoch,
+    ) -> Result<PairedExecStream> {
+        self.execute_with_capability(
+            service,
+            OperationRequest {
+                host_id: host_id.clone(),
+                generation,
+                operation: Operation::Exec,
+            },
+            Some(crate::remote::exec_api::EXEC_CAPABILITY),
+        )
+        .await?;
+
+        let (host, lease) = service.capture_operation(host_id, generation).await?;
+        let (socket, _) = self
+            .open_socket(
+                &host,
+                &lease,
+                &["api", "v1", "exec", "stream"].map(str::to_owned),
+                &[],
+                crate::remote::exec_api::EXEC_SOCKET_TARGET,
+                crate::remote::attach_crypto::MAX_ATTACH_FRAME,
+            )
+            .await?;
+        service
+            .current_generation(host.host_id.clone(), generation)
+            .await?;
+        Ok(PairedExecStream { socket, lease })
+    }
+
+    pub async fn attach_tcp_forward(
+        &self,
+        service: &PairedHostService,
+        host_id: String,
+        generation: Epoch,
+        remote_host: &str,
+        remote_port: u16,
+    ) -> Result<PairedTcpForward> {
+        let (target_host, target_port) =
+            crate::remote::tcp_forward::validate_forward_target(Some(remote_host), remote_port)
+                .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
+        self.execute_with_capability(
+            service,
+            OperationRequest {
+                host_id: host_id.clone(),
+                generation,
+                operation: Operation::TcpForward,
+            },
+            Some(crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY),
+        )
+        .await?;
+
+        let (host, lease) = service.capture_operation(host_id, generation).await?;
+        let (socket, _) = self
+            .open_socket(
+                &host,
+                &lease,
+                &["api", "v1", "tunnel", "tcp"].map(str::to_owned),
+                &[
+                    ("host".to_owned(), target_host),
+                    ("port".to_owned(), target_port.to_string()),
+                ],
+                crate::remote::tcp_forward::TCP_FORWARD_TARGET,
+                crate::remote::attach_crypto::MAX_ATTACH_FRAME,
+            )
+            .await?;
+        service
+            .current_generation(host.host_id.clone(), generation)
+            .await?;
+        Ok(PairedTcpForward { socket, lease })
+    }
+
     /// Opens an authenticated DAG stream on the paired host.
     ///
     /// Identity is bound before any frame is read: the capability probe runs through
@@ -1755,7 +1962,15 @@ impl MachineClient {
         let base = super::direct_client::request_base(host)?;
         if base.direct_epoch.is_none() {
             return self
-                .open_relay_socket(host, lease, &base.url, segments, query, ticket_target, max_frame)
+                .open_relay_socket(
+                    host,
+                    lease,
+                    &base.url,
+                    segments,
+                    query,
+                    ticket_target,
+                    max_frame,
+                )
                 .await
                 .map(|socket| (socket, None));
         }
@@ -1767,9 +1982,17 @@ impl MachineClient {
                 super::direct_client::report_direct_loss(host, epoch);
                 let relay = Url::parse(&crate::remote::relay_client::live_relay_url(&host.host_id))
                     .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
-                self.open_relay_socket(host, lease, &relay, segments, query, ticket_target, max_frame)
-                    .await
-                    .map(|socket| (socket, None))
+                self.open_relay_socket(
+                    host,
+                    lease,
+                    &relay,
+                    segments,
+                    query,
+                    ticket_target,
+                    max_frame,
+                )
+                .await
+                .map(|socket| (socket, None))
             }
             (result, epoch) => result.map(|socket| (socket, epoch)),
         }
@@ -1905,16 +2128,13 @@ impl MachineClient {
                 super::secure_http::CLIENT_BUILD,
             );
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| {
-                ClientError::local(if error.is_timeout() {
-                    "TIMEOUT"
-                } else {
-                    "HOST_UNAVAILABLE"
-                })
-            })?;
+        let response = request.send().await.map_err(|error| {
+            ClientError::local(if error.is_timeout() {
+                "TIMEOUT"
+            } else {
+                "HOST_UNAVAILABLE"
+            })
+        })?;
         let status = response.status();
         if status.is_success() {
             let mut bytes = Vec::new();
@@ -1988,7 +2208,9 @@ impl MachineClient {
     ) -> Result<(Vec<u8>, Option<String>)> {
         let base = super::direct_client::request_base(host)?;
         if base.direct_epoch.is_none() {
-            return self.http_relay(host, base.url, lease, route, directory).await;
+            return self
+                .http_relay(host, base.url, lease, route, directory)
+                .await;
         }
         let first = self.http_at(base.url, lease, route, directory).await;
         match (first, base.direct_epoch) {
@@ -2017,7 +2239,10 @@ impl MachineClient {
         directory: bool,
     ) -> Result<(Vec<u8>, Option<String>)> {
         match lease.attach() {
-            Some(attach) => self.http_secure(host, attach, lease, route, directory).await,
+            Some(attach) => {
+                self.http_secure(host, attach, lease, route, directory)
+                    .await
+            }
             None => {
                 super::secure_http::warn_repair_required(&host.host_id, lease.generation().0);
                 self.http_at(relay, lease, route, directory).await
@@ -2042,12 +2267,19 @@ impl MachineClient {
         let mut headers = vec![
             ("Authorization", format!("Bearer {bearer}")),
             ("Accept", "application/json".to_owned()),
-            ("X-Ferryx-Client-Build", super::secure_http::CLIENT_BUILD.to_owned()),
+            (
+                "X-Ferryx-Client-Build",
+                super::secure_http::CLIENT_BUILD.to_owned(),
+            ),
         ];
         if route.body.is_some() {
             headers.push(("Content-Type", "application/json".to_owned()));
         }
-        let limit = if directory { m::DIRECTORY_JSON_MAX_BYTES } else { route.response_limit };
+        let limit = if directory {
+            m::DIRECTORY_JSON_MAX_BYTES
+        } else {
+            route.response_limit
+        };
         let budget = route
             .budget_secs
             .unwrap_or(if route.body.is_some() { 60 } else { 45 });
@@ -2104,7 +2336,12 @@ impl MachineClient {
         // A layout compare-and-set answers its stale base with 409 and the stored document;
         // that body is the caller's result, so it is decoded like a success.
         if !(status.is_success() || (route.conflict_is_answer && status.as_u16() == 409)) {
-            return Err(map_operation_http_error(status, content_type.as_ref(), None, &response.body));
+            return Err(map_operation_http_error(
+                status,
+                content_type.as_ref(),
+                None,
+                &response.body,
+            ));
         }
         if status.as_u16() == 409 {
             route
@@ -2220,8 +2457,7 @@ impl MachineClient {
         host_id: String,
         generation: Epoch,
     ) -> ReachabilityState {
-        let Ok((host, lease)) = service.capture_operation(host_id.clone(), generation).await
-        else {
+        let Ok((host, lease)) = service.capture_operation(host_id.clone(), generation).await else {
             return ReachabilityState::Checking;
         };
         let result = self.capabilities_round_trip(service, &host, &lease).await;
@@ -2275,8 +2511,7 @@ impl MachineClient {
         generation: Epoch,
         first_code: &str,
     ) -> ReachabilityState {
-        let Ok((host, lease)) = service.capture_operation(host_id.clone(), generation).await
-        else {
+        let Ok((host, lease)) = service.capture_operation(host_id.clone(), generation).await else {
             tracing::info!(
                 host_id = %host_id,
                 generation = generation.0,
@@ -2404,12 +2639,19 @@ impl MachineClient {
             }
             false
         };
-        if route
+        if let Some(missing) = route
             .capability
             .into_iter()
             .chain(additional_capability)
-            .any(|c| !satisfies_capability(c))
+            .find(|c| !satisfies_capability(c))
         {
+            // An old peer without sealed remote leases gets the plan's stable code, before any
+            // lease payload is built or sent.
+            if missing == crate::vault::VAULT_REMOTE_LEASE_CAPABILITY {
+                return Err(ClientError::local(
+                    crate::vault::remote_lease::VAULT_REMOTE_UNSUPPORTED_CODE,
+                ));
+            }
             return Err(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE"));
         }
         let bytes = if matches!(request.operation, Operation::Capabilities) {
@@ -2487,18 +2729,19 @@ impl MachineClient {
         let conflict = route
             .saw_conflict
             .load(std::sync::atomic::Ordering::Relaxed);
-        let result = map_result(&host, &request.operation, &bytes, conflict).map_err(|mut error| {
-            if let Some(id) = &route.request_id {
-                error.request_id = Some(id.clone());
-                error.ambiguous = true;
-                if let Ok(operation) = decode::<m::Operation>(&bytes) {
-                    if validate_operation(&operation, id).is_ok() {
-                        error.code = "OPERATION_OUTCOME_UNKNOWN".into();
+        let result =
+            map_result(&host, &request.operation, &bytes, conflict).map_err(|mut error| {
+                if let Some(id) = &route.request_id {
+                    error.request_id = Some(id.clone());
+                    error.ambiguous = true;
+                    if let Ok(operation) = decode::<m::Operation>(&bytes) {
+                        if validate_operation(&operation, id).is_ok() {
+                            error.code = "OPERATION_OUTCOME_UNKNOWN".into();
+                        }
                     }
                 }
-            }
-            error
-        })?;
+                error
+            })?;
         service
             .current_generation(request.host_id.clone(), request.generation)
             .await?;
@@ -2528,10 +2771,10 @@ pub async fn probe_paired_hosts(client: &MachineClient, service: &PairedHostServ
         return;
     };
     stream::iter(hosts.into_iter().filter(is_probe_target))
-    .map(|host| client.probe(service, host.host_id, host.generation))
-    .buffer_unordered(PROBE_CONCURRENCY)
-    .for_each(|_| async {})
-    .await;
+        .map(|host| client.probe(service, host.host_id, host.generation))
+        .buffer_unordered(PROBE_CONCURRENCY)
+        .for_each(|_| async {})
+        .await;
 }
 
 /// Probes immediately, then on every `interval` tick (missed ticks are skipped), until
@@ -2763,14 +3006,18 @@ fn map_result(
         // is opened separately over a socket.
         Operation::DagStream { .. } => OperationResult::Capabilities(decode(bytes)?),
         Operation::SocketForward => OperationResult::Capabilities(decode(bytes)?),
+        Operation::Exec => OperationResult::Capabilities(decode(bytes)?),
+        Operation::TcpForward => OperationResult::Capabilities(decode(bytes)?),
         Operation::AgentControl { .. } => OperationResult::AgentControl(decode(bytes)?),
         Operation::SupervisorFence { .. } => OperationResult::AgentControl(decode(bytes)?),
         Operation::Resources => OperationResult::Resources(decode(bytes)?),
         Operation::Browser { .. } => OperationResult::Browser(decode(bytes)?),
         Operation::SupervisorRequest { .. }
         | Operation::SupervisorObserve { .. }
-        | Operation::LaneLifecycle { .. } => {
-            OperationResult::Supervisor(decode(bytes)?)
+        | Operation::LaneLifecycle { .. } => OperationResult::Supervisor(decode(bytes)?),
+        Operation::VaultLeaseRequest { .. } => OperationResult::VaultLeaseGrant(decode(bytes)?),
+        Operation::VaultRevocationPage { .. } => {
+            OperationResult::VaultRevocationPage(decode(bytes)?)
         }
     })
 }
@@ -2828,11 +3075,11 @@ fn agent_control_body(
     body
 }
 #[cfg(test)]
-#[path = "client_tests.rs"]
-mod tests;
-#[cfg(test)]
 #[path = "probe_tests.rs"]
 pub(crate) mod probe_tests;
+#[cfg(test)]
+#[path = "client_tests.rs"]
+mod tests;
 
 /// One supervisor request to the paired host on `machine_id` over its shared end-to-end
 /// encrypted session only: a host without the machine attach key is refused
@@ -2851,12 +3098,19 @@ pub async fn supervisor_secure_request(
         .into_iter()
         .find(|host| host.machine_id == machine_id && host.grant_scope == GrantScope::Machine)
         .ok_or_else(|| ClientError::local("HOST_UNAVAILABLE"))?;
-    let (host, lease) = service.capture_operation(host.host_id.clone(), host.generation).await?;
-    let attach = lease.attach().ok_or_else(|| ClientError::local("REPAIR_REQUIRED"))?;
+    let (host, lease) = service
+        .capture_operation(host.host_id.clone(), host.generation)
+        .await?;
+    let attach = lease
+        .attach()
+        .ok_or_else(|| ClientError::local("REPAIR_REQUIRED"))?;
     let bearer = lease.token()?.to_owned();
     let mut headers = vec![
         ("Authorization", format!("Bearer {bearer}")),
-        ("X-Ferryx-Client-Build", super::secure_http::CLIENT_BUILD.to_owned()),
+        (
+            "X-Ferryx-Client-Build",
+            super::secure_http::CLIENT_BUILD.to_owned(),
+        ),
     ];
     if body.is_some() {
         headers.push(("Content-Type", "application/json".to_owned()));
@@ -2886,6 +3140,79 @@ pub async fn supervisor_secure_request(
     }
 }
 
+/// One request to a paired host addressed by its inventory id, over the host's shared
+/// end-to-end encrypted session only.
+///
+/// This is the seam the joining device uses: the caller names a host it already paired with and a
+/// path, and the machine bearer is captured and used inside this function. It is never returned,
+/// never serialized into an IPC result, and never written anywhere, so a caller that only holds a
+/// host id cannot leak the credential it never sees. A host without a machine attach key is refused
+/// with `REPAIR_REQUIRED` rather than downgraded to the relay's plaintext proxied route.
+///
+/// # Errors
+/// Returns `HOST_UNAVAILABLE` when no machine-scoped row matches `host_id`, `REPAIR_REQUIRED` when
+/// the row predates end-to-end attach, `PAIRED_HOST_STALE_GENERATION` when a re-pair retires it
+/// mid-request, and `TIMEOUT` past [`VAULT_SYNC_REQUEST_TIMEOUT`].
+pub async fn host_secure_request(
+    service: &PairedHostService,
+    host_id: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    limit: usize,
+) -> Result<super::secure_http::HttpResponse> {
+    let host = service
+        .list()
+        .await?
+        .into_iter()
+        .find(|host| host.host_id == host_id && host.grant_scope == GrantScope::Machine)
+        .ok_or_else(|| ClientError::local("HOST_UNAVAILABLE"))?;
+    let (host, lease) = service
+        .capture_operation(host.host_id.clone(), host.generation)
+        .await?;
+    let attach = lease
+        .attach()
+        .ok_or_else(|| ClientError::local("REPAIR_REQUIRED"))?;
+    let bearer = lease.token()?.to_owned();
+    let mut headers = vec![
+        ("Authorization", format!("Bearer {bearer}")),
+        (
+            "X-Ferryx-Client-Build",
+            super::secure_http::CLIENT_BUILD.to_owned(),
+        ),
+    ];
+    if body.is_some() {
+        headers.push(("Content-Type", "application/json".to_owned()));
+    }
+    let relay_origin = crate::remote::relay_client::live_relay_url(&host.relay_origin);
+    let http = supervisor_http();
+    let target = super::secure_http::SecureTarget {
+        http: &http,
+        host_id: &host.host_id,
+        generation: lease.generation().0,
+        relay_origin: &relay_origin,
+        machine_id: &host.machine_id,
+        display_label: &host.display_label,
+        ssh_host_id: host.ssh_host_id.as_deref(),
+        attach,
+        bearer: &bearer,
+        published_origins: &host.published_origins,
+        session_kind: crate::remote::relay_server::SessionKind::Http,
+    };
+    let mut cancellation = lease.cancellation();
+    tokio::select! { biased;
+        _ = cancellation.changed() => Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
+        result = tokio::time::timeout(
+            VAULT_SYNC_REQUEST_TIMEOUT,
+            super::secure_http::shared_request(&target, method, path, &headers, body, limit, method == "GET"),
+        ) => result.map_err(|_| ClientError::local("TIMEOUT"))?,
+    }
+}
+
+/// Budget for one vault sync exchange. A snapshot of a full vault is up to
+/// `MAX_SYNC_ITEMS` records across several batches, so this is wider than the supervisor budget.
+pub const VAULT_SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
 #[cfg(test)]
 mod rd_dgram_header_tests {
     use super::{rd_dgram_channel_id, RD_DGRAM_ID_HEADER};
@@ -2900,11 +3227,21 @@ mod rd_dgram_header_tests {
     #[test]
     fn dgram_channel_id_parses_hex_and_rejects_everything_else() {
         assert_eq!(rd_dgram_channel_id(&with("00000000000000ff")), Some(0xff));
-        assert_eq!(rd_dgram_channel_id(&with(" DEADBEEF00000001 ")), Some(0xDEAD_BEEF_0000_0001));
-        assert_eq!(rd_dgram_channel_id(&with("ffffffffffffffff")), Some(u64::MAX));
+        assert_eq!(
+            rd_dgram_channel_id(&with(" DEADBEEF00000001 ")),
+            Some(0xDEAD_BEEF_0000_0001)
+        );
+        assert_eq!(
+            rd_dgram_channel_id(&with("ffffffffffffffff")),
+            Some(u64::MAX)
+        );
         assert_eq!(rd_dgram_channel_id(&with("not-hex")), None);
         assert_eq!(rd_dgram_channel_id(&with("")), None);
-        assert_eq!(rd_dgram_channel_id(&with("1ffffffffffffffff")), None, "overflows u64");
+        assert_eq!(
+            rd_dgram_channel_id(&with("1ffffffffffffffff")),
+            None,
+            "overflows u64"
+        );
         assert_eq!(rd_dgram_channel_id(&HeaderMap::new()), None);
     }
 }

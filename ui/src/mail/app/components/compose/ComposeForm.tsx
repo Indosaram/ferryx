@@ -983,7 +983,7 @@ export function ComposeForm({
           {!isPopout && onToggleFullscreen && (
             <button
               onClick={onToggleFullscreen}
-              className="mail-pressable flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="mail-pressable flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11 pointer-coarse:w-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               title={fullscreen ? t("compose.exitFullscreen") : t("compose.fullscreen")}
               aria-label={fullscreen ? t("compose.exitFullscreen") : t("compose.fullscreen")}
               aria-pressed={fullscreen}
@@ -995,7 +995,7 @@ export function ComposeForm({
           <button
             onClick={() => void handleDiscard()}
             disabled={sending}
-            className="mail-pressable flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="mail-pressable flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11 pointer-coarse:w-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             aria-label={t("common.close")}
             title={t("common.close")}
           >
@@ -1104,7 +1104,7 @@ export function ComposeForm({
           </div>
           <button
             onClick={() => setShowCcBcc(!showCcBcc)}
-            className="mail-pressable flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring mt-1 shrink-0"
+            className="mail-pressable flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11 pointer-coarse:w-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring mt-1 shrink-0"
             aria-label={t("compose.toggleCcBcc")}
             aria-expanded={showCcBcc}
           >
@@ -1207,14 +1207,14 @@ export function ComposeForm({
                 <div
                   key={idx}
                   role="listitem"
-                  className="flex h-8 items-center gap-2 rounded-lg border border-border bg-card/50 pl-3 pr-1 text-xs text-foreground animate-scale-in"
+                  className="flex h-8 pointer-coarse:h-11 pointer-coarse:pr-0 items-center gap-2 rounded-lg border border-border bg-card/50 pl-3 pr-1 text-xs text-foreground animate-scale-in"
                 >
                   <Paperclip size={12} className="text-muted-foreground" />
                   <span className="max-w-[150px] truncate">{file.filename}</span>
                   <button
                     type="button"
                     onClick={() => attach.removeAttachment(idx)}
-                    className="mail-pressable flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+                    className="mail-pressable flex h-6 w-6 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground"
                     title={t("compose.removeAttachment", { filename: file.filename })}
                     aria-label={t("compose.removeAttachment", { filename: file.filename })}
                   >
@@ -1234,7 +1234,7 @@ export function ComposeForm({
           <button
             onClick={() => void handleSend()}
             disabled={sending || attach.isReading || !effectiveAccountId || loadingAttachments || !!attachmentLoadError}
-            className="mail-pressable flex h-10 items-center gap-1.5 rounded-lg bg-primary px-5 text-sm font-semibold text-primary-foreground shadow-sm hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 disabled:opacity-50"
+            className="mail-pressable flex h-10 items-center gap-1.5 rounded-lg bg-primary px-5 pointer-coarse:h-11 text-sm font-semibold text-primary-foreground shadow-sm hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 disabled:opacity-50"
           >
             {sending ? <Loader2 size={14} className="animate-spin" /> : null}
             {t("compose.send")}
@@ -1247,7 +1247,7 @@ export function ComposeForm({
           <button
             onClick={() => void handleSaveDraft()}
             disabled={sending || attach.isReading || !effectiveAccountId}
-            className="mail-pressable flex h-10 items-center rounded-lg px-3 text-sm font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50"
+            className="mail-pressable flex h-10 items-center rounded-lg px-3 text-sm font-medium text-muted-foreground pointer-coarse:h-11 hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50"
           >
             {t("compose.saveDraft")}
           </button>
@@ -1255,7 +1255,7 @@ export function ComposeForm({
           <button
             onClick={() => setShowSchedule(!showSchedule)}
             disabled={sending || attach.isReading || !effectiveAccountId || loadingAttachments || !!attachmentLoadError}
-            className="mail-pressable flex h-10 items-center gap-1.5 rounded-lg px-3 text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+            className="mail-pressable flex h-10 items-center gap-1.5 rounded-lg px-3 text-muted-foreground pointer-coarse:h-11 pointer-coarse:min-w-11 hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
             aria-label={t("compose.schedule")}
             title={t("compose.schedule")}
           >
@@ -1267,7 +1267,7 @@ export function ComposeForm({
           <button
             onClick={() => fileInputRef.current?.click()}
             disabled={sending}
-            className="mail-pressable flex h-10 w-10 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="mail-pressable flex h-10 w-10 items-center justify-center rounded-lg text-muted-foreground pointer-coarse:h-11 pointer-coarse:w-11 hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             title={t("compose.attachFiles")}
             aria-label={t("compose.attachFiles")}
           >
@@ -1286,7 +1286,7 @@ export function ComposeForm({
             <div className="relative" ref={templatePickerRef}>
               <button
                 onClick={() => setShowTemplatePicker(!showTemplatePicker)}
-                className="mail-pressable flex h-10 w-10 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="mail-pressable flex h-10 w-10 items-center justify-center rounded-lg text-muted-foreground pointer-coarse:h-11 pointer-coarse:w-11 hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 title={t("compose.insertTemplate")}
                 aria-label={t("compose.insertTemplate")}
               >
@@ -1343,7 +1343,7 @@ export function ComposeForm({
               <button
                 type="button"
                 onClick={() => void handleEditorModeToggle()}
-                className="mail-pressable flex h-10 items-center gap-1.5 rounded-lg px-3 text-sm text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="mail-pressable flex h-10 items-center gap-1.5 rounded-lg px-3 text-sm text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 {editorMode === "rich" ? <FileText size={14} /> : <Code size={14} />}
                 {editorMode === "rich" ? t("compose.plainText") : t("compose.richText")}
@@ -1355,11 +1355,11 @@ export function ComposeForm({
           </Tooltip>
         </div>
 
-        {/* Security Controls */}
-        <div className="flex items-center gap-3 shrink-0">
+        {/* Security Controls: a narrow pane wraps them onto their own lines instead of clipping. */}
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
           <Tooltip>
             <TooltipTrigger asChild>
-              <label className="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer select-none">
+              <label className="flex min-h-8 items-center gap-1.5 text-xs text-muted-foreground cursor-pointer select-none pointer-coarse:min-h-11">
                 <input
                   type="checkbox"
                   checked={security.requestReadReceipt}
@@ -1379,7 +1379,7 @@ export function ComposeForm({
                 onClick={() => security.togglePgpEncrypt(!security.pgpEncrypt)}
                 aria-pressed={security.pgpEncrypt}
                 className={cn(
-                  "mail-pressable flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+                  "mail-pressable flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs pointer-coarse:h-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
                   security.pgpEncrypt
                     ? "bg-primary/10 text-primary"
                     : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
@@ -1399,7 +1399,7 @@ export function ComposeForm({
                 onClick={() => security.toggleSmimeSign(!security.smimeSign)}
                 aria-pressed={security.smimeSign}
                 className={cn(
-                  "mail-pressable flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+                  "mail-pressable flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs pointer-coarse:h-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
                   security.smimeSign
                     ? "bg-primary/10 text-primary"
                     : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
@@ -1419,7 +1419,7 @@ export function ComposeForm({
                 onClick={() => security.toggleSmimeEncrypt(!security.smimeEncrypt)}
                 aria-pressed={security.smimeEncrypt}
                 className={cn(
-                  "mail-pressable flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+                  "mail-pressable flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs pointer-coarse:h-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
                   security.smimeEncrypt
                     ? "bg-primary/10 text-primary"
                     : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
@@ -1434,7 +1434,7 @@ export function ComposeForm({
 
           <button
             onClick={() => void handleDiscard()}
-            className="mail-pressable flex h-10 items-center rounded-lg px-4 text-sm text-muted-foreground hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            className="mail-pressable flex h-10 items-center rounded-lg px-4 text-sm text-muted-foreground hover:bg-destructive/10 hover:text-destructive pointer-coarse:h-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
           >
             {t("compose.discard")}
           </button>

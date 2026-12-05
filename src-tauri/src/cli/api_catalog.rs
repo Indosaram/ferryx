@@ -28,6 +28,8 @@ pub const CLI_GROUPS: &[&str] = &[
     "remote",
     "session",
     "file",
+    "exec",
+    "tunnel",
     "theme",
     "capabilities",
     "api",
@@ -534,6 +536,40 @@ pub const CATALOG: &[Command] = &[
         output: "json",
         subcommands: &[sub!("cp", &[arg!("src", "path"), arg!("dst", "path")], &[JSON])],
         exit_codes: DAEMON_JSON_EXIT_CODES,
+    },
+    Command {
+        name: "exec",
+        summary: "Run a non-interactive command on a paired host over the relay",
+        output: "streamed stdout/stderr or json (--json)",
+        subcommands: &[sub!(
+            "",
+            &[arg!("command", "string")],
+            &[value!("--host"), value!("--cwd"), value!("--workspace"), switch!("--no-stdin"), JSON]
+        )],
+        exit_codes: &[
+            ("0", "ok"),
+            ("1", "command or transport error"),
+            ("2", "usage error"),
+            ("3", "the daemon or host was not found"),
+            ("4", "the host refused or lacks execV1"),
+        ],
+    },
+    Command {
+        name: "tunnel",
+        summary: "Forward local TCP ports to endpoints on a paired host over the relay",
+        output: "ready notice or json (--json)",
+        subcommands: &[sub!(
+            "",
+            &[],
+            &[value!("--host"), value!("-L"), JSON]
+        )],
+        exit_codes: &[
+            ("0", "ok"),
+            ("1", "bind or transport error"),
+            ("2", "usage error"),
+            ("3", "the daemon or host was not found"),
+            ("4", "the host refused or lacks tcp_forward_v1"),
+        ],
     },
     Command {
         name: "theme",

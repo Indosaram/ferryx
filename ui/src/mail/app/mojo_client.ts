@@ -38,9 +38,9 @@ function toWire(value: unknown): unknown {
   return typeof value === "bigint" ? value.toString() : value;
 }
 
+/** The daemon answers with the backend's parsed JSON value; the UI parses `resultJson` again. */
 function resultText(value: unknown): string {
-  if (value === null || value === undefined) return "";
-  return typeof value === "string" ? value : JSON.stringify(value);
+  return JSON.stringify(value ?? null);
 }
 
 /** Runs one backend method; failures come back as `{ ok: false, resultJson: <message> }`. */

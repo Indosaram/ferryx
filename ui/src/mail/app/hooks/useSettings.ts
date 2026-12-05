@@ -3,7 +3,7 @@ import {
   useEffect,
   useRef,
   useState,
-  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
 } from "react";
 import * as api from "../api";
 
@@ -40,11 +40,11 @@ export interface UseSettingsReturn {
   readonly sidebarCollapsed: boolean;
   readonly setSidebarCollapsed: (value: boolean) => void;
   readonly isResizing: boolean;
-  readonly handleResizeMouseDown: (event: ReactMouseEvent) => void;
+  readonly handleResizeMouseDown: (event: ReactPointerEvent) => void;
   readonly emailListWidth: number;
   readonly setEmailListWidth: (value: number) => void;
   readonly isEmailListResizing: boolean;
-  readonly handleEmailListResizeMouseDown: (event: ReactMouseEvent) => void;
+  readonly handleEmailListResizeMouseDown: (event: ReactPointerEvent) => void;
   readonly showSettings: boolean;
   readonly openSettings: () => void;
   readonly closeSettings: () => void;
@@ -272,24 +272,31 @@ export function useSettings(): UseSettingsReturn {
 
   useEffect(() => {
     if (!isResizing) return;
-    const handleMouseMove = (event: MouseEvent) => {
+    const handleMouseMove = (event: PointerEvent) => {
       setPrefs((current) => ({ ...current, sidebar_width: Math.min(Math.max(event.clientX, 200), 400) }));
     };
     const handleMouseUp = () => {
       setIsResizing(false);
       persistPref("sidebar_width", prefsRef.current.sidebar_width);
     };
-    document.addEventListener("mousemove", handleMouseMove);
-    document.addEventListener("mouseup", handleMouseUp);
+    // Pointer events cover mouse, touch and pen, so the handle drags on a touch screen too.
+    document.addEventListener("pointermove", handleMouseMove);
+    document.addEventListener("pointerup", handleMouseUp);
+    document.addEventListener("pointercancel", handleMouseUp);
+    document.addEventListener("lostpointercapture", handleMouseUp);
+    window.addEventListener("blur", handleMouseUp);
     return () => {
-      document.removeEventListener("mousemove", handleMouseMove);
-      document.removeEventListener("mouseup", handleMouseUp);
+      document.removeEventListener("pointermove", handleMouseMove);
+      document.removeEventListener("pointerup", handleMouseUp);
+      document.removeEventListener("pointercancel", handleMouseUp);
+      document.removeEventListener("lostpointercapture", handleMouseUp);
+      window.removeEventListener("blur", handleMouseUp);
     };
   }, [isResizing, persistPref]);
 
   useEffect(() => {
     if (!isEmailListResizing) return;
-    const handleMouseMove = (event: MouseEvent) => {
+    const handleMouseMove = (event: PointerEvent) => {
       const pane = document.querySelector<HTMLElement>("[data-email-list-pane]");
       if (!pane) return;
       const proposed = event.clientX - pane.getBoundingClientRect().left;
@@ -300,11 +307,18 @@ export function useSettings(): UseSettingsReturn {
       setIsEmailListResizing(false);
       persistPref("email_list_width", prefsRef.current.email_list_width);
     };
-    document.addEventListener("mousemove", handleMouseMove);
-    document.addEventListener("mouseup", handleMouseUp);
+    // Pointer events cover mouse, touch and pen, so the handle drags on a touch screen too.
+    document.addEventListener("pointermove", handleMouseMove);
+    document.addEventListener("pointerup", handleMouseUp);
+    document.addEventListener("pointercancel", handleMouseUp);
+    document.addEventListener("lostpointercapture", handleMouseUp);
+    window.addEventListener("blur", handleMouseUp);
     return () => {
-      document.removeEventListener("mousemove", handleMouseMove);
-      document.removeEventListener("mouseup", handleMouseUp);
+      document.removeEventListener("pointermove", handleMouseMove);
+      document.removeEventListener("pointerup", handleMouseUp);
+      document.removeEventListener("pointercancel", handleMouseUp);
+      document.removeEventListener("lostpointercapture", handleMouseUp);
+      window.removeEventListener("blur", handleMouseUp);
     };
   }, [isEmailListResizing, persistPref]);
 
@@ -337,14 +351,23 @@ export function useSettings(): UseSettingsReturn {
     sidebarCollapsed,
     setSidebarCollapsed,
     isResizing,
-    handleResizeMouseDown: (event) => { event.preventDefault(); setIsResizing(true); },
+    handleResizeMouseDown: (event) => {
+      event.preventDefault();
+      // Capture keeps the drag on the handle even over the reader's iframe, so the release is seen.
+      (event.currentTarget as Element | null)?.setPointerCapture?.(event.pointerId);
+      setIsResizing(true);
+    },
     emailListWidth: prefs.email_list_width,
     setEmailListWidth: (value) => {
       const clamped = Math.min(Math.max(value, EMAIL_LIST_WIDTH_MIN), EMAIL_LIST_WIDTH_MAX);
       persistPref("email_list_width", clamped);
     },
     isEmailListResizing,
-    handleEmailListResizeMouseDown: (event) => { event.preventDefault(); setIsEmailListResizing(true); },
+    handleEmailListResizeMouseDown: (event) => {
+      event.preventDefault();
+      (event.currentTarget as Element | null)?.setPointerCapture?.(event.pointerId);
+      setIsEmailListResizing(true);
+    },
     showSettings,
     openSettings: () => setShowSettings(true),
     closeSettings: () => setShowSettings(false),

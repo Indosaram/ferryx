@@ -160,6 +160,12 @@ type SidebarProps = {
   /** Hides the Supervisor/Worktrees tabs; the desktop rail replaces them. Never owned by the view. */
   hideViewTabs?: boolean;
   /**
+   * Hides shell-level controls owned by the desktop Activity Bar (collapse sidebar, system
+   * resources, and the footer settings button) while keeping `onOpenSettings` available for
+   * paired-machine slot deep-links.
+   */
+  hideRailControls?: boolean;
+  /**
    * Explicit horizontal macOS traffic-light clearance (px) inside the sidebar titlebar. Set by the
    * desktop shell when a narrow Activity Bar sits to the left and leaves an overhang; omitted
    * falls back to `isMac ? 72 : 0`.
@@ -218,6 +224,7 @@ export function Sidebar({
   widthMode,
   view,
   hideViewTabs = false,
+  hideRailControls = false,
   trafficLightClearancePx,
   inboxCount = 0,
   inboxItems,
@@ -716,6 +723,7 @@ export function Sidebar({
   }
 
   const hide = onToggle ?? onHide;
+  const showRailControls = !hideRailControls;
   return (
     <SidebarHoverCardProvider>
     <DndContext sensors={sensors} onDragStart={handleDragStart} onDragEnd={handleDragEnd} onDragCancel={() => setActiveDrag(null)}>
@@ -751,9 +759,9 @@ export function Sidebar({
               onSelectProject(project);
             },
             addProject: onAddProject,
-            hideSidebar: hide ?? noop,
-            openSettings: () => onOpenSettings?.(),
-            openResources: onOpenResources ?? noop,
+            hideSidebar: showRailControls && hide ? hide : undefined,
+            openSettings: showRailControls && onOpenSettings ? () => onOpenSettings() : undefined,
+            openResources: showRailControls && onOpenResources ? onOpenResources : undefined,
             // The desktop rail is the view switch there; standalone keeps the in-sidebar tabs.
             onViewChange: panelMode && !hideViewTabs ? setChosenView : undefined,
             openInbox: () => setInboxOpen(true),
@@ -777,9 +785,9 @@ export function Sidebar({
           titlebarProps={{ "data-testid": "sidebar-drag-region", "data-tauri-drag-region": true }}
           inboxOpen={inboxOpen}
           shortcuts={{
-            hideSidebar: hide ? "sidebar.left.toggle" : undefined,
+            hideSidebar: showRailControls && hide ? "sidebar.left.toggle" : undefined,
             addProject: "project.add",
-            settings: onOpenSettings ? "settings.toggle" : undefined,
+            settings: showRailControls && onOpenSettings ? "settings.toggle" : undefined,
           }}
           projectChrome={projectChrome}
           renderRow={renderRow}

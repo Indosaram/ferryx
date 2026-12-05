@@ -88,15 +88,15 @@ use super::catalog::{Catalog, CatalogRow, CatalogStore};
 use super::enroll::{self, AttachProver, EnrollmentCodeIssuer, ProvePolicy};
 use super::lifecycle::{self, LifecycleError, ProviderRegistry};
 use super::pool::PoolRegistry;
-use super::reaper::{HostReaper, ReaperScheduler};
-use super::secrets;
-use super::sync;
 use super::provider::{
     blaxel::BlaxelProvider, codespaces::CodespacesProvider, daytona::DaytonaProvider,
     e2b::E2bProvider, freestyle::FreestyleProvider, instabox::InstaboxProvider,
 };
 use super::provider::{CreateSandbox, ExecResult, SandboxProvider, SandboxState, Transport};
+use super::reaper::{HostReaper, ReaperScheduler};
+use super::secrets;
 use super::slots::{SlotLease, SlotRegistry};
+use super::sync;
 
 /// Which dispatch form this build ships.
 ///
@@ -214,7 +214,9 @@ reconcile                (the reaper entry calls this every 5 minutes)";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloudCliCommand {
     Help,
-    Providers { json: bool },
+    Providers {
+        json: bool,
+    },
     Acquire {
         provider: Option<String>,
         ttl: Option<u64>,
@@ -251,15 +253,38 @@ pub enum CloudCliCommand {
         keep: bool,
         json: bool,
     },
-    Create { provider: String, name: String, ttl: Option<u64>, json: bool },
-    List { json: bool },
-    Stop { name: String },
-    Resume { name: String },
-    Delete { name: String },
-    Socket { name: String },
-    Hold { name: String },
-    Mhc { name: String, argv: Vec<String> },
-    Exec { name: String, argv: Vec<String> },
+    Create {
+        provider: String,
+        name: String,
+        ttl: Option<u64>,
+        json: bool,
+    },
+    List {
+        json: bool,
+    },
+    Stop {
+        name: String,
+    },
+    Resume {
+        name: String,
+    },
+    Delete {
+        name: String,
+    },
+    Socket {
+        name: String,
+    },
+    Hold {
+        name: String,
+    },
+    Mhc {
+        name: String,
+        argv: Vec<String>,
+    },
+    Exec {
+        name: String,
+        argv: Vec<String>,
+    },
     Reconcile,
 }
 
@@ -273,7 +298,10 @@ where
     I: IntoIterator<Item = T>,
     T: AsRef<str>,
 {
-    let args: Vec<String> = args.into_iter().map(|arg| arg.as_ref().to_string()).collect();
+    let args: Vec<String> = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_string())
+        .collect();
     if args.get(1).map(String::as_str) != Some("cloud") {
         return Err(CLOUD_USAGE.into());
     }
@@ -319,10 +347,20 @@ where
                         json = true;
                         index += 1;
                     }
-                    other => return Err(format!("unknown cloud acquire option `{other}`\n{CLOUD_USAGE}")),
+                    other => {
+                        return Err(format!(
+                            "unknown cloud acquire option `{other}`\n{CLOUD_USAGE}"
+                        ))
+                    }
                 }
             }
-            Ok(CloudCliCommand::Acquire { provider, ttl, owner_pid, task_id, json })
+            Ok(CloudCliCommand::Acquire {
+                provider,
+                ttl,
+                owner_pid,
+                task_id,
+                json,
+            })
         }
         "release" => {
             let Some(name) = rest.first().cloned() else {
@@ -347,10 +385,19 @@ where
                         force = true;
                         index += 1;
                     }
-                    other => return Err(format!("unknown cloud release option `{other}`\n{CLOUD_USAGE}")),
+                    other => {
+                        return Err(format!(
+                            "unknown cloud release option `{other}`\n{CLOUD_USAGE}"
+                        ))
+                    }
                 }
             }
-            Ok(CloudCliCommand::Release { name, lease_id, delete, force })
+            Ok(CloudCliCommand::Release {
+                name,
+                lease_id,
+                delete,
+                force,
+            })
         }
         "sync-in" => {
             let Some(name) = rest.first().cloned() else {
@@ -375,12 +422,22 @@ where
                         json = true;
                         index += 1;
                     }
-                    other => return Err(format!("unknown cloud sync-in option `{other}`\n{CLOUD_USAGE}")),
+                    other => {
+                        return Err(format!(
+                            "unknown cloud sync-in option `{other}`\n{CLOUD_USAGE}"
+                        ))
+                    }
                 }
             }
-            let local_cwd = local_cwd.ok_or_else(|| format!("missing --local-cwd\n{CLOUD_USAGE}"))?;
+            let local_cwd =
+                local_cwd.ok_or_else(|| format!("missing --local-cwd\n{CLOUD_USAGE}"))?;
             let task_id = task_id.ok_or_else(|| format!("missing --task-id\n{CLOUD_USAGE}"))?;
-            Ok(CloudCliCommand::SyncIn { name, local_cwd, task_id, json })
+            Ok(CloudCliCommand::SyncIn {
+                name,
+                local_cwd,
+                task_id,
+                json,
+            })
         }
         "sync-out" => {
             let Some(name) = rest.first().cloned() else {
@@ -410,19 +467,34 @@ where
                         json = true;
                         index += 1;
                     }
-                    other => return Err(format!("unknown cloud sync-out option `{other}`\n{CLOUD_USAGE}")),
+                    other => {
+                        return Err(format!(
+                            "unknown cloud sync-out option `{other}`\n{CLOUD_USAGE}"
+                        ))
+                    }
                 }
             }
             let task_id = task_id.ok_or_else(|| format!("missing --task-id\n{CLOUD_USAGE}"))?;
-            let patch_out = patch_out.ok_or_else(|| format!("missing --patch-out\n{CLOUD_USAGE}"))?;
-            Ok(CloudCliCommand::SyncOut { name, task_id, patch_out, cleanup, json })
+            let patch_out =
+                patch_out.ok_or_else(|| format!("missing --patch-out\n{CLOUD_USAGE}"))?;
+            Ok(CloudCliCommand::SyncOut {
+                name,
+                task_id,
+                patch_out,
+                cleanup,
+                json,
+            })
         }
         "providers" => {
             let mut json = false;
             for arg in rest {
                 match arg.as_str() {
                     "--json" => json = true,
-                    other => return Err(format!("unknown cloud providers option `{other}`\n{CLOUD_USAGE}")),
+                    other => {
+                        return Err(format!(
+                            "unknown cloud providers option `{other}`\n{CLOUD_USAGE}"
+                        ))
+                    }
                 }
             }
             Ok(CloudCliCommand::Providers { json })
@@ -476,13 +548,24 @@ where
                         json = true;
                         index += 1;
                     }
-                    other => return Err(format!("unknown cloud run option `{other}`\n{CLOUD_USAGE}")),
+                    other => {
+                        return Err(format!("unknown cloud run option `{other}`\n{CLOUD_USAGE}"))
+                    }
                 }
             }
             let prompt = prompt
                 .filter(|p| !p.trim().is_empty())
                 .ok_or_else(|| format!("missing --prompt\n{CLOUD_USAGE}"))?;
-            Ok(CloudCliCommand::Run { provider, name, ttl, cwd, model, prompt, keep, json })
+            Ok(CloudCliCommand::Run {
+                provider,
+                name,
+                ttl,
+                cwd,
+                model,
+                prompt,
+                keep,
+                json,
+            })
         }
         "create" => {
             let mut provider: Option<String> = None;
@@ -508,20 +591,33 @@ where
                         json = true;
                         index += 1;
                     }
-                    other => return Err(format!("unknown cloud create option `{other}`\n{CLOUD_USAGE}")),
+                    other => {
+                        return Err(format!(
+                            "unknown cloud create option `{other}`\n{CLOUD_USAGE}"
+                        ))
+                    }
                 }
             }
             let provider = provider.ok_or_else(|| format!("missing --provider\n{CLOUD_USAGE}"))?;
             let name = name.ok_or_else(|| format!("missing --name\n{CLOUD_USAGE}"))?;
             validate_name(&name)?;
-            Ok(CloudCliCommand::Create { provider, name, ttl, json })
+            Ok(CloudCliCommand::Create {
+                provider,
+                name,
+                ttl,
+                json,
+            })
         }
         "list" => {
             let mut json = false;
             for arg in rest {
                 match arg.as_str() {
                     "--json" => json = true,
-                    other => return Err(format!("unknown cloud list option `{other}`\n{CLOUD_USAGE}")),
+                    other => {
+                        return Err(format!(
+                            "unknown cloud list option `{other}`\n{CLOUD_USAGE}"
+                        ))
+                    }
                 }
             }
             Ok(CloudCliCommand::List { json })
@@ -530,7 +626,9 @@ where
         // it is parsed here rather than given a usage line of its own.
         "socket" if rest.get(1).map(String::as_str) == Some("--hold") && rest.len() == 2 => {
             validate_name(&rest[0])?;
-            Ok(CloudCliCommand::Hold { name: rest[0].clone() })
+            Ok(CloudCliCommand::Hold {
+                name: rest[0].clone(),
+            })
         }
         "stop" | "resume" | "delete" | "socket" => {
             let name = single_name(rest, verb)?;
@@ -545,12 +643,16 @@ where
             // Everything after `--` is the remote argv, passed through untouched: the caller's
             // own flags must not be re-interpreted by this parser.
             let Some(separator) = rest.iter().position(|arg| arg == "--") else {
-                return Err(format!("expected `cloud {verb} <name> -- <args...>`\n{CLOUD_USAGE}"));
+                return Err(format!(
+                    "expected `cloud {verb} <name> -- <args...>`\n{CLOUD_USAGE}"
+                ));
             };
             let name = single_name(&rest[..separator], verb)?;
             let argv = rest[separator + 1..].to_vec();
             if argv.is_empty() {
-                return Err(format!("`cloud {verb}` needs a command after `--`\n{CLOUD_USAGE}"));
+                return Err(format!(
+                    "`cloud {verb}` needs a command after `--`\n{CLOUD_USAGE}"
+                ));
             }
             Ok(if verb == "mhc" {
                 CloudCliCommand::Mhc { name, argv }
@@ -582,9 +684,9 @@ fn single_name(rest: &[String], verb: &str) -> Result<String, String> {
             validate_name(name)?;
             Ok(name.clone())
         }
-        [name, ..] if name.starts_with('-') => {
-            Err(format!("unknown cloud {verb} option `{name}`\n{CLOUD_USAGE}"))
-        }
+        [name, ..] if name.starts_with('-') => Err(format!(
+            "unknown cloud {verb} option `{name}`\n{CLOUD_USAGE}"
+        )),
         [] => Err(format!("missing machine name\n{CLOUD_USAGE}")),
         _ => Err(format!("expected exactly one machine name\n{CLOUD_USAGE}")),
     }
@@ -635,17 +737,26 @@ fn parse_ttl(value: &str) -> Result<u64, String> {
 pub fn registry_from_env() -> ProviderRegistry {
     let mut registry = ProviderRegistry::new();
     registry.insert("blaxel", std::sync::Arc::new(BlaxelProvider::from_env()));
-    registry.insert("codespaces", std::sync::Arc::new(CodespacesProvider::from_env()));
+    registry.insert(
+        "codespaces",
+        std::sync::Arc::new(CodespacesProvider::from_env()),
+    );
     registry.insert("daytona", std::sync::Arc::new(DaytonaProvider::from_env()));
     registry.insert("e2b", std::sync::Arc::new(E2bProvider::from_env()));
-    registry.insert("freestyle", std::sync::Arc::new(FreestyleProvider::from_env()));
+    registry.insert(
+        "freestyle",
+        std::sync::Arc::new(FreestyleProvider::from_env()),
+    );
     registry.insert("instabox", std::sync::Arc::new(InstaboxProvider::new()));
     registry
 }
 
 /// Run one parsed invocation and return the process exit code.
 pub fn run_cloud_cli(command: CloudCliCommand) -> i32 {
-    match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime.block_on(run(command)),
         Err(error) => {
             eprintln!("cannot start the cloud runtime: {error}");
@@ -660,29 +771,85 @@ async fn run(command: CloudCliCommand) -> i32 {
         return EXIT_OK;
     }
     if let CloudCliCommand::Providers { json } = command {
-        return list_providers(json);
+        return list_providers(json).await;
     }
-    let registry = registry_from_env();
+    // Provisioning reads provider keys through `load_var`, whose vault half is a cache this
+    // process fills from the daemon. The values are authorized and decrypted in the daemon; what
+    // arrives here is one key at a time for the keys this build can name, never the vault map.
+    if let Err(error) = hydrate_vault_secrets().await {
+        return fail(EXIT_FAILURE, &error);
+    }
+    let registry = match crate::ipc::run_blocking(|| Ok(registry_from_env())).await {
+        Ok(registry) => registry,
+        Err(error) => return fail(EXIT_FAILURE, &error.message),
+    };
     match command {
         CloudCliCommand::Help | CloudCliCommand::Providers { .. } => EXIT_OK,
-        CloudCliCommand::Acquire { provider, ttl, owner_pid, task_id, json } => {
-            acquire_box(&registry, provider.as_deref(), ttl, owner_pid, task_id.as_deref(), json).await
+        CloudCliCommand::Acquire {
+            provider,
+            ttl,
+            owner_pid,
+            task_id,
+            json,
+        } => {
+            acquire_box(
+                &registry,
+                provider.as_deref(),
+                ttl,
+                owner_pid,
+                task_id.as_deref(),
+                json,
+            )
+            .await
         }
-        CloudCliCommand::Release { name, lease_id, delete, force } => {
-            release_box(&registry, &name, lease_id.as_deref(), delete, force).await
+        CloudCliCommand::Release {
+            name,
+            lease_id,
+            delete,
+            force,
+        } => release_box(&registry, &name, lease_id.as_deref(), delete, force).await,
+        CloudCliCommand::SyncIn {
+            name,
+            local_cwd,
+            task_id,
+            json,
+        } => sync_in_workspace(&registry, &name, &local_cwd, &task_id, json).await,
+        CloudCliCommand::SyncOut {
+            name,
+            task_id,
+            patch_out,
+            cleanup,
+            json,
+        } => sync_out_workspace(&registry, &name, &task_id, &patch_out, cleanup, json).await,
+        CloudCliCommand::Run {
+            provider,
+            name,
+            ttl,
+            cwd,
+            model,
+            prompt,
+            keep,
+            json,
+        } => {
+            run_task(
+                &registry,
+                provider.as_deref(),
+                name.as_deref(),
+                ttl,
+                cwd.as_deref(),
+                model.as_deref(),
+                &prompt,
+                keep,
+                json,
+            )
+            .await
         }
-        CloudCliCommand::SyncIn { name, local_cwd, task_id, json } => {
-            sync_in_workspace(&registry, &name, &local_cwd, &task_id, json).await
-        }
-        CloudCliCommand::SyncOut { name, task_id, patch_out, cleanup, json } => {
-            sync_out_workspace(&registry, &name, &task_id, &patch_out, cleanup, json).await
-        }
-        CloudCliCommand::Run { provider, name, ttl, cwd, model, prompt, keep, json } => {
-            run_task(&registry, provider.as_deref(), name.as_deref(), ttl, cwd.as_deref(), model.as_deref(), &prompt, keep, json).await
-        }
-        CloudCliCommand::Create { provider, name, ttl, json } => {
-            create(&registry, &provider, &name, ttl, json).await
-        }
+        CloudCliCommand::Create {
+            provider,
+            name,
+            ttl,
+            json,
+        } => create(&registry, &provider, &name, ttl, json).await,
         CloudCliCommand::List { json } => list(&registry, json).await,
         CloudCliCommand::Stop { name } => stop(&registry, &name).await,
         CloudCliCommand::Resume { name } => resume(&registry, &name).await,
@@ -701,17 +868,24 @@ async fn run(command: CloudCliCommand) -> i32 {
 
 /// A failure inside one post-create step: the exit code `create` returns and the line it prints.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct StepFailure {    code: i32,
+struct StepFailure {
+    code: i32,
     detail: String,
 }
 
 impl StepFailure {
     fn new(detail: impl Into<String>) -> Self {
-        Self { code: EXIT_FAILURE, detail: detail.into() }
+        Self {
+            code: EXIT_FAILURE,
+            detail: detail.into(),
+        }
     }
 
     fn with_code(code: i32, detail: impl Into<String>) -> Self {
-        Self { code, detail: detail.into() }
+        Self {
+            code,
+            detail: detail.into(),
+        }
     }
 }
 
@@ -878,7 +1052,13 @@ impl<'a> LiveSteps<'a> {
         row: &'a CatalogRow,
         lease: Option<&'a SlotLease>,
     ) -> Self {
-        Self { provider, provider_name, row, lease, access: tokio::sync::OnceCell::new() }
+        Self {
+            provider,
+            provider_name,
+            row,
+            lease,
+            access: tokio::sync::OnceCell::new(),
+        }
     }
 
     async fn access(&self) -> Result<&Access, StepFailure> {
@@ -893,13 +1073,17 @@ impl ProvisionSteps for LiveSteps<'_> {
     async fn wait_ready(&self) -> Result<(), StepFailure> {
         wait_ready(self.provider.as_ref(), &self.row.sandbox_id)
             .await
-            .map_err(|error| StepFailure::new(format!("{}: {error}", CreateStep::WaitReady.as_str())))
+            .map_err(|error| {
+                StepFailure::new(format!("{}: {error}", CreateStep::WaitReady.as_str()))
+            })
     }
 
     async fn connect(&self) -> Result<(), StepFailure> {
         let access = open_access(self.provider, self.row)
             .await
-            .map_err(|error| StepFailure::new(format!("{}: {error}", CreateStep::Connect.as_str())))?;
+            .map_err(|error| {
+                StepFailure::new(format!("{}: {error}", CreateStep::Connect.as_str()))
+            })?;
         self.access
             .set(access)
             .map_err(|_| StepFailure::new("internal: the box access was established twice"))
@@ -915,9 +1099,9 @@ impl ProvisionSteps for LiveSteps<'_> {
 
     async fn bootstrap(&self, role: Role, home: &str) -> Result<(), StepFailure> {
         let access = self.access().await?;
-        bootstrap_box(access, role, home)
-            .await
-            .map_err(|error| StepFailure::new(format!("{}: {error}", CreateStep::Bootstrap.as_str())))
+        bootstrap_box(access, role, home).await.map_err(|error| {
+            StepFailure::new(format!("{}: {error}", CreateStep::Bootstrap.as_str()))
+        })
     }
 
     async fn push_agent_files(&self, home: &str) -> Result<(), StepFailure> {
@@ -933,7 +1117,9 @@ impl ProvisionSteps for LiveSteps<'_> {
         let access = self.access().await?;
         establish_model_egress(access, home, self.provider_name)
             .await
-            .map_err(|error| StepFailure::new(format!("{}: {error}", CreateStep::ModelEgress.as_str())))
+            .map_err(|error| {
+                StepFailure::new(format!("{}: {error}", CreateStep::ModelEgress.as_str()))
+            })
     }
 
     async fn enroll(&self) -> Result<Option<String>, StepFailure> {
@@ -947,7 +1133,10 @@ impl ProvisionSteps for LiveSteps<'_> {
             ));
         };
         let account = enroll::RelayAccount::from_env().map_err(|error| {
-            StepFailure::with_code(error.exit_code(), format!("{}: {error}", CreateStep::Enroll.as_str()))
+            StepFailure::with_code(
+                error.exit_code(),
+                format!("{}: {error}", CreateStep::Enroll.as_str()),
+            )
         })?;
         let issuer: &dyn EnrollmentCodeIssuer = &account;
         let prover: &dyn AttachProver = &account;
@@ -961,7 +1150,10 @@ impl ProvisionSteps for LiveSteps<'_> {
         )
         .await
         .map_err(|error| {
-            StepFailure::with_code(error.exit_code(), format!("{}: {error}", CreateStep::Enroll.as_str()))
+            StepFailure::with_code(
+                error.exit_code(),
+                format!("{}: {error}", CreateStep::Enroll.as_str()),
+            )
         })?;
         // A reused relay slot keeps the same machineId, so any previous box's device token in this
         // Mac's paired-host inventory is now invalid against the fresh box. Forget the stale entry
@@ -976,9 +1168,9 @@ impl ProvisionSteps for LiveSteps<'_> {
 
     async fn ensure_host(&self) -> Result<(), StepFailure> {
         let access = self.access().await?;
-        ensure_host(access)
-            .await
-            .map_err(|error| StepFailure::new(format!("{}: {error}", CreateStep::EnsureHost.as_str())))
+        ensure_host(access).await.map_err(|error| {
+            StepFailure::new(format!("{}: {error}", CreateStep::EnsureHost.as_str()))
+        })
     }
 }
 
@@ -986,13 +1178,69 @@ impl ProvisionSteps for LiveSteps<'_> {
 // Verbs
 // ---------------------------------------------------------------------------------------------
 
-fn list_providers(json: bool) -> i32 {
-    let statuses = secrets::provider_statuses();
+/// Fills this process's vault cache with the enumerated provider keys, one daemon read each.
+///
+/// The read happens in the daemon, as principal `ferryx:internal:cloud_host`, and the policy
+/// allows that principal only tag `cloud-host`. So this path cannot be made to hand back a
+/// non-cloud item, and what crosses owner IPC is one key at a time for the keys
+/// [`secrets::ALLOWED_KEYS`] can name, never the revealed map: this process cannot ask for
+/// "everything in the vault" and cannot name an item to open. The daemon caches its authorized
+/// read, so the first key costs one presence confirmation and the rest a cache lookup.
+///
+/// A vault home selects the connect-or-spawn daemon path. Startup, transport, and presence
+/// failures are errors, never permission to fall back to the plaintext file. Only a machine
+/// without a vault home uses the legacy file without contacting the broker.
+async fn hydrate_vault_secrets() -> Result<(), String> {
+    let Some(client) = cloud_vault_client().await? else {
+        return Ok(());
+    };
+    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    for key in secrets::ALLOWED_KEYS {
+        let op = json!({ "method": "cloud.provider_secret", "params": { "key": key } });
+        match client
+            .send_request_one_shot(crate::daemon::protocol::DaemonRequest::VaultOwnerV1 { op })
+            .await
+        {
+            Ok(crate::daemon::protocol::DaemonResponse::VaultOwnerV1Ok { result }) => {
+                // A key the policy did not allow comes back as an explicit null, not an error.
+                if let Some(value) = result.get("value").and_then(Value::as_str) {
+                    values.insert((*key).to_owned(), value.to_owned());
+                }
+            }
+            Ok(crate::daemon::protocol::DaemonResponse::Error { message, .. }) => {
+                return Err(message);
+            }
+            Ok(other) => return Err(format!("unexpected daemon response: {other:?}")),
+            Err(error) => return Err(error.message),
+        }
+    }
+    if !values.is_empty() {
+        crate::vault::cloud_secrets::cache_install(values);
+    }
+    Ok(())
+}
+
+async fn list_providers(json: bool) -> i32 {
+    let statuses = match vault_provider_statuses().await {
+        Ok(Some(statuses)) => statuses,
+        Ok(None) => match crate::ipc::run_blocking(|| Ok(secrets::provider_statuses())).await {
+            Ok(statuses) => statuses,
+            Err(error) => return fail(EXIT_FAILURE, &error.message),
+        },
+        Err(error) => return fail(EXIT_FAILURE, &error),
+    };
     if json {
-        println!("{}", serde_json::to_string(&statuses).unwrap_or_else(|_| "[]".into()));
+        println!(
+            "{}",
+            serde_json::to_string(&statuses).unwrap_or_else(|_| "[]".into())
+        );
     } else {
         for status in &statuses {
-            let state = if status.configured { "ready" } else { "unconfigured" };
+            let state = if status.configured {
+                "ready"
+            } else {
+                "unconfigured"
+            };
             println!(
                 "{:<12} {:<12} {:<6} {}",
                 status.id, state, status.transport, status.free_quota
@@ -1000,6 +1248,53 @@ fn list_providers(json: bool) -> i32 {
         }
     }
     EXIT_OK
+}
+
+/// Asks the daemon which providers are configured against the vault.
+///
+/// Returns `None` only for a legacy install without a vault home. A vault requires the broker,
+/// including when its daemon must first be started by this headless CLI.
+async fn vault_provider_statuses() -> Result<Option<Vec<secrets::ProviderStatus>>, String> {
+    let Some(client) = cloud_vault_client().await? else {
+        return Ok(None);
+    };
+    let op = json!({ "method": "cloud.provider_status", "params": {} });
+    match client
+        .send_request_one_shot(crate::daemon::protocol::DaemonRequest::VaultOwnerV1 { op })
+        .await
+    {
+        Ok(crate::daemon::protocol::DaemonResponse::VaultOwnerV1Ok { result }) => {
+            serde_json::from_value(result)
+                .map(Some)
+                .map_err(|error| error.to_string())
+        }
+        Ok(crate::daemon::protocol::DaemonResponse::Error { message, .. }) => Err(message),
+        Ok(other) => Err(format!("unexpected daemon response: {other:?}")),
+        Err(error) => Err(error.message),
+    }
+}
+
+async fn cloud_vault_client() -> Result<Option<crate::daemon::client::DaemonClient>, String> {
+    crate::ipc::run_blocking(|| {
+        cloud_vault_client_at(&crate::vault::vault_home())
+            .map_err(crate::ipc::error::IpcError::internal)
+    })
+    .await
+    .map_err(|error| error.message)
+}
+
+/// Inspect only broker-owned state; clients never open the vault or load its identity.
+fn cloud_vault_client_at(
+    home: &Path,
+) -> Result<Option<crate::daemon::client::DaemonClient>, String> {
+    match std::fs::symlink_metadata(home) {
+        Ok(_) => Ok(Some(crate::daemon::client::DaemonClient::new())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "cannot inspect vault home {}: {error}",
+            home.display()
+        )),
+    }
 }
 
 async fn ensure_socket_for_row(
@@ -1011,7 +1306,10 @@ async fn ensure_socket_for_row(
     let remote_home = access.home().await?;
     let path = crate::paired_host::socket_forward::socket_path(&row.name)
         .map_err(|_| "cannot resolve the dispatch socket path".to_string())?;
-    if crate::paired_host::socket_forward::probe(&path).await.is_err() {
+    if crate::paired_host::socket_forward::probe(&path)
+        .await
+        .is_err()
+    {
         spawn_holder(&row.name)?;
         wait_for_socket(&path, Duration::from_secs(45)).await?;
     }
@@ -1065,12 +1363,19 @@ async fn acquire_box(
                             Ok(info) if info.state == SandboxState::Ready
                         );
                         if live_ready {
-                            match ensure_socket_for_row(&provider, &row).await {
+                            match ensure_socket_for_row(provider, &row).await {
                                 Ok((socket_path, remote_home)) => {
                                     row.last_used_at = now_ms();
                                     current.upsert(row.clone());
                                     let _ = catalog.save(&current).await;
-                                    print_acquired(&row, &socket_path, &remote_home, &lease.lease_id, true, json);
+                                    print_acquired(
+                                        &row,
+                                        &socket_path,
+                                        &remote_home,
+                                        &lease.lease_id,
+                                        true,
+                                        json,
+                                    );
                                     return EXIT_OK;
                                 }
                                 Err(error) => {
@@ -1099,7 +1404,12 @@ async fn acquire_box(
         );
     }
 
-    let context = CreateContext { registry, catalog: &catalog, slots: &slots, scheduler: &scheduler };
+    let context = CreateContext {
+        registry,
+        catalog: &catalog,
+        slots: &slots,
+        scheduler: &scheduler,
+    };
     let mut last_error: Option<(i32, String)> = None;
     for (attempt, provider_name) in candidates.iter().enumerate() {
         let machine_name = format!("fx-pool-{}-{attempt}", unix_seconds());
@@ -1114,9 +1424,16 @@ async fn acquire_box(
                     let _ = pool.release(&row.name, Some(&lease.lease_id), true);
                     return fail(EXIT_FAILURE, &format!("unknown provider: {}", row.provider));
                 };
-                match ensure_socket_for_row(&provider, &row).await {
+                match ensure_socket_for_row(provider, &row).await {
                     Ok((socket_path, remote_home)) => {
-                        print_acquired(&row, &socket_path, &remote_home, &lease.lease_id, false, json);
+                        print_acquired(
+                            &row,
+                            &socket_path,
+                            &remote_home,
+                            &lease.lease_id,
+                            false,
+                            json,
+                        );
                         return EXIT_OK;
                     }
                     Err(error) => {
@@ -1222,7 +1539,10 @@ async fn sync_in_workspace(
     };
     let archive_bytes_len = packed.archive_bytes.len();
     let archive_rel = sync::remote_archive_rel(&task_id);
-    if let Err(error) = access.push(&remote_home, &archive_rel, packed.archive_bytes, 0o600).await {
+    if let Err(error) = access
+        .push(&remote_home, &archive_rel, packed.archive_bytes, 0o600)
+        .await
+    {
         return fail(EXIT_FAILURE, &format!("sync-in upload failed: {error}"));
     }
     let script = sync::build_remote_unpack_script(&remote_home, &task_id);
@@ -1233,7 +1553,11 @@ async fn sync_in_workspace(
     if result.exit_code != Some(0) {
         return fail(
             EXIT_FAILURE,
-            &format!("sync-in remote unpack exited {:?}: {}", result.exit_code, tail(&result.stderr, 300)),
+            &format!(
+                "sync-in remote unpack exited {:?}: {}",
+                result.exit_code,
+                tail(&result.stderr, 300)
+            ),
         );
     }
     let remote_cwd = result
@@ -1294,7 +1618,11 @@ async fn sync_out_workspace(
     if result.exit_code != Some(0) {
         return fail(
             EXIT_FAILURE,
-            &format!("sync-out remote diff exited {:?}: {}", result.exit_code, tail(&result.stderr, 300)),
+            &format!(
+                "sync-out remote diff exited {:?}: {}",
+                result.exit_code,
+                tail(&result.stderr, 300)
+            ),
         );
     }
     let (changed_files, patch_text) = sync::parse_remote_diff_output(&result.stdout);
@@ -1333,7 +1661,12 @@ async fn provision_machine(
     name: &str,
     ttl: Option<u64>,
 ) -> Result<(CatalogRow, ModelEgress), (i32, String)> {
-    let CreateContext { registry, catalog, slots, scheduler } = *context;
+    let CreateContext {
+        registry,
+        catalog,
+        slots,
+        scheduler,
+    } = *context;
     let Some(provider) = registry.get(provider_name) else {
         return Err((
             EXIT_USAGE,
@@ -1430,7 +1763,12 @@ async fn run_task(
         Ok(scheduler) => scheduler,
         Err(error) => return fail(EXIT_FAILURE, &error.to_string()),
     };
-    let context = CreateContext { registry, catalog: &catalog, slots: &slots, scheduler: &scheduler };
+    let context = CreateContext {
+        registry,
+        catalog: &catalog,
+        slots: &slots,
+        scheduler: &scheduler,
+    };
 
     let mut provisioned: Option<(CatalogRow, ModelEgress)> = None;
     let mut last_error: Option<(i32, String)> = None;
@@ -1454,7 +1792,8 @@ async fn run_task(
     let (row, egress) = match provisioned {
         Some(pair) => pair,
         None => {
-            let (code, detail) = last_error.unwrap_or((EXIT_FAILURE, "all cloud providers failed".into()));
+            let (code, detail) =
+                last_error.unwrap_or((EXIT_FAILURE, "all cloud providers failed".into()));
             return fail(code, &detail);
         }
     };
@@ -1464,7 +1803,9 @@ async fn run_task(
     if !keep {
         eprintln!("[cloud] cleaning up `{}` on {}...", row.name, row.provider);
         if let Some(provider) = registry.get(&row.provider) {
-            match lifecycle::delete_with_reaper(provider.as_ref(), &row.name, &catalog, &slots).await {
+            match lifecycle::delete_with_reaper(provider.as_ref(), &row.name, &catalog, &slots)
+                .await
+            {
                 Ok(deleted) => {
                     if deleted.reaper_removed {
                         eprintln!("[cloud] reaper entry removed (no active boxes left)");
@@ -1512,21 +1853,27 @@ async fn execute_prompt_on_machine(
     let provider = registry
         .get(&row.provider)
         .ok_or_else(|| format!("unknown provider: {}", row.provider))?;
-    let access = open_access(&provider, row).await?;
+    let access = open_access(provider, row).await?;
     dispatch_ready(&access).await?;
     let remote_cwd = cwd.unwrap_or("/tmp").to_string();
     let socket_path = crate::paired_host::socket_forward::socket_path(&row.name)
         .map_err(|_| "cannot resolve the dispatch socket path".to_string())?;
 
     let mut holder_guard: Option<tokio::process::Child> = None;
-    if crate::paired_host::socket_forward::probe(&socket_path).await.is_err() {
+    if crate::paired_host::socket_forward::probe(&socket_path)
+        .await
+        .is_err()
+    {
         eprintln!("[cloud] opening dispatch socket for `{}`...", row.name);
         holder_guard = Some(spawn_scoped_holder(&row.name)?);
         wait_for_socket(&socket_path, Duration::from_secs(30)).await?;
     }
 
     let socket_str = socket_path.to_string_lossy().to_string();
-    eprintln!("[cloud] running agent session on `{}` ({})...", row.name, row.provider);
+    eprintln!(
+        "[cloud] running agent session on `{}` ({})...",
+        row.name, row.provider
+    );
 
     let mut open_args = vec![
         "host".to_string(),
@@ -1622,7 +1969,10 @@ async fn resolve_client_binary() -> Result<PathBuf, String> {
             }
         }
     }
-    Err("no working `mhc` or `omo` client binary found on PATH (set FERRYX_CLOUD_CLIENT_BIN)".into())
+    Err(
+        "no working `mhc` or `omo` client binary found on PATH (set FERRYX_CLOUD_CLIENT_BIN)"
+            .into(),
+    )
 }
 
 async fn run_omo_json(args: &[String]) -> Result<Value, String> {
@@ -1650,13 +2000,21 @@ async fn run_omo_json(args: &[String]) -> Result<Value, String> {
             }
         }
     }
-    serde_json::from_str::<Value>(stdout.trim())
-        .map_err(|error| format!("omo returned non-JSON output ({error}): {}", tail(&stdout, 300)))
+    serde_json::from_str::<Value>(stdout.trim()).map_err(|error| {
+        format!(
+            "omo returned non-JSON output ({error}): {}",
+            tail(&stdout, 300)
+        )
+    })
 }
 
 fn extract_session_id(value: &Value) -> Option<String> {
     for key in ["sessionId", "hostSessionId", "id"] {
-        if let Some(id) = value.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if let Some(id) = value
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             return Some(id.to_string());
         }
     }
@@ -1706,8 +2064,8 @@ fn extract_assistant_text(value: &Value) -> Option<String> {
 }
 
 fn spawn_scoped_holder(name: &str) -> Result<tokio::process::Child, String> {
-    let exe = std::env::current_exe()
-        .map_err(|error| format!("cannot find this executable: {error}"))?;
+    let exe =
+        std::env::current_exe().map_err(|error| format!("cannot find this executable: {error}"))?;
     let mut command = tokio::process::Command::new(exe);
     command
         .args(["cloud", "socket", name, "--hold"])
@@ -1739,7 +2097,12 @@ async fn create(
         Ok(scheduler) => scheduler,
         Err(error) => return fail(EXIT_FAILURE, &error.to_string()),
     };
-    let context = CreateContext { registry, catalog: &catalog, slots: &slots, scheduler: &scheduler };
+    let context = CreateContext {
+        registry,
+        catalog: &catalog,
+        slots: &slots,
+        scheduler: &scheduler,
+    };
     create_with(&context, provider_name, name, ttl, json).await
 }
 
@@ -1819,11 +2182,7 @@ async fn list_with(registry: &ProviderRegistry, catalog: &CatalogStore, json: bo
         println!("no cloud machines");
     } else {
         for row in &rows {
-            let state = live
-                .get(&row.name)
-                .copied()
-                .flatten()
-                .unwrap_or(row.state);
+            let state = live.get(&row.name).copied().flatten().unwrap_or(row.state);
             println!(
                 "{:<24} {:<12} {:<10} {}",
                 row.name,
@@ -1845,7 +2204,10 @@ async fn stop(registry: &ProviderRegistry, name: &str) -> i32 {
     match provider.stop(&row.sandbox_id).await {
         Ok(()) => {}
         Err(error) if error.is_not_found() => {
-            return fail(EXIT_FAILURE, &format!("{} is gone at the provider: {error}", row.name))
+            return fail(
+                EXIT_FAILURE,
+                &format!("{} is gone at the provider: {error}", row.name),
+            )
         }
         Err(error) => return fail(EXIT_FAILURE, &format!("stop failed: {error}")),
     }
@@ -1876,7 +2238,10 @@ async fn resume(registry: &ProviderRegistry, name: &str) -> i32 {
     updated.last_used_at = now_ms();
     current.upsert(updated.clone());
     if let Err(error) = catalog.save(&current).await {
-        return fail(EXIT_FAILURE, &format!("cannot record the resume: {error:?}"));
+        return fail(
+            EXIT_FAILURE,
+            &format!("cannot record the resume: {error:?}"),
+        );
     }
     println!("{} {}", updated.name, updated.state);
     let _ = sweep(registry, &catalog).await;
@@ -1897,7 +2262,10 @@ async fn delete(registry: &ProviderRegistry, name: &str) -> i32 {
         Err(error) => return fail(EXIT_FAILURE, &format!("cannot read the catalog: {error:?}")),
     };
     let Some(row) = current.row(name).cloned() else {
-        return fail(EXIT_USAGE, &format!("no cloud machine named {name} is in the catalog"));
+        return fail(
+            EXIT_USAGE,
+            &format!("no cloud machine named {name} is in the catalog"),
+        );
     };
     let Some(provider) = registry.get(&row.provider) else {
         return fail(
@@ -1939,7 +2307,10 @@ async fn dispatch_ready(access: &Access) -> Result<(), String> {
 async fn wait_for_socket(path: &Path, budget: Duration) -> Result<(), String> {
     let deadline = Instant::now() + budget;
     loop {
-        if crate::paired_host::socket_forward::probe(path).await.is_ok() {
+        if crate::paired_host::socket_forward::probe(path)
+            .await
+            .is_ok()
+        {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -1976,7 +2347,10 @@ async fn socket(registry: &ProviderRegistry, name: &str) -> i32 {
         Err(_) => return fail(EXIT_FAILURE, "cannot resolve the dispatch socket path"),
     };
     // A previous holder may still be serving it: the path answering is the answer.
-    if crate::paired_host::socket_forward::probe(&path).await.is_ok() {
+    if crate::paired_host::socket_forward::probe(&path)
+        .await
+        .is_ok()
+    {
         println!("{}", path.display());
         return EXIT_OK;
     }
@@ -2041,13 +2415,14 @@ async fn hold(registry: &ProviderRegistry, name: &str) -> i32 {
                         return EXIT_FAILURE;
                     }
                 };
-                let spec = match crate::ssh::socket_forward::ForwardSpec::new(local, box_socket(&home)) {
-                    Ok(spec) => spec,
-                    Err(error) => {
-                        eprintln!("bad forward spec for {name}: {error}");
-                        return EXIT_FAILURE;
-                    }
-                };
+                let spec =
+                    match crate::ssh::socket_forward::ForwardSpec::new(local, box_socket(&home)) {
+                        Ok(spec) => spec,
+                        Err(error) => {
+                            eprintln!("bad forward spec for {name}: {error}");
+                            return EXIT_FAILURE;
+                        }
+                    };
                 let bridge_task = if model_egress(&row.provider) == ModelEgress::Bridge {
                     let program = match crate::ssh::exec::resolve_ssh_program() {
                         Ok(program) => program,
@@ -2089,7 +2464,8 @@ async fn hold(registry: &ProviderRegistry, name: &str) -> i32 {
                 } else {
                     None
                 };
-                let forward = match crate::ssh::socket_forward::start_with_files(files, &spec).await {
+                let forward = match crate::ssh::socket_forward::start_with_files(files, &spec).await
+                {
                     Ok(forward) => forward,
                     Err(error) => {
                         if let Some(bridge) = bridge_task {
@@ -2163,7 +2539,11 @@ fn upstream_endpoint(models: &[u8]) -> Result<(String, String), String> {
 /// The box's `models.json` points at `http://127.0.0.1:<port>/v1`, so its path already carries the
 /// base prefix. A path that does not (a provider client that drops it) still lands correctly.
 fn bridged_url(origin: &str, base_path: &str, path: &str) -> String {
-    let path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+    let path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
     if base_path.is_empty() || path.starts_with(&format!("{base_path}/")) || path == base_path {
         format!("{origin}{path}")
     } else {
@@ -2237,9 +2617,8 @@ async fn serve_model_bridge(
                 Ok(()) => {}
                 Err(error) => {
                     // The message is a reason, never a header or a body: those carry the key.
-                    let _ =
-                        write_frame(&writer, &json!({ "t": "err", "id": id, "error": error }))
-                            .await;
+                    let _ = write_frame(&writer, &json!({ "t": "err", "id": id, "error": error }))
+                        .await;
                 }
             }
         });
@@ -2258,7 +2637,10 @@ async fn forward_one(
     use base64::Engine as _;
     use futures_util::StreamExt as _;
 
-    let method = frame.get("method").and_then(Value::as_str).unwrap_or("POST");
+    let method = frame
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("POST");
     let path = frame.get("path").and_then(Value::as_str).unwrap_or("/");
     let url = bridged_url(origin, base_path, path);
     let method = reqwest::Method::from_bytes(method.as_bytes())
@@ -2274,7 +2656,9 @@ async fn forward_one(
     let mut request = client.request(method, &url);
     if let Some(headers) = frame.get("headers").and_then(Value::as_object) {
         for (name, value) in headers {
-            let Some(value) = value.as_str() else { continue };
+            let Some(value) = value.as_str() else {
+                continue;
+            };
             // Hop-by-hop and length headers are rewritten by this hop, not copied.
             if matches!(
                 name.to_ascii_lowercase().as_str(),
@@ -2339,16 +2723,14 @@ fn describe(error: &reqwest::Error) -> String {
 }
 
 /// Write one length-framed JSON object, 4-byte big-endian length first.
-async fn write_frame<W>(
-    writer: &tokio::sync::Mutex<W>,
-    value: &Value,
-) -> Result<(), String>
+async fn write_frame<W>(writer: &tokio::sync::Mutex<W>, value: &Value) -> Result<(), String>
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::AsyncWriteExt;
     let payload = serde_json::to_vec(value).map_err(|error| format!("cannot frame: {error}"))?;
-    let length = u32::try_from(payload.len()).map_err(|_| "a bridge frame is too large".to_string())?;
+    let length =
+        u32::try_from(payload.len()).map_err(|_| "a bridge frame is too large".to_string())?;
     let mut guard = writer.lock().await;
     guard
         .write_all(&length.to_be_bytes())
@@ -2358,7 +2740,10 @@ where
         .write_all(&payload)
         .await
         .map_err(|_| "the bridge channel closed".to_string())?;
-    guard.flush().await.map_err(|_| "the bridge channel closed".to_string())
+    guard
+        .flush()
+        .await
+        .map_err(|_| "the bridge channel closed".to_string())
 }
 
 /// Read one length-framed JSON object. `None` when the channel closed cleanly.
@@ -2464,7 +2849,12 @@ async fn reconcile(registry: &ProviderRegistry) -> i32 {
     match sweep(registry, &catalog).await {
         Ok(report) => {
             for record in &report.records {
-                eprintln!("{} {}: {}", record.provider, record.name, record.action.as_str());
+                eprintln!(
+                    "{} {}: {}",
+                    record.provider,
+                    record.name,
+                    record.action.as_str()
+                );
             }
             for failure in &report.failures {
                 eprintln!("{} {}: {}", failure.provider, failure.name, failure.detail);
@@ -2514,7 +2904,9 @@ async fn open_access(
                 .map_err(|error| format!("cannot write {}'s SSH files: {error}", row.name))?;
             let program = crate::ssh::exec::resolve_ssh_program()
                 .map_err(|error| format!("cannot find ssh: {error}"))?;
-            Ok(Access { inner: AccessKind::Ssh { program, files } })
+            Ok(Access {
+                inner: AccessKind::Ssh { program, files },
+            })
         }
         #[cfg(not(unix))]
         Transport::Ssh => Err(format!(
@@ -2538,7 +2930,10 @@ impl Access {
             AccessKind::Ssh { program, files } => {
                 ssh_exec(program, files, command, timeout_seconds).await
             }
-            AccessKind::Relay { provider, sandbox_id } => provider
+            AccessKind::Relay {
+                provider,
+                sandbox_id,
+            } => provider
                 .exec(sandbox_id, command, timeout_seconds)
                 .await
                 .map_err(|error| format!("exec failed: {error}")),
@@ -2561,7 +2956,10 @@ impl Access {
             AccessKind::Ssh { program, files } => {
                 scp_file(program, files, &remote, bytes, mode).await
             }
-            AccessKind::Relay { provider, sandbox_id } => provider
+            AccessKind::Relay {
+                provider,
+                sandbox_id,
+            } => provider
                 .write_file(sandbox_id, &remote, bytes, mode)
                 .await
                 .map_err(|error| format!("cannot write {remote}: {error}")),
@@ -2587,7 +2985,9 @@ async fn bootstrap_box(access: &Access, role: Role, home: &str) -> Result<(), St
     let mut env = bootstrap::env_for(role, Pins::PINNED);
     // A relay role with no pinned client fails inside the script with its own named error; the
     // missing pins are reported here as well so the operator is not left with a box-side message.
-    if role == Role::Relay && (Pins::PINNED.ferryx_cli_url.is_empty() || Pins::PINNED.ferryx_cli_sha256.is_empty()) {
+    if role == Role::Relay
+        && (Pins::PINNED.ferryx_cli_url.is_empty() || Pins::PINNED.ferryx_cli_sha256.is_empty())
+    {
         return Err(
             "the relay role needs a pinned ferryx-cli (FX_FERRYX_CLI_URL/FX_FERRYX_CLI_SHA256); this \
              build ships neither, so a relay machine cannot be bootstrapped yet"
@@ -2635,7 +3035,9 @@ fn env_file_text(env: &mut BTreeMap<String, String>) -> Result<String, String> {
     let mut text = String::new();
     for (key, value) in env.iter() {
         if value.contains(['\'', '\n', '\r']) {
-            return Err(format!("bootstrap environment value for {key} cannot be quoted"));
+            return Err(format!(
+                "bootstrap environment value for {key} cannot be quoted"
+            ));
         }
         text.push_str(key);
         text.push('=');
@@ -2680,10 +3082,15 @@ async fn push_agent_files_from(
     match std::fs::read(&auth_path) {
         Ok(bytes) => {
             let filtered = filter_auth(&bytes)?;
-            access.push(home, AUTH_FILE, filtered, SECRET_FILE_MODE).await?;
+            access
+                .push(home, AUTH_FILE, filtered, SECRET_FILE_MODE)
+                .await?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("no {}: the box will start without model credentials", auth_path.display());
+            eprintln!(
+                "no {}: the box will start without model credentials",
+                auth_path.display()
+            );
         }
         Err(error) => return Err(format!("cannot read {}: {error}", auth_path.display())),
     }
@@ -2696,7 +3103,9 @@ async fn push_agent_files_from(
                 } else {
                     filter_settings(&bytes)?
                 };
-                access.push(home, relative, filtered, SECRET_FILE_MODE).await?;
+                access
+                    .push(home, relative, filtered, SECRET_FILE_MODE)
+                    .await?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
@@ -2714,7 +3123,8 @@ fn filter_auth(bytes: &[u8]) -> Result<Vec<u8>, String> {
         return Err(format!("{AUTH_FILE} has no `hms` entry to push"));
     };
     let filtered = json!({ "hms": hms });
-    serde_json::to_vec(&filtered).map_err(|error| format!("cannot serialize the credentials: {error}"))
+    serde_json::to_vec(&filtered)
+        .map_err(|error| format!("cannot serialize the credentials: {error}"))
 }
 
 /// `models.json` reduced to the `hms` provider entry, with its `baseUrl` repointed when the box has
@@ -2729,23 +3139,27 @@ fn filter_auth(bytes: &[u8]) -> Result<Vec<u8>, String> {
 fn filter_models(bytes: &[u8], egress: ModelEgress) -> Result<Vec<u8>, String> {
     let parsed: Value = serde_json::from_slice(bytes)
         .map_err(|error| format!("{MODELS_FILE} is not JSON: {error}"))?;
-    let Some(hms) = parsed.get("providers").and_then(|providers| providers.get("hms")) else {
+    let Some(hms) = parsed
+        .get("providers")
+        .and_then(|providers| providers.get("hms"))
+    else {
         return Err(format!("{MODELS_FILE} has no providers.hms entry to push"));
     };
     let mut hms = hms.clone();
     if egress == ModelEgress::Bridge {
         // The only edit a bridge machine needs: its engine calls the box-local bridge, which is
         // where the real TLS call is made on this Mac.
-        let object = hms.as_object_mut().ok_or_else(|| {
-            format!("{MODELS_FILE} providers.hms is not an object")
-        })?;
+        let object = hms
+            .as_object_mut()
+            .ok_or_else(|| format!("{MODELS_FILE} providers.hms is not an object"))?;
         object.insert(
             "baseUrl".into(),
             json!(format!("http://127.0.0.1:{MODEL_BRIDGE_PORT}/v1")),
         );
     }
     let filtered = json!({ "providers": { "hms": hms } });
-    serde_json::to_vec(&filtered).map_err(|error| format!("cannot serialize the model catalog: {error}"))
+    serde_json::to_vec(&filtered)
+        .map_err(|error| format!("cannot serialize the model catalog: {error}"))
 }
 
 /// `settings.json` without any key-like field.
@@ -2764,8 +3178,7 @@ fn filter_settings(bytes: &[u8]) -> Result<Vec<u8>, String> {
         object.remove("packages");
         object.remove("npmCommand");
     }
-    serde_json::to_vec(&filtered)
-        .map_err(|error| format!("cannot serialize the settings: {error}"))
+    serde_json::to_vec(&filtered).map_err(|error| format!("cannot serialize the settings: {error}"))
 }
 
 /// The field names that make a settings value a credential. Matched case-insensitively against the
@@ -2801,9 +3214,7 @@ fn strip_key_like_fields(value: Value) -> Value {
                 .map(|(key, value)| (key, strip_key_like_fields(value)))
                 .collect(),
         ),
-        Value::Array(items) => {
-            Value::Array(items.into_iter().map(strip_key_like_fields).collect())
-        }
+        Value::Array(items) => Value::Array(items.into_iter().map(strip_key_like_fields).collect()),
         other => other,
     }
 }
@@ -2891,9 +3302,10 @@ fn machine_ssh(
     target: super::provider::SshTarget,
 ) -> crate::ssh::socket_forward::MachineSsh {
     let (identity_file, certificate_file) = match target.identity {
-        super::provider::SshIdentity::KeyFile(path) => {
-            (Some(path.to_string_lossy().into_owned()), target.certificate_file)
-        }
+        super::provider::SshIdentity::KeyFile(path) => (
+            Some(path.to_string_lossy().into_owned()),
+            target.certificate_file,
+        ),
         super::provider::SshIdentity::Agent => (None, target.certificate_file),
     };
     crate::ssh::socket_forward::MachineSsh {
@@ -2960,14 +3372,15 @@ async fn relay_forward(
         None => None,
     };
     let service = crate::paired_host::service::PairedHostService::open(PathBuf::from(&dir));
-    let find_host = |dir: &Path| -> Result<Option<crate::paired_host::inventory::HostView>, String> {
-        let inventory = crate::paired_host::inventory::Inventory::open(dir)
-            .map_err(|error| format!("cannot read the paired-host inventory: {error}"))?;
-        Ok(inventory
-            .list()
-            .into_iter()
-            .find(|host| machine_id.as_ref() == Some(&host.machine_id)))
-    };
+    let find_host =
+        |dir: &Path| -> Result<Option<crate::paired_host::inventory::HostView>, String> {
+            let inventory = crate::paired_host::inventory::Inventory::open(dir)
+                .map_err(|error| format!("cannot read the paired-host inventory: {error}"))?;
+            Ok(inventory
+                .list()
+                .into_iter()
+                .find(|host| machine_id.as_ref() == Some(&host.machine_id)))
+        };
     let host = match find_host(Path::new(&dir))? {
         Some(host) => host,
         None => {
@@ -3071,7 +3484,9 @@ async fn ssh_exec(
     ];
     let output = tokio::time::timeout(
         Duration::from_secs(timeout_seconds.saturating_add(30)),
-        tokio::process::Command::new(&argv[0]).args(&argv[1..]).output(),
+        tokio::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .output(),
     )
     .await;
     match output {
@@ -3200,7 +3615,15 @@ fn scp_program(ssh_program: &str) -> String {
 async fn load_row(
     registry: &ProviderRegistry,
     name: &str,
-) -> Result<(CatalogStore, Catalog, CatalogRow, std::sync::Arc<dyn SandboxProvider>), i32> {
+) -> Result<
+    (
+        CatalogStore,
+        Catalog,
+        CatalogRow,
+        std::sync::Arc<dyn SandboxProvider>,
+    ),
+    i32,
+> {
     let catalog = match catalog_store() {
         Ok(catalog) => catalog,
         Err(error) => return Err(fail(EXIT_FAILURE, &error)),
@@ -3234,7 +3657,8 @@ async fn load_row(
 }
 
 fn catalog_store() -> Result<CatalogStore, String> {
-    CatalogStore::default_location().map_err(|error| format!("cannot locate the catalog: {error:?}"))
+    CatalogStore::default_location()
+        .map_err(|error| format!("cannot locate the catalog: {error:?}"))
 }
 
 fn local_home() -> Result<PathBuf, String> {
@@ -3268,12 +3692,16 @@ async fn wait_ready_within(
                     ))
                 }
                 SandboxState::Deleted => {
-                    return Err(format!("{sandbox_id} was deleted while it was provisioning"))
+                    return Err(format!(
+                        "{sandbox_id} was deleted while it was provisioning"
+                    ))
                 }
                 _ => {}
             },
             Err(error) if error.is_not_found() => {
-                return Err(format!("{sandbox_id} is not known to the provider: {error}"))
+                return Err(format!(
+                    "{sandbox_id} is not known to the provider: {error}"
+                ))
             }
             // A transient read failure is not a failed create; the deadline decides.
             Err(_) => {}
@@ -3337,7 +3765,10 @@ async fn sweep(
         if should_suppress_reconcile_warning(failure, &active_providers) {
             continue;
         }
-        eprintln!("reconcile: {} {}: {}", failure.provider, failure.name, failure.detail);
+        eprintln!(
+            "reconcile: {} {}: {}",
+            failure.provider, failure.name, failure.detail
+        );
     }
     Ok(report)
 }
@@ -3469,24 +3900,70 @@ pub async fn cmd_cloud_host_list() -> Result<Vec<Value>, String> {
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cmd_cloud_host_providers() -> Result<Vec<secrets::ProviderStatus>, String> {
-    crate::ipc::run_blocking(|| Ok(secrets::provider_statuses()))
+    // Settings shows what provisioning will actually find: the vault first, the file second.
+    // A daemon that is not serving leaves the file as the only source.
+    let op = json!({ "method": "cloud.provider_status", "params": {} });
+    let daemon = crate::daemon::client::DaemonClient::new()
+        .send_request(crate::daemon::protocol::DaemonRequest::VaultOwnerV1 { op })
+        .await;
+    match daemon {
+        Ok(crate::daemon::protocol::DaemonResponse::VaultOwnerV1Ok { result }) => {
+            serde_json::from_value(result).map_err(|error| error.to_string())
+        }
+        Ok(crate::daemon::protocol::DaemonResponse::Error { message, .. }) => Err(message),
+        Ok(_) | Err(_) => crate::ipc::run_blocking(|| {
+            Ok(crate::vault::cloud_secrets::provider_statuses_from_sources())
+        })
         .await
-        .map_err(|error| error.message)
+        .map_err(|error| error.message),
+    }
 }
 
+/// Writes one provider key where [`secrets::load_var`] will actually read it back.
+///
+/// Once a cloud-host item holds this provider, the vault value wins over the file, so writing the
+/// file alone would save a key nothing reads. The vault branch therefore updates the item through
+/// the owner op and leaves the file untouched; with no vault item yet, the file stays the live
+/// location.
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cmd_cloud_host_set_secret(
     key: String,
     value: Option<String>,
 ) -> Result<Vec<secrets::ProviderStatus>, String> {
-    crate::ipc::run_blocking(move || {
-        secrets::save_var(&key, value.as_deref())
-            .map_err(crate::ipc::error::IpcError::internal)?;
-        Ok(secrets::provider_statuses())
-    })
-    .await
-    .map_err(|error| error.message)
+    let op = json!({
+        "method": "cloud.set_secret",
+        "params": { "key": key, "value": value },
+    });
+    let vault = crate::daemon::client::DaemonClient::new()
+        .send_request(crate::daemon::protocol::DaemonRequest::VaultOwnerV1 { op })
+        .await;
+    match vault {
+        // The daemon updated the vault item and answered with fresh statuses.
+        Ok(crate::daemon::protocol::DaemonResponse::VaultOwnerV1Ok { result }) => {
+            serde_json::from_value(result).map_err(|error| error.to_string())
+        }
+        // The daemon has no cloud-host item for this provider, so the plaintext file is still
+        // the live location and this write belongs there. Every other failure is reported: a
+        // silent fallback would recreate the divergence this migration exists to remove.
+        Ok(crate::daemon::protocol::DaemonResponse::Error { message, code, .. })
+            if code.as_deref() == Some(crate::vault::cloud_secrets::NO_VAULT_ITEM_CODE) =>
+        {
+            let _ = message;
+            crate::ipc::run_blocking(move || {
+                secrets::save_var(&key, value.as_deref())
+                    .map_err(crate::ipc::error::IpcError::internal)?;
+                Ok(secrets::provider_statuses())
+            })
+            .await
+            .map_err(|error| error.message)
+        }
+        Ok(crate::daemon::protocol::DaemonResponse::Error { message, .. }) => Err(message),
+        Ok(other) => Err(format!(
+            "unexpected daemon response to a cloud secret write: {other:?}"
+        )),
+        Err(error) => Err(error.message),
+    }
 }
 
 #[cfg(feature = "desktop")]
@@ -3519,6 +3996,44 @@ pub async fn cmd_cloud_host_delete(name: String) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn vault_home_selects_daemon_access_without_a_running_daemon() {
+        // Given broker-owned state and a stale plaintext key, without starting any daemon.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("vault");
+        std::fs::create_dir(&home).unwrap();
+        let legacy = dir.path().join("compute-secrets.env");
+        std::fs::write(&legacy, "DAYTONA_API_KEY=stale\n").unwrap();
+
+        // When choosing the source, the vault selects a connect-or-spawn client.
+        let client = cloud_vault_client_at(&home).unwrap();
+
+        // Then the legacy-only branch is unavailable and the file stays untouched.
+        assert!(client.is_some());
+        assert_eq!(
+            std::fs::read_to_string(legacy).unwrap(),
+            "DAYTONA_API_KEY=stale\n"
+        );
+    }
+
+    #[test]
+    fn no_vault_home_keeps_the_legacy_file_available() {
+        // Given a pure legacy install.
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("compute-secrets.env");
+        std::fs::write(&legacy, "DAYTONA_API_KEY=legacy\n").unwrap();
+
+        // When selecting a source without broker-owned state.
+        let client = cloud_vault_client_at(&dir.path().join("vault")).unwrap();
+
+        // Then no daemon is required and the existing resolver still reads the file.
+        assert!(client.is_none());
+        assert_eq!(
+            secrets::load_var_from_sources("DAYTONA_API_KEY", |_| None, Some(&legacy)).as_deref(),
+            Some("legacy")
+        );
+    }
+
     fn parse(words: &[&str]) -> Result<CloudCliCommand, String> {
         parse_cloud_cli(words)
     }
@@ -3526,7 +4041,15 @@ mod tests {
     #[test]
     fn create_takes_a_provider_a_name_and_an_optional_ttl() {
         assert_eq!(
-            parse(&["ferryx-cli", "cloud", "create", "--provider", "e2b", "--name", "box-1"]),
+            parse(&[
+                "ferryx-cli",
+                "cloud",
+                "create",
+                "--provider",
+                "e2b",
+                "--name",
+                "box-1"
+            ]),
             Ok(CloudCliCommand::Create {
                 provider: "e2b".into(),
                 name: "box-1".into(),
@@ -3536,8 +4059,16 @@ mod tests {
         );
         assert_eq!(
             parse(&[
-                "ferryx-cli", "cloud", "create", "--name", "box-1", "--provider", "e2b", "--ttl",
-                "30m", "--json",
+                "ferryx-cli",
+                "cloud",
+                "create",
+                "--name",
+                "box-1",
+                "--provider",
+                "e2b",
+                "--ttl",
+                "30m",
+                "--json",
             ]),
             Ok(CloudCliCommand::Create {
                 provider: "e2b".into(),
@@ -3562,7 +4093,10 @@ mod tests {
             "box-1",
         ])
         .expect_err("a misspelt flag is refused");
-        assert!(error.contains("unknown cloud create option `--provder`"), "{error}");
+        assert!(
+            error.contains("unknown cloud create option `--provder`"),
+            "{error}"
+        );
         assert!(parse(&["ferryx-cli", "cloud", "list", "--jsn"]).is_err());
         assert!(parse(&["ferryx-cli", "cloud", "stop", "--force"]).is_err());
     }
@@ -3601,7 +4135,16 @@ mod tests {
     #[test]
     fn mhc_and_exec_pass_everything_after_the_separator_through() {
         assert_eq!(
-            parse(&["ferryx-cli", "cloud", "mhc", "box-1", "--", "host", "session", "--json"]),
+            parse(&[
+                "ferryx-cli",
+                "cloud",
+                "mhc",
+                "box-1",
+                "--",
+                "host",
+                "session",
+                "--json"
+            ]),
             Ok(CloudCliCommand::Mhc {
                 name: "box-1".into(),
                 argv: vec!["host".into(), "session".into(), "--json".into()],
@@ -3623,22 +4166,32 @@ mod tests {
     fn the_hidden_hold_form_is_the_only_socket_invocation_with_two_words() {
         assert_eq!(
             parse(&["ferryx-cli", "cloud", "socket", "box-1", "--hold"]),
-            Ok(CloudCliCommand::Hold { name: "box-1".into() })
+            Ok(CloudCliCommand::Hold {
+                name: "box-1".into()
+            })
         );
         assert_eq!(
             parse(&["ferryx-cli", "cloud", "socket", "box-1"]),
-            Ok(CloudCliCommand::Socket { name: "box-1".into() })
+            Ok(CloudCliCommand::Socket {
+                name: "box-1".into()
+            })
         );
     }
 
     #[test]
     fn list_and_reconcile_take_no_operand() {
-        assert_eq!(parse(&["ferryx-cli", "cloud", "list"]), Ok(CloudCliCommand::List { json: false }));
+        assert_eq!(
+            parse(&["ferryx-cli", "cloud", "list"]),
+            Ok(CloudCliCommand::List { json: false })
+        );
         assert_eq!(
             parse(&["ferryx-cli", "cloud", "list", "--json"]),
             Ok(CloudCliCommand::List { json: true })
         );
-        assert_eq!(parse(&["ferryx-cli", "cloud", "reconcile"]), Ok(CloudCliCommand::Reconcile));
+        assert_eq!(
+            parse(&["ferryx-cli", "cloud", "reconcile"]),
+            Ok(CloudCliCommand::Reconcile)
+        );
         assert!(parse(&["ferryx-cli", "cloud", "reconcile", "box-1"]).is_err());
         assert!(parse(&["ferryx-cli", "cloud"]).is_err());
         assert!(parse(&["ferryx-cli", "cloud", "frobnicate"]).is_err());
@@ -3687,8 +4240,14 @@ mod tests {
 
     #[test]
     fn the_box_socket_is_under_whatever_home_the_box_reported() {
-        assert_eq!(box_socket("/home/daytona"), "/home/daytona/.ferryx-cloud/rpc.sock");
-        assert_eq!(box_socket("/home/daytona/"), "/home/daytona/.ferryx-cloud/rpc.sock");
+        assert_eq!(
+            box_socket("/home/daytona"),
+            "/home/daytona/.ferryx-cloud/rpc.sock"
+        );
+        assert_eq!(
+            box_socket("/home/daytona/"),
+            "/home/daytona/.ferryx-cloud/rpc.sock"
+        );
         assert_eq!(box_socket("/root"), "/root/.ferryx-cloud/rpc.sock");
     }
 
@@ -3703,15 +4262,11 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let catalog = runtime.block_on(store.load()).expect("a missing catalog is empty");
+        let catalog = runtime
+            .block_on(store.load())
+            .expect("a missing catalog is empty");
         assert!(catalog.rows.is_empty());
-        let rendered = Value::Array(
-            catalog
-                .rows
-                .iter()
-                .map(|row| row_json(row, None))
-                .collect(),
-        );
+        let rendered = Value::Array(catalog.rows.iter().map(|row| row_json(row, None)).collect());
         assert_eq!(rendered.to_string(), "[]");
     }
 
@@ -3750,7 +4305,9 @@ mod tests {
             EXIT_USAGE
         );
         assert_eq!(
-            failure_from_lifecycle(&LifecycleError::Slot(super::super::slots::SlotError::NoFreeSlot)),
+            failure_from_lifecycle(&LifecycleError::Slot(
+                super::super::slots::SlotError::NoFreeSlot
+            )),
             EXIT_NO_RELAY_SLOT
         );
         assert_eq!(EXIT_NO_RELAY_SLOT, 4);
@@ -3798,7 +4355,10 @@ mod housekeeping_tests {
         assert_eq!(model_egress("daytona"), ModelEgress::Bridge);
         assert_eq!(model_egress("e2b"), ModelEgress::Direct);
         // A row from an older build, or a provider this build dropped, renders as Direct.
-        assert_eq!(model_egress("a-provider-this-build-lacks"), ModelEgress::Direct);
+        assert_eq!(
+            model_egress("a-provider-this-build-lacks"),
+            ModelEgress::Direct
+        );
     }
 
     #[test]
@@ -3840,22 +4400,39 @@ mod housekeeping_tests {
         // Ready, then stopped and settled there: the state a paused E2B/Blaxel box reports.
         provider.get(&id).await.expect("promote");
         provider.stop(&id).await.expect("stop");
-        assert_eq!(provider.get(&id).await.expect("get").state, SandboxState::Stopped);
+        assert_eq!(
+            provider.get(&id).await.expect("get").state,
+            SandboxState::Stopped
+        );
 
         let before = provider.call_methods().len();
-        let error = wait_ready_within(&provider, &id, Duration::from_millis(50), Duration::from_millis(10))
-            .await
-            .expect_err("a stopped machine is not ready");
+        let error = wait_ready_within(
+            &provider,
+            &id,
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+        )
+        .await
+        .expect_err("a stopped machine is not ready");
         assert!(error.contains("did not become ready"), "{error}");
-        assert!(error.contains(id.as_str()), "the message names the machine: {error}");
+        assert!(
+            error.contains(id.as_str()),
+            "the message names the machine: {error}"
+        );
         // It polled instead of deciding on the first read, and it never woke anything.
         let during: Vec<&'static str> = provider.call_methods()[before..].to_vec();
         assert!(
             during.iter().filter(|method| **method == "get").count() >= 2,
             "the wait gave up on the first read instead of polling: {during:?}"
         );
-        assert!(!during.contains(&"resume"), "a wait must never resume: {during:?}");
-        assert_eq!(provider.get(&id).await.expect("get").state, SandboxState::Stopped);
+        assert!(
+            !during.contains(&"resume"),
+            "a wait must never resume: {during:?}"
+        );
+        assert_eq!(
+            provider.get(&id).await.expect("get").state,
+            SandboxState::Stopped
+        );
     }
 
     /// `NotFound` is decided on the very first read: a vanished machine must fail immediately.
@@ -3873,9 +4450,14 @@ mod housekeeping_tests {
             .expect("created");
         provider.delete(&id).await.expect("delete");
 
-        let error = wait_ready_within(&provider, &id, Duration::from_millis(10), Duration::from_millis(10))
-            .await
-            .expect_err("a deleted machine is not ready");
+        let error = wait_ready_within(
+            &provider,
+            &id,
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+        )
+        .await
+        .expect_err("a deleted machine is not ready");
         assert!(error.contains("not known to the provider"), "{error}");
     }
 
@@ -3901,9 +4483,18 @@ mod housekeeping_tests {
             "https://h.invalid/v1/chat/completions"
         );
         // A client that drops the prefix still lands on the right path.
-        assert_eq!(bridged_url("https://h.invalid", "/v1", "/models"), "https://h.invalid/v1/models");
-        assert_eq!(bridged_url("https://h.invalid", "/v1", "/v1"), "https://h.invalid/v1");
-        assert_eq!(bridged_url("https://h.invalid", "", "/m"), "https://h.invalid/m");
+        assert_eq!(
+            bridged_url("https://h.invalid", "/v1", "/models"),
+            "https://h.invalid/v1/models"
+        );
+        assert_eq!(
+            bridged_url("https://h.invalid", "/v1", "/v1"),
+            "https://h.invalid/v1"
+        );
+        assert_eq!(
+            bridged_url("https://h.invalid", "", "/m"),
+            "https://h.invalid/m"
+        );
     }
 
     #[tokio::test]
@@ -3912,7 +4503,10 @@ mod housekeeping_tests {
         let writer = tokio::sync::Mutex::new(writer_side);
         let payload = json!({"t": "res", "id": 7, "status": 200, "headers": {"a": "b"}});
         write_frame(&writer, &payload).await.expect("written");
-        let read = read_frame(&mut reader_side).await.expect("read").expect("a frame");
+        let read = read_frame(&mut reader_side)
+            .await
+            .expect("read")
+            .expect("a frame");
         assert_eq!(read, payload);
         drop(writer);
         assert_eq!(read_frame(&mut reader_side).await.expect("clean end"), None);
@@ -3943,8 +4537,14 @@ mod housekeeping_tests {
         assert_eq!(value["providers"]["hms"]["models"], json!(["m"]));
         assert!(value.get("disabledProviders").is_none());
         assert!(value["providers"].get("other").is_none());
-        assert!(!text.contains("other-key"), "another provider's key reached the pushed bytes");
-        assert!(!text.contains("other.invalid"), "another provider's endpoint reached the box");
+        assert!(
+            !text.contains("other-key"),
+            "another provider's key reached the pushed bytes"
+        );
+        assert!(
+            !text.contains("other.invalid"),
+            "another provider's endpoint reached the box"
+        );
         assert!(
             !text.contains("endpoint.invalid"),
             "the bridged catalog still names the endpoint the box cannot reach"
@@ -3956,8 +4556,15 @@ mod housekeeping_tests {
         let source = br#"{"providers":{"hms":{"apiKey":"hms-key","baseUrl":"https://endpoint.invalid/v1"},"other":{"apiKey":"other-key"}}}"#;
         let filtered = filter_models(source, ModelEgress::Direct).expect("filtered");
         let value: Value = serde_json::from_slice(&filtered).unwrap();
-        assert_eq!(value["providers"]["hms"]["baseUrl"], json!("https://endpoint.invalid/v1"));
-        assert_eq!(value.as_object().expect("object").len(), 1, "only `providers` survives");
+        assert_eq!(
+            value["providers"]["hms"]["baseUrl"],
+            json!("https://endpoint.invalid/v1")
+        );
+        assert_eq!(
+            value.as_object().expect("object").len(),
+            1,
+            "only `providers` survives"
+        );
         assert!(value["providers"].get("other").is_none());
         // No `providers.hms` is an error, never an empty catalog that looks like a success.
         assert!(filter_models(br#"{"providers":{"other":{}}}"#, ModelEgress::Direct).is_err());
@@ -3970,7 +4577,10 @@ mod housekeeping_tests {
         let filtered = filter_settings(source).expect("filtered");
         let before: Value = serde_json::from_slice(source).unwrap();
         let after: Value = serde_json::from_slice(&filtered).unwrap();
-        assert_eq!(before, after, "a settings file with no key field must not be rewritten");
+        assert_eq!(
+            before, after,
+            "a settings file with no key field must not be rewritten"
+        );
     }
 
     #[test]
@@ -3983,7 +4593,10 @@ mod housekeeping_tests {
         let filtered = filter_settings(source).expect("filtered");
         let text = String::from_utf8(filtered.clone()).unwrap();
         for secret in ["sk-top", "tok-inner", "sec-inner", "pw-inner", "key-inner"] {
-            assert!(!text.contains(secret), "a credential survived the filter: {secret}");
+            assert!(
+                !text.contains(secret),
+                "a credential survived the filter: {secret}"
+            );
         }
         let value: Value = serde_json::from_slice(&filtered).unwrap();
         assert_eq!(value["nested"]["keep"], json!(1));
@@ -4037,7 +4650,12 @@ mod housekeeping_tests {
                 r#"{"machineId":"m-1","displayName":null,"publicKey":"cHVi","privateKey":"cHJpdg=="}"#,
             )
             .expect("identity");
-            Self { _dir: dir, catalog, slots, scheduler: NoopScheduler }
+            Self {
+                _dir: dir,
+                catalog,
+                slots,
+                scheduler: NoopScheduler,
+            }
         }
 
         fn context<'a>(&'a self, registry: &'a ProviderRegistry) -> CreateContext<'a> {
@@ -4059,7 +4677,10 @@ mod housekeeping_tests {
 
     impl FaultySteps {
         fn failing_at(step: CreateStep) -> Self {
-            Self { fail_at: Some(step), reached: parking_lot::Mutex::new(Vec::new()) }
+            Self {
+                fail_at: Some(step),
+                reached: parking_lot::Mutex::new(Vec::new()),
+            }
         }
 
         fn reached(&self) -> Vec<CreateStep> {
@@ -4131,7 +4752,8 @@ mod housekeeping_tests {
     async fn a_failure_at_any_relay_step_deletes_the_machine_and_releases_the_slot() {
         for (index, step) in RELAY_STEPS.iter().enumerate() {
             let fixture = Fixture::new();
-            let provider = std::sync::Arc::new(crate::cloud_host::provider::fake::FakeProvider::new());
+            let provider =
+                std::sync::Arc::new(crate::cloud_host::provider::fake::FakeProvider::new());
             let registry = {
                 let mut registry = ProviderRegistry::new();
                 registry.insert("fake", provider.clone());
@@ -4182,7 +4804,11 @@ mod housekeeping_tests {
             );
             // 2. The relay record is back in the pool: `provision_relay` never returns it.
             assert_eq!(
-                fixture.slots.lease_of("box-1").await.expect("pool readable"),
+                fixture
+                    .slots
+                    .lease_of("box-1")
+                    .await
+                    .expect("pool readable"),
                 None,
                 "a failure at {} kept the relay slot leased",
                 step.as_str()
@@ -4191,7 +4817,10 @@ mod housekeeping_tests {
             assert_eq!(steps.reached(), RELAY_STEPS[..=index].to_vec());
             // 4. The catalog records a tombstone, not a row that claims a live machine.
             let stored = fixture.catalog.load().await.expect("catalog readable");
-            assert_eq!(stored.row("box-1").map(|row| row.state), Some(SandboxState::Deleted));
+            assert_eq!(
+                stored.row("box-1").map(|row| row.state),
+                Some(SandboxState::Deleted)
+            );
         }
     }
 
@@ -4226,14 +4855,33 @@ mod housekeeping_tests {
         let row = created.row.clone();
 
         let steps = FaultySteps::failing_at(CreateStep::EnsureHost);
-        let failure =
-            finish_create(context, provider.as_ref(), &row, Role::Ssh, Transport::Ssh, &steps)
-                .await
-                .expect_err("ensure_host failed");
-        assert!(failure.detail.starts_with("ensure_host"), "{}", failure.detail);
-        assert!(provider.live_ids().is_empty(), "the SSH machine is still billing");
-        assert_eq!(steps.reached().last().copied(), Some(CreateStep::EnsureHost));
-        assert!(!steps.reached().contains(&CreateStep::Enroll), "an SSH create enrolls nothing");
+        let failure = finish_create(
+            context,
+            provider.as_ref(),
+            &row,
+            Role::Ssh,
+            Transport::Ssh,
+            &steps,
+        )
+        .await
+        .expect_err("ensure_host failed");
+        assert!(
+            failure.detail.starts_with("ensure_host"),
+            "{}",
+            failure.detail
+        );
+        assert!(
+            provider.live_ids().is_empty(),
+            "the SSH machine is still billing"
+        );
+        assert_eq!(
+            steps.reached().last().copied(),
+            Some(CreateStep::EnsureHost)
+        );
+        assert!(
+            !steps.reached().contains(&CreateStep::Enroll),
+            "an SSH create enrolls nothing"
+        );
     }
 
     #[tokio::test]
@@ -4265,9 +4913,16 @@ mod housekeeping_tests {
         .expect("created");
         let row = created.row.clone();
         let steps = FaultySteps::failing_at(CreateStep::Home);
-        finish_create(context, provider.as_ref(), &row, Role::Relay, Transport::Relay, &steps)
-            .await
-            .expect_err("home failed");
+        finish_create(
+            context,
+            provider.as_ref(),
+            &row,
+            Role::Relay,
+            Transport::Relay,
+            &steps,
+        )
+        .await
+        .expect_err("home failed");
 
         let deletes_before = provider
             .call_methods()
@@ -4280,10 +4935,16 @@ mod housekeeping_tests {
             .iter()
             .filter(|method| **method == "delete")
             .count();
-        assert_eq!(deletes_after, deletes_before, "a second rollback deleted again");
+        assert_eq!(
+            deletes_after, deletes_before,
+            "a second rollback deleted again"
+        );
         assert!(provider.live_ids().is_empty());
         let stored = fixture.catalog.load().await.expect("catalog readable");
-        assert_eq!(stored.row("box-1").map(|row| row.state), Some(SandboxState::Deleted));
+        assert_eq!(
+            stored.row("box-1").map(|row| row.state),
+            Some(SandboxState::Deleted)
+        );
         assert_eq!(fixture.slots.lease_of("box-1").await.expect("pool"), None);
     }
 
@@ -4314,12 +4975,27 @@ mod housekeeping_tests {
         .await
         .expect("created");
         let row = created.row.clone();
-        let rollback = MachineRollback { context, provider: provider.as_ref() };
+        let rollback = MachineRollback {
+            context,
+            provider: provider.as_ref(),
+        };
 
         let kept: Result<u8, StepFailure> = Ok(7);
-        assert_eq!(rollback_on_failure(&rollback, "box-1", async { kept }).await, Ok(7));
-        assert_eq!(provider.live_ids().len(), 1, "a successful create was rolled back");
-        assert!(fixture.slots.lease_of("box-1").await.expect("pool").is_some());
+        assert_eq!(
+            rollback_on_failure(&rollback, "box-1", async { kept }).await,
+            Ok(7)
+        );
+        assert_eq!(
+            provider.live_ids().len(),
+            1,
+            "a successful create was rolled back"
+        );
+        assert!(fixture
+            .slots
+            .lease_of("box-1")
+            .await
+            .expect("pool")
+            .is_some());
 
         let failed: Result<u8, StepFailure> = Err(StepFailure::with_code(EXIT_FAILURE, "boom"));
         let outcome = rollback_on_failure(&rollback, "box-1", async { failed }).await;
@@ -4340,7 +5016,10 @@ mod housekeeping_tests {
         };
         let context = fixture.context(&registry);
 
-        assert_eq!(create_with(&context, "nope", "box-1", None, false).await, EXIT_USAGE);
+        assert_eq!(
+            create_with(&context, "nope", "box-1", None, false).await,
+            EXIT_USAGE
+        );
         // The pre-create sweep lists every provider, so a check moved after it shows up here.
         assert!(
             provider.calls().is_empty(),
@@ -4348,7 +5027,13 @@ mod housekeeping_tests {
             provider.call_methods()
         );
         assert_eq!(fixture.slots.lease_of("box-1").await.expect("pool"), None);
-        assert!(fixture.catalog.load().await.expect("catalog").rows.is_empty());
+        assert!(fixture
+            .catalog
+            .load()
+            .await
+            .expect("catalog")
+            .rows
+            .is_empty());
     }
 
     // -----------------------------------------------------------------------------------------
@@ -4397,11 +5082,23 @@ mod housekeeping_tests {
         assert_eq!(list_with(&registry, &fixture.catalog, true).await, EXIT_OK);
         // Only the calls `list` itself made: the setup above created and stopped the machine.
         let during: Vec<&'static str> = provider.call_methods()[before..].to_vec();
-        assert!(!during.contains(&"resume"), "list woke a machine: {during:?}");
-        assert!(!during.contains(&"create"), "list created something: {during:?}");
-        assert!(!during.contains(&"exec"), "list ran a command on the box: {during:?}");
+        assert!(
+            !during.contains(&"resume"),
+            "list woke a machine: {during:?}"
+        );
+        assert!(
+            !during.contains(&"create"),
+            "list created something: {during:?}"
+        );
+        assert!(
+            !during.contains(&"exec"),
+            "list ran a command on the box: {during:?}"
+        );
         // The status it printed came from the provider, not from the stored row.
-        assert!(during.contains(&"get"), "list trusted the stored state: {during:?}");
+        assert!(
+            during.contains(&"get"),
+            "list trusted the stored state: {during:?}"
+        );
     }
 
     // -----------------------------------------------------------------------------------------
@@ -4411,7 +5108,10 @@ mod housekeeping_tests {
     /// An `Access` over a real provider, so the exec and write paths run for real.
     fn relay_access(provider: std::sync::Arc<dyn SandboxProvider>, sandbox_id: &str) -> Access {
         Access {
-            inner: AccessKind::Relay { provider, sandbox_id: sandbox_id.to_string() },
+            inner: AccessKind::Relay {
+                provider,
+                sandbox_id: sandbox_id.to_string(),
+            },
         }
     }
 
@@ -4436,14 +5136,22 @@ mod housekeeping_tests {
         let access = relay_access(provider.clone(), &id);
         dispatch_ready(&access).await.expect("the daemon answered");
         let execs = provider.execs_of(&id);
-        assert_eq!(execs.len(), 1, "a dispatch runs exactly one ensure: {execs:?}");
+        assert_eq!(
+            execs.len(),
+            1,
+            "a dispatch runs exactly one ensure: {execs:?}"
+        );
         assert!(
             execs[0].contains("host ensure --socket"),
             "the dispatch precondition is not `host ensure`: {}",
             execs[0]
         );
         // The socket path is resolved on the box, never built from this Mac's home.
-        assert!(execs[0].contains("$HOME/.ferryx-cloud/rpc.sock"), "{}", execs[0]);
+        assert!(
+            execs[0].contains("$HOME/.ferryx-cloud/rpc.sock"),
+            "{}",
+            execs[0]
+        );
     }
 
     #[tokio::test]
@@ -4452,7 +5160,10 @@ mod housekeeping_tests {
         let id = ready_machine(&provider).await;
         provider.fail_next(crate::cloud_host::provider::ErrorKind::Retryable);
         let access = relay_access(provider.clone(), &id);
-        assert!(dispatch_ready(&access).await.is_err(), "a failed ensure must not look ready");
+        assert!(
+            dispatch_ready(&access).await.is_err(),
+            "a failed ensure must not look ready"
+        );
     }
 
     #[cfg(unix)]
@@ -4489,8 +5200,14 @@ mod housekeeping_tests {
         });
         let outcome = wait_for_socket(&silent, Duration::from_millis(200)).await;
         let error = outcome.expect_err("a socket that never answers must not report ready");
-        assert!(error.contains("did not answer"), "the message does not say what timed out: {error}");
-        assert!(error.contains("silent.sock"), "the message does not name the socket: {error}");
+        assert!(
+            error.contains("did not answer"),
+            "the message does not say what timed out: {error}"
+        );
+        assert!(
+            error.contains("silent.sock"),
+            "the message does not name the socket: {error}"
+        );
         hold.abort();
     }
 
@@ -4499,10 +5216,16 @@ mod housekeeping_tests {
         let provider = std::sync::Arc::new(crate::cloud_host::provider::fake::FakeProvider::new());
         let id = ready_machine(&provider).await;
         let access = relay_access(provider.clone(), &id);
-        prove_model_bridge(&access, "/home/tester").await.expect("the probe ran");
+        prove_model_bridge(&access, "/home/tester")
+            .await
+            .expect("the probe ran");
         let execs = provider.execs_of(&id);
         assert_eq!(execs.len(), 1, "{execs:?}");
-        assert!(execs[0].contains("--probe"), "the probe is not the probe: {}", execs[0]);
+        assert!(
+            execs[0].contains("--probe"),
+            "the probe is not the probe: {}",
+            execs[0]
+        );
         assert!(
             execs[0].contains(&MODEL_BRIDGE_PORT.to_string()),
             "the probe does not name the bridge port: {}",
@@ -4524,7 +5247,9 @@ mod housekeeping_tests {
         assert!(provider.execs_of(&id).is_empty());
         // A Direct provider needs no bridge at all.
         assert_eq!(
-            establish_model_egress(&access, "/home/tester", "e2b").await.expect("direct"),
+            establish_model_egress(&access, "/home/tester", "e2b")
+                .await
+                .expect("direct"),
             ModelEgress::Direct
         );
     }
@@ -4542,7 +5267,10 @@ mod housekeeping_tests {
 
     impl RecordingProvider {
         fn new(inner: std::sync::Arc<crate::cloud_host::provider::fake::FakeProvider>) -> Self {
-            Self { inner, writes: parking_lot::Mutex::new(Vec::new()) }
+            Self {
+                inner,
+                writes: parking_lot::Mutex::new(Vec::new()),
+            }
         }
 
         fn writes(&self) -> Vec<(String, u32, Vec<u8>)> {
@@ -4566,11 +5294,17 @@ mod housekeeping_tests {
         async fn get(
             &self,
             sandbox_id: &str,
-        ) -> Result<crate::cloud_host::provider::SandboxInfo, crate::cloud_host::provider::SandboxError> {
+        ) -> Result<
+            crate::cloud_host::provider::SandboxInfo,
+            crate::cloud_host::provider::SandboxError,
+        > {
             self.inner.get(sandbox_id).await
         }
 
-        async fn stop(&self, sandbox_id: &str) -> Result<(), crate::cloud_host::provider::SandboxError> {
+        async fn stop(
+            &self,
+            sandbox_id: &str,
+        ) -> Result<(), crate::cloud_host::provider::SandboxError> {
             self.inner.stop(sandbox_id).await
         }
 
@@ -4582,7 +5316,10 @@ mod housekeeping_tests {
             self.inner.resume(sandbox_id, ttl_seconds).await
         }
 
-        async fn delete(&self, sandbox_id: &str) -> Result<(), crate::cloud_host::provider::SandboxError> {
+        async fn delete(
+            &self,
+            sandbox_id: &str,
+        ) -> Result<(), crate::cloud_host::provider::SandboxError> {
             self.inner.delete(sandbox_id).await
         }
 
@@ -4615,7 +5352,12 @@ mod housekeeping_tests {
             Ok(())
         }
 
-        async fn list(&self) -> Result<Vec<crate::cloud_host::provider::ListedSandbox>, crate::cloud_host::provider::SandboxError> {
+        async fn list(
+            &self,
+        ) -> Result<
+            Vec<crate::cloud_host::provider::ListedSandbox>,
+            crate::cloud_host::provider::SandboxError,
+        > {
             self.inner.list().await
         }
     }
@@ -4670,13 +5412,24 @@ mod housekeeping_tests {
             .iter()
             .map(|(_, _, bytes)| String::from_utf8_lossy(bytes).into_owned())
             .collect();
-        for secret in ["other-token", "sk-other-1234", "other.invalid", "sk-settings-5678"] {
+        for secret in [
+            "other-token",
+            "sk-other-1234",
+            "other.invalid",
+            "sk-settings-5678",
+        ] {
             assert!(!joined.contains(secret), "{secret} reached the box");
         }
         // What the box needs is still there.
-        assert!(joined.contains("hms-token"), "the hms credentials were dropped");
+        assert!(
+            joined.contains("hms-token"),
+            "the hms credentials were dropped"
+        );
         assert!(joined.contains("hms-key"));
-        assert!(joined.contains("mahoquot"), "the settings the engine needs were dropped");
+        assert!(
+            joined.contains("mahoquot"),
+            "the settings the engine needs were dropped"
+        );
         // Nothing about a file went through `exec`, so no byte of one can be on a command line.
         assert!(
             fake.execs_of(&id).is_empty(),
@@ -4726,11 +5479,23 @@ mod housekeeping_tests {
     fn the_box_side_bridge_is_the_shipped_script() {
         // The resource is embedded, so a box never fetches it; a build that lost the file would
         // otherwise fail only on a fresh machine.
-        assert!(MODEL_BRIDGE_SCRIPT.contains("127.0.0.1"), "the bridge does not bind to loopback");
-        assert!(MODEL_BRIDGE_SCRIPT.contains("--probe"), "the bridge has no readiness probe");
-        assert!(MODEL_BRIDGE_SCRIPT.contains("!I"), "the bridge has no length framing");
+        assert!(
+            MODEL_BRIDGE_SCRIPT.contains("127.0.0.1"),
+            "the bridge does not bind to loopback"
+        );
+        assert!(
+            MODEL_BRIDGE_SCRIPT.contains("--probe"),
+            "the bridge has no readiness probe"
+        );
+        assert!(
+            MODEL_BRIDGE_SCRIPT.contains("!I"),
+            "the bridge has no length framing"
+        );
         assert_eq!(BOX_MODEL_BRIDGE, ".ferryx-cloud/model-bridge.py");
-        assert_eq!(BRIDGE_FILE_MODE, 0o700, "a listener must not be pushed 0755");
+        assert_eq!(
+            BRIDGE_FILE_MODE, 0o700,
+            "a listener must not be pushed 0755"
+        );
         assert_ne!(BRIDGE_FILE_MODE, SECRET_FILE_MODE);
     }
 
@@ -4746,7 +5511,10 @@ mod housekeeping_tests {
     fn a_path_with_a_space_is_quoted_before_it_reaches_a_command() {
         // The bridge's script path is built from the box's own `$HOME`, so the quoting is what
         // keeps a hostile home directory out of the command.
-        assert_eq!(quote_posix("/home/a b/model-bridge.py"), "'/home/a b/model-bridge.py'");
+        assert_eq!(
+            quote_posix("/home/a b/model-bridge.py"),
+            "'/home/a b/model-bridge.py'"
+        );
         assert_eq!(quote_posix("/home/it's/x"), "'/home/it'\\''s/x'");
     }
 
@@ -4755,15 +5523,28 @@ mod housekeeping_tests {
         fn parse(words: &[&str]) -> Result<CloudCliCommand, String> {
             parse_cloud_cli(words)
         }
-        assert_eq!(parse(&["ferryx-cli", "cloud", "--help"]), Ok(CloudCliCommand::Help));
-        assert_eq!(parse(&["ferryx-cli", "cloud", "-h"]), Ok(CloudCliCommand::Help));
+        assert_eq!(
+            parse(&["ferryx-cli", "cloud", "--help"]),
+            Ok(CloudCliCommand::Help)
+        );
+        assert_eq!(
+            parse(&["ferryx-cli", "cloud", "-h"]),
+            Ok(CloudCliCommand::Help)
+        );
         assert_eq!(
             parse(&["ferryx-cli", "cloud", "providers", "--json"]),
             Ok(CloudCliCommand::Providers { json: true })
         );
         assert_eq!(
             parse(&[
-                "ferryx-cli", "cloud", "run", "--provider", "auto", "--prompt", "echo hi", "--keep",
+                "ferryx-cli",
+                "cloud",
+                "run",
+                "--provider",
+                "auto",
+                "--prompt",
+                "echo hi",
+                "--keep",
             ]),
             Ok(CloudCliCommand::Run {
                 provider: None,
@@ -4779,7 +5560,18 @@ mod housekeeping_tests {
         assert!(parse(&["ferryx-cli", "cloud", "run"]).is_err());
 
         assert_eq!(
-            parse(&["ferryx-cli", "cloud", "acquire", "--provider", "auto", "--owner-pid", "42", "--task-id", "st_1", "--json"]),
+            parse(&[
+                "ferryx-cli",
+                "cloud",
+                "acquire",
+                "--provider",
+                "auto",
+                "--owner-pid",
+                "42",
+                "--task-id",
+                "st_1",
+                "--json"
+            ]),
             Ok(CloudCliCommand::Acquire {
                 provider: None,
                 ttl: None,
@@ -4789,7 +5581,15 @@ mod housekeeping_tests {
             })
         );
         assert_eq!(
-            parse(&["ferryx-cli", "cloud", "release", "fx-pool-1", "--lease", "l-1", "--delete"]),
+            parse(&[
+                "ferryx-cli",
+                "cloud",
+                "release",
+                "fx-pool-1",
+                "--lease",
+                "l-1",
+                "--delete"
+            ]),
             Ok(CloudCliCommand::Release {
                 name: "fx-pool-1".into(),
                 lease_id: Some("l-1".into()),
@@ -4798,7 +5598,17 @@ mod housekeeping_tests {
             })
         );
         assert_eq!(
-            parse(&["ferryx-cli", "cloud", "sync-in", "fx-pool-1", "--local-cwd", "/tmp/repo", "--task-id", "st_1", "--json"]),
+            parse(&[
+                "ferryx-cli",
+                "cloud",
+                "sync-in",
+                "fx-pool-1",
+                "--local-cwd",
+                "/tmp/repo",
+                "--task-id",
+                "st_1",
+                "--json"
+            ]),
             Ok(CloudCliCommand::SyncIn {
                 name: "fx-pool-1".into(),
                 local_cwd: "/tmp/repo".into(),
@@ -4807,7 +5617,18 @@ mod housekeeping_tests {
             })
         );
         assert_eq!(
-            parse(&["ferryx-cli", "cloud", "sync-out", "fx-pool-1", "--task-id", "st_1", "--patch-out", "/tmp/p.diff", "--cleanup", "--json"]),
+            parse(&[
+                "ferryx-cli",
+                "cloud",
+                "sync-out",
+                "fx-pool-1",
+                "--task-id",
+                "st_1",
+                "--patch-out",
+                "/tmp/p.diff",
+                "--cleanup",
+                "--json"
+            ]),
             Ok(CloudCliCommand::SyncOut {
                 name: "fx-pool-1".into(),
                 task_id: "st_1".into(),
@@ -4835,7 +5656,10 @@ mod housekeeping_tests {
             name: String::new(),
             detail: "list failed: daytona config (missing_token): no key".into(),
         };
-        assert!(!should_suppress_reconcile_warning(&active_provider_fail, &active));
+        assert!(!should_suppress_reconcile_warning(
+            &active_provider_fail,
+            &active
+        ));
 
         let server_error = lifecycle::SweepFailure {
             provider: "e2b".into(),

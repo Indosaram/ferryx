@@ -1950,73 +1950,15 @@ async fn deliver_watch_reply(
     let Some(thread) = reply_thread_ts(&admitted.event) else {
         return false;
     };
-    let binding =
-        match crate::report_feedback::binding_for_thread(pool, &admitted.channel, thread).await {
-            Ok(Some(binding)) => binding,
-            Ok(None) => return false,
-            Err(error) => {
-                tracing::warn!(%error, "watch notice binding was not read");
-                return false;
-            }
-        };
-    let text = admitted.text.trim();
-    if text.is_empty() {
-        return false;
-    }
-    let (Some(machine), Some(session_id)) = (binding.machine.clone(), binding.session_id.clone())
-    else {
-        post(
-            &admitted.channel,
-            Some(thread),
-            "이 알림에는 세션이 기록되어 있지 않아 답을 전달하지 못했습니다.",
-        )
-        .await;
-        return true;
-    };
-    let answered = crate::sessions::live::answer_on(
+    super::notice_reply::deliver_watch_reply(
         control,
         pool,
-        &machine,
-        &session_id,
-        text,
-        binding.prompt_id.as_deref(),
+        "slack",
+        &admitted.channel,
+        thread,
+        &admitted.text,
     )
-    .await;
-    let reply = match answered {
-        Ok(_) => format!("답을 {machine} · {session_id} 세션에 전달했습니다."),
-        // The prompt the notice named is gone (answered, or the agent moved on): the owner's
-        // text still belongs to that session, so it is sent as a message instead of dropped.
-        Err(error) if error.to_string().contains("no pending question") => {
-            match crate::sessions::live::send_on(
-                control, pool, &machine, &session_id, text,
-            )
-            .await
-            {
-                Ok(_) => format!("대기 중인 질문이 없어 {machine} · {session_id} 세션에 메시지로 전달했습니다."),
-                Err(error) => format!("답을 전달하지 못했습니다: {error}"),
-            }
-        }
-        Err(error) => {
-            let message = error.to_string();
-            match crate::chat::approval::click_failure_kind(&message) {
-                crate::chat::approval::ClickFailure::AlreadyAnswered => {
-                    "이미 답한 질문입니다.".to_owned()
-                }
-                crate::chat::approval::ClickFailure::InFlight => {
-                    "이전 답변이 아직 처리 중입니다. 잠시 후 다시 보내 주세요.".to_owned()
-                }
-                crate::chat::approval::ClickFailure::Stale => {
-                    "화면이 바뀌어 답을 전달하지 못했습니다. 세션에서 직접 확인해 주세요."
-                        .to_owned()
-                }
-                crate::chat::approval::ClickFailure::Other => {
-                    format!("답을 전달하지 못했습니다: {message}")
-                }
-            }
-        }
-    };
-    post(&admitted.channel, Some(thread), &reply).await;
-    true
+    .await
 }
 
 /// Owner alert feedback (docs/design/hub-owner-reporting.md section 3, Capture): an owner
@@ -2040,6 +1982,7 @@ async fn owner_report_feedback(
     match crate::report_feedback::handle_owner_message(
         pool,
         &judge,
+        "slack",
         &admitted.channel,
         thread,
         &admitted.text,
@@ -2086,7 +2029,7 @@ async fn owner_reaction(config: &SlackTurnConfig, pool: &SqlitePool, payload: &V
         return;
     }
     let judge = crate::judge::Judge::from_config(crate::judge::typesafe_from_env());
-    match crate::report_feedback::handle_reaction(pool, &judge, channel, ts, reaction).await {
+    match crate::report_feedback::handle_reaction(pool, &judge, "slack", channel, ts, reaction).await {
         Ok(Some(reply)) => post(channel, Some(ts), &reply).await,
         Ok(None) => {}
         Err(error) => tracing::warn!(%error, "owner alert reaction was not applied"),
@@ -2326,7 +2269,7 @@ mod tests {
             .unwrap();
         let id = id.unwrap();
         let mut tx = pool.begin_write().await.unwrap();
-        crate::report_feedback::bind_notice(&mut tx, &report, id, &notice)
+        crate::report_feedback::bind_notice(&mut tx, "slack", &report, id, &notice)
             .await
             .unwrap();
         tx.commit().await.unwrap();

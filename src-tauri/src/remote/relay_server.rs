@@ -489,6 +489,10 @@ pub struct PublicPairExchangeRequest {
     pub device_name: String,
     #[serde(default)]
     pub installation_id: Option<String>,
+    /// The pairing client's attach public key, passed through to the machine's own exchange,
+    /// which decides whether to bind it (machine scope only, see `remote/auth.rs`).
+    #[serde(default)]
+    pub attach_public_key: Option<String>,
 }
 
 /// Also cleans up failed upgrades and cancelled connection tasks.
@@ -3649,6 +3653,11 @@ pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
             // is deliberately absent: the checkpoint carries tokens and this proxied route
             // forwards plaintext bodies, so it travels only over the paired end-to-end channel.
             | ("POST", ["supervisor", "observe" | "move" | "release-to" | "fence" | "lane-lifecycle"])
+            // Remote vault leases (vaultRemoteLeaseV1). The machine authenticates the device and
+            // checks its bound attach key; the grant is sealed to that key, so the relay only ever
+            // carries ciphertext for the secret.
+            | ("POST", ["vault", "lease"])
+            | ("GET", ["vault", "revocations", "page"])
             | ("GET", ["attach"])
     )
 }
@@ -3807,6 +3816,10 @@ pub(super) fn validate_http_query(path: &str, query: Option<&str>) -> Result<(),
         ["agent-control", "events"] => &["after", "instance"],
         ["supervisor", "conversation"] => &["projectId", "after"],
         ["agent-control", "sessions", _, "wait"] => &["until", "after", "instance", "timeoutMs", "revision"],
+        // A remote vault broker polls revocations by cursor and ring epoch
+        // (remote/server.rs VaultRevocationPageQuery); without these the relay answers 400 and
+        // a revoke never reaches the remote.
+        ["vault", "revocations", "page"] => &["after", "epoch"],
         _ => &[],
     };
     let mut seen = std::collections::HashSet::new();
@@ -3864,6 +3877,7 @@ async fn exchange_http(
         "pairingToken": claim.pairing_token,
         "deviceName": payload.device_name,
         "installationId": payload.installation_id,
+        "attachPublicKey": payload.attach_public_key,
     }))
     .unwrap();
     let mut headers = HeaderMap::new();
@@ -6266,6 +6280,18 @@ mod tests {
             Err(StatusCode::BAD_REQUEST)
         );
     }
+    #[test]
+    fn vault_revocation_page_admits_its_cursor_and_epoch() {
+        assert_eq!(
+            validate_http_query("vault/revocations/page", Some("after=12&epoch=ring-1")),
+            Ok(())
+        );
+        assert_eq!(validate_http_query("vault/revocations/page", Some("after=0")), Ok(()));
+        assert_eq!(
+            validate_http_query("vault/revocations/page", Some("after=1&lease=x")),
+            Err(StatusCode::BAD_REQUEST)
+        );
+    }
 
     #[test]
     fn r4_strict_utf8_query() {
@@ -6299,6 +6325,11 @@ mod tests {
 
     #[test]
     fn test_allowed_http_route_admits_push_registration() {
+        assert!(allowed_http_route(&Method::POST, "vault/lease"));
+        assert!(allowed_http_route(&Method::GET, "vault/revocations/page"));
+        assert!(!allowed_http_route(&Method::GET, "vault/lease"));
+        assert!(!allowed_http_route(&Method::GET, "vault/revocations"));
+        assert!(!allowed_http_route(&Method::POST, "vault/sync/snapshot"));
         assert!(allowed_http_route(&Method::GET, "push/vapid-public-key"));
         for route in [
             "push/subscribe",
@@ -8153,6 +8184,7 @@ mod tests {
             pairing_token: None,
             device_name: "second-device".into(),
             installation_id: None,
+            attach_public_key: None,
         };
         let claim = state
             .claim_pairing("127.0.0.1".parse().unwrap(), &request, None)
@@ -8188,6 +8220,7 @@ mod tests {
             pairing_token: None,
             device_name: "stale-device".into(),
             installation_id: None,
+            attach_public_key: None,
         };
         assert_eq!(
             state
@@ -8227,6 +8260,7 @@ mod tests {
             pairing_token: None,
             device_name: "test-device".into(),
             installation_id: None,
+            attach_public_key: None,
         };
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
 
@@ -9759,6 +9793,7 @@ mod tests {
             let mut payload = credential;
             payload["deviceName"] = "test-device".into();
             payload["installationId"] = "test-inst-uuid-1234".into();
+            payload["attachPublicKey"] = "test-attach-key".into();
             let url = format!("{}{route}", base.replace("ws://", "http://"));
             let request = client
                 .post(&url)
@@ -9785,6 +9820,8 @@ mod tests {
                 assert_eq!(body["code"], token);
                 assert_eq!(body["deviceName"], "test-device");
                 assert_eq!(body["installationId"], "test-inst-uuid-1234");
+                // The client's attach key reaches the machine, which decides whether to bind it.
+                assert_eq!(body["attachPublicKey"], "test-attach-key");
                 let body = br#"{"token":"device-token"}"#;
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Daemon: yes\r\nContent-Length: {}\r\n\r\n", body.len());
                 data.send(TMessage::Binary(response.into_bytes().into()))
@@ -11443,6 +11480,7 @@ mod tests {
             pairing_token: None,
             device_name: "client-one".into(),
             installation_id: None,
+            attach_public_key: None,
         };
         let req2 = PublicPairExchangeRequest {
             pin: Some("123456".into()),
@@ -11450,6 +11488,7 @@ mod tests {
             pairing_token: None,
             device_name: "client-two".into(),
             installation_id: None,
+            attach_public_key: None,
         };
 
         let ip1: IpAddr = "192.0.2.10".parse().unwrap();
@@ -11494,6 +11533,7 @@ mod tests {
             pairing_token: None,
             device_name: "client-consumed".into(),
             installation_id: None,
+            attach_public_key: None,
         };
         let ip: IpAddr = "192.0.2.30".parse().unwrap();
 
@@ -11547,6 +11587,7 @@ mod tests {
             pairing_token: None,
             device_name: "client-expiry".into(),
             installation_id: None,
+            attach_public_key: None,
         };
         let ip: IpAddr = "192.0.2.40".parse().unwrap();
 
@@ -11598,6 +11639,7 @@ mod tests {
             pairing_token: None,
             device_name: "client-in-flight-expiry".into(),
             installation_id: None,
+            attach_public_key: None,
         };
         let ip: IpAddr = "192.0.2.50".parse().unwrap();
 
@@ -11651,6 +11693,7 @@ mod tests {
             pairing_token: None,
             device_name: "client-abandoned".into(),
             installation_id: None,
+            attach_public_key: None,
         };
         let ip1: IpAddr = "192.0.2.60".parse().unwrap();
         let mut claim1 = state
@@ -11714,6 +11757,7 @@ mod tests {
             pairing_token: None,
             device_name: "client-fencing".into(),
             installation_id: None,
+            attach_public_key: None,
         };
         let ip1: IpAddr = "192.0.2.70".parse().unwrap();
         let mut claim1 = state

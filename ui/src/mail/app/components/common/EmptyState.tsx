@@ -15,7 +15,7 @@ interface EmptyStateProps {
 export function EmptyState({ title, description, icon, animated = true, action }: EmptyStateProps) {
   return (
     <div className={`flex flex-col items-center gap-3 text-center ${animated ? "animate-fade-in" : ""}`}>
-      <div className={`flex h-16 w-16 items-center justify-center rounded-2xl bg-background ${animated ? "animate-bounce-gentle" : ""}`}>
+      <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-background">
         {icon ?? <Mail size={28} className="text-muted-foreground" />}
       </div>
       <h3 className="text-lg font-medium text-muted-foreground">{title}</h3>
@@ -24,7 +24,7 @@ export function EmptyState({ title, description, icon, animated = true, action }
         <button
           type="button"
           onClick={action.onClick}
-          className="mail-pressable mt-2 flex h-9 items-center rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground shadow-sm hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="mail-pressable mt-2 flex h-9 items-center rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground shadow-sm hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:h-11"
         >
           {action.label}
         </button>

@@ -82,6 +82,8 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
   const [modelState, setModelState] = useState<MailSettingsState<CalendarPrefs>>({status: 'loading'});
   const [error, setError] = useState('');
   useEffect(() => {
+    // StrictMode mounts, unmounts and mounts again; a ref set false by the first cleanup must come back.
+    mountedRef.current = true;
     return () => {
       mountedRef.current = false;
     };

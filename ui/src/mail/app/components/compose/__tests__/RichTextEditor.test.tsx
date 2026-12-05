@@ -119,7 +119,7 @@ describe("RichTextEditor", () => {
     fireEvent.change(fileInput, { target: { files: [mockFile] } });
 
     await waitFor(() => {
-      expect(setImageFn).toHaveBeenCalledWith({ src: "data:image/png;base64,mockedDataUrl", alt: "test-image.png" });
+      expect(setImageFn).toHaveBeenCalledWith({ src: "data:image/png;base64,mockedDataUrl", alt: "test-image" });
     });
   });
 

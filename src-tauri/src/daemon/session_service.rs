@@ -423,6 +423,9 @@ fn classify_spawn_failure(error: SpawnError) -> SpawnPaneFailure {
                 failure(ScopeErrorCode::InventoryIncomplete, "MACHINE_SERVICE_UNAVAILABLE", message)
             }
             "WORKTREE_NOT_FOUND" | "PROJECT_NOT_FOUND" => failure(ScopeErrorCode::NotFound, "NOT_FOUND", message),
+            _ if message.starts_with("Workspace '") && message.ends_with("' is not registered") => {
+                failure(ScopeErrorCode::NotFound, "NOT_FOUND", message)
+            }
             "REQUEST_CONFLICT" => failure(ScopeErrorCode::RequestConflict, "REQUEST_CONFLICT", message),
             SPAWN_REFUSED_DRAINING => failure(ScopeErrorCode::InventoryIncomplete, "DAEMON_DRAINING", message),
             SPAWN_REFUSED_HANDOVER => failure(ScopeErrorCode::InventoryIncomplete, "HANDOVER_BUSY", message),
@@ -431,7 +434,9 @@ fn classify_spawn_failure(error: SpawnError) -> SpawnPaneFailure {
             }
             // A cwd the request named that does not exist, is not a directory or leaves the
             // workspace is the caller's mistake.
-            _ if message.starts_with("CWD ") || message.starts_with("clientRequestId cannot be empty") => {
+            _ if message.starts_with("CWD ")
+                || message.starts_with("Cannot canonicalize CWD ")
+                || message.starts_with("clientRequestId cannot be empty") => {
                 failure(ScopeErrorCode::InvalidRequest, "INVALID_REQUEST", message)
             }
             // Anything else failed on this daemon (the PTY did not start, the registry could
@@ -688,6 +693,7 @@ pub struct DaemonSessionService {
     pub(super) machine_identity_dir: Option<PathBuf>,
     pub(crate) workspace_service: Arc<DaemonWorkspaceService>,
     pub(super) terminal_service: Arc<TerminalService>,
+    pub(super) vault: Arc<crate::vault::VaultBrokerSlot>,
     pub(super) session_router: Arc<super::proxy::SessionRouter>,
     pub(super) handover_manager: Weak<super::handover::HandoverManager>,
     pub(super) remote_event_tx: broadcast::Sender<DaemonRemoteEvent>,
@@ -3280,6 +3286,18 @@ impl DaemonSessionService {
         Err(SpawnError::Other(error))
     }
 
+    /// Retires the capability minted for `principal` when the pane it was minted for never
+    /// started. Idempotent, and keyed by principal, so a retry of a revocation that already
+    /// landed does nothing.
+    async fn revoke_minted_session_capability(&self, principal: &str) {
+        if !self.vault.revoke_session_capability(principal, "").await {
+            tracing::warn!(
+                principal,
+                "A capability minted for a pane that never started could not be revoked"
+            );
+        }
+    }
+
     /// Revokes a workspace binding and terminates every live session the
     /// daemon owns for it, so remote clients cannot keep using already-spawned
     /// PTYs of a workspace the user removed. Idempotent: unregistering an
@@ -3514,7 +3532,16 @@ impl DaemonSessionService {
         }
 
         if let Some(id) = &requested_session_id {
-            if self.session_router.is_local_session(id) || self.session_metadata.read().contains_key(id) {
+            // Router and metadata are in-memory, so neither can see a keeper pane recovered from
+            // the durable table on this boot -- precisely the panes that outlive a daemon
+            // generation. `keeper_holds` reads that table, which is why it is checked in addition
+            // to the routing predicates: two panes under one id would share one broker principal,
+            // so revoking either one would strip the other's capability.
+            if self.session_router.is_local_session(id)
+                || self.session_metadata.read().contains_key(id)
+                || self.owns_machine_session(id)
+                || self.terminal_service.keeper_holds(id)
+            {
                 return Err(SpawnError::Structured(crate::ipc::IpcError::new(
                     crate::ipc::IpcErrorCode::SessionIdConflict,
                     "Requested session ID is already owned",
@@ -3590,6 +3617,7 @@ impl DaemonSessionService {
         .map_err(|error| SpawnError::InvalidAgentResume(error.to_string()))?;
         let workspace_service = Arc::clone(&self.workspace_service);
         let terminal_service = Arc::clone(&self.terminal_service);
+        let vault = Arc::clone(&self.vault);
         let claims = Arc::clone(&self.provider_session_claims);
         let workspace_id_owned = workspace_id.to_string();
         let spawn_worktree = worktree.clone();
@@ -3613,6 +3641,44 @@ impl DaemonSessionService {
         let test_shell_command = self.test_shell_command.lock().clone();
         let uncommitted = Arc::new(parking_lot::Mutex::new(None::<String>));
         let uncommitted_session = Arc::clone(&uncommitted);
+        // Mint before entering the blocking spawn worker: the broker's owner dispatch is async.
+        // Degraded or unavailable brokers yield no env, never a stale capability.
+        let workspace_id_for_capability = spawn_worktree.as_ref().map(|id| id.ws_id.clone());
+        // The principal's workspace segment must be the one every later revocation recomputes from
+        // the recorded session metadata, which is the request's workspace. Deriving it from the
+        // managed worktree instead made an unmanaged pane (no worktree) mint under `ferryx::<id>`
+        // while its close revoked `ferryx:<ws>:<id>`, so the capability and its leases were never
+        // retired. Kept separate from `workspace_id_for_capability`, which is also the pane's
+        // `FERRYX_WORKSPACE_ID` and must keep its current meaning.
+        let principal_workspace_id = workspace_id_owned.clone();
+        let spawned_session_id = requested_session_id
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let spawn_session_id = spawned_session_id.clone();
+        let vault_env = if vault.is_ready() {
+            let effective_session_id = machine
+                .as_ref()
+                .map(|m| m.target.session_id.clone())
+                .unwrap_or_else(|| spawned_session_id.clone());
+            let principal = crate::vault::session_principal(
+                Some(principal_workspace_id.as_str()),
+                &effective_session_id,
+            );
+            vault
+                .mint_session_capability(&principal)
+                .await
+                .map(|token| crate::terminal::pty::VaultSessionEnv {
+                    socket: crate::vault::session_socket(),
+                    token,
+                    principal,
+                })
+        } else {
+            None
+        };
+        // The principal the token was bound to, kept outside the spawn worker so a failed spawn
+        // revokes exactly what was minted. Recomputing it from the requested id is wrong twice
+        // over: a machine spawn mints for the peer-chosen target id, and a local spawn has no
+        // session metadata yet, so the workspace segment would be missing.
+        let minted_principal = vault_env.as_ref().map(|env| env.principal.clone());
         let spawn_result = crate::ipc::run_blocking(move || {
             // Cancellation cannot release admission before PTY ownership is published.
             let _spawn_guard = _spawn_guard;
@@ -3649,9 +3715,35 @@ impl DaemonSessionService {
                     private_registry
                         .resolve_terminal_target(&workspace_id_owned, spawn_worktree.as_ref())
                 } else {
-                    workspace_service
+                    match workspace_service
                         .registry
                         .resolve_terminal_target(&workspace_id_owned, spawn_worktree.as_ref())
+                    {
+                        Ok(resolved) => Ok(resolved),
+                        Err(crate::worktree::WorktreeError::WorkspaceNotFound { .. }) => {
+                            // Headless daemons (and parent-inherited machine workspaces) register
+                            // roots in the machine catalog rather than the GUI registry.
+                            match workspace_service.worktree_manager(&workspace_id_owned, false) {
+                                Ok(manager) => {
+                                    let private_registry = crate::worktree::WorkspaceRegistry::new();
+                                    private_registry.publish(workspace_id_owned.clone(), manager);
+                                    private_registry.resolve_terminal_target(
+                                        &workspace_id_owned,
+                                        spawn_worktree.as_ref(),
+                                    )
+                                }
+                                Err(err) if err == "PROJECT_NOT_FOUND" => {
+                                    Err(crate::worktree::WorktreeError::WorkspaceNotFound {
+                                        workspace_id: workspace_id_owned.clone(),
+                                    })
+                                }
+                                Err(_) => Err(crate::worktree::WorktreeError::InvalidRepoRoot {
+                                    path: PathBuf::from(&workspace_id_owned),
+                                }),
+                            }
+                        }
+                        Err(err) => Err(err),
+                    }
                 }
                 .map_err(|e| {
                     if machine.is_some()
@@ -3950,6 +4042,17 @@ impl DaemonSessionService {
 
                 let raw_id = if let Some(machine) = &machine {
                     (machine.check)()?;
+                    // The machine target id is the pane's identity, not a hint: the broker
+                    // principal is derived from it, so two panes under one id would share a
+                    // principal and revoking either one would strip the other's capability.
+                    // Router and metadata cannot answer this, because a keeper session recovered
+                    // from the durable table on this boot is in neither. Checked here, inside the
+                    // spawn worker, because it reads that table from disk. Below the journal
+                    // replay above on purpose: a retry of a createSession that already completed
+                    // must still return its session.
+                    if terminal_service.keeper_holds(&machine.target.session_id) {
+                        return Err("REQUEST_CONFLICT".to_string().into());
+                    }
                     if terminal_service
                         .list_sessions()
                         .iter()
@@ -3973,7 +4076,7 @@ impl DaemonSessionService {
                     }
                     machine.target.session_id.clone()
                 } else {
-                    requested_session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+                    spawn_session_id
                 };
                 #[cfg(test)]
                 if machine.is_some() {
@@ -3994,7 +4097,8 @@ impl DaemonSessionService {
                         cols,
                         rows,
                         default_cwd.clone(),
-                        spawn_worktree.as_ref().map(|identity| identity.ws_id.clone()),
+                        workspace_id_for_capability,
+                        vault_env,
                     )
                     .map_err(|e| SpawnError::Other(e.to_string()))?;
                 #[cfg(test)]
@@ -4301,6 +4405,11 @@ impl DaemonSessionService {
         })
         .await
         .map_err(|error| SpawnError::Other(error.to_string()))?;
+        if spawn_result.is_err() {
+            if let Some(principal) = minted_principal {
+                self.revoke_minted_session_capability(&principal).await;
+            }
+        }
         let uncommitted_to_close = uncommitted.lock().take();
         if let Some(session_id) = uncommitted_to_close {
             if let Err(error) = self.handle_close(&session_id).await {

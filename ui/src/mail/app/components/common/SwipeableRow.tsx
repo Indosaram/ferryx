@@ -92,10 +92,10 @@ export function SwipeableRow({
             "absolute inset-y-0 right-0 flex items-center justify-end px-4 transition-colors",
             leftActive
               ? leftIcon === "delete"
-                ? "bg-red-600"
+                ? "bg-destructive"
                 : "bg-primary"
               : leftIcon === "delete"
-                ? "bg-red-600/40"
+                ? "bg-destructive/40"
                 : "bg-primary/40",
           )}
           style={{ width: Math.abs(offset) }}
@@ -117,7 +117,7 @@ export function SwipeableRow({
         <div
           className={cn(
             "absolute inset-y-0 left-0 flex items-center px-4 transition-colors",
-            rightActive ? "bg-emerald-600" : "bg-emerald-600/40",
+            rightActive ? "bg-status-success-solid" : "bg-status-success-solid/40",
           )}
           style={{ width: Math.abs(offset) }}
         >

@@ -50,14 +50,14 @@ export function TranslationStatusBar(props: TranslationStatusBarProps) {
           onClick={onClose}
           aria-label="Close translation"
           title="Close translation"
-          className="mail-pressable flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="mail-pressable flex h-6 w-6 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <X size={12} />
         </button>
       </div>
 
       {hasError && needsAiConfig && (
-        <div className="rounded-md border border-amber-500/30 bg-amber-500/5 px-2 py-1 text-[11px] text-amber-700 dark:text-amber-400">
+        <div className="rounded-md border border-status-warning-border/30 bg-status-warning-container px-2 py-1 text-[11px] text-status-warning-on dark:text-status-warning-on">
           AI provider not configured for translation.{" "}
           {onOpenAiSettings && (
             <button

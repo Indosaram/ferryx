@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
+import { useMailPaneWidth } from "../pane_width";
 
 export type Platform = "ios" | "android" | "desktop";
 
-const MOBILE_BREAKPOINT_QUERY = "(max-width: 768px)";
+/** Narrow, or touch-only (a tablet has no hover, so hover-revealed controls cannot be reached). */
+const MOBILE_BREAKPOINT_QUERY = "(max-width: 767.98px), (hover: none) and (pointer: coarse)";
 declare global {
   interface Window {
     __TAURI_INTERNALS__?: unknown;
@@ -150,7 +152,30 @@ export function isAndroid(): boolean {
   return getPlatform() === "android";
 }
 
+/** Touch-first (no hover), whatever the width. */
+const TOUCH_FIRST_QUERY = "(hover: none) and (pointer: coarse)";
+
+/**
+ * True when the mail UI should use its phone layout: the mail pane (or, outside a pane, the
+ * window) is narrower than 768px, or the device is touch-first.
+ */
 export function useIsMobile(): boolean {
+  const paneWidth = useMailPaneWidth();
+  const viewportMobile = useViewportMobile();
+  const [touchFirst, setTouchFirst] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia(TOUCH_FIRST_QUERY).matches);
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return undefined;
+    const query = window.matchMedia(TOUCH_FIRST_QUERY);
+    const update = () => setTouchFirst(query.matches);
+    query.addEventListener?.("change", update);
+    return () => query.removeEventListener?.("change", update);
+  }, []);
+  if (paneWidth === null) return viewportMobile;
+  return isMobile() || touchFirst || paneWidth < 768;
+}
+
+function useViewportMobile(): boolean {
   const [mobile, setMobile] = useState(getResponsiveMobileState);
 
   useEffect(() => {

@@ -64,4 +64,39 @@ describe("ContextMenu", () => {
 
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
+
+  it("opens from a button at a point, renders above the page and returns focus when it closes", () => {
+    const email = createMockEmail({ is_read: true });
+    const onOpenChange = vi.fn();
+    const { rerender } = render(
+      <ContextMenu email={email} onReply={vi.fn()} onOpenChange={onOpenChange} openAt={null}>
+        <button type="button">More actions</button>
+      </ContextMenu>,
+    );
+    const trigger = screen.getByRole("button", { name: "More actions" });
+    trigger.focus();
+    rerender(
+      <ContextMenu email={email} onReply={vi.fn()} onOpenChange={onOpenChange} openAt={{ x: 10, y: 20 }}>
+        <button type="button">More actions</button>
+      </ContextMenu>,
+    );
+    const menu = screen.getByRole("menu");
+    expect(menu.closest(".mail-portal")?.parentElement).toBe(document.body);
+    expect(onOpenChange).toHaveBeenLastCalledWith(true);
+    fireEvent.keyDown(menu, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(onOpenChange).toHaveBeenLastCalledWith(false);
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("closes when focus would Tab out of the menu", () => {
+    render(
+      <ContextMenu email={createMockEmail()} onReply={vi.fn()}>
+        <div>mail row</div>
+      </ContextMenu>,
+    );
+    fireEvent.contextMenu(screen.getByText("mail row"), { clientX: 24, clientY: 32 });
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Tab" });
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
 });

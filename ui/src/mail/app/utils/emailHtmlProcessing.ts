@@ -342,7 +342,9 @@ export function prepareIframeHtml(
       font-size: ${fontSize}px;
       margin: 0;
       padding: 16px;
-      word-break: break-word;
+      /* Korean, Japanese and Chinese wrap between words, not inside them; long unbroken strings still break. */
+      word-break: keep-all;
+      overflow-wrap: anywhere;
       background: #ffffff;
       color: #18181b;
     }

@@ -51,9 +51,13 @@ export function EmailNote({ emailId }: { emailId: string }) {
   return (
     <div className="px-6 pt-3" data-email-note>
       {open ? (
+        <label className="block">
+          <span className="mb-1 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+            <StickyNote size={12} aria-hidden="true" />
+            Private note
+          </span>
         <textarea
-          aria-label="Private note"
-          className="w-full resize-y rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/40"
+          className="w-full resize-y rounded-md border border-status-warning-border/30 bg-status-warning-container px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-status-warning-border/40"
           rows={2}
           placeholder="Private note, only on this device"
           value={note ?? ""}
@@ -61,10 +65,11 @@ export function EmailNote({ emailId }: { emailId: string }) {
           onChange={(event) => setNote(event.target.value)}
           onBlur={(event) => void save(event.target.value)}
         />
+        </label>
       ) : (
         <button
           type="button"
-          className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+          className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:min-h-11"
           onClick={() => setOpen(true)}
         >
           <StickyNote size={13} aria-hidden="true" />

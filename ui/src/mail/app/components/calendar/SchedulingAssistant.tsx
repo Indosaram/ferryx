@@ -228,7 +228,7 @@ export function SchedulingAssistant({ accountId, attendees, onPickSlot, duration
       </div>
 
       {warnings.length > 0 && (
-        <p className="flex items-start gap-1.5 text-[11px] text-amber-500 font-medium bg-amber-500/10 rounded-lg px-2.5 py-2 border border-amber-500/20">
+        <p className="flex items-start gap-1.5 text-[11px] text-status-warning-on font-medium bg-status-warning-container rounded-lg px-2.5 py-2 border border-status-warning-border/30">
           <TriangleAlert size={12} className="mt-px shrink-0" aria-hidden="true" /> Cannot check availability for: {warnings.join(", ")}
         </p>
       )}

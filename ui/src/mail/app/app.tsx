@@ -82,6 +82,7 @@ import {
 } from "./mail_lifecycle";
 import {parseMailRoute} from "./mail_route";
 import { loadAccountDisplay } from "./account_display";
+import { paneWidthStep, useMailPaneWidth } from "./pane_width";
 
 const COLLAPSED_SIDEBAR_WIDTH = 72;
 
@@ -101,7 +102,7 @@ function BootingState() {
   const { t } = useTranslation();
 
   return (
-    <main className="relative flex h-screen items-center justify-center bg-background text-foreground">
+    <main className="relative flex h-full items-center justify-center bg-background text-foreground">
       <div className="absolute inset-x-0 top-0 h-8" data-tauri-drag-region />
       <div className="text-sm text-muted-foreground">{t("app.loadingAccounts")}</div>
     </main>
@@ -112,7 +113,27 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   const { toast } = useToast();
   const confirm = useConfirm();
   const { t } = useTranslation();
-  const mail = useMailClient((message) => toast("error", message));
+  // `mail.error` is reported in one place inside the pane: the list's error card while the list
+  // shows it, the banner otherwise.
+  const mail = useMailClient();
+  const [listErrorCardShown, setListErrorCardShown] = useState(false);
+  // The list pane collapses when the mail pane is narrower than 768px (see `[data-mail-width]`).
+  const paneWidth = useMailPaneWidth();
+  const [viewportBelowMd, setViewportBelowMd] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 767.98px)").matches);
+  // Only the step is kept, so a window resize re-renders the mail app only when it crosses a step.
+  const [viewportStep, setViewportStep] = useState(() => paneWidthStep(typeof window !== "undefined" ? window.innerWidth : 1440));
+  useEffect(() => {
+    const query = window.matchMedia("(max-width: 767.98px)");
+    const update = () => setViewportBelowMd(query.matches);
+    const updateWidth = () => setViewportStep(paneWidthStep(window.innerWidth));
+    query.addEventListener("change", update);
+    window.addEventListener("resize", updateWidth);
+    return () => {
+      query.removeEventListener("change", update);
+      window.removeEventListener("resize", updateWidth);
+    };
+  }, []);
+  const belowMd = paneWidth === null ? viewportBelowMd : paneWidth < 768;
   const { authErrors, clearAuthError } = useAuthStatus();
   const { enqueueRetry } = useReauthRetryQueue();
 
@@ -155,6 +176,13 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  // The drawer only shows at the narrow and compact steps (theme/app.css). Close it when the pane
+  // grows past them, so a hidden drawer cannot keep its focus trap or squeeze the side navigation.
+  const drawerStep = paneWidth === null ? viewportStep : paneWidthStep(paneWidth);
+  const drawerShown = drawerStep === "narrow" || drawerStep === "compact";
+  useEffect(() => {
+    if (drawerOpen && !drawerShown) setDrawerOpen(false);
+  }, [drawerOpen, drawerShown]);
   const [searchRequest, setSearchRequest] = useState<{query: string} | null>(null);
   const [syntheticView, setSyntheticView] = useState<string | null>(null);
   useEffect(() => {
@@ -406,6 +434,8 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   };
 
   const openSettingsPanel = (aiTab?: "agent" | "translation") => {
+    // Settings covers the pane; the folder drawer must not stay open (and modal) underneath.
+    setDrawerOpen(false);
     const pane = aiTab === "agent" || aiTab === "translation"
       ? "mail-ai"
       : "mail-accounts";
@@ -944,20 +974,25 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     ...toolbarHotkeys,
   ]);
 
-  const errorBanner = mail.error ? (
-      <div className="fixed top-0 left-0 right-0 z-40 flex items-center justify-between border-b border-destructive/30 bg-destructive/10 px-4 py-2 text-sm text-destructive">
-        <span>{mail.error}</span>
-      <button type="button" onClick={mail.clearError} className="text-destructive hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+  // Below `md` the list pane is hidden while a message is open, so its card cannot be seen then.
+  const listPaneHidden = belowMd && !!(mail.selectedEmail || mail.emailLoading || mail.authRecoveryError);
+  const errorBanner = mail.error && !(listErrorCardShown && !listPaneHidden && mail.accounts.length > 0 && syntheticView !== "calendar") ? (
+      <div role="alert" className="flex items-center justify-between gap-3 border-b border-destructive/30 bg-destructive/10 px-4 py-1 text-sm text-destructive">
+        <span className="min-w-0 py-1">
+          {t("email.syncFailedBody")}
+          <span className="ml-2 select-text text-xs opacity-80">{mail.error}</span>
+        </span>
+      <button type="button" onClick={mail.clearError} className="flex min-h-8 shrink-0 items-center rounded-md px-2 font-medium text-destructive hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary pointer-coarse:min-h-11">
         {t("app.dismiss")}
       </button>
     </div>
   ) : null;
 
   const offlineBanner = connectionStatus !== "online" ? (
-    <div className="fixed top-0 left-0 right-0 z-[39] flex items-center justify-center gap-2 border-b border-warning/30 bg-warning/10 px-4 py-1.5 text-xs text-warning-foreground">
+    <div role="status" className="flex items-center justify-center gap-2 border-b border-status-warning/30 bg-status-warning/10 px-4 py-1.5 text-xs text-status-warning-on">
       <span>{connectionStatus === "offline" ? t("offline.banner") : t("offline.partial")}</span>
       {pendingMutationCount > 0 && (
-        <span className="rounded-full bg-warning/20 px-2 py-0.5">
+        <span className="rounded-full bg-status-warning/20 px-2 py-0.5">
           {t("offline.pendingChanges", { count: pendingMutationCount })}
         </span>
       )}
@@ -1327,9 +1362,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
         setDrawerOpen(false);
         void handleSelectSynthetic(id);
       }}
-      onOpenSettings={() => {
-        openSettingsPanel();
-      }}
+      onOpenSettings={() => openSettingsPanel()}
       loading={mail.loading || syncing}
       onMoveEmail={(emailId, targetFolderId) => void handleMoveEmail(emailId, targetFolderId)}
       collapsed={drawerOpen ? false : settings.sidebarCollapsed}
@@ -1354,41 +1387,63 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
 
   if (mail.accounts.length === 0) {
     return (
-      <>
+      <div className="flex h-full flex-col">
         {errorBanner}
         {offlineBanner}
-        <OnboardingScreen onAccountAdded={mail.loadAccounts} />
-      </>
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <OnboardingScreen onAccountAdded={mail.loadAccounts} />
+        </div>
+      </div>
     );
   }
 
   return (
-    <div className="relative flex h-screen overflow-hidden bg-background text-foreground">
+    <div className="relative flex h-full overflow-hidden bg-background text-foreground">
       <a href="#main-content" className="sr-only focus:not-sr-only focus:absolute focus:z-[100] focus:rounded focus:bg-primary focus:px-4 focus:py-2 focus:text-primary-foreground">
         {t("a11y.skipToContent")}
       </a>
       <div className="absolute inset-x-0 top-0 z-30 h-12 pointer-events-none" data-tauri-drag-region />
-      {errorBanner}
-      {offlineBanner}
       <LiveRegion message={syncing ? t("a11y.syncInProgress") : ""} />
 
+      {/* The banners take their own row above the workspace, so they never cover its header. */}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      {(errorBanner || offlineBanner) && (
+        <div className="flex shrink-0 flex-col">
+          {errorBanner}
+          {offlineBanner}
+        </div>
+      )}
+      <div className="flex min-h-0 min-w-0 flex-1">
       <nav
         style={{ width: desktopSidebarWidth }}
-        className="mail-navigation hidden flex-shrink-0 transition-[width] duration-200 ease-out md:block"
+        className="mail-navigation mail-wide-only flex-shrink-0 transition-[width] duration-200 ease-out"
         aria-label={t("a11y.mailNavigation")}
       >
         {sidebarContent}
       </nav>
 
       {!settings.sidebarCollapsed && (
-        <button
-          type="button"
+        <div
+          role="separator"
+          tabIndex={0}
+          aria-orientation="vertical"
+          aria-valuemin={200}
+          aria-valuemax={400}
+          aria-valuenow={settings.sidebarWidth}
           aria-label={t("a11y.resizeSidebar")}
           className={cn(
-            "mail-resize-handle hidden w-2 -mx-1 cursor-col-resize md:block",
+            "mail-resize-handle mail-wide-only w-2 -mx-1 cursor-col-resize",
             settings.isResizing && "is-resizing",
           )}
-          onMouseDown={settings.handleResizeMouseDown}
+          onPointerDown={settings.handleResizeMouseDown}
+          onKeyDown={(event) => {
+            // The keyboard resizes too, so dragging is not the only way (WCAG 2.5.7).
+            const step = event.shiftKey ? 40 : 16;
+            if (event.key === "ArrowLeft") { event.preventDefault(); settings.setSidebarWidth(settings.sidebarWidth - step); }
+            if (event.key === "ArrowRight") { event.preventDefault(); settings.setSidebarWidth(settings.sidebarWidth + step); }
+            if (event.key === "Home") { event.preventDefault(); settings.setSidebarWidth(200); }
+            if (event.key === "End") { event.preventDefault(); settings.setSidebarWidth(400); }
+          }}
           onDoubleClick={() => {
             settings.setSidebarWidth(240);
           }}
@@ -1406,7 +1461,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
             <section
               data-email-list-pane
               aria-label={t("a11y.emailList")}
-              className={cn("mail-list-pane w-full flex-shrink-0 md:flex", mail.selectedEmail || mail.emailLoading || mail.authRecoveryError ? "hidden" : "flex flex-1 md:flex-none")}
+              className={cn("mail-list-pane w-full flex-shrink-0", mail.selectedEmail || mail.emailLoading || mail.authRecoveryError ? "mail-list-pane--reading" : "mail-list-pane--listing")}
               style={{ width: `min(100%, ${settings.emailListWidth}px)` }}
             >
               <EmailList
@@ -1439,6 +1494,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
                 composeDisabled={composeOpen}
                 syncBusy={mail.loading || syncing}
                 syncError={mail.error}
+                onSyncErrorShownChange={setListErrorCardShown}
                 enqueueRetry={enqueueRetry}
                 mixedAccounts={syntheticView || mail.selection?.type === "aggregate" ? mail.accounts : undefined}
               />
@@ -1446,21 +1502,33 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
           )}
 
           {syntheticView === "calendar" ? null : (
-            <button
-              type="button"
+            <div
+              role="separator"
+              tabIndex={0}
+              aria-orientation="vertical"
+              aria-valuemin={280}
+              aria-valuemax={600}
+              aria-valuenow={settings.emailListWidth}
               aria-label={t("a11y.resizeEmailList")}
               className={cn(
-                "mail-resize-handle hidden w-2 -mx-1 cursor-col-resize md:block",
+                "mail-resize-handle mail-wide-only w-2 -mx-1 cursor-col-resize",
                 settings.isEmailListResizing && "is-resizing",
               )}
-              onMouseDown={settings.handleEmailListResizeMouseDown}
+              onPointerDown={settings.handleEmailListResizeMouseDown}
+              onKeyDown={(event) => {
+                const step = event.shiftKey ? 40 : 16;
+                if (event.key === "ArrowLeft") { event.preventDefault(); settings.setEmailListWidth(settings.emailListWidth - step); }
+                if (event.key === "ArrowRight") { event.preventDefault(); settings.setEmailListWidth(settings.emailListWidth + step); }
+                if (event.key === "Home") { event.preventDefault(); settings.setEmailListWidth(280); }
+                if (event.key === "End") { event.preventDefault(); settings.setEmailListWidth(600); }
+              }}
               onDoubleClick={() => {
                 settings.setEmailListWidth(350);
               }}
             />
           )}
 
-          <main id="main-content" tabIndex={-1} className={cn("mail-reader-pane min-w-0 flex-1 md:flex", syntheticView === "calendar" || mail.selectedEmail || mail.emailLoading || mail.authRecoveryError ? "flex" : "hidden")}>
+          <main id="main-content" tabIndex={-1} className={cn("mail-reader-pane min-w-0 flex-1", syntheticView === "calendar" || mail.selectedEmail || mail.emailLoading || mail.authRecoveryError ? "mail-reader-pane--reading" : "mail-reader-pane--idle")}>
             {syntheticView === "calendar" ? (
               <div className="flex w-full">
                 <CalendarGrid
@@ -1517,6 +1585,8 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
             )}
           </main>
         </div>
+      </div>
+      </div>
       </div>
 
 
@@ -1679,6 +1749,22 @@ interface AppProps {
   }) => React.ReactNode;
 }
 
+/** The setup screen's account removal, asked with the mail confirm dialog rather than the browser's. */
+function OnboardingContentWithConfirm(props: React.ComponentProps<typeof MailOnboardingContent>) {
+  const confirm = useConfirm();
+  const { t } = useTranslation();
+  const confirmDeleteAccount = useCallback(
+    (account: MailAccount) => confirm({
+      title: t("account.removeConfirmTitle", { email: account.email }),
+      message: t("account.removeConfirmBody"),
+      confirmLabel: t("account.removeConfirmAction"),
+      danger: true,
+    }),
+    [confirm, t],
+  );
+  return <MailOnboardingContent {...props} confirmDeleteAccount={confirmDeleteAccount} />;
+}
+
 export function App({renderMailClient}: AppProps = {}) {
   const [accounts, setAccounts] = useState<readonly MailAccount[]>([]);
   const [lifecycle, setLifecycle] =
@@ -1809,7 +1895,7 @@ export function App({renderMailClient}: AppProps = {}) {
 
   if (lifecycle.state === 'disabled') {
     return (
-      <main className="flex min-h-screen items-center justify-center bg-background p-8">
+      <main className="flex h-full items-center justify-center overflow-y-auto bg-background p-8">
         <section className="max-w-md space-y-4 text-center" role="status">
           <h1 className="text-2xl font-semibold">{t("app.mailDisabledTitle")}</h1>
           <p className="text-muted-foreground">
@@ -1828,14 +1914,14 @@ export function App({renderMailClient}: AppProps = {}) {
 
   if (lifecycle.state === 'failed' || lifecycle.state === 'stopped') {
     return (
-      <main className="flex min-h-screen items-center justify-center bg-background p-8">
+      <main className="flex h-full items-center justify-center overflow-y-auto bg-background p-8">
         <section className="max-w-md space-y-4 text-center" role="alert">
           <h1 className="text-2xl font-semibold">{t("app.mailStartFailedTitle")}</h1>
           <p className="text-muted-foreground">
             {t("app.mailStartFailedMessage")}
           </p>
           <button
-            className="rounded-md bg-primary px-4 py-2 text-primary-foreground"
+            className="rounded-md bg-primary px-4 py-2 text-primary-foreground pointer-coarse:min-h-11"
             onClick={() => {
               const next = {...lifecycleRef.current, state: 'starting' as const};
               lifecycleRef.current = next;
@@ -1858,29 +1944,31 @@ export function App({renderMailClient}: AppProps = {}) {
   }
 
   return (
-    <div className="flex min-h-screen w-full flex-col items-center overflow-y-auto bg-background">
+    <div className="flex h-full w-full flex-col items-center overflow-y-auto bg-background">
       <div className="flex w-full max-w-2xl flex-col gap-6 px-8 py-10">
         <MailOnboardingSidebar accounts={accounts} t={onboardingStrings} />
         {accountLoadError && (
           <div className="rounded-md border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive" role="alert">
             <p>Mail setup could not load your accounts.</p>
             <button
-              className="mt-2 rounded-md bg-primary px-3 py-1.5 text-primary-foreground"
+              className="mt-2 rounded-md bg-primary px-3 py-1.5 text-primary-foreground pointer-coarse:min-h-11"
               onClick={() => void refreshAccounts()}
             >
               Retry setup
             </button>
           </div>
         )}
-        <MailOnboardingContent
+        <ConfirmProvider>
+        <OnboardingContentWithConfirm
           api={api_onboarding}
           accounts={accounts}
           onAccountsChange={setAccounts}
           config={MAIL_APP_ONBOARDING_CONFIG}
           t={onboardingStrings}
         />
+        </ConfirmProvider>
         <button
-          className="self-center text-sm text-muted-foreground underline"
+          className="self-center text-sm text-muted-foreground underline pointer-coarse:min-h-11"
           onClick={() => handler.closeOnboarding()}
         >
           Skip for now

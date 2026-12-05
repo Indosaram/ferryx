@@ -1454,4 +1454,46 @@ mod tests {
             .unwrap();
         assert_eq!(result.output.trim(), "1");
     }
+
+    /// Regression: a collector script plus a prompt must be summarized by the agent.
+    /// The raw script output is context for the model, not the delivered message.
+    #[tokio::test]
+    async fn script_with_prompt_delivers_model_summary_not_raw_script_output() {
+        let pool = crate::storage::memory().await.unwrap();
+        let model = Capture(std::sync::Mutex::new(String::new()));
+        let payload = serde_json::json!({
+            "script": "printf 'RAW_DISCORD_DUMP\\nuser: hello'",
+            "prompt": "요약해라",
+            "deliver": "slack:D0C9HNVUK5M",
+            "timeout_secs": 30
+        });
+        let executed = run_payload(&pool, "combined-digest", &payload, &model, None)
+            .await
+            .unwrap();
+
+        let prompt = model.0.lock().unwrap().clone();
+        assert!(prompt.contains("[Script output]"), "script output must be passed to model: {prompt}");
+        assert!(prompt.contains("RAW_DISCORD_DUMP"), "raw collector output must be in prompt: {prompt}");
+        assert!(prompt.contains("요약해라"), "digest prompt must be in prompt: {prompt}");
+
+        assert!(executed.deliver, "model summary should be deliverable");
+        assert_eq!(executed.output, "shipped");
+        assert_ne!(executed.output, "RAW_DISCORD_DUMP\nuser: hello");
+    }
+
+    /// A script+prompt job whose model returns SILENT should not be delivered.
+    #[tokio::test]
+    async fn script_with_prompt_silent_model_output_is_not_delivered() {
+        let pool = crate::storage::memory().await.unwrap();
+        let payload = serde_json::json!({
+            "script": "printf 'RAW_DISCORD_DUMP'",
+            "prompt": "요약해라",
+            "timeout_secs": 30
+        });
+        let executed = run_payload(&pool, "combined-digest-silent", &payload, &StaticModel("SILENT".into()), None)
+            .await
+            .unwrap();
+        assert!(!executed.deliver);
+        assert_eq!(executed.output, "SILENT");
+    }
 }

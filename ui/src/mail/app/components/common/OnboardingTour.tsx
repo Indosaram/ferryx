@@ -17,22 +17,22 @@ const TOUR_STEPS: TourStep[] = [
   {
     title: "Smart Inbox",
     description: "AI automatically categorizes your emails into Personal, Notifications, Newsletters, and Promotions for a cleaner inbox.",
-    icon: <BrainCircuit size={24} className="text-violet-400" />,
+    icon: <BrainCircuit size={24} className="text-status-working-on" />,
   },
   {
     title: "AI Assistant",
     description: "Summarize emails, draft replies, classify messages, and translate content — all powered by your choice of AI provider.",
-    icon: <Sparkles size={24} className="text-amber-400" />,
+    icon: <Sparkles size={24} className="text-status-warning-on" />,
   },
   {
     title: "Powerful Search",
     description: "Find any email instantly with keyword search, or use natural language by prefixing your query with '?' for AI-powered search.",
-    icon: <Search size={24} className="text-emerald-400" />,
+    icon: <Search size={24} className="text-status-success-on" />,
   },
   {
     title: "Compose & Schedule",
     description: "Write emails with templates and signatures. Schedule sends for later, or use undo send for a 5-second safety net.",
-    icon: <PenLine size={24} className="text-cyan-400" />,
+    icon: <PenLine size={24} className="text-primary" />,
   },
   {
     title: "Customize Everything",
@@ -87,7 +87,7 @@ export function OnboardingTour({ forceShow, onComplete }: OnboardingTourProps) {
 
   return (
     <Dialog open={visible} onOpenChange={(open) => !open && complete()}>
-      <DialogContent hideDefaultClose className="mx-4 w-full max-w-md rounded-2xl border border-border bg-background p-6 shadow-2xl sm:rounded-2xl">
+      <DialogContent hideDefaultClose className="w-[calc(100%-2rem)] max-w-md rounded-2xl border border-border bg-background p-6 shadow-2xl sm:rounded-2xl">
         <DialogTitle className="sr-only">{currentStep.title}</DialogTitle>
         <DialogDescription className="sr-only">Onboarding tour step {step + 1} of {TOUR_STEPS.length}</DialogDescription>
         <div className="mb-6 flex items-start justify-between">
@@ -97,7 +97,7 @@ export function OnboardingTour({ forceShow, onComplete }: OnboardingTourProps) {
           <button
             type="button"
             onClick={complete}
-            className="mail-pressable flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="mail-pressable flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:h-11 pointer-coarse:w-11"
             aria-label="Skip tour"
             title="Skip tour"
           >
@@ -125,7 +125,7 @@ export function OnboardingTour({ forceShow, onComplete }: OnboardingTourProps) {
               <button
                 type="button"
                 onClick={prev}
-                className="mail-pressable flex h-9 items-center gap-1 rounded-lg px-3 text-sm text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+                className="mail-pressable flex h-9 items-center gap-1 rounded-lg px-3 text-sm text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11"
               >
                 <ChevronLeft size={14} /> Back
               </button>
@@ -133,7 +133,7 @@ export function OnboardingTour({ forceShow, onComplete }: OnboardingTourProps) {
             <button
               type="button"
               onClick={next}
-              className="mail-pressable flex h-9 items-center gap-1 rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground shadow-sm hover:bg-primary/90"
+              className="mail-pressable flex h-9 items-center gap-1 rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground shadow-sm hover:bg-primary/90 pointer-coarse:h-11"
             >
               {isLast ? "Get Started" : "Next"} {!isLast && <ChevronRight size={14} />}
             </button>

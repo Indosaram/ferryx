@@ -51,7 +51,7 @@ function ToolbarButton({
       title={title}
       aria-label={title}
       aria-pressed={active}
-      className={`mail-pressable flex h-8 w-8 items-center justify-center rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+      className={`mail-pressable flex h-8 w-8 items-center justify-center rounded-md pointer-coarse:h-11 pointer-coarse:w-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
         active
           ? "bg-primary/10 text-primary"
           : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
@@ -137,19 +137,8 @@ export function RichTextEditor({ content, onChange, placeholder, ariaLabel, auto
 
   function handleLink() {
     const previousUrl = editor.getAttributes("link").href;
-    if (mobile) {
-      setLinkValue(previousUrl ?? "");
-      setShowLinkInput(true);
-      return;
-    }
-
-    const url = window.prompt(t("compose.urlPrompt"), previousUrl);
-    if (url === null) return;
-    if (url === "") {
-      editor.chain().focus().extendMarkRange("link").unsetLink().run();
-    } else {
-      editor.chain().focus().extendMarkRange("link").setLink({ href: url }).run();
-    }
+    setLinkValue(previousUrl ?? "");
+    setShowLinkInput(true);
   }
 
   function applyLink() {
@@ -183,8 +172,8 @@ export function RichTextEditor({ content, onChange, placeholder, ariaLabel, auto
     reader.onload = (e) => {
       const dataUrl = e.target?.result as string;
       if (dataUrl) {
-        const alt = window.prompt(t("compose.imageAltPrompt")) || file.name;
-        editor.chain().focus().setImage({ src: dataUrl, alt }).run();
+        // The file name is the alt text; a blocking prompt mid-compose is not.
+        editor.chain().focus().setImage({ src: dataUrl, alt: file.name.replace(/\.[^.]+$/, "") }).run();
       }
     };
     reader.readAsDataURL(file);
@@ -269,7 +258,7 @@ export function RichTextEditor({ content, onChange, placeholder, ariaLabel, auto
             </ToolbarButton>
           )}
         </div>
-        {mobile && showLinkInput && (
+        {showLinkInput && (
           <div
             className="mt-2 flex items-end gap-2 rounded-xl border border-border bg-card/40 p-2"
             onKeyDown={(e) => {
@@ -277,19 +266,24 @@ export function RichTextEditor({ content, onChange, placeholder, ariaLabel, auto
                 e.preventDefault();
                 e.stopPropagation();
                 setShowLinkInput(false);
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                applyLink();
               }
             }}
           >
             <Input
               value={linkValue}
               onChange={setLinkValue}
-              placeholder={t("compose.urlPrompt")}
-              className="h-11"
+              label={t("compose.urlPrompt")}
+              placeholder="https://"
+              autoFocus
+              className={mobile ? "h-11" : "h-9"}
             />
             <button
               type="button"
               onClick={applyLink}
-              className="flex h-11 w-11 items-center justify-center rounded-lg bg-primary text-primary-foreground transition-colors hover:bg-primary/90"
+              className={`flex ${mobile ? "h-11 w-11" : "h-9 w-9"} items-center justify-center rounded-lg bg-primary text-primary-foreground transition-colors hover:bg-primary/90`}
               aria-label={t("common.save")}
             >
               <Check size={16} />
@@ -297,7 +291,7 @@ export function RichTextEditor({ content, onChange, placeholder, ariaLabel, auto
             <button
               type="button"
               onClick={() => setShowLinkInput(false)}
-              className="mail-pressable flex h-11 w-11 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+              className={`mail-pressable flex ${mobile ? "h-11 w-11" : "h-9 w-9"} items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground`}
               aria-label={t("common.cancel", "Cancel")}
             >
               <X size={16} />

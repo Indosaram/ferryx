@@ -48,7 +48,7 @@ export function MailOnboardingSuccessStep({copy, onComplete}: MailOnboardingSucc
 
   return (
     <div className="flex flex-col items-center py-4 text-center sm:py-6">
-      <CheckCircle className="size-12 mb-3 text-success" />
+      <CheckCircle className="size-12 mb-3 text-status-success-on" />
       <h2 className="mb-1 text-base font-semibold text-foreground">{copy('onboarding.accountAdded', 'Account added!')}</h2>
       <p className="mb-5 max-w-sm text-xs text-muted-foreground">
         {copy('onboarding.accountAddedDescription', 'Your email account has been set up successfully.')}

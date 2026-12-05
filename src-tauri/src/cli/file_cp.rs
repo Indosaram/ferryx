@@ -528,11 +528,11 @@ where
     }
 }
 
-fn map_service(error: &crate::paired_host::service::ServiceError) -> (Value, i32) {
+pub(crate) fn map_service(error: &crate::paired_host::service::ServiceError) -> (Value, i32) {
     (json!({ "ok": false, "code": error.code, "message": error.message }), EXIT_REFUSED)
 }
 
-async fn handshake<R, W>(reader: &mut tokio::io::BufReader<R>, writer: &mut W) -> Result<(), String>
+pub(crate) async fn handshake<R, W>(reader: &mut tokio::io::BufReader<R>, writer: &mut W) -> Result<(), String>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -547,7 +547,7 @@ where
     }
 }
 
-async fn exchange<R, W>(reader: &mut tokio::io::BufReader<R>, writer: &mut W, request: &DaemonRequest) -> Result<DaemonResponse, String>
+pub(crate) async fn exchange<R, W>(reader: &mut tokio::io::BufReader<R>, writer: &mut W, request: &DaemonRequest) -> Result<DaemonResponse, String>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -565,7 +565,7 @@ where
 }
 
 #[cfg(unix)]
-async fn connect_daemon() -> Result<tokio::net::UnixStream, (Value, i32)> {
+pub(crate) async fn connect_daemon() -> Result<tokio::net::UnixStream, (Value, i32)> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let path = crate::daemon::server::get_socket_path();
     let not_running = || (json!({ "ok": false, "code": "NOT_FOUND", "message": format!("no Ferryx daemon is listening at {}", path.display()) }), EXIT_NOT_FOUND);
@@ -579,7 +579,7 @@ async fn connect_daemon() -> Result<tokio::net::UnixStream, (Value, i32)> {
 }
 
 #[cfg(not(unix))]
-async fn connect_daemon() -> Result<tokio::net::TcpStream, (Value, i32)> {
+pub(crate) async fn connect_daemon() -> Result<tokio::net::TcpStream, (Value, i32)> {
     let path = crate::daemon::server::get_socket_path();
     let not_running = || (json!({ "ok": false, "code": "NOT_FOUND", "message": "no Ferryx daemon is listening" }), EXIT_NOT_FOUND);
     let port: u16 = tokio::fs::read_to_string(&path).await.ok().and_then(|text| text.trim().parse().ok()).ok_or_else(not_running)?;

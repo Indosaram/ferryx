@@ -64,7 +64,7 @@ export function AttachmentPreview({ attachment }: AttachmentPreviewProps) {
   if (isPdf) {
     return (
       <div className="mb-2 flex items-center justify-center rounded-lg bg-muted/30 p-4">
-        <FileText size={32} className="text-red-400" />
+        <FileText size={32} className="text-destructive" />
       </div>
     );
   }
@@ -401,8 +401,8 @@ export function EmailContent({
     if (authRecoveryError) {
       return (
         <div className="flex flex-1 items-center justify-center bg-background/95 px-8 animate-fade-in">
-          <div role="alert" className="max-w-md rounded-3xl border border-amber-500/30 bg-amber-500/10 px-10 py-9 text-center shadow-sm">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-500/15 text-amber-300">
+          <div role="alert" className="max-w-md rounded-3xl border border-status-warning-border/30 bg-status-warning-container px-10 py-9 text-center shadow-sm">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-status-warning-container text-status-warning-on">
               <LogIn size={22} />
             </div>
             <h2 className="mt-5 text-lg font-semibold text-foreground">Sign in to continue</h2>
@@ -586,9 +586,9 @@ export function EmailContent({
   }
 
   const categoryStyles: Record<string, string> = {
-    important: "border-red-500/40 bg-destructive/10 text-destructive",
+    important: "border-destructive/40 bg-destructive/10 text-destructive",
     general: "border-primary/40 bg-primary/10 text-primary",
-    promotion: "border-amber-500/40 bg-amber-500/10 text-amber-300",
+    promotion: "border-status-warning-border/30 bg-status-warning-container text-status-warning-on",
     spam: "border-border/40 bg-muted-foreground/10 text-muted-foreground",
   };
 
@@ -627,10 +627,10 @@ export function EmailContent({
   }
 
   return (
-    <article aria-label={`${t("a11y.emailContent")}: ${email.subject}`} className="flex flex-1 flex-col bg-background animate-fade-in select-text">
+    <article aria-label={`${t("a11y.emailContent")}: ${email.subject}`} className="flex min-w-0 flex-1 flex-col bg-background animate-fade-in select-text">
       {onBack && (
-        <button type="button" onClick={onBack} aria-label="Back to email list" className="md:hidden flex min-h-11 items-center gap-1 px-3 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
-          <ArrowLeft size={18} /> Back
+        <button type="button" onClick={onBack} aria-label={t("email.backToList")} className="mail-narrow-only min-h-11 items-center gap-1 px-3 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+          <ArrowLeft size={18} /> {t("email.back")}
         </button>
       )}
       {/* Header */}
@@ -643,8 +643,9 @@ export function EmailContent({
             className="mt-0.5 shrink-0"
           />
           <div className="min-w-0 flex-1">
-            <div className="flex items-start gap-3">
-              <div className="min-w-0 flex-1">
+            {/* The subject keeps at least 12rem; the translation bar and AI menu wrap below it when narrow. */}
+            <div className="flex flex-wrap items-start gap-3">
+              <div className="min-w-[min(12rem,100%)] flex-1">
                 <h2 className="text-xl font-semibold leading-snug tracking-tight text-foreground [text-wrap:balance]">
                   <button
                     type="button"
@@ -655,7 +656,7 @@ export function EmailContent({
                       }
                       void copy(email.subject);
                     }}
-                    className="block w-full text-left rounded-md -mx-1.5 px-1.5 py-0.5 transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer"
+                    className="block w-full text-left rounded-md -mx-1.5 px-1.5 py-0.5 pointer-coarse:min-h-11 transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer"
                     aria-label={t("email.copySubject")}
                     title={t("email.copySubject")}
                   >
@@ -671,7 +672,7 @@ export function EmailContent({
                   >
                     <button
                       type="button"
-                      className="inline-flex items-center gap-2 rounded-md -mx-1.5 px-1.5 py-0.5 transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer"
+                      className="inline-flex items-center gap-2 rounded-md -mx-1.5 px-1.5 py-0.5 pointer-coarse:min-h-11 transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer"
                       aria-label={t("email.senderOptionsFor", { name: email.from_name ?? email.from_address })}
                     >
                       <span className="font-medium text-foreground">
@@ -687,7 +688,7 @@ export function EmailContent({
                       className="inline-flex items-center gap-1 rounded bg-destructive/10 px-1.5 py-0.5 text-[10px] font-medium text-destructive border border-destructive/20"
                       title="Warning: Sender domain uses non-standard characters (IDN Homograph attack risk)"
                     >
-                      <ShieldAlert className="h-3 w-3 animate-pulse" />
+                      <ShieldAlert className="h-3 w-3" />
                       Homograph Risk
                     </span>
                   )}
@@ -695,7 +696,7 @@ export function EmailContent({
                     {formatRelativeDate(email.date)}
                   </span>
                 </div>
-                <p className="mt-2 flex flex-wrap items-center gap-x-1 gap-y-1 text-sm text-muted-foreground">
+                <p className="mt-2 flex flex-wrap items-center gap-x-1 gap-y-1 pointer-coarse:gap-y-0 text-sm text-muted-foreground">
                   <span>To:</span>
                   {parseAddressList(email.to_addresses).map((addr, idx, arr) => (
                     <span key={`to-${addr}`} className="inline-flex items-center">
@@ -706,7 +707,7 @@ export function EmailContent({
                       >
                         <button
                           type="button"
-                          className="rounded-md -mx-1 px-1 transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer"
+                          className="rounded-md -mx-1 px-1 pointer-coarse:min-h-11 transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer"
                         >
                           {addr}
                         </button>
@@ -727,7 +728,7 @@ export function EmailContent({
                           >
                             <button
                               type="button"
-                              className="rounded-md -mx-1 px-1 transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer"
+                              className="rounded-md -mx-1 px-1 pointer-coarse:min-h-11 transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer"
                             >
                               {addr}
                             </button>
@@ -739,7 +740,7 @@ export function EmailContent({
                   )}
                 </p>
               </div>
-              <div className="flex shrink-0 items-center gap-2">
+              <div className="flex max-w-full flex-wrap items-center gap-2">
                 {(translatedText || translatedHtml || translateError) && (
                   <TranslationStatusBar
                     fromLang={fromLang}
@@ -779,7 +780,7 @@ export function EmailContent({
               key={label.id}
               type="button"
               onClick={() => void handleToggleLabel(label.id)}
-              className="mail-pressable flex h-7 items-center gap-1.5 rounded-full border border-border px-2.5 text-xs text-muted-foreground hover:border-destructive/50 hover:text-destructive"
+              className="mail-pressable pointer-coarse:min-h-11 flex h-7 items-center gap-1.5 rounded-full border border-border px-2.5 text-xs text-muted-foreground hover:border-destructive/50 hover:text-destructive"
               title="Remove label"
               aria-label={`Remove label ${label.name}`}
             >
@@ -795,7 +796,7 @@ export function EmailContent({
                 setShowLabelPicker(!showLabelPicker);
                 if (!showLabelPicker) setLabelSearch("");
               }}
-              className="mail-pressable flex h-7 items-center gap-1 rounded-full border border-dashed border-border px-2.5 text-xs text-muted-foreground hover:border-foreground/30 hover:bg-surface-hover hover:text-foreground"
+              className="mail-pressable pointer-coarse:min-h-11 flex h-7 items-center gap-1 rounded-full border border-dashed border-border px-2.5 text-xs text-muted-foreground hover:border-foreground/30 hover:bg-surface-hover hover:text-foreground"
             >
               <Tag size={10} />
               Add Label
@@ -830,7 +831,7 @@ export function EmailContent({
                           setShowLabelPicker(false);
                           setLabelSearch("");
                         }}
-                        className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-xs text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground"
+                        className="flex pointer-coarse:min-h-11 h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-xs text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground"
                       >
                         <span className="h-2 w-2 rounded-full" style={{ backgroundColor: label.color }} />
                         {label.name}
@@ -863,14 +864,14 @@ export function EmailContent({
                   type="button"
                   onClick={() => void handlePgpDecrypt()}
                   disabled={pgpDecrypting}
-                  className="mail-pressable flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card/50 px-3 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground disabled:opacity-50"
+                  className="mail-pressable pointer-coarse:min-h-11 flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card/50 px-3 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground disabled:opacity-50"
                 >
                   {pgpDecrypting ? <Loader2 size={12} className="animate-spin" /> : <Unlock size={12} />}
                   {pgpDecryptError ? t("email.retryDecrypt") : t("email.decrypt")}
                 </button>
               )}
               {pgpDecryptedText && (
-                <span className="flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/5 px-2.5 py-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                <span className="flex items-center gap-1.5 rounded-full border border-status-success-border/30 bg-status-success-container px-2.5 py-1 text-xs font-medium text-status-success-on dark:text-status-success-on">
                   <ShieldCheck size={12} />
                   Decrypted
                 </span>
@@ -889,13 +890,13 @@ export function EmailContent({
                 <button
                   type="button"
                   onClick={() => void handlePgpVerify()}
-                  className="flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/5 px-2.5 py-1 text-xs font-medium text-amber-600 dark:text-amber-400 transition-colors hover:bg-amber-500/10"
+                  className="flex pointer-coarse:min-h-11 items-center gap-1.5 rounded-full border border-status-warning-border/30 bg-status-warning-container px-2.5 py-1 text-xs font-medium text-status-warning-on dark:text-status-warning-on transition-colors hover:bg-status-warning-container"
                 >
                   <Shield size={12} />
                   Verify Signature
                 </button>
               ) : pgpVerifyResult.is_valid ? (
-                <span className="flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/5 px-2.5 py-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                <span className="flex items-center gap-1.5 rounded-full border border-status-success-border/30 bg-status-success-container px-2.5 py-1 text-xs font-medium text-status-success-on dark:text-status-success-on">
                   <ShieldCheck size={12} />
                   Signed by {pgpVerifyResult.signer_email}
                 </span>
@@ -923,14 +924,14 @@ export function EmailContent({
                   type="button"
                   onClick={() => void handleSmimeDecrypt()}
                   disabled={smimeDecrypting}
-                  className="mail-pressable flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card/50 px-3 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground disabled:opacity-50"
+                  className="mail-pressable pointer-coarse:min-h-11 flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card/50 px-3 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground disabled:opacity-50"
                 >
                   {smimeDecrypting ? <Loader2 size={12} className="animate-spin" /> : <Unlock size={12} />}
                   {smimeDecryptError ? t("email.retryDecrypt") : t("email.decrypt")}
                 </button>
               )}
               {smimeDecryptedText && (
-                <span className="flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/5 px-2.5 py-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                <span className="flex items-center gap-1.5 rounded-full border border-status-success-border/30 bg-status-success-container px-2.5 py-1 text-xs font-medium text-status-success-on dark:text-status-success-on">
                   <ShieldCheck size={12} />
                   Decrypted
                 </span>
@@ -949,18 +950,18 @@ export function EmailContent({
                 <button
                   type="button"
                   onClick={() => void handleSmimeVerify()}
-                  className="flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/5 px-2.5 py-1 text-xs font-medium text-amber-600 dark:text-amber-400 transition-colors hover:bg-amber-500/10"
+                  className="flex pointer-coarse:min-h-11 items-center gap-1.5 rounded-full border border-status-warning-border/30 bg-status-warning-container px-2.5 py-1 text-xs font-medium text-status-warning-on dark:text-status-warning-on transition-colors hover:bg-status-warning-container"
                 >
                   <Shield size={12} />
                   Verify S/MIME
                 </button>
               ) : smimeVerifyResult.valid && smimeVerifyResult.trusted ? (
-                <span className="flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/5 px-2.5 py-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                <span className="flex items-center gap-1.5 rounded-full border border-status-success-border/30 bg-status-success-container px-2.5 py-1 text-xs font-medium text-status-success-on dark:text-status-success-on">
                   <ShieldCheck size={12} />
                   S/MIME Signed by {smimeVerifyResult.signer_email ?? smimeVerifyResult.signer_subject}
                 </span>
               ) : smimeVerifyResult.valid && !smimeVerifyResult.trusted ? (
-                <span className="flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/5 px-2.5 py-1 text-xs font-medium text-amber-600 dark:text-amber-400">
+                <span className="flex items-center gap-1.5 rounded-full border border-status-warning-border/30 bg-status-warning-container px-2.5 py-1 text-xs font-medium text-status-warning-on dark:text-status-warning-on">
                   <ShieldAlert size={12} />
                   Signature Valid (Untrusted Certificate)
                 </span>
@@ -1039,14 +1040,14 @@ export function EmailContent({
             type="button"
             onClick={() => void handleSendMdnReceipt()}
             disabled={mdnSending}
-            className="rounded-lg border border-primary/40 bg-primary/20 px-3 py-1 text-xs font-medium text-primary transition-colors hover:bg-primary/30 disabled:opacity-50"
+            className="rounded-lg pointer-coarse:min-h-11 border border-primary/40 bg-primary/20 px-3 py-1 text-xs font-medium text-primary transition-colors hover:bg-primary/30 disabled:opacity-50"
           >
             {mdnSending ? <Loader2 size={12} className="inline animate-spin" /> : "Send Receipt"}
           </button>
           <button
             type="button"
             onClick={() => setMdnDismissed(true)}
-            className="mail-pressable ml-auto flex h-7 w-7 items-center justify-center rounded-md text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+            className="mail-pressable ml-auto flex h-7 w-7 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground"
             aria-label="Dismiss"
             title="Dismiss"
           >
@@ -1120,7 +1121,7 @@ export function EmailContent({
                 requestAnimationFrame(() => quickReplyRef.current?.focus());
               }
             }}
-            className="w-full rounded-xl border border-border bg-card/40 px-4 py-2.5 text-left text-sm text-muted-foreground transition-colors hover:border-foreground/20 hover:bg-surface-hover"
+            className="w-full rounded-xl border border-border bg-card/40 px-4 py-2.5 pointer-coarse:min-h-11 text-left text-sm text-muted-foreground transition-colors hover:border-foreground/20 hover:bg-surface-hover"
           >
             {t("email.quickReplyPlaceholder")}
           </button>
@@ -1151,7 +1152,7 @@ export function EmailContent({
                 type="button"
                 onClick={() => void handleQuickReply(false)}
                 disabled={quickReplySending || !quickReplyText.trim()}
-                className="mail-pressable flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3.5 text-xs font-medium text-primary-foreground shadow-sm hover:bg-primary/90 disabled:opacity-50"
+                className="mail-pressable pointer-coarse:min-h-11 flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3.5 text-xs font-medium text-primary-foreground shadow-sm hover:bg-primary/90 disabled:opacity-50"
               >
                 {quickReplySending ? <Loader2 size={14} className="animate-spin" /> : <Reply size={14} />}
                 {t("email.reply")}
@@ -1160,7 +1161,7 @@ export function EmailContent({
                 type="button"
                 onClick={() => void handleQuickReply(true)}
                 disabled={quickReplySending || !quickReplyText.trim()}
-                className="mail-pressable flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-medium text-foreground hover:bg-surface-hover disabled:opacity-50"
+                className="mail-pressable pointer-coarse:min-h-11 flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-medium text-foreground hover:bg-surface-hover disabled:opacity-50"
               >
                 {quickReplySending ? <Loader2 size={14} className="animate-spin" /> : <ReplyAll size={14} />}
                 {t("email.replyAll")}

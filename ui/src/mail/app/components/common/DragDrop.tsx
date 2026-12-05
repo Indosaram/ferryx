@@ -99,7 +99,7 @@ export function DropTargetFolder({ folderId, onDrop, children }: DropTargetFolde
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      className={over ? "ring-2 ring-inset ring-primary/50 rounded-2xl" : ""}
+      className={over ? "rounded-2xl bg-primary/10" : ""}
     >
       {children}
     </div>

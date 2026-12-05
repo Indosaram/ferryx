@@ -256,7 +256,7 @@ export function EmailBodyView({
         <div className="mt-6 border-t border-border pt-4">
           <p className="mb-2 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
             <Paperclip size={12} />
-            {attachments.length} {t("email.attachment", { count: attachments.length })}
+            {t("email.attachment", { count: attachments.length })}
           </p>
           <div className="flex flex-wrap gap-3">
             {attachments.map((att) => (
@@ -305,7 +305,7 @@ export function EmailBodyView({
                         toast("error", err instanceof Error ? err.message : "Failed to open attachment");
                       }
                     }}
-                    className="flex h-9 flex-1 items-center justify-center gap-1.5 text-xs text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring border-r border-border"
+                    className="flex h-9 pointer-coarse:h-11 flex-1 items-center justify-center gap-1.5 text-xs text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring border-r border-border"
                     title={t("email.openAttachment")}
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
@@ -328,7 +328,7 @@ export function EmailBodyView({
                         toast("error", err instanceof Error ? err.message : "Failed to download attachment");
                       }
                     }}
-                    className="flex h-9 flex-1 items-center justify-center gap-1.5 text-xs text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                    className="flex h-9 pointer-coarse:h-11 flex-1 items-center justify-center gap-1.5 text-xs text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     title={t("email.downloadAttachment")}
                   >
                     <Download className="h-3.5 w-3.5" />

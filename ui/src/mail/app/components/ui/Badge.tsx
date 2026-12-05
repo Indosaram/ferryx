@@ -15,7 +15,7 @@ const badgeVariants = cva(
         destructive:
           "border-transparent bg-destructive text-destructive-foreground hover:bg-destructive/90",
         success:
-          "border-transparent bg-success/20 text-success",
+          "border-transparent bg-status-success/20 text-status-success-on",
         outline: "text-foreground",
         keyType:
           "bg-primary/20 text-foreground border-primary/40 hover:bg-primary/25",

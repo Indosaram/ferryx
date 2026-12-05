@@ -326,7 +326,7 @@ pub fn ascii_to_evdev(ch: char) -> Option<(KeyCode, bool)> {
     }
 }
 
-fn modifier_key(modifier: Modifiers) -> Option<KeyCode> {
+pub(crate) fn modifier_key(modifier: Modifiers) -> Option<KeyCode> {
     if modifier == Modifiers::SHIFT {
         Some(KeyCode::KEY_LEFTSHIFT)
     } else if modifier == Modifiers::CONTROL {
@@ -365,7 +365,50 @@ fn modifier_events(previous: Modifiers, current: Modifiers) -> Vec<InputEvent> {
     .collect()
 }
 
-pub struct LinuxInputInjector {
+pub enum LinuxInputInjector {
+    Uinput(UinputInputInjector),
+    X11(crate::capture_linux_x11::X11InputInjector),
+}
+
+impl LinuxInputInjector {
+    pub fn new(geometry: OutputGeometry) -> io::Result<Self> {
+        match UinputInputInjector::new(geometry) {
+            Ok(uinput) => Ok(Self::Uinput(uinput)),
+            Err(uinput_err) => match crate::capture_linux_x11::X11InputInjector::new(geometry) {
+                Ok(x11) => {
+                    tracing::warn!(%uinput_err, "uinput unavailable; using X11 XTest input fallback");
+                    Ok(Self::X11(x11))
+                }
+                Err(_) => Err(uinput_err),
+            },
+        }
+    }
+
+    pub fn update_geometry(&mut self, geometry: OutputGeometry) -> io::Result<()> {
+        match self {
+            Self::Uinput(u) => u.update_geometry(geometry),
+            Self::X11(x) => {
+                x.update_geometry(geometry);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn flush_idle_text(&mut self, now: Instant) {
+        if let Self::Uinput(u) = self {
+            u.flush_idle_text(now);
+        }
+    }
+
+    pub fn inject(&mut self, event: &WireInputEvent) -> io::Result<()> {
+        match self {
+            Self::Uinput(u) => u.inject(event),
+            Self::X11(x) => x.inject(event),
+        }
+    }
+}
+
+pub struct UinputInputInjector {
     gamepads: crate::gamepad_linux::Gamepads,
     pointer: VirtualDevice,
     wheel: VirtualDevice,
@@ -380,7 +423,7 @@ pub struct LinuxInputInjector {
     horizontal_wheel: WheelAccumulator,
 }
 
-impl LinuxInputInjector {
+impl UinputInputInjector {
     pub fn new(geometry: OutputGeometry) -> io::Result<Self> {
         if geometry.width == 0
             || geometry.height == 0
@@ -947,7 +990,7 @@ fn inject_wayland_unicode(text: &str) -> io::Result<()> {
 }
 
 /// Decode the wire's UTF-16 units without losing supplementary characters.
-fn decode_utf16_unit(pending: &mut Option<u16>, unit: u16) -> io::Result<Option<char>> {
+pub(crate) fn decode_utf16_unit(pending: &mut Option<u16>, unit: u16) -> io::Result<Option<char>> {
     if (0xD800..=0xDBFF).contains(&unit) {
         *pending = Some(unit);
         return Ok(None);

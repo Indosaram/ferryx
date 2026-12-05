@@ -4,7 +4,9 @@ use std::sync::Arc;
 pub mod agent_hook;
 pub mod api_catalog;
 pub mod crash_report;
+pub mod exec;
 pub mod file_cp;
+pub mod tunnel;
 
 pub mod host_ref;
 pub mod mail;

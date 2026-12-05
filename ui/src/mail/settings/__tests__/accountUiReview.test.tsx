@@ -2,6 +2,7 @@ import type {PropsWithChildren, ReactNode} from 'react';
 import {act, cleanup, fireEvent, render, renderHook, screen} from '@testing-library/react';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {MailAccountsPane} from '../mail_accounts';
+import {ConfirmProvider} from '../../app/components/ui/ConfirmDialog';
 import {useMailOnboardingController} from '../../common/mail/mail_onboarding_controller';
 import {MAIL_APP_ONBOARDING_CONFIG, type MailOnboardingApi} from '../../common/mail/mail_onboarding_api';
 
@@ -37,7 +38,7 @@ function wire() {
 }
 async function settings() {
   const fixture = wire();
-  await act(async () => { render(<MailAccountsPane pane={{} as never} store={fixture.store} />); });
+  await act(async () => { render(<ConfirmProvider><MailAccountsPane pane={{} as never} store={fixture.store} /></ConfirmProvider>); });
   return fixture;
 }
 async function click(name: string | RegExp) {
@@ -54,26 +55,23 @@ async function imapForm() {
 describe('account UI review', () => {
   it('ACC-04 cancel preserves account, acceptance removes the exact account once', async () => {
     const fixture = await settings();
-    const confirm = vi.spyOn(window, 'confirm').mockImplementation(() => {
-      expect(fixture.handler.mailDeleteAccount).not.toHaveBeenCalled();
-      return false;
-    });
     await click(`Remove ${account.email}`);
+    await click('Cancel');
     expect(fixture.rows()).toEqual([account]);
     expect(fixture.handler.mailDeleteAccount).not.toHaveBeenCalled();
-    confirm.mockReturnValue(true);
     await click(`Remove ${account.email}`);
+    await click('Remove account');
     expect(fixture.handler.mailDeleteAccount).toHaveBeenCalledExactlyOnceWith(account.id);
     expect(fixture.rows()).toEqual([]);
   });
 
   it('ACC-04 pending removal disables repeats and failure retains the account', async () => {
     const fixture = await settings();
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
     let finish!: (value: typeof ok) => void;
     const pending = new Promise<typeof ok>(resolve => { finish = resolve; });
     fixture.handler.mailDeleteAccount.mockImplementation(() => pending);
     await click(`Remove ${account.email}`);
+    await click('Remove account');
     expect(screen.getByRole('button', {name: `Remove ${account.email}`})).toBeDisabled();
     await click(`Remove ${account.email}`);
     expect(fixture.handler.mailDeleteAccount).toHaveBeenCalledTimes(1);

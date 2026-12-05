@@ -1,6 +1,7 @@
 // Copyright 2026 Maho Browser. All rights reserved.
 
 import {useCallback, useEffect, useRef, useState} from 'react';
+import { useConfirm } from '../app/components/ui/ConfirmDialog';
 import {Loader2, Key, Shield, Trash2, Check} from 'lucide-react';
 import {Button} from '../common/ui/button';
 import {Input} from '../common/ui/input';
@@ -55,6 +56,7 @@ function parseAccountOptions(resultJson: string): MailAccountOption[] | null {
 }
 
 export function MailSecurityPane({pane, store}: {pane: PaneDefinition; store: MahoSettingsStore}) {
+  const confirm = useConfirm();
   const handler = store.getHandler();
   const router = store.getCallbackRouter();
   const mountedRef = useRef(true);
@@ -83,6 +85,8 @@ export function MailSecurityPane({pane, store}: {pane: PaneDefinition; store: Ma
   const [importSmimePassphrase, setImportSmimePassphrase] = useState('');
 
   useEffect(() => {
+    // StrictMode mounts, unmounts and mounts again; a ref set false by the first cleanup must come back.
+    mountedRef.current = true;
     return () => {
       mountedRef.current = false;
     };
@@ -242,10 +246,15 @@ export function MailSecurityPane({pane, store}: {pane: PaneDefinition; store: Ma
   };
 
   const deletePgp = async (key: PgpKeyInfo) => {
-    const message = key.has_private_key
-      ? `Delete the PGP key pair for ${key.email}? Without its private key you won't be able to read mail that was encrypted to it. This can't be undone.`
-      : `Delete the PGP public key for ${key.email}? This can't be undone.`;
-    if (!window.confirm(message)) return;
+    const remove = await confirm({
+      title: key.has_private_key ? `Delete the PGP key pair for ${key.email}?` : `Delete the PGP public key for ${key.email}?`,
+      message: key.has_private_key
+        ? "Without its private key you won't be able to read mail that was encrypted to it. This can't be undone."
+        : "This can't be undone.",
+      confirmLabel: 'Delete key',
+      danger: true,
+    });
+    if (!remove) return;
     setSuccess('');
     const {ok} = await handler.mailDeletePgpKey(key.key_id);
     if (ok) {
@@ -256,7 +265,7 @@ export function MailSecurityPane({pane, store}: {pane: PaneDefinition; store: Ma
   };
 
   const deleteSmime = async (identity: SmimeIdentityInfo) => {
-    if (!window.confirm(`Delete the S/MIME certificate for ${identity.email}? You won't be able to sign or decrypt mail with it anymore. This can't be undone.`)) return;
+    if (!(await confirm({title: `Delete the S/MIME certificate for ${identity.email}?`, message: "You won't be able to sign or decrypt mail with it anymore. This can't be undone.", confirmLabel: 'Delete certificate', danger: true}))) return;
     setSuccess('');
     const {ok} = await handler.mailDeleteSmimeIdentity(identity.id);
     if (ok) {
@@ -276,7 +285,7 @@ export function MailSecurityPane({pane, store}: {pane: PaneDefinition; store: Ma
       ) : (
         <div className="space-y-6">
           {error && <p className="p-4 text-sm text-destructive">{error}</p>}
-          {success && <p className="p-4 text-sm text-success flex items-center gap-1"><Check className="size-4" />{success}</p>}
+          {success && <p className="p-4 text-sm text-status-success-on flex items-center gap-1"><Check className="size-4" />{success}</p>}
           {accounts.length === 0 ? (
             <p className="p-4 text-center text-sm text-muted-foreground">Connect a mail account to manage security keys.</p>
           ) : accounts.length > 0 ? (

@@ -2703,6 +2703,9 @@ pub struct DaemonServer {
     pub(crate) test_pane_pids: Mutex<std::collections::HashSet<u32>>,
     /// Which foreground process group reported each session's transient OSC 7501 records.
     protocol_reporters: Arc<crate::terminal::foreground::ProtocolReporters>,
+    /// In-process keyferryx broker. The daemon owns its writer lock for its whole lifetime, and
+    /// releases it at handover so exactly one generation ever writes the vault.
+    pub(crate) vault: Arc<crate::vault::VaultBrokerSlot>,
 }
 
 #[cfg(test)]
@@ -4451,8 +4454,23 @@ impl DaemonServer {
                 .map(|dir| dir.join(crate::daemon::agent_extension::AGENT_INTEGRATION_FILE_NAME))
                 .or_else(crate::daemon::agent_extension::agent_integration_path),
         ));
+        let vault = Arc::new(crate::vault::VaultBrokerSlot::new());
         let pty_manager = Arc::new(
-            PtyManager::new().with_agent_integration(Arc::clone(&agent_integration)),
+            PtyManager::new()
+                .with_agent_integration(Arc::clone(&agent_integration))
+                .with_vault_revoker({
+                    let vault = Arc::clone(&vault);
+                    Arc::new(move |principal, session_id, capability| {
+                        // A direct-owned pane has no ownership record to fall back on, so an
+                        // unrecorded revocation is reported rather than passing as delivered.
+                        if !vault.spawn_revocation(principal, capability, session_id.clone()) {
+                            tracing::warn!(
+                                %session_id,
+                                "a closed pane's vault revocation was not recorded durably"
+                            );
+                        }
+                    })
+                }),
         );
         // One hub for every PTY this daemon owns: the sessions share a single retained-scrollback
         // budget, so the per-session ceiling is `SCROLLBACK_BUDGET_BYTES / live sessions` and
@@ -4516,6 +4534,7 @@ impl DaemonServer {
                 .map(std::path::Path::to_path_buf).or_else(crate::remote::auth::canonical_remote_dir),
             workspace_service,
             terminal_service: Arc::clone(&terminal_service),
+            vault: Arc::clone(&vault),
             session_router: Arc::clone(&session_router),
             handover_manager: Arc::downgrade(&handover_manager),
             remote_event_tx: remote_event_tx.clone(),
@@ -4613,7 +4632,8 @@ impl DaemonServer {
         let remote_state = Arc::new(
             Arc::try_unwrap(remote_state)
                 .unwrap_or_else(|_| unreachable!("gateway not published yet"))
-                .with_machine_services(Arc::clone(&session_service)),
+                .with_machine_services(Arc::clone(&session_service))
+                .with_vault(Arc::clone(&vault)),
         );
         remote_state.agent_observers.attach(
             session_service.agent_state_hub(),
@@ -4634,6 +4654,15 @@ impl DaemonServer {
         let sink_tx = remote_event_tx.clone();
         remote_state.set_desktop_event_sink(Arc::new(move |event, payload| {
             let _ = sink_tx.send(DaemonRemoteEvent {
+                event: event.to_string(),
+                payload,
+            });
+        }));
+        // Pending vault approvals reach the desktop approval card the same way; the GUI bridge
+        // re-emits them as `vault-approvals-changed`.
+        let approvals_tx = remote_event_tx.clone();
+        vault.set_approvals_sink(Arc::new(move |event, payload| {
+            let _ = approvals_tx.send(DaemonRemoteEvent {
                 event: event.to_string(),
                 payload,
             });
@@ -4857,6 +4886,7 @@ impl DaemonServer {
             #[cfg(test)]
             test_pane_pids: Mutex::new(std::collections::HashSet::new()),
             protocol_reporters,
+            vault,
         }
     }
 
@@ -6265,6 +6295,13 @@ impl DaemonServer {
     /// 2026-10-07 incident had to be reconstructed from, and it could not be.
     pub async fn shutdown_gracefully(&self, reason: &str) {
         tracing::warn!(reason, "Daemon shutting down");
+        // A pane can close and the daemon shut down before its spawned revoker runs. Wait for
+        // those close-time revocations before the broker drains, so a live capability cannot
+        // survive into the successor generation.
+        self.vault.drain_revocations().await;
+        // The broker drains in-flight requests and flushes leases and audit before its writer
+        // lock is dropped, so the next daemon generation starts on a settled vault.
+        self.vault.stop().await;
         if let Err(message) = self
             .persist_remote_sessions_at(self.remote_sessions_path.clone())
             .await
@@ -7178,7 +7215,63 @@ impl DaemonServer {
         let mut recovered_keeper_sessions: Vec<String> = Vec::new();
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut vanished_keeper_sessions: Vec<String> = Vec::new();
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut vanished_keeper_principals: Vec<String> = Vec::new();
 
+        // The vault broker starts before the keeper pass, not merely before readiness.
+        // `getCapabilities` advertises `vaultBrokerV1` only while this generation holds the writer
+        // lock, so a client released by the readiness signal must already see the final capability
+        // set. The keeper pass also revokes the capability of any keeper pane it finds gone, and
+        // that revocation can only reach a broker that is already serving: with the broker started
+        // afterwards, every such revocation would be recorded for the next generation instead.
+        //
+        // A successor here retries the predecessor's still-held `broker.lock` for up to ten
+        // seconds. A broker that cannot start (no keychain, a foreign owner) is recorded and the
+        // daemon serves on.
+        //
+        // Tests that pin the capability list never start it unless they isolate a home: the
+        // broker's writer lock is per home, not per runtime dir, so an unisolated test would take
+        // the developer's real vault.
+        if crate::vault::broker_starts_in_this_process() {
+            let terminal_service = Arc::clone(&self.terminal_service);
+            self.vault.set_on_ready(Arc::new(move || {
+                #[cfg(unix)]
+                if let Some(keeper) = terminal_service.keeper() {
+                    let handed_off = keeper.replay_pending_vault_revocations();
+                    if !handed_off.is_empty() {
+                        tracing::info!(
+                            handed_off = handed_off.len(),
+                            "replayed queued keeper vault revocations on broker readiness"
+                        );
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = &terminal_service;
+            }));
+            // Install the GUI-forwarding browser fill handler before the broker publishes
+            // readiness/capabilities. The handler is a metadata-only local-socket proxy; if the GUI
+            // bridge is absent, calls fail closed with DENIED and the broker stays running.
+            let browser_fill_handler: Option<
+                Arc<dyn keyferryx_core::service::BrowserFillHandler>,
+            > = Some(Arc::new(crate::vault::GuiBrowserFillProxy::for_runtime()));
+            self.vault
+                .start_with_browser_fill(crate::vault::vault_home(), browser_fill_handler)
+                .await;
+        }
+        // Remote mode is the other half of the same startup question (plan todo 20). A generation
+        // that does not end up serving the agent socket -- no local broker, or a degraded start
+        // while another process owns the vault -- may defer to the master named by
+        // `FERRYX_VAULT_REMOTE_MASTER`. `start_if_remote` returns early while the slot already
+        // serves the socket, so a ready local broker is never displaced, and it stays silent
+        // unless the variable is set: failing the writer lock alone is not evidence of being a
+        // remote.
+        if !self.vault.serves_agent_socket().await {
+            let _ = Box::pin(crate::vault::remote_service::start_if_remote(
+                Arc::clone(&self.vault),
+                &self.paired_hosts,
+            ))
+            .await;
+        }
         // Keeper startup runs on a blocking worker because it touches the filesystem, and it is
         // finished before readiness: a client released by the readiness signal can spawn a pane
         // immediately, and whether that pane goes to the keeper is decided by the ownership table
@@ -7186,15 +7279,20 @@ impl DaemonServer {
         #[cfg(target_os = "macos")]
         {
             let terminal_service = Arc::clone(&self.terminal_service);
+            let vault = Arc::clone(&self.vault);
             let discovery = crate::ipc::run_blocking(move || {
-                crate::daemon::keeper_startup::start_production(Arc::clone(&terminal_service))
-                    .map_err(crate::ipc::IpcError::internal)
+                crate::daemon::keeper_startup::start_production(
+                    Arc::clone(&terminal_service),
+                    vault,
+                )
+                .map_err(crate::ipc::IpcError::internal)
             })
             .await;
             match discovery {
                 Ok(report) => {
                     recovered_keeper_sessions = report.sessions.clone();
                     vanished_keeper_sessions = report.vanished.clone();
+                    vanished_keeper_principals = report.vanished_principals.clone();
                     tracing::info!(
                         generation = ?report.generation,
                         installed = report.installed,
@@ -7276,6 +7374,22 @@ impl DaemonServer {
                 vanished = vanished_count,
                 "released admission slots for sessions the keeper no longer holds"
             );
+        }
+
+        // A vanished session's record was forgotten by the reconcile above. Reconcile already
+        // queued these principals durably in the same save, so a broker that cannot record the
+        // revocation here is retried from that queue rather than losing the capability.
+        for principal in vanished_keeper_principals {
+            if !self
+                .vault
+                .spawn_revocation(principal.clone(), String::new(), String::new())
+            {
+                tracing::warn!(
+                    principal,
+                    "a vanished session's revocation was not recorded durably; it stays queued \
+                     for the next pass"
+                );
+            }
         }
 
         // Clean up stale socket only after lock acquisition and safe ownership check.
@@ -7477,7 +7591,8 @@ impl DaemonServer {
         let origin = super::supervisor_peer::PeerOrigin::Unknown;
         #[cfg(not(unix))]
         let origin = super::supervisor_peer::PeerOrigin::TokenAuthenticated;
-        self.handle_client_with_origin(stream, origin).await
+        // Box::pin keeps the request-loop future out of callers' layout (rustc query depth in test/example crates).
+        Box::pin(self.handle_client_with_origin(stream, origin)).await
     }
 
     /// Serves one owner-socket connection whose peer pid the kernel reported, so supervisor
@@ -7490,7 +7605,8 @@ impl DaemonServer {
         let origin = tokio::task::spawn_blocking(move || super::supervisor_peer::identify(pid))
             .await
             .unwrap_or(super::supervisor_peer::PeerOrigin::Unknown);
-        self.handle_client_with_origin(stream, origin).await
+        // Box::pin keeps the request-loop future out of callers' layout (rustc query depth in test/example crates).
+        Box::pin(self.handle_client_with_origin(stream, origin)).await
     }
 
     /// Serves one loopback connection whose owning process the kernel's TCP table names, so the
@@ -7507,7 +7623,8 @@ impl DaemonServer {
             .unwrap_or(super::supervisor_peer::PeerOrigin::TokenAuthenticated),
             None => super::supervisor_peer::PeerOrigin::TokenAuthenticated,
         };
-        self.handle_client_with_origin(stream, origin).await
+        // Box::pin keeps the request-loop future out of callers' layout (rustc query depth in test/example crates).
+        Box::pin(self.handle_client_with_origin(stream, origin)).await
     }
 
     /// Why this connection's peer may not change the supervisor, or `None`. The process-table
@@ -7561,11 +7678,12 @@ impl DaemonServer {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        self.handle_client_on_transport(
+        // Box::pin keeps the request-loop future out of callers' layout (rustc query depth in test/example crates).
+        Box::pin(self.handle_client_on_transport(
             stream,
             super::supervisor_peer::PeerOrigin::Unknown,
             ConnectionTransport::Paired,
-        ).await;
+        )).await;
     }
 
     pub async fn handle_client_with_origin<S>(
@@ -7658,6 +7776,8 @@ impl DaemonServer {
                             | Ok(DaemonRequest::LayoutGet { .. })
                             | Ok(DaemonRequest::SubscribeRemoteEvents)
                             | Ok(DaemonRequest::SubscribeDag { .. })
+                            | Ok(DaemonRequest::PairedExecAttach { .. })
+                            | Ok(DaemonRequest::PairedTcpForwardAttach { .. })
                             | Ok(DaemonRequest::SubscribeMail)
                             // The handover exchange itself never holds a guard: the commit waits
                             // for every guarded request to finish, so CommitHandover holding one
@@ -9122,6 +9242,55 @@ impl DaemonServer {
                     Ok(response) => DaemonResponse::PairedHostOperationOk { response },
                     Err(error) => DaemonResponse::PairedHostOperationError { error },
                 },
+                Ok(DaemonRequest::PairedExecAttach { host_id, generation }) => {
+                    match crate::paired_host::client::MachineClient::new()
+                        .attach_exec(&self.paired_hosts, host_id, generation)
+                        .await
+                    {
+                        Ok(stream) => {
+                            let mut resp_json =
+                                serde_json::to_string(&DaemonResponse::PairedExecAttachOk).unwrap();
+                            resp_json.push('\n');
+                            if write_half.write_all(resp_json.as_bytes()).await.is_err()
+                                || write_half.flush().await.is_err()
+                            {
+                                return;
+                            }
+                            bridge_paired_exec_stream(reader.into_inner(), write_half, stream).await;
+                            return;
+                        }
+                        Err(error) => DaemonResponse::PairedHostOperationError { error },
+                    }
+                }
+                Ok(DaemonRequest::PairedTcpForwardAttach {
+                    host_id,
+                    generation,
+                    remote_host,
+                    remote_port,
+                }) => {
+                    match crate::paired_host::client::MachineClient::new()
+                        .attach_tcp_forward(&self.paired_hosts, host_id, generation, &remote_host, remote_port)
+                        .await
+                    {
+                        Ok(forward) => {
+                            let mut resp_json =
+                                serde_json::to_string(&DaemonResponse::PairedTcpForwardAttachOk).unwrap();
+                            resp_json.push('\n');
+                            if write_half.write_all(resp_json.as_bytes()).await.is_err()
+                                || write_half.flush().await.is_err()
+                            {
+                                return;
+                            }
+                            let mut uds_stream = tokio::io::join(reader.into_inner(), write_half);
+                            let mut ws_stream =
+                                crate::remote::attach_crypto::WebSocketByteStream::new(forward.socket);
+                            let _ = tokio::io::copy_bidirectional(&mut uds_stream, &mut ws_stream).await;
+                            drop(forward.lease);
+                            return;
+                        }
+                        Err(error) => DaemonResponse::PairedHostOperationError { error },
+                    }
+                }
                 Ok(DaemonRequest::PairedHostRead { request }) => match self.paired_hosts.read(request).await {
                     Ok(host) => DaemonResponse::PairedHostReadOk { host },
                     Err(error) => DaemonResponse::PairedHostError { error },
@@ -9245,6 +9414,11 @@ impl DaemonServer {
                     capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1.into());
                     #[cfg(feature = "remote-desktop")]
                     capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY.into());
+                    // Advertised only while this generation holds the broker's writer lock, so a
+                    // client that sees it can act on the vault instead of retrying.
+                    if self.vault.is_ready() {
+                        capabilities.push(crate::daemon::protocol::VAULT_BROKER_CAPABILITY.into());
+                    }
                     DaemonResponse::CapabilitiesOk { capabilities }
                 },
                 Ok(request @ (DaemonRequest::RemoteDesktopHostGet
@@ -10010,10 +10184,23 @@ impl DaemonServer {
                         Ok(()) if fault == Some(super::handover::CommitFault::DropReplyAfterRecord) => {
                             tracing::warn!("Injected fault: CommitHandoverOk dropped after the decision");
                             self.release_transferred_locals().await;
+                            // Boxed, like every vault await this branch added to this loop: an
+                            // inline vault future here deepens `handle_client`'s layout past
+                            // rustc's query depth limit in the integration-test crates.
+                            Box::pin(self.vault.drain_revocations()).await;
+                            // The decision already transferred ownership: the vault is the
+                            // successor's, so this generation must let go of the writer lock
+                            // before it stops answering.
+                            self.vault.drain_for_handover().await;
                             break;
                         }
                         Ok(()) => {
                             self.release_transferred_locals().await;
+                            Box::pin(self.vault.drain_revocations()).await;
+                            // Drain and release `broker.lock` before the successor is told the
+                            // commit landed: it retries the lock for up to ten seconds, and no
+                            // two generations may ever write `vault.db` or the audit chain.
+                            self.vault.drain_for_handover().await;
                             #[cfg(all(unix, feature = "local-split-qa", feature = "native-terminal"))]
                             crate::daemon::qa_producers::note_authority_stage("predecessor-committed", &self.handover_manager).await;
                             DaemonResponse::CommitHandoverOk
@@ -10031,6 +10218,27 @@ impl DaemonServer {
                     }).await {
                         Ok(()) => {
                             self.handover_manager.clear_transferred_locals();
+                            // An aborted handover returns ownership to this daemon. If the vault
+                            // broker was drained or is degraded while this process owns the
+                            // broker, re-acquire `broker.lock` and restore `vaultBrokerV1` before
+                            // answering `AbortHandoverOk`.
+                            if !self.vault.is_ready()
+                                && (self.vault.has_restart_target()
+                                    || crate::vault::broker_starts_in_this_process())
+                            {
+                                self.vault.restart_after_abort().await;
+                            }
+                            // A remote surface died with the drain that preceded the decision. An
+                            // aborted handover returns this generation to serving, so remote mode
+                            // comes back the same way -- and only while nothing else already
+                            // serves the agent socket.
+                            if !self.vault.serves_agent_socket().await {
+                                let _ = Box::pin(crate::vault::remote_service::start_if_remote(
+                                    Arc::clone(&self.vault),
+                                    &self.paired_hosts,
+                                ))
+                                .await;
+                            }
                             #[cfg(all(unix, feature = "local-split-qa", feature = "native-terminal"))]
                             crate::daemon::qa_producers::note_authority_stage("predecessor-aborted", &self.handover_manager).await;
                             let resumed = self
@@ -10131,6 +10339,30 @@ impl DaemonServer {
                     }
                     self.serve_mail_stream(&mut reader, &mut write_half, events.subscribe()).await;
                     return;
+                }
+                Ok(DaemonRequest::VaultStatusV1) => DaemonResponse::VaultStatusV1Ok {
+                    status: self.vault.status(),
+                },
+                Ok(DaemonRequest::VaultOwnerV1 { op }) => {
+                    // Boxed at the call site, like the machine-session arms below: the vault
+                    // future only has to be opaque to `handle_client`'s layout, which otherwise
+                    // overflows rustc's query depth limit in the integration-test crates.
+                    let owner = Box::pin(self.vault.owner_with_paired_hosts(
+                        uuid::Uuid::new_v4().to_string(),
+                        op,
+                        Some(self.paired_hosts.clone()),
+                    ));
+                    match owner.await {
+                        Ok(result) => DaemonResponse::VaultOwnerV1Ok { result },
+                        Err(error) => {
+                            let (message, code, details) = error.to_daemon_error();
+                            DaemonResponse::Error {
+                                message,
+                                code,
+                                details,
+                            }
+                        }
+                    }
                 }
                 Ok(DaemonRequest::Shutdown) => {
                     tracing::info!("Daemon shutdown requested over the control socket");
@@ -12773,6 +13005,76 @@ mod live_relay_apply_tests {
             assert_listener(address, &token).await;
         }
     }
+}
+
+async fn bridge_paired_exec_stream<R, W>(
+    mut uds_read: R,
+    mut uds_write: W,
+    stream: crate::paired_host::client::PairedExecStream,
+) where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let (mut ws_tx, mut ws_rx) = stream.socket.split();
+    let _lease = stream.lease;
+
+    let inbound = tokio::spawn(async move {
+        let mut header = [0u8; 5];
+        loop {
+            if uds_read.read_exact(&mut header).await.is_err() {
+                break;
+            }
+            let kind = header[0];
+            let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+            if kind == 0x00 || len > crate::remote::attach_crypto::MAX_ATTACH_FRAME {
+                let _ = ws_tx.send(WsMessage::Close(None)).await;
+                break;
+            }
+            let mut payload = vec![0u8; len];
+            if uds_read.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            let msg = match kind {
+                0x01 => WsMessage::Binary(payload.into()),
+                0x02 => match String::from_utf8(payload) {
+                    Ok(text) => WsMessage::Text(text.into()),
+                    Err(_) => break,
+                },
+                _ => break,
+            };
+            if ws_tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(msg) = ws_rx.next().await {
+        let (kind, payload): (u8, Vec<u8>) = match msg {
+            Ok(WsMessage::Binary(bytes)) => (0x01, bytes.to_vec()),
+            Ok(WsMessage::Text(text)) => (0x02, text.as_bytes().to_vec()),
+            Ok(WsMessage::Close(_)) | Err(_) => {
+                let _ = uds_write.write_all(&[0u8; 5]).await;
+                let _ = uds_write.flush().await;
+                break;
+            }
+            Ok(_) => continue,
+        };
+        let Ok(len) = u32::try_from(payload.len()) else {
+            break;
+        };
+        let mut frame = Vec::with_capacity(5 + payload.len());
+        frame.push(kind);
+        frame.extend_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(&payload);
+        if uds_write.write_all(&frame).await.is_err() || uds_write.flush().await.is_err() {
+            break;
+        }
+    }
+    inbound.abort();
 }
 
 #[cfg(all(test, unix))]

@@ -141,8 +141,8 @@ interface SidebarCustomFoldersSectionNode {
   customFolderTree: SidebarCustomFolderNode[];
 }
 
-const LEADING_SLOT_CLASSNAME = "flex h-6 w-5 shrink-0 items-center justify-center";
-const SHELL_TOGGLE_CLASSNAME = "absolute left-full top-24 z-30 flex h-10 w-8 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-border bg-background/95 text-foreground shadow-lg ring-1 ring-background/90 backdrop-blur-sm transition-colors hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+const LEADING_SLOT_CLASSNAME = "flex h-6 w-5 shrink-0 items-center justify-center pointer-coarse:h-11 pointer-coarse:w-11";
+const SHELL_TOGGLE_CLASSNAME = "absolute left-full top-24 z-30 flex h-10 w-8 pointer-coarse:h-11 pointer-coarse:w-11 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-border bg-background/95 text-foreground shadow-lg ring-1 ring-background/90 backdrop-blur-sm transition-colors hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
 type SidebarRowNode =
   | SidebarParentNode
@@ -683,13 +683,13 @@ export function Sidebar({
     const reconnectRequiredLabel = t("auth.reconnectRequiredShort");
     const childDisplay = displayFor(child.accountId, accounts.map((account) => account.id), accountDisplay);
 
-    const rowClassName = `flex w-full items-center gap-2 rounded-xl px-2 py-1 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+    const rowClassName = `flex w-full items-center gap-2 rounded-xl px-2 py-1 pointer-coarse:min-h-11 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
       isSelected
         ? "mail-nav-current bg-primary/12 text-foreground"
         : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
     }`;
 
-    const mainButtonClassName = "flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+    const mainButtonClassName = "flex min-w-0 flex-1 items-center gap-2 text-left pointer-coarse:min-h-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
     const content = (
       <>
@@ -727,7 +727,7 @@ export function Sidebar({
         disabled={isReconnecting}
         title={reconnectRequiredLabel}
         aria-label={reconnectRequiredLabel}
-        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-destructive transition-colors hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full pointer-coarse:h-11 pointer-coarse:w-11 text-destructive transition-colors hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
       >
         {isReconnecting ? <Loader2 size={13} className="animate-spin" /> : <AlertCircle size={13} />}
       </button>
@@ -816,7 +816,7 @@ export function Sidebar({
             type="button"
             onClick={onSelect}
             aria-current={isSelected ? "page" : undefined}
-            className="flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex min-w-0 flex-1 items-center gap-2 text-left pointer-coarse:min-h-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <div
               className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-xl ${
@@ -962,7 +962,7 @@ export function Sidebar({
               type="button"
               onContextMenu={(e) => handleFolderContextMenu(e, node.folder)}
               onClick={() => handleFolderSelect(node.folder.id)}
-              className="flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="flex min-w-0 flex-1 items-center gap-2 text-left pointer-coarse:min-h-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <div
                 className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-lg ${
@@ -980,8 +980,8 @@ export function Sidebar({
           <button
             type="button"
             onClick={(e) => handleFolderContextMenu(e, node.folder)}
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-surface-hover hover:text-foreground group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            aria-label={`Actions for ${node.name}`}
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md pointer-coarse:h-11 pointer-coarse:w-11 text-muted-foreground opacity-0 transition-opacity hover:bg-surface-hover hover:text-foreground group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            aria-label={t("sidebar.folderActions", { name: node.name })}
           >
             <MoreHorizontal size={12} />
           </button>
@@ -1073,7 +1073,7 @@ export function Sidebar({
             handleSyntheticSelect(target.syntheticId);
           }}
           aria-current={isSelected ? "page" : undefined}
-          className={`flex w-full items-center gap-1 rounded-2xl px-2 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+          className={`flex w-full items-center gap-1 rounded-2xl px-2 py-1.5 pointer-coarse:min-h-11 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
             isSelected
               ? "mail-nav-current bg-primary/12 text-foreground"
               : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
@@ -1117,7 +1117,7 @@ export function Sidebar({
           onClick={onUpdateClick}
           className="flex w-full items-center gap-2.5 rounded-2xl px-2 py-2 text-left text-sm text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-card/80 text-amber-300">
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-card/80 text-status-warning-on">
             <Icon size={14} />
           </div>
           <div className="min-w-0 flex-1 truncate text-[13px] font-medium text-foreground">{sidebarLabel(node.title)}</div>
@@ -1154,7 +1154,7 @@ export function Sidebar({
           aria-label={isOnline ? t("a11y.networkOnline") : t("a11y.networkOffline")}
         >
           {isOnline ? (
-            <Wifi size={14} className="text-green-500" />
+            <Wifi size={14} className="text-status-success-on" />
           ) : (
             <WifiOff size={14} className="text-destructive" />
           )}
@@ -1188,7 +1188,7 @@ export function Sidebar({
             <button
               type="button"
               onClick={() => toggleParent(node.id)}
-              className="flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="flex min-w-0 flex-1 items-center gap-2 text-left pointer-coarse:min-h-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-card/80 text-muted-foreground">
                 <FolderIcon size={14} />
@@ -1223,7 +1223,7 @@ export function Sidebar({
           key={node.id}
           type="button"
           onClick={() => handleAggregateSelect(node.folderType)}
-          className={`flex h-10 w-10 items-center justify-center rounded-2xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+          className={`flex h-10 w-10 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-2xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
             isSelected
               ? "mail-nav-current bg-primary/12 text-foreground"
               : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
@@ -1246,7 +1246,7 @@ export function Sidebar({
           key={node.id}
           type="button"
           onClick={() => handleSyntheticSelect(node.syntheticId)}
-          className={`flex h-10 w-10 items-center justify-center rounded-2xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+          className={`flex h-10 w-10 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-2xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
             isSelected
               ? "mail-nav-current bg-primary/12 text-foreground"
               : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
@@ -1293,7 +1293,7 @@ export function Sidebar({
             }
             handleSyntheticSelect(target.syntheticId);
           }}
-          className={`flex h-10 w-10 items-center justify-center rounded-2xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+          className={`flex h-10 w-10 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-2xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
             isSelected
               ? "mail-nav-current bg-primary/12 text-foreground"
               : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
@@ -1315,7 +1315,7 @@ export function Sidebar({
           key={node.id}
           type="button"
           onClick={onUpdateClick}
-          className="flex h-10 w-10 items-center justify-center rounded-2xl text-amber-300 transition-colors hover:bg-card/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="flex h-10 w-10 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-2xl text-status-warning-on transition-colors hover:bg-card/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           aria-label={sidebarLabel(node.title)}
           title={sidebarLabel(node.title)}
         >
@@ -1332,7 +1332,7 @@ export function Sidebar({
           key={node.id}
           type="button"
           onClick={onOpenSettings}
-          className="flex h-10 w-10 items-center justify-center rounded-2xl text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="flex h-10 w-10 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-2xl text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           aria-label={sidebarLabel(node.title)}
           title={sidebarLabel(node.title)}
         >
@@ -1352,7 +1352,7 @@ export function Sidebar({
           aria-label={isOnline ? t("a11y.networkOnline") : t("a11y.networkOffline")}
         >
           {isOnline ? (
-            <Wifi size={16} className="text-green-500" />
+            <Wifi size={16} className="text-status-success-on" />
           ) : (
             <WifiOff size={16} className="text-destructive" />
           )}
@@ -1414,6 +1414,7 @@ export function Sidebar({
           type="button"
           onClick={onToggleCollapsed}
           className={SHELL_TOGGLE_CLASSNAME}
+          data-sidebar-collapse
           aria-label={t("a11y.collapseSidebar")}
           title={t("a11y.collapseSidebar")}
         >
@@ -1462,7 +1463,7 @@ export function Sidebar({
                       <button
                         type="button"
                         onClick={() => handleSavedSearchClick(ss.query)}
-                        className="flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left pointer-coarse:min-h-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       >
                         <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-card/80 text-muted-foreground">
                           <Search size={14} />
@@ -1474,8 +1475,8 @@ export function Sidebar({
                       <button
                         type="button"
                         onClick={() => void handleDeleteSavedSearch(ss.id)}
-                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-surface-hover hover:text-destructive group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        aria-label={`Delete ${ss.name}`}
+                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md pointer-coarse:h-11 pointer-coarse:w-11 text-muted-foreground opacity-0 transition-opacity hover:bg-surface-hover hover:text-destructive group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        aria-label={t("sidebar.deleteSavedSearch", { name: ss.name })}
                       >
                         <Trash2 size={12} />
                       </button>
@@ -1513,7 +1514,7 @@ export function Sidebar({
             type="button"
             role="menuitem"
             onClick={handleCreateSubfolder}
-            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13px] text-foreground transition-colors hover:bg-card/80"
+            className="flex w-full items-center gap-2 px-3 py-1.5 pointer-coarse:min-h-11 text-left text-[13px] text-foreground transition-colors hover:bg-card/80"
           >
             <Plus size={14} className="text-muted-foreground" />
             {t("sidebar.newSubfolder")}
@@ -1522,7 +1523,7 @@ export function Sidebar({
             type="button"
             role="menuitem"
             onClick={handleRenameStart}
-            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13px] text-foreground transition-colors hover:bg-card/80"
+            className="flex w-full items-center gap-2 px-3 py-1.5 pointer-coarse:min-h-11 text-left text-[13px] text-foreground transition-colors hover:bg-card/80"
           >
             <FileText size={14} className="text-muted-foreground" />
             {t("sidebar.rename")}
@@ -1532,7 +1533,7 @@ export function Sidebar({
             type="button"
             role="menuitem"
             onClick={handleDeleteFromMenu}
-            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13px] text-destructive transition-colors hover:bg-destructive/10"
+            className="flex w-full items-center gap-2 px-3 py-1.5 pointer-coarse:min-h-11 text-left text-[13px] text-destructive transition-colors hover:bg-destructive/10"
           >
             <Trash2 size={14} />
             {t("common.delete")}
@@ -1556,7 +1557,7 @@ export function Sidebar({
             type="button"
             role="menuitem"
             onClick={handleReconnectFromMenu}
-            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13px] text-foreground transition-colors hover:bg-card/80"
+            className="flex w-full items-center gap-2 px-3 py-1.5 pointer-coarse:min-h-11 text-left text-[13px] text-foreground transition-colors hover:bg-card/80"
             aria-label={t("auth.reconnectAccount", { accountEmail: accountContextMenu.accountEmail })}
           >
             {reconnectingAccountId === accountContextMenu.accountId ? (

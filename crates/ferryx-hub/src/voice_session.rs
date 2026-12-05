@@ -191,6 +191,7 @@ pub fn voice_inbound(
         user_id: speaker.map(|id| id.to_string()).unwrap_or_default(),
         text: transcript.to_owned(),
         parent_chat_id: None,
+        reply_to_message_id: None,
         event_id: Some(format!("voice:{message_id}")),
     }
 }

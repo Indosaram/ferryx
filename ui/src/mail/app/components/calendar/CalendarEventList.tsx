@@ -170,9 +170,9 @@ export function CalendarEventList({ accountId, provider, accounts, onSelectEvent
   );
 
   const reauthBanner = reauthRequired ? (
-    <div className="border-b border-border bg-amber-500/10 px-4 py-3">
+    <div className="border-b border-border bg-status-warning-container px-4 py-3">
       <div className="flex items-center justify-between gap-3">
-        <p className="text-xs text-amber-700 dark:text-amber-400">
+        <p className="text-xs text-status-warning-on dark:text-status-warning-on">
           {t("calendar.reauthorizeRequired")}
         </p>
         {onReauthorize && (
