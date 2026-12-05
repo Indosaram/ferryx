@@ -5,6 +5,7 @@ import { Button } from "../../ui/button";
 import { Input } from "../../ui/input";
 import {
   listCloudProviders,
+  migrateCloudSecrets,
   setCloudProviderSecret,
   type CloudProviderStatus,
 } from "../../../lib/cloudHost";
@@ -21,6 +22,7 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
   const [editingId, setEditingId] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [migrating, setMigrating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
@@ -38,7 +40,6 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
   }, [initialProviders, load]);
 
   if (providers.length === 0) return null;
-
   const readyCount = providers.filter((p) => p.configured).length;
 
   const handleSave = async (provider: CloudProviderStatus) => {
@@ -85,6 +86,30 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
     }
   };
 
+  const handleMigrate = async () => {
+    setError(null);
+    setMigrating(true);
+    try {
+      const report = await migrateCloudSecrets();
+      const rows = await listCloudProviders();
+      setProviders(rows);
+      onUpdated?.(rows);
+      setEditingId(null);
+      setDrafts({});
+      if (report.migrated === 0) {
+        setError(
+          report.skipped > 0
+            ? "Every cloud key was already in the vault."
+            : "No cloud provider keys were found in the plaintext file.",
+        );
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setMigrating(false);
+    }
+  };
+
   return (
     <section aria-labelledby="remote-cloud-providers" className="space-y-3">
       <header className="flex flex-col gap-1 border-b border-border pb-2 sm:flex-row sm:items-end sm:justify-between">
@@ -97,9 +122,20 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
             Configure once. Cloud tasks pick a ready provider automatically and remove disposable boxes when done.
           </p>
         </div>
-        <p className="text-[11px] text-muted-foreground">
-          {readyCount} of {providers.length} ready
-        </p>
+        <div className="flex items-center gap-2">
+          <p className="text-[11px] text-muted-foreground">
+            {readyCount} of {providers.length} ready
+          </p>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={migrating}
+            onClick={() => void handleMigrate()}
+          >
+            {migrating ? "Moving..." : "Move cloud keys into the vault"}
+          </Button>
+        </div>
       </header>
 
       {error ? (

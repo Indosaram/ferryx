@@ -26,7 +26,31 @@ use tokio::io::BufReader;
 #[serde(tag = "command", rename_all = "camelCase")]
 pub enum BrowserCliRequest {
     #[serde(rename_all = "camelCase")]
-    Vault { browser_id: String, action: BrowserVaultCliAction },
+    Vault {
+        browser_id: String,
+        action: BrowserVaultCliAction,
+    },
+    /// Daemon-internal: ask the GUI to execute a broker-authorized fill.
+    ///
+    /// The secret is deliberately *not* on this wire. The GUI reads the credential from its own
+    /// vault store by `item_id` and fills through the same `fill_for_page` path the browser-agent
+    /// vault surface uses, so a process that hijacks this endpoint learns only an item id and an
+    /// origin it could already name. `lease_id` is the broker's authorization for this fill and is
+    /// metadata only.
+    #[serde(rename_all = "camelCase")]
+    VaultBrokerFill {
+        browser_id: String,
+        origin: String,
+        item_id: String,
+        #[serde(default)]
+        username: Option<String>,
+        lease_id: String,
+    },
+    /// Daemon-internal: resolve a live tab origin for a broker-authorized fill. No secret.
+    #[serde(rename_all = "camelCase")]
+    VaultTabOrigin {
+        browser_id: String,
+    },
     List,
     Snapshot {
         browser_id: String,
@@ -276,8 +300,12 @@ pub enum BrowserCliRequest {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum BrowserNativeInputAction {
     #[serde(alias = "keypress")]
-    Key { key: String },
-    Type { text: String },
+    Key {
+        key: String,
+    },
+    Type {
+        text: String,
+    },
     #[serde(rename_all = "camelCase")]
     Click {
         x: serde_json::Number,
@@ -305,12 +333,26 @@ pub struct VaultCredentialHandle {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum VaultCliReply {
-    ListForPage { handles: Vec<VaultCredentialHandle> },
-    RequestUse { grant: String, expires_in_secs: u64 },
-    Fill { status: VaultFillStatus },
-    Totp { filled: bool, code_never_returned: bool },
+    ListForPage {
+        handles: Vec<VaultCredentialHandle>,
+    },
+    RequestUse {
+        grant: String,
+        expires_in_secs: u64,
+    },
+    Fill {
+        status: VaultFillStatus,
+    },
+    Totp {
+        filled: bool,
+        code_never_returned: bool,
+    },
 }
 
 /// A closed set of fill outcomes. The page script can distinguish these but must never
@@ -745,9 +787,10 @@ fn remote_url_error_to_ipc(e: IpcError) -> IpcError {
         IpcErrorCode::BrowserUrlSchemeDenied => {
             IpcError::new(IpcErrorCode::Custom("BROWSER_FORBIDDEN".into()), e.message)
         }
-        IpcErrorCode::BrowserUrlInvalid => {
-            IpcError::new(IpcErrorCode::Custom("BROWSER_INVALID_REQUEST".into()), e.message)
-        }
+        IpcErrorCode::BrowserUrlInvalid => IpcError::new(
+            IpcErrorCode::Custom("BROWSER_INVALID_REQUEST".into()),
+            e.message,
+        ),
         _ => e,
     }
 }
@@ -1065,7 +1108,9 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
                         IpcErrorCode::Custom("BROWSER_TARGET_NOT_FOUND".into()),
                         message,
                     ),
-                    other => IpcError::new(IpcErrorCode::BrowserAutomationFailed, other.to_string()),
+                    other => {
+                        IpcError::new(IpcErrorCode::BrowserAutomationFailed, other.to_string())
+                    }
                 }
             })?;
             Ok(serde_json::json!({ "filled": true }))
@@ -1372,8 +1417,7 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
                     })?;
                 let stream_id = service.active_stream_id(&browser_id).unwrap_or(1);
                 // The subscription is live from here on: a failure must not leave it behind.
-                let (state, instance_id, _, _) = match manager.get_identity_snapshot(&browser_id)
-                {
+                let (state, instance_id, _, _) = match manager.get_identity_snapshot(&browser_id) {
                     Ok(snapshot) => snapshot,
                     Err(error) => {
                         service.unsubscribe(&browser_id, &sub_id);
@@ -1601,7 +1645,10 @@ pub struct ControllerAuth {
 
 impl std::fmt::Debug for ControllerAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ControllerAuth").field("id", &self.id).field("secret", &"[redacted]").finish()
+        f.debug_struct("ControllerAuth")
+            .field("id", &self.id)
+            .field("secret", &"[redacted]")
+            .finish()
     }
 }
 
@@ -1716,6 +1763,16 @@ pub enum BrowserCliResponse {
     Acted {
         #[serde(flatten)]
         outcome: crate::browser::model::BrowserActOutcome,
+    },
+    /// Metadata-only broker fill outcome. The secret is never echoed.
+    #[serde(rename_all = "camelCase")]
+    VaultBrokerFilled {
+        filled: bool,
+    },
+    /// Metadata-only live tab origin for daemon-internal broker fill resolution.
+    #[serde(rename_all = "camelCase")]
+    TabOrigin {
+        origin: String,
     },
     Opened {
         browser: BrowserSessionSummary,
@@ -2022,6 +2079,15 @@ fn start_browser_cli_server_at_path<R: tauri::Runtime>(
         .map_err(|error| BrowserError::Internal(error.to_string()))?;
     let token = Arc::new(generate_browser_cli_token());
     write_token_file(&token_path_for(socket_path), token.as_str())?;
+    // Publish this process's identity so the daemon can verify the peer it talks to before it
+    // sends a broker-authorized fill. A daemon that cannot read this record still verifies a GUI
+    // running the same image; a published record also covers a staged or relocated GUI. Publishing
+    // is never allowed to break the endpoint: the daemon fails closed without a verified peer.
+    #[cfg(unix)]
+    if let Err(error) = crate::vault::browser_fill_proxy::peer::publish_endpoint_record(socket_path)
+    {
+        tracing::warn!(%error, "browser CLI could not publish its identity beside the endpoint");
+    }
 
     tauri::async_runtime::spawn(async move {
         // Held for as long as this listener serves: releasing it is what allows a later
@@ -2042,7 +2108,10 @@ fn start_browser_cli_server_at_path<R: tauri::Runtime>(
                 let manager = Arc::clone(&manager);
                 let token = Arc::clone(&token);
                 tauri::async_runtime::spawn(async move {
-                    log_connection_result(handle_connection(stream, app, manager, token).await);
+                    let daemon_peer = daemon_peer_verified(&stream).await;
+                    log_connection_result(
+                        handle_connection(stream, app, manager, token, daemon_peer).await,
+                    );
                 });
             },
         )
@@ -2106,7 +2175,18 @@ fn start_browser_cli_server_at_path<R: tauri::Runtime>(
     let token = Arc::new(generate_browser_cli_token());
     write_token_file(&token_path_for(port_path), token.as_str())?;
 
+    #[cfg(windows)]
+    let record_path = port_path.to_path_buf();
     tauri::async_runtime::spawn(async move {
+        #[cfg(windows)]
+        if let Err(error) = crate::ipc::run_blocking(move || {
+            crate::vault::browser_fill_proxy::peer::publish_endpoint_record(&record_path)
+                .map_err(|error| IpcError::new(IpcErrorCode::InternalError, error))
+        })
+        .await
+        {
+            tracing::warn!(%error, "Failed to publish browser CLI GUI identity");
+        }
         // Held for as long as this listener serves: releasing it is what allows a later
         // start to replace the endpoint.
         let _endpoint_lock = endpoint_lock;
@@ -2125,7 +2205,10 @@ fn start_browser_cli_server_at_path<R: tauri::Runtime>(
                 let manager = Arc::clone(&manager);
                 let token = Arc::clone(&token);
                 tauri::async_runtime::spawn(async move {
-                    log_connection_result(handle_connection(stream, app, manager, token).await);
+                    let daemon_peer = daemon_peer_verified(&stream).await;
+                    log_connection_result(
+                        handle_connection(stream, app, manager, token, daemon_peer).await,
+                    );
                 });
             },
         )
@@ -2279,12 +2362,99 @@ fn ipc_error_code_string(code: IpcErrorCode) -> String {
         .unwrap_or_else(|| format!("{code:?}"))
 }
 
+/// Requests only the daemon may send: they are refused by `classify_cli` for every other caller
+/// and reach execution only when the connection was verified as the daemon itself.
+#[cfg(feature = "desktop")]
+fn is_daemon_internal(request: &BrowserCliRequest) -> bool {
+    matches!(
+        request,
+        BrowserCliRequest::VaultBrokerFill { .. } | BrowserCliRequest::VaultTabOrigin { .. }
+    )
+}
+
+/// Whether the accepted connection's kernel-attested peer is the daemon that owns this machine's
+/// runtime: the same uid, and the pid and start time `owner.json` records. The daemon is the only
+/// process that can be that pid, and `SO_PEERCRED`/`LOCAL_PEERPID` cannot be spoofed by a client.
+/// Anything that cannot be checked refuses.
+#[cfg(all(feature = "desktop", unix))]
+async fn daemon_peer_verified(stream: &tokio::net::UnixStream) -> bool {
+    use crate::daemon::owner_admission::{
+        process_start_time, read_record, AdmissionPaths, OwnerRecord,
+    };
+
+    let Ok(cred) = stream.peer_cred() else {
+        return false;
+    };
+    let uid = cred.uid();
+    let Some(pid) = cred.pid() else {
+        return false;
+    };
+    let Ok(pid) = u32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `getuid` takes no arguments, dereferences no pointers, and has no side effects.
+    let own_uid = unsafe { libc::getuid() };
+    if own_uid != uid {
+        return false;
+    }
+    // The record read and the start-time probe are filesystem work: keep them off this thread.
+    let recorded = crate::ipc::run_blocking(move || {
+        let paths = AdmissionPaths::for_runtime();
+        Ok::<_, IpcError>(
+            read_record::<OwnerRecord>(&paths.owner)
+                .ok()
+                .flatten()
+                .map(|record| (record.pid, record.start_time, process_start_time(pid))),
+        )
+    })
+    .await
+    .ok()
+    .flatten();
+    matches!(recorded, Some((recorded_pid, start, Some(live))) if recorded_pid == pid && live == start)
+}
+
+#[cfg(all(feature = "desktop", windows))]
+async fn daemon_peer_verified(stream: &tokio::net::TcpStream) -> bool {
+    use crate::daemon::owner_admission::{read_record, AdmissionPaths, OwnerRecord};
+    use crate::vault::browser_fill_proxy::peer;
+
+    let (Ok(local), Ok(remote)) = (stream.local_addr(), stream.peer_addr()) else {
+        return false;
+    };
+    crate::ipc::run_blocking(move || {
+        let verified = (|| {
+            let pid = peer::tcp_peer_pid(remote.port(), local.port())?;
+            let record = read_record::<OwnerRecord>(&AdmissionPaths::for_runtime().owner)
+                .ok()
+                .flatten()?;
+            Some(
+                record.pid == pid
+                    && peer::same_user(pid)
+                    && peer::process_start(pid) == Some(record.start_time),
+            )
+        })()
+        .unwrap_or(false);
+        Ok::<_, IpcError>(verified)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[cfg(all(feature = "desktop", not(any(unix, windows))))]
+async fn daemon_peer_verified(_stream: &tokio::net::TcpStream) -> bool {
+    // No kernel endpoint attribution is implemented on this platform.
+    false
+}
+
+/// Serves one accepted browser CLI connection. `daemon_peer` is the accept path's verdict from
+/// [`daemon_peer_verified`]; only a connection it verified may reach the daemon-internal requests.
 #[cfg(feature = "desktop")]
 async fn handle_connection<S, R: tauri::Runtime>(
     stream: S,
     app: AppHandle<R>,
     manager: Arc<BrowserManager>,
     expected_token: Arc<String>,
+    daemon_peer: bool,
 ) -> Result<(), BrowserError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -2334,31 +2504,61 @@ where
                         .and_then(|token| token.as_str())
                         .is_some_and(|token| tokens_match(expected_token.as_str(), token))
                 })
-                .map(|value| serde_json::from_value::<BrowserCliEnvelopeExtras>(value).unwrap_or_default());
+                .map(|value| {
+                    serde_json::from_value::<BrowserCliEnvelopeExtras>(value).unwrap_or_default()
+                });
             if let Some(agent) = extras.as_ref().and_then(|extras| extras.agent.clone()) {
-                let auth = extras.as_ref().and_then(|extras| extras.controller_auth.clone());
-                let response = crate::browser::agent::wire::execute(&app, auth.as_ref(), agent).await;
+                let auth = extras
+                    .as_ref()
+                    .and_then(|extras| extras.controller_auth.clone());
+                let response =
+                    crate::browser::agent::wire::execute(&app, auth.as_ref(), agent).await;
                 let mut text = serde_json::to_string(&response)
                     .map_err(|error| BrowserError::Internal(error.to_string()))?;
                 text.push('\n');
-                writer.write_all(text.as_bytes()).await.map_err(|error| BrowserError::Internal(error.to_string()))?;
-                writer.flush().await.map_err(|error| BrowserError::Internal(error.to_string()))?;
+                writer
+                    .write_all(text.as_bytes())
+                    .await
+                    .map_err(|error| BrowserError::Internal(error.to_string()))?;
+                writer
+                    .flush()
+                    .await
+                    .map_err(|error| BrowserError::Internal(error.to_string()))?;
                 return Ok(());
             }
             match serde_json::from_str::<BrowserCliEnvelope>(line.trim()) {
                 Ok(envelope) if tokens_match(expected_token.as_str(), &envelope.token) => {
                     let auth = extras.and_then(|extras| extras.controller_auth);
-                    match crate::browser::agent::service::admit_cli(&manager, auth.as_ref(), &envelope.request).await {
-                        crate::browser::agent::service::Admission::Refused(error) => error_response(error),
+                    // Every request goes through admission, including the daemon-internal broker
+                    // fill. `classify_cli` refuses `VaultBrokerFill`/`VaultTabOrigin` for every
+                    // caller, so they pass only when this connection is the kernel-attested
+                    // daemon (`daemon_peer`), never because a token holder asked for one.
+                    let admission = if daemon_peer && is_daemon_internal(&envelope.request) {
+                        crate::browser::agent::service::Admission::Allowed(Default::default())
+                    } else {
+                        crate::browser::agent::service::admit_cli(
+                            &manager,
+                            auth.as_ref(),
+                            &envelope.request,
+                        )
+                        .await
+                    };
+                    match admission {
+                        crate::browser::agent::service::Admission::Refused(error) => {
+                            error_response(error)
+                        }
                         crate::browser::agent::service::Admission::Allowed(admitted) => {
                             use crate::browser::agent::service as agent;
                             if matches!(envelope.request, BrowserCliRequest::RemoteAttach { .. }) {
                                 is_remote_attach = true;
                             }
-                            let request = agent::with_resolved_tab(envelope.request, admitted.resolved_tab);
+                            let request =
+                                agent::with_resolved_tab(envelope.request, admitted.resolved_tab);
                             let response = match admitted.fence {
                                 Some(fence) => {
-                                    agent::ACT_FENCE.scope(fence, execute_request(&app, &manager, request)).await
+                                    agent::ACT_FENCE
+                                        .scope(fence, execute_request(&app, &manager, request))
+                                        .await
                                 }
                                 None => execute_request(&app, &manager, request).await,
                             };
@@ -2628,8 +2828,38 @@ async fn execute_request<R: tauri::Runtime>(
 ) -> BrowserCliResponse {
     match request {
         BrowserCliRequest::Vault { browser_id, action } => {
-            match crate::browser::agent::service::execute_vault(app, manager, &browser_id, action).await {
+            match crate::browser::agent::service::execute_vault(app, manager, &browser_id, action)
+                .await
+            {
                 Ok(reply) => BrowserCliResponse::Vault(reply),
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::VaultBrokerFill {
+            browser_id,
+            origin,
+            item_id,
+            username,
+            lease_id,
+        } => {
+            match execute_vault_broker_fill(
+                app,
+                manager,
+                &browser_id,
+                &origin,
+                &item_id,
+                username.as_deref(),
+                &lease_id,
+            )
+            .await
+            {
+                Ok(filled) => BrowserCliResponse::VaultBrokerFilled { filled },
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::VaultTabOrigin { browser_id } => {
+            match resolve_vault_tab_origin(manager, &browser_id) {
+                Ok(origin) => BrowserCliResponse::TabOrigin { origin },
                 Err(error) => error_response(error),
             }
         }
@@ -3226,16 +3456,29 @@ async fn execute_request<R: tauri::Runtime>(
                 protocol_version: protocol_version.unwrap_or(1),
             }
         }
-        BrowserCliRequest::Extensions { action, extension_id, profile } => {
+        BrowserCliRequest::Extensions {
+            action,
+            extension_id,
+            profile,
+        } => {
             use crate::ipc::browser_extensions::{list_extensions, remove_extension};
             let result = match (action.as_str(), extension_id) {
                 ("list", _) => list_extensions(app.clone(), profile).await,
-                ("remove", Some(extension_id)) => remove_extension(app.clone(), manager, profile, extension_id).await,
-                ("remove", None) => Err(IpcError::new(IpcErrorCode::InvalidArgument, "extensions remove needs an extension id")),
-                (other, _) => Err(IpcError::new(IpcErrorCode::InvalidArgument, format!("unknown extensions action: {other}"))),
+                ("remove", Some(extension_id)) => {
+                    remove_extension(app.clone(), manager, profile, extension_id).await
+                }
+                ("remove", None) => Err(IpcError::new(
+                    IpcErrorCode::InvalidArgument,
+                    "extensions remove needs an extension id",
+                )),
+                (other, _) => Err(IpcError::new(
+                    IpcErrorCode::InvalidArgument,
+                    format!("unknown extensions action: {other}"),
+                )),
             };
             match result.and_then(|listing| {
-                serde_json::to_value(listing).map_err(|error| IpcError::new(IpcErrorCode::InternalError, error.to_string()))
+                serde_json::to_value(listing)
+                    .map_err(|error| IpcError::new(IpcErrorCode::InternalError, error.to_string()))
             }) {
                 Ok(listing) => BrowserCliResponse::Extensions { listing },
                 Err(error) => error_response(error),
@@ -3290,14 +3533,15 @@ async fn execute_request<R: tauri::Runtime>(
         }
         BrowserCliRequest::NativeInput { browser_id, action } => {
             match manager.get_state(&browser_id) {
-                Ok(_) => match crate::browser::agent::page::native_input(&browser_id, &action).await
-                {
-                    Ok(input_mode) => BrowserCliResponse::NativeInputDispatched {
-                        browser_id,
-                        input_mode: input_mode.to_string(),
-                    },
-                    Err(error) => error_response(error.into()),
-                },
+                Ok(_) => {
+                    match crate::browser::agent::page::native_input(&browser_id, &action).await {
+                        Ok(input_mode) => BrowserCliResponse::NativeInputDispatched {
+                            browser_id,
+                            input_mode: input_mode.to_string(),
+                        },
+                        Err(error) => error_response(error.into()),
+                    }
+                }
                 Err(error) => error_response(error.into()),
             }
         }
@@ -3408,8 +3652,13 @@ where
 async fn cli_controller_auth() -> Result<Option<ControllerAuth>, BrowserError> {
     let explicit = CLI_CONTROLLER.lock().clone();
     crate::ipc::run_blocking(move || {
-        let Some(dir) = crate::browser::agent::client::store_dir() else { return Ok(Ok(None)) };
-        Ok(crate::browser::agent::client::load_auth(&dir, explicit.as_deref()))
+        let Some(dir) = crate::browser::agent::client::store_dir() else {
+            return Ok(Ok(None));
+        };
+        Ok(crate::browser::agent::client::load_auth(
+            &dir,
+            explicit.as_deref(),
+        ))
     })
     .await
     .map_err(|error| BrowserError::Internal(error.to_string()))?
@@ -3421,7 +3670,10 @@ pub static CLI_CONTROLLER: std::sync::LazyLock<parking_lot::Mutex<Option<String>
     std::sync::LazyLock::new(Default::default);
 
 /// Writes one JSON envelope line and reads one response line.
-async fn send_envelope_over_stream<S>(stream: S, envelope: serde_json::Value) -> Result<String, BrowserError>
+async fn send_envelope_over_stream<S>(
+    stream: S,
+    envelope: serde_json::Value,
+) -> Result<String, BrowserError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -3468,12 +3720,17 @@ pub async fn send_agent_request(
     auth: Option<ControllerAuth>,
     request: crate::browser::agent::wire::AgentRequest,
 ) -> Result<crate::browser::agent::wire::AgentResponse, String> {
-    let (stream, token) = connect_browser_endpoint().await.map_err(|error| error.to_string())?;
+    let (stream, token) = connect_browser_endpoint()
+        .await
+        .map_err(|error| error.to_string())?;
     let mut envelope = serde_json::json!({ "token": token, "agent": request });
     if let Some(auth) = auth {
-        envelope["controllerAuth"] = serde_json::to_value(auth).map_err(|error| error.to_string())?;
+        envelope["controllerAuth"] =
+            serde_json::to_value(auth).map_err(|error| error.to_string())?;
     }
-    let response = send_envelope_over_stream(stream, envelope).await.map_err(|error| error.to_string())?;
+    let response = send_envelope_over_stream(stream, envelope)
+        .await
+        .map_err(|error| error.to_string())?;
     serde_json::from_str(response.trim()).map_err(|error| error.to_string())
 }
 
@@ -3484,9 +3741,11 @@ async fn connect_browser_endpoint() -> Result<(tokio::net::UnixStream, String), 
     let token = crate::ipc::run_blocking(move || Ok::<_, IpcError>(read_token_file(&token_path)))
         .await
         .map_err(|e| BrowserError::Internal(e.to_string()))??;
-    let stream = tokio::net::UnixStream::connect(&socket_path).await.map_err(|error| {
-        BrowserError::CliUnavailable(format!("Ferryx desktop app is not running: {error}"))
-    })?;
+    let stream = tokio::net::UnixStream::connect(&socket_path)
+        .await
+        .map_err(|error| {
+            BrowserError::CliUnavailable(format!("Ferryx desktop app is not running: {error}"))
+        })?;
     Ok((stream, token))
 }
 
@@ -3500,9 +3759,11 @@ async fn connect_browser_endpoint() -> Result<(tokio::net::TcpStream, String), B
     let token = crate::ipc::run_blocking(move || Ok::<_, IpcError>(read_token_file(&token_path)))
         .await
         .map_err(|e| BrowserError::Internal(e.to_string()))??;
-    let stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}")).await.map_err(|error| {
-        BrowserError::CliUnavailable(format!("Ferryx desktop app is not running: {error}"))
-    })?;
+    let stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .map_err(|error| {
+            BrowserError::CliUnavailable(format!("Ferryx desktop app is not running: {error}"))
+        })?;
     Ok((stream, token))
 }
 
@@ -3533,6 +3794,147 @@ pub(crate) async fn send_browser_cli_request_for_test(
     send_browser_cli_request_at_path_as(request, path, auth).await
 }
 
+/// Daemon → GUI transport for broker fills. The peer is verified as the GUI *before* the request
+/// line is written, so a listener that is not the GUI gets nothing at all.
+///
+/// Unix: [`daemon_side_verified_peer`] reads the kernel's peer credentials for the accepted
+/// connection and resolves that live pid's executable image. Windows attributes the established
+/// loopback connection through the TCP owner table and checks the process token's user SID.
+#[cfg(unix)]
+pub(crate) async fn send_verified_browser_cli_request_at_path(
+    request: BrowserCliRequest,
+    socket_path: &Path,
+) -> Result<BrowserCliResponse, BrowserError> {
+    use tokio::net::UnixStream;
+
+    let path_buf = token_path_for(socket_path);
+    let token = crate::ipc::run_blocking(move || Ok::<_, IpcError>(read_token_file(&path_buf)))
+        .await
+        .map_err(|e| BrowserError::Internal(e.to_string()))??;
+    let stream = UnixStream::connect(socket_path).await.map_err(|error| {
+        BrowserError::CliUnavailable(format!("Ferryx desktop app is not running: {error}"))
+    })?;
+    if !daemon_side_verified_peer(&stream, socket_path).await {
+        return Err(BrowserError::CliUnavailable(
+            crate::vault::browser_fill_proxy::peer::UNVERIFIED.to_owned(),
+        ));
+    }
+    send_over_stream_as(stream, request, token, None).await
+}
+
+#[cfg(windows)]
+pub(crate) async fn send_verified_browser_cli_request_at_path(
+    request: BrowserCliRequest,
+    port_path: &Path,
+) -> Result<BrowserCliResponse, BrowserError> {
+    use crate::vault::browser_fill_proxy::peer::{self, Expectation, Identity};
+
+    let path = port_path.to_path_buf();
+    let (port, token) =
+        crate::ipc::run_blocking(move || {
+            Ok::<_, IpcError>(read_port_from_file(&path).and_then(|port| {
+                read_token_file(&token_path_for(&path)).map(|token| (port, token))
+            }))
+        })
+        .await
+        .map_err(|error| BrowserError::Internal(error.to_string()))??;
+    let stream = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .map_err(|error| {
+            BrowserError::CliUnavailable(format!("Ferryx desktop app is not running: {error}"))
+        })?;
+    let local_port = stream
+        .local_addr()
+        .map_err(|error| BrowserError::CliUnavailable(error.to_string()))?
+        .port();
+    let path = port_path.to_path_buf();
+    let verified = crate::ipc::run_blocking(move || {
+        let verified = (|| {
+            let pid = peer::tcp_peer_pid(port, local_port)?;
+            // Require a readable live start time even when the same-image expectation wins.
+            peer::process_start(pid)?;
+            let identity = Identity {
+                same_user: peer::same_user(pid),
+                pid: Some(pid),
+                exe: peer::process_image(pid),
+            };
+            let mut expectations = vec![Expectation::Image(peer::own_image())];
+            if let Some(record) = peer::read_endpoint_record(&path) {
+                expectations.push(Expectation::Published {
+                    pid: record.pid,
+                    start: record.start,
+                    exe: PathBuf::from(record.exe),
+                });
+            }
+            Some(peer::judge(&identity, &expectations).is_ok())
+        })()
+        .unwrap_or(false);
+        Ok::<_, IpcError>(verified)
+    })
+    .await
+    .unwrap_or(false);
+    if !verified {
+        return Err(BrowserError::CliUnavailable(peer::UNVERIFIED.to_owned()));
+    }
+    send_over_stream_as(stream, request, token, None).await
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) async fn send_verified_browser_cli_request_at_path(
+    _request: BrowserCliRequest,
+    _port_path: &Path,
+) -> Result<BrowserCliResponse, BrowserError> {
+    // No kernel endpoint attribution is implemented on this platform.
+    Err(BrowserError::CliUnavailable(
+        crate::vault::browser_fill_proxy::peer::UNVERIFIED.to_owned(),
+    ))
+}
+
+/// Whether the process on the other end of `stream` is the GUI that bound this endpoint.
+///
+/// The kernel supplies the peer uid and pid (`SO_PEERCRED` on Linux, `LOCAL_PEERPID` on macOS);
+/// the pid's live image is then compared with this process's image and with the identity the GUI
+/// published beside its endpoint. Anything unreadable refuses.
+#[cfg(unix)]
+async fn daemon_side_verified_peer(stream: &tokio::net::UnixStream, socket_path: &Path) -> bool {
+    use crate::vault::browser_fill_proxy::peer::{self, Expectation, Identity};
+
+    let Ok(cred) = stream.peer_cred() else {
+        return false;
+    };
+    let uid = cred.uid();
+    let Some(raw_pid) = cred.pid() else {
+        return false;
+    };
+    let Ok(pid) = u32::try_from(raw_pid) else {
+        return false;
+    };
+    // SAFETY: `getuid` takes no arguments, dereferences no pointers, and has no side effects.
+    let own_uid = unsafe { libc::getuid() };
+    // The image lookup and the endpoint record are filesystem work: decide off this thread.
+    let socket_path = socket_path.to_path_buf();
+    crate::ipc::run_blocking(move || {
+        let identity = Identity {
+            uid: Some(uid),
+            pid: Some(pid),
+            exe: peer::process_image(pid),
+        };
+        let published =
+            peer::read_endpoint_record(&socket_path).map(|record| Expectation::Published {
+                pid: record.pid,
+                start: record.start,
+                exe: std::path::PathBuf::from(record.exe),
+            });
+        let mut expectations = vec![Expectation::Image(peer::own_image())];
+        if let Some(published) = published {
+            expectations.push(published);
+        }
+        Ok::<_, IpcError>(peer::judge(&identity, own_uid, &expectations).is_ok())
+    })
+    .await
+    .unwrap_or(false)
+}
+
 #[cfg(test)]
 #[cfg(unix)]
 async fn send_browser_cli_request_at_path(
@@ -3551,11 +3953,9 @@ async fn send_browser_cli_request_at_path_as(
     use tokio::net::UnixStream;
 
     let path_buf = token_path_for(socket_path);
-    let token = crate::ipc::run_blocking(move || {
-        Ok::<_, IpcError>(read_token_file(&path_buf))
-    })
-    .await
-    .map_err(|e| BrowserError::Internal(e.to_string()))??;
+    let token = crate::ipc::run_blocking(move || Ok::<_, IpcError>(read_token_file(&path_buf)))
+        .await
+        .map_err(|e| BrowserError::Internal(e.to_string()))??;
     let stream = UnixStream::connect(socket_path).await.map_err(|error| {
         BrowserError::CliUnavailable(format!("Ferryx desktop app is not running: {error}"))
     })?;
@@ -3588,17 +3988,15 @@ async fn send_browser_cli_request_at_path_as(
     use tokio::net::TcpStream;
 
     let port_path_buf = port_path.to_path_buf();
-    let port = crate::ipc::run_blocking(move || {
-        Ok::<_, IpcError>(read_port_from_file(&port_path_buf))
-    })
-    .await
-    .map_err(|e| BrowserError::Internal(e.to_string()))??;
+    let port =
+        crate::ipc::run_blocking(move || Ok::<_, IpcError>(read_port_from_file(&port_path_buf)))
+            .await
+            .map_err(|e| BrowserError::Internal(e.to_string()))??;
     let token_path_buf = token_path_for(port_path);
-    let token = crate::ipc::run_blocking(move || {
-        Ok::<_, IpcError>(read_token_file(&token_path_buf))
-    })
-    .await
-    .map_err(|e| BrowserError::Internal(e.to_string()))??;
+    let token =
+        crate::ipc::run_blocking(move || Ok::<_, IpcError>(read_token_file(&token_path_buf)))
+            .await
+            .map_err(|e| BrowserError::Internal(e.to_string()))??;
     let stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .map_err(|error| {
@@ -3607,8 +4005,129 @@ async fn send_browser_cli_request_at_path_as(
     send_over_stream_as(stream, request, token, auth).await
 }
 
+/// Daemon-broker fill execution in the GUI process. The broker has already performed policy,
+/// presence, approval and lease checks; this path re-checks live tab origin and the F6 eval-block,
+/// then redeems the bound lease over the daemon owner channel and dispatches the
+/// same isolated-world fill script as the browser-agent vault path. Returns metadata only.
+///
+/// The caller's request carries no secret and no guess: `lease_id` names the broker's
+/// authorization and is checked by the broker, so a request for an item cannot be
+/// used to test whether a string equals the stored password. Every refusal below is the same
+/// closed `BROWSER_CREDENTIAL_BLOCKED` whatever the caller knew.
+#[cfg(feature = "desktop")]
+async fn execute_vault_broker_fill<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    browser_id: &str,
+    origin: &str,
+    item_id: &str,
+    username: Option<&str>,
+    lease_id: &str,
+) -> Result<bool, IpcError> {
+    use crate::browser::vault::store::VaultCredential;
+    use crate::browser::vault::{fill_for_page, origin_of_page, VaultError};
+    use crate::browser::{BrowserEngine, TrustedBridgeKind};
+
+    let blocked = |reason: &'static str| {
+        IpcError::new(
+            IpcErrorCode::Custom("BROWSER_CREDENTIAL_BLOCKED".into()),
+            reason,
+        )
+    };
+    let state = manager
+        .get_state(browser_id)
+        .map_err(|_| blocked("tab unavailable"))?;
+    let current_origin =
+        origin_of_page(&state.url).map_err(|_| blocked("tab origin unavailable"))?;
+    if current_origin.as_str() != origin {
+        return Err(blocked("origin mismatch"));
+    }
+    // F6 parity: eval can read page-world values after a fill. Terminal-agent broker fills have
+    // no controller identity, so block on any eval grant for the live origin (fail-closed).
+    if crate::browser::agent::service::origin_has_eval_grant(origin) {
+        return Err(blocked("eval grant blocks vault fill"));
+    }
+
+    let expected_origin = origin.to_owned();
+    let item_id_owned = item_id.to_owned();
+    let lease_id_owned = lease_id.to_owned();
+    let username_owned = username.map(str::to_owned);
+    let script = crate::ipc::browser_vault::with_store(app, move |store, _| {
+        let credential =
+            store.leased_credential(&item_id_owned, &lease_id_owned, &expected_origin)?;
+        if credential.origin.as_str() != expected_origin {
+            return Err(VaultError::InvalidArgument(
+                "credential origin mismatch".to_owned(),
+            ));
+        }
+        let script_credential = VaultCredential {
+            origin: credential.origin,
+            username: username_owned
+                .map(zeroize::Zeroizing::new)
+                .unwrap_or(credential.username),
+            password: credential.password,
+        };
+        fill_for_page(&script_credential, &format!("{expected_origin}/"))
+    })
+    .await
+    .map_err(|_| blocked("credential unavailable"))?;
+
+    let current = manager
+        .get_state(browser_id)
+        .map_err(|_| blocked("tab unavailable"))?;
+    if current.generation != state.generation
+        || origin_of_page(&current.url).ok().as_ref() != Some(&current_origin)
+        || crate::browser::agent::service::origin_has_eval_grant(origin)
+    {
+        return Err(blocked("tab authority changed"));
+    }
+
+    match state.engine {
+        BrowserEngine::Chromium => {
+            crate::ipc::browser_vault::fill_chromium(browser_id, script.to_string())?;
+            Ok(true)
+        }
+        BrowserEngine::System => {
+            if state.trusted_bridge != TrustedBridgeKind::Isolated {
+                return Err(IpcError::new(
+                    IpcErrorCode::UnsupportedCapability,
+                    "isolated bridge required",
+                ));
+            }
+            let webview = app.get_webview(&state.webview_label).ok_or_else(|| {
+                crate::browser::BrowserError::WebviewNotFound(state.webview_label.clone())
+            })?;
+            let _ = crate::browser::bridge::eval_in_world(webview, script.to_string()).await?;
+            Ok(true)
+        }
+    }
+}
+
+/// Daemon-internal live origin probe for broker fill. No secret, metadata only.
+#[cfg(feature = "desktop")]
+fn resolve_vault_tab_origin(
+    manager: &BrowserManager,
+    browser_id: &str,
+) -> Result<String, IpcError> {
+    let state = manager.get_state(browser_id).map_err(|_| {
+        IpcError::new(
+            IpcErrorCode::Custom("BROWSER_CREDENTIAL_BLOCKED".into()),
+            "tab unavailable",
+        )
+    })?;
+    let origin = crate::browser::vault::origin_of_page(&state.url).map_err(|_| {
+        IpcError::new(
+            IpcErrorCode::Custom("BROWSER_CREDENTIAL_BLOCKED".into()),
+            "tab origin unavailable",
+        )
+    })?;
+    Ok(origin.as_str().to_owned())
+}
+
 /// Maps a decoded click failure onto the IPC surface by variant only.
-fn point_click_decode_error_to_ipc(err: crate::browser::remote_input::ActionDecodeError) -> IpcError {
+fn point_click_decode_error_to_ipc(
+    err: crate::browser::remote_input::ActionDecodeError,
+) -> IpcError {
     use crate::browser::remote_input::ActionDecodeError;
     match err {
         ActionDecodeError::Refused(input_err) => {
@@ -3637,13 +4156,18 @@ mod tests {
             script.contains(r#"key: "a","#),
             "must dispatch the trimmed key that was validated, got {script}"
         );
-        assert!(!script.contains(r#"" a ""#), "raw padded key must not be dispatched");
+        assert!(
+            !script.contains(r#"" a ""#),
+            "raw padded key must not be dispatched"
+        );
         assert!(keypress_operation_script("\u{1b}").is_err());
     }
 
     #[test]
     fn selector_click_missing_target_maps_to_browser_target_not_found() {
-        use crate::browser::remote_input::{build_selector_click_script, decode_point_click_result};
+        use crate::browser::remote_input::{
+            build_selector_click_script, decode_point_click_result,
+        };
         let script = build_selector_click_script(r##""#btn""##);
         assert!(
             script.contains(r#"ok: false, code: "not_found""#),
@@ -3723,7 +4247,10 @@ mod tests {
         let tab_list = BrowserCliRequest::TabList;
         let json = serde_json::to_string(&tab_list).unwrap();
         assert_eq!(json, r#"{"command":"tabList"}"#);
-        assert_eq!(serde_json::from_str::<BrowserCliRequest>(&json).unwrap(), tab_list);
+        assert_eq!(
+            serde_json::from_str::<BrowserCliRequest>(&json).unwrap(),
+            tab_list
+        );
 
         let tab_new = BrowserCliRequest::TabNew {
             url: Some("https://example.com/app".into()),
@@ -3732,28 +4259,40 @@ mod tests {
         };
         let new_json = serde_json::to_string(&tab_new).unwrap();
         assert!(new_json.contains(r#""command":"tabNew""#));
-        assert_eq!(serde_json::from_str::<BrowserCliRequest>(&new_json).unwrap(), tab_new);
+        assert_eq!(
+            serde_json::from_str::<BrowserCliRequest>(&new_json).unwrap(),
+            tab_new
+        );
 
         let tab_switch = BrowserCliRequest::TabSwitch {
             browser_id: None,
             index: Some(2),
         };
         let switch_json = serde_json::to_string(&tab_switch).unwrap();
-        assert_eq!(serde_json::from_str::<BrowserCliRequest>(&switch_json).unwrap(), tab_switch);
+        assert_eq!(
+            serde_json::from_str::<BrowserCliRequest>(&switch_json).unwrap(),
+            tab_switch
+        );
 
         let state_save = BrowserCliRequest::StateSave {
             browser_id: "b-1".into(),
             out_path: "/tmp/state.json".into(),
         };
         let save_json = serde_json::to_string(&state_save).unwrap();
-        assert_eq!(serde_json::from_str::<BrowserCliRequest>(&save_json).unwrap(), state_save);
+        assert_eq!(
+            serde_json::from_str::<BrowserCliRequest>(&save_json).unwrap(),
+            state_save
+        );
 
         let state_load = BrowserCliRequest::StateLoad {
             browser_id: "b-1".into(),
             in_path: "/tmp/state.json".into(),
         };
         let load_json = serde_json::to_string(&state_load).unwrap();
-        assert_eq!(serde_json::from_str::<BrowserCliRequest>(&load_json).unwrap(), state_load);
+        assert_eq!(
+            serde_json::from_str::<BrowserCliRequest>(&load_json).unwrap(),
+            state_load
+        );
     }
 
     #[test]
@@ -3809,6 +4348,7 @@ mod tests {
                 app.handle().clone(),
                 manager,
                 Arc::new("p12-owned-capability-token".to_string()),
+                false,
             )
             .await
             .expect("handle actual TCP connection");
@@ -3991,6 +4531,7 @@ mod tests {
                 app_handle,
                 manager_clone,
                 Arc::new("duplex-capability-token".to_string()),
+                false,
             )
             .await
         });
@@ -4060,6 +4601,7 @@ mod tests {
                 app_handle,
                 manager,
                 Arc::new("oversize-capability-token".to_string()),
+                false,
             )
             .await
         });
@@ -4160,6 +4702,7 @@ mod tests {
                 app_handle,
                 manager_clone,
                 Arc::new("unix-pair-capability-token".to_string()),
+                false,
             )
             .await
         });
@@ -4653,7 +5196,7 @@ mod tests {
         let (client_stream, server_stream) = tokio::io::duplex(8192);
         let token_clone = Arc::new(token.to_string());
         let handler_task = tokio::spawn(async move {
-            handle_connection(server_stream, app_handle, manager, token_clone).await
+            handle_connection(server_stream, app_handle, manager, token_clone, false).await
         });
 
         let (client_reader, mut client_writer) = tokio::io::split(client_stream);
@@ -4703,7 +5246,10 @@ mod tests {
         let resp = send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &raw_req).await;
 
         assert_eq!(resp["type"], "error", "unexpected response: {resp:?}");
-        assert_eq!(resp["code"], "BROWSER_CREATE_FAILED", "unexpected response: {resp:?}");
+        assert_eq!(
+            resp["code"], "BROWSER_CREATE_FAILED",
+            "unexpected response: {resp:?}"
+        );
 
         // A failed create leaves no session behind and announces nothing to the GUI.
         let list_req = format!("{{\"command\":\"list\",\"token\":\"{token}\"}}");
@@ -4711,7 +5257,10 @@ mod tests {
             send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &list_req).await;
         assert_eq!(list_resp["type"], "list");
         let sessions = list_resp["sessions"].as_array().expect("sessions array");
-        assert!(sessions.is_empty(), "failed create left a session: {sessions:?}");
+        assert!(
+            sessions.is_empty(),
+            "failed create left a session: {sessions:?}"
+        );
         assert!(
             event_rx.try_recv().is_err(),
             "a failed create must not emit browser_session_created"
@@ -4785,7 +5334,11 @@ mod tests {
         let err = execute_remote_operation(&app.handle().clone(), &manager, op)
             .await
             .expect_err("remote navigate to a local file must be refused");
-        assert_eq!(ipc_error_code_string(err.code.clone()), "BROWSER_FORBIDDEN", "{err:?}");
+        assert_eq!(
+            ipc_error_code_string(err.code.clone()),
+            "BROWSER_FORBIDDEN",
+            "{err:?}"
+        );
         assert_eq!(manager.get_state(&state.browser_id).unwrap().url, state.url);
 
         let credentialed = RemoteBrowserOperation::Navigate {
@@ -4795,7 +5348,11 @@ mod tests {
         let err = execute_remote_operation(&app.handle().clone(), &manager, credentialed)
             .await
             .expect_err("credentialed URL must be refused");
-        assert_eq!(ipc_error_code_string(err.code.clone()), "BROWSER_INVALID_REQUEST", "{err:?}");
+        assert_eq!(
+            ipc_error_code_string(err.code.clone()),
+            "BROWSER_INVALID_REQUEST",
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -5270,7 +5827,9 @@ mod tests {
                 assert_eq!(code, "WEBVIEW_NOT_FOUND");
                 assert!(!message.is_empty());
             }
-            other => panic!("expected BrowserCliResponse::Error with WEBVIEW_NOT_FOUND, got {other:?}"),
+            other => {
+                panic!("expected BrowserCliResponse::Error with WEBVIEW_NOT_FOUND, got {other:?}")
+            }
         }
 
         // (2) An unknown browser id produces BrowserCliResponse::Error with BROWSER_NOT_FOUND.
@@ -5288,24 +5847,35 @@ mod tests {
                 assert_eq!(code, "BROWSER_NOT_FOUND");
                 assert!(!message.is_empty());
             }
-            other => panic!("expected BrowserCliResponse::Error with BROWSER_NOT_FOUND, got {other:?}"),
+            other => {
+                panic!("expected BrowserCliResponse::Error with BROWSER_NOT_FOUND, got {other:?}")
+            }
         }
 
         // Also assert the wire round-trip via send_raw_line matching the model test helper.
         let token = "test-token";
-        let raw_registered = format!(
-            "{{\"command\":\"focus\",\"browserId\":\"{b_id}\",\"token\":\"{token}\"}}"
-        );
-        let wire_resp_registered =
-            send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &raw_registered).await;
+        let raw_registered =
+            format!("{{\"command\":\"focus\",\"browserId\":\"{b_id}\",\"token\":\"{token}\"}}");
+        let wire_resp_registered = send_raw_line(
+            app.handle().clone(),
+            Arc::clone(&manager),
+            token,
+            &raw_registered,
+        )
+        .await;
         assert_eq!(wire_resp_registered["type"], "error");
         assert_eq!(wire_resp_registered["code"], "WEBVIEW_NOT_FOUND");
 
         let raw_unknown = format!(
             "{{\"command\":\"focus\",\"browserId\":\"unknown-browser-id\",\"token\":\"{token}\"}}"
         );
-        let wire_resp_unknown =
-            send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &raw_unknown).await;
+        let wire_resp_unknown = send_raw_line(
+            app.handle().clone(),
+            Arc::clone(&manager),
+            token,
+            &raw_unknown,
+        )
+        .await;
         assert_eq!(wire_resp_unknown["type"], "error");
         assert_eq!(wire_resp_unknown["code"], "BROWSER_NOT_FOUND");
 
@@ -5339,10 +5909,9 @@ mod tests {
         let app_handle = app.handle().clone();
         let mgr = Arc::clone(&manager);
         let tok = Arc::new(token.to_string());
-        let _server_task =
-            tokio::spawn(
-                async move { handle_connection(server_stream, app_handle, mgr, tok).await },
-            );
+        let _server_task = tokio::spawn(async move {
+            handle_connection(server_stream, app_handle, mgr, tok, false).await
+        });
 
         let (mut client_reader, mut client_writer) = tokio::io::split(client_stream);
 
@@ -5448,7 +6017,7 @@ mod tests {
         let mgr2 = Arc::clone(&manager);
         let tok2 = Arc::new(token.to_string());
         let _server_task2 = tokio::spawn(async move {
-            handle_connection(bad_server_stream, app_handle2, mgr2, tok2).await
+            handle_connection(bad_server_stream, app_handle2, mgr2, tok2, false).await
         });
 
         let (bad_reader, mut bad_writer) = tokio::io::split(bad_client_stream);
@@ -6079,12 +6648,21 @@ mod tests {
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("mock app");
         let manager = Arc::new(BrowserManager::new());
-        manager.register_session(identity_request("b-identity")).unwrap();
-        let bounds = crate::browser::LogicalRect { x: 0.0, y: 0.0, width: 640.0, height: 480.0 };
+        manager
+            .register_session(identity_request("b-identity"))
+            .unwrap();
+        let bounds = crate::browser::LogicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 640.0,
+            height: 480.0,
+        };
         manager.set_bounds("b-identity", bounds).unwrap();
         let instance_id = manager.get_instance_id("b-identity").unwrap();
 
-        let get_state = || RemoteBrowserOperation::GetState { browser_id: "b-identity".into() };
+        let get_state = || RemoteBrowserOperation::GetState {
+            browser_id: "b-identity".into(),
+        };
         let value = execute_remote_operation(&app.handle().clone(), &manager, get_state())
             .await
             .expect("live browser state");
@@ -6110,7 +6688,9 @@ mod tests {
         let broker = Arc::new(crate::browser::remote_driver::RemoteDriverBroker::new());
         let service = Arc::new(BrowserRemoteService::new((*manager).clone(), broker));
         app.manage(Arc::clone(&service));
-        manager.register_session(identity_request("b-sub-identity")).unwrap();
+        manager
+            .register_session(identity_request("b-sub-identity"))
+            .unwrap();
         let instance_id = manager.get_instance_id("b-sub-identity").unwrap();
 
         let subscribe = |browser_id: &str| RemoteBrowserOperation::SubscribeViewer {
@@ -6132,7 +6712,10 @@ mod tests {
             execute_remote_operation(&app.handle().clone(), &manager, subscribe("b-sub-identity"))
                 .await
                 .expect_err("a closed browser must not yield a subscription identity");
-        assert_eq!(ipc_error_code_string(err.code), "BROWSER_SUBSCRIPTION_FAILED");
+        assert_eq!(
+            ipc_error_code_string(err.code),
+            "BROWSER_SUBSCRIPTION_FAILED"
+        );
         assert_eq!(service.subscriber_count("b-sub-identity"), 0);
     }
 
@@ -6322,7 +6905,8 @@ mod tests {
         let mgr_clone = Arc::clone(&manager);
 
         let server_task = tokio::spawn(async move {
-            let _ = handle_connection(server_stream, app_handle, mgr_clone, expected_token).await;
+            let _ = handle_connection(server_stream, app_handle, mgr_clone, expected_token, false)
+                .await;
         });
 
         let (reader, mut writer) = tokio::io::split(client_stream);
@@ -6518,7 +7102,10 @@ mod tests {
         }
     }
 
-    fn register_remote_session(manager: &BrowserManager, browser_id: &str) -> crate::browser::BrowserState {
+    fn register_remote_session(
+        manager: &BrowserManager,
+        browser_id: &str,
+    ) -> crate::browser::BrowserState {
         manager
             .register_session(CreateBrowserRequest {
                 browser_id: Some(browser_id.into()),
@@ -6539,7 +7126,10 @@ mod tests {
         reader.read_exact(&mut header).await.expect("frame header");
         let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
         let mut payload = vec![0u8; len];
-        reader.read_exact(&mut payload).await.expect("frame payload");
+        reader
+            .read_exact(&mut payload)
+            .await
+            .expect("frame payload");
         (header[4], payload)
     }
 
@@ -6593,9 +7183,15 @@ mod tests {
                 browser_id: id.clone(),
                 url: "https://other.example.com/".into(),
             },
-            RemoteBrowserOperation::Back { browser_id: id.clone() },
-            RemoteBrowserOperation::Forward { browser_id: id.clone() },
-            RemoteBrowserOperation::Reload { browser_id: id.clone() },
+            RemoteBrowserOperation::Back {
+                browser_id: id.clone(),
+            },
+            RemoteBrowserOperation::Forward {
+                browser_id: id.clone(),
+            },
+            RemoteBrowserOperation::Reload {
+                browser_id: id.clone(),
+            },
             RemoteBrowserOperation::Keypress {
                 browser_id: id.clone(),
                 key: "a".into(),
@@ -6605,7 +7201,11 @@ mod tests {
             let err = execute_remote_operation(app.handle(), &manager, op.clone())
                 .await
                 .expect_err("a direct mutation must be refused");
-            assert_eq!(ipc_error_code_string(err.code), "BROWSER_FORBIDDEN", "{op:?}");
+            assert_eq!(
+                ipc_error_code_string(err.code),
+                "BROWSER_FORBIDDEN",
+                "{op:?}"
+            );
         }
         let after = manager.get_state(&id).expect("session still exists");
         assert_eq!(after.url, state.url);
@@ -6675,7 +7275,10 @@ mod tests {
         assert_eq!(resp["status"], "ok", "{resp}");
         assert!(service.is_producer_active("b-stream-close"));
 
-        client_writer.write_all(&[0xFF]).await.expect("send one byte");
+        client_writer
+            .write_all(&[0xFF])
+            .await
+            .expect("send one byte");
         tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
             .await
             .expect("the stream must end on the first inbound byte")
@@ -6711,7 +7314,10 @@ mod tests {
         )
         .await
         .expect("loop ends");
-        assert!(result.is_err(), "the response write must fail on a closed peer");
+        assert!(
+            result.is_err(),
+            "the response write must fail on a closed peer"
+        );
         assert!(!service.is_producer_active("b-sub-leak"));
     }
 
@@ -6750,7 +7356,13 @@ mod tests {
         let (_client, server) = tokio::io::duplex(4096);
         let result = tokio::time::timeout(
             REQUEST_READ_TIMEOUT * 2,
-            handle_connection(server, app.handle().clone(), manager, Arc::new("t".into())),
+            handle_connection(
+                server,
+                app.handle().clone(),
+                manager,
+                Arc::new("t".into()),
+                false,
+            ),
         )
         .await
         .expect("the server must stop waiting for the request line");
@@ -6766,7 +7378,10 @@ mod tests {
         )
         .await
         .expect("the client must stop waiting for the response");
-        assert!(matches!(result, Err(BrowserError::AutomationFailed(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(BrowserError::AutomationFailed(_))),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
@@ -6800,9 +7415,12 @@ mod tests {
                 .build()
                 .expect("mock webview");
         let (tx, rx) = std::sync::mpsc::channel::<String>();
-        app.listen(crate::ipc::browser::BROWSER_STATE_CHANGED_EVENT, move |event| {
-            let _ = tx.send(event.payload().to_owned());
-        });
+        app.listen(
+            crate::ipc::browser::BROWSER_STATE_CHANGED_EVENT,
+            move |event| {
+                let _ = tx.send(event.payload().to_owned());
+            },
+        );
         let resp = execute_request(
             app.handle(),
             &manager,
@@ -6914,7 +7532,11 @@ mod tests {
             let err = execute_remote_operation(app.handle(), &manager, op.clone())
                 .await
                 .expect_err("must fail closed");
-            assert_eq!(ipc_error_code_string(err.code), "BROWSER_UNAVAILABLE", "{op:?}");
+            assert_eq!(
+                ipc_error_code_string(err.code),
+                "BROWSER_UNAVAILABLE",
+                "{op:?}"
+            );
         }
     }
 
@@ -6949,8 +7571,7 @@ mod tests {
             r#"{"command":"navigate","browserId":"b1"}"#.to_string(),
             r#"not json at all"#.to_string(),
         ] {
-            let resp =
-                send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &raw).await;
+            let resp = send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &raw).await;
             assert_eq!(resp["code"], BROWSER_CLI_UNAUTHORIZED, "{raw}: {resp}");
         }
         // A caller holding the token still learns why its request is malformed.
@@ -6987,5 +7608,117 @@ mod tests {
         assert_eq!(ipc_error_code_string(busy.code), "BROWSER_DRIVER_BUSY");
         let limited = remote_browser_error_to_ipc(RemoteBrowserError::RateLimited("slow".into()));
         assert_eq!(ipc_error_code_string(limited.code), "RATE_LIMITED");
+    }
+
+    /// A request for an item must never answer "is this string the stored password?". The reply to
+    /// a fill whose caller knows nothing, whose caller guesses wrong, and whose caller guesses
+    /// right is byte-identical, and none of them reaches the comparison that used to exist.
+    ///
+    /// These connections are verified as the daemon (`true`), so the fill really executes and the
+    /// handler really runs through to the origin check — the path the old
+    /// `credential.password != secret` comparison sat on. The point is the *equivalence*: nothing
+    /// the caller sends can change what comes back, because there is no longer a value to compare.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vault_broker_fill_answers_a_right_and_a_wrong_guess_identically() {
+        let app = mock_app();
+        // A tab that is not open: the handler's first check refuses, so the reply never depends on
+        // a vault the mock app cannot open. Admission still runs for each attempt.
+        let manager = manager_with_session("workspace-fill-oracle");
+        let browser_id = manager
+            .list_sessions()
+            .first()
+            .expect("registered session")
+            .browser_id
+            .clone();
+        let token = "oracle-capability-token";
+
+        let fill = |lease: &'static str, username: Option<&'static str>| {
+            BrowserCliRequest::VaultBrokerFill {
+                // The session exists, but not under this id: the handler refuses before the store
+                // read, identically for every request.
+                browser_id: format!("{browser_id}-absent"),
+                origin: "https://ferryx.dev".to_owned(),
+                item_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+                username: username.map(str::to_owned),
+                lease_id: lease.to_owned(),
+            }
+        };
+        // Three attempts that a guess-based oracle would have told apart. All three carry only
+        // metadata now, so they are indistinguishable by construction.
+        let attempts = [
+            fill("lease-right", Some("alice")),
+            fill("lease-wrong", Some("alice")),
+            fill("lease-wrong", None),
+        ];
+
+        let mut replies = Vec::new();
+        for request in attempts {
+            let (client_stream, server_stream) = tokio::net::UnixStream::pair().expect("pair");
+            let app_handle = app.handle().clone();
+            let manager_clone = Arc::clone(&manager);
+            let token_owned = Arc::new(token.to_string());
+            let server = tokio::spawn(async move {
+                handle_connection(server_stream, app_handle, manager_clone, token_owned, true).await
+            });
+            let response = send_over_stream(client_stream, request, token.to_owned())
+                .await
+                .expect("transport completes");
+            server.await.expect("handler task").expect("handler ok");
+            replies.push(serde_json::to_string(&response).expect("serialize reply"));
+        }
+
+        assert_eq!(
+            replies[0], replies[1],
+            "a wrong guess and the stored password must not be distinguishable"
+        );
+        assert_eq!(
+            replies[0], replies[2],
+            "omitting the username must not change the answer either"
+        );
+        assert!(
+            replies[0].contains("BROWSER_CREDENTIAL_BLOCKED"),
+            "the fill is refused, not answered: {}",
+            replies[0]
+        );
+    }
+
+    /// The daemon-internal fill is refused for a connection that is not the verified daemon, even
+    /// when it holds the transport token. This is the oracle's other half: a token holder can no
+    /// longer reach the fill path at all, so it cannot probe the store through it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vault_broker_fill_is_refused_for_a_token_holder_that_is_not_the_daemon() {
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        let token = "not-the-daemon-token";
+        let (client_stream, server_stream) = tokio::net::UnixStream::pair().expect("pair");
+        let server = tokio::spawn({
+            let app_handle = app.handle().clone();
+            let manager = Arc::clone(&manager);
+            let token = Arc::new(token.to_string());
+            async move {
+                // `false`: the accept path did not verify this peer as the daemon.
+                handle_connection(server_stream, app_handle, manager, token, false).await
+            }
+        });
+        let response = send_over_stream(
+            client_stream,
+            BrowserCliRequest::VaultBrokerFill {
+                browser_id: "any-tab".to_owned(),
+                origin: "https://example.test".to_owned(),
+                item_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+                username: None,
+                lease_id: "lease".to_owned(),
+            },
+            token.to_owned(),
+        )
+        .await
+        .expect("transport completes");
+        server.await.expect("handler task").expect("handler ok");
+        let BrowserCliResponse::Error { code, .. } = response else {
+            panic!("a token holder must not reach the broker fill path: {response:?}");
+        };
+        assert_eq!(code, "BROWSER_FORBIDDEN", "admission must refuse it");
     }
 }

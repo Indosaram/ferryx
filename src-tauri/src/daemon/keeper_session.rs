@@ -14,7 +14,7 @@
 //! The keeper is a separate binary reached only across [`KeeperClient`]'s wire, so nothing here
 //! links keeper code and no terminal output is ever parsed on the keeper side.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -79,6 +79,16 @@ pub struct OwnershipRecord {
     /// adopted from discovery: it has a head, not a checkpoint.
     #[serde(default)]
     pub checkpoint_offset: u64,
+    /// The broker principal this pane's vault capability was minted for.
+    ///
+    /// The capability itself lives in the broker's store and survives a daemon exit, but the map
+    /// that named it (`PtyManager::keeper_vault_sessions`) is in-memory. A keeper-owned pane
+    /// outlives the daemon generation that spawned it, so without this field the successor has no
+    /// way to revoke the capability when the pane finally ends: it would stay live in the broker
+    /// for the rest of that store's life. Only the principal is recorded; the token is never
+    /// needed to revoke, because revocation is keyed by principal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_principal: Option<String>,
 }
 
 /// The durable ownership table. A missing file is an empty table: a user who never enabled the
@@ -103,6 +113,13 @@ pub struct OwnershipTable {
     /// checkpoint commits, and the request id must survive both untouched.
     #[serde(default)]
     pub spawn_requests: BTreeMap<String, String>,
+    /// Principals whose vault capability is live but whose revocation no broker has confirmed.
+    ///
+    /// Security-critical: "enqueued" is not "revoked". An entry is written before the broker is
+    /// asked and removed only on confirmation, so a daemon that dies mid-revocation cannot drop the
+    /// last reference to a live capability. Ordered, so atomic-replace writes stay byte-stable.
+    #[serde(default)]
+    pub pending_vault_revocations: BTreeSet<String>,
 }
 
 impl OwnershipTable {
@@ -121,6 +138,14 @@ impl OwnershipTable {
         self.spawn_requests
             .entry(session_id.to_string())
             .or_insert_with(|| request_id.to_string());
+    }
+
+    pub fn enqueue_vault_revocation(&mut self, principal: &str) {
+        self.pending_vault_revocations.insert(principal.to_owned());
+    }
+
+    pub fn dequeue_vault_revocation(&mut self, principal: &str) {
+        self.pending_vault_revocations.remove(principal);
     }
 
     pub fn keeper_owned(&self) -> Vec<&OwnershipRecord> {
@@ -353,6 +378,78 @@ impl OwnershipStore {
         table.forget(session_id);
         self.save(&table)?;
         Ok(table)
+    }
+
+    /// Records the broker principal a keeper-owned pane's capability was minted for.
+    ///
+    /// A no-op when the table holds no record for the session: the record is written by the spawn
+    /// that created the pane, and inventing one here would claim ownership this generation does
+    /// not have. A session whose record already names a principal keeps the newer value, because
+    /// the only writer is the spawn that minted it.
+    pub fn record_vault_principal(
+        &self,
+        session_id: &str,
+        principal: &str,
+    ) -> Result<(), OwnershipError> {
+        let _guard = self.transaction();
+        let mut table = self.load()?;
+        let Some(record) = table.sessions.get_mut(session_id) else {
+            return Ok(());
+        };
+        record.vault_principal = Some(principal.to_owned());
+        self.save(&table)
+    }
+
+    /// The principal recorded for a keeper-owned session, when one was.
+    pub fn vault_principal(&self, session_id: &str) -> Option<String> {
+        self.load()
+            .ok()?
+            .sessions
+            .get(session_id)
+            .and_then(|record| record.vault_principal.clone())
+    }
+
+    /// Drops a session's recorded principal once its capability has been revoked.
+    ///
+    /// A no-op when the table holds no record, so clearing an already-forgotten session cannot
+    /// resurrect an entry or fail a close.
+    pub fn clear_vault_principal(&self, session_id: &str) -> Result<(), OwnershipError> {
+        let _guard = self.transaction();
+        let mut table = self.load()?;
+        let Some(record) = table.sessions.get_mut(session_id) else {
+            return Ok(());
+        };
+        if record.vault_principal.take().is_none() {
+            return Ok(());
+        }
+        self.save(&table)
+    }
+
+    /// Records that `principal` still needs revoking. Called before any broker request.
+    pub fn enqueue_vault_revocation(&self, principal: &str) -> Result<(), OwnershipError> {
+        let _guard = self.transaction();
+        let mut table = self.load()?;
+        if !table.pending_vault_revocations.insert(principal.to_owned()) {
+            return Ok(());
+        }
+        self.save(&table)
+    }
+
+    /// Drops `principal` from the queue once a broker confirmed its revocation.
+    pub fn dequeue_vault_revocation(&self, principal: &str) -> Result<(), OwnershipError> {
+        let _guard = self.transaction();
+        let mut table = self.load()?;
+        if !table.pending_vault_revocations.remove(principal) {
+            return Ok(());
+        }
+        self.save(&table)
+    }
+
+    /// Every principal whose revocation is still owed, in sorted order.
+    pub fn pending_vault_revocations(&self) -> Vec<String> {
+        self.load()
+            .map(|table| table.pending_vault_revocations.into_iter().collect())
+            .unwrap_or_default()
     }
 
     /// Flips the enable flag. Existing sessions keep their recorded owner: the flip is a routing
@@ -907,6 +1004,7 @@ impl KeeperSessionHost {
             generation: None,
             created_at: now_millis(),
             checkpoint_offset: reply.sequence_offset,
+            vault_principal: None,
         };
         store.record(record.clone()).map_err(|error| {
             KeeperSessionError::Incompatible(format!("ownership not persisted: {error}"))
@@ -1259,6 +1357,16 @@ pub struct StartupDiscovery {
     /// Sessions the durable table expected but the keeper no longer holds: reported, never silently
     /// dropped, because their processes are gone with the keeper.
     pub vanished: Vec<String>,
+    /// The broker principals of those vanished sessions.
+    ///
+    /// Reconcile forgets a vanished record, which drops the only durable reference to its
+    /// capability. Returning the principals lets the caller revoke them while the broker still
+    /// holds the entries; without it a pane that died with its keeper would leave a live
+    /// capability behind forever.
+    ///
+    /// Reconcile also queues each of them in `pending_vault_revocations` in the same atomic save
+    /// that forgets the record, so the obligation is durable before any caller sees this list.
+    pub vanished_principals: Vec<String>,
 }
 
 impl StartupDiscovery {
@@ -1287,6 +1395,18 @@ pub fn reconcile_startup(
         .map(|record| record.session_id.clone())
         .filter(|session_id| !live.contains(session_id.as_str()))
         .collect();
+    // Collected before the forget below drops them: `forget` removes the record, and with it the
+    // only durable reference to a vanished pane's capability.
+    let vanished_principals: Vec<String> = vanished
+        .iter()
+        .filter_map(|session_id| table.sessions.get(session_id)?.vault_principal.clone())
+        .collect();
+    // Queued in the same save that forgets the records below. A crash right after this reconcile
+    // would otherwise leave the capabilities named only in the returned value, which is memory:
+    // the obligation has to outlive the process that discovered it.
+    for principal in &vanished_principals {
+        table.enqueue_vault_revocation(principal);
+    }
     for session_id in &vanished {
         table.forget(session_id);
     }
@@ -1314,6 +1434,10 @@ pub fn reconcile_startup(
                 // whatever the keeper retains, and a real checkpoint, if one exists, arrives with
                 // its own bytes and the gap that names where the suffix resumes.
                 checkpoint_offset: 0,
+                // Only a record the table never had reaches this branch. An existing record keeps
+                // the principal its spawning generation persisted, because the block below
+                // rewrites only the fields discovery reports.
+                vault_principal: None,
             });
         entry.owner = SessionOwner::Keeper;
         entry.epoch = view.epoch;
@@ -1326,6 +1450,7 @@ pub fn reconcile_startup(
     Ok(StartupDiscovery {
         sessions: views,
         vanished,
+        vanished_principals,
     })
 }
 
@@ -1789,6 +1914,13 @@ type RestoreHook = Arc<dyn Fn(&str, &[u8]) -> Result<(), String> + Send + Sync>;
 /// The reader of the receiver's cumulative published-byte counter for a session.
 type HubPublishedReader = Arc<dyn Fn(&str) -> Option<u64> + Send + Sync>;
 
+/// How a keeper session's vault capability is retired when the pane finally ends.
+///
+/// The vault module owns that knowledge, and this module must not depend on it: `vault` already
+/// depends on the daemon's runtime directory, so a direct call here would close a module cycle.
+/// The daemon wires the implementation in at startup instead.
+pub type KeeperVaultRevoker = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// The live keeper session runtime: one output pump per keeper-owned session, the checkpoint
 /// cadence, and the recovery path.
 ///
@@ -1830,6 +1962,9 @@ pub struct KeeperRuntime {
     /// [`KeeperOffsetBias`]). `None` on a runtime with no hub, which leaves the delivery offset as
     /// the only available answer.
     hub_published: HubPublishedReader,
+    /// How a keeper pane's vault capability is retired when the pane ends. A no-op until the daemon
+    /// wires the vault in, so a runtime with no vault simply revokes nothing.
+    vault_revoker: KeeperVaultRevoker,
 }
 
 /// The receiver a keeper session's bytes are pushed into, sized like a direct PTY's read channel.
@@ -1937,6 +2072,7 @@ impl KeeperRuntime {
             pump_epochs: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             wakes: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             hub_published: Arc::new(|_| None),
+            vault_revoker: Arc::new(|_| true),
         }
     }
 
@@ -1958,11 +2094,119 @@ impl KeeperRuntime {
     /// Installs the reader of the receiver's cumulative published-byte counter for a session.
     ///
     /// This is what lets a checkpoint name the offset its own serialized state covers instead of
-    /// This is what lets a checkpoint name the offset its own serialized state covers instead of
     /// the pump's byte count. Without it the pump cannot know where the hub has got to, and a
     /// checkpoint would have to be skipped rather than committed against a guessed offset.
     pub fn set_hub_published(&mut self, read: HubPublishedReader) {
         self.hub_published = read;
+    }
+
+    /// Installs the hook that retires a keeper pane's vault capability when the pane ends.
+    pub fn set_vault_revoker(&mut self, revoker: KeeperVaultRevoker) {
+        self.vault_revoker = revoker;
+    }
+
+    /// Records the principal a freshly spawned keeper pane's capability was minted for.
+    ///
+    /// Best-effort by design: a pane whose principal could not be recorded still runs, it just
+    /// cannot have its capability retired by a later generation. Failing the spawn instead would
+    /// trade a stale capability for a pane the user cannot open.
+    pub fn remember_vault_principal(&self, session_id: &str, principal: &str) {
+        if let Err(error) = self.ownership.store().record_vault_principal(session_id, principal) {
+            tracing::warn!(
+                session_id,
+                %error,
+                "keeper pane vault principal could not be recorded; its capability may outlive it"
+            );
+        }
+    }
+
+    /// Retires the recorded capability of a keeper pane that has just ended.
+    ///
+    /// The principal comes from the durable record, not from this process's memory, so a successor
+    /// that inherited the pane can revoke what a predecessor minted. The principal record is
+    /// dropped only after the revocation has been handed off durably, so a broker that is
+    /// momentarily unavailable leaves it in place for a retry rather than losing it.
+    ///
+    /// The principal is queued in `pending_vault_revocations` *before* the revoker runs, and
+    /// dequeued only when the revoker has taken durable ownership of the obligation. A revoker
+    /// that merely spawns asynchronous work reports `false`, so the entry stays queued and a crash
+    /// before the broker applies the revocation is retried rather than forgotten.
+    ///
+    /// Returns whether this runtime held a recorded principal for the session, which is what lets a
+    /// caller fall back to its own record when the durable write never landed.
+    #[must_use]
+    pub fn revoke_vault_capability(&self, session_id: &str) -> bool {
+        let store = self.ownership.store();
+        let Some(principal) = store.vault_principal(session_id) else {
+            return false;
+        };
+        if let Err(error) = store.enqueue_vault_revocation(&principal) {
+            // No durable queue entry, so this path cannot promise a retry. Report "not handled" so
+            // the caller falls back to its own in-memory principal instead of treating it as done.
+            tracing::warn!(
+                session_id,
+                %error,
+                "keeper pane vault revocation could not be queued durably"
+            );
+            return false;
+        }
+        if !(self.vault_revoker)(&principal) {
+            tracing::warn!(
+                session_id,
+                principal,
+                "keeper pane vault revocation was not handed off durably; it stays queued for retry"
+            );
+            return true;
+        }
+        if let Err(error) = store.dequeue_vault_revocation(&principal) {
+            tracing::warn!(
+                session_id,
+                %error,
+                "keeper pane vault revocation was handed off but could not be dequeued"
+            );
+        }
+        if let Err(error) = store.clear_vault_principal(session_id) {
+            tracing::warn!(
+                session_id,
+                %error,
+                "keeper pane vault principal could not be cleared after revocation"
+            );
+        }
+        true
+    }
+
+    /// Retries every revocation this table still owes, dropping each entry only once the revoker
+    /// accepted durable ownership of it.
+    ///
+    /// Runs at startup after the broker is published, because the queue is the only surviving
+    /// record of a capability whose pane and ownership record are both gone. A revoker that cannot
+    /// take the obligation leaves the entry in place for the next attempt instead of losing it.
+    ///
+    /// Returns the principals this pass handed off. It is not a claim that the broker applied them:
+    /// the revoker records them in the broker's own durable queue, which is what a crash now loses
+    /// nothing to, and that queue retries them.
+    pub fn replay_pending_vault_revocations(&self) -> Vec<String> {
+        let store = self.ownership.store();
+        let mut handed_off = Vec::new();
+        for principal in store.pending_vault_revocations() {
+            if !(self.vault_revoker)(&principal) {
+                tracing::warn!(
+                    principal,
+                    "a queued vault revocation could not be handed off; it stays queued"
+                );
+                continue;
+            }
+            if let Err(error) = store.dequeue_vault_revocation(&principal) {
+                tracing::warn!(
+                    principal,
+                    %error,
+                    "a handed-off vault revocation could not be dequeued"
+                );
+                continue;
+            }
+            handed_off.push(principal);
+        }
+        handed_off
     }
 
     /// Installs the producer that supplies checkpoint state.
@@ -2151,6 +2395,21 @@ impl KeeperRuntime {
     /// decision a lookup rather than a guess.
     pub fn owns(&self, session_id: &str) -> bool {
         self.statuses.lock().contains_key(session_id)
+    }
+
+    /// True when the durable table records `session_id` as keeper-owned, whether or not this
+    /// generation has a pump for it.
+    ///
+    /// `owns` answers "where do this session's bytes go", which is only true once a pump exists. A
+    /// session reconciled from the durable table on this boot has no pump until it is attached, so
+    /// asking `owns` about it reports a live pane as unowned and lets a spawn claim its id.
+    pub fn holds_ownership_of(&self, session_id: &str) -> bool {
+        self.ownership
+            .store()
+            .load()
+            .ok()
+            .and_then(|table| table.owner_of(session_id))
+            == Some(SessionOwner::Keeper)
     }
 
     /// The epoch every verb for `session_id` must present: the one its pump holds.
@@ -2507,7 +2766,240 @@ mod tests {
             generation: Some("1.0.0".into()),
             created_at: 1,
             checkpoint_offset: 128,
+            vault_principal: None,
         }
+    }
+
+    #[test]
+    fn a_keeper_principal_survives_a_generation_change_and_is_revoked_once_on_exit() {
+        // The pane outlives the daemon generation that spawned it, so the principal has to cross
+        // that boundary on disk. A fresh store over the same path stands in for the successor.
+        let (dir, store) = temp_store();
+        store.record(keeper_record("durable")).expect("record");
+        store
+            .record_vault_principal("durable", "ferryx::durable")
+            .expect("record principal");
+
+        let successor = OwnershipStore::at(dir.path().join(OWNERSHIP_FILE_NAME));
+        assert_eq!(
+            successor.vault_principal("durable").as_deref(),
+            Some("ferryx::durable"),
+            "the successor generation must recover the principal from disk, not from memory"
+        );
+
+        let revoked = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let runtime = keeper_runtime_with_revoker(dir.path(), {
+            let revoked = Arc::clone(&revoked);
+            Arc::new(move |principal: &str| {
+                revoked.lock().push(principal.to_string());
+                true
+            })
+        });
+        assert!(
+            runtime.revoke_vault_capability("durable"),
+            "a held principal reports that it revoked"
+        );
+        assert_eq!(
+            revoked.lock().as_slice(),
+            ["ferryx::durable".to_string()].as_slice(),
+            "the recorded principal is the one revoked"
+        );
+        assert_eq!(
+            runtime.ownership().store().vault_principal("durable"),
+            None,
+            "a delivered revocation clears the record so it is not replayed"
+        );
+        assert!(
+            !runtime.revoke_vault_capability("durable"),
+            "a second exit of the same session revokes nothing"
+        );
+        assert_eq!(revoked.lock().len(), 1, "and never revokes twice");
+    }
+
+    #[test]
+    fn a_failed_revocation_keeps_the_principal_for_the_next_attempt() {
+        // The broker may be unreachable exactly when a pane dies. Dropping the principal then would
+        // strand a live capability with no remaining record of it.
+        let (dir, store) = temp_store();
+        store.record(keeper_record("retry")).expect("record");
+        store
+            .record_vault_principal("retry", "ferryx::retry")
+            .expect("record principal");
+        let runtime = keeper_runtime_with_revoker(dir.path(), Arc::new(|_: &str| false));
+
+        assert!(
+            runtime.revoke_vault_capability("retry"),
+            "an undelivered revocation still reports that a principal was held"
+        );
+        assert_eq!(
+            runtime.ownership().store().vault_principal("retry").as_deref(),
+            Some("ferryx::retry"),
+            "the principal must stay recorded for a later generation to retry"
+        );
+    }
+
+    #[test]
+    fn a_revocation_the_revoker_will_not_take_stays_queued_so_a_crash_cannot_lose_it() {
+        // A revoker that cannot take durable ownership reports `false`. Treating that as delivered
+        // is the defect this pins: the caller would drop its durable principal, and a crash before
+        // the broker applied the revocation would leave a live capability that nothing names.
+        let (dir, store) = temp_store();
+        store.record(keeper_record("crash")).expect("record");
+        store
+            .record_vault_principal("crash", "ferryx::crash")
+            .expect("record principal");
+        let runtime = keeper_runtime_with_revoker(dir.path(), Arc::new(|_: &str| false));
+
+        assert!(runtime.revoke_vault_capability("crash"));
+
+        let successor = OwnershipStore::at(dir.path().join(OWNERSHIP_FILE_NAME));
+        assert_eq!(
+            successor.pending_vault_revocations(),
+            ["ferryx::crash".to_string()],
+            "a revocation the revoker would not take must be on disk, not only in this process"
+        );
+        assert_eq!(
+            successor.vault_principal("crash").as_deref(),
+            Some("ferryx::crash"),
+            "and the principal record is kept too, so either path can retry it"
+        );
+    }
+
+    #[test]
+    fn a_confirmed_revocation_leaves_nothing_queued() {
+        let (dir, store) = temp_store();
+        store.record(keeper_record("done")).expect("record");
+        store
+            .record_vault_principal("done", "ferryx::done")
+            .expect("record principal");
+        let runtime = keeper_runtime_with_revoker(dir.path(), Arc::new(|_: &str| true));
+
+        assert!(runtime.revoke_vault_capability("done"));
+
+        let successor = OwnershipStore::at(dir.path().join(OWNERSHIP_FILE_NAME));
+        assert!(
+            successor.pending_vault_revocations().is_empty(),
+            "a confirmed revocation must not be replayed by the next generation"
+        );
+        assert_eq!(successor.vault_principal("done"), None);
+    }
+
+    #[test]
+    fn replay_drops_only_what_the_revoker_accepted_and_keeps_the_rest() {
+        // A generation that dies between queueing and confirmation leaves entries behind. The
+        // successor replays them, and must keep the ones it still cannot confirm.
+        let (dir, store) = temp_store();
+        store
+            .enqueue_vault_revocation("ferryx::confirmed")
+            .expect("queue");
+        store
+            .enqueue_vault_revocation("ferryx::stuck")
+            .expect("queue");
+        let runtime = keeper_runtime_with_revoker(
+            dir.path(),
+            Arc::new(|principal: &str| principal == "ferryx::confirmed"),
+        );
+
+        assert_eq!(
+            runtime.replay_pending_vault_revocations(),
+            ["ferryx::confirmed".to_string()],
+            "only the revocation the revoker took is reported as handed off"
+        );
+
+        let successor = OwnershipStore::at(dir.path().join(OWNERSHIP_FILE_NAME));
+        assert_eq!(
+            successor.pending_vault_revocations(),
+            ["ferryx::stuck".to_string()],
+            "a revocation the revoker would not take stays queued for the next attempt"
+        );
+    }
+
+    #[test]
+    fn a_readiness_transition_replays_the_keeper_queue_without_waiting_for_a_restart() {
+        // start_production replays once, but the broker can become ready again later (reattach/
+        // restart-after-abort) while queued revocations are still owed. The readiness hook is that
+        // event: firing it replays the queue the same way, with no timer.
+        let (dir, store) = temp_store();
+        store
+            .enqueue_vault_revocation("ferryx::queued")
+            .expect("queue");
+        let replayed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let replayed_hook = Arc::clone(&replayed);
+        let runtime = Arc::new(keeper_runtime_with_revoker(
+            dir.path(),
+            Arc::new(|_: &str| true),
+        ));
+        let hook_runtime = Arc::clone(&runtime);
+        let on_ready: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let handed_off = hook_runtime.replay_pending_vault_revocations();
+            replayed_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(handed_off);
+        });
+
+        on_ready();
+
+        assert_eq!(
+            *replayed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec!["ferryx::queued".to_string()]
+        );
+        let successor = OwnershipStore::at(dir.path().join(OWNERSHIP_FILE_NAME));
+        assert!(
+            successor.pending_vault_revocations().is_empty(),
+            "the readiness transition must drain the queue, not defer it to the next daemon generation"
+        );
+        let _ = runtime;
+    }
+
+    #[test]
+    fn a_vanished_principal_is_queued_by_the_same_save_that_forgets_it() {
+        // The returned `vanished_principals` is memory: a crash right after reconcile would lose a
+        // capability named only there. The obligation has to be durable before the caller sees it.
+        let (dir, store) = temp_store();
+        store.record(keeper_record("gone")).expect("record");
+        store
+            .record_vault_principal("gone", "ferryx::gone")
+            .expect("record principal");
+
+        let discovery = reconcile_startup(&store, Vec::new()).expect("reconcile");
+        assert_eq!(
+            discovery.vanished_principals,
+            ["ferryx::gone".to_string()]
+        );
+
+        let successor = OwnershipStore::at(dir.path().join(OWNERSHIP_FILE_NAME));
+        assert_eq!(
+            successor.pending_vault_revocations(),
+            ["ferryx::gone".to_string()],
+            "the vanished principal must survive a crash between reconcile and revocation"
+        );
+    }
+
+    #[test]
+    fn discovery_reports_the_principals_of_sessions_that_vanished() {
+        // Reconcile forgets a vanished record, so this is the only place the principal can still be
+        // named. Losing it would leave the capability live with nothing left to revoke it by.
+        let (_dir, store) = temp_store();
+        store.record(keeper_record("gone")).expect("record");
+        store
+            .record_vault_principal("gone", "ferryx::gone")
+            .expect("record principal");
+
+        let discovery = reconcile_startup(&store, Vec::new()).expect("reconcile");
+        assert_eq!(discovery.vanished, ["gone".to_string()]);
+        assert_eq!(
+            discovery.vanished_principals,
+            ["ferryx::gone".to_string()],
+            "the vanished pane's principal must be reported, not dropped with its record"
+        );
+        assert_eq!(
+            store.vault_principal("gone"),
+            None,
+            "and the record itself is gone"
+        );
     }
 
     #[test]
@@ -2777,6 +3269,18 @@ mod tests {
         let ownership = Arc::new(KeeperOwnership::new(store, CheckpointCadence::default()));
         let runtime = KeeperRuntime::new(KeeperSessionHost::new(dir.path()), ownership);
         (dir, runtime)
+    }
+
+    /// A runtime over the store at `dir`, with a scripted vault revoker.
+    fn keeper_runtime_with_revoker(
+        dir: &std::path::Path,
+        revoker: KeeperVaultRevoker,
+    ) -> KeeperRuntime {
+        let store = OwnershipStore::at(dir.join(OWNERSHIP_FILE_NAME));
+        let ownership = Arc::new(KeeperOwnership::new(store, CheckpointCadence::default()));
+        let mut runtime = KeeperRuntime::new(KeeperSessionHost::new(dir), ownership);
+        runtime.set_vault_revoker(revoker);
+        runtime
     }
 
     fn server_status(session_id: &str, epoch: u64) -> KeeperSessionStatus {

@@ -378,6 +378,9 @@ pub struct PtySessionSnapshot {
     pub hub_snapshot: Option<SessionHubSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspension_receipt: Option<SuspensionReceiptWire>,
+    /// Principal only. No capability or secret is serialized into a handover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_principal: Option<String>,
 }
 
 pub type PtyAdoptSnapshot = PtySessionSnapshot;
@@ -395,6 +398,7 @@ pub struct PtySessionExport {
     pub state: PtySessionState,
     pub hub_snapshot: Option<SessionHubSnapshot>,
     pub suspension_receipt: Option<SuspensionReceiptWire>,
+    pub vault_principal: Option<String>,
     pub master_raw_fd: std::os::fd::RawFd,
     pub master_fd: std::os::fd::OwnedFd,
 }
@@ -417,6 +421,7 @@ impl PtySessionExport {
             hub_snapshot: self.hub_snapshot.clone(),
             suspension_receipt: self.suspension_receipt.clone().filter(|receipt|
                 receipt.matches(self.pid, self.incarnation.as_deref())),
+            vault_principal: self.vault_principal.clone(),
         }
     }
 
@@ -441,6 +446,7 @@ impl PtySessionExport {
             state: snapshot.state,
             hub_snapshot: snapshot.hub_snapshot,
             suspension_receipt,
+            vault_principal: snapshot.vault_principal,
             master_raw_fd,
             master_fd,
         }
@@ -490,7 +496,10 @@ pub(crate) struct PtySessionConfig {
     /// the PTY session preserves session listing and CWD validation without abusing the
     /// exclusive writer lease used by agent/destructive-operation safety.
     pub worktree_path: Option<PathBuf>,
-
+    /// Broker identity minted for this pane. The principal crosses handover so the successor can
+    /// revoke it on final exit; the capability token stays in memory only and is never serialized.
+    pub vault_principal: Option<String>,
+    pub vault_capability: Option<String>,
 }
 
 /// Where a PTY reader thread currently is. Written by the reader loop and read by the handover
@@ -576,6 +585,9 @@ pub struct PtySession {
     reader_task: Arc<Mutex<Option<ReaderCompletion>>>,
     output_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     worktree_path: Option<PathBuf>,
+    vault_principal: Option<String>,
+    vault_capability: Option<String>,
+    vault_revoked: AtomicBool,
     reader_finished: Arc<AtomicBool>,
     /// Signalled once right after `reader_finished` is set, so the lifecycle watcher wakes
     /// immediately instead of on its next poll.
@@ -1081,6 +1093,9 @@ impl PtySession {
             reader_task: Arc::new(Mutex::new(Some(reader_task))),
             output_tx,
             worktree_path: config.worktree_path,
+            vault_principal: config.vault_principal,
+            vault_capability: config.vault_capability,
+            vault_revoked: AtomicBool::new(false),
             reader_finished,
             reader_finished_notify,
             reader_stop_requested,
@@ -1505,6 +1520,20 @@ impl PtySession {
     }
 
     pub const DEFAULT_PTY_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    pub fn vault_principal(&self) -> Option<&str> {
+        self.vault_principal.as_deref()
+    }
+
+    pub fn vault_capability(&self) -> Option<&str> {
+        self.vault_capability.as_deref()
+    }
+
+    /// Claims this session's one revocation. Natural exit and explicit close can race, but only
+    /// the winner may call the daemon's revoker.
+    pub fn claim_vault_revocation(&self) -> bool {
+        !self.vault_revoked.swap(true, Ordering::AcqRel)
+    }
 
     pub fn write_input(&self, data: &[u8]) -> Result<(), PtyError> {
         self.write_input_with_deadline(data, Self::DEFAULT_PTY_WRITE_TIMEOUT)
@@ -2355,6 +2384,7 @@ impl PtySession {
             hub_snapshot,
             suspension_receipt: self.suspension_receipt.lock().clone().filter(|receipt|
                 receipt.matches(pid, self.incarnation())),
+            vault_principal: self.vault_principal.clone(),
             master_raw_fd,
             master_fd,
         })
@@ -2570,6 +2600,9 @@ impl PtySession {
             })
         });
 
+        let adopted_vault_principal = snapshot.vault_principal.clone();
+        let adopted_vault_revoked = AtomicBool::new(adopted_vault_principal.is_none());
+
         let session = Self {
             input,
             input_gate: tokio::sync::Mutex::new(()),
@@ -2589,6 +2622,11 @@ impl PtySession {
             reader_task: Arc::new(Mutex::new(Some(reader_task))),
             output_tx,
             worktree_path: snapshot.worktree_path,
+            // Only the principal crosses the handover; the capability token never does. The
+            // successor owns the live lease and must revoke by principal when it finally exits.
+            vault_principal: adopted_vault_principal,
+            vault_capability: None,
+            vault_revoked: adopted_vault_revoked,
             reader_finished,
             reader_finished_notify,
             reader_stop_requested,
@@ -2829,9 +2867,12 @@ mod tests {
             state: PtySessionState::Running,
             hub_snapshot: None,
             suspension_receipt: None,
+            vault_principal: Some("ferryx:ws-roundtrip:test-roundtrip-id".to_string()),
         };
 
         let json = serde_json::to_string(&snapshot).expect("serialize snapshot");
+        assert!(json.contains("ferryx:ws-roundtrip:test-roundtrip-id"));
+        assert!(!json.contains("capability"));
         let decoded: PtySessionSnapshot = serde_json::from_str(&json).expect("deserialize snapshot");
         assert_eq!(decoded, snapshot);
     }

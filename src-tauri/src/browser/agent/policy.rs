@@ -200,6 +200,21 @@ pub fn classify_cli(request: &BrowserCliRequest) -> Result<Classification, Autho
             };
             Classification::new(tool, browser(browser_id))
         }
+        // Daemon-internal broker fill forwarded over the authenticated local browser CLI socket.
+        // It carries a secret and is never a normal browser-agent tool; reject at agent policy.
+        R::VaultBrokerFill { .. } => {
+            return Err(AuthorityError::Forbidden {
+                tool: None,
+                reason: "vault broker fill is daemon-internal",
+            })
+        }
+        // Daemon-internal live origin probe for broker fills. Metadata only, not a browser-agent tool.
+        R::VaultTabOrigin { .. } => {
+            return Err(AuthorityError::Forbidden {
+                tool: None,
+                reason: "vault broker fill is daemon-internal",
+            })
+        }
         R::List | R::TabList => Classification::new(ToolId::List, Target::Global),
         R::Identify => Classification::new(ToolId::Identify, Target::Global),
         R::Snapshot { browser_id } => Classification::new(ToolId::Snapshot, browser(browser_id)),

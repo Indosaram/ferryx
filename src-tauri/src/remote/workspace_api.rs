@@ -228,6 +228,7 @@ fn error(code: &str, request: &str) -> MachineError {
         retryable: matches!(
             code,
             "MACHINE_SERVICE_UNAVAILABLE"
+                | "CAPABILITY_UNAVAILABLE"
                 | "HOST_UNAVAILABLE"
                 | "TIMEOUT"
                 | "CAPACITY_EXCEEDED"
@@ -258,14 +259,16 @@ fn status(code: &str) -> u16 {
         | "OPERATION_RESULT_EXPIRED" => 409,
         "UNSUPPORTED_PATH" | "NOT_A_GIT_REPOSITORY" | "BASE_REF_UNAVAILABLE" => 422,
         "CAPACITY_EXCEEDED" => 429,
-        "MACHINE_SERVICE_UNAVAILABLE" => 503,
+        // A host that cannot serve the route at all answers the same 503 as one whose service is
+        // momentarily absent: the caller's next move is identical, retry elsewhere or later.
+        "MACHINE_SERVICE_UNAVAILABLE" | "CAPABILITY_UNAVAILABLE" => 503,
         "TIMEOUT" => 504,
         "PAYLOAD_TOO_LARGE" => 413,
         "PERMISSION_DENIED" => 403,
         _ => 400,
     }
 }
-fn response(s: u16, value: impl serde::Serialize) -> Response {
+pub(super) fn response(s: u16, value: impl serde::Serialize) -> Response {
     (
         StatusCode::from_u16(s).expect("HTTP status"),
         [("cache-control", "no-store")],
@@ -273,7 +276,7 @@ fn response(s: u16, value: impl serde::Serialize) -> Response {
     )
         .into_response()
 }
-fn failure(code: &str, id: &str) -> Response {
+pub(super) fn failure(code: &str, id: &str) -> Response {
     response(
         status(code),
         ErrorEnvelope {
@@ -281,7 +284,7 @@ fn failure(code: &str, id: &str) -> Response {
         },
     )
 }
-fn authorize(state: &RemoteGatewayState, headers: &HeaderMap) -> Result<String, String> {
+pub(super) fn authorize(state: &RemoteGatewayState, headers: &HeaderMap) -> Result<String, String> {
     let token = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())

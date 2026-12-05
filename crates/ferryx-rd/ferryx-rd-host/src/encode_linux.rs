@@ -666,10 +666,6 @@ fn base_video_context(
     encoder.set_frame_rate(Some((config.fps as i32, 1)));
     encoder.set_bit_rate(config.bitrate);
     encoder.set_max_bit_rate(config.bitrate);
-    // MJPEG rejects a rate control context that names a max rate but no buffer size
-    // ("Either both buffer size and max rate or neither must be specified"), which fails
-    // avcodec_open2 with EINVAL and made the software fallback unusable on Linux.
-    encoder.set_buffer_size(config.bitrate as i32);
     encoder.set_gop(if config.keyframe_interval == 0 {
         i32::MAX as u32
     } else {
@@ -677,9 +673,14 @@ fn base_video_context(
     });
     encoder.set_max_b_frames(0);
     encoder.set_threading(codec::threading::Config::count(1));
-    // SAFETY: encoder owns a valid live AVCodecContext pointer; color properties are populated prior to open.
+    // SAFETY: encoder owns a valid live AVCodecContext pointer; color properties and the
+    // rate-control buffer are populated prior to open. MJPEG refuses a context that names a
+    // max rate without a buffer size ("Either both buffer size and max rate or neither must
+    // be specified"), and avcodec_open2 failed with EINVAL because of it, which made the
+    // software fallback headless Linux needs unusable.
     unsafe {
         let ptr = encoder.as_mut_ptr();
+        (*ptr).rc_buffer_size = config.bitrate as i32;
         (*ptr).color_range = ffmpeg::ffi::AVColorRange::AVCOL_RANGE_JPEG;
         (*ptr).colorspace = ffmpeg::ffi::AVColorSpace::AVCOL_SPC_SMPTE170M;
         (*ptr).color_primaries = ffmpeg::ffi::AVColorPrimaries::AVCOL_PRI_SMPTE170M;

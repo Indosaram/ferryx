@@ -8,9 +8,9 @@ use ferryx_lib::cli::{
     run_session_cli, AccountCliError, LaunchMode, SESSION_EXIT_INVALID_OR_UNAVAILABLE,
 };
 
-const USAGE: &str = "ferryx-cli <up [--key-stdin|--key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]|service <install|status|uninstall> [--json]|daemon crash-report [--ips <path>] [--dsym <dir>] [--out <dir>] [--json]|agents|supervisor goal <set|show|mode|approve|discard|accept-revision|reject-revision>|supervisor setup --owner <p> --project <name> --repo-identity <id> --host <id> --git-common-dir <dir>|mcp|hub migrate --from-omo <db>|account <enroll|login>|cloud <create|list|stop|resume|delete|socket|exec|reconcile>|pair|remote|session <list|send --id <sessionId> <text>> [--json]|direct-trust|browser|file cp <src> <dst> [--json]|exec --host <id> -- <cmd...>|tunnel --host <id> -L <local:remote_host:remote_port>|theme <show|set|clear|guide>|mail import-maho [--from <dir>]|api <list|describe <command>>|--daemon>";
+const USAGE: &str = "ferryx-cli <up [--key-stdin|--key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]|service <install|status|uninstall> [--json]|daemon crash-report [--ips <path>] [--dsym <dir>] [--out <dir>] [--json]|agents|supervisor goal <set|show|mode|approve|discard|accept-revision|reject-revision>|supervisor setup --owner <p> --project <name> --repo-identity <id> --host <id> --git-common-dir <dir>|mcp|hub migrate --from-omo <db>|account <enroll|login>|cloud <create|list|stop|resume|delete|socket|exec|reconcile>|vault <mcp|list|add|edit|rm|reveal|request|exec|http|leases|revoke|policy|audit|import|devices|status|whoami>|pair|remote|session <list|send --id <sessionId> <text>> [--json]|direct-trust|browser|file cp <src> <dst> [--json]|exec --host <id> -- <cmd...>|tunnel --host <id> -L <local:remote_host:remote_port>|theme <show|set|clear|guide>|mail import-maho [--from <dir>]|api <list|describe <command>>|--daemon>";
 
-fn main() {
+fn main() -> std::process::ExitCode {
     // The daemon, the hub runtime and every relay command run from this binary; install the
     // rustls provider before any of them opens a TLS connection.
     ferryx_lib::install_crypto_provider();
@@ -27,7 +27,7 @@ fn main() {
         .is_some_and(|arg| matches!(arg.as_str(), "--version" | "-V" | "version"))
     {
         println!("{}", ferryx_lib::cli::cli_version_line());
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
     // An explicit help request is a success, not a usage error: installers and wrappers probe
     // `--help` to check that the binary runs at all.
@@ -36,7 +36,7 @@ fn main() {
         .is_some_and(|arg| matches!(arg.as_str(), "--help" | "-h" | "help"))
     {
         println!("{}\nUsage: {USAGE}", ferryx_lib::cli::cli_version_line());
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
     if args.get(1).is_some_and(|arg| arg == "rd-bridge") {
         std::process::exit(ferryx_lib::cli::run_rd_bridge_cli());
@@ -91,7 +91,7 @@ fn main() {
             .and_then(|cwd| parse_open_cli(&args, &cwd))
             .and_then(run_open_cli);
         match outcome {
-            Ok(()) => return,
+            Ok(()) => return std::process::ExitCode::SUCCESS,
             Err(error) => {
                 print_browser_cli_error("OPEN_CLI_FAILED", error);
                 std::process::exit(2);
@@ -109,7 +109,7 @@ fn main() {
             .map_err(AccountCliError::usage)
             .and_then(run_account_cli);
         match outcome {
-            Ok(()) => return,
+            Ok(()) => return std::process::ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("{error}");
                 std::process::exit(error.exit_code);
@@ -133,7 +133,7 @@ fn main() {
             std::process::exit(ferryx_lib::cli::host_ref::EXIT_REFUSED);
         };
         match ferryx_lib::cli::run_capabilities_cli(&host) {
-            Ok(()) => return,
+            Ok(()) => return std::process::ExitCode::SUCCESS,
             Err(refusal) => {
                 ferryx_lib::cli::print_browser_cli_error(refusal.code, refusal.message);
                 std::process::exit(ferryx_lib::cli::host_ref::EXIT_REFUSED);
@@ -152,7 +152,7 @@ fn main() {
                 })
                 .and_then(|command| ferryx_lib::cli::run_browser_cli_on_host(&host, command))
             {
-                Ok(()) => return,
+                Ok(()) => return std::process::ExitCode::SUCCESS,
                 Err(refusal) => {
                     ferryx_lib::cli::print_browser_cli_error(refusal.code, refusal.message);
                     std::process::exit(ferryx_lib::cli::host_ref::EXIT_REFUSED);
@@ -167,7 +167,7 @@ fn main() {
             parse_browser_cli(&args).and_then(run_browser_cli)
         };
         match outcome {
-            Ok(()) => return,
+            Ok(()) => return std::process::ExitCode::SUCCESS,
             Err(error) => {
                 print_browser_cli_error("BROWSER_CLI_INVALID_OR_UNAVAILABLE", error);
                 std::process::exit(2);
@@ -176,7 +176,7 @@ fn main() {
     }
     if group == Some("pair") {
         match parse_pair_cli(&args).and_then(run_pair_cli) {
-            Ok(ferryx_lib::cli::PairCliOutcome::Done) => return,
+            Ok(ferryx_lib::cli::PairCliOutcome::Done) => return std::process::ExitCode::SUCCESS,
             Ok(ferryx_lib::cli::PairCliOutcome::AccountLoginRequired) => {
                 eprintln!(
                     "ACCOUNT_LOGIN_REQUIRED: PIN issuance was retired. Sign in to the Ferryx account on the \
@@ -193,7 +193,7 @@ fn main() {
     }
     if group == Some("direct-trust") {
         match parse_direct_trust_cli(&args).and_then(run_direct_trust_cli) {
-            Ok(()) => return,
+            Ok(()) => return std::process::ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("{error}");
                 std::process::exit(1);
@@ -211,7 +211,7 @@ fn main() {
                 .cloned(),
         );
         match parse_join_cli(rest).and_then(|command| run_join_cli(command, json)) {
-            Ok(()) => return,
+            Ok(()) => return std::process::ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("{error}");
                 std::process::exit(1);
@@ -220,7 +220,7 @@ fn main() {
     }
     if group == Some("remote") {
         match parse_remote_cli(&args).and_then(run_remote_cli) {
-            Ok(()) => return,
+            Ok(()) => return std::process::ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("{error}");
                 std::process::exit(1);
@@ -236,7 +236,7 @@ fn main() {
             }
         };
         match run_session_cli(command) {
-            Ok(()) => return,
+            Ok(()) => return std::process::ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("{}", error.message);
                 std::process::exit(error.exit_code);
@@ -255,6 +255,9 @@ fn main() {
                 std::process::exit(ferryx_lib::cloud_host::cli::EXIT_USAGE);
             }
         }
+    }
+    if args.get(1).map(String::as_str) == Some("vault") {
+        return ferryx_lib::vault::cli::run_vault_cli(&args);
     }
     if group == Some("file") {
         std::process::exit(ferryx_lib::cli::file_cp::run_file_cli(&args));
@@ -277,6 +280,7 @@ fn main() {
                 eprintln!("Ferryx daemon error: {e}");
                 std::process::exit(1);
             }
+            std::process::ExitCode::SUCCESS
         }
         LaunchMode::Gui => {
             eprintln!("Ferryx CLI is running in headless mode.\nUsage: {USAGE}");

@@ -1,16 +1,21 @@
 //! Tauri commands for the browser password vault (`crate::browser::vault`).
 //!
-//! The store opens lazily on first use, through `run_blocking` (Keychain, DPAPI, D-Bus and the
-//! store file all block). Passwords cross IPC only for reveal/copy, after the OS confirms the
-//! user (`reauth`); listing, matching and prompts never carry them. Fill sends the secret
-//! straight to the tab's isolated world (system webview) or the engine's vault world (Chromium).
+//! The store opens lazily on first use, through `run_blocking`. Saved logins live in the running
+//! Ferryx daemon's broker: this process reaches them only through `VaultOwnerV1` owner
+//! operations, loads no vault key and never writes `vault.db`. Every write and every password
+//! read is confirmed by the broker's own OS presence check. Passwords cross IPC only for
+//! reveal/copy; listing, matching and prompts never carry them. Fill sends the secret straight
+//! to the tab's isolated world (system webview) or the engine's vault world (Chromium).
 //!
-//! Opening can wait on an OS keystore prompt for as long as the user takes, so it runs under
-//! its own `opening` lock (taken only on blocking threads) and never under the store, prompts
-//! or backend locks. Closing a tab (`forget_browser`) and the status error path therefore never
-//! wait on a keystore. Lock order: `opening`, then `store`, then `prompts`; `backend` is a leaf.
+//! Opening can wait on the legacy keystore and on the migration's presence prompt for as long as
+//! the user takes, so it runs under its own `opening` lock (taken only on blocking threads) and
+//! never under the store, prompts or backend locks. Closing a tab (`forget_browser`) and the
+//! status error path therefore never wait on it. Lock order: `opening`, then `store`, then
+//! `prompts`; `backend` is a leaf.
 
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
@@ -31,6 +36,9 @@ pub const VAULT_CORRUPTED: &str = "BROWSER_VAULT_CORRUPTED";
 pub const VAULT_NOT_FOUND: &str = "BROWSER_VAULT_NOT_FOUND";
 pub const VAULT_PROMPT_EXPIRED: &str = "BROWSER_VAULT_PROMPT_EXPIRED";
 pub const VAULT_REAUTH_FAILED: &str = "BROWSER_VAULT_REAUTH_FAILED";
+pub const VAULT_MIGRATION_FAILED: &str = crate::browser::vault::MIGRATION_FAILED;
+/// The broker's OS presence check was denied, timed out or could not run.
+pub const VAULT_PRESENCE_REFUSED: &str = "BROWSER_VAULT_PRESENCE_REFUSED";
 
 struct Vault {
     store: Mutex<Option<VaultStore>>,
@@ -50,8 +58,8 @@ impl Vault {
         }
     }
 
-    /// Opens the store if it is not open yet. Blocking: may wait on an OS keystore prompt, but
-    /// without holding the store, prompts or backend locks.
+    /// Opens the legacy store if it is not open yet. Used by concurrency unit tests.
+    #[cfg(test)]
     fn ensure_open(&self, dir: &Path, keystore: &dyn keystore::KeyStore) -> Result<(), VaultError> {
         if self.store.lock().is_some() {
             return Ok(());
@@ -66,14 +74,51 @@ impl Vault {
         Ok(())
     }
 
-    /// Runs `f` on the open store and the pending prompts (opening the store first). Blocking.
-    fn with_open<T>(
+    /// Connects to the daemon broker's store, running verified first-open migration from
+    /// `<legacy_dir>/vault.json` when needed and falling back cleanly on failure.
+    fn ensure_open_broker(
         &self,
-        dir: &Path,
+        legacy_dir: &std::path::Path,
+        keystore: &dyn keystore::KeyStore,
+    ) -> Result<(), VaultError> {
+        if self.store.lock().is_some() {
+            return Ok(());
+        }
+        let _opening = self.opening.lock();
+        if self.store.lock().is_some() {
+            return Ok(());
+        }
+        *self.backend.lock() = keystore.backend();
+        let outcome = vault::open_or_migrate(legacy_dir, keystore)?;
+        match &outcome.status {
+            vault::MigrationStatus::Migrated { migrated_count, backup_path } => {
+                tracing::info!(
+                    migrated_count,
+                    backup = %backup_path.display(),
+                    "migrated browser vault logins into the vault broker"
+                );
+            }
+            vault::MigrationStatus::Failed { code, reason } => {
+                tracing::error!(
+                    code,
+                    %reason,
+                    "browser vault migration aborted; keeping legacy store active"
+                );
+            }
+            vault::MigrationStatus::NoLegacyStore => {}
+        }
+        *self.store.lock() = Some(outcome.store);
+        Ok(())
+    }
+
+    /// Runs `f` on the open store and the pending prompts (connecting/migrating first).
+    fn with_open_broker<T>(
+        &self,
+        legacy_dir: &std::path::Path,
         keystore: &dyn keystore::KeyStore,
         f: impl FnOnce(&mut VaultStore, &mut PendingPrompts) -> Result<T, VaultError>,
     ) -> Result<T, VaultError> {
-        self.ensure_open(dir, keystore)?;
+        self.ensure_open_broker(legacy_dir, keystore)?;
         let mut store = self.store.lock();
         let store = store.as_mut().ok_or_else(not_open)?;
         let mut prompts = self.prompts.lock();
@@ -103,6 +148,8 @@ pub(crate) fn vault_error(error: VaultError) -> IpcError {
         VaultError::NotFound(_) => IpcErrorCode::Custom(VAULT_NOT_FOUND.into()),
         VaultError::PromptExpired => IpcErrorCode::Custom(VAULT_PROMPT_EXPIRED.into()),
         VaultError::InvalidArgument(_) => IpcErrorCode::InvalidArgument,
+        VaultError::MigrationFailed(_) => IpcErrorCode::Custom(VAULT_MIGRATION_FAILED.into()),
+        VaultError::PresenceRefused(_) => IpcErrorCode::Custom(VAULT_PRESENCE_REFUSED.into()),
         VaultError::Io(_) => IpcErrorCode::IoError,
     };
     IpcError::new(code, message)
@@ -125,7 +172,9 @@ where
     let vault = Arc::clone(&VAULT);
     crate::ipc::run_blocking(move || {
         let keystore = keystore::platform(&dir);
-        vault.with_open(&dir, keystore.as_ref(), f).map_err(vault_error)
+        vault
+            .with_open_broker(&dir, keystore.as_ref(), f)
+            .map_err(vault_error)
     })
     .await
 }
@@ -145,7 +194,7 @@ impl crate::browser::import::ingest::PasswordVault for AppVault {
         f: &mut dyn FnMut(&mut VaultStore) -> Result<(), VaultError>,
     ) -> Result<(), VaultError> {
         let keystore = keystore::platform(&self.dir);
-        VAULT.ensure_open(&self.dir, keystore.as_ref())?;
+        VAULT.ensure_open_broker(&self.dir, keystore.as_ref())?;
         let mut store = VAULT.store.lock();
         f(store.as_mut().ok_or_else(not_open)?)
     }
@@ -182,15 +231,19 @@ pub async fn cmd_browser_vault_list<R: tauri::Runtime>(
 }
 
 /// The password, after the OS confirmed the user (Touch ID / password on macOS, Windows Hello
-/// or the account PIN on Windows, polkit on Linux when available).
+/// or the account PIN on Windows, polkit on Linux when available). On the broker store the
+/// broker's own `reveal` presence check is that confirmation; only the legacy fallback store
+/// still asks through `reauth` here.
 #[tauri::command]
 pub async fn cmd_browser_vault_reveal<R: tauri::Runtime>(app: AppHandle<R>, id: String) -> Result<String, IpcError> {
-    crate::ipc::run_blocking(|| {
-        crate::browser::vault::reauth::confirm_user("reveal a saved password")
-            .map_err(|reason| IpcError::new(IpcErrorCode::Custom(VAULT_REAUTH_FAILED.into()), reason))
+    with_store(&app, move |store, _| {
+        if !store.is_unified() {
+            crate::browser::vault::reauth::confirm_user("reveal a saved password")
+                .map_err(VaultError::PresenceRefused)?;
+        }
+        Ok(store.credential(&id)?.password.to_string())
     })
-    .await?;
-    with_store(&app, move |store, _| Ok(store.credential(&id)?.password.to_string())).await
+    .await
 }
 
 #[tauri::command]

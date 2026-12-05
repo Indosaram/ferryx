@@ -1,5 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
+import { VAULT_OWNER_COMMAND } from "./vault";
+
 export interface CloudMachineSummary {
   name: string;
   provider: string;
@@ -73,4 +75,29 @@ export async function setCloudProviderSecret(
 export async function deleteCloudMachine(name: string): Promise<void> {
   if (!isTauri()) return;
   await invoke(CLOUD_HOST_DELETE_COMMAND, { name });
+}
+
+/** Counts the owner migration reports. Never carries a key value. */
+export interface CloudSecretMigrationReport {
+  migrated: number;
+  skipped: number;
+  cleanedUp: number;
+}
+
+/**
+ * Moves the cloud provider keys from the plaintext env file into the vault.
+ *
+ * Goes through `cloud.migrate_secrets` on the owner surface, so the broker asks for OS presence
+ * before it writes anything. The daemon reads the file itself; no path or value leaves here.
+ */
+export async function migrateCloudSecrets(): Promise<CloudSecretMigrationReport> {
+  if (!isTauri()) return { migrated: 0, skipped: 0, cleanedUp: 0 };
+  const result = await invoke<CloudSecretMigrationReport>(VAULT_OWNER_COMMAND, {
+    op: { method: "cloud.migrate_secrets", params: { cleanup: false } },
+  });
+  return {
+    migrated: Number(result?.migrated) || 0,
+    skipped: Number(result?.skipped) || 0,
+    cleanedUp: Number(result?.cleanedUp) || 0,
+  };
 }

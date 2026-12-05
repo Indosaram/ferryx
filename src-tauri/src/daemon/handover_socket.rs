@@ -1044,6 +1044,7 @@ mod tests {
             state: crate::terminal::PtySessionState::Running,
             hub_snapshot: None,
             suspension_receipt: None,
+            vault_principal: Some("ferryx:ws-owner-record:owner-record-session".into()),
         };
         let owner = serde_json::json!({
             "clientRequestId": "req-owner-record",
@@ -1063,6 +1064,10 @@ mod tests {
             .expect("recv session frame")
             .expect("a session frame");
         assert_eq!(export.session_id, "owner-record-session");
+        assert_eq!(
+            export.snapshot().vault_principal.as_deref(),
+            Some("ferryx:ws-owner-record:owner-record-session")
+        );
         assert_eq!(
             export.incarnation.as_deref(),
             Some("owner-record-incarnation")
@@ -1120,6 +1125,7 @@ mod tests {
             state: crate::terminal::PtySessionState::Running,
             hub_snapshot: Some(hub_snapshot),
             suspension_receipt: None,
+            vault_principal: None,
         };
 
         let transfer_id = uuid::Uuid::new_v4().to_string();
