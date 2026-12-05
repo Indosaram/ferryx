@@ -70,8 +70,12 @@ it.each(["waiting", "done"] satisfies TerminalActivityState[])(
     }} />);
     const root = document.querySelector('[data-shortcut-workspace-id="ssh:build"]');
     if (!root) throw new Error("Missing SSH worktree row");
-    expect(root.querySelector(`[data-status-state="${state}"]`)).toBeInTheDocument();
-    expect(root.querySelector('[data-status-state="working"]')).not.toBeInTheDocument();
+    // A row carries one slot, and live work outranks an unseen completion while needs input
+    // outranks both (resolveActivityIndicator). The completion is still counted - the project
+    // header below is the surface that surfaces it.
+    const rowState = state === "done" ? "working" : state;
+    expect(root.querySelector(`[data-status-state="${rowState}"]`)).toBeInTheDocument();
+    if (state === "done") expect(root.querySelector('[data-status-state="done"]')).not.toBeInTheDocument();
     const header = screen.getByTestId("project-attention-indicator").closest("button");
     if (!header) throw new Error("Missing project header");
     expect(header.querySelector(`[data-status-state="${state}"]`)).toBeInTheDocument();
