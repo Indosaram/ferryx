@@ -541,37 +541,48 @@ def main():
                                   - observations[0]['monotonic_seconds'],
                                   'probes': observations}
         if wizard_present:
-            # Exactly one visible normal-UI Skip setup click. Never enter account details,
-            # submit Sign in/Continue, or fabricate onboarding state through IPC/storage.
-            run(['xdotool', 'mousemove', '--sync', '--window', window, str(x), str(y),
-                 'click', '1'], env=env)
-            result['setup_action']['action'] = 'visible Skip setup click'
-            time.sleep(2)
-            capture('01b-setup-skipped')
-            skipped_changes = changed_pixels(pixel_frames['01-startup'],
-                                             pixel_frames['01b-setup-skipped'])
-            if skipped_changes < 500:
+            if observations[-1]['region_colors'] < 30:
                 # A first-run feature tip dialog (e.g. FeatureTipDialog "Chat is here") renders
-                # a backdrop-blur overlay whose color diversity trips the skip-setup probe even
-                # when WelcomeWizard is not open. Escape is its normal "Maybe Later" dismiss key.
+                # a backdrop-blur overlay (~11 colors at the skip-setup probe) instead of
+                # WelcomeWizard's antialiased "Skip setup" label (~113 colors). Dismiss it with
+                # Escape first while the dialog holds focus, falling back to its "Maybe Later"
+                # button (685, 499) without blurring it via a backdrop click first.
                 run(['xdotool', 'key', '--clearmodifiers', 'Escape'], env=env)
                 time.sleep(1.5)
                 capture('01b-setup-skipped')
                 skipped_changes = changed_pixels(pixel_frames['01-startup'],
                                                  pixel_frames['01b-setup-skipped'])
-                result['setup_action']['action'] = 'visible Escape dismiss after startup modal'
-                # If WelcomeWizard sits beneath the dismissed tip, skip it now.
+                result['setup_action']['action'] = 'visible Escape dismiss for startup feature tip'
+                if skipped_changes < 500:
+                    run(['xdotool', 'mousemove', '--window', window, '685', '499',
+                         'click', '1'], env=env)
+                    time.sleep(1.5)
+                    capture('01b-setup-skipped')
+                    skipped_changes = changed_pixels(pixel_frames['01-startup'],
+                                                     pixel_frames['01b-setup-skipped'])
+                    result['setup_action']['action'] = 'visible Maybe Later click for startup feature tip'
                 region_after = run(['convert', str(evidence / '01b-setup-skipped.png'),
                                     '-crop', '140x34+460+699', '+repage',
                                     '-format', '%k %[fx:mean]', 'info:'], env=env).stdout.split()
-                if skip_setup_affordance_present(int(region_after[0]), float(region_after[1])):
-                    run(['xdotool', 'mousemove', '--sync', '--window', window, str(x), str(y),
+                if int(region_after[0]) >= 30 and skip_setup_affordance_present(
+                        int(region_after[0]), float(region_after[1])):
+                    run(['xdotool', 'mousemove', '--window', window, str(x), str(y),
                          'click', '1'], env=env)
                     time.sleep(2)
                     capture('01b-setup-skipped')
                     skipped_changes = changed_pixels(pixel_frames['01-startup'],
                                                      pixel_frames['01b-setup-skipped'])
-                    result['setup_action']['action'] = 'Escape tip then visible Skip setup click'
+                    result['setup_action']['action'] = 'dismissed feature tip then visible Skip setup click'
+            else:
+                # Exactly one visible normal-UI Skip setup click. Never enter account details,
+                # submit Sign in/Continue, or fabricate onboarding state through IPC/storage.
+                run(['xdotool', 'mousemove', '--sync', '--window', window, str(x), str(y),
+                     'click', '1'], env=env)
+                result['setup_action']['action'] = 'visible Skip setup click'
+                time.sleep(2)
+                capture('01b-setup-skipped')
+                skipped_changes = changed_pixels(pixel_frames['01-startup'],
+                                                 pixel_frames['01b-setup-skipped'])
             result['setup_action']['changed_pixels'] = skipped_changes
             if skipped_changes < 500:
                 raise RuntimeError('Skip setup click did not produce sufficient visible change')
