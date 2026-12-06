@@ -400,26 +400,39 @@ fn validate_lock(role: &'static str, fd: &OwnedFd, path: &Path) -> Result<(), Ha
     if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
         return Err(io::Error::last_os_error().into());
     }
-    let on_disk = std::fs::metadata(path)?;
-    #[cfg(target_os = "macos")]
-    let same_device = stat.st_dev as u64 == on_disk.dev();
-    #[cfg(not(target_os = "macos"))]
-    let same_device = stat.st_dev == on_disk.dev();
-    if !same_device || stat.st_ino != on_disk.ino() {
-        return Err(HandoverSocketError::AdoptionFailed(format!(
-            "{role} does not refer to {}",
-            path.display()
-        )));
-    }
-    // ... the lock must be held (a fresh open file description cannot take it) ...
-    if !lock_is_held_elsewhere(path)? {
-        return Err(HandoverSocketError::AdoptionFailed(format!(
-            "{role} at {} is not locked",
-            path.display()
-        )));
+    let on_disk = match std::fs::metadata(path) {
+        Ok(metadata) => Some(metadata),
+        // The name is gone but the descriptor is not: the lock holder unlinked its own lock file
+        // after taking the flock, which a long-lived daemon may do (a runtime prune or a rename
+        // over the same name). Ownership then lives in the open description alone, so the fd is
+        // the whole authority. This is not a hole: a caller can only reach here with the fd the
+        // predecessor sent, and the ownership proof below (relocking this very description)
+        // still has to succeed.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(on_disk) = on_disk {
+        #[cfg(target_os = "macos")]
+        let same_device = stat.st_dev as u64 == on_disk.dev();
+        #[cfg(not(target_os = "macos"))]
+        let same_device = stat.st_dev == on_disk.dev();
+        if !same_device || stat.st_ino != on_disk.ino() {
+            return Err(HandoverSocketError::AdoptionFailed(format!(
+                "{role} does not refer to {}",
+                path.display()
+            )));
+        }
+        // ... the lock must be held (a fresh open file description cannot take it) ...
+        if !lock_is_held_elsewhere(path)? {
+            return Err(HandoverSocketError::AdoptionFailed(format!(
+                "{role} at {} is not locked",
+                path.display()
+            )));
+        }
     }
     // ... and held by this very open file description: re-locking it succeeds only when the
-    // exclusive lock is ours (a lock held by another description refuses it).
+    // exclusive lock is ours (a lock held by another description refuses it). This is the
+    // ownership proof in both cases, so an unlinked lock file is still validated here.
     // SAFETY: fd is open for the duration of the call.
     if unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(HandoverSocketError::AdoptionFailed(format!(
@@ -911,6 +924,53 @@ mod tests {
         assert_eq!(bound_socket_path(control.as_raw_fd()).unwrap(), dir.path().join("control.sock"));
         drop(adopted.lock_files);
         assert!(!lock_is_held_elsewhere(&dir.path().join("daemon.lock")).unwrap());
+    }
+
+    /// A lock file that the holder unlinked after taking its flock is still a valid authority.
+    ///
+    /// The live case: a long-lived predecessor loses the directory entry for `daemon.lock`
+    /// (runtime prune, or a rename over the same name) while keeping the open description. The
+    /// descriptor is then the only record of ownership, so `validate_lock` must trust its own
+    /// `fstat` and its own successful relock instead of insisting the name still resolves.
+    #[test]
+    fn unlinked_lock_file_still_validates_when_the_descriptor_holds_the_lock() {
+        let fixture = AuthorityFixture::new();
+        let authority = transfer(&fixture);
+        validate_authority(&authority, &fixture.expected()).expect("valid authority before unlink");
+
+        // The holder unlinks its own name, exactly as the live predecessor did.
+        std::fs::remove_file(fixture.path("daemon.lock")).expect("unlink daemon.lock");
+        assert!(
+            std::fs::metadata(fixture.path("daemon.lock")).is_err(),
+            "the name must be gone for this test to mean anything"
+        );
+
+        validate_authority(&authority, &fixture.expected())
+            .expect("an unlinked but still-flocked lock file is a valid authority");
+    }
+
+    /// The unlink tolerance must not become a bypass: a descriptor that does not hold the lock
+    /// is refused even when the name is gone.
+    #[test]
+    fn unlinked_lock_file_is_refused_for_a_foreign_descriptor() {
+        let fixture = AuthorityFixture::new();
+
+        // A second, independent open description over the same inode, not flocked.
+        let foreign = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(fixture.path("daemon.lock"))
+            .expect("open foreign lock");
+        std::fs::remove_file(fixture.path("daemon.lock")).expect("unlink daemon.lock");
+
+        let foreign_fd = dup_for_authority(foreign.as_raw_fd()).unwrap();
+        let Err(error) = validate_lock("legacy_lock", &foreign_fd, &fixture.path("daemon.lock")) else {
+            panic!("an unlocked descriptor passed validation just because the name was unlinked");
+        };
+        assert!(
+            matches!(&error, HandoverSocketError::AdoptionFailed(message) if message.contains("does not hold the lock")),
+            "expected the ownership proof to refuse it, got {error}"
+        );
     }
 
     /// Sends an authority frame whose metadata declares every fd but which carries only
