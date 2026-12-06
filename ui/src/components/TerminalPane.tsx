@@ -378,6 +378,10 @@ export function TerminalPane({
     return () => setSessionActive(session.id, false);
   }, [active, activity?.state, isExited, session]);
 
+  // The gate both the status bar and the lazy-restore effect below use, declared first so the
+  // effect's dependency list can name it.
+  const canReplaceShell = canReplaceShellSession(session);
+
   useEffect(() => {
     // Lazy restore: only the pane the user is looking at may start its shell. A hidden tab
     // stays asleep until it becomes active, so restoring a workspace spawns nothing unseen.
@@ -396,7 +400,7 @@ export function TerminalPane({
         .finally(() => setPendingLocal(false));
       return;
     }
-    if (!onOpenNewShell) return;
+    if (!onOpenNewShell || !canReplaceShell) return;
     autoResumeKeyRef.current = key;
     setPendingLocal(true);
     setReplacementError(null);
@@ -404,7 +408,7 @@ export function TerminalPane({
       .then(() => setSessionSleeping(session.id, false))
       .catch((error) => setReplacementError(toIpcError(error).message))
       .finally(() => setPendingLocal(false));
-  }, [active, affordance.canReconnect, isAgentSession, isExited, isPending, isRecoveryBlocked, isRecoveryExited, isRemoteGone, isSshSession, onOpenNewShell, onReconnect, session.backendSessionId, session.id, session.reconnectLifecycle]);
+  }, [active, affordance.canReconnect, canReplaceShell, isAgentSession, isExited, isPending, isRecoveryBlocked, isRecoveryExited, isRemoteGone, isSshSession, onOpenNewShell, onReconnect, session.backendSessionId, session.id, session.reconnectLifecycle]);
 
   const splitStatusShown = Boolean(splitIntent && session.reconnectLifecycle !== "idle");
   const [graceElapsed, setGraceElapsed] = useState(false);
@@ -456,7 +460,6 @@ export function TerminalPane({
 
   const hasOnReconnect = Boolean(onReconnect);
   const hasOnOpenNewShell = Boolean(onOpenNewShell);
-  const canReplaceShell = canReplaceShellSession(session);
   const hasContinuationModes = Boolean(continuationModes && continuationModes.length > 0);
   useLayoutEffect(() => {
     const bar = statusBarRef.current;

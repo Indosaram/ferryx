@@ -7,6 +7,7 @@ const realSetTimeout = nodeSetTimeout ?? globalThis.setTimeout;
 const realClearTimeout = nodeClearTimeout ?? globalThis.clearTimeout;
 
 import type { TerminalActivity } from "../lib/activity";
+import { PROJECTS_STORAGE_KEY } from "../lib/storageKeys";
 import type { TerminalSession } from "../lib/types";
 import { RemoteTerminal } from "../remote/RemoteTerminal";
 import { TerminalPane } from "./TerminalPane";
@@ -179,6 +180,25 @@ describe("Session recovery presentation cross-flow integration matrix", () => {
     ["ssh", "ssh:remote-server-a"],
     ["paired", "daemon:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"],
   ] as const)("desktop mounted consumer seam (%s)", (transport, workspaceId) => {
+    // A paired pane spawns on its paired host, so the project it belongs to must be registered for
+    // its replacement shell to have anywhere to start.
+    beforeEach(() => {
+      if (transport !== "paired") return;
+      localStorage.setItem(
+        PROJECTS_STORAGE_KEY,
+        JSON.stringify([
+          {
+            workspaceId,
+            remoteWorkspaceId: "project-remote-1",
+            target: { kind: "pairedDaemon", hostId: "host-relay-1" },
+          },
+        ]),
+      );
+    });
+
+    afterEach(() => {
+      localStorage.removeItem(PROJECTS_STORAGE_KEY);
+    });
     it("renders recovering outcome with preserved task activity, appropriate retry button, zero spawn, and admission cancellation", async () => {
       const disposeAdmission = vi.fn();
       const onRefreshSessionIdentity = vi.fn().mockReturnValue(disposeAdmission);

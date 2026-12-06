@@ -10,6 +10,21 @@ import type { TerminalSession } from "./types";
 import { PROJECTS_STORAGE_KEY } from "./storageKeys";
 
 afterEach(clearShellReplacementInflightForTests);
+// Paired replacement tests register a project record; leaving one behind would let a later test
+// pass on another test's registration.
+afterEach(() => localStorage.removeItem(PROJECTS_STORAGE_KEY));
+const PAIRED_WORKSPACE = "daemon:111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000";
+const seedPairedProject = (workspaceId = PAIRED_WORKSPACE) =>
+  localStorage.setItem(
+    PROJECTS_STORAGE_KEY,
+    JSON.stringify([
+      {
+        workspaceId,
+        remoteWorkspaceId: "project-remote-1",
+        target: { kind: "pairedDaemon", hostId: "host-relay-1" },
+      },
+    ]),
+  );
 describe("shell replacement", () => {
   it("replaces a local session stuck reconnecting to a backend that never comes back", async () => {
     const session: TerminalSession = { id: "pane", workspaceId: "local-ws", cwd: "/repo", worktree: null, backendSessionId: "dead-pty", lifecycle: "running", remoteConnectionState: "reconnecting", agentType: "omo" };
@@ -74,18 +89,29 @@ describe("shell replacement", () => {
     });
   });
 
+  it("refuses to replace a paired shell whose project this machine has not registered", async () => {
+    // The proxy backend keeps serving the pane after its exit, so only the missing project record
+    // stands between this pane and a shell with nowhere to start.
+    const session: TerminalSession = {
+      id: "pane",
+      workspaceId: PAIRED_WORKSPACE,
+      cwd: "/remote/path",
+      worktree: null,
+      backendSessionId: "proxy-live-id",
+      lifecycle: "exited",
+    };
+    const spawn = vi.fn();
+    const dispatch = vi.fn();
+    await expect(
+      replaceExitedShellSession("pane", { getSessions: () => ({ pane: session }), spawn, dispatch }),
+    ).rejects.toMatchObject({ code: "AGENT_RESUME_INVALID" });
+    expect(spawn).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
   it("replaces an exited paired shell session with pairedDaemon startup", async () => {
-    const pairedWs = "daemon:111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000";
-    localStorage.setItem(
-      PROJECTS_STORAGE_KEY,
-      JSON.stringify([
-        {
-          workspaceId: pairedWs,
-          remoteWorkspaceId: "project-remote-1",
-          target: { kind: "pairedDaemon", hostId: "host-relay-1" },
-        },
-      ]),
-    );
+    const pairedWs = PAIRED_WORKSPACE;
+    seedPairedProject(pairedWs);
     const session: TerminalSession = {
       id: "pane",
       workspaceId: pairedWs,
@@ -368,6 +394,21 @@ describe("canReplaceShellSession", () => {
     // A confirmed-gone SSH backend may be respawned on its remote host.
     expect(
       canReplaceShellSession(pane({ workspaceId: "ssh:host:project", backendSessionId: "standby:pane" })),
+    ).toBe(true);
+  });
+
+  it("hides the affordance on a paired pane whose project this machine has not registered", () => {
+    // The pane is exited yet still holds its proxy backend id; with no project record there is no
+    // host or project to spawn against, so the button could only paint `AGENT_RESUME_INVALID`.
+    expect(
+      canReplaceShellSession(pane({ workspaceId: PAIRED_WORKSPACE, lifecycle: "exited", backendSessionId: "proxy-live-id" })),
+    ).toBe(false);
+  });
+
+  it("offers the affordance on a paired pane that still knows its host and project", () => {
+    seedPairedProject();
+    expect(
+      canReplaceShellSession(pane({ workspaceId: PAIRED_WORKSPACE, lifecycle: "exited", backendSessionId: "proxy-live-id" })),
     ).toBe(true);
   });
 });

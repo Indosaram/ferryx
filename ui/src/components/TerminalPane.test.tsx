@@ -5,6 +5,7 @@ import dagRunSampleJson from "../state/__fixtures__/dagRunSample.json";
 import type { TerminalActivity } from "../lib/activity";
 import { parseDagRunSnapshot } from "../lib/dagTypes";
 import { resetSessionLifecycleForTests, setSessionSleeping } from "../lib/sessionLifecycle";
+import { PROJECTS_STORAGE_KEY } from "../lib/storageKeys";
 import type { TerminalSession } from "../lib/types";
 import { dagStore } from "../state/dagStore";
 import { remoteHostStore } from "../state/remoteHostStore";
@@ -64,6 +65,22 @@ function createExitedSession(overrides: Partial<TerminalSession> = {}): Terminal
   };
 }
 
+const PAIRED_WORKSPACE = "daemon:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+
+/** Register the project a paired pane's workspace belongs to, as the app does on pairing. */
+function seedPairedProject(): void {
+  localStorage.setItem(
+    PROJECTS_STORAGE_KEY,
+    JSON.stringify([
+      {
+        workspaceId: PAIRED_WORKSPACE,
+        remoteWorkspaceId: "project-remote-1",
+        target: { kind: "pairedDaemon", hostId: "host-relay-1" },
+      },
+    ]),
+  );
+}
+
 describe("TerminalPane native routing contract", () => {
   it("automatically resumes a local conversation after confirmed process loss", () => {
     const session = createExitedSession({ recoveryState: { phase: "exited", reason: "absent" } });
@@ -110,6 +127,7 @@ describe("TerminalPane native routing contract", () => {
     cleanup();
     resetSessionLifecycleForTests();
     vi.restoreAllMocks();
+    localStorage.removeItem(PROJECTS_STORAGE_KEY);
   });
 
   it("mounts NativeTerminalPane for active and inactive states and conditionally renders search overlay", () => {
@@ -286,6 +304,42 @@ describe("TerminalPane native routing contract", () => {
     view.rerender(<TerminalPane session={standby} active={true} onOpenNewShell={onOpenNewShell} />);
     await waitFor(() => expect(onOpenNewShell).toHaveBeenCalledWith("session-standby-hidden"));
     expect(onOpenNewShell).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not auto-start a sleeping paired shell whose project this machine has not registered", () => {
+    // The pane is awake and focused, but there is no registered host/project to spawn against, so
+    // starting it could only fail with AGENT_RESUME_INVALID.
+    const standby = createExitedSession({
+      id: "session-paired-standby",
+      workspaceId: PAIRED_WORKSPACE,
+      backendSessionId: "standby:session-paired-standby",
+      agentType: null,
+      providerSession: null,
+      agentSessionId: null,
+    });
+    const onOpenNewShell = vi.fn().mockResolvedValue(undefined);
+    setSessionSleeping(standby.id, true);
+    render(<TerminalPane session={standby} active={true} onOpenNewShell={onOpenNewShell} />);
+
+    expect(onOpenNewShell).not.toHaveBeenCalled();
+    expect(screen.queryByText("Starting shell...")).toBeNull();
+  });
+
+  it("auto-starts a sleeping paired shell once its project is registered", () => {
+    seedPairedProject();
+    const standby = createExitedSession({
+      id: "session-paired-registered",
+      workspaceId: PAIRED_WORKSPACE,
+      backendSessionId: "standby:session-paired-registered",
+      agentType: null,
+      providerSession: null,
+      agentSessionId: null,
+    });
+    const onOpenNewShell = vi.fn().mockResolvedValue(undefined);
+    setSessionSleeping(standby.id, true);
+    render(<TerminalPane session={standby} active={true} onOpenNewShell={onOpenNewShell} />);
+
+    expect(onOpenNewShell).toHaveBeenCalledWith("session-paired-registered");
   });
 
   it("shows a restored standby shell as starting while its shell spawns, never as Shell exited", () => {
@@ -708,6 +762,7 @@ describe("TerminalPane native routing contract", () => {
 
   it("renders Open new shell button for exited paired session when machineFeaturesEnabled is true", () => {
     remoteHostStore.setState(s => ({ ...s, nativeStatus: "ready", machineFeaturesEnabled: true }));
+    seedPairedProject();
     const onOpenNewShell = vi.fn();
     const pairedSession: TerminalSession = {
       id: "paired-pane",
@@ -760,6 +815,7 @@ describe("TerminalPane native routing contract", () => {
   it("offers the paired escape once machine features turn on while the pane stays mounted", () => {
     // Given: a mounted paired pane rendered while native paired support is still off.
     remoteHostStore.setState(s => ({ ...s, nativeStatus: "ready", machineFeaturesEnabled: false }));
+    seedPairedProject();
     const pairedSession: TerminalSession = {
       id: "paired-pane",
       workspaceId: "daemon:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",

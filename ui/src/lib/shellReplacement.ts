@@ -68,15 +68,33 @@ function hasConfirmedGoneBackend(session: TerminalSession): boolean {
 }
 
 /**
+ * Whether this pane owns nothing that a new shell would have to take over: no live backend, no
+ * unconfirmed SSH target, and a paired pane still knows the host and project it spawns against.
+ *
+ * The single source of the backend-state half of the {@link replaceExitedShellSession} guard, so the
+ * render-time gate and the execution guard can never drift apart.
+ */
+function isReplaceableShellSession(session: TerminalSession | null | undefined): session is TerminalSession {
+  if (!session || !hasReplaceableBackend(session)) return false;
+  // An SSH pane is replaceable only once its backend is confirmed gone (standby/null): a live or
+  // merely disconnected SSH target is reattached, never replaced. The daemon resolves the SSH
+  // workspace to its remote host, so the new shell starts there, never locally.
+  if (isRemoteWorkspaceId(session.workspaceId) && !hasConfirmedGoneBackend(session)) return false;
+  // A paired pane spawns on the paired daemon, which needs the project registration that maps the
+  // workspace to that host. Without it there is nowhere to start the shell, so the pane keeps its
+  // recovery actions and the pane restart affordance instead.
+  if (isPairedWorkspaceId(session.workspaceId) && !resolvePairedStartup(session.workspaceId)) return false;
+  return true;
+}
+
+/**
  * Whether a pane may offer "Open new shell" right now. Mirrors the backend-state half of the
  * {@link replaceExitedShellSession} guard, so a pane that still owns a live backend never paints a
  * button whose only outcome is `AGENT_RESUME_INVALID`. Such a pane keeps its recovery actions
  * (Retry) and the pane restart affordance instead.
  */
 export function canReplaceShellSession(session: TerminalSession | null | undefined): boolean {
-  if (!session || !hasReplaceableBackend(session)) return false;
-  if (isRemoteWorkspaceId(session.workspaceId) && !hasConfirmedGoneBackend(session)) return false;
-  return true;
+  return isReplaceableShellSession(session);
 }
 
 export function replaceExitedShellSession(
@@ -92,13 +110,8 @@ export function replaceExitedShellSession(
     let spawned: SpawnTerminalResult | null = null;
     try {
       const shouldBlockAgent = Boolean(initial?.agentType && !options?.clearAgent);
-      const isPaired = isPairedWorkspaceId(initial?.workspaceId);
-      const pairedStartup = isPaired && initial ? resolvePairedStartup(initial.workspaceId) : null;
-      // An SSH pane is replaceable only once its backend is confirmed gone (standby/null): a live
-      // or merely disconnected SSH target is reattached, never replaced. The daemon resolves the
-      // SSH workspace to its remote host, so the new shell starts there, never locally.
-      const isSsh = isRemoteWorkspaceId(initial?.workspaceId);
-      if (!initial || !hasReplaceableBackend(initial) || shouldBlockAgent || (isSsh && !hasConfirmedGoneBackend(initial)) || (isPaired && !pairedStartup)) {
+      const pairedStartup = isPairedWorkspaceId(initial?.workspaceId) && initial ? resolvePairedStartup(initial.workspaceId) : null;
+      if (shouldBlockAgent || !isReplaceableShellSession(initial)) {
         throw invalidReplacement("Terminal session cannot be replaced with a new shell");
       }
       spawned = await (dependencies.spawn ?? spawnTerminalDetailed)({
@@ -111,7 +124,7 @@ export function replaceExitedShellSession(
       const requireCurrent = (): TerminalSession => {
         const current = dependencies.getSessions()[localSessionId];
         const shouldBlockCurrentAgent = Boolean(current?.agentType && !options?.clearAgent);
-        if (!current || !hasReplaceableBackend(current) || shouldBlockCurrentAgent || (isSsh && !hasConfirmedGoneBackend(current)) || current.workspaceId !== initial.workspaceId) {
+        if (shouldBlockCurrentAgent || current?.workspaceId !== initial.workspaceId || !isReplaceableShellSession(current)) {
           throw invalidReplacement("Terminal session changed while opening a new shell");
         }
         return current;
