@@ -5,9 +5,8 @@ import {
   PairedOperationError,
   type PairedDaemonProjectAdapter,
 } from "../lib/pairedDaemonProject";
-import { createStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
 import { layoutGet, layoutPut } from "../lib/tauri";
-import type { RegisteredProject, TerminalSession } from "../lib/types";
+import type { AgentProviderSession, RegisteredProject, TerminalSession } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import {
   applySharedLayout,
@@ -33,6 +32,23 @@ import type { WorkspaceAction, WorkspaceState } from "./workspaceStore";
  */
 export function layoutSyncSessionId(backendSessionId: string): string {
   return `layout-sync:${backendSessionId}`;
+}
+
+/**
+ * The listed live session holding a pane's conversation, skipping one another pane already shows.
+ * The host reports the conversation each PTY runs, so a pane whose backend id died with a helper
+ * restart finds the session its conversation was re-spawned into.
+ */
+function findLiveConversationRow<Row extends { target: { sessionId: string }; running: boolean; providerSession: { key: string; id: string } | null }>(
+  rows: readonly Row[],
+  providerSession: AgentProviderSession,
+  boundBackends: ReadonlySet<string>,
+): Row | undefined {
+  return rows.find((row) =>
+    row.running &&
+    row.providerSession?.key === providerSession.key &&
+    row.providerSession.id === providerSession.id &&
+    !boundBackends.has(row.target.sessionId));
 }
 
 /**
@@ -122,11 +138,6 @@ export type UseLayoutSyncOptions = {
   enabled: boolean;
   adapter?: PairedDaemonProjectAdapter | null;
   onError?: (error: unknown) => void;
-  /**
-   * Minted agent panes whose backend the host no longer lists. They were put on a standby backend
-   * as confirmed gone, and the caller resumes their conversation from `state`.
-   */
-  onAgentPanesGone?: (state: WorkspaceState, sessionIds: string[]) => void;
   debounceMs?: number;
 };
 
@@ -169,7 +180,6 @@ export function useLayoutSync({
   enabled,
   adapter,
   onError,
-  onAgentPanesGone,
   debounceMs = 300,
 }: UseLayoutSyncOptions): void {
   const stateRef = useRef(state);
@@ -178,8 +188,6 @@ export function useLayoutSync({
   dispatchRef.current = dispatch;
   const errorRef = useRef(onError);
   errorRef.current = onError;
-  const goneRef = useRef(onAgentPanesGone);
-  goneRef.current = onAgentPanesGone;
   const snapshotRef = useRef<string>("");
   const prevLayoutRef = useRef<WorkspaceState["layout"] | null>(null);
   const prevBackendIdsRef = useRef<Map<string, string | null>>(new Map());
@@ -231,9 +239,9 @@ export function useLayoutSync({
      * records the layout actually references and never rewrites the pre-sync layout.
      *
      * A minted agent pane whose backend the host does not list names a dead backend (a remote
-     * helper restart re-spawns conversations under new ids). It takes the confirmed-gone standby
-     * shape, so it resumes its own conversation - adopting the live session that holds it - and
-     * never falls back to a fresh shell.
+     * helper restart re-spawns conversations under new ids). It is rebound to the listed live
+     * session that holds the same conversation, unless another pane already shows that session.
+     * Nothing is spawned here: with no such live session the pane keeps its unattached state.
      */
     const enrichDetached = (minted: Map<string, TerminalSession>, synced: WorkspaceState) => {
       if (!adapter || !remoteWorkspaceId || minted.size === 0) return;
@@ -246,34 +254,25 @@ export function useLayoutSync({
           ? live
           : { ...live, layout: synced.layout, sessions: { ...synced.sessions, ...live.sessions }, worktreeLayouts: synced.worktreeLayouts };
         const patched: Record<string, TerminalSession> = {};
-        const gone: string[] = [];
+        const boundBackends = new Set(
+          Object.values(base.sessions).flatMap((session) => (session.backendSessionId ? [session.backendSessionId] : [])),
+        );
         for (const [id, mintedSession] of minted) {
           const session = base.sessions[id] ?? mintedSession;
-          const row = session.backendSessionId ? rows.get(session.backendSessionId) : undefined;
+          let row = session.backendSessionId ? rows.get(session.backendSessionId) : undefined;
+          let rebound = false;
           if (!row) {
-            if (!session.agentType || !session.providerSession || !session.backendSessionId) continue;
-            // Only the minted shape is converted: a pane that already moved on keeps its state.
-            if (session.backendSessionId !== mintedSession.backendSessionId) continue;
-            patched[id] = {
-              ...session,
-              // The dead id keeps being published, so other windows keep this leaf.
-              lastBackendSessionId: session.backendSessionId,
-              backendSessionId: createStandbyBackendSessionId(id),
-              lifecycle: "exited",
-              processState: "standby",
-              exitCode: null,
-              reconnectLifecycle: "idle",
-              reconnectError: null,
-              reconnectRequestId: null,
-              remoteConnectionState: undefined,
-              backendUnavailableReason: REMOTE_SESSION_GONE_REASON,
-            };
-            gone.push(id);
-            continue;
+            // Only the minted shape is rebound: a pane that already moved on keeps its state.
+            if (!session.providerSession || session.backendSessionId !== mintedSession.backendSessionId) continue;
+            row = findLiveConversationRow(listed.sessions, session.providerSession, boundBackends);
+            if (!row) continue;
+            boundBackends.add(row.target.sessionId);
+            rebound = true;
           }
           const epoch = /^(0|[1-9][0-9]*)$/.test(row.target.daemonEpoch) ? row.target.daemonEpoch : null;
           patched[id] = {
             ...session,
+            ...(rebound ? { backendSessionId: row.target.sessionId } : {}),
             cwd: row.cwd || session.cwd,
             worktree: row.worktree ?? session.worktree,
             ...(epoch ? { daemonEpoch: epoch } : {}),
@@ -286,9 +285,10 @@ export function useLayoutSync({
         }
         if (Object.keys(patched).length === 0) return;
         if (!stillCurrent()) return;
-        const enriched: WorkspaceState = { ...base, sessions: { ...base.sessions, ...patched } };
-        dispatchRef.current({ type: "RESTORE_WORKSPACE", state: enriched });
-        if (gone.length > 0) goneRef.current?.(enriched, gone);
+        dispatchRef.current({
+          type: "RESTORE_WORKSPACE",
+          state: { ...base, sessions: { ...base.sessions, ...patched } },
+        });
       }).catch((error) => {
         if (cancelled) return;
         errorRef.current?.(error);
