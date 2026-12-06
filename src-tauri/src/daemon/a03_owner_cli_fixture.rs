@@ -368,6 +368,8 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
             // The forwarded RPC socket needs only the machine Control scope this branch already
             // requires, so every machine-control host advertises it.
             capabilities.push(crate::remote::cloud_socket::SOCKET_FORWARD_CAPABILITY);
+            capabilities.push(crate::remote::exec_api::EXEC_CAPABILITY);
+            capabilities.push(crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_REMOTE_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
@@ -382,6 +384,10 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_CAPABILITY);
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_OBSERVE_CAPABILITY);
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_LANE_LIFECYCLE_CAPABILITY);
+            }
+            #[cfg(feature = "remote-desktop")]
+            if server.remote_state.remote_desktop.is_capable().await {
+                capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
             }
             serde_json::json!(capabilities)
         } else if machine_terminal_ready {

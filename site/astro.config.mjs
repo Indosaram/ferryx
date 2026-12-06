@@ -137,13 +137,27 @@ export default defineConfig({
   ],
   vite: {
     resolve: {
-      alias: {
-        '@tauri-apps/api/core': path.resolve(__dirname, './src/mock/core.ts'),
-        '@tauri-apps/api/event': path.resolve(__dirname, './src/mock/events.ts'),
-        '@tauri-apps/plugin-dialog': path.resolve(__dirname, './src/mock/dialog.ts'),
-        '@': path.resolve(__dirname, './src'),
-        '@ui': path.resolve(__dirname, '../ui/src'),
-      },
+      alias: [
+        { find: '@tauri-apps/api/core', replacement: path.resolve(__dirname, './src/mock/core.ts') },
+        { find: '@tauri-apps/api/event', replacement: path.resolve(__dirname, './src/mock/events.ts') },
+        { find: '@tauri-apps/plugin-dialog', replacement: path.resolve(__dirname, './src/mock/dialog.ts') },
+        {
+          find: /^@\/(.*)$/,
+          replacement: '$1',
+          async customResolver(source, importer, options) {
+            const uiRoot = path.resolve(__dirname, '../ui/src');
+            const baseDir =
+              importer && path.resolve(importer).startsWith(uiRoot + path.sep)
+                ? uiRoot
+                : path.resolve(__dirname, './src');
+            return this.resolve(path.resolve(baseDir, source), importer, {
+              ...options,
+              skipSelf: true,
+            });
+          },
+        },
+        { find: '@ui', replacement: path.resolve(__dirname, '../ui/src') },
+      ],
     },
     server: {
       // Native fsevents watcher silently misses edits in this repo; poll instead.
