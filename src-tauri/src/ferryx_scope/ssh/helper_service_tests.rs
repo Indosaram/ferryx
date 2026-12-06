@@ -452,3 +452,58 @@ fn ssh_helper_unit_name_is_deterministic_and_scoped_to_the_root() {
         assert!(digest.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }
+
+
+#[cfg(unix)]
+#[test]
+fn ssh_helper_survives_accept_failures_and_keeps_serving() {
+    // A reconnect storm past the descriptor limit makes accept fail with EMFILE; the helper used
+    // to return that error from its accept loop and take every PTY on the host down with it.
+    let dir = private_tempdir();
+    let bound = bind_runtime(dir.path(), "qa-accept".into()).unwrap();
+    let journal = LifecycleJournal::open(dir.path());
+    let auth = endpoint(dir.path()).unwrap();
+    let client = std::thread::spawn(move || {
+        let mut stream = std::os::unix::net::UnixStream::connect(&auth.address).unwrap();
+        // Bounded so a helper that stopped accepting fails this test instead of hanging it.
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        write_frame(
+            &mut stream,
+            &json!({"protocol":1,"token":auth.token,"op":"handshake","params":{}}),
+        )
+        .unwrap();
+        read_frame(&mut stream)
+    });
+    let mut scripted = vec![
+        Some(Err(std::io::Error::from_raw_os_error(libc::EMFILE))),
+        Some(Err(std::io::Error::from_raw_os_error(libc::ECONNABORTED))),
+        Some(bound.listener.accept().map(|(stream, _)| stream)),
+        None,
+    ]
+    .into_iter();
+    serve_listener(|| scripted.next().flatten(), &bound.runtime, &journal);
+    // The scripted accept is consumed only if the loop outlived both failures; otherwise the
+    // queued connection is closed here, unanswered.
+    drop(scripted);
+    drop(bound);
+
+    let reply = client
+        .join()
+        .unwrap()
+        .expect("handshake read")
+        .expect("the helper stopped accepting after an accept failure");
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    assert_eq!(reply["data"]["hostId"], json!("qa-accept"));
+    let log = std::fs::read_to_string(dir.path().join(LIFECYCLE_JOURNAL)).unwrap();
+    assert!(log.contains("accept failed (x1), still serving"), "{log}");
+    assert!(log.contains("accept failed (x2), still serving"), "{log}");
+}
+
+#[test]
+fn ssh_helper_accept_retry_backs_off_and_is_bounded() {
+    assert!(accept_retry_delay(1) < accept_retry_delay(3));
+    assert_eq!(accept_retry_delay(6), accept_retry_delay(1_000));
+    assert!(accept_retry_delay(u32::MAX) <= Duration::from_secs(1));
+}

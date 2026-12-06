@@ -5,6 +5,8 @@ pub mod dag_journal;
 pub mod worktree_naming;
 #[path = "../../scoped_contracts.rs"]
 pub mod scoped_contracts;
+#[path = "../../fd_limit.rs"]
+pub mod fd_limit;
 #[path = "mod.rs"]
 pub mod ssh;
 fn main() {

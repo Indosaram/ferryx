@@ -383,20 +383,132 @@ pub fn is_live(root: &Path, expected_host: &str) -> bool {
 }
 
 pub fn daemon(root: PathBuf, host: String) -> Result<(), String> {
+    let descriptor_limit = crate::fd_limit::raise_file_descriptor_limit();
+    let previous_pid = endpoint(&root).ok().and_then(|previous| previous.pid);
     let bound = bind_runtime(&root, host)?;
+    let journal = LifecycleJournal::open(&root);
+    if let Some(pid) = previous_pid.filter(|pid| *pid != std::process::id()) {
+        // Anything the previous helper could report (accept failures, a panic) is already above
+        // this line; a signal, crash or OOM kill leaves only this gap.
+        journal.record(&format!("previous helper pid={pid} is gone"));
+    }
+    journal.record(&format!(
+        "start pid={} nofile={}",
+        std::process::id(),
+        descriptor_limit.map_or_else(|| "unknown".to_string(), |limit| limit.to_string())
+    ));
+    let panic_journal = journal.clone();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        panic_journal.record(&format!("panic: {info}"));
+        default_hook(info);
+    }));
     println!("{}", json!({"event":"ready","protocol":1}));
     std::io::stdout().flush().map_err(|e| e.to_string())?;
     super::hygiene::start();
-    for incoming in bound.listener.incoming() {
-        let stream = incoming.map_err(|e| e.to_string())?;
-        let runtime = bound.runtime.clone();
-        std::thread::spawn(move || {
-            if let Err(error) = serve(stream, runtime) {
-                eprintln!("SSH_HELPER_CONNECTION: {error}");
-            }
-        });
-    }
+    serve_listener(
+        || Some(bound.listener.accept().map(|(stream, _)| stream)),
+        &bound.runtime,
+        &journal,
+    );
     Ok(())
+}
+
+/// Accepts until `accept` reports no more connections (production never does). A failed `accept`
+/// (EMFILE when a reconnect storm outruns the descriptor limit, ECONNABORTED, EINTR) only loses
+/// that one connection: returning the error would end the process and every PTY it owns, which
+/// is how one client daemon upgrade used to reset every SSH session on the host.
+fn serve_listener<S, A>(mut accept: A, runtime: &Arc<Runtime>, journal: &LifecycleJournal)
+where
+    S: Read + Write + Send + 'static,
+    A: FnMut() -> Option<std::io::Result<S>>,
+{
+    let mut consecutive_failures: u32 = 0;
+    while let Some(accepted) = accept() {
+        match accepted {
+            Ok(stream) => {
+                consecutive_failures = 0;
+                let runtime = runtime.clone();
+                std::thread::spawn(move || {
+                    if let Err(error) = serve(stream, runtime) {
+                        eprintln!("SSH_HELPER_CONNECTION: {error}");
+                    }
+                });
+            }
+            Err(error) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if consecutive_failures == 1 || consecutive_failures.is_power_of_two() {
+                    journal.record(&format!(
+                        "accept failed (x{consecutive_failures}), still serving: {error}"
+                    ));
+                }
+                // Descriptor exhaustion clears only when a connection closes; spinning on it
+                // would burn a core without freeing anything.
+                std::thread::sleep(accept_retry_delay(consecutive_failures));
+            }
+        }
+    }
+}
+
+fn accept_retry_delay(consecutive_failures: u32) -> Duration {
+    Duration::from_millis(10u64 << consecutive_failures.min(6))
+}
+
+/// Append-only record of why this runtime's helper started and stopped, kept next to
+/// `endpoint.json`. The helper's stderr goes to a startup file that `start` deletes once the
+/// handshake succeeds, so without this a helper death leaves no trace on the host. The file stays
+/// open for the helper's lifetime: the event that most needs recording is descriptor exhaustion,
+/// when opening it again would fail.
+#[derive(Clone)]
+struct LifecycleJournal {
+    file: Option<Arc<Mutex<std::fs::File>>>,
+}
+
+const LIFECYCLE_JOURNAL: &str = "helper-lifecycle.log";
+const LIFECYCLE_JOURNAL_MAX_BYTES: u64 = 256 * 1024;
+
+impl LifecycleJournal {
+    fn open(root: &Path) -> Self {
+        let path = root
+            .canonicalize()
+            .unwrap_or_else(|_| root.to_path_buf())
+            .join(LIFECYCLE_JOURNAL);
+        if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > LIFECYCLE_JOURNAL_MAX_BYTES) {
+            let _ = std::fs::rename(&path, path.with_extension("log.1"));
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = match options.open(&path) {
+            Ok(file) => Some(Arc::new(Mutex::new(file))),
+            Err(error) => {
+                eprintln!("SSH_HELPER_JOURNAL: {error}");
+                None
+            }
+        };
+        Self { file }
+    }
+
+    fn record(&self, event: &str) {
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis());
+        let line = format!("{millis} {}\n", event.replace('\n', " "));
+        let written = match &self.file {
+            Some(file) => file
+                .lock()
+                .map_err(|_| std::io::Error::other("journal lock poisoned"))
+                .and_then(|mut file| file.write_all(line.as_bytes())),
+            None => Err(std::io::Error::other("journal unavailable")),
+        };
+        if let Err(error) = written {
+            eprintln!("SSH_HELPER_JOURNAL: {error}: {line}");
+        }
+    }
 }
 
 pub fn start(root: PathBuf, host: String) -> Result<(), String> {

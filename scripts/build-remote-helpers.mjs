@@ -38,6 +38,7 @@ export function computeHelperSourceClosure(repoRoot = REPO_ROOT) {
     "remote-helper/Cargo.toml",
     "src-tauri/src/dag/journal.rs",
     "src-tauri/src/dag/paths.rs",
+    "src-tauri/src/fd_limit.rs",
     "src-tauri/src/scoped_contracts.rs",
   ];
   const sshDir = join(repoRoot, "src-tauri/src/ferryx_scope/ssh");
