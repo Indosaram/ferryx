@@ -197,13 +197,19 @@ export function execFromRun(run) {
  * inside-out dylib signing, then finalizeMacosBundle (re-sign, notarize, staple, validate) and
  * the final spctl assessment. Shared by the full build and by `--finalize-only`, so the split
  * path finalizes exactly the bundle the build path would have finalized. Compiles nothing.
+ *
+ * `requireKeeper` defaults to true here on purpose: the keeper is installed by the build path's
+ * step 3, which `--finalize-only` skips entirely. Defaulting to false let a keeper-less bundle be
+ * signed and notarized, and that bundle is the keeper-less supervisor both release paths exist to
+ * forbid -- the daemon then owns its PTYs directly, so a later handover cannot carry sessions over.
+ * A caller that genuinely has no keeper must say so explicitly.
  */
 export async function finalizeLocally({
   appPath,
   ffmpegPayload,
   signingIdentity,
   notaryProfile = NOTARY_PROFILE,
-  requireKeeper = false,
+  requireKeeper = true,
   runDir,
   run,
   log = console.log,
@@ -211,6 +217,7 @@ export async function finalizeLocally({
   assembleDaemonHelper,
   finalizeMacosBundle,
   verifyMacosFfmpegBundle,
+  assertKeeperInApp,
 }) {
   if (!existsSync(path.join(appPath, "Contents/MacOS/ferryx"))) {
     throw new Error(`bundle not found at ${appPath}`);
@@ -218,6 +225,20 @@ export async function finalizeLocally({
   const exec = execFromRun(run);
   const load = async (relative, exported) => (await import(pathToFileURL(path.join(repoDir, relative)).href))[exported];
   mkdirSync(runDir, { recursive: true });
+
+  // 3. The keeper must already be in the bundle, and it is asserted here rather than only inside
+  // finalizeMacosBundle: the build path installs it in its own step 3, which `--finalize-only`
+  // skips, so a finalize pass that trusted a flag alone could seal a keeper-less bundle in a code
+  // path where the seal itself is stubbed or replaced. Sealing is not reversible in the notary's
+  // eyes, so the refusal has to happen before anything is signed.
+  if (requireKeeper) {
+    const assertKeeper = assertKeeperInApp ?? (await load("scripts/lib/keeper-bundle.mjs", "assertKeeperInApp"));
+    try {
+      assertKeeper({ appPath });
+    } catch (error) {
+      throw new Error(`keeper payload refused: ${error.message}`);
+    }
+  }
 
   // 3. Daemon helper bundle, before finalize so it is inside the notarized, stapled app.
   const assemble = assembleDaemonHelper ?? (await load("scripts/macos-daemon-helper.mjs", "assembleDaemonHelper"));

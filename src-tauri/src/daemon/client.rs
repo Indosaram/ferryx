@@ -1401,9 +1401,25 @@ const FIRST_SESSION_PRESERVING_HANDOVER_VERSION: &str = "2026.927.1";
 ///
 /// An idle daemon is always safe to replace. A busy one is safe only when its version provably
 /// includes the session-preserving handover; an unknown or unparseable version cannot prove it.
-pub(crate) fn handover_would_lose_sessions(daemon_version: Option<&str>, live_sessions: usize) -> bool {
+///
+/// A version alone is not proof. The 2026.1205.1 handover on 2026-12-06 replaced a
+/// `2026.1204.2` daemon that passed this version check and still lost all 14 sessions it served,
+/// because no keeper held those PTY masters: `daemon-crash.log` records `no keeper socket at
+/// /tmp/ferryx-501/keeper.sock` at that daemon's own start. The successor could not adopt what
+/// the predecessor had no keeper to export, so `keeper_live` is required here as well.
+pub(crate) fn handover_would_lose_sessions(
+    daemon_version: Option<&str>,
+    live_sessions: usize,
+    keeper_live: bool,
+) -> bool {
     if live_sessions == 0 {
         return false;
+    }
+    // Sessions a keeper holds survive a handover whatever the daemon's version says; sessions held
+    // only by this daemon die with it, because only the keeper owns the PTY masters across the
+    // process boundary.
+    if !keeper_live {
+        return true;
     }
     !matches!(
         daemon_version.and_then(|version| compare_calver(version, FIRST_SESSION_PRESERVING_HANDOVER_VERSION)),
@@ -3185,14 +3201,24 @@ impl DaemonClient {
         // terminals it serves, so that daemon keeps running until it is idle. The flag stays
         // set for that definitive answer, so this GUI checks once per run instead of on every
         // reconnect; a transient failure releases it after a cooldown.
+        // A keeper is what makes an exported session outlive the daemon that serves it. Without a
+        // live keeper the sessions this daemon holds die with it, so a handover with live sessions
+        // is unsafe no matter which version is running.
+        let keeper_live = {
+            use crate::daemon::crash_supervisor::KeeperPresence as _;
+            crate::daemon::crash_supervisor::KeeperSocketProbe::for_runtime()
+                .live_keeper()
+                .is_live()
+        };
         match temp_client.list_sessions().await {
             Ok(sessions)
-                if handover_would_lose_sessions(daemon_version.as_deref(), sessions.len()) =>
+                if handover_would_lose_sessions(daemon_version.as_deref(), sessions.len(), keeper_live) =>
             {
                 tracing::warn!(
                     daemon_version = ?daemon_version,
                     live_sessions = sessions.len(),
-                    "Deferring the daemon upgrade: this daemon version loses sessions during a handover, so it is replaced only once it has none"
+                    keeper_live,
+                    "Deferring the daemon upgrade: replacing this daemon would lose the sessions it serves"
                 );
                 return;
             }
@@ -8558,14 +8584,27 @@ mod tests {
     #[test]
     fn a_busy_daemon_that_kills_exported_sessions_is_never_handed_over() {
         // The running 2026.926.x daemons kill the sessions they export: replace them only idle.
-        assert!(handover_would_lose_sessions(Some("2026.926.2"), 3));
-        assert!(!handover_would_lose_sessions(Some("2026.926.2"), 0));
+        assert!(handover_would_lose_sessions(Some("2026.926.2"), 3, true));
+        assert!(!handover_would_lose_sessions(Some("2026.926.2"), 0, true));
         // A version that preserves exported sessions may be handed over while busy.
-        assert!(!handover_would_lose_sessions(Some("2026.927.1"), 3));
-        assert!(!handover_would_lose_sessions(Some("2026.1001.1"), 3));
+        assert!(!handover_would_lose_sessions(Some("2026.927.1"), 3, true));
+        assert!(!handover_would_lose_sessions(Some("2026.1001.1"), 3, true));
         // No version, or one that cannot be ordered, cannot prove it preserves them.
-        assert!(handover_would_lose_sessions(None, 3));
-        assert!(handover_would_lose_sessions(Some("dev-local"), 3));
+        assert!(handover_would_lose_sessions(None, 3, true));
+        assert!(handover_would_lose_sessions(Some("dev-local"), 3, true));
+    }
+
+    /// The 2026-12-06 handover replaced a `2026.1204.2` daemon that passed the version check and
+    /// still lost all 14 sessions it served, because no keeper held their PTY masters. The version
+    /// gate alone accepted it; this pins the keeper requirement that the incident proved necessary.
+    #[test]
+    fn a_daemon_without_a_live_keeper_is_never_handed_over_while_busy() {
+        // A session-preserving version is still lossy when no keeper owns the masters.
+        assert!(handover_would_lose_sessions(Some("2026.1204.2"), 14, false));
+        assert!(handover_would_lose_sessions(Some("2026.1205.1"), 14, false));
+        assert!(handover_would_lose_sessions(Some("2026.927.1"), 1, false));
+        // An idle daemon is replaceable regardless: it exports nothing to lose.
+        assert!(!handover_would_lose_sessions(Some("2026.1204.2"), 0, false));
     }
 
     /// A handover that destroyed 26 of 37 live sessions started here: an older GUI reconnecting to

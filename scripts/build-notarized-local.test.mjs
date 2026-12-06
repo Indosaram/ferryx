@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -109,12 +110,30 @@ function recordingSpawn({ cargoTauriBuild = 0 } = {}) {
   return { spawn, calls };
 }
 
-function finalizeFixture({ withPayload = true } = {}) {
+function finalizeFixture({ withPayload = true, withKeeper = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), "ferryx-finalize-only-"));
   const appPath = join(root, "Ferryx.app");
   mkdirSync(join(appPath, "Contents", "MacOS"), { recursive: true });
   writeFileSync(join(appPath, "Contents", "Info.plist"), "<plist><dict/></plist>");
   writeFileSync(join(appPath, "Contents", "MacOS", "ferryx"), "binary");
+  if (withKeeper) {
+    const keeperDir = join(appPath, "Contents", "Resources", "keeper");
+    mkdirSync(keeperDir, { recursive: true });
+    const binary = join(keeperDir, "ferryx-ptykeeper");
+    const payload = "keeper";
+    writeFileSync(binary, payload);
+    chmodSync(binary, 0o755);
+    writeFileSync(
+      join(keeperDir, "keeper.json"),
+      JSON.stringify({
+        schema: "ferryx-keeper-bundle/v1",
+        version: "2026.1205.1",
+        crateVersion: null,
+        protocol: 1,
+        sha256: createHash("sha256").update(payload).digest("hex"),
+      }),
+    );
+  }
   const ffmpegPayload = join(root, "payload", "aarch64-apple-darwin");
   if (withPayload) {
     mkdirSync(join(ffmpegPayload, "runtime"), { recursive: true });
@@ -210,6 +229,22 @@ test("--finalize-only on a bundle without the FFmpeg payload fails before notari
 
   assert.equal(code, 1);
   assert.match(errors.join("\n"), /FFmpeg runtime payload missing/);
+  assert.equal(deps.seen.finalize, 0, "no notarization submission");
+  assert.ok(!calls.some((call) => call.startsWith("xcrun")), "no notarytool invocation");
+});
+
+test("--finalize-only on a bundle without the keeper payload fails before notarizing", async () => {
+  // The build path installs the keeper in step 3; --finalize-only starts at step 4 and so never
+  // does. A bundle sealed without it is the keeper-less supervisor both release paths forbid: the
+  // daemon then owns its PTYs directly and a later handover cannot carry sessions over.
+  const { appPath, ffmpegPayload } = finalizeFixture({ withKeeper: false });
+  const { spawn, calls } = recordingSpawn();
+  const errors = [];
+  const deps = finalizeDeps({ error: (message) => errors.push(message) });
+  const code = await main(["--finalize-only", appPath, "--ffmpeg-payload", ffmpegPayload], { ...deps, spawn });
+
+  assert.equal(code, 1);
+  assert.match(errors.join("\n"), /keeper/i);
   assert.equal(deps.seen.finalize, 0, "no notarization submission");
   assert.ok(!calls.some((call) => call.startsWith("xcrun")), "no notarytool invocation");
 });
