@@ -84,7 +84,9 @@ export function RichTextEditor({ content, onChange, placeholder, ariaLabel, auto
   }, [showLinkInput]);
   const editor = useEditor({
     extensions: [
-      StarterKit,
+      StarterKit.configure({
+        link: false,
+      }),
       Link.configure({
         openOnClick: false,
         HTMLAttributes: { class: "text-primary underline" },

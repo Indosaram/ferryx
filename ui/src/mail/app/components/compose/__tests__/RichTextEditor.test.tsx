@@ -48,7 +48,7 @@ vi.mock("@tiptap/react", () => ({
     <div data-testid="editor-content">{editor ? "editor" : "null"}</div>
   ),
 }));
-vi.mock("@tiptap/starter-kit", () => ({ default: {} }));
+vi.mock("@tiptap/starter-kit", () => ({ default: { configure: () => ({}) } }));
 vi.mock("@tiptap/extension-link", () => ({ default: { configure: () => ({}) } }));
 vi.mock("@tiptap/extension-image", () => ({ default: { configure: () => ({}) } }));
 vi.mock("react-i18next", () => ({

@@ -193,6 +193,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     if server.paired_hosts.available().await {
         capabilities.push("pairedHostInventoryV1");
         capabilities.push(crate::paired_host::reachability::PAIRED_HOST_REACHABILITY_CAPABILITY);
+        capabilities.push(crate::paired_host::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY);
         capabilities.push(crate::paired_host::route_view::PAIRED_HOST_ROUTE_CAPABILITY);
         capabilities.push("pairedHostE2EV1");
     }
@@ -214,6 +215,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::hub_runtime::SUPERVISOR_GOAL_CAPABILITY);
     capabilities.push(crate::hub_runtime::SUPERVISOR_REQUEST_CAPABILITY);
     capabilities.push(crate::hub_runtime::SUPERVISOR_READ_CAPABILITY);
+    capabilities.push(crate::daemon::mail_service::MAIL_CAPABILITY);
     capabilities.push(crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY);
     capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY);
     capabilities.push(crate::hub_runtime::SUPERVISOR_SETUP_CAPABILITY);
@@ -366,6 +368,8 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
             // The forwarded RPC socket needs only the machine Control scope this branch already
             // requires, so every machine-control host advertises it.
             capabilities.push(crate::remote::cloud_socket::SOCKET_FORWARD_CAPABILITY);
+            capabilities.push(crate::remote::exec_api::EXEC_CAPABILITY);
+            capabilities.push(crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_REMOTE_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
@@ -380,6 +384,10 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_CAPABILITY);
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_OBSERVE_CAPABILITY);
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_LANE_LIFECYCLE_CAPABILITY);
+            }
+            #[cfg(feature = "remote-desktop")]
+            if server.remote_state.remote_desktop.is_capable().await {
+                capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
             }
             serde_json::json!(capabilities)
         } else if machine_terminal_ready {

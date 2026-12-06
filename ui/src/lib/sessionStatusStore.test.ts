@@ -48,7 +48,7 @@ describe("sessionStatusStore", () => {
     expect(transport.subscribe).toHaveBeenCalledTimes(1);
     expect(transport.reachability).toHaveBeenCalledTimes(1);
     expect(transport.load).toHaveBeenCalledTimes(1);
-    const row = session("local:s1", { attention: { axes: { ...baseAxes, demand: "explicit" }, group: "needsYou" } });
+    const row = session("local:s1", { attention: { axes: { ...baseAxes, demand: "approval" }, group: "needsYou" } });
     const decision = { ...panelSnapshotFixture.decisions[0], sessionRef: row.sessionRef };
     act(() => {
       transport.emit({ type: "panel.session", session: row });
@@ -73,7 +73,7 @@ describe("sessionStatusStore", () => {
     applySessionStatusEvent({ type: "panel.sessionRemoved", sessionRef: "local:s1" });
     recordOptimisticAck("local:s2", "done:100");
     resolve({ ...emptyPanelSnapshot(), sessions: [session("local:s1"), session("local:s2", {
-      episodeId: "done:100", attention: { axes: { ...baseAxes, completion: "completed" }, group: "unread" },
+      episodeId: "done:100", attention: { axes: { ...baseAxes, completion: "reported" }, group: "unread" },
     })] });
     await started;
     expect(getSessionStatusSnapshot().sessionsByRef.has("local:s1")).toBe(false);
