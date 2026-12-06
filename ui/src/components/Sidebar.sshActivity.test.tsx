@@ -63,14 +63,10 @@ it.each(["waiting", "done"] satisfies TerminalActivityState[])(
       [project.repoRoot]: summarizeActivities([{ state: "working", title: "omo", isAgent: true }]),
     }} />);
     rerender(<Sidebar {...props} activityByWorktreePath={{
-      [project.repoRoot]: summarizeActivities(
-        state === "waiting"
-          ? [
-              { state: "working", title: "another agent", isAgent: true },
-              { state, title: "omo", isAgent: true, seen: false },
-            ]
-          : [{ state, title: "omo", isAgent: true, seen: false }],
-      ),
+      [project.repoRoot]: summarizeActivities([
+        { state: "working", title: "another agent", isAgent: true },
+        { state, title: "omo", isAgent: true, seen: false },
+      ]),
     }} />);
     const root = document.querySelector('[data-shortcut-workspace-id="ssh:build"]');
     if (!root) throw new Error("Missing SSH worktree row");
