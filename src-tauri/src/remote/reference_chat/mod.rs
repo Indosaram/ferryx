@@ -28,6 +28,7 @@ pub mod history_parse;
 pub mod history_pi;
 pub mod input;
 pub mod model_discovery;
+pub mod paired_forward;
 pub mod payload;
 pub mod prompt_aider;
 pub mod prompt_claude;

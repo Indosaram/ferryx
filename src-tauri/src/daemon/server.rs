@@ -7957,9 +7957,28 @@ impl DaemonServer {
                 Ok(DaemonRequest::AgentMemoryBlock { cwd }) => DaemonResponse::AgentMemoryBlockOk {
                     block: crate::hub_runtime::agent_memory_block(&self.remote_state, cwd).await,
                 },
-                Ok(DaemonRequest::ReferenceChat { request }) => DaemonResponse::ReferenceChatOk {
-                    reply: crate::remote::server::desktop_reference_chat(&self.remote_state, request).await,
-                },
+                Ok(DaemonRequest::ReferenceChat { request }) => {
+                    let session_id = request.target.target.backend_session_id.as_str();
+                    let descriptor = self.terminal_service.paired().descriptor(session_id);
+                    let forwarded = crate::remote::reference_chat::paired_forward::forward(
+                        self.paired_hosts(),
+                        descriptor,
+                        &request,
+                    )
+                    .await;
+                    DaemonResponse::ReferenceChatOk {
+                        reply: match forwarded {
+                            Some(reply) => reply,
+                            None => {
+                                crate::remote::server::desktop_reference_chat(
+                                    &self.remote_state,
+                                    request,
+                                )
+                                .await
+                            }
+                        },
+                    }
+                }
                 // Todo 7: the seven tunnel arms answer from the daemon-owned registry.
                 // The local-owner boundary is checked per variant by the dispatch fn, and
                 // the platform refusal is a `#[cfg(windows)]` alternative body, never a

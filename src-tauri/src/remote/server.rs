@@ -7726,7 +7726,7 @@ use futures_util::future::BoxFuture;
 /// The file lane's payload is base64 over ATTACHMENT_MAX_FILE_BYTES, so the envelope bound is
 /// derived from that frozen limit rather than declared again; every other mutation is far below
 /// it. The read is bounded by axum::body::to_bytes, never by an unbounded buffer.
-const REFERENCE_CHAT_MUTATION_MAX_BYTES: usize =
+pub(crate) const REFERENCE_CHAT_MUTATION_MAX_BYTES: usize =
     (ATTACHMENT_MAX_FILE_BYTES as usize / 3) * 4 + 64 * 1024;
 
 /// How much of the original session file the prompt detectors may read.
@@ -7805,7 +7805,7 @@ fn reference_chat_runtime() -> &'static ReferenceChatRuntime {
 }
 
 /// The query a reference-chat read binds its target with.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ReferenceChatReadQuery {
     #[serde(default)]
@@ -7981,6 +7981,26 @@ fn reference_chat_error(code: ScopeErrorCode, message: impl Into<String>) -> Res
 /// A refusal that carries a frozen ScopeError.
 fn reference_chat_refusal(error: &ScopeError) -> Response {
     reference_chat_error(error.code, error.message.clone())
+}
+
+/// The same refusal as a chat reply, for a caller that answers the daemon rather than an HTTP peer.
+pub(crate) fn reference_chat_refusal_reply(
+    error: &ScopeError,
+) -> crate::daemon::protocol::DesktopReferenceChatReply {
+    use crate::remote::machine_protocol::{ErrorEnvelope, MachineError};
+    let envelope = ErrorEnvelope {
+        error: MachineError {
+            code: reference_chat_wire_code(error.code).into(),
+            message: error.message.clone(),
+            retryable: error.retryable,
+            request_id: uuid::Uuid::new_v4().to_string(),
+            details: serde_json::Map::new(),
+        },
+    };
+    crate::daemon::protocol::DesktopReferenceChatReply {
+        status: reference_chat_status(error.code).as_u16(),
+        body: serde_json::to_value(envelope).unwrap_or(serde_json::Value::Null),
+    }
 }
 
 /// The read query a reference-chat read binds its target with.
@@ -10411,7 +10431,7 @@ async fn desktop_reference_chat_route(
     use crate::daemon::protocol::DesktopReferenceChatKind as Kind;
     let session_id = request.target.target.backend_session_id.clone();
     if request.kind.is_read() {
-        let query = match desktop_reference_read_query(&request) {
+        let query = match desktop_reference_read_query(&request, None) {
             Ok(query) => query,
             Err(error) => return reference_chat_refusal(&error),
         };
@@ -10472,8 +10492,9 @@ async fn desktop_reference_chat_route(
     }
 }
 
-fn desktop_reference_read_query(
+pub(crate) fn desktop_reference_read_query(
     request: &crate::daemon::protocol::DesktopReferenceChatRequest,
+    rebound: Option<&crate::scoped_contracts::TargetRef>,
 ) -> Result<ReferenceChatReadQuery, ScopeError> {
     #[derive(Deserialize, Default)]
     #[serde(rename_all = "camelCase")]
@@ -10499,7 +10520,7 @@ fn desktop_reference_read_query(
         Some(serde_json::Value::String(text)) => Some(text),
         Some(value) => Some(value.to_string()),
     };
-    let target = &request.target.target;
+    let target = rebound.unwrap_or(&request.target.target);
     Ok(ReferenceChatReadQuery {
         host_id: Some(target.host_id.clone()),
         owner_id: Some(target.owner_id.clone()),
