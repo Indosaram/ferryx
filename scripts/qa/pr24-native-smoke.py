@@ -550,6 +550,28 @@ def main():
             capture('01b-setup-skipped')
             skipped_changes = changed_pixels(pixel_frames['01-startup'],
                                              pixel_frames['01b-setup-skipped'])
+            if skipped_changes < 500:
+                # A first-run feature tip dialog (e.g. FeatureTipDialog "Chat is here") renders
+                # a backdrop-blur overlay whose color diversity trips the skip-setup probe even
+                # when WelcomeWizard is not open. Escape is its normal "Maybe Later" dismiss key.
+                run(['xdotool', 'key', '--clearmodifiers', 'Escape'], env=env)
+                time.sleep(1.5)
+                capture('01b-setup-skipped')
+                skipped_changes = changed_pixels(pixel_frames['01-startup'],
+                                                 pixel_frames['01b-setup-skipped'])
+                result['setup_action']['action'] = 'visible Escape dismiss after startup modal'
+                # If WelcomeWizard sits beneath the dismissed tip, skip it now.
+                region_after = run(['convert', str(evidence / '01b-setup-skipped.png'),
+                                    '-crop', '140x34+460+699', '+repage',
+                                    '-format', '%k %[fx:mean]', 'info:'], env=env).stdout.split()
+                if skip_setup_affordance_present(int(region_after[0]), float(region_after[1])):
+                    run(['xdotool', 'mousemove', '--sync', '--window', window, str(x), str(y),
+                         'click', '1'], env=env)
+                    time.sleep(2)
+                    capture('01b-setup-skipped')
+                    skipped_changes = changed_pixels(pixel_frames['01-startup'],
+                                                     pixel_frames['01b-setup-skipped'])
+                    result['setup_action']['action'] = 'Escape tip then visible Skip setup click'
             result['setup_action']['changed_pixels'] = skipped_changes
             if skipped_changes < 500:
                 raise RuntimeError('Skip setup click did not produce sufficient visible change')

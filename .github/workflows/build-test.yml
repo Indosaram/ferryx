@@ -44,9 +44,10 @@ jobs:
     runs-on: macos-15
     # Allow a full hour for single-job test compilation, in addition to setup and test execution.
     timeout-minutes: 110
-    # Keep test compilation within the ephemeral runner's disk budget. Assertions remain on.
+    # Keep test compilation within the ephemeral runner's disk budget while finishing inside
+    # the 60-minute compile bound on cold macOS ARM64 caches. Assertions remain on.
     env:
-      CARGO_BUILD_JOBS: '1'
+      CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
