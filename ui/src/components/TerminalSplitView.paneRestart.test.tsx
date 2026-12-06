@@ -105,4 +105,20 @@ describe("TerminalSplitView pane restart", () => {
     expect(onRestartPane).toHaveBeenCalledTimes(2);
     await waitFor(() => expect(screen.queryByTestId("pane-restart-error")).toBeNull());
   });
+
+  it("shows the message of a structured rejection instead of [object Object]", async () => {
+    // The restart path rejects with the structured { code, message, details } shape, which is not
+    // an Error instance. Stringifying it rendered "[object Object]" and hid the real reason.
+    const onRestartPane = vi.fn().mockRejectedValue({
+      code: "AGENT_RESUME_INVALID",
+      message: "Terminal session cannot be restarted",
+    });
+    render(<TerminalSplitView layout={splitLayout()} sessions={sessions} onRestartPane={onRestartPane} />);
+
+    fireEvent.click(screen.getAllByTestId("pane-restart")[0]);
+
+    const banner = await screen.findByTestId("pane-restart-error");
+    expect(banner.textContent).toContain("Terminal session cannot be restarted");
+    expect(banner.textContent).not.toContain("[object Object]");
+  });
 });

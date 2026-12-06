@@ -47,7 +47,7 @@ import { formatPaneDebugInfo } from "../lib/paneDebugInfo";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { createFileTabMenuHandlers } from "../lib/fileTabPaths";
 import { getFilePreview } from "../lib/filePreviewTabRegistry";
-import { revealPath } from "../lib/tauri";
+import { revealPath, toIpcError } from "../lib/tauri";
 import {
   isRedundantSplit as isRedundantPaneSplit,
   resolveSeam,
@@ -1728,7 +1728,10 @@ const PaneLeafView = React.memo(function PaneLeafView({
       () => setRestartError(null),
       (error: unknown) => {
         // The pane keeps its original process: surface the failure here instead of closing it.
-        setRestartError(error instanceof Error ? error.message : String(error));
+        // The restart path rejects with the structured { code, message, details } shape, which is
+        // not an Error instance, so read the message through the shared parser rather than
+        // stringifying the object.
+        setRestartError(toIpcError(error).message);
       },
     ).finally(() => setRestartBusy(false));
   };
