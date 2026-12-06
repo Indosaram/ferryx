@@ -43,7 +43,7 @@ jobs:
     # Pin the OS; do not select a paid -xlarge runner or change the aarch64 target.
     runs-on: macos-15
     # Allow enough headroom for cold-cache test compilation in addition to setup and test execution.
-    timeout-minutes: 125
+    timeout-minutes: 150
     # Keep test compilation within the ephemeral runner's disk budget while finishing inside
     # the compile bound on cold macOS ARM64 caches. Assertions remain on.
     env:
@@ -170,11 +170,11 @@ jobs:
       # completed compiler log. Both stages use precisely the same suite list.
       - name: Compile Rust test targets
         shell: bash
-        timeout-minutes: 77
+        timeout-minutes: 92
         env:
           TEST_SUITE: ${{ inputs.suite || 'full' }}
           CARGO_BUILD_TARGET: aarch64-apple-darwin
-        run: python3 scripts/ci-run-bounded.py --timeout-seconds 4500 --log "$RUNNER_TEMP/ferryx-ci-logs/rust-compile.log" -- bash scripts/ci-native-tests.sh compile
+        run: python3 scripts/ci-run-bounded.py --timeout-seconds 5400 --log "$RUNNER_TEMP/ferryx-ci-logs/rust-compile.log" -- bash scripts/ci-native-tests.sh compile
 
       - name: Preserve successful native compilation if later tests fail
         # Keep the existing dependency cache scope; runtime fixture state is not cached.
