@@ -117,9 +117,37 @@ describe("projectGrouping", () => {
     });
 
     it("matches linked worktrees by common Git directory on the same host without a remote", () => {
-      const main = { workspaceId: "main", repoRoot: "/repo", gitCommonDir: "/repo/.git" };
-      const linked = { workspaceId: "feature", repoRoot: "/worktrees/feature", gitCommonDir: "/repo/.git" };
+      const main = { workspaceId: "main", repoRoot: "/repo", gitRoot: "/repo", gitCommonDir: "/repo/.git" };
+      const linked = {
+        workspaceId: "feature", repoRoot: "/repo-feature", gitRoot: "/repo-feature",
+        gitCommonDir: "/repo/.git",
+      };
       expect(matchesSameProject(main, linked)).toBe(true);
+    });
+
+    it("keeps a folder that inherits its parent repository's .git separate from that repository", () => {
+      const parent = {
+        workspaceId: "main", repoRoot: "/repo", gitRoot: "/repo",
+        gitCommonDir: "/repo/.git", gitRemote: "git@github.com:org/repo.git",
+      };
+      // Registered folder without its own `.git`: Git walks up, so the probe reports the parent's
+      // top level, the parent's common directory and the parent's remote. Only `repoRoot` differs.
+      const child = {
+        workspaceId: "ssh:child", repoRoot: "/repo/tokenfetch", gitRoot: "/repo",
+        gitCommonDir: "/repo/.git", gitRemote: "git@github.com:org/repo.git",
+        target: { kind: "ssh", hostId: "macbook-pro" } as const,
+      };
+      const localChild = { ...child, workspaceId: "child", target: undefined };
+
+      expect(matchesSameProject(parent, child)).toBe(false);
+      expect(matchesSameProject(parent, localChild)).toBe(false);
+      expect(groupProjects([parent, child, localChild])).toHaveLength(3);
+    });
+
+    it("still treats a trailing slash as the same root", () => {
+      const parent = { workspaceId: "a", repoRoot: "/repo/", gitRoot: "/repo", gitCommonDir: "/repo/.git" };
+      const linked = { workspaceId: "b", repoRoot: "/feature", gitRoot: "/feature", gitCommonDir: "/repo/.git" };
+      expect(matchesSameProject(parent, linked)).toBe(true);
     });
 
     it("does not confuse identical Git directory paths or workspace IDs on different hosts", () => {
@@ -132,8 +160,14 @@ describe("projectGrouping", () => {
     });
 
     it("normalizes Windows common-directory spelling without folding POSIX path case", () => {
-      const main = { workspaceId: "a", repoRoot: "C:\\repo", gitCommonDir: "\\\\?\\C:\\Repo\\.git" };
-      const linked = { workspaceId: "b", repoRoot: "C:/worktree", gitCommonDir: "c:/repo/.git" };
+      const main = {
+        workspaceId: "a", repoRoot: "C:\\repo", gitRoot: "C:\\repo",
+        gitCommonDir: "\\\\?\\C:\\Repo\\.git",
+      };
+      const linked = {
+        workspaceId: "b", repoRoot: "C:/worktree", gitRoot: "C:/worktree",
+        gitCommonDir: "c:/repo/.git",
+      };
       expect(matchesSameProject(main, linked)).toBe(true);
       expect(matchesSameProject(
         { ...main, gitCommonDir: "/repo/.git" },
@@ -162,10 +196,12 @@ describe("projectGrouping", () => {
   describe("groupProjects", () => {
     it("joins common-directory and remote matches regardless of registration order", () => {
       const main = {
-        workspaceId: "main", repoRoot: "/repo", gitCommonDir: "/repo/.git",
+        workspaceId: "main", repoRoot: "/repo", gitRoot: "/repo", gitCommonDir: "/repo/.git",
         gitRemote: "https://github.com/org/app.git",
       };
-      const linked = { workspaceId: "linked", repoRoot: "/feature", gitCommonDir: "/repo/.git" };
+      const linked = {
+        workspaceId: "linked", repoRoot: "/feature", gitRoot: "/feature", gitCommonDir: "/repo/.git",
+      };
       const remote = {
         workspaceId: "ssh:remote", repoRoot: "/srv/checkout",
         gitRemote: "git@github.com:org/app.git",

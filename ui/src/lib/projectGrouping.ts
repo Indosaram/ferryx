@@ -44,13 +44,25 @@ export function matchesSameProject(a: RegisteredProject, b: RegisteredProject): 
   const hostB = b.target && b.target.kind !== "local" ? `${b.target.kind}:${b.target.hostId}` : "local";
   if (hostA === hostB) {
     if (a.workspaceId === b.workspaceId) return true;
-    if (a.gitCommonDir && b.gitCommonDir &&
+    if (a.gitCommonDir && b.gitCommonDir && isOwnGitRoot(a) && isOwnGitRoot(b) &&
         normalizeGitDirectory(a.gitCommonDir) === normalizeGitDirectory(b.gitCommonDir)) return true;
   }
 
   const remoteA = normalizeGitRemote(a.gitRemote);
   const remoteB = normalizeGitRemote(b.gitRemote);
-  return remoteA !== null && remoteA === remoteB;
+  return remoteA !== null && remoteA === remoteB && isOwnGitRoot(a) && isOwnGitRoot(b);
+}
+
+/**
+ * Whether `repoRoot` is the project's own Git top level. A plain folder inside another
+ * repository inherits that repository's `.git` (and its remote), which the probe reports as a
+ * `gitRoot` above `repoRoot`; such a folder is a different project and must never be folded
+ * into the repository that contains it. A missing `gitRoot` predates the field, when only
+ * repositories could be registered, so it counts as its own root.
+ */
+function isOwnGitRoot(project: RegisteredProject): boolean {
+  if (!project.gitRoot) return true;
+  return normalizeGitDirectory(project.gitRoot) === normalizeGitDirectory(project.repoRoot);
 }
 
 function normalizeGitDirectory(path: string): string {
