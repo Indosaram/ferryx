@@ -193,6 +193,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     if server.paired_hosts.available().await {
         capabilities.push("pairedHostInventoryV1");
         capabilities.push(crate::paired_host::reachability::PAIRED_HOST_REACHABILITY_CAPABILITY);
+        capabilities.push(crate::paired_host::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY);
         capabilities.push(crate::paired_host::route_view::PAIRED_HOST_ROUTE_CAPABILITY);
         capabilities.push("pairedHostE2EV1");
     }
