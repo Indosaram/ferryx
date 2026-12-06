@@ -14,6 +14,7 @@ import {
 import { createLayoutState, layoutReducer } from "./layout";
 import {
   applySharedLayout,
+  applySharedLayoutToState,
   createLayoutSyncLoop,
   decodeSharedLayout,
   isValidSharedFileRelPath,
@@ -93,6 +94,16 @@ describe("toSharedLayout", () => {
     const layout = createLayoutState([terminalTab("tab", "s1"), browser], "tab");
     const shared = toSharedLayout(layout, { s1: session("s1", "backend-1") });
     expect(shared[1]).toEqual({ id: "browser", kind: "browser", label: "Docs", pinned: true, paneTree: null });
+  });
+
+  it("keeps publishing the backend a pane last showed while it has none", () => {
+    const exited: TerminalSession = { ...session("s2", "backend-2"), backendSessionId: null, lastBackendSessionId: "backend-2", lifecycle: "exited" };
+    const standby: TerminalSession = { ...session("s1", "standby:s1"), lastBackendSessionId: "standby:old" };
+    const shared = toSharedLayout(splitLayout(), { s1: standby, s2: exited });
+    const tree = shared[0].paneTree;
+    if (tree?.type !== "split") throw new Error("expected a split");
+    expect(tree.first).toMatchObject({ type: "leaf", backendSessionId: "" });
+    expect(tree.second).toMatchObject({ type: "leaf", backendSessionId: "backend-2" });
   });
 });
 
@@ -203,6 +214,15 @@ describe("applySharedLayout", () => {
     expect(Object.values(layout.layoutsByTabId.tab.sessionIdsByLeafId)).toEqual(["s1"]);
     // The detached pane's session survives: detaching a view never closes a host PTY.
     expect(sessions.s2.backendSessionId).toBe("backend-2");
+  });
+
+  it("puts a pane that is between backends back on its own leaf instead of minting a ghost", () => {
+    const exited: TerminalSession = { ...session("s2", "backend-2"), backendSessionId: null, lastBackendSessionId: "backend-2", lifecycle: "exited" };
+    const state = { workspaceId: "ws", layout: splitLayout(), sessions: { s1: session("s1", "backend-1"), s2: exited } };
+    const published: SharedLayout = { workspaceId: "ws", revision: 9, tabs: toSharedLayout(state.layout, state.sessions) };
+    const { state: next, mintedSessions } = applySharedLayoutToState(state, published);
+    expect(mintedSessions).toEqual([]);
+    expect(Object.values(next.layout.layoutsByTabId.tab.sessionIdsByLeafId).sort()).toEqual(["s1", "s2"]);
   });
 });
 

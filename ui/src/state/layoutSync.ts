@@ -14,6 +14,7 @@ import {
   type WorkspaceTab,
 } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
+import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
 import { normalizeLayout } from "./layout";
 import { clampRatio, collectLeafIds, type PaneDirection } from "./paneTree";
 
@@ -80,7 +81,36 @@ export type SharedLayout = {
 export type LayoutSyncSession = {
   readonly id: string;
   readonly backendSessionId: string | null;
+  /** The real backend a pane last showed, kept while it has none (exit, reconnect). */
+  readonly lastBackendSessionId?: string | null;
 };
+
+/**
+ * The backend session a pane stands for in the shared document. A pane that is between
+ * backends (exited, reconnecting, rebinding) still names the session it last showed: an empty
+ * leaf would make every other window drop that pane, so the existing session could never be
+ * restored into it. A standby id names no host PTY and is never published.
+ */
+function publishedBackendSessionId(session: LayoutSyncSession | undefined): string {
+  for (const id of [session?.backendSessionId, session?.lastBackendSessionId]) {
+    if (id && !isStandbyBackendSessionId(id)) return id;
+  }
+  return "";
+}
+
+/** The local pane that shows, or last showed, a backend session. */
+export function findFrontendSessionId(
+  sessions: Readonly<Record<string, LayoutSyncSession | undefined>>,
+  backendSessionId: string,
+): string | null {
+  let retained: string | null = null;
+  for (const session of Object.values(sessions)) {
+    if (!session) continue;
+    if (session.backendSessionId === backendSessionId) return session.id;
+    if (!retained && !session.backendSessionId && session.lastBackendSessionId === backendSessionId) retained = session.id;
+  }
+  return retained;
+}
 
 export type LayoutSyncSessions = Readonly<Record<string, LayoutSyncSession | undefined>>;
 
@@ -238,7 +268,7 @@ export function toSharedLayout(
   const resolveBackend = (frontendSessionId: string): string => {
     const explicit = backendForLeaf?.(frontendSessionId);
     if (typeof explicit === "string") return explicit;
-    return sessions[frontendSessionId]?.backendSessionId ?? "";
+    return publishedBackendSessionId(sessions[frontendSessionId]);
   };
   return workspaceLayout.tabs.map((tab): SharedTab => {
     const base = {
@@ -413,16 +443,6 @@ export function detachedLayoutSession(workspaceId: string, backendSessionId: str
     lifecycle: "starting",
     processState: "standby",
   };
-}
-
-function findFrontendSessionId(
-  sessions: Record<string, TerminalSession>,
-  backendSessionId: string,
-): string | null {
-  for (const session of Object.values(sessions)) {
-    if (session.backendSessionId === backendSessionId) return session.id;
-  }
-  return null;
 }
 
 /**
@@ -728,7 +748,7 @@ export async function publishPersistedLayouts(
     if (!current || current.revision !== 0) continue;
     const sessions: Record<string, LayoutSyncSession> = {};
     for (const [id, session] of Object.entries(workspace.terminalSessions)) {
-      sessions[id] = { id, backendSessionId: session?.backendSessionId ?? session?.lastBackendSessionId ?? null };
+      sessions[id] = { id, backendSessionId: session?.backendSessionId ?? null, lastBackendSessionId: session?.lastBackendSessionId ?? null };
     }
     const tabs = toSharedLayout(
       { tabs: workspace.layout.tabs, layoutsByTabId: workspace.layout.layoutsByTabId ?? {}, activeTabId: null } as unknown as LayoutState,

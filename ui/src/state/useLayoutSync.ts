@@ -11,6 +11,7 @@ import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import {
   applySharedLayout,
   createLayoutSyncLoop,
+  findFrontendSessionId,
   toRevision,
   toSharedLayout,
   wireWorktreeKey,
@@ -29,13 +30,6 @@ import type { WorkspaceAction, WorkspaceState } from "./workspaceStore";
  */
 export function layoutSyncSessionId(backendSessionId: string): string {
   return `layout-sync:${backendSessionId}`;
-}
-
-function findFrontendSessionId(sessions: WorkspaceState["sessions"], backendSessionId: string): string | null {
-  for (const session of Object.values(sessions)) {
-    if (session.backendSessionId === backendSessionId) return session.id;
-  }
-  return null;
 }
 
 /**
