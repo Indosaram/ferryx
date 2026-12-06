@@ -5674,6 +5674,20 @@ mod gateway_capability_name_tests {
             1
         );
     }
+
+    #[test]
+    fn machine_control_advertises_exec_and_tcp_forward() {
+        let names = gateway_capability_names(true, true, true, true, false, false);
+        assert!(names.contains(&crate::remote::exec_api::EXEC_CAPABILITY));
+        assert!(names.contains(&crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY));
+    }
+
+    #[test]
+    fn a_view_device_is_never_offered_exec_or_tcp_forward() {
+        let names = gateway_capability_names(true, true, false, true, false, false);
+        assert!(!names.contains(&crate::remote::exec_api::EXEC_CAPABILITY));
+        assert!(!names.contains(&crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY));
+    }
 }
 
 async fn get_capabilities(
