@@ -19,5 +19,7 @@ remote-helper/Cargo.toml text eol=lf
 remote-helper/Cargo.lock text eol=lf
 src-tauri/src/dag/journal.rs text eol=lf
 src-tauri/src/dag/paths.rs text eol=lf
+src-tauri/src/fd_limit.rs text eol=lf
 src-tauri/src/scoped_contracts.rs text eol=lf
+src-tauri/src/worktree/naming.rs text eol=lf
 src-tauri/src/ferryx_scope/ssh/**/*.rs text eol=lf
