@@ -46,8 +46,21 @@ impl Fleet {
     }
 
     pub async fn list(&self, hosts: &[String]) -> Vec<InventoryEntry> {
-        let mut cache = self.cache.lock().await;
-        list_hosts(self.control.as_ref(), hosts, self.timeout, &mut cache).await
+        let mut snapshot = {
+            let guard = self.cache.lock().await;
+            hosts
+                .iter()
+                .filter_map(|host| guard.get(host).map(|sessions| (host.clone(), sessions.clone())))
+                .collect::<HashMap<String, Vec<Value>>>()
+        };
+        let entries = list_hosts(self.control.as_ref(), hosts, self.timeout, &mut snapshot).await;
+        let mut guard = self.cache.lock().await;
+        for entry in &entries {
+            if entry.error.is_none() {
+                guard.insert(entry.host_id.clone(), entry.sessions.clone());
+            }
+        }
+        entries
     }
 }
 
@@ -97,22 +110,28 @@ pub async fn list_persisted(
     let mut cache = HashMap::new();
     let mut stored: HashMap<String, (Vec<Value>, Option<chrono::DateTime<chrono::Utc>>)> =
         HashMap::new();
-    for host in hosts {
-        let row: Option<(String, String)> = sqlx::query_as(
-            "SELECT sessions, updated_at FROM fleet_inventory_cache WHERE host_id = ?",
-        )
-        .bind(host)
-        .fetch_optional(pool)
+    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        "SELECT host_id, sessions, updated_at FROM fleet_inventory_cache WHERE host_id IN (",
+    );
+    {
+        let mut separated = qb.separated(", ");
+        for host in hosts {
+            separated.push_bind(host);
+        }
+    }
+    qb.push(")");
+    let rows: Vec<(String, String, String)> = qb
+        .build_query_as()
+        .fetch_all(pool)
         .await
-        .unwrap_or(None);
-        if let Some((text, updated_at)) = row {
-            if let Ok(sessions) = serde_json::from_str::<Vec<Value>>(&text) {
-                let ts = chrono::DateTime::parse_from_rfc3339(&updated_at)
-                    .ok()
-                    .map(|dt| dt.with_timezone(&chrono::Utc));
-                cache.insert(host.clone(), sessions.clone());
-                stored.insert(host.clone(), (sessions, ts));
-            }
+        .unwrap_or_default();
+    for (host, text, updated_at) in rows {
+        if let Ok(sessions) = serde_json::from_str::<Vec<Value>>(&text) {
+            let ts = chrono::DateTime::parse_from_rfc3339(&updated_at)
+                .ok()
+                .map(|dt| dt.with_timezone(&chrono::Utc));
+            cache.insert(host.clone(), sessions.clone());
+            stored.insert(host, (sessions, ts));
         }
     }
     let entries = list_hosts(control, hosts, timeout, &mut cache).await;

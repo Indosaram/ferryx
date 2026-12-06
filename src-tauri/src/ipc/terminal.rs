@@ -40,7 +40,8 @@ pub struct TerminalReplayGapFields {
 
 static CWD_CACHE: Mutex<Option<HashMap<String, (Instant, PathBuf)>>> = Mutex::new(None);
 #[cfg(feature = "desktop")]
-static TERMINAL_OUTPUT_CHANNEL: Mutex<Option<Channel<Response>>> = Mutex::new(None);
+static TERMINAL_OUTPUT_CHANNELS: Mutex<Option<HashMap<String, Channel<Response>>>> =
+    Mutex::new(None);
 
 pub fn get_cached_cwd(session_id: &str) -> Option<PathBuf> {
     let mut guard = CWD_CACHE.lock();
@@ -777,8 +778,58 @@ fn encode_terminal_output_frame(
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
-pub fn cmd_terminal_output_channel(channel: Channel<Response>) {
-    *TERMINAL_OUTPUT_CHANNEL.lock() = Some(channel);
+pub fn cmd_terminal_output_channel<R: Runtime>(
+    window: tauri::WebviewWindow<R>,
+    channel: Channel<Response>,
+) {
+    let mut guard = TERMINAL_OUTPUT_CHANNELS.lock();
+    guard
+        .get_or_insert_with(HashMap::new)
+        .insert(window.label().to_string(), channel);
+}
+
+#[cfg(feature = "desktop")]
+fn send_to_terminal_output_channels(frame: Vec<u8>) -> bool {
+    let channels: Vec<(String, Channel<Response>)> = {
+        let guard = TERMINAL_OUTPUT_CHANNELS.lock();
+        match guard.as_ref() {
+            Some(map) if !map.is_empty() => {
+                map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
+            _ => return false,
+        }
+    };
+    let mut delivered = false;
+    let mut failed: Vec<(String, u32)> = Vec::new();
+    let total = channels.len();
+    let mut frame_opt = Some(frame);
+    for (idx, (label, channel)) in channels.into_iter().enumerate() {
+        let bytes = if idx + 1 == total {
+            frame_opt.take().unwrap_or_default()
+        } else {
+            frame_opt.as_ref().cloned().unwrap_or_default()
+        };
+        match channel.send(Response::new(bytes)) {
+            Ok(()) => delivered = true,
+            Err(error) => {
+                tracing::debug!(
+                    "Failed to send terminal output channel frame to window {label}: {error}"
+                );
+                failed.push((label, channel.id()));
+            }
+        }
+    }
+    if !failed.is_empty() {
+        let mut guard = TERMINAL_OUTPUT_CHANNELS.lock();
+        if let Some(map) = guard.as_mut() {
+            for (label, id) in failed {
+                if map.get(&label).is_some_and(|current| current.id() == id) {
+                    map.remove(&label);
+                }
+            }
+        }
+    }
+    delivered
 }
 
 #[cfg(feature = "desktop")]
@@ -801,28 +852,19 @@ fn flush_terminal_output<R: Runtime>(
         }
     }
 
-    let channel = TERMINAL_OUTPUT_CHANNEL.lock().clone();
-    if let Some(channel) = channel {
+    let has_channels = TERMINAL_OUTPUT_CHANNELS
+        .lock()
+        .as_ref()
+        .is_some_and(|map| !map.is_empty());
+    if has_channels {
         if let Some(frame) =
             encode_terminal_output_frame(session_id, buffer, sequence, daemon_epoch, None)
         {
-            match channel.send(Response::new(frame)) {
-                Ok(()) => {
-                    crate::terminal::metrics::record_channel_send_for_session(session_id);
-                    buffer.clear();
-                    shrink_oversized_buffer(buffer);
-                    return true;
-                }
-                Err(error) => {
-                    tracing::debug!("Failed to send terminal output channel frame: {error}");
-                    let mut guard = TERMINAL_OUTPUT_CHANNEL.lock();
-                    if guard
-                        .as_ref()
-                        .is_some_and(|current| current.id() == channel.id())
-                    {
-                        *guard = None;
-                    }
-                }
+            if send_to_terminal_output_channels(frame) {
+                crate::terminal::metrics::record_channel_send_for_session(session_id);
+                buffer.clear();
+                shrink_oversized_buffer(buffer);
+                return true;
             }
         }
     }
@@ -868,8 +910,11 @@ fn emit_terminal_replay_gap<R: Runtime>(
     daemon_epoch: Option<&str>,
 ) -> bool {
     let TerminalReplayGapParams { requested_after_sequence, available_from_sequence, start_sequence, end_sequence, history } = gap;
-    let channel = TERMINAL_OUTPUT_CHANNEL.lock().clone();
-    if let Some(channel) = channel {
+    let has_channels = TERMINAL_OUTPUT_CHANNELS
+        .lock()
+        .as_ref()
+        .is_some_and(|map| !map.is_empty());
+    if has_channels {
         let epoch_u64 = daemon_epoch.and_then(|s| s.parse::<u64>().ok());
         let gap_fields = TerminalReplayGapFields {
             requested_after_sequence,
@@ -884,21 +929,9 @@ fn emit_terminal_replay_gap<R: Runtime>(
             epoch_u64,
             Some(gap_fields),
         ) {
-            match channel.send(Response::new(frame)) {
-                Ok(()) => {
-                    crate::terminal::metrics::record_channel_send_for_session(session_id);
-                    return true;
-                }
-                Err(error) => {
-                    tracing::debug!("Failed to send terminal replay gap channel frame: {error}");
-                    let mut guard = TERMINAL_OUTPUT_CHANNEL.lock();
-                    if guard
-                        .as_ref()
-                        .is_some_and(|current| current.id() == channel.id())
-                    {
-                        *guard = None;
-                    }
-                }
+            if send_to_terminal_output_channels(frame) {
+                crate::terminal::metrics::record_channel_send_for_session(session_id);
+                return true;
             }
         }
     }

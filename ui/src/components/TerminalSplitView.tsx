@@ -56,12 +56,24 @@ import {
   type PaneView,
   type ResolvedSeam,
 } from "../state/paneTree";
-import { BrowserPane } from "./BrowserPane";
-import { FilePreviewPane } from "./FilePreviewPane";
-import { ChangesPanel } from "./ChangesPanel";
-import { RemoteDesktopPane } from "./RemoteDesktopPane";
-import { MailPane } from "./MailPane";
-import { DagGraphView } from "./dag/DagGraphView";
+const BrowserPane = React.lazy(() =>
+  import("./BrowserPane").then((m) => ({ default: m.BrowserPane })),
+);
+const FilePreviewPane = React.lazy(() =>
+  import("./FilePreviewPane").then((m) => ({ default: m.FilePreviewPane })),
+);
+const ChangesPanel = React.lazy(() =>
+  import("./ChangesPanel").then((m) => ({ default: m.ChangesPanel })),
+);
+const RemoteDesktopPane = React.lazy(() =>
+  import("./RemoteDesktopPane").then((m) => ({ default: m.RemoteDesktopPane })),
+);
+const MailPane = React.lazy(() =>
+  import("./MailPane").then((m) => ({ default: m.MailPane })),
+);
+const DagGraphView = React.lazy(() =>
+  import("./dag/DagGraphView").then((m) => ({ default: m.DagGraphView })),
+);
 import { TabBar } from "./TabBar";
 import type { TabConnectionState } from "./tab-dnd/SortableTab";
 import { NativeTerminalVisibilityProvider } from "../lib/nativeTerminalVisibility";
@@ -2205,51 +2217,67 @@ const PaneLeafView = React.memo(function PaneLeafView({
                 pinned: tab.pinned,
               };
               return (
-                <BrowserPane
-                  tab={browserTab}
-                  visible={browserPanesVisible}
-                  onNavigate={(url) => onNavigateBrowserTab(tab.id, url, browserTab.browserId)}
-                  onReload={(options) => onReloadBrowserTab(tab.id, browserTab.browserId, options)}
-                  designFeedbackTargets={designFeedbackTargetsForTab}
-                />
+                <React.Suspense fallback={null}>
+                  <BrowserPane
+                    tab={browserTab}
+                    visible={browserPanesVisible}
+                    onNavigate={(url) => onNavigateBrowserTab(tab.id, url, browserTab.browserId)}
+                    onReload={(options) => onReloadBrowserTab(tab.id, browserTab.browserId, options)}
+                    designFeedbackTargets={designFeedbackTargetsForTab}
+                  />
+                </React.Suspense>
               );
             }
             case "file":
               return (
-                <FilePreviewPane
-                  previewId={content.previewId}
-                  remote={content.remote}
-                  path={content.path}
-                  backendSessionId={content.backendSessionId}
-                  line={content.line}
-                  col={content.col}
-                  workspaceId={content.workspaceId}
-                  visible={tabVisible}
-                />
+                <React.Suspense fallback={null}>
+                  <FilePreviewPane
+                    previewId={content.previewId}
+                    remote={content.remote}
+                    path={content.path}
+                    backendSessionId={content.backendSessionId}
+                    line={content.line}
+                    col={content.col}
+                    workspaceId={content.workspaceId}
+                    visible={tabVisible}
+                  />
+                </React.Suspense>
               );
             case "changes":
               return (
-                <ChangesPanel
-                  workspaceId={content.workspaceId}
-                  worktree={content.worktree}
-                  worktreePath={content.worktreePath}
-                  active={tabVisible}
-                />
+                <React.Suspense fallback={null}>
+                  <ChangesPanel
+                    workspaceId={content.workspaceId}
+                    worktree={content.worktree}
+                    worktreePath={content.worktreePath}
+                    active={tabVisible}
+                  />
+                </React.Suspense>
               );
             case "remoteDesktop":
               return (
-                <RemoteDesktopPane
-                  hostId={content.hostId}
-                  label={tab.label}
-                  visible={tabVisible}
-                  occluded={showsDropFeedback}
-                />
+                <React.Suspense fallback={null}>
+                  <RemoteDesktopPane
+                    hostId={content.hostId}
+                    label={tab.label}
+                    visible={tabVisible}
+                    occluded={showsDropFeedback}
+                  />
+                </React.Suspense>
               );
             case "dag": {
-              return <DagGraphView runId={content.runId ?? undefined} />;
+              return (
+                <React.Suspense fallback={null}>
+                  <DagGraphView runId={content.runId ?? undefined} />
+                </React.Suspense>
+              );
             }
             case "mail":
-              return <MailPane visible={tabVisible} />;
+              return (
+                <React.Suspense fallback={null}>
+                  <MailPane visible={tabVisible} />
+                </React.Suspense>
+              );
           }
         })()}
       </div>

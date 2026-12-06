@@ -5392,7 +5392,16 @@ pub fn run_daemon_headless(
     crate::daemon::supervisor_linux::capture_notify_socket();
     #[cfg(target_os = "linux")]
     let supervisor_unavailable = crate::daemon::supervisor_linux::availability().clone();
+    let worker_threads = std::env::var("FERRYX_DAEMON_WORKER_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map_or(2, |n| n.get().clamp(2, 4))
+        });
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
         .enable_all()
         .build()?;
     rt.block_on(async {

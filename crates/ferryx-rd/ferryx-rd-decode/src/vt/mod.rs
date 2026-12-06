@@ -128,17 +128,26 @@ fn copy_cv_pixel_buffer_to_nv12(
         }
 
         let uv_rows = height.div_ceil(2);
-        let mut y_plane = vec![0_u8; width * height];
-        let mut uv_plane = vec![0_u8; width * uv_rows];
-
-        for row in 0..height {
-            let src_row = std::slice::from_raw_parts(y_base.add(row * y_stride), width);
-            y_plane[row * width..(row + 1) * width].copy_from_slice(src_row);
+        let y_len = width * height;
+        let uv_len = width * uv_rows;
+        let mut y_plane = Vec::with_capacity(y_len);
+        if y_stride == width {
+            y_plane.extend_from_slice(std::slice::from_raw_parts(y_base, y_len));
+        } else {
+            for row in 0..height {
+                let src_row = std::slice::from_raw_parts(y_base.add(row * y_stride), width);
+                y_plane.extend_from_slice(src_row);
+            }
         }
 
-        for row in 0..uv_rows {
-            let src_row = std::slice::from_raw_parts(uv_base.add(row * uv_stride), width);
-            uv_plane[row * width..(row + 1) * width].copy_from_slice(src_row);
+        let mut uv_plane = Vec::with_capacity(uv_len);
+        if uv_stride == width {
+            uv_plane.extend_from_slice(std::slice::from_raw_parts(uv_base, uv_len));
+        } else {
+            for row in 0..uv_rows {
+                let src_row = std::slice::from_raw_parts(uv_base.add(row * uv_stride), width);
+                uv_plane.extend_from_slice(src_row);
+            }
         }
 
         Ok(Nv12Frame {

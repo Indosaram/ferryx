@@ -17,6 +17,14 @@ pub const WAL_AUTOCHECKPOINT_PAGES: u32 = 4000;
 /// `wal_autocheckpoint` never lets the WAL grow without bound.
 pub const JOURNAL_SIZE_LIMIT_BYTES: i64 = 32 * 1024 * 1024;
 
+/// Memory-mapped I/O window for SQLite reads (64 MiB), reducing `pread` syscalls on
+/// repeated supervisor/oversight lookups without pinning large private RSS.
+pub const MMAP_SIZE_BYTES: i64 = 64 * 1024 * 1024;
+
+/// Idle timeout for secondary connections in the SQLite pool so extra page caches are
+/// returned when hub traffic is quiet.
+pub const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Opens the hub database and applies the embedded migrations.
 ///
 /// A memory pool uses one connection: each extra connection would be a different
@@ -48,9 +56,11 @@ pub async fn connect(path: &Path) -> Result<SqlitePool> {
         .busy_timeout(BUSY_TIMEOUT)
         .pragma("wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES.to_string())
         .pragma("journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES.to_string())
+        .pragma("mmap_size", MMAP_SIZE_BYTES.to_string())
         .pragma("temp_store", "MEMORY");
     let pool = SqlitePoolOptions::new()
         .max_connections(4)
+        .idle_timeout(POOL_IDLE_TIMEOUT)
         .connect_with(options)
         .await?;
     migrate(&pool).await?;

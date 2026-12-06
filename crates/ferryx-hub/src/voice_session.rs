@@ -71,8 +71,15 @@ pub fn discord_text_session(guild_id: u64, channel_id: &str) -> SessionKey {
     )
 }
 
+const MAX_VOICE_BINDINGS: usize = 256;
+
 pub fn bind(voice_channel: u64, session: SessionKey) {
     if let Ok(mut map) = bindings().lock() {
+        if map.len() >= MAX_VOICE_BINDINGS && !map.contains_key(&voice_channel) {
+            if let Some(evict) = map.keys().next().copied() {
+                map.remove(&evict);
+            }
+        }
         map.insert(voice_channel, session);
     }
 }

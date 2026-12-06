@@ -453,10 +453,22 @@ pub fn encode_frame(frame: &Frame) -> Result<Vec<u8>, WireError> {
     if !frame.fds.is_empty() {
         return Err(WireError::TooManyFds(frame.fds.len() as u16));
     }
-    let (header, payload) = encode_parts(frame)?;
-    let mut bytes = Vec::with_capacity(header.len() + payload.len());
-    bytes.extend_from_slice(&header);
-    bytes.extend_from_slice(&payload);
+    let mut bytes = Vec::with_capacity(HEADER_BYTES + 256);
+    bytes.resize(HEADER_BYTES, 0);
+    serde_json::to_writer(&mut bytes, &frame.payload).map_err(WireError::InvalidPayload)?;
+    let payload_len = bytes.len() - HEADER_BYTES;
+    if payload_len as u64 > MAX_FRAME_PAYLOAD_BYTES as u64 {
+        return Err(WireError::PayloadTooLarge(payload_len as u32));
+    }
+    let header = encode_header(
+        frame.kind,
+        &frame.request_id,
+        frame.frame_sequence,
+        0,
+        0,
+        payload_len as u32,
+    )?;
+    bytes[..HEADER_BYTES].copy_from_slice(&header);
     Ok(bytes)
 }
 

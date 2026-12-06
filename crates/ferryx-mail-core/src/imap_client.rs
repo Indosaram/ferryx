@@ -46,25 +46,20 @@ fn decode_rfc2047_header(bytes: &[u8]) -> String {
         return String::new();
     }
 
-    let unescaped = unescape_imap_quoted_bytes(bytes);
-    let bytes: &[u8] = &unescaped;
+    let mut unescaped = unescape_imap_quoted_bytes(bytes);
+    let orig_len = unescaped.len();
+    if unescaped.last() != Some(&b'\n') {
+        unescaped.push(b'\n');
+    }
 
-    let data_with_newline = if bytes.last() == Some(&b'\n') {
-        bytes.to_vec()
-    } else {
-        let mut extended = bytes.to_vec();
-        extended.push(b'\n');
-        extended
-    };
-
-    let mut stream = mail_parser::parsers::MessageStream::new(&data_with_newline);
+    let mut stream = mail_parser::parsers::MessageStream::new(&unescaped);
     let header_value = stream.parse_unstructured();
 
     header_value
         .into_text()
         .map(|cow| cow.to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| String::from_utf8_lossy(bytes).to_string())
+        .unwrap_or_else(|| String::from_utf8_lossy(&unescaped[..orig_len]).to_string())
 }
 
 /// Unescape IMAP RFC 3501 §4.3.2 quoted-string escapes.
