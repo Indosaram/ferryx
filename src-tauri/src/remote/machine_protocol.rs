@@ -687,6 +687,26 @@ pub fn validate_shared_file_rel_path(path: &str) -> bool {
     !matches!((chars.next(), chars.next()), (Some(letter), Some(':')) if letter.is_ascii_alphabetic())
 }
 
+/// Longest agent type a leaf may name.
+const MAX_SHARED_AGENT_TYPE_BYTES: usize = 64;
+/// Longest provider conversation id a leaf may carry.
+const MAX_SHARED_PROVIDER_SESSION_ID_BYTES: usize = 512;
+
+/// Whether a leaf's `agent_type` is non-empty, bounded and free of control characters.
+pub fn validate_shared_agent_type(agent_type: &str) -> bool {
+    !agent_type.is_empty()
+        && agent_type.len() <= MAX_SHARED_AGENT_TYPE_BYTES
+        && !agent_type.chars().any(char::is_control)
+}
+
+/// Whether a leaf's provider conversation id is non-empty, bounded and free of control characters.
+/// The key is checked by its type: only `session_id` and `conversation_id` decode.
+pub fn validate_shared_provider_session(session: &SharedProviderSession) -> bool {
+    !session.id.is_empty()
+        && session.id.len() <= MAX_SHARED_PROVIDER_SESSION_ID_BYTES
+        && !session.id.chars().any(char::is_control)
+}
+
 /// Whether a leaf's declared `pane_kind` is one this contract knows.
 pub fn validate_shared_pane_kind(kind: &str) -> bool {
     SHARED_PANE_KINDS.contains(&kind)
@@ -763,6 +783,13 @@ pub enum SharedPane {
         dag_run_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_id: Option<String>,
+        /// Agent a terminal leaf runs (e.g. `claude`), so a window that rebuilds the pane can
+        /// resume its conversation even after the leaf's backend is gone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_type: Option<String>,
+        /// The conversation a terminal leaf shows; never carries a launcher or transcript path.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_session: Option<SharedProviderSession>,
     },
     Split {
         direction: SharedPaneDirection,
@@ -770,6 +797,14 @@ pub enum SharedPane {
         first: Box<SharedPane>,
         second: Box<SharedPane>,
     },
+}
+
+/// The provider conversation a terminal leaf names: the key and id only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedProviderSession {
+    pub key: crate::daemon::protocol::AgentProviderSessionKey,
+    pub id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -791,6 +826,8 @@ impl SharedPane {
             file_rel_path: None,
             dag_run_id: None,
             host_id: None,
+            agent_type: None,
+            provider_session: None,
         }
     }
 }

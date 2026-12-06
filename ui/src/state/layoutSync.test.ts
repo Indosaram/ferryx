@@ -749,3 +749,120 @@ describe("legacy layoutSyncV1 documents", () => {
     })).toThrow(/INVALID_SHARED_LAYOUT:pane.fileRelPath/);
   });
 });
+
+describe("terminal leaf conversation identity", () => {
+  const conversation = { key: "session_id" as const, id: "conv-1" };
+
+  function agentSession(id: string, backendSessionId: string | null, extra: Partial<TerminalSession> = {}): TerminalSession {
+    return { ...session(id, backendSessionId ?? ""), backendSessionId, agentType: "claude", providerSession: conversation, ...extra };
+  }
+
+  function agentDoc(...leaves: Array<{ leafId: string; backendSessionId: string }>): SharedLayout {
+    const leaf = (entry: { leafId: string; backendSessionId: string }) => ({
+      type: "leaf" as const, ...entry, agentType: "claude", providerSession: conversation,
+    });
+    return {
+      workspaceId: "ws",
+      revision: 4,
+      tabs: [{
+        id: "tab", kind: "terminal", label: "tab", pinned: false,
+        paneTree: leaves.length === 1
+          ? leaf(leaves[0])
+          : { type: "split", direction: "horizontal", ratio: 0.5, first: leaf(leaves[0]), second: leaf(leaves[1]) },
+      }],
+    };
+  }
+
+  it("publishes agentType and the provider key/id only, and round-trips them through the decoder", () => {
+    const layout = createLayoutState([terminalTab("tab", "s1")], "tab");
+    const sessions = {
+      s1: agentSession("s1", "backend-1", {
+        providerSession: { key: "session_id", id: "conv-1", transcriptPath: "/Users/alice/.claude/x.jsonl", launcher: "mhc" },
+      }),
+    };
+    const tabs = toSharedLayout(layout, sessions);
+    const leaf = tabs[0].paneTree;
+    expect(leaf).toEqual({
+      type: "leaf",
+      leafId: expect.any(String),
+      backendSessionId: "backend-1",
+      agentType: "claude",
+      providerSession: { key: "session_id", id: "conv-1" },
+    });
+    const decoded = decodeSharedLayout(JSON.parse(JSON.stringify({ workspaceId: "ws", revision: 1, tabs })));
+    expect(decoded.tabs[0].paneTree).toEqual(leaf);
+  });
+
+  it("keeps a plain shell leaf, and a legacy leaf, free of identity fields", () => {
+    const tabs = toSharedLayout(createLayoutState([terminalTab("tab", "s1")], "tab"), { s1: session("s1", "backend-1") });
+    expect(Object.keys(tabs[0].paneTree ?? {}).sort()).toEqual(["backendSessionId", "leafId", "type"]);
+    const legacy = decodeSharedLayout({
+      workspaceId: "ws", revision: 1,
+      tabs: [{ id: "t", kind: "terminal", label: "t", pinned: false, paneTree: { type: "leaf", leafId: "l", backendSessionId: "b" } }],
+    });
+    expect(legacy.tabs[0].paneTree).toEqual({ type: "leaf", leafId: "l", backendSessionId: "b" });
+  });
+
+  it("rejects an identity the host would refuse", () => {
+    const withLeaf = (extra: Record<string, unknown>) => ({
+      workspaceId: "ws", revision: 1,
+      tabs: [{ id: "t", kind: "terminal", label: "t", pinned: false, paneTree: { type: "leaf", leafId: "l", backendSessionId: "b", ...extra } }],
+    });
+    expect(() => decodeSharedLayout(withLeaf({ providerSession: { key: "path", id: "x" } }))).toThrow(/pane.providerSession.key/);
+    expect(() => decodeSharedLayout(withLeaf({ providerSession: { key: "session_id", id: "" } }))).toThrow(/pane.providerSession.id/);
+    expect(() => decodeSharedLayout(withLeaf({ providerSession: { key: "session_id", id: "a".repeat(513) } }))).toThrow(/pane.providerSession.id/);
+    expect(() => decodeSharedLayout(withLeaf({ agentType: "a".repeat(65) }))).toThrow(/pane.agentType/);
+  });
+
+  it("reuses the local session holding the conversation when the leaf's backend is unknown", () => {
+    // The helper restarted: the conversation now lives under backend-new, the leaf names backend-dead.
+    const state = { workspaceId: "ws", layout: createLayoutState(), sessions: { live: agentSession("live", "backend-new") } };
+    const { state: next, mintedSessions } = applySharedLayoutToState(state, agentDoc({ leafId: "leaf-a", backendSessionId: "backend-dead" }));
+    expect(mintedSessions).toEqual([]);
+    expect(next.layout.layoutsByTabId.tab.sessionIdsByLeafId["leaf-a"]).toBe("live");
+  });
+
+  it("mints a pane carrying the leaf's conversation when no local session holds it", () => {
+    const state = { workspaceId: "ws", layout: createLayoutState(), sessions: {} as Record<string, TerminalSession> };
+    const { mintedSessions } = applySharedLayoutToState(state, agentDoc({ leafId: "leaf-a", backendSessionId: "backend-dead" }));
+    expect(mintedSessions).toEqual([expect.objectContaining({
+      id: "layout-sync:backend-dead",
+      backendSessionId: "backend-dead",
+      agentType: "claude",
+      providerSession: conversation,
+    })]);
+  });
+
+  it("never binds one session to two leaves naming the same conversation", () => {
+    const state = { workspaceId: "ws", layout: createLayoutState(), sessions: { live: agentSession("live", "backend-new") } };
+    const { state: next, mintedSessions } = applySharedLayoutToState(state, agentDoc(
+      { leafId: "leaf-a", backendSessionId: "backend-dead-1" },
+      { leafId: "leaf-b", backendSessionId: "backend-dead-2" },
+    ));
+    const bound = next.layout.layoutsByTabId.tab.sessionIdsByLeafId;
+    expect(bound["leaf-a"]).toBe("live");
+    expect(bound["leaf-b"]).toBe("layout-sync:backend-dead-2");
+    expect(mintedSessions.map((minted) => minted.id)).toEqual(["layout-sync:backend-dead-2"]);
+  });
+
+  it("does not steal a session another leaf resolves to by backend, or one shown under another leaf", () => {
+    // leaf-b names backend-new directly, so leaf-a must not also take its session.
+    const state = { workspaceId: "ws", layout: createLayoutState(), sessions: { live: agentSession("live", "backend-new") } };
+    const viaBackend = applySharedLayoutToState(state, agentDoc(
+      { leafId: "leaf-a", backendSessionId: "backend-dead" },
+      { leafId: "leaf-b", backendSessionId: "backend-new" },
+    ));
+    expect(viaBackend.state.layout.layoutsByTabId.tab.sessionIdsByLeafId).toEqual({
+      "leaf-a": "layout-sync:backend-dead",
+      "leaf-b": "live",
+    });
+
+    // The local layout already shows `live` under a different leaf.
+    const shown = createLayoutState([terminalTab("other", "live")], "other");
+    const elsewhere = applySharedLayoutToState(
+      { workspaceId: "ws", layout: shown, sessions: state.sessions },
+      agentDoc({ leafId: "leaf-a", backendSessionId: "backend-dead" }),
+    );
+    expect(elsewhere.state.layout.layoutsByTabId.tab.sessionIdsByLeafId["leaf-a"]).toBe("layout-sync:backend-dead");
+  });
+});

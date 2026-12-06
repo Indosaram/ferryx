@@ -367,6 +367,8 @@ fn layout_leaf_metadata_is_validated_only_when_present() {
             file_rel_path: file.map(str::to_owned),
             dag_run_id: None,
             host_id: None,
+            agent_type: None,
+            provider_session: None,
         });
         leaf_tab
     }
@@ -567,6 +569,8 @@ fn layout_non_terminal_leaf_metadata_round_trips_losslessly() {
         file_rel_path: Some("src/main.rs".into()),
         dag_run_id: Some("run-42".into()),
         host_id: Some("host-1".into()),
+        agent_type: None,
+        provider_session: None,
     };
     let encoded = serde_json::to_value(&leaf).expect("serialize");
     assert_eq!(
@@ -588,6 +592,77 @@ fn layout_non_terminal_leaf_metadata_round_trips_losslessly() {
 }
 
 #[test]
+fn layout_terminal_leaf_conversation_identity_round_trips_and_legacy_leaf_decodes() {
+    use crate::daemon::protocol::AgentProviderSessionKey;
+    use crate::remote::machine_protocol::SharedProviderSession;
+    let mut leaf = SharedPane::leaf("leaf-agent", "backend-dead");
+    if let SharedPane::Leaf { agent_type, provider_session, .. } = &mut leaf {
+        *agent_type = Some("claude".into());
+        *provider_session = Some(SharedProviderSession {
+            key: AgentProviderSessionKey::SessionId,
+            id: "conv-1".into(),
+        });
+    }
+    let encoded = serde_json::to_value(&leaf).expect("serialize");
+    assert_eq!(
+        encoded,
+        serde_json::json!({
+            "type": "leaf",
+            "leafId": "leaf-agent",
+            "backendSessionId": "backend-dead",
+            "agentType": "claude",
+            "providerSession": {"key": "session_id", "id": "conv-1"},
+        })
+    );
+    let decoded: SharedPane = serde_json::from_value(encoded).expect("deserialize");
+    assert_eq!(decoded, leaf);
+
+    // A legacy leaf carries neither field and decodes to the bare terminal leaf.
+    let legacy: SharedPane = serde_json::from_value(serde_json::json!({
+        "type": "leaf", "leafId": "leaf-agent", "backendSessionId": "backend-dead",
+    }))
+    .expect("a legacy leaf");
+    assert_eq!(legacy, SharedPane::leaf("leaf-agent", "backend-dead"));
+    assert_eq!(
+        serde_json::to_value(&legacy).expect("serialize"),
+        serde_json::json!({"type": "leaf", "leafId": "leaf-agent", "backendSessionId": "backend-dead"})
+    );
+
+    // Only the two provider keys exist on the wire.
+    assert!(serde_json::from_value::<SharedPane>(serde_json::json!({
+        "type": "leaf", "leafId": "l", "backendSessionId": "b",
+        "providerSession": {"key": "transcript", "id": "x"},
+    }))
+    .is_err());
+}
+
+#[test]
+fn layout_leaf_conversation_identity_is_validated_only_when_present() {
+    use super::validate_layout_tabs;
+    use crate::daemon::protocol::AgentProviderSessionKey;
+    use crate::remote::machine_protocol::SharedProviderSession;
+    fn leaf_with(agent: Option<&str>, id: Option<&str>) -> SharedTab {
+        let mut leaf_tab = tab("t", "s");
+        if let Some(SharedPane::Leaf { agent_type, provider_session, .. }) = &mut leaf_tab.pane_tree {
+            *agent_type = agent.map(str::to_owned);
+            *provider_session = id.map(|id| SharedProviderSession {
+                key: AgentProviderSessionKey::ConversationId,
+                id: id.to_owned(),
+            });
+        }
+        leaf_tab
+    }
+    assert!(validate_layout_tabs(&[leaf_with(None, None)]));
+    assert!(validate_layout_tabs(&[leaf_with(Some("codex"), Some("conv-1"))]));
+    assert!(validate_layout_tabs(&[leaf_with(None, Some(&"a".repeat(512)))]));
+    assert!(!validate_layout_tabs(&[leaf_with(Some(""), None)]));
+    assert!(!validate_layout_tabs(&[leaf_with(Some(&"a".repeat(65)), None)]));
+    assert!(!validate_layout_tabs(&[leaf_with(None, Some(""))]));
+    assert!(!validate_layout_tabs(&[leaf_with(None, Some(&"a".repeat(513)))]));
+    assert!(!validate_layout_tabs(&[leaf_with(None, Some("a\nb"))]));
+}
+
+#[test]
 fn layout_documents_keep_leaf_metadata_through_the_store() {
     let leaf = SharedPane::Leaf {
         leaf_id: "leaf-browser".into(),
@@ -598,6 +673,8 @@ fn layout_documents_keep_leaf_metadata_through_the_store() {
         file_rel_path: None,
         dag_run_id: None,
         host_id: Some("host-1".into()),
+        agent_type: None,
+        provider_session: None,
     };
     let mut tab = tab("t1", "s1");
     tab.pane_tree = Some(leaf.clone());

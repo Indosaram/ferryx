@@ -1192,6 +1192,8 @@ function WorkspaceApp({
   const [pendingAgentAutoResume, setPendingAgentAutoResume] = useState<{
     workspaceId: string;
     state: WorkspaceState;
+    /** Resume only these panes; absent resumes every resumable agent of `state` (startup restore). */
+    sessionIds?: string[];
   } | null>(null);
   const lastRestoredSessionsRef = useRef<Record<string, TerminalSession>>({});
   const { settings: generalSettings } = useGeneralSettings();
@@ -2112,6 +2114,13 @@ function WorkspaceApp({
       && workspaceRestoreStatus === "restored"
       && (activeProject.target?.kind !== "pairedDaemon" || pairedMachineFeaturesEnabled),
     onError: (error) => console.error("Layout sync failed:", error),
+    // A pane rebuilt from another window's layout whose backend the host no longer lists resumes
+    // its own conversation like a restored one, and nothing else in the workspace is touched.
+    onAgentPanesGone: (goneState, sessionIds) => setPendingAgentAutoResume({
+      workspaceId: activeProjectRef.current.workspaceId,
+      state: goneState,
+      sessionIds,
+    }),
   });
 
   useEffect(() => {
@@ -2834,6 +2843,7 @@ function WorkspaceApp({
       workspaceId: activeProject.workspaceId,
       state: pending.state,
       recoveredFromHmr,
+      ...(pending.sessionIds ? { allowedSessionIds: new Set(pending.sessionIds) } : {}),
       // An agent conversation is always resumed: the restore policy only decides when plain
       // shells start, since a pane left on "Session disconnected" has to be reopened by hand.
       ignorePolicy: true,

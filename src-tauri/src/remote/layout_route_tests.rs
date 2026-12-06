@@ -461,6 +461,8 @@ async fn layout_route_rejects_path_like_worktree_keys_and_file_paths() {
             file_rel_path: Some(path.into()),
             dag_run_id: None,
             host_id: None,
+            agent_type: None,
+            provider_session: None,
         });
         tab
     };

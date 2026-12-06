@@ -1,4 +1,6 @@
 import {
+  type AgentProviderSession,
+  type AgentProviderSessionKey,
   createBrowserPaneContent,
   createChangesPaneContent,
   createDagPaneContent,
@@ -43,12 +45,23 @@ export type SharedPaneLeafMetadata = {
 };
 
 /**
+ * The agent conversation a terminal leaf shows: additive and optional, so a window that rebuilds
+ * the pane from the document can resume or adopt that conversation even when the leaf's backend
+ * no longer exists. Only the provider key and id travel; a launcher or transcript path never does.
+ * Names mirror the Rust `SharedPane::Leaf` camelCase fields.
+ */
+export type SharedPaneAgentIdentity = {
+  agentType?: string;
+  providerSession?: { key: AgentProviderSessionKey; id: string };
+};
+
+/**
  * Wire document shared between a host workspace and its paired clients.
  * Camel case matches the Rust `SharedLayout`; view state (active tab, focus, scroll,
  * split mode) is deliberately absent - each window keeps its own.
  */
 export type SharedPane =
-  | ({ type: "leaf"; leafId: string; backendSessionId: string } & SharedPaneLeafMetadata)
+  | ({ type: "leaf"; leafId: string; backendSessionId: string } & SharedPaneLeafMetadata & SharedPaneAgentIdentity)
   | {
       type: "split";
       direction: PaneDirection;
@@ -83,6 +96,8 @@ export type LayoutSyncSession = {
   readonly backendSessionId: string | null;
   /** The real backend a pane last showed, kept while it has none (exit, reconnect). */
   readonly lastBackendSessionId?: string | null;
+  readonly agentType?: string | null;
+  readonly providerSession?: AgentProviderSession | null;
 };
 
 /**
@@ -122,6 +137,10 @@ export const EMPTY_SHARED_LAYOUT = (workspaceId: string): SharedLayout => ({
 
 const MAX_SHARED_WORKTREE_KEY_BYTES = 4 + 128;
 const MAX_SHARED_FILE_REL_PATH_BYTES = 512;
+/** Mirrors the Rust layout validation bounds for a leaf's conversation identity. */
+const MAX_SHARED_AGENT_TYPE_BYTES = 64;
+const MAX_SHARED_PROVIDER_SESSION_ID_BYTES = 512;
+const SHARED_PROVIDER_SESSION_KEYS: readonly AgentProviderSessionKey[] = ["session_id", "conversation_id"];
 const WORKTREE_SLUG_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
 function utf8Length(value: string): number {
@@ -270,6 +289,10 @@ export function toSharedLayout(
     if (typeof explicit === "string") return explicit;
     return publishedBackendSessionId(sessions[frontendSessionId]);
   };
+  const resolveLeaf = (frontendSessionId: string) => ({
+    backendSessionId: resolveBackend(frontendSessionId),
+    ...sharedAgentIdentity(sessions[frontendSessionId]),
+  });
   return workspaceLayout.tabs.map((tab): SharedTab => {
     const base = {
       id: tab.id,
@@ -282,7 +305,7 @@ export function toSharedLayout(
     if (!tabLayout) return { ...base, paneTree: null };
     return {
       ...base,
-      paneTree: toSharedPane(tabLayout.root, tabLayout.sessionIdsByLeafId, tabLayout.contentsByLeafId, resolveBackend, workspaceRoot),
+      paneTree: toSharedPane(tabLayout.root, tabLayout.sessionIdsByLeafId, tabLayout.contentsByLeafId, resolveLeaf, workspaceRoot),
     };
   });
 }
@@ -291,25 +314,59 @@ function toSharedPane(
   node: TabPaneLayout["root"],
   sessionIdsByLeafId: Record<string, string>,
   contentsByLeafId: Record<string, PaneContent> | undefined,
-  resolveBackend: (frontendSessionId: string) => string,
+  resolveLeaf: (frontendSessionId: string) => { backendSessionId: string } & SharedPaneAgentIdentity,
   workspaceRoot?: string | null,
 ): SharedPane {
   if (node.type === "leaf") {
     const metadata = sharedLeafMetadata(contentsByLeafId?.[node.leafId], workspaceRoot);
     if (metadata) return { type: "leaf", leafId: node.leafId, backendSessionId: "", ...metadata };
     const frontendSessionId = sessionIdsByLeafId[node.leafId] ?? "";
-    return {
-      type: "leaf",
-      leafId: node.leafId,
-      backendSessionId: frontendSessionId ? resolveBackend(frontendSessionId) : "",
-    };
+    return frontendSessionId
+      ? { type: "leaf", leafId: node.leafId, ...resolveLeaf(frontendSessionId) }
+      : { type: "leaf", leafId: node.leafId, backendSessionId: "" };
   }
   return {
     type: "split",
     direction: node.direction,
     ratio: clampRatio(node.ratio),
-    first: toSharedPane(node.first, sessionIdsByLeafId, contentsByLeafId, resolveBackend, workspaceRoot),
-    second: toSharedPane(node.second, sessionIdsByLeafId, contentsByLeafId, resolveBackend, workspaceRoot),
+    first: toSharedPane(node.first, sessionIdsByLeafId, contentsByLeafId, resolveLeaf, workspaceRoot),
+    second: toSharedPane(node.second, sessionIdsByLeafId, contentsByLeafId, resolveLeaf, workspaceRoot),
+  };
+}
+
+function isValidSharedAgentType(value: string): boolean {
+  return value !== "" && utf8Length(value) <= MAX_SHARED_AGENT_TYPE_BYTES && !hasControlCharacter(value);
+}
+
+function isValidSharedProviderSessionId(value: string): boolean {
+  return value !== "" && utf8Length(value) <= MAX_SHARED_PROVIDER_SESSION_ID_BYTES && !hasControlCharacter(value);
+}
+
+function hasControlCharacter(value: string): boolean {
+  for (const character of value) {
+    const code = character.codePointAt(0) ?? 0;
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/** The conversation identity a terminal leaf publishes: the key and id only, never a path. */
+function sharedAgentIdentity(session: LayoutSyncSession | undefined): SharedPaneAgentIdentity {
+  const agentType = session?.agentType?.trim();
+  const provider = session?.providerSession;
+  return {
+    ...(agentType && isValidSharedAgentType(agentType) ? { agentType } : {}),
+    ...(provider && SHARED_PROVIDER_SESSION_KEYS.includes(provider.key) && isValidSharedProviderSessionId(provider.id)
+      ? { providerSession: { key: provider.key, id: provider.id } }
+      : {}),
+  };
+}
+
+/** The identity fields a pane minted for `leaf` starts with, so it can resume its conversation. */
+export function leafAgentIdentity(leaf: SharedLeaf | undefined): Pick<TerminalSession, "agentType" | "providerSession"> {
+  return {
+    ...(leaf?.agentType ? { agentType: leaf.agentType } : {}),
+    ...(leaf?.providerSession ? { providerSession: { key: leaf.providerSession.key, id: leaf.providerSession.id } } : {}),
   };
 }
 
@@ -350,7 +407,73 @@ export type ApplySharedLayoutResult = {
   unattachedBackendSessionIds: string[];
 };
 
-export type ResolveLayoutSession = (backendSessionId: string) => string | null;
+export type SharedLeaf = Extract<SharedPane, { type: "leaf" }>;
+
+/** Resolves a terminal leaf's backend session to a local frontend session; `leaf` names it. */
+export type ResolveLayoutSession = (backendSessionId: string, leaf: SharedLeaf) => string | null;
+
+function forEachSharedLeaf(node: SharedPane, visit: (leaf: SharedLeaf) => void): void {
+  if (node.type === "leaf") {
+    visit(node);
+    return;
+  }
+  forEachSharedLeaf(node.first, visit);
+  forEachSharedLeaf(node.second, visit);
+}
+
+/**
+ * The resolver a document is applied with. A leaf resolves to the local pane showing its backend;
+ * failing that, to the local pane already holding the conversation it names (a remote helper
+ * restart re-spawns conversations under new backend ids, so the leaf's id may be dead); failing
+ * that, `mint` creates a pane for it.
+ *
+ * One conversation never binds two leaves: a pane another leaf of the document resolves to by
+ * backend, a pane an earlier leaf already took, and a pane the local layout shows under a
+ * different leaf are all skipped, and the leaf gets a minted pane instead.
+ */
+export function createLeafSessionResolver(
+  sessions: LayoutSyncSessions,
+  layout: LayoutState,
+  doc: SharedLayout,
+  mint: (backendSessionId: string, leaf: SharedLeaf) => string,
+): ResolveLayoutSession {
+  const claimed = new Set<string>();
+  for (const tab of doc.tabs) {
+    if (!tab.paneTree) continue;
+    forEachSharedLeaf(tab.paneTree, (leaf) => {
+      const known = leaf.backendSessionId ? findFrontendSessionId(sessions, leaf.backendSessionId) : null;
+      if (known) claimed.add(known);
+    });
+  }
+  const boundLeafIds = new Map<string, Set<string>>();
+  for (const tabLayout of Object.values(layout.layoutsByTabId ?? {})) {
+    for (const [leafId, sessionId] of Object.entries(tabLayout?.sessionIdsByLeafId ?? {})) {
+      if (!sessionId) continue;
+      const leaves = boundLeafIds.get(sessionId) ?? new Set<string>();
+      leaves.add(leafId);
+      boundLeafIds.set(sessionId, leaves);
+    }
+  }
+  const holderOf = (leaf: SharedLeaf): string | null => {
+    const wanted = leaf.providerSession;
+    if (!wanted) return null;
+    for (const session of Object.values(sessions)) {
+      if (!session || claimed.has(session.id)) continue;
+      if (session.providerSession?.key !== wanted.key || session.providerSession.id !== wanted.id) continue;
+      const leaves = boundLeafIds.get(session.id);
+      if (leaves && [...leaves].some((leafId) => leafId !== leaf.leafId)) continue;
+      return session.id;
+    }
+    return null;
+  };
+  return (backendSessionId, leaf) => {
+    const known = findFrontendSessionId(sessions, backendSessionId);
+    if (known) return known;
+    const resolved = holderOf(leaf) ?? mint(backendSessionId, leaf);
+    claimed.add(resolved);
+    return resolved;
+  };
+}
 
 /** Joins a workspace-relative POSIX path onto its root, so a restored `file` pane can open it. */
 function joinWorkspacePath(root: string | null | undefined, relative: string): string {
@@ -433,7 +556,7 @@ export function layoutSyncSessionId(backendSessionId: string): string {
 }
 
 /** A pane for a leaf this window has never shown; the caller fills in the host's details. */
-export function detachedLayoutSession(workspaceId: string, backendSessionId: string): TerminalSession {
+export function detachedLayoutSession(workspaceId: string, backendSessionId: string, leaf?: SharedLeaf): TerminalSession {
   return {
     id: layoutSyncSessionId(backendSessionId),
     cwd: "",
@@ -442,6 +565,7 @@ export function detachedLayoutSession(workspaceId: string, backendSessionId: str
     backendSessionId,
     lifecycle: "starting",
     processState: "standby",
+    ...leafAgentIdentity(leaf),
   };
 }
 
@@ -455,13 +579,11 @@ export function applySharedLayoutToState<T extends LayoutSyncState>(
 ): { state: T; mintedSessions: TerminalSession[]; unattachedBackendSessionIds: string[] } {
   const workspaceId = state.workspaceId ?? doc.workspaceId;
   const minted = new Map<string, TerminalSession>();
-  const resolveSession = (backendSessionId: string): string | null => {
-    const known = findFrontendSessionId(state.sessions, backendSessionId);
-    if (known) return known;
-    const session = detachedLayoutSession(workspaceId, backendSessionId);
+  const resolveSession = createLeafSessionResolver(state.sessions, state.layout, doc, (backendSessionId, leaf) => {
+    const session = detachedLayoutSession(workspaceId, backendSessionId, leaf);
     minted.set(session.id, session);
     return session.id;
-  };
+  });
   const { layout, unattachedBackendSessionIds } = applySharedLayout(state.layout, doc, resolveSession);
   const sessions = minted.size === 0
     ? state.sessions
@@ -543,7 +665,7 @@ function rebuildPaneLayout(
         return { type: "leaf", leafId: node.leafId };
       }
       const backendSessionId = node.backendSessionId ?? "";
-      let frontendSessionId = backendSessionId ? resolveSession(backendSessionId) : null;
+      let frontendSessionId = backendSessionId ? resolveSession(backendSessionId, node) : null;
       if (!frontendSessionId && backendSessionId) unattached.add(backendSessionId);
       const reusable = frontendSessionId ? reuse.get(frontendSessionId) : undefined;
       // An unresolved backend keeps a pane keyed by the host identity, so a leaf that still
@@ -686,7 +808,19 @@ function decodeSharedPane(value: unknown): SharedPane {
     if (dagRunId) metadata.dagRunId = dagRunId;
     const hostId = decodeOptionalText(node.hostId, "pane.hostId");
     if (hostId) metadata.hostId = hostId;
-    return { type: "leaf", leafId: node.leafId, backendSessionId: node.backendSessionId, ...metadata };
+    const identity: SharedPaneAgentIdentity = {};
+    const agentType = decodeOptionalText(node.agentType, "pane.agentType");
+    if (agentType) {
+      if (!isValidSharedAgentType(agentType)) invalid("pane.agentType");
+      identity.agentType = agentType;
+    }
+    if (node.providerSession !== undefined && node.providerSession !== null) {
+      const provider = asRecord(node.providerSession, "pane.providerSession");
+      if (!SHARED_PROVIDER_SESSION_KEYS.includes(provider.key as AgentProviderSessionKey)) invalid("pane.providerSession.key");
+      if (typeof provider.id !== "string" || !isValidSharedProviderSessionId(provider.id)) invalid("pane.providerSession.id");
+      identity.providerSession = { key: provider.key as AgentProviderSessionKey, id: provider.id };
+    }
+    return { type: "leaf", leafId: node.leafId, backendSessionId: node.backendSessionId, ...metadata, ...identity };
   }
   if (node.type === "split") {
     if (node.direction !== "horizontal" && node.direction !== "vertical") invalid("pane.direction");
@@ -724,7 +858,12 @@ export type PersistedLayoutSource = {
   workspaceId: string;
   target?: { kind: string } | null;
   layout: { tabs: ReadonlyArray<{ id: string; label: string; kind?: string; pinned?: boolean }>; layoutsByTabId?: LayoutState["layoutsByTabId"] };
-  terminalSessions: Record<string, { backendSessionId?: string | null; lastBackendSessionId?: string | null } | undefined>;
+  terminalSessions: Record<string, {
+    backendSessionId?: string | null;
+    lastBackendSessionId?: string | null;
+    agentType?: string | null;
+    providerSession?: AgentProviderSession | null;
+  } | undefined>;
 };
 
 /**
@@ -748,7 +887,13 @@ export async function publishPersistedLayouts(
     if (!current || current.revision !== 0) continue;
     const sessions: Record<string, LayoutSyncSession> = {};
     for (const [id, session] of Object.entries(workspace.terminalSessions)) {
-      sessions[id] = { id, backendSessionId: session?.backendSessionId ?? null, lastBackendSessionId: session?.lastBackendSessionId ?? null };
+      sessions[id] = {
+        id,
+        backendSessionId: session?.backendSessionId ?? null,
+        lastBackendSessionId: session?.lastBackendSessionId ?? null,
+        agentType: session?.agentType ?? null,
+        providerSession: session?.providerSession ?? null,
+      };
     }
     const tabs = toSharedLayout(
       { tabs: workspace.layout.tabs, layoutsByTabId: workspace.layout.layoutsByTabId ?? {}, activeTabId: null } as unknown as LayoutState,

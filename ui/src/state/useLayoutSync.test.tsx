@@ -48,6 +48,9 @@ import type { PairedDaemonProjectAdapter } from "../lib/pairedDaemonProject";
 import { isTerminalTab, type RegisteredProject, type TerminalSession, type WorkspaceTab, type Worktree } from "../lib/types";
 import { createLayoutState, layoutReducer } from "./layout";
 import type { SharedLayout, SharedTab } from "./layoutSync";
+import { getAgentReconnectAffordance } from "../lib/agentResumeAffordance";
+import { isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
+import { collectAutoResumeCandidates } from "../lib/agentAutoResume";
 import { useLayoutSync } from "./useLayoutSync";
 import type { WorkspaceAction, WorkspaceState } from "./workspaceStore";
 
@@ -119,12 +122,14 @@ function Harness({
   initialState,
   adapter,
   onDispatch,
+  onAgentPanesGone,
   handle,
 }: {
   project: RegisteredProject;
   initialState: WorkspaceState;
   adapter?: PairedDaemonProjectAdapter | null;
   onDispatch: (action: WorkspaceAction) => void;
+  onAgentPanesGone?: (state: WorkspaceState, sessionIds: string[]) => void;
   handle: Handle;
 }) {
   const [state, setState] = useState(initialState);
@@ -134,6 +139,7 @@ function Harness({
     state,
     enabled: true,
     adapter: adapter ?? null,
+    onAgentPanesGone,
     debounceMs: 0,
     dispatch: (action) => {
       onDispatch(action);
@@ -146,7 +152,7 @@ function Harness({
 
 function renderSync(
   initial: { project: RegisteredProject; state: WorkspaceState; adapter?: PairedDaemonProjectAdapter | null },
-  options: { key?: string } = {},
+  options: { key?: string; onAgentPanesGone?: (state: WorkspaceState, sessionIds: string[]) => void } = {},
 ) {
   const calls: WorkspaceAction[] = [];
   const handle: Handle = { setState: () => {} };
@@ -157,6 +163,7 @@ function renderSync(
       initialState={initial.state}
       adapter={initial.adapter}
       handle={handle}
+      onAgentPanesGone={options.onAgentPanesGone}
       onDispatch={(action) => calls.push(action)}
     />,
   );
@@ -456,6 +463,91 @@ describe("useLayoutSync detached-pane enrichment", () => {
     });
     expect(enrichedRestores(calls)).toHaveLength(0);
     unmount();
+  });
+});
+
+describe("useLayoutSync conversation identity", () => {
+  const conversation = { key: "session_id" as const, id: "conv-1" };
+
+  function agentTab(id: string, backendSessionId: string): SharedTab {
+    return {
+      ...terminalTab(id, backendSessionId),
+      paneTree: { type: "leaf", leafId: `${id}-leaf`, backendSessionId, agentType: "claude", providerSession: conversation },
+    };
+  }
+
+  it("turns a minted agent pane the host does not list into a resumable gone pane, not a shell", async () => {
+    // The helper restarted: the host lists only the re-spawned backend, the leaf names the dead one.
+    const adapter = pairedAdapter(doc(2, [agentTab("remote", "backend-dead")]), async () => hostSessionRow("backend-new"));
+    let gone: { state: WorkspaceState; sessionIds: string[] } | null = null;
+    const signalled = new Promise<void>((resolve) => {
+      const { unmount } = renderSync(
+        { project: pairedProject(), adapter, state: stateWith([featureWorktree], featureWorktree.path) },
+        { onAgentPanesGone: (state, sessionIds) => { gone = { state, sessionIds }; resolve(); unmount(); } },
+      );
+    });
+    await act(async () => { await signalled; });
+
+    const result = gone as { state: WorkspaceState; sessionIds: string[] } | null;
+    if (!result) throw new Error("expected the gone-agent signal");
+    expect(result.sessionIds).toEqual(["layout-sync:backend-dead"]);
+    const pane = result.state.sessions["layout-sync:backend-dead"];
+    expect(pane).toMatchObject({
+      agentType: "claude",
+      providerSession: conversation,
+      lifecycle: "exited",
+      processState: "standby",
+      lastBackendSessionId: "backend-dead",
+      backendUnavailableReason: REMOTE_SESSION_GONE_REASON,
+    });
+    expect(isStandbyBackendSessionId(pane.backendSessionId)).toBe(true);
+    // It resumes its own conversation through the ordinary auto-resume path.
+    expect(getAgentReconnectAffordance(pane, result.state.sessions)).toMatchObject({ canReconnect: true, providerSession: conversation });
+    expect(collectAutoResumeCandidates(result.state, undefined, undefined, new Set(result.sessionIds))).toEqual(["layout-sync:backend-dead"]);
+  });
+
+  it("leaves a minted shell pane the host does not list alone", async () => {
+    const adapter = pairedAdapter(doc(2, [terminalTab("remote", "backend-dead")]), async () => hostSessionRow("backend-new"));
+    const onAgentPanesGone = vi.fn();
+    const { calls, unmount } = renderSync(
+      { project: pairedProject(), adapter, state: stateWith([featureWorktree], featureWorktree.path) },
+      { onAgentPanesGone },
+    );
+    await waitFor(() => expect(adapter.sessions).toHaveBeenCalled());
+    // The session read resolves on the microtask queue; flush it before asserting nothing happened.
+    await act(async () => { await (adapter.sessions as ReturnType<typeof vi.fn>).mock.results[0]?.value; });
+    expect(onAgentPanesGone).not.toHaveBeenCalled();
+    expect(calls.filter((action) => action.type === "RESTORE_WORKSPACE")).toHaveLength(1);
+    unmount();
+  });
+
+  it("binds an applied leaf to the local session already holding its conversation, once", async () => {
+    syncMocks.stubLoop = true;
+    try {
+      const live: TerminalSession = {
+        id: "live", cwd: "/repo", workspaceId: "ws", worktree: null, backendSessionId: "backend-new",
+        lifecycle: "working", processState: "running", agentType: "claude", providerSession: conversation,
+      };
+      const { calls, unmount } = renderSync({
+        project: localProject(),
+        state: { ...stateWith([], null), sessions: { live } },
+      });
+      const twoLeaves: SharedTab = {
+        id: "remote", kind: "terminal", label: "remote", pinned: false,
+        paneTree: {
+          type: "split", direction: "horizontal", ratio: 0.5,
+          first: { type: "leaf", leafId: "a", backendSessionId: "backend-dead-1", agentType: "claude", providerSession: conversation },
+          second: { type: "leaf", leafId: "b", backendSessionId: "backend-dead-2", agentType: "claude", providerSession: conversation },
+        },
+      };
+      act(() => syncMocks.lastApplyRemote?.(doc(3, [twoLeaves])));
+      const restore = calls.find((action): action is Extract<WorkspaceAction, { type: "RESTORE_WORKSPACE" }> => action.type === "RESTORE_WORKSPACE");
+      expect(restore?.state.layout.layoutsByTabId.remote.sessionIdsByLeafId).toEqual({ a: "live", b: "layout-sync:backend-dead-2" });
+      expect(restore?.state.sessions["layout-sync:backend-dead-2"]).toMatchObject({ agentType: "claude", providerSession: conversation });
+      unmount();
+    } finally {
+      syncMocks.stubLoop = false;
+    }
   });
 });
 

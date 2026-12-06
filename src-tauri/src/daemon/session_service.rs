@@ -1,6 +1,7 @@
 use super::workspace_service::DaemonWorkspaceService;
 use crate::remote::machine_protocol::{
-    validate_shared_file_rel_path, validate_shared_pane_kind, SharedLayout, SharedPane, SharedTab,
+    validate_shared_agent_type, validate_shared_file_rel_path, validate_shared_pane_kind,
+    validate_shared_provider_session, SharedLayout, SharedPane, SharedTab,
 };
 #[path = "retained_recovery.rs"]
 mod retained_recovery;
@@ -103,6 +104,8 @@ pub(crate) fn validate_layout_tabs(tabs: &[SharedTab]) -> bool {
                     leaf_id,
                     pane_kind,
                     file_rel_path,
+                    agent_type,
+                    provider_session,
                     ..
                 } => {
                     if leaf_id.trim().is_empty()
@@ -122,6 +125,18 @@ pub(crate) fn validate_layout_tabs(tabs: &[SharedTab]) -> bool {
                     if file_rel_path
                         .as_deref()
                         .is_some_and(|path| !validate_shared_file_rel_path(path))
+                    {
+                        return false;
+                    }
+                    if agent_type
+                        .as_deref()
+                        .is_some_and(|agent| !validate_shared_agent_type(agent))
+                    {
+                        return false;
+                    }
+                    if provider_session
+                        .as_ref()
+                        .is_some_and(|session| !validate_shared_provider_session(session))
                     {
                         return false;
                     }
