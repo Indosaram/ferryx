@@ -180,14 +180,23 @@ impl AttachInitiator {
     }
 }
 
+const SCRATCH_RETAIN_CAP: usize = 64 * 1024;
+
 pub struct SecureStream<S> {
     pub(crate) inner: S,
     pub(crate) transport: snow::TransportState,
+    send_scratch: Vec<u8>,
+    recv_scratch: Vec<u8>,
 }
 
 impl<S> SecureStream<S> {
     fn new(inner: S, transport: snow::TransportState) -> Self {
-        Self { inner, transport }
+        Self {
+            inner,
+            transport,
+            send_scratch: Vec::new(),
+            recv_scratch: Vec::new(),
+        }
     }
 }
 
@@ -196,22 +205,60 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SecureStream<S> {
         if plaintext.len() > MAX_ATTACH_FRAME {
             return Err(AttachError::FrameTooLarge(plaintext.len()));
         }
-        let mut buffer = vec![0u8; plaintext.len() + 16];
+        let needed = 4 + plaintext.len() + 16;
+        if self.send_scratch.len() < needed {
+            self.send_scratch.resize(needed, 0);
+        }
         let written = self
             .transport
-            .write_message(plaintext, &mut buffer)
+            .write_message(plaintext, &mut self.send_scratch[4..needed])
             .map_err(|error| AttachError::DecryptFailed(error.to_string()))?;
-        write_frame(&mut self.inner, &buffer[..written]).await
+        if written > MAX_ATTACH_FRAME {
+            return Err(AttachError::FrameTooLarge(written));
+        }
+        self.send_scratch[..4].copy_from_slice(&(written as u32).to_be_bytes());
+        self.inner
+            .write_all(&self.send_scratch[..4 + written])
+            .await
+            .map_err(|_| AttachError::StreamClosed)?;
+        self.inner
+            .flush()
+            .await
+            .map_err(|_| AttachError::StreamClosed)?;
+        if self.send_scratch.capacity() > SCRATCH_RETAIN_CAP {
+            self.send_scratch.truncate(SCRATCH_RETAIN_CAP);
+            self.send_scratch.shrink_to_fit();
+        }
+        Ok(())
     }
 
     pub async fn recv_frame(&mut self) -> Result<Vec<u8>, AttachError> {
-        let frame = read_frame(&mut self.inner, MAX_ATTACH_FRAME + 16).await?;
-        let mut plaintext = vec![0u8; frame.len().max(1)];
+        let mut header = [0u8; 4];
+        self.inner
+            .read_exact(&mut header)
+            .await
+            .map_err(|_| AttachError::StreamClosed)?;
+        let len = u32::from_be_bytes(header) as usize;
+        if len > MAX_ATTACH_FRAME + 16 {
+            return Err(AttachError::FrameTooLarge(len));
+        }
+        if self.recv_scratch.len() < len {
+            self.recv_scratch.resize(len, 0);
+        }
+        self.inner
+            .read_exact(&mut self.recv_scratch[..len])
+            .await
+            .map_err(|_| AttachError::StreamClosed)?;
+        let mut plaintext = vec![0u8; len.max(1)];
         let read = self
             .transport
-            .read_message(&frame, &mut plaintext)
+            .read_message(&self.recv_scratch[..len], &mut plaintext)
             .map_err(|error| AttachError::DecryptFailed(error.to_string()))?;
         plaintext.truncate(read);
+        if self.recv_scratch.capacity() > SCRATCH_RETAIN_CAP {
+            self.recv_scratch.truncate(SCRATCH_RETAIN_CAP);
+            self.recv_scratch.shrink_to_fit();
+        }
         Ok(plaintext)
     }
 

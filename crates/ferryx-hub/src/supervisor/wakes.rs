@@ -821,6 +821,11 @@ pub struct WakeScheduler {
     ticked: Option<mpsc::UnboundedSender<TickReport>>,
 }
 
+/// Maximum idle rescan interval when no wakes or deadlines are pending. In-process writes
+/// wake the loop immediately via `Notify`, so backing off from [`WAKE_RESCAN`] to 30s cuts
+/// idle SQLite polling by ~83% while still catching out-of-process CLI writes.
+pub const WAKE_RESCAN_IDLE_MAX: Duration = Duration::from_secs(30);
+
 impl WakeScheduler {
     pub fn new(pool: SqlitePool, handler: Arc<dyn WakeHandler>) -> Self {
         Self {
@@ -859,6 +864,12 @@ impl WakeScheduler {
     /// Ticks at start (recovering everything durable), then on every [`poke`], when the
     /// earliest deferred batch or deadline is due, and on the bounded rescan.
     pub async fn run(self, wake: Arc<Notify>) {
+        let idle_cap = if self.rescan >= WAKE_RESCAN {
+            self.rescan.max(WAKE_RESCAN_IDLE_MAX)
+        } else {
+            self.rescan
+        };
+        let mut idle_rescan = self.rescan;
         loop {
             let notified = wake.notified();
             tokio::pin!(notified);
@@ -872,31 +883,41 @@ impl WakeScheduler {
                     TickReport::default()
                 }
             };
+            let made_progress = report.events > 0
+                || report.resolved_waits > 0
+                || !report.waiting.is_empty()
+                || !report.delivered.is_empty()
+                || !report.skipped.is_empty()
+                || report.closed > 0;
             let pause = match report.next_due {
                 Some(due) => {
+                    idle_rescan = self.rescan;
                     let raw = (due - self.clock.now())
                         .to_std()
                         .unwrap_or(Duration::ZERO)
                         .min(self.rescan);
-                    let made_progress = report.events > 0
-                        || report.resolved_waits > 0
-                        || !report.waiting.is_empty()
-                        || !report.delivered.is_empty()
-                        || !report.skipped.is_empty()
-                        || report.closed > 0;
                     if raw.is_zero() && !made_progress {
                         Duration::from_millis(50).min(self.rescan)
                     } else {
                         raw
                     }
                 }
-                None => self.rescan,
+                None => {
+                    if made_progress {
+                        idle_rescan = self.rescan;
+                    }
+                    let wait = idle_rescan;
+                    idle_rescan = idle_rescan.saturating_mul(2).min(idle_cap);
+                    wait
+                }
             };
             if let Some(probe) = &self.ticked {
                 let _ = probe.send(report);
             }
             tokio::select! {
-                () = &mut notified => {}
+                () = &mut notified => {
+                    idle_rescan = self.rescan;
+                }
                 () = tokio::time::sleep(pause) => {}
             }
         }

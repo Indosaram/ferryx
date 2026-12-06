@@ -1985,6 +1985,12 @@ const KEEPER_POLL_BUSY: Duration = Duration::from_millis(10);
 /// whose permits are repaid by a single round trip.
 const KEEPER_POLL_IDLE_MAX: Duration = Duration::from_millis(100);
 
+/// After a session has produced no output and received no input for this long, back off further
+/// to [`KEEPER_POLL_DEEP_IDLE_MAX`] so dozens of quiet background sessions do not hammer the UDS
+/// pool at 10 Hz each. Any input nudge (`wake_rx`) or output resets immediately to `KEEPER_POLL_BUSY`.
+const KEEPER_DEEP_IDLE_AFTER: Duration = Duration::from_secs(5);
+const KEEPER_POLL_DEEP_IDLE_MAX: Duration = Duration::from_millis(500);
+
 /// How many consecutive failed polls end a session's pump.
 ///
 /// One failed poll is a socket, not a session: the next poll reconnects. A run of them is the
@@ -2550,6 +2556,7 @@ impl KeeperRuntime {
                 let mut hub_expected = hub_base;
                 // Start responsive: a session that just spawned usually has a prompt to deliver.
                 let mut wait = KEEPER_POLL_BUSY;
+                let mut last_activity = Instant::now();
                 // A pooled connection that fails once is replaced by the next poll. A run of them
                 // means the keeper itself is gone or refusing this daemon, which is the same seam
                 // the old permanent tap's close named: the pump ends instead of polling a dead
@@ -2703,9 +2710,15 @@ impl KeeperRuntime {
                         );
                     }
                     wait = if forwarded {
+                        last_activity = Instant::now();
                         KEEPER_POLL_BUSY
                     } else {
-                        (wait * 2).min(KEEPER_POLL_IDLE_MAX)
+                        let idle_cap = if last_activity.elapsed() >= KEEPER_DEEP_IDLE_AFTER {
+                            KEEPER_POLL_DEEP_IDLE_MAX
+                        } else {
+                            KEEPER_POLL_IDLE_MAX
+                        };
+                        (wait * 2).min(idle_cap)
                     };
                     // Only a page that actually moved bytes skips the wait. A `more` with nothing
                     // forwarded is not progress, and continuing on it would spin this pump without
@@ -2714,7 +2727,11 @@ impl KeeperRuntime {
                         continue;
                     }
                     match wake_rx.recv_timeout(wait) {
-                        Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+                        Ok(()) => {
+                            last_activity = Instant::now();
+                            wait = KEEPER_POLL_BUSY;
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
                         // The runtime dropped this session's nudge, which happens exactly when the
                         // session was closed: nothing left to pump.
                         Err(RecvTimeoutError::Disconnected) => break 'pump,

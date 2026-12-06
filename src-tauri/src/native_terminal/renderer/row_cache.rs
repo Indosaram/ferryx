@@ -13,6 +13,7 @@ pub struct RowCacheManager {
     last_atlas_generation: u64,
     scratch_bg: Vec<RectInstance>,
     scratch_glyph: Vec<GlyphInstance>,
+    flattened_valid: bool,
 }
 
 impl RowCacheManager {
@@ -22,6 +23,7 @@ impl RowCacheManager {
             last_atlas_generation: 0,
             scratch_bg: Vec::new(),
             scratch_glyph: Vec::new(),
+            flattened_valid: false,
         }
     }
 
@@ -34,6 +36,9 @@ impl RowCacheManager {
     }
 
     pub fn glyph_instances_mut(&mut self) -> &mut [GlyphInstance] {
+        // Callers may offset glyph coordinates in place for viewport rendering,
+        // so the cached flat slice cannot be reused without re-flattening.
+        self.flattened_valid = false;
         &mut self.scratch_glyph
     }
 
@@ -49,10 +54,12 @@ impl RowCacheManager {
         if atlas.generation != self.last_atlas_generation {
             self.entries.clear();
             self.last_atlas_generation = atlas.generation;
+            self.flattened_valid = false;
         }
 
         if self.entries.len() != snapshot.rows as usize {
             self.entries = vec![RowCacheEntry::default(); snapshot.rows as usize];
+            self.flattened_valid = false;
         }
 
         let mut rebuilt: u16 = 0;
@@ -72,6 +79,7 @@ impl RowCacheManager {
                     Err(error) => {
                         // Earlier rows in this attempt may already have been cached.
                         self.entries.clear();
+                        self.flattened_valid = false;
                         return Err(error);
                     }
                 };
@@ -84,15 +92,18 @@ impl RowCacheManager {
             }
         }
 
-        let total_bg: usize = self.entries.iter().map(|e| e.bg_instances.len()).sum();
-        let total_glyph: usize = self.entries.iter().map(|e| e.glyph_instances.len()).sum();
-        self.scratch_bg.clear();
-        self.scratch_bg.reserve(total_bg);
-        self.scratch_glyph.clear();
-        self.scratch_glyph.reserve(total_glyph);
-        for entry in &self.entries {
-            self.scratch_bg.extend_from_slice(&entry.bg_instances);
-            self.scratch_glyph.extend_from_slice(&entry.glyph_instances);
+        if rebuilt > 0 || !self.flattened_valid {
+            let total_bg: usize = self.entries.iter().map(|e| e.bg_instances.len()).sum();
+            let total_glyph: usize = self.entries.iter().map(|e| e.glyph_instances.len()).sum();
+            self.scratch_bg.clear();
+            self.scratch_bg.reserve(total_bg);
+            self.scratch_glyph.clear();
+            self.scratch_glyph.reserve(total_glyph);
+            for entry in &self.entries {
+                self.scratch_bg.extend_from_slice(&entry.bg_instances);
+                self.scratch_glyph.extend_from_slice(&entry.glyph_instances);
+            }
+            self.flattened_valid = true;
         }
 
         Ok((rebuilt, reused))

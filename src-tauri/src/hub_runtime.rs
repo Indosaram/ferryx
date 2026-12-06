@@ -1279,6 +1279,9 @@ impl KeystrokeBursts {
         // Only stamps inside the window can still coalesce, so the map stays as small as the
         // set of panes typed into just now.
         recorded.retain(|_, at| now_ms.saturating_sub(*at) < window);
+        if recorded.capacity() > 64 && recorded.len() * 4 < recorded.capacity() {
+            recorded.shrink_to_fit();
+        }
         if recorded.contains_key(session_id) {
             return false;
         }

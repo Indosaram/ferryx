@@ -20,11 +20,16 @@ import { Sidebar } from "./components/Sidebar";
 import { SupervisorPanelHost } from "./components/supervisorPanel/SupervisorPanelHost";
 import { ShortcutHints } from "./components/ShortcutHints";
 import { TerminalSplitView } from "./components/TerminalSplitView";
-import { LocalChatPane } from "./components/LocalChatPane";
 import { RestartPaneDialog } from "./components/RestartPaneDialog";
 import { agentDisplayNameForType } from "./lib/agentTitle";
 import { TERMINAL_COPY_MODE_EVENT, type TerminalCopyModeEventDetail } from "./components/TerminalCopyMode";
-import { RemoteHostConnection } from "./remote/RemoteApp";
+
+const LocalChatPane = lazy(() =>
+  import("./components/LocalChatPane").then((m) => ({ default: m.LocalChatPane })),
+);
+const RemoteHostConnection = lazy(() =>
+  import("./remote/RemoteApp").then((m) => ({ default: m.RemoteHostConnection })),
+);
 import { RemoteBrowserSharingIndicator } from "./components/RemoteBrowserSharingIndicator";
 import { remoteHostStore, selectActiveHost, selectHostList } from "./state/remoteHostStore";
 import { pairedHostInventory } from "./lib/pairedHostInventory";
@@ -6627,12 +6632,14 @@ function WorkspaceApp({
         {!activeRemoteHost ? <DesktopSupervisorSetupBanner projects={setupProjects} className="mx-3 mt-2" /> : null}
         {activeRemoteHost ? (
           <div className="flex-1 flex flex-col min-h-0 bg-background overflow-hidden">
-            <RemoteHostConnection
-              key={activeRemoteHost.hostId}
-              hostId={activeRemoteHost.hostId}
-              relayUrl={activeRemoteHost.relayOrigin || activeRemoteHost.address}
-              readUrlHints={false}
-            />
+            <Suspense fallback={null}>
+              <RemoteHostConnection
+                key={activeRemoteHost.hostId}
+                hostId={activeRemoteHost.hostId}
+                relayUrl={activeRemoteHost.relayOrigin || activeRemoteHost.address}
+                readUrlHints={false}
+              />
+            </Suspense>
           </div>
         ) : projects.length === 0 ? (
           <GettingStartedChecklist
@@ -6692,7 +6699,11 @@ function WorkspaceApp({
             onSplitChat={chatViewAvailable ? handleSplitChat : undefined}
             onSetPaneView={handleSetPaneView}
             chatViewAvailable={chatViewAvailable}
-            renderChatPane={(args) => <LocalChatPane {...args} />}
+            renderChatPane={(args) => (
+              <Suspense fallback={null}>
+                <LocalChatPane {...args} />
+              </Suspense>
+            )}
             defaultAgentId={agentSettings.defaultAgentId}
             onNavigateBrowserTab={handleNavigateBrowserTab}
             onReloadBrowserTab={handleReloadBrowserTab}

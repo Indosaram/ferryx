@@ -19,7 +19,7 @@
 //! across active channels so one busy terminal cannot stall another pane's input or HTTP RPC.
 
 use crate::remote::attach_crypto::{
-    read_frame_or_end, write_frame, AttachError, SecureStream, MAX_ATTACH_FRAME,
+    read_frame_or_end, AttachError, SecureStream, MAX_ATTACH_FRAME,
 };
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -88,16 +88,27 @@ pub enum MuxHandshakeError {
     Transport(AttachError),
 }
 
+const RELAY_MUX_MAX_QUEUED_BYTES: usize = 16 * 1024 * 1024;
+const WRITER_SCRATCH_RETAIN_BYTES: usize = 64 * 1024;
+
+enum PushDataOutcome {
+    Pushed,
+    Full,
+    Dead,
+}
+
 struct FairQueueState {
     control: VecDeque<Vec<u8>>,
     channels: HashMap<u32, VecDeque<Vec<u8>>>,
     order: VecDeque<u32>,
+    queued_bytes: usize,
     dead: bool,
 }
 
 struct FairQueue {
     state: Mutex<FairQueueState>,
     notify: Notify,
+    space_notify: Arc<Notify>,
 }
 
 impl FairQueue {
@@ -107,9 +118,11 @@ impl FairQueue {
                 control: VecDeque::new(),
                 channels: HashMap::new(),
                 order: VecDeque::new(),
+                queued_bytes: 0,
                 dead: false,
             }),
             notify: Notify::new(),
+            space_notify: Arc::new(Notify::new()),
         })
     }
 
@@ -118,6 +131,7 @@ impl FairQueue {
         if state.dead {
             return false;
         }
+        state.queued_bytes = state.queued_bytes.saturating_add(frame.len());
         state.control.push_back(frame);
         drop(state);
         self.notify.notify_one();
@@ -129,6 +143,7 @@ impl FairQueue {
         if state.dead {
             return false;
         }
+        state.queued_bytes = state.queued_bytes.saturating_add(frame.len());
         let existed = state.channels.contains_key(&channel);
         state.channels.entry(channel).or_default().push_back(frame);
         if !existed {
@@ -139,25 +154,73 @@ impl FairQueue {
         true
     }
 
-    fn push_data(&self, channel: u32, payload: &[u8]) -> bool {
+    fn push_data(&self, channel: u32, payload: &[u8]) -> PushDataOutcome {
         if payload.is_empty() {
-            return true;
+            return PushDataOutcome::Pushed;
         }
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.dead {
-            return false;
+            return PushDataOutcome::Dead;
+        }
+        if state.queued_bytes >= RELAY_MUX_MAX_QUEUED_BYTES {
+            return PushDataOutcome::Full;
         }
         let existed = state.channels.contains_key(&channel);
-        let queue = state.channels.entry(channel).or_default();
-        for chunk in payload.chunks(RELAY_MUX_SEGMENT) {
-            queue.push_back(encode_mux_frame(channel, MuxKind::Data, chunk));
+        let mut added = 0usize;
+        {
+            let queue = state.channels.entry(channel).or_default();
+            for chunk in payload.chunks(RELAY_MUX_SEGMENT) {
+                let frame = encode_mux_frame(channel, MuxKind::Data, chunk);
+                added = added.saturating_add(frame.len());
+                queue.push_back(frame);
+            }
         }
+        state.queued_bytes = state.queued_bytes.saturating_add(added);
         if !existed {
             state.order.push_back(channel);
         }
         drop(state);
         self.notify.notify_one();
-        true
+        PushDataOutcome::Pushed
+    }
+
+    async fn push_data_async(&self, channel: u32, payload: &[u8]) -> bool {
+        if payload.is_empty() {
+            return true;
+        }
+        loop {
+            let notified = self.space_notify.notified();
+            tokio::pin!(notified);
+            // Register waiter before acquiring the mutex so a concurrent `pop_next`
+            // cannot notify between dropping the lock and the first poll of `notified`.
+            notified.as_mut().enable();
+            {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if state.dead {
+                    return false;
+                }
+                if state.queued_bytes < RELAY_MUX_MAX_QUEUED_BYTES {
+                    let existed = state.channels.contains_key(&channel);
+                    let mut added = 0usize;
+                    {
+                        let queue = state.channels.entry(channel).or_default();
+                        for chunk in payload.chunks(RELAY_MUX_SEGMENT) {
+                            let frame = encode_mux_frame(channel, MuxKind::Data, chunk);
+                            added = added.saturating_add(frame.len());
+                            queue.push_back(frame);
+                        }
+                    }
+                    state.queued_bytes = state.queued_bytes.saturating_add(added);
+                    if !existed {
+                        state.order.push_back(channel);
+                    }
+                    drop(state);
+                    self.notify.notify_one();
+                    return true;
+                }
+            }
+            notified.await;
+        }
     }
 
     fn mark_dead(&self) {
@@ -166,8 +229,10 @@ impl FairQueue {
         state.control.clear();
         state.channels.clear();
         state.order.clear();
+        state.queued_bytes = 0;
         drop(state);
         self.notify.notify_waiters();
+        self.space_notify.notify_waiters();
     }
 
     async fn pop_next(&self) -> Option<Vec<u8>> {
@@ -175,6 +240,13 @@ impl FairQueue {
             {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(frame) = state.control.pop_front() {
+                    let was_full = state.queued_bytes >= RELAY_MUX_MAX_QUEUED_BYTES;
+                    state.queued_bytes = state.queued_bytes.saturating_sub(frame.len());
+                    let wake_space = was_full && state.queued_bytes < RELAY_MUX_MAX_QUEUED_BYTES;
+                    drop(state);
+                    if wake_space {
+                        self.space_notify.notify_waiters();
+                    }
                     return Some(frame);
                 }
                 while let Some(channel) = state.order.pop_front() {
@@ -192,6 +264,14 @@ impl FairQueue {
                         state.channels.remove(&channel);
                     }
                     if let Some(frame) = next {
+                        let was_full = state.queued_bytes >= RELAY_MUX_MAX_QUEUED_BYTES;
+                        state.queued_bytes = state.queued_bytes.saturating_sub(frame.len());
+                        let wake_space =
+                            was_full && state.queued_bytes < RELAY_MUX_MAX_QUEUED_BYTES;
+                        drop(state);
+                        if wake_space {
+                            self.space_notify.notify_waiters();
+                        }
                         return Some(frame);
                     }
                 }
@@ -209,28 +289,39 @@ async fn run_writer<W: AsyncWrite + Unpin>(
     transport: Arc<Mutex<snow::TransportState>>,
     queue: Arc<FairQueue>,
 ) {
+    let mut framed = Vec::new();
     while let Some(plaintext) = queue.pop_next().await {
         if plaintext.len() > MAX_ATTACH_FRAME {
             queue.mark_dead();
             return;
         }
-        let encrypted = {
-            let mut cipher = vec![0u8; plaintext.len() + 16];
+        let needed = 4 + plaintext.len() + 16;
+        if framed.len() < needed {
+            framed.resize(needed, 0);
+        }
+        let written = {
             let mut state = transport.lock().unwrap_or_else(|p| p.into_inner());
-            match state.write_message(&plaintext, &mut cipher) {
-                Ok(written) => {
-                    cipher.truncate(written);
-                    cipher
-                }
+            match state.write_message(&plaintext, &mut framed[4..needed]) {
+                Ok(written) => written,
                 Err(_) => {
                     queue.mark_dead();
                     return;
                 }
             }
         };
-        if write_frame(&mut writer, &encrypted).await.is_err() {
+        if written > MAX_ATTACH_FRAME {
             queue.mark_dead();
             return;
+        }
+        framed[..4].copy_from_slice(&(written as u32).to_be_bytes());
+        if writer.write_all(&framed[..4 + written]).await.is_err() || writer.flush().await.is_err()
+        {
+            queue.mark_dead();
+            return;
+        }
+        if framed.capacity() > WRITER_SCRATCH_RETAIN_BYTES {
+            framed.truncate(WRITER_SCRATCH_RETAIN_BYTES);
+            framed.shrink_to_fit();
         }
     }
 }
@@ -343,7 +434,7 @@ where
                         match gw_rx.read(&mut buf).await {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
-                                if !queue.push_data(channel, &buf[..n]) {
+                                if !queue.push_data_async(channel, &buf[..n]).await {
                                     break;
                                 }
                             }
@@ -513,6 +604,7 @@ impl RelayMuxClient {
             pending_at: 0,
             eof: false,
             write_closed: AtomicBool::new(false),
+            space_wait: None,
         })
     }
 
@@ -622,6 +714,7 @@ pub struct RelayMuxStream {
     pending_at: usize,
     eof: bool,
     write_closed: AtomicBool,
+    space_wait: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>>,
 }
 
 impl Drop for RelayMuxStream {
@@ -666,8 +759,8 @@ impl AsyncRead for RelayMuxStream {
 
 impl AsyncWrite for RelayMuxStream {
     fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if self.write_closed.load(Ordering::Acquire) {
@@ -679,13 +772,50 @@ impl AsyncWrite for RelayMuxStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if !self.mux.queue.push_data(self.channel, buf) {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "relay mux transport closed",
-            )));
+        loop {
+            if let Some(wait) = self.space_wait.as_mut() {
+                match wait.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => self.space_wait = None,
+                }
+            }
+            match self.mux.queue.push_data(self.channel, buf) {
+                PushDataOutcome::Pushed => return Poll::Ready(Ok(buf.len())),
+                PushDataOutcome::Dead => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "relay mux transport closed",
+                    )));
+                }
+                PushDataOutcome::Full => {
+                    let mut wait =
+                        Box::pin(Arc::clone(&self.mux.queue.space_notify).notified_owned());
+                    wait.as_mut().enable();
+                    self.space_wait = Some(wait);
+                    match self.mux.queue.push_data(self.channel, buf) {
+                        PushDataOutcome::Pushed => {
+                            self.space_wait = None;
+                            return Poll::Ready(Ok(buf.len()));
+                        }
+                        PushDataOutcome::Dead => {
+                            self.space_wait = None;
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "relay mux transport closed",
+                            )));
+                        }
+                        PushDataOutcome::Full => {
+                            if let Some(wait) = self.space_wait.as_mut() {
+                                match wait.as_mut().poll(cx) {
+                                    Poll::Pending => return Poll::Pending,
+                                    Poll::Ready(()) => self.space_wait = None,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        Poll::Ready(Ok(buf.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {

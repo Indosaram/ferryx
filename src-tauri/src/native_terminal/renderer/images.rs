@@ -5,12 +5,12 @@ use super::{
 };
 use crate::native_terminal::{NativeTerminalError, RenderSnapshot};
 use std::collections::{HashMap, HashSet};
-use wgpu::util::DeviceExt;
 
 #[derive(Default)]
 pub struct ImageTextures {
     textures: HashMap<u64, wgpu::BindGroup>,
     sampler: Option<wgpu::Sampler>,
+    quad_buffers: Vec<wgpu::Buffer>,
     #[cfg(test)]
     pub upload_count: usize,
     #[cfg(test)]
@@ -169,15 +169,31 @@ impl ImageTextures {
                 is_color: 2.0,
                 _pad: [0.0; 3],
             };
+            let draw_idx = draws.len();
+            let instance_bytes = bytemuck::bytes_of(&instance);
+            let vertices = if let Some(existing) = self.quad_buffers.get(draw_idx) {
+                queue.write_buffer(existing, 0, instance_bytes);
+                existing.clone()
+            } else {
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Kitty image quad"),
+                    size: instance_bytes.len() as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                queue.write_buffer(&buf, 0, instance_bytes);
+                self.quad_buffers.push(buf.clone());
+                buf
+            };
             draws.push(ImageDraw {
                 z: placement.z,
                 binding: self.textures[&image.generation].clone(),
-                vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("Kitty image quad"),
-                    contents: bytemuck::bytes_of(&instance),
-                    usage: wgpu::BufferUsages::VERTEX,
-                }),
+                vertices,
             });
+        }
+        if self.quad_buffers.len() > draws.len().max(16) {
+            self.quad_buffers.truncate(draws.len().max(16));
+            self.quad_buffers.shrink_to_fit();
         }
         self.textures
             .retain(|generation, _| retained.contains(generation));

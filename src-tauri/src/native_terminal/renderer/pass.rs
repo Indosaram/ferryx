@@ -4,10 +4,14 @@ use super::images::ImageDraw;
 use super::pipeline::{GlyphInstance, RectInstance, RenderPipelines, ScreenUniform};
 use crate::native_terminal::composition::PhysicalBounds;
 
+const VERTEX_BUFFER_SHRINK_MIN_BYTES: u64 = 256 * 1024;
+const VERTEX_BUFFER_SHRINK_HYSTERESIS_FRAMES: u16 = 120;
+
 #[derive(Default)]
 struct GrowableVertexBuffer {
     buffer: Option<wgpu::Buffer>,
     capacity_bytes: u64,
+    small_frame_streak: u16,
     #[cfg(test)]
     allocations: usize,
 }
@@ -24,7 +28,18 @@ impl GrowableVertexBuffer {
             return None;
         }
         let needed = bytes.len() as u64;
-        if self.buffer.is_none() || self.capacity_bytes < needed {
+        let should_shrink = self.buffer.is_some()
+            && self.capacity_bytes > VERTEX_BUFFER_SHRINK_MIN_BYTES
+            && needed.saturating_mul(4) < self.capacity_bytes;
+        if should_shrink {
+            self.small_frame_streak = self.small_frame_streak.saturating_add(1);
+        } else {
+            self.small_frame_streak = 0;
+        }
+        let reallocate = self.buffer.is_none()
+            || self.capacity_bytes < needed
+            || self.small_frame_streak >= VERTEX_BUFFER_SHRINK_HYSTERESIS_FRAMES;
+        if reallocate {
             let capacity = needed
                 .checked_next_power_of_two()
                 .unwrap_or(needed)
@@ -37,6 +52,7 @@ impl GrowableVertexBuffer {
                 mapped_at_creation: false,
             }));
             self.capacity_bytes = aligned_capacity;
+            self.small_frame_streak = 0;
             #[cfg(test)]
             {
                 self.allocations += 1;

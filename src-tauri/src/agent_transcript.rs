@@ -1,8 +1,10 @@
 use serde::Deserialize;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -229,13 +231,197 @@ struct ContentPart {
     arguments: Option<serde_json::Value>,
 }
 
+const MAX_TRANSCRIPT_CACHE_ENTRIES: usize = 64;
+
+#[derive(Clone)]
+struct TranscriptCacheEntry {
+    file_len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+    limit: usize,
+    complete_offset: u64,
+    next_ordinal: usize,
+    malformed_lines: usize,
+    window: VecDeque<ConversationMessage>,
+}
+
+fn transcript_cache() -> &'static Mutex<HashMap<PathBuf, TranscriptCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, TranscriptCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub fn read_conversation(
     path: &Path,
     limit: usize,
     before: Option<usize>,
 ) -> Result<(Vec<ConversationMessage>, usize), String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    Ok(parse_conversation(BufReader::new(file), limit, before))
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    if before.is_some() || limit == 0 {
+        return Ok(parse_conversation(BufReader::new(file), limit, before));
+    }
+
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    let file_len = meta.len();
+    let modified = meta.modified().ok();
+    #[cfg(unix)]
+    let dev_ino = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+
+    // Fast path: unchanged file or append-only tail update.
+    let existing = {
+        let guard = transcript_cache().lock().unwrap_or_else(|p| p.into_inner());
+        guard.get(path).cloned()
+    };
+
+    if let Some(mut entry) = existing {
+        #[cfg(unix)]
+        let same_file = entry.dev_ino == dev_ino;
+        #[cfg(not(unix))]
+        let same_file = true;
+
+        if same_file && entry.limit == limit {
+            if entry.file_len == file_len && entry.modified == modified && file_len == entry.complete_offset {
+                return Ok((Vec::from(entry.window), entry.malformed_lines));
+            }
+            if file_len > entry.complete_offset && file.seek(SeekFrom::Start(entry.complete_offset)).is_ok() {
+                let reader = BufReader::new(file);
+                let (new_offset, new_ordinal, new_malformed, trailing) =
+                    parse_conversation_incremental(
+                        reader,
+                        limit,
+                        entry.complete_offset,
+                        entry.next_ordinal,
+                        entry.malformed_lines,
+                        &mut entry.window,
+                    );
+                entry.file_len = file_len;
+                entry.modified = modified;
+                entry.complete_offset = new_offset;
+                entry.next_ordinal = new_ordinal;
+                entry.malformed_lines = new_malformed;
+                let result = materialize_with_trailing(&entry.window, entry.malformed_lines, limit, trailing);
+                let mut guard = transcript_cache().lock().unwrap_or_else(|p| p.into_inner());
+                guard.insert(path.to_path_buf(), entry);
+                return Ok(result);
+            }
+        }
+    }
+
+    let mut window = VecDeque::with_capacity(limit.min(1024));
+    let (complete_offset, next_ordinal, malformed_lines, trailing) =
+        parse_conversation_incremental(BufReader::new(file), limit, 0, 0, 0, &mut window);
+    let result = materialize_with_trailing(&window, malformed_lines, limit, trailing);
+    let mut guard = transcript_cache().lock().unwrap_or_else(|p| p.into_inner());
+    if guard.len() >= MAX_TRANSCRIPT_CACHE_ENTRIES && !guard.contains_key(path) {
+        if let Some(evict_key) = guard.keys().next().cloned() {
+            guard.remove(&evict_key);
+        }
+    }
+    guard.insert(
+        path.to_path_buf(),
+        TranscriptCacheEntry {
+            file_len,
+            modified,
+            #[cfg(unix)]
+            dev_ino,
+            limit,
+            complete_offset,
+            next_ordinal,
+            malformed_lines,
+            window,
+        },
+    );
+    Ok(result)
+}
+
+enum TrailingLine {
+    None,
+    Message(ConversationMessage),
+    Malformed,
+}
+
+fn materialize_with_trailing(
+    window: &VecDeque<ConversationMessage>,
+    malformed_lines: usize,
+    limit: usize,
+    trailing: TrailingLine,
+) -> (Vec<ConversationMessage>, usize) {
+    match trailing {
+        TrailingLine::None => (Vec::from(window.clone()), malformed_lines),
+        TrailingLine::Malformed => (Vec::from(window.clone()), malformed_lines + 1),
+        TrailingLine::Message(msg) => {
+            let mut out = window.clone();
+            if out.len() == limit {
+                out.pop_front();
+            }
+            out.push_back(msg);
+            (Vec::from(out), malformed_lines)
+        }
+    }
+}
+
+fn parse_conversation_incremental<R: BufRead>(
+    mut reader: R,
+    limit: usize,
+    start_offset: u64,
+    mut current_ordinal: usize,
+    mut malformed_lines: usize,
+    window: &mut VecDeque<ConversationMessage>,
+) -> (u64, usize, usize, TrailingLine) {
+    let mut complete_offset = start_offset;
+    let mut line = String::new();
+    let mut trailing = TrailingLine::None;
+
+    loop {
+        line.clear();
+        let bytes_read = match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => {
+                malformed_lines += 1;
+                break;
+            }
+        };
+        let ended_with_newline = line.ends_with('\n');
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if ended_with_newline {
+                complete_offset = complete_offset.saturating_add(bytes_read as u64);
+            }
+            continue;
+        }
+        let record: RecordEnvelope = match serde_json::from_str(trimmed) {
+            Ok(r) => r,
+            Err(_) => {
+                if ended_with_newline {
+                    malformed_lines += 1;
+                    complete_offset = complete_offset.saturating_add(bytes_read as u64);
+                } else {
+                    trailing = TrailingLine::Malformed;
+                }
+                continue;
+            }
+        };
+        if ended_with_newline {
+            complete_offset = complete_offset.saturating_add(bytes_read as u64);
+            if let Some(msg) = build_conversation_message(record, &mut current_ordinal) {
+                if window.len() == limit {
+                    window.pop_front();
+                }
+                window.push_back(msg);
+            }
+        } else {
+            let mut temp_ordinal = current_ordinal;
+            if let Some(msg) = build_conversation_message(record, &mut temp_ordinal) {
+                trailing = TrailingLine::Message(msg);
+            }
+        }
+    }
+
+    (complete_offset, current_ordinal, malformed_lines, trailing)
 }
 
 /// Same filtering and windowing as [`read_conversation`], over bytes already in memory.
@@ -285,96 +471,102 @@ fn parse_conversation<R: BufRead>(
             }
         };
 
-        if record.display == Some(false) {
-            continue;
-        }
-
-        if record.record_type.as_deref() != Some("message") {
-            continue;
-        }
-
-        let Some(body) = record.message else {
-            continue;
-        };
-
-        let ordinal = current_ordinal;
-        current_ordinal += 1;
-
-        if limit == 0 {
-            continue;
-        }
-
-        let role = body.role.unwrap_or_else(|| "user".to_string());
-        let mut text = String::new();
-        let mut thinking = String::new();
-        let mut tool_calls: Vec<ToolCallSummary> = Vec::new();
-
-        if let Some(content) = body.content {
-            match content {
-                serde_json::Value::String(s) => text.push_str(&s),
-                serde_json::Value::Array(arr) => {
-                    for item in arr {
-                        if let Ok(part) = serde_json::from_value::<ContentPart>(item) {
-                            match part.part_type.as_deref() {
-                                Some("text") => {
-                                    if let Some(t) = part.text {
-                                        text.push_str(&t);
-                                    }
-                                }
-                                Some("thinking") => {
-                                    if let Some(t) = part.thinking.or(part.text) {
-                                        if !t.trim().is_empty() {
-                                            if !thinking.is_empty() {
-                                                thinking.push_str("\n\n");
-                                            }
-                                            thinking.push_str(&t);
-                                        }
-                                    }
-                                }
-                                Some("toolCall") => {
-                                    let arguments =
-                                        part.arguments.unwrap_or(serde_json::Value::Null);
-                                    tool_calls.push(ToolCallSummary {
-                                        id: part.id,
-                                        name: part.name.unwrap_or_else(|| "tool".to_string()),
-                                        summary: tool_call_summary(&arguments),
-                                        input: tool_call_input(&arguments),
-                                    });
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                _ => {}
+        if let Some(msg) = build_conversation_message(record, &mut current_ordinal) {
+            if limit == 0 {
+                continue;
             }
+            if window.len() == limit {
+                window.pop_front();
+            }
+            window.push_back(msg);
         }
-
-        let is_tool_result = role == "toolResult";
-        if is_tool_result && text.is_empty() {
-            let tool = body.tool_name.as_deref().unwrap_or("tool");
-            text = format!("← {tool} result");
-        }
-        let tool_name = if is_tool_result { body.tool_name } else { None };
-
-        if window.len() == limit {
-            window.pop_front();
-        }
-        window.push_back(ConversationMessage {
-            ordinal,
-            role,
-            text,
-            id: record.id,
-            timestamp: record.timestamp,
-            thinking: (!thinking.is_empty()).then_some(thinking),
-            tool_calls,
-            tool_call_id: if is_tool_result { body.tool_call_id } else { None },
-            tool_name,
-            is_error: if is_tool_result { body.is_error } else { None },
-        });
     }
 
     (Vec::from(window), malformed_lines)
+}
+
+fn build_conversation_message(
+    record: RecordEnvelope,
+    current_ordinal: &mut usize,
+) -> Option<ConversationMessage> {
+    if record.display == Some(false) {
+        return None;
+    }
+
+    if record.record_type.as_deref() != Some("message") {
+        return None;
+    }
+
+    let body = record.message?;
+
+    let ordinal = *current_ordinal;
+    *current_ordinal += 1;
+
+    let role = body.role.unwrap_or_else(|| "user".to_string());
+    let mut text = String::new();
+    let mut thinking = String::new();
+    let mut tool_calls: Vec<ToolCallSummary> = Vec::new();
+
+    if let Some(content) = body.content {
+        match content {
+            serde_json::Value::String(s) => text.push_str(&s),
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    if let Ok(part) = serde_json::from_value::<ContentPart>(item) {
+                        match part.part_type.as_deref() {
+                            Some("text") => {
+                                if let Some(t) = part.text {
+                                    text.push_str(&t);
+                                }
+                            }
+                            Some("thinking") => {
+                                if let Some(t) = part.thinking.or(part.text) {
+                                    if !t.trim().is_empty() {
+                                        if !thinking.is_empty() {
+                                            thinking.push_str("\n\n");
+                                        }
+                                        thinking.push_str(&t);
+                                    }
+                                }
+                            }
+                            Some("toolCall") => {
+                                let arguments =
+                                    part.arguments.unwrap_or(serde_json::Value::Null);
+                                tool_calls.push(ToolCallSummary {
+                                    id: part.id,
+                                    name: part.name.unwrap_or_else(|| "tool".to_string()),
+                                    summary: tool_call_summary(&arguments),
+                                    input: tool_call_input(&arguments),
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let is_tool_result = role == "toolResult";
+    if is_tool_result && text.is_empty() {
+        let tool = body.tool_name.as_deref().unwrap_or("tool");
+        text = format!("← {tool} result");
+    }
+    let tool_name = if is_tool_result { body.tool_name } else { None };
+
+    Some(ConversationMessage {
+        ordinal,
+        role,
+        text,
+        id: record.id,
+        timestamp: record.timestamp,
+        thinking: (!thinking.is_empty()).then_some(thinking),
+        tool_calls,
+        tool_call_id: if is_tool_result { body.tool_call_id } else { None },
+        tool_name,
+        is_error: if is_tool_result { body.is_error } else { None },
+    })
 }
 
 /// Where a paired host keeps a session's transcript, resolved from the daemon's durable store.

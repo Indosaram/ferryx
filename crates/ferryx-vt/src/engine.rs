@@ -238,14 +238,25 @@ impl VtEngine {
     }
 
     fn row_hash(&self, tag: c_int, y: u32, cols: u16) -> u64 {
+        thread_local! {
+            static ROW_HASH_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         let mut links = LinkTable::default();
         let row = self.read_row(tag, y, cols, &mut links);
-        let mut w = Vec::new();
-        fxsh::Codec::enc(&row, &mut w);
-        for (_, uri) in &links.uris {
-            w.extend_from_slice(uri.as_bytes());
-        }
-        xxhash_rust::xxh3::xxh3_64(&w)
+        ROW_HASH_SCRATCH.with(|cell| {
+            let mut w = cell.borrow_mut();
+            w.clear();
+            fxsh::Codec::enc(&row, &mut w);
+            for (_, uri) in &links.uris {
+                w.extend_from_slice(uri.as_bytes());
+            }
+            let hash = xxhash_rust::xxh3::xxh3_64(&w);
+            if w.capacity() > 64 * 1024 {
+                w.clear();
+                w.shrink_to(64 * 1024);
+            }
+            hash
+        })
     }
 
     fn arm(&mut self) {

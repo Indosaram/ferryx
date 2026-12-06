@@ -28,6 +28,7 @@ const DEFAULT_IDLE: Duration = Duration::from_secs(60);
 const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(30);
 const DEFAULT_SESSION_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 const DEFAULT_CONNECTS_PER_MINUTE: u32 = 100;
+const RELAY_OUTBOUND_CAPACITY: usize = 256;
 
 #[derive(Debug, Error)]
 pub enum RelayError {
@@ -80,14 +81,14 @@ struct AppState {
 
 struct StateInner {
     config: RelayConfig,
-    hosts: DashMap<String, mpsc::UnboundedSender<Message>>,
+    hosts: DashMap<String, mpsc::Sender<Message>>,
     sessions: DashMap<String, Session>,
     rates: DashMap<IpAddr, Vec<Instant>>,
 }
 
 struct Session {
     host_id: String,
-    client_tx: mpsc::UnboundedSender<Message>,
+    client_tx: mpsc::Sender<Message>,
     accept_tx: Mutex<Option<oneshot::Sender<()>>>,
     created: Instant,
 }
@@ -213,7 +214,7 @@ async fn host_socket(mut socket: WebSocket, state: AppState) {
         return;
     }
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::channel(RELAY_OUTBOUND_CAPACITY);
     state.drop_host(&host_id);
     state.inner.hosts.insert(host_id.clone(), tx.clone());
     tracing::info!(%host_id, "relay: host registered");
@@ -240,13 +241,13 @@ async fn host_socket(mut socket: WebSocket, state: AppState) {
                     }
                     Some(Ok(Message::Binary(bytes))) => {
                         last = tokio::time::Instant::now();
-                        if !forward_from_host(&state, &host_id, bytes.as_ref(), &tx) {
+                        if !forward_from_host(&state, &host_id, bytes, &tx) {
                             break;
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         last = tokio::time::Instant::now();
-                        let _ = tx.send(Message::Pong(payload));
+                        let _ = tx.try_send(Message::Pong(payload));
                     }
                     Some(Ok(Message::Pong(_))) => last = tokio::time::Instant::now(),
                     _ => break,
@@ -254,7 +255,7 @@ async fn host_socket(mut socket: WebSocket, state: AppState) {
             }
             _ = ping.tick() => {
                 if let Ok(message) = text_message(&RelayControl::Ping) {
-                    let _ = tx.send(message);
+                    let _ = tx.try_send(message);
                 }
             }
             _ = tokio::time::sleep_until(last + idle) => break,
@@ -269,7 +270,7 @@ fn handle_host_text(
     state: &AppState,
     host_id: &str,
     text: &str,
-    tx: &mpsc::UnboundedSender<Message>,
+    tx: &mpsc::Sender<Message>,
 ) {
     let Ok(control) = serde_json::from_str::<RelayControl>(text) else {
         return;
@@ -295,7 +296,7 @@ fn handle_host_text(
             }
         }
         _ => {
-            let _ = tx.send(error_message("bad_frame", "unexpected host control"));
+            let _ = tx.try_send(error_message("bad_frame", "unexpected host control"));
         }
     }
 }
@@ -303,18 +304,18 @@ fn handle_host_text(
 fn forward_from_host(
     state: &AppState,
     host_id: &str,
-    bytes: &[u8],
-    host_tx: &mpsc::UnboundedSender<Message>,
+    bytes: axum::body::Bytes,
+    host_tx: &mpsc::Sender<Message>,
 ) -> bool {
-    let frame = match decode_relay_frame(bytes) {
+    let frame = match decode_relay_frame(bytes.as_ref()) {
         Ok(frame) => frame,
         Err(_) => {
-            let _ = host_tx.send(error_message("bad_frame", "invalid frame"));
+            let _ = host_tx.try_send(error_message("bad_frame", "invalid frame"));
             return false;
         }
     };
     if frame.payload.len() > state.inner.config.max_payload_len {
-        let _ = host_tx.send(error_message("bad_frame", "payload too large"));
+        let _ = host_tx.try_send(error_message("bad_frame", "payload too large"));
         return false;
     }
     let Ok(id) = Uuid::from_slice(&frame.session_id) else {
@@ -333,13 +334,15 @@ fn forward_from_host(
         {
             drop(session);
             state.inner.sessions.remove(&key);
-            let _ = host_tx.send(error_message("session_expired", "session expired"));
+            let _ = host_tx.try_send(error_message("session_expired", "session expired"));
             return true;
         }
         session.client_tx.clone()
     };
     tracing::debug!(host_id, %key, len = bytes.len(), "relay: host uplink bytes");
-    let _ = client_tx.send(Message::Binary(bytes.to_vec().into()));
+    if let Err(mpsc::error::TrySendError::Full(_)) = client_tx.try_send(Message::Binary(bytes)) {
+        tracing::debug!(host_id, %key, "relay: dropped host frame due to slow client backpressure");
+    }
     true
 }
 
@@ -391,7 +394,7 @@ async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, 
     let session_uuid = Uuid::new_v4();
     let session_id = session_uuid.to_string();
     let (accept_tx, accept_rx) = oneshot::channel();
-    let (client_tx, mut client_rx) = mpsc::unbounded_channel();
+    let (client_tx, mut client_rx) = mpsc::channel(RELAY_OUTBOUND_CAPACITY);
     state.inner.sessions.insert(
         session_id.clone(),
         Session {
@@ -418,7 +421,7 @@ async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, 
             .await;
         return;
     };
-    if host_tx.send(incoming).is_err() {
+    if host_tx.send(incoming).await.is_err() {
         state.inner.sessions.remove(&session_id);
         let _ = socket
             .send(error_message("not_found", "host is not registered"))
@@ -458,7 +461,7 @@ async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, 
                     Some(Ok(Message::Binary(bytes))) => {
                         last = tokio::time::Instant::now();
                         tracing::debug!(%session_id, len = bytes.len(), "relay: client bytes");
-                        if !forward_from_client(&state, &host_id, &session_id, &session_bytes, bytes.as_ref(), max_payload, &host_tx) {
+                        if !forward_from_client(&state, &host_id, &session_id, &session_bytes, bytes, max_payload, &host_tx) {
                             tracing::warn!(%session_id, "relay: closing client ws after bad frame");
                             let _ = sink.send(error_message("bad_frame", "invalid frame")).await;
                             break;
@@ -500,24 +503,20 @@ fn forward_from_client(
     host_id: &str,
     session_id: &str,
     session_bytes: &[u8; 16],
-    bytes: &[u8],
+    bytes: axum::body::Bytes,
     max_payload: usize,
-    host_tx: &mpsc::UnboundedSender<Message>,
+    host_tx: &mpsc::Sender<Message>,
 ) -> bool {
-    let Ok(frame) = decode_relay_frame(bytes) else {
+    let Ok(frame) = decode_relay_frame(bytes.as_ref()) else {
         return false;
     };
     if frame.payload.len() > max_payload {
         return false;
     }
-    let stamped;
-    let bytes = if frame.session_id == [0_u8; 16] {
-        stamped = {
-            let mut owned = bytes.to_vec();
-            owned[..16].copy_from_slice(session_bytes);
-            owned
-        };
-        stamped.as_slice()
+    let out: axum::body::Bytes = if frame.session_id == [0_u8; 16] {
+        let mut owned = bytes.to_vec();
+        owned[..16].copy_from_slice(session_bytes);
+        owned.into()
     } else if frame.session_id != *session_bytes {
         return false;
     } else {
@@ -529,11 +528,18 @@ fn forward_from_client(
     let Some(live_host) = state.inner.hosts.get(host_id) else {
         return false;
     };
-    if !mpsc::UnboundedSender::same_channel(&live_host, host_tx) {
+    if !mpsc::Sender::same_channel(&live_host, host_tx) {
         return false;
     }
     drop(live_host);
-    host_tx.send(Message::Binary(bytes.to_vec().into())).is_ok()
+    match host_tx.try_send(Message::Binary(out)) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::debug!(host_id, %session_id, "relay: dropped client frame due to slow host backpressure");
+            true
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
 }
 
 #[cfg(test)]
