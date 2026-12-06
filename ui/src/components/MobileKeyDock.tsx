@@ -372,7 +372,9 @@ function KeyButton({
     return true;
   }, []);
 
-  useEffect(() => () => stopHold(), [stopHold]);
+  useEffect(() => () => {
+    stopHold();
+  }, [stopHold]);
 
   const attachInterruptListeners = () => {
     if (interruptCleanupRef.current !== null) return;
