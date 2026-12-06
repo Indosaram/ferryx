@@ -1,6 +1,9 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import type { TerminalSession } from "./types";
+import { MACHINE_SPAWN_ADMITTED_AGENTS } from "./agentResume";
 import {
   collectResumableAgentPanes,
   getAgentReconnectAffordance,
@@ -460,5 +463,96 @@ describe("in-place restart startup", () => {
     expect(getInPlaceRestartStartup(createSession({ providerSession: null, agentSessionId: null }))).toBeNull();
     expect(getInPlaceRestartStartup(createSession({ agentType: "aider" }))).toBeNull();
     expect(getInPlaceRestartStartup(createSession({ agentType: null }))).toBeNull();
+  });
+
+  it("offers the same resume on an SSH pane, whose remote helper builds the argv", () => {
+    const live = createSession({
+      workspaceId: "ssh:host-1",
+      lifecycle: "running",
+      backendSessionId: "pty-remote-live",
+    });
+    expect(getInPlaceRestartStartup(live)).toEqual({
+      kind: "agentResume",
+      agentType: "claude",
+      providerSession: { key: "session_id", id: "claude-uuid-123" },
+    });
+  });
+
+  it("offers the same resume on a paired pane, forwarding the session the host published", () => {
+    const live = createSession({
+      workspaceId: "daemon:9f2c",
+      lifecycle: "running",
+      backendSessionId: "daemon-session:9f2c",
+    });
+    expect(getInPlaceRestartStartup(live)).toEqual({
+      kind: "agentResume",
+      agentType: "claude",
+      providerSession: { key: "session_id", id: "claude-uuid-123" },
+    });
+  });
+
+  it("offers omo a paired resume, the pane shape that prompted this", () => {
+    // omo publishes a provider session whose launcher is `mhc`; the dialog must offer the resume
+    // instead of the destructive-only plain shell.
+    const live = createSession({
+      workspaceId: "daemon:9f2c",
+      agentType: "omo",
+      providerSession: { key: "session_id", id: "omo-session-abc", launcher: "mhc" },
+    });
+    expect(getInPlaceRestartStartup(live)).toEqual({
+      kind: "agentResume",
+      agentType: "omo",
+      providerSession: { key: "session_id", id: "omo-session-abc", launcher: "mhc" },
+    });
+  });
+
+  it("refuses a paired resume for a family its host will not spawn", () => {
+    // The paired spawn closes the live backend first, so a resume the host rejects would destroy
+    // the conversation it was meant to keep. Host admission mirrors this list from Rust.
+    expect(getInPlaceRestartStartup(createSession({
+      workspaceId: "daemon:9f2c",
+      agentType: "copilot",
+      providerSession: { key: "session_id", id: "copilot-uuid-123" },
+    }))).toBeNull();
+    // opencode resumes locally and over SSH but has no process-bound discovery adapter, so no host
+    // admits it. A legacy pane with only an agentSessionId is the way one reaches the desktop.
+    expect(getInPlaceRestartStartup(createSession({
+      workspaceId: "daemon:9f2c",
+      agentType: "opencode",
+      agentSessionId: "ses_abc",
+      providerSession: null,
+    }))).toBeNull();
+    // The same families still resume locally and over SSH, which never consult machine admission.
+    for (const agentType of ["copilot", "opencode"] as const) {
+      const legacy = { agentSessionId: `${agentType}-session`, providerSession: null };
+      expect(getInPlaceRestartStartup(createSession({ agentType, ...legacy }))).not.toBeNull();
+      expect(getInPlaceRestartStartup(createSession({ workspaceId: "ssh:host-1", agentType, ...legacy }))).not.toBeNull();
+    }
+  });
+});
+
+describe("machine spawn admission mirror", () => {
+  it("matches the host's admitted families minus its no-cwd-proof families", () => {
+    // A drift here re-opens the destructive gap: the UI would offer a paired resume the host
+    // rejects after the old backend is already closed.
+    const rust = readFileSync(
+      resolve(process.cwd(), "../src-tauri/src/terminal/resume_cwd.rs"),
+      "utf8",
+    );
+    const list = (name: string): string[] => {
+      const declared = new RegExp(`${name}\\s*:\\s*[^=]+=\\s*&?\\[([^\\]]*)\\]`).exec(rust);
+      expect(declared, `${name} not found in resume_cwd.rs`).not.toBeNull();
+      const agents = [...declared![1].matchAll(/"([^"]+)"/g)].map((m) => m[1]).sort();
+      expect(agents.length).toBeGreaterThan(0);
+      return agents;
+    };
+    const admitted = list("MACHINE_RESUME_AGENTS");
+    const refused = list("MACHINE_RESUME_NO_CWD_PROOF");
+    const hostSpawns = admitted.filter((agent) => !refused.includes(agent));
+
+    expect([...MACHINE_SPAWN_ADMITTED_AGENTS].sort()).toEqual(hostSpawns);
+    // The two lists are a real subtraction, not a copy of one another.
+    expect(refused.every((agent) => admitted.includes(agent))).toBe(true);
+    expect(hostSpawns.length).toBeLessThan(admitted.length);
   });
 });

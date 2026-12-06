@@ -20,6 +20,21 @@ export const RESUMABLE_TUI_AGENTS = [
 
 export type ResumableTuiAgent = (typeof RESUMABLE_TUI_AGENTS)[number];
 
+/// Agents a paired host may spawn a resume of, mirroring the host's own admission.
+///
+/// A host publishes only families it can discover, and refuses a spawn for one whose store cannot
+/// prove the session belongs to the target cwd. A paired restart closes the live backend before it
+/// spawns, so offering a resume this host would refuse destroys the conversation it meant to keep.
+/// This is the Rust `MACHINE_RESUME_AGENTS` minus `MACHINE_RESUME_NO_CWD_PROOF` in
+/// `src-tauri/src/terminal/resume_cwd.rs`, pinned by test. Not every resumable family is here:
+/// antigravity, opencode and pi resume locally and over SSH, but their discovery falls back to
+/// newest-transcript guessing, so no host admits them. SSH never consults this list: it forwards
+/// the argv plan built from the same family table as a local resume.
+export const MACHINE_SPAWN_ADMITTED_AGENTS = [
+  "omo", "maho", "claude", "codex", "cursor", "cursor-agent", "kimi", "gjc", "omp", "grok",
+  "droid", "cline", "crush",
+] as const;
+
 type ResumeArgvBuilder = {
   readonly key: AgentProviderSessionKey;
   readonly binary: string;

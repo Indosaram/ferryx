@@ -4,6 +4,7 @@ import {
   buildResumeArgv,
   canCaptureAuthoritativeProviderSession,
   canResumeAgent,
+  MACHINE_SPAWN_ADMITTED_AGENTS,
   normalizeAgentProviderSession,
   verifiedContinuationModes,
 } from "./agentResume";
@@ -401,13 +402,21 @@ export type InPlaceRestartStartup = {
  * provider session that pane already holds. Unlike `getContinuationAffordance` - which refuses a
  * live source because a *second* pane would be a real conflict - this never consults exit state:
  * the source process is the one being replaced. The daemon admits it once that owner is closed.
+ *
+ * A remote pane offers this too, because the owning host runs the resume it is sent: an SSH pane
+ * spawns through the remote helper with the argv plan from this same family table, and a paired
+ * pane forwards the provider session the host itself published over agent-state. The desktop only
+ * relays that session; it never claims the conversation. A paired pane is held to the host's spawn
+ * admission - a family it would refuse is offered nothing, because the restart closes the live
+ * backend before it spawns.
  */
 export function getInPlaceRestartStartup(session: TerminalSession): InPlaceRestartStartup | null {
   const agentType = session.agentType?.trim();
   if (!agentType || !canResumeAgent(agentType)) return null;
-  // A remote or paired pane is restarted by its owning host; this desktop daemon must not claim
-  // a conversation that lives on another machine.
-  if (isRemoteWorkspaceId(session.workspaceId) || isPairedWorkspaceId(session.workspaceId)) return null;
+  if (isPairedWorkspaceId(session.workspaceId)
+    && !(MACHINE_SPAWN_ADMITTED_AGENTS as readonly string[]).includes(agentType.toLowerCase())) {
+    return null;
+  }
   const providerSession = extractNormalizedProviderSession(session);
   if (!providerSession) return null;
   if (!buildResumeArgv({ agentType, providerSession })) return null;
