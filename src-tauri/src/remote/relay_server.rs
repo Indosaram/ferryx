@@ -657,6 +657,11 @@ const MACHINE_ID_CLAIMED: &str = "Machine ID already claimed by another public k
 const ENROLLMENT_TOKEN_REQUIRED: &str = "Enrollment token required for private relay";
 
 const ADMISSION_WINDOW: Duration = Duration::from_secs(60);
+/// Unauthenticated attempts one source IP may make per `ADMISSION_WINDOW`. Every machine behind
+/// one NAT shares this budget, and each paired desktop allocates sessions for HTTP, terminal,
+/// DAG and remote-desktop streams, so a household of a few Macs needs far more than one
+/// client's worth.
+const ADMISSION_ATTEMPTS_PER_WINDOW: u32 = 120;
 const CONTROL_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long an authenticated control socket may send nothing (not even a Ping) before the
 /// relay treats it as half-open.
@@ -1662,11 +1667,24 @@ impl RelayState {
             tracker.failures = 0;
             tracker.locked_until = None;
         }
-        if tracker.attempts >= 30 {
+        if tracker.attempts >= ADMISSION_ATTEMPTS_PER_WINDOW {
             return false;
         }
         tracker.attempts += 1;
         true
+    }
+
+    /// How long until `ip` regains attach admission; zero when it is admitted now.
+    fn admission_retry_after(&self, ip: IpAddr, now: Instant) -> Duration {
+        let admission = self.inner.admission.lock();
+        let Some(tracker) = admission.get(&ip) else {
+            return Duration::ZERO;
+        };
+        let window_ends = tracker.started + ADMISSION_WINDOW;
+        tracker
+            .locked_until
+            .map_or(window_ends, |until| until.max(window_ends))
+            .saturating_duration_since(now)
     }
 
     fn record_auth(&self, ip: IpAddr, success: bool) {
@@ -3016,12 +3034,24 @@ async fn attach_session(
 ) -> Response {
     let ip = peer_ip(peer);
     if !state.admit(ip, Instant::now()) {
-        return crate::account::service::ApiError::new(
+        // Paired clients pause their allocations for this long instead of retrying into the
+        // same window, which every machine behind this address shares.
+        let retry_after = state
+            .admission_retry_after(ip, Instant::now())
+            .as_secs()
+            .max(1);
+        let mut response = crate::account::service::ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "RATE_LIMITED",
             "admission limit exceeded",
         )
         .into_response();
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_str(&retry_after.to_string())
+                .unwrap_or_else(|_| HeaderValue::from_static("60")),
+        );
+        return response;
     }
 
     let Some(e2e) = attach_e2e_query(query.as_deref()) else {
@@ -6483,7 +6513,7 @@ mod tests {
             let (generation, mut notices, _grants) = state.register_control_channel("load".into());
             // Exhaust the proxy IP's unauthenticated budget before redeeming
             // valid sessions. Invalid guesses stay limited; issued sessions work.
-            for _ in 0..30 {
+            for _ in 0..ADMISSION_ATTEMPTS_PER_WINDOW {
                 assert_socket_rejected(&base, "/tunnel/data/missing", StatusCode::NOT_FOUND).await;
             }
             assert_socket_rejected(&base, "/tunnel/data/missing", StatusCode::TOO_MANY_REQUESTS).await;
@@ -10614,7 +10644,7 @@ mod tests {
         let ip = "127.0.0.1".parse().unwrap();
         let other_ip = "127.0.0.2".parse().unwrap();
         let now = Instant::now();
-        for _ in 0..30 {
+        for _ in 0..ADMISSION_ATTEMPTS_PER_WINDOW {
             assert!(state.admit(ip, now));
         }
         assert!(!state.admit(ip, now));
@@ -10651,7 +10681,7 @@ mod tests {
         server.abort();
 
         let (base, server) = spawn_test_relay().await;
-        for _ in 0..30 {
+        for _ in 0..ADMISSION_ATTEMPTS_PER_WINDOW {
             let error = tokio_tungstenite::connect_async(format!("{base}/tunnel/client/unknown"))
                 .await
                 .unwrap_err();
