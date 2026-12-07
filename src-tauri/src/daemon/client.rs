@@ -3261,6 +3261,11 @@ impl DaemonClient {
             }
             Ok(ControlUpgradeOutcome::Refused(code)) => {
                 tracing::info!(%code, "Daemon refused the upgrade request; it keeps serving every session.");
+                // UPGRADE_REFUSED means "not now" (an in-flight spawn holds the gate, a handover is
+                // already prepared, the successor job is busy): ask again after the cooldown.
+                if code == crate::daemon::control::CODE_UPGRADE_REFUSED {
+                    target_client.release_upgrade_latch_after_transient_failure();
+                }
             }
             Err(e) => {
                 tracing::warn!("Failed to send daemon upgrade request: {e}");

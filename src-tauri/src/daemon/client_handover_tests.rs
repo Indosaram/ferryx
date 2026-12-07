@@ -316,6 +316,76 @@ async fn a_list_sessions_failure_leaves_the_upgrade_retriable() {
     );
 }
 
+/// UPGRADE_REFUSED is the daemon's "not now" (an in-flight spawn holds the handover gate, a
+/// handover is already prepared, the successor job is busy). Latching it would keep this GUI on a
+/// stale daemon for the rest of its run, so the attempt is released for a later handshake; any
+/// other refusal code stays latched.
+#[tokio::test]
+async fn an_upgrade_refused_for_now_stays_retriable() {
+    use crate::daemon::control::{self, ControlFailure, ControlReply, HelloReply};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    for (code, retriable) in [(control::CODE_UPGRADE_REFUSED, true), (control::CODE_BAD_REQUEST, false)] {
+        let daemon = FakeDaemon::start(Arc::new(|_: usize, request: &DaemonRequest| match request {
+            DaemonRequest::Handshake { .. } => Reply::Send(Box::new(handshake_ok())),
+            DaemonRequest::ListSessions => Reply::Send(Box::new(DaemonResponse::ListSessionsOk {
+                epoch: 1,
+                sessions: Vec::new(),
+            })),
+            _ => Reply::Close,
+        }));
+        let control_dir = daemon.socket.parent().unwrap().to_path_buf();
+        let listener = UnixListener::bind(control_dir.join(control::CONTROL_SOCKET_FILE)).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let reply = match control::decode_request(&line).unwrap() {
+                    control::ControlRequest::Hello => ControlReply::Hello(HelloReply {
+                        daemon_version: "2026.1.1".into(),
+                        protocol_version: DAEMON_PROTOCOL_VERSION,
+                        pid: 1,
+                        start_time: 1,
+                        generation_key: None,
+                        epoch: 1,
+                        ops: ["Hello", "RequestUpgrade", "handover-v1"].map(String::from).to_vec(),
+                    }),
+                    _ => ControlReply::Failed(ControlFailure::code(code)),
+                };
+                let frame = control::to_line(&control::encode_reply(&reply));
+                write.write_all(frame.as_bytes()).await.unwrap();
+            }
+        });
+        let client = daemon.client();
+        assert!(client.admit_upgrade_attempt());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            DaemonClient::run_upgrade_attempt(
+                client.upgrade_rpc_client(),
+                client.clone(),
+                control_dir,
+                Some("2026.1.1".into()),
+                None,
+                None,
+                || async {
+                    Ok(crate::daemon::runtime_stage::StagedRuntime {
+                        key: "gen-new".into(),
+                        executable: PathBuf::from("/staged/gen-new/ferryx"),
+                    })
+                },
+            ),
+        )
+        .await
+        .expect("upgrade attempt settles");
+        assert_eq!(
+            !client.upgrade_requested.load(Ordering::SeqCst),
+            retriable,
+            "{code}: retriable={retriable}"
+        );
+        server.abort();
+    }
+}
+
 #[tokio::test]
 async fn a_second_local_write_on_the_same_session_sends_no_classification() {
     let daemon = FakeDaemon::start(Arc::new(|_: usize, request: &DaemonRequest| match request {
