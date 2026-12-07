@@ -11,7 +11,7 @@
 
 use std::{collections::HashSet, io, mem::size_of};
 
-use ferryx_rd_proto::{InputEvent, InputEventType, Modifiers};
+use ferryx_rd_proto::{InputEvent, InputEventType};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
 use windows::Win32::Security::{
@@ -27,7 +27,7 @@ use windows::Win32::UI::{
         MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
         MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
         MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
-        VK_CAPITAL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
+        VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
         VK_RWIN,
     },
     WindowsAndMessaging::{
@@ -40,13 +40,14 @@ pub use crate::windows_logic::{
     macos_keycode_to_vk, normalize_absolute_pointer, vk_to_macos_keycode, wheel_data_from_scroll,
     TargetDisplay, VirtualDesktop,
 };
+use crate::modifier_keys::{is_modifier_key, KeyAction, ModifierKeys};
 use crate::windows_logic::{macos_keycode_to_windows_key, vk_is_extended};
 
 pub struct WindowsInputInjector {
     gamepads: crate::gamepad_windows::Gamepads,
     target: TargetDisplay,
     desktop: VirtualDesktop,
-    modifiers: Modifiers,
+    modifiers: ModifierKeys,
     // Ordinary keys and mouse buttons the peer is currently holding, so a
     // dropped session can release them instead of leaving them stuck.
     active_keys: HashSet<(u16, bool)>,
@@ -70,7 +71,7 @@ impl WindowsInputInjector {
             gamepads: crate::gamepad_windows::Gamepads::default(),
             target,
             desktop,
-            modifiers: Modifiers::empty(),
+            modifiers: ModifierKeys::default(),
             active_keys: HashSet::new(),
             active_buttons: HashSet::new(),
             mouse_settings_key: interactive_user_sid()
@@ -164,16 +165,19 @@ impl WindowsInputInjector {
                     0,
                     MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEUP,
                 ));
-                let mut released: HashSet<(u16, bool)> = std::mem::take(&mut self.active_keys);
-                released.extend(
-                    [VK_LSHIFT, VK_LCONTROL, VK_LMENU, VK_LWIN]
-                        .map(|vk| (vk.0, vk_is_extended(vk.0))),
-                );
-                for (vk, extended) in released {
+                for (vk, extended) in std::mem::take(&mut self.active_keys) {
                     inputs.push(key_input_with_extended(vk, extended, true));
                 }
+                self.modifiers.release_all();
+                // Release both sides even if untracked: a modifier pressed before
+                // this injector existed must not survive a reset.
+                for vk in [
+                    VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN,
+                    VK_RWIN,
+                ] {
+                    inputs.push(key_input(vk.0, true));
+                }
                 self.active_buttons.clear();
-                self.modifiers = Modifiers::empty();
                 send_inputs(&inputs)
             }
             InputEventType::ScrollWheel => {
@@ -194,27 +198,13 @@ impl WindowsInputInjector {
             }
             InputEventType::KeyDown | InputEventType::KeyUp => {
                 let is_up = event.event_type == InputEventType::KeyUp;
+                if is_modifier_key(event.key_code) {
+                    let actions = self.modifiers.key_changed(event.key_code, !is_up);
+                    return send_inputs(&modifier_inputs(&actions));
+                }
                 let mut inputs = Vec::with_capacity(6);
                 if let Some((vk, extended)) = macos_keycode_to_windows_key(event.key_code) {
-                    // Right-side modifiers and CapsLock are modifier keys too:
-                    // treating them as ordinary keys re-synthesizes the modifier
-                    // state around them, duplicating presses and breaking AltGr.
-                    let is_mod_key = matches!(
-                        VIRTUAL_KEY(vk),
-                        VK_LSHIFT
-                            | VK_LCONTROL
-                            | VK_LMENU
-                            | VK_LWIN
-                            | VK_RSHIFT
-                            | VK_RCONTROL
-                            | VK_RMENU
-                            | VK_RWIN
-                            | VK_CAPITAL
-                    );
-                    if !is_mod_key {
-                        inputs.extend(modifier_inputs(self.modifiers, event.modifiers));
-                        self.modifiers = event.modifiers;
-                    }
+                    inputs.extend(modifier_inputs(&self.modifiers.sync(event.modifiers)));
                     if is_up {
                         self.active_keys.remove(&(vk, extended));
                     } else {
@@ -225,9 +215,8 @@ impl WindowsInputInjector {
                 send_inputs(&inputs)
             }
             InputEventType::FlagsChanged => {
-                let inputs = modifier_inputs(self.modifiers, event.modifiers);
-                self.modifiers = event.modifiers;
-                send_inputs(&inputs)
+                let actions = self.modifiers.flags_changed(event.key_code, event.modifiers);
+                send_inputs(&modifier_inputs(&actions))
             }
             InputEventType::UnicodeChar => {
                 // Unicode text input: emit key down and key up with KEYEVENTF_UNICODE
@@ -245,7 +234,7 @@ impl Drop for WindowsInputInjector {
     fn drop(&mut self) {
         // A session can end without a peer Reset, so release everything the
         // remote user was holding: modifiers, ordinary keys, and buttons.
-        let mut inputs = modifier_inputs(self.modifiers, Modifiers::empty());
+        let mut inputs = modifier_inputs(&self.modifiers.release_all());
         for (vk, extended) in self.active_keys.drain() {
             inputs.push(key_input_with_extended(vk, extended, true));
         }
@@ -355,20 +344,23 @@ fn current_virtual_desktop() -> io::Result<VirtualDesktop> {
     })
 }
 
-fn modifier_inputs(previous: Modifiers, current: Modifiers) -> Vec<INPUT> {
-    [
-        (Modifiers::SHIFT, VK_LSHIFT.0),
-        (Modifiers::CONTROL, VK_LCONTROL.0),
-        (Modifiers::OPTION, VK_LMENU.0),
-        (Modifiers::COMMAND, VK_LWIN.0),
-    ]
-    .into_iter()
-    .filter_map(|(modifier, vk)| {
-        let was_down = previous.contains(modifier);
-        let is_down = current.contains(modifier);
-        (was_down != is_down).then(|| key_input(vk, !is_down))
-    })
-    .collect()
+/// Win32 key events for modifier transitions. Right-side keys keep their own
+/// VK (Right Alt stays AltGr / the Korean Han/Eng key).
+fn modifier_inputs(actions: &[KeyAction]) -> Vec<INPUT> {
+    let mut inputs = Vec::with_capacity(actions.len() * 2);
+    for action in actions {
+        let (key_code, phases): (u16, &[bool]) = match action {
+            KeyAction::Press(key) => (*key, &[false]),
+            KeyAction::Release(key) => (*key, &[true]),
+            KeyAction::Tap(key) => (*key, &[false, true]),
+        };
+        if let Some((vk, extended)) = macos_keycode_to_windows_key(key_code) {
+            for key_up in phases {
+                inputs.push(key_input_with_extended(vk, extended, *key_up));
+            }
+        }
+    }
+    inputs
 }
 
 fn key_input(vk: u16, key_up: bool) -> INPUT {

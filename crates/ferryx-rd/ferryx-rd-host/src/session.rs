@@ -7317,7 +7317,8 @@ impl InputQueue {
                 previous.x = event.x;
                 previous.y = event.y;
             }
-            ferryx_rd_proto::InputEventType::RelativeMove => {
+            ferryx_rd_proto::InputEventType::RelativeMove
+            | ferryx_rd_proto::InputEventType::ScrollWheel => {
                 previous.scroll_dx += event.scroll_dx;
                 previous.scroll_dy += event.scroll_dy;
             }

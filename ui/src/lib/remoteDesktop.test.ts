@@ -32,6 +32,7 @@ import {
   rdErrorMessage,
   rdHostSet,
   RdInputSender,
+  rdButtonMask,
   rdMouseButton,
   rdRequestKeyframe,
   rdSendClipboard,
@@ -239,6 +240,7 @@ describe("mapClientPointToFrame", () => {
 describe("input helpers", () => {
   it("maps DOM buttons and wheel delta modes", () => {
     expect([0, 1, 2, 3].map(rdMouseButton)).toEqual([0, 1, 2, null]);
+    expect(([0, 1, 2] as const).map(rdButtonMask)).toEqual([1, 4, 2]);
     expect(wheelDeltaPixels(3, 0, 800)).toBe(3);
     expect(wheelDeltaPixels(3, 1, 800)).toBe(48);
     expect(wheelDeltaPixels(1, 2, 800)).toBe(800);
@@ -302,6 +304,33 @@ describe("relative input coalescing", () => {
       { kind: "mouseMove", x: 0.3, y: 0.4 },
     ]);
     expect(send).toHaveBeenLastCalledWith("rd-relative", batches[1]);
+    sender.close();
+  });
+
+  it("sums queued wheel deltas so no scroll distance is lost", async () => {
+    const batches: RdInputEvent[][] = [];
+    let release!: () => void;
+    let nextBatch!: () => void;
+    const drained = new Promise<void>((resolve) => { nextBatch = resolve; });
+    const send = vi.fn((_: string, events: RdInputEvent[]) => {
+      batches.push(events);
+      if (batches.length === 1) return new Promise<void>((resolve) => { release = resolve; });
+      nextBatch();
+      return Promise.resolve();
+    });
+    const sender = new RdInputSender("rd-wheel", send);
+    sender.push({ kind: "key", code: "ControlLeft", down: true });
+    sender.push({ kind: "wheel", dx: 0, dy: 3 });
+    sender.push({ kind: "wheel", dx: 1, dy: 4 });
+    sender.push({ kind: "key", code: "ControlLeft", down: false });
+    sender.push({ kind: "wheel", dx: 0, dy: -2 });
+    release();
+    await drained;
+    expect(batches[1]).toEqual([
+      { kind: "wheel", dx: 1, dy: 7 },
+      { kind: "key", code: "ControlLeft", down: false },
+      { kind: "wheel", dx: 0, dy: -2 },
+    ]);
     sender.close();
   });
 });

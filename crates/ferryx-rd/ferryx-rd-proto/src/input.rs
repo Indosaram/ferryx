@@ -1,7 +1,7 @@
 use std::ops::{BitOr, BitOrAssign};
 
 /// MahoRD extended key codes in the existing u16 key_code field. The range
-/// 0x0100..=0x010e does not overlap Apple virtual key codes. Hosts without a
+/// 0x0100..=0x0113 does not overlap Apple virtual key codes. Hosts without a
 /// platform equivalent must ignore these values, never truncate to an Apple key.
 pub mod extended_keys {
     pub const MEDIA_PLAY_PAUSE: u16 = 0x0100;
@@ -19,6 +19,15 @@ pub mod extended_keys {
     pub const F22: u16 = 0x010c;
     pub const F23: u16 = 0x010d;
     pub const F24: u16 = 0x010e;
+    pub const PRINT_SCREEN: u16 = 0x010f;
+    pub const SCROLL_LOCK: u16 = 0x0110;
+    pub const PAUSE: u16 = 0x0111;
+    /// Korean Han/Eng toggle (DOM `Lang1`).
+    pub const HANGUL: u16 = 0x0112;
+    /// Korean Hanja conversion (DOM `Lang2`).
+    pub const HANJA: u16 = 0x0113;
+    /// Last assigned extended code, for hosts that register a key range.
+    pub const LAST: u16 = HANJA;
 }
 
 use crate::{

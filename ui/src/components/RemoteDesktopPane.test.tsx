@@ -41,6 +41,7 @@ import {
   RD_AUDIO_MUTED_STORAGE_KEY,
   RD_PLAYOUT_MODE_STORAGE_KEY,
   RD_STATS_OVERLAY_STORAGE_KEY,
+  RD_TOOLBAR_POSITION_STORAGE_KEY,
 } from "../lib/storageKeys";
 
 function statusFrame(state: string, reason: string | null = null): Uint8Array {
@@ -328,6 +329,71 @@ describe("RemoteDesktopPane", () => {
       await Promise.resolve();
     });
     expect(drawImage).toHaveBeenCalledTimes(1);
+  });
+
+  it("forwards a second button pressed during a drag and releases it from the buttons mask", async () => {
+    const drawImage = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ drawImage } as unknown as CanvasRenderingContext2D);
+    vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ close: vi.fn() })));
+    render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
+    await waitFor(() => expect(remoteDesktopStore.getSession("host-1")?.rdSessionId).toBe("rd-1"));
+    const canvas = screen.getByTestId("remote-desktop-canvas") as HTMLCanvasElement;
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({ left: 0, top: 0, width: 200, height: 100, right: 200, bottom: 100, x: 0, y: 0, toJSON: () => ({}) });
+    act(() => channels[0].onmessage(statusFrame("connected")));
+    act(() => channels[0].onmessage(videoFrame(400, 200)));
+    await waitFor(() => expect(drawImage).toHaveBeenCalledTimes(1));
+
+    const buttonEvents = () => sentInputEvents().filter((event) => event.kind === "mouseButton");
+    fireEvent.pointerDown(canvas, { button: 0, buttons: 1, clientX: 50, clientY: 25, pointerId: 7 });
+    // Chorded right press: browsers report it as a pointermove, never a pointerdown.
+    fireEvent.pointerMove(canvas, { button: 2, buttons: 3, clientX: 50, clientY: 25, pointerId: 7 });
+    fireEvent.pointerMove(canvas, { button: 2, buttons: 1, clientX: 52, clientY: 25, pointerId: 7 });
+    // The left release is lost (outside the window); the next move reports nothing held.
+    fireEvent.pointerMove(canvas, { button: -1, buttons: 0, clientX: 60, clientY: 30, pointerId: 7 });
+    await waitFor(() => expect(buttonEvents()).toEqual([
+      { kind: "mouseButton", button: 0, down: true },
+      { kind: "mouseButton", button: 2, down: true },
+      { kind: "mouseButton", button: 2, down: false },
+      { kind: "mouseButton", button: 0, down: false },
+    ]));
+    fireEvent.pointerUp(canvas, { button: 0, buttons: 0, clientX: 60, clientY: 30, pointerId: 7 });
+    expect(buttonEvents()).toHaveLength(4);
+  });
+
+  it("drags the session controls from the bar, clamps and saves the spot, but not from its buttons", async () => {
+    render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
+    await waitFor(() => expect(remoteDesktopStore.getSession("host-1")?.rdSessionId).toBe("rd-1"));
+    const root = screen.getByTestId("remote-desktop-pane");
+    const controls = screen.getByTestId("remote-desktop-session-controls");
+    Object.defineProperty(root, "clientWidth", { configurable: true, value: 800 });
+    Object.defineProperty(root, "clientHeight", { configurable: true, value: 600 });
+    Object.defineProperty(controls, "offsetWidth", { configurable: true, value: 400 });
+    Object.defineProperty(controls, "offsetHeight", { configurable: true, value: 40 });
+    vi.spyOn(root, "getBoundingClientRect").mockReturnValue(paneRect(800, 600));
+    vi.spyOn(controls, "getBoundingClientRect").mockReturnValue({ left: 200, top: 12, width: 400, height: 40, right: 600, bottom: 52, x: 200, y: 12, toJSON: () => ({}) });
+    const bar = screen.getByTestId("remote-desktop-stream-toolbar");
+
+    // A press on a button inside the bar never moves it.
+    const disconnect = screen.getByRole("button", { name: /disconnect/i });
+    fireEvent.pointerDown(disconnect, { button: 0, clientX: 300, clientY: 20, pointerId: 3 });
+    fireEvent.pointerMove(disconnect, { button: 0, clientX: 360, clientY: 120, pointerId: 3 });
+    fireEvent.pointerUp(disconnect, { button: 0, clientX: 360, clientY: 120, pointerId: 3 });
+    expect(controls.style.left).toBe("");
+    expect(window.localStorage.getItem(RD_TOOLBAR_POSITION_STORAGE_KEY)).toBeNull();
+
+    fireEvent.pointerDown(bar, { button: 0, clientX: 300, clientY: 20, pointerId: 4 });
+    fireEvent.pointerMove(bar, { button: 0, clientX: 200, clientY: 120, pointerId: 4 });
+    expect(controls.style.left).toBe("100px");
+    expect(controls.style.top).toBe("112px");
+    // Past the right edge the bar stops at the pane border.
+    fireEvent.pointerMove(bar, { button: 0, clientX: 2000, clientY: 120, pointerId: 4 });
+    fireEvent.pointerUp(bar, { button: 0, clientX: 2000, clientY: 120, pointerId: 4 });
+    expect(controls.style.left).toBe("400px");
+    expect(JSON.parse(window.localStorage.getItem(RD_TOOLBAR_POSITION_STORAGE_KEY) ?? "null")).toEqual({ x: 1, y: 112 / 560 });
+
+    fireEvent.doubleClick(bar);
+    expect(controls.style.left).toBe("");
+    expect(window.localStorage.getItem(RD_TOOLBAR_POSITION_STORAGE_KEY)).toBeNull();
   });
 
   it("releases the captured pointer by id when the pane is hidden", async () => {

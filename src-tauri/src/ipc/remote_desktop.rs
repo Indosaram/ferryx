@@ -346,7 +346,7 @@ pub mod wire {
             "F8" => 100,
             "F9" => 101,
             "F11" => 103,
-            "F13" | "PrintScreen" => 105,
+            "F13" => 105,
             "F16" => 106,
             "F14" => 107,
             "F10" => 109,
@@ -370,6 +370,11 @@ pub mod wire {
             "F22" => F22,
             "F23" => F23,
             "F24" => F24,
+            "PrintScreen" => PRINT_SCREEN,
+            "ScrollLock" => SCROLL_LOCK,
+            "Pause" => PAUSE,
+            "Lang1" => HANGUL,
+            "Lang2" => HANJA,
             "MediaPlayPause" => MEDIA_PLAY_PAUSE,
             "MediaTrackNext" => MEDIA_NEXT,
             "MediaTrackPrevious" => MEDIA_PREVIOUS,
@@ -760,7 +765,11 @@ pub mod wire {
                 dom_code_to_key("F24"),
                 Some(ferryx_rd_proto::extended_keys::F24)
             );
-            assert_eq!(dom_code_to_key("PrintScreen"), Some(105));
+            assert_eq!(
+                dom_code_to_key("PrintScreen"),
+                Some(ferryx_rd_proto::extended_keys::PRINT_SCREEN)
+            );
+            assert_eq!(dom_code_to_key("F13"), Some(105));
         }
 
         #[test]

@@ -170,7 +170,7 @@ pub fn macos_keycode_to_vk(key_code: u16) -> Option<u16> {
 }
 
 pub fn vk_is_extended(vk: u16) -> bool {
-    matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C | 0x6F | 0x90 | 0xA3 | 0xA5 | 0xA6..=0xB3)
+    matches!(vk, 0x21..=0x28 | 0x2C | 0x2D | 0x2E | 0x5B..=0x5D | 0x6F | 0x90 | 0xA3 | 0xA5 | 0xA6..=0xB3)
 }
 
 pub fn macos_keycode_to_windows_key(key_code: u16) -> Option<(u16, bool)> {
@@ -307,6 +307,7 @@ const KEY_MAP: &[(u16, u16)] = &[
     (7, 0x58),
     (8, 0x43),
     (9, 0x56),
+    (10, 0xE2),
     (11, 0x42),
     (12, 0x51),
     (13, 0x57),
@@ -394,6 +395,7 @@ const KEY_MAP: &[(u16, u16)] = &[
     (106, 0x7F),
     (107, 0x7D),
     (109, 0x79),
+    (110, 0x5D),
     (111, 0x7B),
     (113, 0x7E),
     (114, 0x2D),
@@ -424,6 +426,11 @@ const KEY_MAP: &[(u16, u16)] = &[
     (ferryx_rd_proto::extended_keys::F22, 0x85),
     (ferryx_rd_proto::extended_keys::F23, 0x86),
     (ferryx_rd_proto::extended_keys::F24, 0x87),
+    (ferryx_rd_proto::extended_keys::PRINT_SCREEN, 0x2C),
+    (ferryx_rd_proto::extended_keys::SCROLL_LOCK, 0x91),
+    (ferryx_rd_proto::extended_keys::PAUSE, 0x13),
+    (ferryx_rd_proto::extended_keys::HANGUL, 0x15),
+    (ferryx_rd_proto::extended_keys::HANJA, 0x19),
 ];
 
 #[cfg(test)]
@@ -433,7 +440,7 @@ mod input_identity_tests {
     fn maho_extended_keys_round_trip() {
         for (index, vk) in [
             0xB3, 0xB0, 0xB1, 0xB2, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0x84, 0x85, 0x86,
-            0x87,
+            0x87, 0x2C, 0x91, 0x13, 0x15, 0x19,
         ]
         .into_iter()
         .enumerate()

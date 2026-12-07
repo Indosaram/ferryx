@@ -43,6 +43,8 @@ export const RD_PLAYOUT_MODE_STORAGE_KEY = "ferryx.rd.playoutMode";
 export const RD_SCALE_MODE_STORAGE_KEY = "ferryx.rd.scaleMode";
 export const RD_AUDIO_MUTED_STORAGE_KEY = "ferryx.rd.audioMuted";
 export const RD_AUDIO_VOLUME_STORAGE_KEY = "ferryx.rd.audioVolume";
+/** Dragged session-controls position as JSON `{ "x", "y" }` fractions of the pane; absent = top centre. */
+export const RD_TOOLBAR_POSITION_STORAGE_KEY = "ferryx.rd.toolbarPosition";
 export const WORKTREE_DISK_UNUSED_DAYS_KEY = "ferryx.worktree-disk.unused-days";
 export const FILE_OPEN_TARGETS_STORAGE_KEY = "ferryx.fileOpen.targets";
 /** General > "Advanced features": shows the browser, DAG, supervisor and their settings. */

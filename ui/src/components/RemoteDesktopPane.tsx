@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ChangeEvent,
@@ -17,6 +18,7 @@ import {
   ChevronDown,
   Download,
   FolderUp,
+  GripVertical,
   Image as ImageIcon,
   Keyboard,
   LoaderCircle,
@@ -33,6 +35,7 @@ import {
 import { useNativeTerminalVisibilityState } from "../lib/nativeTerminalVisibility";
 import { isMacShortcutPlatform } from "../lib/shortcuts";
 import { toIpcError } from "../lib/tauri";
+import { isMacHost } from "../lib/platform";
 import {
   mapClientPointToFrame,
   onRdDisplayRefreshChanged,
@@ -42,6 +45,7 @@ import {
   rdDisplayRefresh,
   rdDownloadFile,
   rdErrorMessage,
+  rdButtonMask,
   rdInput,
   rdMouseButton,
   rdRequestKeyframe,
@@ -82,6 +86,15 @@ import {
   type RemoteDesktopStatus,
 } from "../state/remoteDesktopStore";
 import { cn } from "../lib/cn";
+import {
+  isToolbarDragHandle,
+  RD_TOOLBAR_DRAG_THRESHOLD_PX,
+  readRdToolbarPosition,
+  toolbarOffsetFromPosition,
+  toolbarPositionFromOffset,
+  writeRdToolbarPosition,
+  type RdToolbarPosition,
+} from "../lib/remoteDesktopToolbarPosition";
 import { RemoteDesktopStatsOverlay } from "./RemoteDesktopStatsOverlay";
 import { readRdPreferences, RemoteDesktopToolbar, writeRdPreference } from "./RemoteDesktopToolbar";
 import { Button } from "./ui/button";
@@ -337,6 +350,16 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   const session = useRemoteDesktopSession(hostId);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const controlsRef = useRef<HTMLDivElement | null>(null);
+  const controlsDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originLeft: number;
+    originTop: number;
+    position: RdToolbarPosition | null;
+  } | null>(null);
+  const suppressControlsClickRef = useRef(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const sessionIdRef = useRef<string | null>(null);
@@ -346,6 +369,8 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   const decodingRef = useRef(false);
   const rafIdRef = useRef<number | null>(null);
   const pressedKeysRef = useRef(new Set<string>());
+  // Remote buttons this pane has pressed, as a `MouseEvent.buttons` mask.
+  const pressedButtonsRef = useRef(0);
   const capturedPointersRef = useRef(new Set<number>());
   const visibleRef = useRef(visible);
   const presentBackendRef = useRef<RdPresentBackend>("canvas2d");
@@ -382,6 +407,8 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [launcherVisible, setLauncherVisible] = useState(true);
   const [launcherPinned, setLauncherPinned] = useState(false);
+  // Where the user dragged the session controls; `null` keeps them at the top centre.
+  const [toolbarPosition, setToolbarPosition] = useState<RdToolbarPosition | null>(readRdToolbarPosition);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const [cursorMode, setCursorMode] = useState<"local" | "remote" | "hidden">("remote");
   const [scrollSensitivity, setScrollSensitivity] = useState(1);
@@ -924,7 +951,33 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   const releasePressedKeys = useCallback(() => {
     for (const code of pressedKeysRef.current) send({ kind: "key", code, down: false });
     pressedKeysRef.current.clear();
+    for (const button of [0, 1, 2] as const) {
+      if (pressedButtonsRef.current & rdButtonMask(button)) send({ kind: "mouseButton", button, down: false });
+    }
+    pressedButtonsRef.current = 0;
   }, [send]);
+
+  /** Sends a button transition the host has not seen yet; repeats are dropped. */
+  const sendButton = useCallback((button: 0 | 1 | 2, down: boolean) => {
+    const mask = rdButtonMask(button);
+    const held = (pressedButtonsRef.current & mask) !== 0;
+    if (held === down) return;
+    pressedButtonsRef.current = down ? pressedButtonsRef.current | mask : pressedButtonsRef.current & ~mask;
+    send({ kind: "mouseButton", button, down });
+  }, [send]);
+
+  /**
+   * Releases buttons the browser no longer reports held. Chorded presses
+   * (a second button during a drag) never fire their own pointerup, and a
+   * release outside the window can be missed, so `buttons` is the truth.
+   */
+  const syncReleasedButtons = useCallback((buttons: number) => {
+    for (const button of [0, 1, 2] as const) {
+      if ((pressedButtonsRef.current & rdButtonMask(button)) && !(buttons & rdButtonMask(button))) {
+        sendButton(button, false);
+      }
+    }
+  }, [sendButton]);
 
   const releasePointerCapture = useCallback(() => {
     const canvas = canvasRef.current;
@@ -1067,6 +1120,89 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     return () => canvas.removeEventListener("wheel", onWheel);
   }, [inputEnabled, send, scrollSensitivity]);
 
+  const measureControls = useCallback(() => {
+    const root = rootRef.current;
+    const bar = controlsRef.current;
+    if (!root || !bar) return null;
+    return {
+      pane: { width: root.clientWidth, height: root.clientHeight },
+      bar: { width: bar.offsetWidth, height: bar.offsetHeight },
+    };
+  }, []);
+
+  // A dragged position is stored as fractions of the free space, so it is re-applied in pixels
+  // whenever the pane or the controls (pill vs. full bar) change size.
+  const [controlsOffset, setControlsOffset] = useState<{ left: number; top: number } | null>(null);
+  useLayoutEffect(() => {
+    if (!toolbarPosition) {
+      setControlsOffset(null);
+      return;
+    }
+    const place = () => {
+      if (controlsDragRef.current?.position) return;
+      const size = measureControls();
+      if (size) setControlsOffset(toolbarOffsetFromPosition(toolbarPosition, size.pane, size.bar));
+    };
+    place();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(place);
+    if (rootRef.current) observer.observe(rootRef.current);
+    if (controlsRef.current) observer.observe(controlsRef.current);
+    return () => observer.disconnect();
+  }, [toolbarPosition, launcherVisible, measureControls]);
+
+  const handleControlsPointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    suppressControlsClickRef.current = false;
+    if (event.button !== 0 || !isToolbarDragHandle(event.target)) return;
+    const root = rootRef.current;
+    const bar = controlsRef.current;
+    if (!root || !bar) return;
+    const rootRect = root.getBoundingClientRect();
+    const barRect = bar.getBoundingClientRect();
+    controlsDragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originLeft: barRect.left - rootRect.left,
+      originTop: barRect.top - rootRect.top,
+      position: null,
+    };
+  };
+
+  const handleControlsPointerMove = (event: PointerEvent<HTMLDivElement>) => {
+    const drag = controlsDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const dx = event.clientX - drag.startX;
+    const dy = event.clientY - drag.startY;
+    if (!drag.position && Math.hypot(dx, dy) < RD_TOOLBAR_DRAG_THRESHOLD_PX) return;
+    const size = measureControls();
+    if (!size) return;
+    if (!drag.position) event.currentTarget.setPointerCapture?.(event.pointerId);
+    const left = Math.min(Math.max(0, drag.originLeft + dx), Math.max(0, size.pane.width - size.bar.width));
+    const top = Math.min(Math.max(0, drag.originTop + dy), Math.max(0, size.pane.height - size.bar.height));
+    drag.position = toolbarPositionFromOffset(left, top, size.pane, size.bar);
+    setControlsOffset({ left, top });
+    setToolbarPosition((current) => current ?? drag.position);
+  };
+
+  const finishControlsDrag = (event: PointerEvent<HTMLDivElement>) => {
+    const drag = controlsDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    controlsDragRef.current = null;
+    if (!drag.position) return;
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+    // The press that ended a drag must not also act as a click on the pill.
+    suppressControlsClickRef.current = true;
+    setToolbarPosition(drag.position);
+    writeRdToolbarPosition(drag.position);
+  };
+
+  const resetControlsPosition = (event: { target: EventTarget | null }) => {
+    if (!isToolbarDragHandle(event.target)) return;
+    setToolbarPosition(null);
+    writeRdToolbarPosition(null);
+  };
+
   const handlePointerDown = (event: PointerEvent<HTMLCanvasElement>) => {
     event.currentTarget.focus({ preventScroll: true });
     audioRef.current?.resume();
@@ -1094,14 +1230,29 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     if (pointerLocked) {
       // A locked pointer has no meaningful absolute position; the host keeps its own.
       event.preventDefault();
-      send({ kind: "mouseButton", button, down: true });
+      sendButton(button, true);
       return;
     }
     if (!sendPointerPosition(event.clientX, event.clientY)) return;
     event.preventDefault();
     event.currentTarget.setPointerCapture?.(event.pointerId);
     capturedPointersRef.current.add(event.pointerId);
-    send({ kind: "mouseButton", button, down: true });
+    sendButton(button, true);
+  };
+
+  // A second button pressed or released while another is held arrives only as
+  // a pointermove with a new `button` (the Pointer Events chorded-button rule).
+  // Returns false for an ordinary move (`button` is -1, or names no change).
+  const handleChordedButton = (event: PointerEvent<HTMLCanvasElement>): boolean => {
+    const button = event.button === -1 ? null : rdMouseButton(event.button);
+    if (button === null) return false;
+    const mask = rdButtonMask(button);
+    const down = (event.buttons & mask) !== 0;
+    if (((pressedButtonsRef.current & mask) !== 0) === down) return false;
+    if (!pointerLocked && !sendPointerPosition(event.clientX, event.clientY)) return true;
+    event.preventDefault();
+    sendButton(button, down);
+    return true;
   };
 
   const handlePointerUp = (event: PointerEvent<HTMLCanvasElement>) => {
@@ -1120,15 +1271,17 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       return;
     }
     const button = rdMouseButton(event.button);
-    if (button === null) return;
     if (pointerLocked) {
-      send({ kind: "mouseButton", button, down: false });
+      if (button !== null) sendButton(button, false);
+      syncReleasedButtons(event.buttons);
       return;
     }
     sendPointerPosition(event.clientX, event.clientY);
     event.currentTarget.releasePointerCapture?.(event.pointerId);
     capturedPointersRef.current.delete(event.pointerId);
-    send({ kind: "mouseButton", button, down: false });
+    if (button !== null) sendButton(button, false);
+    // pointercancel and the last release of a chord must lift every button.
+    syncReleasedButtons(event.type === "pointercancel" ? 0 : event.buttons);
   };
 
   const handlePointerMove = (event: PointerEvent<HTMLCanvasElement>) => {
@@ -1152,6 +1305,8 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       sendPointerPosition(event.clientX, event.clientY);
       return;
     }
+    if (handleChordedButton(event)) return;
+    syncReleasedButtons(event.buttons);
     if (pointerLocked) {
       const dx = event.movementX;
       const dy = event.movementY;
@@ -1217,6 +1372,16 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       pressedKeysRef.current.delete(code);
     }
     send({ kind: "key", code, down });
+    // macOS WebKit fires no keyup for keys released while Command is held, so
+    // the host would keep them pressed after Cmd+C and friends. Lifting Command
+    // releases whatever is still down.
+    if (!down && (code === "MetaLeft" || code === "MetaRight") && isMacHost()) {
+      for (const held of pressedKeysRef.current) {
+        if (held === "MetaLeft" || held === "MetaRight") continue;
+        pressedKeysRef.current.delete(held);
+        send({ kind: "key", code: held, down: false });
+      }
+    }
   };
 
   const handleCompositionEnd = (event: CompositionEvent<HTMLCanvasElement>) => {
@@ -1655,7 +1820,25 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       </Dialog>
 
       <div
-        className="pointer-events-none absolute inset-x-3 top-3 z-30 mx-auto max-w-4xl"
+        ref={controlsRef}
+        data-testid="remote-desktop-session-controls"
+        className={
+          toolbarPosition
+            ? cn("pointer-events-none absolute z-30", launcherVisible ? "w-[calc(100%-1.5rem)] max-w-4xl" : "w-max")
+            : "pointer-events-none absolute inset-x-3 top-3 z-30 mx-auto max-w-4xl"
+        }
+        style={toolbarPosition ? { left: controlsOffset?.left ?? 0, top: controlsOffset?.top ?? 0 } : undefined}
+        onPointerDown={handleControlsPointerDown}
+        onPointerMove={handleControlsPointerMove}
+        onPointerUp={finishControlsDrag}
+        onPointerCancel={finishControlsDrag}
+        onClickCapture={(event) => {
+          if (!suppressControlsClickRef.current) return;
+          suppressControlsClickRef.current = false;
+          event.preventDefault();
+          event.stopPropagation();
+        }}
+        onDoubleClick={resetControlsPosition}
         onMouseEnter={() => { setLauncherPinned(true); setLauncherVisible(true); }}
         onMouseLeave={() => setLauncherPinned(false)}
         onFocusCapture={() => setLauncherPinned(true)}
@@ -1665,6 +1848,8 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
           <button
             type="button"
             aria-label="Session controls"
+            title="Drag to move, double-click to reset"
+            data-rd-drag-handle
             onClick={() => setLauncherVisible(true)}
             className="pointer-events-auto mx-auto flex h-8 items-center gap-2 rounded-full border border-border bg-popover/90 px-3 text-[12px] font-medium text-popover-foreground shadow-elevation-3 backdrop-blur-sm transition-colors hover:bg-popover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
@@ -1683,9 +1868,11 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
             data-testid="remote-desktop-stream-toolbar"
             role="group"
             aria-label="Session controls"
-            className="relative z-30 flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-[12px]"
+            className="relative z-30 flex min-h-11 shrink-0 cursor-grab flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-[12px] active:cursor-grabbing"
+            title="Drag to move, double-click to reset"
           >
             <div className="flex min-w-0 items-center gap-2">
+              <GripVertical aria-hidden="true" className="-ml-1 size-3.5 shrink-0 text-muted-foreground" />
               <span
                 className={`size-2 shrink-0 rounded-full ${statusDotClass(status, wireState)}`}
                 aria-hidden

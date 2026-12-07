@@ -17,6 +17,14 @@ pub fn is_pointer_motion(event: &InputEvent) -> bool {
     )
 }
 
+/// Motion a client sends on the lossy UDP batch lane. Hosts still accept
+/// scroll inside batches from older clients, but scroll is sent reliably: a
+/// lost or early-epoch wheel datagram is only recovered by the next discrete
+/// event, and Ctrl+wheel must stay ordered behind its modifier change.
+pub fn is_batched_motion(event: &InputEvent) -> bool {
+    is_pointer_motion(event) && event.event_type != InputEventType::ScrollWheel
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct InputBatch {
     pub epoch: u64,

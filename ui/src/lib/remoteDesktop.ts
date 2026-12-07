@@ -459,6 +459,11 @@ export function rdMouseButton(button: number): 0 | 1 | 2 | null {
   return button === 0 || button === 1 || button === 2 ? button : null;
 }
 
+/** `MouseEvent.buttons` bit for an RD button id (the bitmask orders right before middle). */
+export function rdButtonMask(button: 0 | 1 | 2): number {
+  return button === 0 ? 1 : button === 1 ? 4 : 2;
+}
+
 const WHEEL_LINE_PX = 16;
 
 /** Converts a WheelEvent delta to pixels regardless of its deltaMode. */
@@ -686,7 +691,7 @@ export function rdErrorMessage(error: StructuredIpcError): string {
 /**
  * Serializes input batches: at most one `cmd_rd_input` is in flight; events queued meanwhile go
  * out together. Consecutive absolute mouse moves keep the newest position; relative moves
- * sum their deltas so coalescing preserves total camera motion.
+ * and wheel deltas sum so coalescing preserves the total motion and scroll distance.
  */
 export class RdInputSender {
   private queue: RdInputEvent[] = [];
@@ -713,6 +718,8 @@ export class RdInputSender {
       this.queue[this.queue.length - 1] = event;
     } else if (event.kind === "relativeMove" && last?.kind === "relativeMove") {
       this.queue[this.queue.length - 1] = { kind: "relativeMove", dx: last.dx + event.dx, dy: last.dy + event.dy };
+    } else if (event.kind === "wheel" && last?.kind === "wheel") {
+      this.queue[this.queue.length - 1] = { kind: "wheel", dx: last.dx + event.dx, dy: last.dy + event.dy };
     } else {
       this.queue.push(event);
     }

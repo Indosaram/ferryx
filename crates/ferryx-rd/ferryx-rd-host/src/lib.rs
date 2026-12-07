@@ -48,6 +48,9 @@ pub mod inject_windows;
 mod mf_encoder_policy;
 #[cfg(any(target_os = "windows", test))]
 mod mmcss;
+// macOS posts the physical modifier key itself, so only these hosts track sides.
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+mod modifier_keys;
 #[cfg(feature = "maho-relay")]
 pub mod relay;
 #[cfg(target_os = "windows")]

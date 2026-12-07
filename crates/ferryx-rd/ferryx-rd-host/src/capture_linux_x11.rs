@@ -9,12 +9,13 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use ferryx_rd_proto::{InputEvent as WireInputEvent, InputEventType, Modifiers};
+use ferryx_rd_proto::{InputEvent as WireInputEvent, InputEventType};
 
 use crate::inject_linux::{
     ascii_to_evdev, decode_utf16_unit, macos_keycode_to_evdev, map_normalized_to_output,
-    modifier_key, OutputGeometry,
+    OutputGeometry,
 };
+use crate::modifier_keys::{is_modifier_key, KeyAction, ModifierKeys};
 use crate::session::{linux_capture_pipeline, native_pipeline, LinuxRawFrame};
 
 const ZPIXMAP: c_int = 2;
@@ -439,12 +440,31 @@ pub struct X11InputInjector {
     xtest: &'static XTestLib,
     display: DisplayPtr,
     geometry: OutputGeometry,
-    modifiers: Modifiers,
+    modifiers: ModifierKeys,
     held_keys: std::collections::HashSet<u16>,
     pending_surrogate: Option<u16>,
+    /// Sub-notch wheel pixels carried to the next event, per axis.
+    wheel_remainder: (f32, f32),
 }
 
 unsafe impl Send for X11InputInjector {}
+
+/// Browser pixels per X11 wheel click, matching the Windows host's notch size.
+const X11_PIXELS_PER_NOTCH: f32 = 100.0;
+
+/// Converts wire wheel pixels to whole X11 notches, keeping the sub-notch
+/// remainder so slow trackpad scrolling still accumulates into clicks.
+fn x11_wheel_notches(remainder: &mut (f32, f32), dx: f32, dy: f32) -> (i32, i32) {
+    let mut axis = |carried: &mut f32, pixels: f32| {
+        let total = *carried + pixels;
+        let notches = (total / X11_PIXELS_PER_NOTCH).trunc();
+        *carried = total - notches * X11_PIXELS_PER_NOTCH;
+        notches as i32
+    };
+    let x = axis(&mut remainder.0, dx);
+    let y = axis(&mut remainder.1, dy);
+    (x, y)
+}
 
 impl Drop for X11InputInjector {
     fn drop(&mut self) {
@@ -470,9 +490,10 @@ impl X11InputInjector {
             xtest,
             display,
             geometry,
-            modifiers: Modifiers::empty(),
+            modifiers: ModifierKeys::default(),
             held_keys: std::collections::HashSet::new(),
             pending_surrogate: None,
+            wheel_remainder: (0.0, 0.0),
         })
     }
 
@@ -492,23 +513,19 @@ impl X11InputInjector {
         }
     }
 
-    fn sync_modifiers(&mut self, next: Modifiers) {
-        for modifier in [
-            Modifiers::SHIFT,
-            Modifiers::CONTROL,
-            Modifiers::OPTION,
-            Modifiers::COMMAND,
-            Modifiers::CAPS_LOCK,
-        ] {
-            let was = self.modifiers.contains(modifier);
-            let now = next.contains(modifier);
-            if was != now {
-                if let Some(key) = modifier_key(modifier) {
-                    self.fake_key_evdev(key.code(), now);
+    fn apply_modifiers(&self, actions: &[KeyAction]) {
+        for action in actions {
+            let (key_code, phases): (u16, &[bool]) = match action {
+                KeyAction::Press(key) => (*key, &[true]),
+                KeyAction::Release(key) => (*key, &[false]),
+                KeyAction::Tap(key) => (*key, &[true, false]),
+            };
+            if let Some(key) = macos_keycode_to_evdev(key_code) {
+                for down in phases {
+                    self.fake_key_evdev(key.code(), *down);
                 }
             }
         }
-        self.modifiers = next;
     }
 
     pub fn inject(&mut self, event: &WireInputEvent) -> io::Result<()> {
@@ -558,10 +575,15 @@ impl X11InputInjector {
                 }
             }
             InputEventType::ScrollWheel => {
-                let dy = event.scroll_dy.round() as i32;
-                let dx = event.scroll_dx.round() as i32;
+                // Wire scroll is in browser pixels (positive dy scrolls content
+                // down, as on uinput and Windows); X11 has only whole notches.
+                let (dx, dy) = x11_wheel_notches(
+                    &mut self.wheel_remainder,
+                    event.scroll_dx,
+                    event.scroll_dy,
+                );
                 let steps_y = dy.abs().clamp(0, 10);
-                let btn_y = if dy > 0 { 4u32 } else { 5u32 };
+                let btn_y = if dy < 0 { 4u32 } else { 5u32 };
                 for _ in 0..steps_y {
                     unsafe {
                         (self.xtest.fake_button_event)(self.display, btn_y, 1, CURRENT_TIME);
@@ -579,14 +601,12 @@ impl X11InputInjector {
             }
             InputEventType::KeyDown | InputEventType::KeyUp => {
                 let is_down = event.event_type == InputEventType::KeyDown;
-                if let Some(key) = macos_keycode_to_evdev(event.key_code) {
-                    let is_mod = matches!(
-                        key.code(),
-                        42 | 54 | 29 | 97 | 56 | 100 | 125 | 126 | 58
-                    );
-                    if !is_mod {
-                        self.sync_modifiers(event.modifiers);
-                    }
+                if is_modifier_key(event.key_code) {
+                    let actions = self.modifiers.key_changed(event.key_code, is_down);
+                    self.apply_modifiers(&actions);
+                } else if let Some(key) = macos_keycode_to_evdev(event.key_code) {
+                    let actions = self.modifiers.sync(event.modifiers);
+                    self.apply_modifiers(&actions);
                     self.fake_key_evdev(key.code(), is_down);
                     if is_down {
                         self.held_keys.insert(key.code());
@@ -596,7 +616,8 @@ impl X11InputInjector {
                 }
             }
             InputEventType::FlagsChanged => {
-                self.sync_modifiers(event.modifiers);
+                let actions = self.modifiers.flags_changed(event.key_code, event.modifiers);
+                self.apply_modifiers(&actions);
             }
             InputEventType::UnicodeChar => {
                 if let Some(ch) = decode_utf16_unit(&mut self.pending_surrogate, event.key_code)? {
@@ -622,7 +643,9 @@ impl X11InputInjector {
                 for code in held {
                     self.fake_key_evdev(code, false);
                 }
-                self.sync_modifiers(Modifiers::empty());
+                let actions = self.modifiers.release_all();
+                self.apply_modifiers(&actions);
+                self.wheel_remainder = (0.0, 0.0);
             }
             InputEventType::RelativeMove
             | InputEventType::GamepadAxis
@@ -633,5 +656,20 @@ impl X11InputInjector {
             (self.x11.flush)(self.display);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::*;
+
+    #[test]
+    fn wheel_pixels_accumulate_into_signed_notches() {
+        let mut remainder = (0.0, 0.0);
+        // Positive dy scrolls content down: button 5 on X11.
+        assert_eq!(x11_wheel_notches(&mut remainder, 0.0, 250.0), (0, 2));
+        assert_eq!(x11_wheel_notches(&mut remainder, 0.0, 40.0), (0, 0));
+        assert_eq!(x11_wheel_notches(&mut remainder, 0.0, 20.0), (0, 1));
+        assert_eq!(x11_wheel_notches(&mut remainder, -120.0, -100.0), (-1, -1));
     }
 }

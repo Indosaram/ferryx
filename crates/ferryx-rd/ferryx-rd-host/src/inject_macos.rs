@@ -28,6 +28,38 @@ struct TrackedCursor {
     updated_at: Instant,
 }
 
+/// A press that can extend into a double or triple click.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+struct LastClick {
+    button: u8,
+    x: f64,
+    y: f64,
+    at: Instant,
+    count: i64,
+}
+
+/// Movement beyond this many points between presses starts a new click.
+#[cfg(target_os = "macos")]
+const CLICK_SLOP: f64 = 4.0;
+
+/// macOS virtual key for a MahoRD extended key, where one exists. Print
+/// Screen, Scroll Lock and Pause sit on F13-F15 on Apple keyboards, and the
+/// Korean Han/Eng and Hanja keys are the Lang1/Lang2 (Kana/Eisu) keys.
+#[cfg(target_os = "macos")]
+fn extended_to_macos(key_code: u16) -> Option<u16> {
+    use ferryx_rd_proto::extended_keys::*;
+    match key_code {
+        0..=0xff => Some(key_code),
+        PRINT_SCREEN => Some(105),
+        SCROLL_LOCK => Some(107),
+        PAUSE => Some(113),
+        HANGUL => Some(0x68),
+        HANJA => Some(0x66),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum InputError {
     #[error("Accessibility access is not granted")]
@@ -77,6 +109,8 @@ pub struct InputInjector {
     active_keys: std::cell::RefCell<HashSet<u16>>,
     #[cfg(target_os = "macos")]
     pending_surrogate: std::cell::Cell<Option<u16>>,
+    #[cfg(target_os = "macos")]
+    last_click: std::cell::Cell<Option<LastClick>>,
 }
 
 impl InputInjector {
@@ -109,7 +143,44 @@ impl InputInjector {
             active_keys: std::cell::RefCell::new(HashSet::new()),
             #[cfg(target_os = "macos")]
             pending_surrogate: std::cell::Cell::new(None),
+            #[cfg(target_os = "macos")]
+            last_click: std::cell::Cell::new(None),
         }
+    }
+
+    /// Click count for a press: apps only see a double click when the second
+    /// press says so, which synthesized events never do on their own.
+    #[cfg(target_os = "macos")]
+    fn click_count(&self, button: u8, x: f64, y: f64, interval: f64) -> i64 {
+        let now = Instant::now();
+        let count = match self.last_click.get() {
+            Some(last)
+                if last.button == button
+                    && now.duration_since(last.at).as_secs_f64() <= interval
+                    && (last.x - x).abs() <= CLICK_SLOP
+                    && (last.y - y).abs() <= CLICK_SLOP =>
+            {
+                last.count + 1
+            }
+            _ => 1,
+        };
+        self.last_click.set(Some(LastClick {
+            button,
+            x,
+            y,
+            at: now,
+            count,
+        }));
+        count
+    }
+
+    /// Count of the press this release ends.
+    #[cfg(target_os = "macos")]
+    fn release_count(&self, button: u8) -> i64 {
+        self.last_click
+            .get()
+            .filter(|last| last.button == button)
+            .map_or(1, |last| last.count)
     }
 
     pub fn map_coordinates(&self, event: &InputEvent) -> Result<(f32, f32), InputError> {
@@ -326,18 +397,18 @@ impl InputInjector {
                 0,
             ),
             InputEventType::KeyDown => {
-                if event.key_code >= 0x100 {
+                let Some(key_code) = extended_to_macos(event.key_code) else {
                     return Ok(None);
-                }
-                self.active_keys.borrow_mut().insert(event.key_code);
-                CGEvent::new_keyboard_event(source()?, event.key_code, true)
+                };
+                self.active_keys.borrow_mut().insert(key_code);
+                CGEvent::new_keyboard_event(source()?, key_code, true)
             }
             InputEventType::KeyUp => {
-                if event.key_code >= 0x100 {
+                let Some(key_code) = extended_to_macos(event.key_code) else {
                     return Ok(None);
-                }
-                self.active_keys.borrow_mut().remove(&event.key_code);
-                CGEvent::new_keyboard_event(source()?, event.key_code, false)
+                };
+                self.active_keys.borrow_mut().remove(&key_code);
+                CGEvent::new_keyboard_event(source()?, key_code, false)
             }
             InputEventType::FlagsChanged => {
                 if event.key_code >= 0x100 {
@@ -462,6 +533,23 @@ impl InputInjector {
         ) {
             self.track_cursor(point.x, point.y, true);
         }
+        let click = match event.event_type {
+            InputEventType::LeftMouseDown | InputEventType::PenDown => Some((0, true)),
+            InputEventType::RightMouseDown => Some((1, true)),
+            InputEventType::MiddleMouseDown => Some((2, true)),
+            InputEventType::LeftMouseUp | InputEventType::PenUp => Some((0, false)),
+            InputEventType::RightMouseUp => Some((1, false)),
+            InputEventType::MiddleMouseUp => Some((2, false)),
+            _ => None,
+        };
+        if let Some((button, down)) = click {
+            let count = if down {
+                self.click_count(button, point.x, point.y, double_click_interval())
+            } else {
+                self.release_count(button)
+            };
+            cg_event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, count);
+        }
         cg_event.set_flags(flags);
         Ok(Some(cg_event))
     }
@@ -509,6 +597,12 @@ impl InputInjector {
     pub fn inject(&self, _event: &InputEvent) -> Result<(), InputError> {
         Err(InputError::Unsupported)
     }
+}
+
+/// The host user's double-click interval in seconds.
+#[cfg(target_os = "macos")]
+fn double_click_interval() -> f64 {
+    objc2_app_kit::NSEvent::doubleClickInterval()
 }
 
 #[cfg(target_os = "macos")]

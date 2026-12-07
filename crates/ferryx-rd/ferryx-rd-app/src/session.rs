@@ -1044,7 +1044,7 @@ impl ClientSession {
         let negotiated = self.negotiated(Capabilities::UDP_INPUT)?;
         let mut offset = 0;
         while offset < events.len() {
-            if negotiated && ferryx_rd_proto::is_pointer_motion(&events[offset]) {
+            if negotiated && ferryx_rd_proto::is_batched_motion(&events[offset]) {
                 if journal.pending.len() == ferryx_rd_proto::MAX_INPUT_SAMPLES {
                     self.send_ready_packet(
                         PacketType::InputBatch,
@@ -1053,7 +1053,7 @@ impl ClientSession {
                 }
                 let count = events[offset..]
                     .iter()
-                    .take_while(|e| ferryx_rd_proto::is_pointer_motion(e))
+                    .take_while(|e| ferryx_rd_proto::is_batched_motion(e))
                     .count()
                     .min(ferryx_rd_proto::MAX_INPUT_SAMPLES - journal.pending.len());
                 let batch = journal.append(&events[offset..offset + count]);

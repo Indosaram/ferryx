@@ -35,6 +35,8 @@ use evdev::{
 };
 use ferryx_rd_proto::{InputEvent as WireInputEvent, InputEventType, Modifiers};
 
+use crate::modifier_keys::{is_modifier_key, KeyAction, ModifierKeys};
+
 /// Derives evdev absolute axis max limits for uinput setup.
 ///
 /// Linux evdev absolute axes are inclusive `[minimum, maximum]`. For a desktop
@@ -115,6 +117,11 @@ pub fn macos_keycode_to_evdev(key_code: u16) -> Option<KeyCode> {
         F22 => KeyCode::KEY_F22,
         F23 => KeyCode::KEY_F23,
         F24 => KeyCode::KEY_F24,
+        PRINT_SCREEN => KeyCode::KEY_SYSRQ,
+        SCROLL_LOCK => KeyCode::KEY_SCROLLLOCK,
+        PAUSE => KeyCode::KEY_PAUSE,
+        HANGUL => KeyCode::KEY_HANGEUL,
+        HANJA => KeyCode::KEY_HANJA,
         0 => KeyCode::KEY_A,
         1 => KeyCode::KEY_S,
         2 => KeyCode::KEY_D,
@@ -125,6 +132,7 @@ pub fn macos_keycode_to_evdev(key_code: u16) -> Option<KeyCode> {
         7 => KeyCode::KEY_X,
         8 => KeyCode::KEY_C,
         9 => KeyCode::KEY_V,
+        10 => KeyCode::KEY_102ND,
         11 => KeyCode::KEY_B,
         12 => KeyCode::KEY_Q,
         13 => KeyCode::KEY_W,
@@ -213,6 +221,7 @@ pub fn macos_keycode_to_evdev(key_code: u16) -> Option<KeyCode> {
         106 => KeyCode::KEY_F16,
         107 => KeyCode::KEY_F14,
         109 => KeyCode::KEY_F10,
+        110 => KeyCode::KEY_COMPOSE,
         111 => KeyCode::KEY_F12,
         113 => KeyCode::KEY_F15,
         114 => KeyCode::KEY_INSERT,
@@ -326,43 +335,30 @@ pub fn ascii_to_evdev(ch: char) -> Option<(KeyCode, bool)> {
     }
 }
 
-pub(crate) fn modifier_key(modifier: Modifiers) -> Option<KeyCode> {
-    if modifier == Modifiers::SHIFT {
-        Some(KeyCode::KEY_LEFTSHIFT)
-    } else if modifier == Modifiers::CONTROL {
-        Some(KeyCode::KEY_LEFTCTRL)
-    } else if modifier == Modifiers::OPTION {
-        Some(KeyCode::KEY_LEFTALT)
-    } else if modifier == Modifiers::COMMAND {
-        Some(KeyCode::KEY_LEFTMETA)
-    } else if modifier == Modifiers::CAPS_LOCK {
-        Some(KeyCode::KEY_CAPSLOCK)
-    } else {
-        None
+/// evdev key reports for modifier transitions, one report per entry. A Caps
+/// Lock tap needs its press and release in separate reports to register.
+pub(crate) fn modifier_reports(actions: &[KeyAction]) -> Vec<Vec<InputEvent>> {
+    let mut reports = vec![Vec::new()];
+    for action in actions {
+        let (key_code, values): (u16, &[i32]) = match action {
+            KeyAction::Press(key) => (*key, &[1]),
+            KeyAction::Release(key) => (*key, &[0]),
+            KeyAction::Tap(key) => (*key, &[1, 0]),
+        };
+        let Some(key) = macos_keycode_to_evdev(key_code) else {
+            continue;
+        };
+        for (index, value) in values.iter().enumerate() {
+            if index > 0 {
+                reports.push(Vec::new());
+            }
+            if let Some(report) = reports.last_mut() {
+                report.push(InputEvent::new(EventType::KEY.0, key.code(), *value));
+            }
+        }
     }
-}
-
-fn modifier_events(previous: Modifiers, current: Modifiers) -> Vec<InputEvent> {
-    [
-        Modifiers::SHIFT,
-        Modifiers::CONTROL,
-        Modifiers::OPTION,
-        Modifiers::COMMAND,
-        Modifiers::CAPS_LOCK,
-    ]
-    .into_iter()
-    .filter_map(|modifier| {
-        let was_down = previous.contains(modifier);
-        let is_down = current.contains(modifier);
-        (was_down != is_down).then(|| {
-            InputEvent::new(
-                EventType::KEY.0,
-                modifier_key(modifier).expect("known modifier").code(),
-                i32::from(is_down),
-            )
-        })
-    })
-    .collect()
+    reports.retain(|report| !report.is_empty());
+    reports
 }
 
 pub enum LinuxInputInjector {
@@ -414,7 +410,7 @@ pub struct UinputInputInjector {
     wheel: VirtualDevice,
     keyboard: VirtualDevice,
     geometry: OutputGeometry,
-    modifiers: Modifiers,
+    modifiers: ModifierKeys,
     held_keys: HashSet<KeyCode>,
     pending_surrogate: Option<u16>,
     unicode_worker: UnicodeWorker,
@@ -467,7 +463,7 @@ impl UinputInputInjector {
             .build()?;
 
         let mut keyboard_keys = AttributeSet::<KeyCode>::new();
-        for code in (0..=126).chain(0x100..=0x10e) {
+        for code in (0..=126).chain(0x100..=ferryx_rd_proto::extended_keys::LAST) {
             if let Some(key) = macos_keycode_to_evdev(code) {
                 keyboard_keys.insert(key);
             }
@@ -492,7 +488,7 @@ impl UinputInputInjector {
             wheel,
             keyboard,
             geometry,
-            modifiers: Modifiers::empty(),
+            modifiers: ModifierKeys::default(),
             held_keys: HashSet::new(),
             pending_surrogate: None,
             unicode_worker: UnicodeWorker::spawn(inject_wayland_unicode),
@@ -519,6 +515,13 @@ impl UinputInputInjector {
         if let Some(text) = self.unicode_batch.take_if_idle(now) {
             self.type_unicode(&text);
         }
+    }
+
+    fn emit_modifiers(&mut self, actions: &[KeyAction]) -> io::Result<()> {
+        for report in modifier_reports(actions) {
+            self.keyboard.emit(&report)?;
+        }
+        Ok(())
     }
 
     fn flush_pending_text(&mut self) {
@@ -649,7 +652,7 @@ impl UinputInputInjector {
                 ] {
                     kb_events.push(InputEvent::new(EventType::KEY.0, key.code(), 0));
                 }
-                self.modifiers = Modifiers::empty();
+                self.modifiers.release_all();
                 self.pending_surrogate = None;
                 self.vertical_wheel = WheelAccumulator::default();
                 self.horizontal_wheel = WheelAccumulator::default();
@@ -699,34 +702,18 @@ impl UinputInputInjector {
             }
             InputEventType::KeyDown | InputEventType::KeyUp => {
                 let is_down = event.event_type == InputEventType::KeyDown;
+                if is_modifier_key(event.key_code) {
+                    let actions = self.modifiers.key_changed(event.key_code, is_down);
+                    return self.emit_modifiers(&actions);
+                }
                 if let Some(key) = macos_keycode_to_evdev(event.key_code) {
-                    let mut events = Vec::with_capacity(6);
-                    // Only sync modifiers if not a modifier key itself
-                    let is_mod_key = matches!(
-                        key,
-                        KeyCode::KEY_LEFTSHIFT
-                            | KeyCode::KEY_RIGHTSHIFT
-                            | KeyCode::KEY_LEFTCTRL
-                            | KeyCode::KEY_RIGHTCTRL
-                            | KeyCode::KEY_LEFTALT
-                            | KeyCode::KEY_RIGHTALT
-                            | KeyCode::KEY_LEFTMETA
-                            | KeyCode::KEY_RIGHTMETA
-                            | KeyCode::KEY_CAPSLOCK
-                    );
-
-                    if !is_mod_key {
-                        let mod_changes = modifier_events(self.modifiers, event.modifiers);
-                        events.extend(mod_changes);
-                        self.modifiers = event.modifiers;
-                    }
-
-                    events.push(InputEvent::new(
+                    let actions = self.modifiers.sync(event.modifiers);
+                    self.emit_modifiers(&actions)?;
+                    self.keyboard.emit(&[InputEvent::new(
                         EventType::KEY.0,
                         key.code(),
                         i32::from(is_down),
-                    ));
-                    self.keyboard.emit(&events)?;
+                    )])?;
                     if is_down {
                         self.held_keys.insert(key);
                     } else {
@@ -736,13 +723,8 @@ impl UinputInputInjector {
                 Ok(())
             }
             InputEventType::FlagsChanged => {
-                let events = modifier_events(self.modifiers, event.modifiers);
-                self.modifiers = event.modifiers;
-                if events.is_empty() {
-                    Ok(())
-                } else {
-                    self.keyboard.emit(&events)
-                }
+                let actions = self.modifiers.flags_changed(event.key_code, event.modifiers);
+                self.emit_modifiers(&actions)
             }
             InputEventType::UnicodeChar => {
                 if let Some(ch) = decode_utf16_unit(&mut self.pending_surrogate, event.key_code)? {
@@ -1111,12 +1093,32 @@ mod tests {
         assert_eq!(macos_keycode_to_evdev(123), Some(KeyCode::KEY_LEFT));
         assert_eq!(macos_keycode_to_evdev(u16::MAX), None);
 
-        let flags = Modifiers::SHIFT | Modifiers::COMMAND | Modifiers::CAPS_LOCK;
-        let events = modifier_events(Modifiers::empty(), flags);
-        assert_eq!(events.len(), 3);
-        assert!(events.iter().all(|event| event.value() == 1));
-        let releases = modifier_events(flags, Modifiers::empty());
-        assert!(releases.iter().all(|event| event.value() == 0));
+        assert_eq!(macos_keycode_to_evdev(61), Some(KeyCode::KEY_RIGHTALT));
+        assert_eq!(macos_keycode_to_evdev(110), Some(KeyCode::KEY_COMPOSE));
+        let reports = modifier_reports(&[
+            KeyAction::Press(56),
+            KeyAction::Press(61),
+            KeyAction::Tap(57),
+            KeyAction::Release(56),
+        ]);
+        let codes: Vec<Vec<(u16, i32)>> = reports
+            .iter()
+            .map(|report| report.iter().map(|e| (e.code(), e.value())).collect())
+            .collect();
+        assert_eq!(
+            codes,
+            [
+                vec![
+                    (KeyCode::KEY_LEFTSHIFT.code(), 1),
+                    (KeyCode::KEY_RIGHTALT.code(), 1),
+                    (KeyCode::KEY_CAPSLOCK.code(), 1),
+                ],
+                vec![
+                    (KeyCode::KEY_CAPSLOCK.code(), 0),
+                    (KeyCode::KEY_LEFTSHIFT.code(), 0),
+                ],
+            ]
+        );
     }
 
     #[test]
@@ -1284,6 +1286,11 @@ mod tests {
             KeyCode::KEY_F22,
             KeyCode::KEY_F23,
             KeyCode::KEY_F24,
+            KeyCode::KEY_SYSRQ,
+            KeyCode::KEY_SCROLLLOCK,
+            KeyCode::KEY_PAUSE,
+            KeyCode::KEY_HANGEUL,
+            KeyCode::KEY_HANJA,
         ]
         .into_iter()
         .enumerate()
