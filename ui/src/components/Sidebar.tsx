@@ -764,7 +764,7 @@ export function Sidebar({
             openResources: showRailControls && onOpenResources ? onOpenResources : undefined,
             // The desktop rail is the view switch there; standalone keeps the in-sidebar tabs.
             onViewChange: panelMode && !hideViewTabs ? setChosenView : undefined,
-            openInbox: () => setInboxOpen(true),
+            openInbox: () => setInboxOpen((open) => !open),
             inboxCount,
           }}
           filter={{ query: filterQuery, onChange: setFilterQuery }}

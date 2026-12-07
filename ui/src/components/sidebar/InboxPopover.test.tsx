@@ -162,6 +162,18 @@ describe("InboxPopover", () => {
     expect(onClose).toHaveBeenCalledTimes(2);
   });
 
+  it("closes on a press outside the popup but not on one inside it", async () => {
+    const onClose = vi.fn();
+    renderInbox({ onClose });
+    const popup = await screen.findByTestId("inbox-popover");
+
+    fireEvent.pointerDown(within(popup).getByRole("heading", { name: "Inbox" }));
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.pointerDown(document.body);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps a stale refusal in the card instead of closing it", async () => {
     const panelActions = actions({
       answer: vi.fn(async () => ({ ok: false as const, stale: true, message: "ignored" })),

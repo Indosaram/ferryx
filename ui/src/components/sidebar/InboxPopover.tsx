@@ -2,16 +2,40 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 
+import { cn } from "../../lib/cn";
 import { floatingSurface } from "../../lib/surface";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { PanelEvent, PanelSnapshot } from "../../lib/supervisorPanel/contract";
 import { desktopPanelActions } from "../../lib/supervisorPanel/desktopActions";
-import { selectUnifiedInboxItems, type UnifiedInboxItem } from "../../lib/attentionProjection";
+import { selectUnifiedInboxItems, type UnifiedAttentionKind, type UnifiedInboxItem } from "../../lib/attentionProjection";
 import { isEpisodeOptimisticallyAcked, recordOptimisticAck, refreshSessionStatusStore, useSessionStatusSnapshot } from "../../lib/sessionStatusStore";
 import { formatAttentionTime } from "../../features/ferryx/attention/attentionModel";
 import { IconButton } from "../ui/IconButton";
 import { useModalDialog } from "../useModalDialog";
 import { LiveDecision } from "../supervisorPanel/LiveDecision";
+
+const KIND_LABEL: Record<UnifiedAttentionKind, string> = {
+  approval: "Approval",
+  question: "Question",
+  failed: "Failed",
+  completed: "Done",
+  bell: "Bell",
+};
+
+const KIND_STYLE: Record<UnifiedAttentionKind, string> = {
+  approval: "bg-status-warning/15 text-status-warning",
+  question: "bg-status-warning/15 text-status-warning",
+  failed: "bg-destructive/15 text-destructive",
+  completed: "bg-status-success/15 text-status-success",
+  bell: "bg-status-working/15 text-status-working",
+};
+
+type InboxGroup = "needs-you" | "done";
+const groupOfKind = (kind: UnifiedAttentionKind): InboxGroup => (kind === "completed" || kind === "bell" ? "done" : "needs-you");
+const GROUPS: readonly { id: InboxGroup; label: string; marker: string }[] = [
+  { id: "needs-you", label: "Needs you", marker: "bg-status-warning" },
+  { id: "done", label: "Done", marker: "bg-status-success" },
+];
 
 export type InboxPopoverProps = {
   onClose: () => void;
@@ -55,6 +79,21 @@ export function InboxPopover({
   const reloadSeq = useRef(0);
 
   const { dialogRef } = useModalDialog({ onEscape: onClose });
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // A press anywhere outside the popup closes it. The Inbox button is excluded so its own click
+  // toggles instead of closing and reopening, and so is any other dialog stacked above it.
+  useEffect(() => {
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (target.closest('[data-testid="inbox-popover"], [data-testid="inbox-open-button"], [role="dialog"]')) return;
+      onCloseRef.current();
+    };
+    document.addEventListener("pointerdown", handlePointerDown, true);
+    return () => document.removeEventListener("pointerdown", handlePointerDown, true);
+  }, []);
 
   // Portalled to <body> so the popup sits above the sidebar's scroller; role="dialog" is what
   // makes a native terminal surface yield to it.
@@ -143,41 +182,79 @@ export function InboxPopover({
           {items.length > 0 ? `${items.length} unread` : "All caught up"}
         </span>
         <span className="flex-1" />
-        {items.length > 0 ? <button type="button" className="text-[10px] text-muted-foreground" onClick={acknowledgeAll}>Mark all read</button> : null}
+        {items.length > 0 ? (
+          <button
+            type="button"
+            className="h-6 rounded-md px-2 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            onClick={acknowledgeAll}
+          >
+            Mark all read
+          </button>
+        ) : null}
         <IconButton label="Close inbox" size="sm" onClick={onClose}>
           <X className="size-3.5" />
         </IconButton>
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto p-3 text-xs scrollbar-sleek">
+      <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-3 pt-2 text-xs scrollbar-sleek">
         {items.length === 0 ? (
-          <p data-testid="inbox-empty" className="text-muted-foreground">
-            Nothing is waiting on you.
-          </p>
-        ) : (
-          <div className="flex flex-col gap-3">
-            {items.map((item) => (
-              <section key={occurrence(item)} aria-label={`Inbox item for ${item.title}`} className="rounded-lg border border-border p-2">
-                <div className="flex items-center gap-2">
-                  <span className="text-[10px] text-muted-foreground">{item.kind === "approval" || item.kind === "question" ? "needs input" : item.kind === "completed" ? "done" : item.kind}</span>
-                  <span className="flex-1" />
-                  <time className="text-[10px] text-muted-foreground">{formatAttentionTime(item.returnAtMs, tick)}</time>
-                  <button type="button" aria-label={`Dismiss ${item.title}`} onClick={() => acknowledge(item)}>×</button>
-                </div>
-                <button
-                  type="button"
-                  aria-label={item.decision ? (item.locationLabel ? `${item.title} · ${item.locationLabel}` : item.title) : undefined}
-                  className="block w-full text-left"
-                  onClick={() => focus(item)}
-                >
-                  {!item.decision ? <span className="block font-medium">{item.title}</span> : null}
-                  {item.locationLabel ? <span className="block truncate text-muted-foreground">{item.locationLabel}</span> : null}
-                  {!item.decision && item.hostLabel ? <span className="rounded bg-muted px-1 text-[10px]">{item.hostLabel}</span> : null}
-                  {!item.decision && item.reason ? <span className="block truncate">{item.reason}</span> : null}
-                </button>
-                {item.decision ? <LiveDecision decision={item.decision} actions={actions} /> : null}
-              </section>
-            ))}
+          <div data-testid="inbox-empty" className="flex flex-col items-center px-4 py-6 text-center">
+            <p className="text-[12.5px] font-semibold text-foreground">Nothing is waiting on you.</p>
+            <p className="mt-1.5 max-w-[260px] leading-relaxed text-muted-foreground">
+              Agents show up here when they need your input or finish their work.
+            </p>
           </div>
+        ) : (
+          GROUPS.map((group) => {
+            const rows = items.filter((item) => groupOfKind(item.kind) === group.id);
+            if (rows.length === 0) return null;
+            return (
+              <section key={group.id} aria-label={group.label} className="[&+&]:mt-3.5">
+                <h3 className="flex items-center gap-1.5 px-0.5 pb-1.5 text-[11px] font-semibold text-foreground/80">
+                  <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", group.marker)} />
+                  {group.label}
+                  <span className="ml-auto font-normal tabular-nums text-muted-foreground">{rows.length}</span>
+                </h3>
+                <ul className="flex flex-col gap-1.5">
+                  {rows.map((item) => (
+                    <li key={occurrence(item)}>
+                      <section aria-label={`Inbox item for ${item.title}`} className="group relative rounded-lg border border-border/60 bg-muted/30">
+                        <button
+                          type="button"
+                          aria-label={[item.title, KIND_LABEL[item.kind], item.locationLabel].filter(Boolean).join(", ")}
+                          className="flex w-full min-w-0 flex-col rounded-lg py-2 pl-2.5 pr-8 text-left transition-colors hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                          onClick={() => focus(item)}
+                        >
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <span className={cn("shrink-0 rounded px-1.5 py-px text-[10.5px] font-semibold", KIND_STYLE[item.kind])}>
+                              {KIND_LABEL[item.kind]}
+                            </span>
+                            {!item.decision ? <span className="min-w-0 truncate text-[12.5px] font-semibold text-foreground">{item.title}</span> : null}
+                            {!item.decision && item.hostLabel ? <span className="shrink-0 rounded bg-muted px-1 text-[10.5px] text-muted-foreground">{item.hostLabel}</span> : null}
+                            <time className="ml-auto shrink-0 text-[10.5px] tabular-nums text-muted-foreground">{formatAttentionTime(item.returnAtMs, tick)}</time>
+                          </span>
+                          {item.locationLabel ? <span className="mt-0.5 min-w-0 truncate text-[11px] text-muted-foreground">{item.locationLabel}</span> : null}
+                          {!item.decision && item.reason ? (
+                            <span title={item.reason} className="mt-1 line-clamp-2 min-w-0 break-words rounded border border-border/60 bg-background/40 px-1.5 py-0.5 font-mono text-[10.5px] leading-snug text-foreground/85">
+                              {item.reason}
+                            </span>
+                          ) : null}
+                        </button>
+                        <IconButton
+                          label={`Dismiss ${item.title}`}
+                          size="sm"
+                          onClick={() => acknowledge(item)}
+                          className="absolute right-1 top-1.5 opacity-0 focus-visible:opacity-100 group-hover:opacity-100"
+                        >
+                          <X className="size-3" />
+                        </IconButton>
+                        {item.decision ? <div className="px-1 pb-1"><LiveDecision decision={item.decision} actions={actions} /></div> : null}
+                      </section>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            );
+          })
         )}
       </div>
       <div className="shrink-0 border-t border-border px-3 py-2 text-[10px] text-muted-foreground">
