@@ -665,6 +665,17 @@ function rebuildPaneLayout(
         return { type: "leaf", leafId: node.leafId };
       }
       const backendSessionId = node.backendSessionId ?? "";
+      // A pane still spawning (a remote split waits seconds for its PTY) is published with an
+      // empty backend. Applying that document - an echo of our own publish, or another window's
+      // copy of it - must not unbind the local pane from the session it is waiting on, or the
+      // new pane drops its terminal before the spawn lands.
+      const localSessionId = backendSessionId ? "" : previous?.sessionIdsByLeafId[node.leafId];
+      const localContent = previous?.contentsByLeafId?.[node.leafId];
+      if (localSessionId && (!localContent || localContent.kind === "terminal")) {
+        sessionIdsByLeafId[node.leafId] = localSessionId;
+        contentsByLeafId[node.leafId] = localContent ?? createTerminalPaneContent(localSessionId);
+        return { type: "leaf", leafId: node.leafId };
+      }
       let frontendSessionId = backendSessionId ? resolveSession(backendSessionId, node) : null;
       if (!frontendSessionId && backendSessionId) unattached.add(backendSessionId);
       const reusable = frontendSessionId ? reuse.get(frontendSessionId) : undefined;

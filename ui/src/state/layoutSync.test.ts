@@ -173,6 +173,32 @@ describe("applySharedLayout", () => {
     expect(unattachedBackendSessionIds).toEqual([]);
   });
 
+  it("keeps a still-spawning split pane bound to its local session when its empty leaf echoes back", () => {
+    // A remote split publishes its new leaf before the host PTY exists, so the leaf carries no
+    // backend. Applying that document must not strip the pane of the session it is waiting on.
+    const local = splitLayout();
+    const panes = local.layoutsByTabId.tab;
+    const newLeafId = Object.keys(panes.sessionIdsByLeafId).find((leafId) => panes.sessionIdsByLeafId[leafId] === "s2")!;
+    const oldLeafId = Object.keys(panes.sessionIdsByLeafId).find((leafId) => leafId !== newLeafId)!;
+    const echo: SharedLayout = {
+      workspaceId: "ws",
+      revision: 3,
+      tabs: [{
+        id: "tab", kind: "terminal", label: "tab", pinned: false,
+        paneTree: {
+          type: "split", direction: "horizontal", ratio: 0.4,
+          first: { type: "leaf", leafId: oldLeafId, backendSessionId: "backend-1" },
+          second: { type: "leaf", leafId: newLeafId, backendSessionId: "" },
+        },
+      }],
+    };
+    const { layout } = applySharedLayout(local, echo, (id) => (id === "backend-1" ? "s1" : null));
+    const rebuilt = layout.layoutsByTabId.tab;
+    expect(rebuilt.sessionIdsByLeafId[newLeafId]).toBe("s2");
+    expect(rebuilt.contentsByLeafId?.[newLeafId]).toBe(panes.contentsByLeafId?.[newLeafId]);
+    expect(rebuilt.sessionIdsByLeafId[oldLeafId]).toBe("s1");
+  });
+
   it("reports leaves whose backend session has no local proxy yet", () => {
     const { layout, unattachedBackendSessionIds } = applySharedLayout(createLayoutState(), doc, () => null);
     expect(unattachedBackendSessionIds).toEqual(["backend-1", "backend-2"]);
