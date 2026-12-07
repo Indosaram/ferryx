@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ActiveAgent, Worktree } from "../lib/types";
 import {
   WorktreeList,
+  WorktreeRow,
   isPrimaryWorktree,
   isSameWorktreePath,
   normalizeWorktreePath,
@@ -941,5 +942,95 @@ describe("WorktreeList actions", () => {
     // Case-preservation when disabled (Linux)
     expect(normalizeWorktreePath("/home/user/Repo", false)).toBe("/home/user/Repo");
     expect(isSameWorktreePath("/home/user/Repo", "/home/user/repo", false)).toBe(false);
+  });
+
+  it("uses paired reveal wording and omits row delete on paired daemon rows", () => {
+    const pairedRootWorktree: Worktree = {
+      workspaceId: "daemon:omarchy:ferryx",
+      path: "/home/indo/code/ferryx",
+      head: "abc123",
+      branch: "refs/heads/main",
+      bare: false,
+      detached: false,
+      locked: null,
+      prunable: null,
+      hostLabel: "omarchy",
+    };
+
+    nativeMenu.openNativePopupMenu.mockResolvedValue(() => undefined);
+    render(
+      <WorktreeList
+        worktrees={[pairedRootWorktree]}
+        repoRoot="/home/indo/code/ferryx"
+        activePath=""
+        agents={[]}
+        statuses={{}}
+        onSelect={vi.fn()}
+        onDelete={vi.fn()}
+        onResetAgentState={vi.fn()}
+        onLaneAction={vi.fn()}
+      />,
+    );
+
+    const row = screen.getByText("main").closest(".group\\/worktree-row")!;
+    fireEvent.contextMenu(row, { clientX: 100, clientY: 100 });
+
+    const { items } = lastMenuCall();
+    expect(items.find((item) => item.id === "reveal")).toMatchObject({
+      label: "Local reveal unavailable on paired machine",
+      enabled: false,
+    });
+    expect(items.find((item) => item.id === "delete")).toBeUndefined();
+  });
+
+  it("renders pin/lifecycle indicators and offers Reactivate actions for hidden lane states", () => {
+    const onLaneAction = vi.fn();
+    nativeMenu.openNativePopupMenu.mockResolvedValue(() => undefined);
+
+    const { rerender } = render(
+      <WorktreeRow
+        worktree={worktree}
+        active={false}
+        agent={undefined}
+        status={undefined}
+        unread={false}
+        activitySummary={undefined}
+        laneState="pinned"
+        onLaneAction={onLaneAction}
+        onSelect={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("worktree-pin-mark")).toBeInTheDocument();
+
+    for (const [state, expectedLabel] of [
+      ["settled", "Unsettle Row"],
+      ["snoozed", "Wake Row"],
+      ["archived", "Unarchive Row"],
+    ] as const) {
+      rerender(
+        <WorktreeRow
+          worktree={worktree}
+          active={false}
+          agent={undefined}
+          status={undefined}
+          unread={false}
+          activitySummary={undefined}
+          laneState={state}
+          onLaneAction={onLaneAction}
+          onSelect={vi.fn()}
+          onDelete={vi.fn()}
+        />,
+      );
+      expect(screen.getByTestId("worktree-lifecycle-badge")).toHaveTextContent(state);
+
+      const row = screen.getByText("feature").closest(".group\\/worktree-row")!;
+      fireEvent.contextMenu(row, { clientX: 50, clientY: 50 });
+      const { items, onAction } = lastMenuCall();
+      const activateItem = items.find((item) => item.id === "lane-activate");
+      expect(activateItem).toMatchObject({ label: expectedLabel, enabled: true });
+      onAction("lane-activate");
+      expect(onLaneAction).toHaveBeenLastCalledWith(worktree, "activate");
+    }
   });
 });

@@ -254,6 +254,34 @@ describe("filterSidebarModel", () => {
 
     expect(visible.map((entry) => [entry.group.groupId, entry.forceExpanded, entry.rows.length])).toEqual([["daemon:site", false, 1]]);
   });
+
+  it("hides settled, snoozed, and archived rows until a search query is typed", () => {
+    const input = fixture();
+    const model = buildSidebarModel({
+      ...input,
+      projects: [local],
+      worktrees: [
+        { workspaceId: "ferryx", path: "/code/ferryx", head: "a", branch: "refs/heads/main", bare: false, detached: false, locked: null, prunable: null },
+        { workspaceId: "ferryx", path: "/code/ferryx/.ferryx-worktrees/pinned", identity: { wsId: "ferryx", slug: "pinned" }, head: "b", branch: "refs/heads/pinned", bare: false, detached: false, locked: null, prunable: null },
+        { workspaceId: "ferryx", path: "/code/ferryx/.ferryx-worktrees/settled", identity: { wsId: "ferryx", slug: "settled" }, head: "c", branch: "refs/heads/settled", bare: false, detached: false, locked: null, prunable: null },
+        { workspaceId: "ferryx", path: "/code/ferryx/.ferryx-worktrees/snoozed", identity: { wsId: "ferryx", slug: "snoozed" }, head: "d", branch: "refs/heads/snoozed", bare: false, detached: false, locked: null, prunable: null },
+        { workspaceId: "ferryx", path: "/code/ferryx/.ferryx-worktrees/archived", identity: { wsId: "ferryx", slug: "archived" }, head: "e", branch: "refs/heads/archived", bare: false, detached: false, locked: null, prunable: null },
+      ],
+      laneLifecycles: {
+        "w:ferryx/pinned": { state: "pinned", pinnedTabs: [] },
+        "w:ferryx/settled": { state: "settled", pinnedTabs: [] },
+        "w:ferryx/snoozed": { state: "snoozed", pinnedTabs: [] },
+        "w:ferryx/archived": { state: "archived", pinnedTabs: [] },
+      },
+    });
+
+    const unfiltered = filterSidebarModel(model, "").find((entry) => entry.group.groupId === "ferryx");
+    expect(unfiltered?.rows.map((r) => r.label)).toEqual(["main", "pinned"]);
+
+    expect(filterSidebarModel(model, "snoozed").flatMap((e) => e.rows.map((r) => r.label))).toEqual(["snoozed"]);
+    expect(filterSidebarModel(model, "archived").flatMap((e) => e.rows.map((r) => r.label))).toEqual(["archived"]);
+    expect(filterSidebarModel(model, "settled").flatMap((e) => e.rows.map((r) => r.label))).toEqual(["settled"]);
+  });
 });
 
 describe("sidebarLiveState", () => {

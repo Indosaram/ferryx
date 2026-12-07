@@ -247,12 +247,16 @@ export function buildSidebarModel(input: SidebarModelInput): SidebarModel {
   };
 }
 
-/** Active rows; a search can still find settled rows to reopen them. */
+/** Active rows; a search can still find hidden (settled, snoozed, archived) rows to reopen them. */
 export function filterSidebarModel(model: SidebarModel, query: string) {
+  const searching = query.trim() !== "";
   return filterSidebarEntries(
-    model.projects.map((node) => ({ group: node, rows: node.worktrees.filter((row) =>
-      row.lifecycle !== "settled" || query.trim() !== "",
-    ) })),
+    model.projects.map((node) => ({
+      group: node,
+      rows: node.worktrees.filter((row) =>
+        searching || (row.lifecycle !== "settled" && row.lifecycle !== "snoozed" && row.lifecycle !== "archived"),
+      ),
+    })),
     query,
     { project: (node) => node.filterLabels, row: (row) => row.label },
   );

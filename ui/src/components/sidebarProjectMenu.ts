@@ -19,6 +19,7 @@ export function openProjectMenu(
   actions: ProjectMenuActions,
   signal: AbortSignal,
 ) {
+  const paired = project.target?.kind === "pairedDaemon";
   const remote = Boolean(project.target && project.target.kind !== "local");
   const promptMuted = !remote && isExternalWorktreePromptMuted(project.workspaceId);
   const items: NativeMenuEntry[] = [
@@ -31,7 +32,13 @@ export function openProjectMenu(
       enabled: !remote && project.gitRoot !== null,
     },
     { kind: "item", id: "past-conversations", label: "Past Conversations…", enabled: Boolean(actions.onOpenHistory), icon: "history" },
-    { kind: "item", id: "reveal", label: remote ? "Local reveal unavailable over SSH" : fileManagerActionLabel(), enabled: !remote, icon: "reveal" },
+    {
+      kind: "item",
+      id: "reveal",
+      label: paired ? "Local reveal unavailable on paired machine" : remote ? "Local reveal unavailable over SSH" : fileManagerActionLabel(),
+      enabled: !remote,
+      icon: "reveal",
+    },
     { kind: "item", id: "copy-path", label: "Copy Project Path" },
     { kind: "separator" },
     { kind: "item", id: "remove", label: "Remove Project", enabled: Boolean(actions.onRemoveProject), icon: "trash" },

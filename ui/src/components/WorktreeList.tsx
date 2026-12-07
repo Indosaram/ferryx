@@ -192,11 +192,16 @@ export const WorktreeRow = memo(function WorktreeRow({
     isSupervisorTyping: (path) => supervisorTypingIn(supervisor, supervisorNow, path),
   });
 
+  const revealLabel = isPaired
+    ? "Local reveal unavailable on paired machine"
+    : isRemote
+      ? "Local reveal unavailable over SSH"
+      : fileManagerActionLabel();
   const handleContextMenu = (event: React.MouseEvent) => {
     event.preventDefault();
     event.stopPropagation();
     const items: NativeMenuEntry[] = [
-      { kind: "item", id: "reveal", label: isRemote ? "Local reveal unavailable over SSH" : fileManagerActionLabel(), enabled: !isRemote && !isDisabled, icon: "reveal" },
+      { kind: "item", id: "reveal", label: revealLabel, enabled: !isRemote && !isDisabled, icon: "reveal" },
       { kind: "item", id: "copy-path", label: isRemote ? "Copy Remote Path" : "Copy Worktree Path" },
     ];
     if (worktree.branch) {
@@ -218,12 +223,22 @@ export const WorktreeRow = memo(function WorktreeRow({
         label: laneState === "pinned" ? "Unpin Row" : "Pin Row",
         enabled: !isDisabled,
       });
+      if (laneState === "settled" || laneState === "snoozed" || laneState === "archived") {
+        items.push({
+          kind: "item",
+          id: "lane-activate",
+          label: laneState === "settled" ? "Unsettle Row" : laneState === "snoozed" ? "Wake Row" : "Unarchive Row",
+          enabled: !isDisabled,
+        });
+      }
       items.push({ kind: "item", id: "lane-settle", label: "Settle Row", enabled: !isDisabled && laneState !== "settled" });
       items.push({ kind: "item", id: "lane-snooze", label: "Snooze Row for 24h", enabled: !isDisabled && laneState !== "snoozed" });
       items.push({ kind: "item", id: "lane-archive", label: "Archive Row", enabled: !isDisabled && laneState !== "archived" });
     }
-    items.push({ kind: "separator" });
-    items.push({ kind: "item", id: "delete", label: deleteActionLabel, enabled: canDelete && !isDisabled, icon: "trash" });
+    if (!isPaired) {
+      items.push({ kind: "separator" });
+      items.push({ kind: "item", id: "delete", label: deleteActionLabel, enabled: canDelete && !isDisabled, icon: "trash" });
+    }
     menuUnlistenRef.current?.();
     const controller = new AbortController();
     menuUnlistenRef.current = () => controller.abort();
@@ -249,6 +264,8 @@ export const WorktreeRow = memo(function WorktreeRow({
           onResetAgentState?.(worktree);
         } else if (id === "lane-pin-toggle") {
           onLaneAction?.(worktree, laneState === "pinned" ? "activate" : "pin");
+        } else if (id === "lane-activate") {
+          onLaneAction?.(worktree, "activate");
         } else if (id === "lane-settle") {
           onLaneAction?.(worktree, "settle");
         } else if (id === "lane-snooze") {
@@ -293,6 +310,7 @@ export const WorktreeRow = memo(function WorktreeRow({
         label: displayName,
         hostLabel: hostName ?? null,
         stale: isStale,
+        lifecycle: laneState ?? null,
       }}
       live={rowLive}
       disabled={isDisabled}

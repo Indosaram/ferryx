@@ -1,13 +1,37 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Worktree } from "../lib/types";
 import { selectUnifiedInboxItems } from "../lib/attentionProjection";
 import { panelSnapshotFixture } from "../lib/supervisorPanel/fixtures";
 import { resetSessionStatusStoreForTests } from "../lib/sessionStatusStore";
+import { clearWorkspaceSnapshot, getWorkspaceSnapshot, setWorkspaceSnapshot } from "../state/workspaceSnapshotCache";
+import type { WorkspaceState } from "../state/workspaceStore";
 import { SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, SIDEBAR_WIDTH_STORAGE_KEY, Sidebar } from "./Sidebar";
+
+const tauriMocks = vi.hoisted(() => ({
+  resetAgentState: vi.fn(async () => undefined),
+}));
+
+vi.mock("../lib/tauri", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../lib/tauri")>();
+  return {
+    ...actual,
+    resetAgentState: tauriMocks.resetAgentState,
+  };
+});
+
+const toastMocks = vi.hoisted(() => ({
+  info: vi.fn(),
+  success: vi.fn(),
+  error: vi.fn(),
+}));
+
+vi.mock("sonner", () => ({
+  toast: toastMocks,
+}));
 
 const nativeMenu = vi.hoisted(() => ({
   openNativePopupMenu: vi.fn(),
@@ -1067,5 +1091,108 @@ describe("Sidebar navigation", () => {
     });
 
     expect(screen.getByText("No worktrees listed yet.")).toBeInTheDocument();
+  });
+
+  it("uses paired reveal wording in project context menu for paired projects", () => {
+    nativeMenu.openNativePopupMenu.mockResolvedValue(() => undefined);
+    const pairedProject = {
+      workspaceId: "daemon:omarchy:ferryx",
+      repoRoot: "/home/indo/code/ferryx",
+      gitRoot: "/home/indo/code/ferryx",
+      remoteWorkspaceId: "ferryx",
+      target: { kind: "pairedDaemon" as const, hostId: "omarchy" },
+    };
+    renderSidebar({ projects: [pairedProject], activeProjectId: pairedProject.workspaceId, worktrees: [], onRemoveProject: vi.fn() });
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "ferryx (omarchy)" }), { clientX: 40, clientY: 40 });
+    const { items } = lastSidebarMenuCall();
+    expect(items.find((item) => item.id === "reveal")).toMatchObject({
+      label: "Local reveal unavailable on paired machine",
+      enabled: false,
+    });
+  });
+
+  it("resets an inactive project row from its cached snapshot instead of falling back to the active workspace", async () => {
+    clearWorkspaceSnapshot();
+    tauriMocks.resetAgentState.mockClear();
+    toastMocks.info.mockClear();
+    toastMocks.success.mockClear();
+    nativeMenu.openNativePopupMenu.mockResolvedValue(() => undefined);
+    localStorage.setItem(SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, JSON.stringify([]));
+
+    const activeResetSpy = vi.fn();
+    const inactiveWorktree: Worktree = {
+      workspaceId: "daemon:omarchy:ferryx",
+      path: "/home/indo/code/ferryx",
+      head: "abc123",
+      branch: "refs/heads/main",
+      bare: false,
+      detached: false,
+      locked: null,
+      prunable: null,
+      hostLabel: "omarchy",
+    };
+
+    const inactiveSnapshot = {
+      workspaceId: "daemon:omarchy:ferryx",
+      sessions: {
+        "sess-remote": {
+          id: "sess-remote",
+          backendSessionId: "omarchy:backend-1",
+          cwd: "/home/indo/code/ferryx",
+          worktreePath: "/home/indo/code/ferryx",
+        },
+      },
+      activityBySessionId: {
+        "sess-remote": { state: "waiting" },
+      },
+      attentionEpisodeAtBySession: {
+        "sess-remote": 1234,
+      },
+    } as unknown as WorkspaceState;
+    setWorkspaceSnapshot("daemon:omarchy:ferryx", inactiveSnapshot);
+
+    renderSidebar({
+      projects: [
+        { workspaceId: "maho-workspace", repoRoot: "/repos/maho-workspace", gitRoot: "/repos/maho-workspace" },
+        {
+          workspaceId: "daemon:omarchy:ferryx",
+          repoRoot: "/home/indo/code/ferryx",
+          gitRoot: "/home/indo/code/ferryx",
+          remoteWorkspaceId: "ferryx",
+          target: { kind: "pairedDaemon" as const, hostId: "omarchy" },
+        },
+      ],
+      activeProjectId: "maho-workspace",
+      inactiveProjectWorktrees: {
+        "daemon:omarchy:ferryx": [inactiveWorktree],
+      },
+      onResetAgentState: activeResetSpy,
+    });
+
+    const list = screen.getByRole("list", { name: "daemon:omarchy:ferryx worktrees" });
+    const row = within(list).getByRole("button", { name: /main/ }).closest(".group\\/worktree-row")!;
+    fireEvent.contextMenu(row, { clientX: 60, clientY: 60 });
+
+    const { onAction } = lastSidebarMenuCall();
+    onAction("reset-agent-state");
+    await waitFor(() => {
+      expect(toastMocks.success).toHaveBeenCalledWith("Agent state reset");
+    });
+
+    expect(activeResetSpy).not.toHaveBeenCalled();
+    expect(tauriMocks.resetAgentState).toHaveBeenCalledWith("omarchy:backend-1");
+    expect(getWorkspaceSnapshot("daemon:omarchy:ferryx")?.activityBySessionId).toEqual({});
+    expect(getWorkspaceSnapshot("daemon:omarchy:ferryx")?.attentionEpisodeAtBySession).toEqual({});
+
+    // When no matching session exists in the snapshot, report info rather than a false success.
+    toastMocks.success.mockClear();
+    clearWorkspaceSnapshot("daemon:omarchy:ferryx");
+    onAction("reset-agent-state");
+    await waitFor(() => {
+      expect(toastMocks.info).toHaveBeenCalledWith("No active agent session for this row");
+    });
+    expect(toastMocks.success).not.toHaveBeenCalled();
+    clearWorkspaceSnapshot();
   });
 });

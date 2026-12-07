@@ -1,6 +1,6 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { toast } from "sonner";
-import { Eye, LoaderCircle } from "lucide-react";
+import { Eye, LoaderCircle, Pin } from "lucide-react";
 import { useId, type MouseEvent, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
@@ -13,7 +13,9 @@ import { sidebarActivityLabel, useSidebarHoverCardTrigger } from "./SidebarHover
 export type SidebarDensity = "compact" | "touch";
 
 export type SidebarWorktreeRowProps = {
-  readonly node: Pick<SidebarWorktreeNode, "path" | "label" | "hostLabel" | "hostPlatform" | "hostConnectivity" | "stale" | "pullRequest">;
+  readonly node: Pick<SidebarWorktreeNode, "path" | "label" | "hostLabel" | "hostPlatform" | "hostConnectivity" | "stale" | "pullRequest"> & {
+    readonly lifecycle?: SidebarWorktreeNode["lifecycle"];
+  };
   readonly live: SidebarRowLive;
   readonly density?: SidebarDensity;
   readonly onSelect?: () => void;
@@ -54,6 +56,9 @@ export function SidebarWorktreeRow({
   } });
   const touch = density === "touch";
   const pullRequest = node.pullRequest;
+  const hiddenLifecycle = node.lifecycle === "settled" || node.lifecycle === "snoozed" || node.lifecycle === "archived"
+    ? node.lifecycle
+    : null;
   const touchReason = touch && Boolean(busy || statusText);
   // A finished or failed row says so in its one state slot; the extra outcome mark would repeat it.
   const outcomeInSlot = live.outcome !== undefined && (live.slot === "done" || live.slot === "failed");
@@ -107,6 +112,23 @@ export function SidebarWorktreeRow({
         >
           {node.label}
         </span>
+        {node.lifecycle === "pinned" ? (
+          <Pin
+            aria-label="Pinned row"
+            data-testid="worktree-pin-mark"
+            className={cn("shrink-0 text-muted-foreground", touch ? "size-3.5" : "size-3")}
+          />
+        ) : hiddenLifecycle ? (
+          <span
+            data-testid="worktree-lifecycle-badge"
+            className={cn(
+              "shrink-0 rounded border border-border/60 px-1 py-0.25 uppercase tracking-wide text-muted-foreground",
+              touch ? "text-[10px]" : "text-[9px]",
+            )}
+          >
+            {hiddenLifecycle}
+          </span>
+        ) : null}
         {showOutcome ? (
           <span
             data-testid="worktree-outcome-mark"

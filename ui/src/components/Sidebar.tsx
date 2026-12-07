@@ -53,7 +53,8 @@ import {
   SIDEBAR_WIDTH_STORAGE_KEY,
   SIDEBAR_WORKTREE_ORDER_STORAGE_KEY,
 } from "../lib/storageKeys";
-import type { RegisteredProject } from "../lib/tauri";
+import { resetAgentState, type RegisteredProject } from "../lib/tauri";
+import { getWorkspaceSnapshot, setWorkspaceSnapshot } from "../state/workspaceSnapshotCache";
 import type { ActiveAgent, DirtyState, Worktree } from "../lib/types";
 import type { LaneLifecycleAction } from "../state/workspaceStore";
 import { SidebarDragRow } from "./sidebar-dnd/SidebarDragRow";
@@ -74,7 +75,7 @@ import { SidebarWorktreeRow } from "./sidebar/SidebarWorktreeRow";
 import { SidebarHoverCardDndMonitor, SidebarHoverCardProvider } from "./sidebar/SidebarHoverCard";
 import type { SectionId } from "./settings/types";
 import { openProjectMenu } from "./sidebarProjectMenu";
-import { agentsByWorktreePath, SortableWorktreeRow, WorktreeRow, worktreeListRowProps, worktreeSortableId, worktreeUnavailableReason } from "./WorktreeList";
+import { agentsByWorktreePath, isSameWorktreePath, SortableWorktreeRow, WorktreeRow, worktreeListRowProps, worktreeSortableId, worktreeUnavailableReason } from "./WorktreeList";
 import { useSupervisor } from "../lib/supervisor";
 
 export {
@@ -504,6 +505,56 @@ export function Sidebar({
     };
   };
 
+  const handleRowResetAgentState = useCallback(
+    async (targetWorktree: Worktree, projectWorkspaceId: string) => {
+      const targetWorkspaceId = targetWorktree.workspaceId || projectWorkspaceId;
+      if (!targetWorkspaceId || targetWorkspaceId === activeProjectId) {
+        onResetAgentState?.(targetWorktree);
+        return;
+      }
+      const snapshot = getWorkspaceSnapshot(targetWorkspaceId);
+      const matchingSessions = snapshot
+        ? Object.values(snapshot.sessions).filter((session) =>
+            isSameWorktreePath(session.worktreePath ?? session.cwd ?? "", targetWorktree.path),
+          )
+        : [];
+      if (matchingSessions.length === 0) {
+        toast.info("No active agent session for this row");
+        return;
+      }
+      const results = await Promise.allSettled(
+        matchingSessions.map(async (session) => {
+          const backendId = session.backendSessionId || session.id;
+          await resetAgentState(backendId);
+          return session.id;
+        }),
+      );
+      const succeededIds = results
+        .filter((result): result is PromiseFulfilledResult<string> => result.status === "fulfilled")
+        .map((result) => result.value);
+      if (snapshot && succeededIds.length > 0) {
+        const nextActivity = snapshot.activityBySessionId ? { ...snapshot.activityBySessionId } : undefined;
+        const nextEpisodes = snapshot.attentionEpisodeAtBySession ? { ...snapshot.attentionEpisodeAtBySession } : undefined;
+        for (const id of succeededIds) {
+          if (nextActivity) delete nextActivity[id];
+          if (nextEpisodes) delete nextEpisodes[id];
+        }
+        setWorkspaceSnapshot(targetWorkspaceId, {
+          ...snapshot,
+          ...(nextActivity ? { activityBySessionId: nextActivity } : {}),
+          ...(nextEpisodes ? { attentionEpisodeAtBySession: nextEpisodes } : {}),
+        });
+      }
+      const failures = results.filter((result) => result.status === "rejected");
+      if (failures.length > 0) {
+        toast.error(`Agent state reset failed for ${failures.length} of ${matchingSessions.length} sessions`);
+      } else {
+        toast.success("Agent state reset");
+      }
+    },
+    [activeProjectId, onResetAgentState],
+  );
+
   const renderRow = (node: SidebarProjectNode, row: SidebarWorktreeNode, rowLive: SidebarRowLive) => {
     const project = projectById.get(node.primaryWorkspaceId);
     const group = groupById.get(node.groupId);
@@ -537,7 +588,9 @@ export function Sidebar({
           onSelect: onSelectWorktree,
           onCreateWorktree: canCreateWorktree(project) ? () => onCreateWorktree(project) : undefined,
           onDelete: onDeleteWorktree,
-          onResetAgentState,
+          ...(onResetAgentState
+            ? { onResetAgentState: (target: Worktree) => void handleRowResetAgentState(target, node.groupId) }
+            : {}),
           onShowChanges,
           sortableWorkspaceId: node.groupId,
           agentsByPath,
