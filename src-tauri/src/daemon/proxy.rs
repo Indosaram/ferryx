@@ -922,12 +922,15 @@ impl SessionRouter {
         let mut all_sessions = self.terminal_service.list_sessions();
         let peers = self.legacy_peers.read().clone();
         for peer in peers {
-            if let Ok(legacy_sessions) = peer.list_sessions().await {
-                for s in legacy_sessions {
-                    if !all_sessions.contains(&s) {
-                        all_sessions.push(s);
+            match peer.list_sessions().await {
+                Ok(legacy_sessions) => {
+                    for s in legacy_sessions {
+                        if !all_sessions.contains(&s) {
+                            all_sessions.push(s);
+                        }
                     }
                 }
+                Err(error) => tracing::warn!(%error, "A legacy daemon did not list its sessions; they are missing from this listing"),
             }
         }
         all_sessions

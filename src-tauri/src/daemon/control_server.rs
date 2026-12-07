@@ -489,7 +489,7 @@ impl DaemonServer {
     /// abort decision, returns to Active and hands every exported session back to this daemon.
     /// Only valid while still Prepared.
     #[cfg(unix)]
-    async fn abandon_prepared_handover(&self, runtime_dir: PathBuf) {
+    pub(crate) async fn abandon_prepared_handover(&self, runtime_dir: PathBuf) {
         let manager = Arc::clone(&self.handover_manager);
         let result = crate::ipc::run_blocking(move || {
             crate::daemon::handover_request::remove_request(&runtime_dir);
@@ -535,6 +535,31 @@ impl DaemonServer {
             return true;
         }
         false
+    }
+
+    /// Rollback for a handover prepared outside the control channel (the PrepareHandover request
+    /// and the in-place UpgradeBinary successor): when no TransferSessions arrived for this prepare
+    /// within the request TTL, its successor never started or died, and nothing would ever leave
+    /// Prepared, which refuses every new session. Once a transfer started, the successor decides
+    /// with CommitHandover or AbortHandover instead.
+    #[cfg(unix)]
+    pub(crate) fn abandon_handover_if_never_transferred(self: Arc<Self>) {
+        let prepared = self.handover_manager.prepared_legacy_path();
+        let transfers = crate::daemon::handover_request::transfers_started();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(
+                crate::daemon::handover_request::REQUEST_TTL_MS,
+            ))
+            .await;
+            if prepared.is_some()
+                && self.handover_manager.status() == crate::daemon::handover::HandoverStatus::Prepared
+                && self.handover_manager.prepared_legacy_path() == prepared
+                && crate::daemon::handover_request::transfers_started() == transfers
+            {
+                tracing::warn!("Prepared handover received no transfer; predecessor stays the owner");
+                self.abandon_prepared_handover(get_runtime_dir()).await;
+            }
+        });
     }
 
     #[cfg(unix)]

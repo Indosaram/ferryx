@@ -127,6 +127,10 @@ impl HandoverStatus {
 /// Bounded wait for in-flight requests to finish before a commit decision is written.
 pub(crate) const COMMIT_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Bounded wait of a committed v5 predecessor for its CommitHandoverOk to be written (after the
+/// transferred sessions, revocations and the vault writer were released) before it exits.
+pub(crate) const COMMIT_REPLY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// How a candidate resolves its CommitHandover exchange: a confirmed reply, or (when the reply
 /// was lost or failed) the predecessor's durable decision record, is the only proof of
 /// ownership.
@@ -863,6 +867,60 @@ mod spawn_owner_tests {
         assert_eq!(HandoverManager::recorded_supervisor_lease(&legacy), None, "an abort record carries no lease");
     }
 
+    /// A decision write that fails after taking its pending file removes it again, so the next
+    /// decision for the same handover can still be written.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_decision_write_leaves_no_pending_file_behind() {
+        let (_root, manager, terminals, legacy) = committing_fixture();
+        // A directory at the decision path makes the rename fail after the pending file exists.
+        std::fs::create_dir(legacy.with_extension("transaction")).unwrap();
+        manager.commit_handover_v5(&terminals).unwrap_err();
+        assert!(!legacy.with_extension("transaction.pending").exists(), "the pending file must not survive");
+        assert_eq!(manager.status(), HandoverStatus::Prepared);
+
+        std::fs::remove_dir(legacy.with_extension("transaction")).unwrap();
+        manager.abort_handover().expect("a later decision is still writable");
+    }
+
+    /// Only a prepared handover commits: an Active daemon has no legacy socket and no decision
+    /// record, so a commit there would retire the only owner of every session.
+    #[test]
+    fn an_unprepared_daemon_refuses_to_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = Arc::new(HandoverManager::new(root.path().join("daemon.sock")));
+        manager.set_retirement_action(|| panic!("an unprepared daemon must not retire"));
+        let error = manager.commit_handover_v5(&Arc::new(TerminalService::default())).unwrap_err();
+        assert!(error.contains("Active"), "{error}");
+        assert_eq!(manager.status(), HandoverStatus::Active);
+        assert!(manager.accept_gate_open());
+    }
+
+    /// A committed predecessor exits only once the handler answering the commit is done with it.
+    #[tokio::test]
+    async fn a_committed_predecessor_retires_after_the_commit_reply() {
+        let (_root, manager, terminals, _legacy) = committing_fixture();
+        let (retired_tx, mut retired) = tokio::sync::watch::channel(false);
+        manager.set_retirement_action(move || {
+            retired_tx.send_replace(true);
+        });
+        let reply = manager.expect_commit_reply();
+        let commit = Arc::clone(&manager);
+        tokio::task::spawn_blocking(move || commit.commit_handover_v5(&terminals)).await.unwrap().unwrap();
+        // Held well past the old fixed 100 ms delay: no retirement while the reply is pending.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), retired.wait_for(|done| *done))
+                .await
+                .is_err(),
+            "retired before the commit reply was written"
+        );
+        reply.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), retired.wait_for(|done| *done))
+            .await
+            .expect("retires once the reply is written")
+            .unwrap();
+    }
+
     /// An abort decision never freezes the lease client: the predecessor keeps the hub and
     /// keeps renewing, and nothing needs thawing.
     #[test]
@@ -1234,6 +1292,9 @@ pub struct HandoverManager {
     shutdown_requested: AtomicBool,
     client_abort_tx: broadcast::Sender<()>,
     commit_notify_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    /// Installed by the request handler that will answer this commit; it resolves once the handler
+    /// wrote CommitHandoverOk or gave up (its sender dropped). The v5 retirement waits on it.
+    commit_reply: Mutex<Option<oneshot::Receiver<()>>>,
     commit_callbacks: CommitCallbacks,
     /// This daemon's supervisor lease client, frozen and handed over at the commit decision.
     supervisor_lease: RwLock<Option<Arc<dyn SupervisorLeaseHandover>>>,
@@ -1394,11 +1455,28 @@ impl HandoverManager {
         use std::io::Write;
         let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)
             .map_err(|error| error.to_string())?;
-        file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|error| error.to_string())?;
-        fs::rename(&temporary, &path).map_err(|error| error.to_string())?;
+        // From here the pending file is ours: a failure removes it, or every later decision
+        // write would fail on create_new and the handover could never be decided again.
+        let staged = file
+            .write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .and_then(|_| fs::rename(&temporary, &path));
+        if let Err(error) = staged {
+            let _ = fs::remove_file(&temporary);
+            return Err(error.to_string());
+        }
+        // The rename made the decision visible: the successor reads it from here on. A failed
+        // directory fsync only weakens durability across a host crash, so it must not be reported
+        // as "no decision" - the caller would resume serving while the successor owns the sessions.
         #[cfg(unix)]
-        fs::File::open(path.parent().ok_or("Missing transaction parent")?)
-            .and_then(|directory| directory.sync_all()).map_err(|error| error.to_string())?;
+        if let Err(error) = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("Missing transaction parent"))
+            .and_then(fs::File::open)
+            .and_then(|directory| directory.sync_all())
+        {
+            tracing::warn!(%error, path = %path.display(), "Handover decision is visible but its directory fsync failed");
+        }
         Ok(())
     }
 
@@ -1468,6 +1546,7 @@ impl HandoverManager {
             shutdown_requested: AtomicBool::new(false),
             client_abort_tx,
             commit_notify_tx: Arc::new(Mutex::new(None)),
+            commit_reply: Mutex::new(None),
             commit_callbacks: Arc::new(Mutex::new(Vec::new())),
             supervisor_lease: RwLock::new(None),
             handed_supervisor_lease: Mutex::new(None),
@@ -1482,6 +1561,15 @@ impl HandoverManager {
 
     pub fn subscribe_client_abort(&self) -> broadcast::Receiver<()> {
         self.client_abort_tx.subscribe()
+    }
+
+    /// A CommitHandover request handler is about to commit and will answer it: a committed v5
+    /// predecessor exits only once the returned sender is used or dropped, bounded by
+    /// [COMMIT_REPLY_DEADLINE].
+    pub(crate) fn expect_commit_reply(&self) -> oneshot::Sender<()> {
+        let (sent, reply) = oneshot::channel();
+        *self.commit_reply.lock() = Some(reply);
+        sent
     }
 
     pub fn set_commit_notifier(&self, tx: oneshot::Sender<()>) {
@@ -1599,6 +1687,17 @@ impl HandoverManager {
         self.transferred_locals.lock().insert(session_id.to_owned());
     }
 
+    /// The legacy socket of the handover this daemon prepared, if any.
+    pub(crate) fn prepared_legacy_path(&self) -> Option<PathBuf> {
+        self.legacy_socket_path.read().clone()
+    }
+
+    /// Forgets one exported session whose transfer did not reach the successor.
+    #[cfg(unix)]
+    pub(crate) fn forget_transferred_local(&self, session_id: &str) {
+        self.transferred_locals.lock().remove(session_id);
+    }
+
     /// Forgets the exported set after an abort: the sessions are this daemon's again.
     pub(crate) fn clear_transferred_locals(&self) {
         self.transferred_locals.lock().clear();
@@ -1676,7 +1775,9 @@ impl HandoverManager {
             return Err(refusal);
         }
         let prior = *status;
-        if prior != HandoverStatus::Prepared && prior != HandoverStatus::Active {
+        // Only a prepared handover commits: an Active daemon has no legacy socket, so a commit
+        // there would record no decision and retire the only owner of every session.
+        if prior != HandoverStatus::Prepared || self.legacy_socket_path.read().is_none() {
             return Err(format!("Cannot commit v5 handover in state {prior:?}"));
         }
         *status = HandoverStatus::Committing;
@@ -2071,9 +2172,18 @@ impl HandoverManager {
 
         let legacy_path = self.legacy_socket_path.write().take();
         let retirement_action = self.retirement_action.read().clone();
+        // A handler answering this commit still has to release the transferred sessions and the
+        // vault writer lock and write CommitHandoverOk; exiting on a fixed delay cut that short.
+        let reply = self.commit_reply.lock().take();
         if tokio::runtime::Handle::try_current().is_ok() {
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if let Some(reply) = reply {
+                    if tokio::time::timeout(COMMIT_REPLY_DEADLINE, reply).await.is_err() {
+                        tracing::warn!("CommitHandoverOk was not written within {COMMIT_REPLY_DEADLINE:?}; retiring anyway");
+                    }
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
                 if let Some(path) = legacy_path {
                     let _ = fs::remove_file(&path);
                 }

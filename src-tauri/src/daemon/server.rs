@@ -155,6 +155,36 @@ fn adopt_transferred_ownership(
     Ok(())
 }
 
+/// The predecessor's decision after a CommitHandover that failed. When its answer was lost, the
+/// predecessor may still be draining or writing the decision, and reading "no decision" then
+/// would make this candidate abort a commit that is about to land: both daemons would then give
+/// the sessions up. So a lost answer re-reads the record, bounded by the predecessor's own drain
+/// and reply deadlines; an explicit refusal is final at once.
+#[cfg(unix)]
+async fn await_commit_decision(
+    legacy_path: &Path,
+    reply_lost: bool,
+) -> Result<Option<super::handover_transaction::HandoverState>, String> {
+    let deadline = tokio::time::Instant::now()
+        + if reply_lost {
+            super::handover::COMMIT_DRAIN_DEADLINE + super::handover::COMMIT_REPLY_DEADLINE
+        } else {
+            Duration::ZERO
+        };
+    loop {
+        let path = legacy_path.to_path_buf();
+        let decision = crate::ipc::run_blocking(move || {
+            HandoverManager::recorded_decision(&path).map_err(crate::ipc::IpcError::internal)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        if decision.is_some() || tokio::time::Instant::now() >= deadline {
+            return Ok(decision);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Rolls back a handover whose CommitHandover did not land (the predecessor recorded no
 /// retirement): the adopted sessions are relinquished first, then the predecessor is told to
 /// abort. The abort is what resumes the readers it paused for the export; without it the
@@ -6495,6 +6525,9 @@ impl DaemonServer {
                 // Set when the request's expiry passed before CommitHandover: the candidate then
                 // aborts and exits 0, and the predecessor keeps serving (todo 8).
                 let mut expired_before_commit = false;
+                // The CommitHandover answer never arrived (timeout, closed connection): the
+                // predecessor may still be writing its decision.
+                let mut commit_reply_lost = false;
                 // The predecessor's authority descriptors, validated but not yet used. Dropping
                 // them only closes this process's copies: the predecessor keeps serving.
                 let mut received_authority: Option<crate::daemon::handover_socket::TransferredAuthority> = None;
@@ -6851,6 +6884,7 @@ impl DaemonServer {
                             legacy_socket_path: None,
                         })
                         .await
+                        .inspect_err(|_| commit_reply_lost = true)
                         .map_err(|e| format!("CommitHandover request failed: {e}"))?;
                     if !matches!(commit_resp, DaemonResponse::CommitHandoverOk) {
                         return Err(format!("CommitHandover failed: {commit_resp:?}"));
@@ -6871,12 +6905,13 @@ impl DaemonServer {
                 match transfer_outcome {
                     Ok((offered, accepted, restorable, commit_latency_ms)) => {
                         if let Some(authority) = received_authority.take() {
-                            if cross_rename {
-                                inherited_legacy_compat = Some(self.install_cross_rename_authority(authority)?);
-                                cross_rename_locks_installed = true;
-                            } else {
-                                inherited_canonical = Some(self.install_adopted_authority(authority)?);
-                            }
+                            self.install_committed_authority(
+                                authority,
+                                cross_rename,
+                                &mut inherited_legacy_compat,
+                                &mut cross_rename_locks_installed,
+                                &mut inherited_canonical,
+                            );
                             #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                             crate::daemon::qa_producers::note_authority_stage(
                                 "authority-adopted",
@@ -6958,21 +6993,19 @@ impl DaemonServer {
                     }
                     Err(reason) => {
                         if commit_started {
-                            let path = legacy_path.clone();
-                            let decision = crate::ipc::run_blocking(move ||
-                                HandoverManager::recorded_decision(&path).map_err(crate::ipc::IpcError::internal))
-                                .await.map_err(|error| error.to_string())?;
+                            let decision = await_commit_decision(&legacy_path, commit_reply_lost).await?;
                             if super::handover::resolve_commit(false, decision)
                                 == super::handover::CommitResolution::Owner
                             {
                                 tracing::info!("Recovered committed handover from recorded transaction decision");
                                 if let Some(authority) = received_authority.take() {
-                                    if cross_rename {
-                                        inherited_legacy_compat = Some(self.install_cross_rename_authority(authority)?);
-                                        cross_rename_locks_installed = true;
-                                    } else {
-                                        inherited_canonical = Some(self.install_adopted_authority(authority)?);
-                                    }
+                                    self.install_committed_authority(
+                                        authority,
+                                        cross_rename,
+                                        &mut inherited_legacy_compat,
+                                        &mut cross_rename_locks_installed,
+                                        &mut inherited_canonical,
+                                    );
                                 }
                                 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                                 crate::daemon::qa_producers::note_authority_stage("authority-recovered", &self.handover_manager).await;
@@ -7463,7 +7496,14 @@ impl DaemonServer {
         // Every start adopts every route in the manifest, handover or not (todo 8): routes are
         // direct, so a successor talks to each generation that still owns sessions over that
         // generation's own legacy socket. adopt_routes_from_manifest skips peers already added.
-        self.session_router.adopt_routes_from_manifest().await?;
+        if let Err(error) = self.session_router.adopt_routes_from_manifest().await {
+            // A committed successor already owns the adopted sessions; ending its start here
+            // would kill them, so only the routes to older generations are lost.
+            if handover_from.is_none() {
+                return Err(error);
+            }
+            tracing::error!(%error, "Could not adopt the handover routes after a committed handover");
+        }
         // Routes a daemon from before the rename wrote live in its own runtime dir.
         if let Some(legacy_manifest) = get_legacy_runtime_dir().map(|dir| dir.join("handover_routes.json")) {
             // Only a pre-rename daemon writes this file; a bad one must not stop this start.
@@ -7866,6 +7906,7 @@ impl DaemonServer {
                                 .await.err().map(daemon_error)
                         } else { None }
                     } else { None };
+                    let mut commit_reply_sent: Option<tokio::sync::oneshot::Sender<()>> = None;
                     let resp = match req {
                 _ if busy_refusal.is_some() => busy_refusal.take().expect("checked above"),
                 _ if recovery_refusal.is_some() => recovery_refusal.expect("checked above"),
@@ -10010,6 +10051,7 @@ impl DaemonServer {
                             Ok((legacy_path, active_sessions, listener)) => {
                                 let legacy_path_str = legacy_path.to_string_lossy().into_owned();
                                 Arc::clone(self).spawn_legacy_listener(listener);
+                                Arc::clone(self).abandon_handover_if_never_transferred();
                                 DaemonResponse::PrepareHandoverOk {
                                     legacy_socket_path: legacy_path_str,
                                     active_sessions,
@@ -10027,7 +10069,12 @@ impl DaemonServer {
                 }
                 #[cfg(unix)]
                 Ok(DaemonRequest::TransferSessions { handover_socket_path }) => {
-                    {
+                    let status = self.handover_manager.status();
+                    if status != super::handover::HandoverStatus::Prepared {
+                        // Exporting pauses every reader: without a prepared handover nothing would
+                        // ever commit or abort it, and every session would freeze here.
+                        handover_failure_response(None, format!("Cannot transfer sessions in state {status:?}"))
+                    } else {
                         crate::daemon::handover_request::note_transfer_started();
                         if let Err(e) = self.persist_remote_sessions_at(self.remote_sessions_path.clone()).await {
                             daemon_error(format!("Failed to persist remote sessions before handover: {e}"))
@@ -10077,6 +10124,8 @@ impl DaemonServer {
                                                         .await;
                                                     }
                                                     Err(error) => {
+                                                        // Not the successor's: it stays out of the decision's inventory.
+                                                        self.handover_manager.forget_transferred_local(&session_id);
                                                         tracing::error!(
                                                             session_id = %session_id,
                                                             %error,
@@ -10197,6 +10246,10 @@ impl DaemonServer {
                         tracing::warn!("Injected fault: CommitHandoverOk dropped before the decision");
                         break;
                     }
+                    // A committed v5 predecessor exits once this handler has released the
+                    // transferred sessions and the vault writer and written its answer (or given
+                    // up): the sender is dropped at the end of this request.
+                    commit_reply_sent = Some(manager.expect_commit_reply());
                     match crate::ipc::run_blocking(move || {
                         manager.commit_handover(&service).map_err(crate::ipc::IpcError::internal)
                     }).await {
@@ -10509,6 +10562,9 @@ impl DaemonServer {
             let _ = write_half.flush().await;
             if matches!(resp, DaemonResponse::ProtocolMismatch { .. }) {
                 break;
+            }
+            if let Some(sent) = commit_reply_sent.take() {
+                let _ = sent.send(());
             }
             if should_check_retirement {
                 self.handover_manager
@@ -10941,6 +10997,31 @@ impl DaemonServer {
         Ok(Some(listener))
     }
 
+    #[cfg(unix)]
+    fn install_committed_authority(
+        &self,
+        authority: crate::daemon::handover_socket::TransferredAuthority,
+        cross_rename: bool,
+        legacy_compat: &mut Option<std::os::unix::net::UnixListener>,
+        cross_rename_locks_installed: &mut bool,
+        canonical: &mut Option<std::os::unix::net::UnixListener>,
+    ) {
+        // The decision is Retired: this daemon owns the adopted sessions and the predecessor is
+        // exiting. Failing the start here would kill every one of them, so a refused authority
+        // falls back to the ordinary lock-and-bind path below, which waits out the predecessor.
+        let installed = if cross_rename {
+            self.install_cross_rename_authority(authority).map(|listener| {
+                *legacy_compat = Some(listener);
+                *cross_rename_locks_installed = true;
+            })
+        } else {
+            self.install_adopted_authority(authority).map(|listener| *canonical = Some(listener))
+        };
+        if let Err(error) = installed {
+            tracing::error!(%error, "Committed handover: the transferred authority was refused; acquiring locks and binding instead");
+        }
+    }
+
     /// Takes over the authority of a predecessor from before the rename, whose locks are the
     /// persistent lock and the legacy dir's `daemon.lock`. The persistent lock plus a freshly
     /// taken canonical `daemon.lock` become this daemon's lock files, the legacy lock is kept for
@@ -11166,12 +11247,12 @@ impl DaemonServer {
                 }
             }
             if let Err(e) = cmd.spawn() {
-                // The canonical listener is already gone by this point. Abandoning the loop
-                // here would strand every live session with no reachable socket, so keep
-                // serving the legacy peer instead of returning.
-                tracing::error!(
-                    "Failed to spawn new daemon for handover: {e}; continuing to serve legacy socket"
-                );
+                // No successor will ever transfer or decide: leave Prepared now instead of
+                // refusing every new session until the abandon timer fires.
+                tracing::error!("Failed to spawn new daemon for handover: {e}; predecessor stays the owner");
+                drop(listener);
+                self.abandon_prepared_handover(get_runtime_dir()).await;
+                return;
             }
 
             while let Ok((stream, _)) = listener.accept().await {
@@ -11249,6 +11330,7 @@ impl DaemonServer {
         };
 
         Arc::clone(self).spawn_legacy_handover_daemon(legacy_path, listener, target_exe);
+        Arc::clone(self).abandon_handover_if_never_transferred();
 
         DaemonResponse::UpgradeScheduled
     }

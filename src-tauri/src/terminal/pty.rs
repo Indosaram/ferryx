@@ -2105,6 +2105,15 @@ impl PtyManager {
                 "PTY session '{session_id}' reader did not park for handover; source retained"
             )));
         }
+        // The hub snapshot must hold every chunk the reader already sent, or the successor reuses
+        // their sequence numbers. The output pump publishes them; a pump that cannot catch up in
+        // time leaves the session here rather than exporting a snapshot with a hole.
+        if !session.await_output_published(EXPORT_READER_PARK_TIMEOUT) {
+            session.resume_reader();
+            return Err(PtyError::Other(format!(
+                "PTY session '{session_id}' output was not published before handover; source retained"
+            )));
+        }
         match session.export_for_transfer_with_hub(hub) {
             Ok(export) => Ok(export),
             // A failed export leaves the session untouched and the predecessor keeps serving it, so
@@ -2114,6 +2123,11 @@ impl PtyManager {
                 Err(error)
             }
         }
+    }
+
+    /// The publish ack of `session_id`'s output channel, for the task that pumps it into the hub.
+    pub(crate) fn take_publish_ack(&self, session_id: &str) -> Option<super::session::OutputPublishAck> {
+        self.get_session(session_id).map(|session| session.take_publish_ack())
     }
 
     /// Resumes readers for all registered sessions that were paused.

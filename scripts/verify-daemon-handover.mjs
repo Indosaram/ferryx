@@ -16,6 +16,12 @@ const verifyAgentState = process.argv.includes("--agent-state");
 // must leave a durable legacy route. `--v5` asserts the ownership-transfer contract instead
 // (predecessor retires immediately, no legacy route).
 const v5Mode = process.argv.includes("--v5");
+// The revision a default build speaks: the first `DAEMON_PROTOCOL_VERSION` arm in protocol.rs.
+const PROTOCOL_VERSION = Number(
+  (await readFile(new URL("../src-tauri/src/daemon/protocol.rs", import.meta.url), "utf8")).match(
+    /pub const DAEMON_PROTOCOL_VERSION: u32 = (\d+);/,
+  )[1],
+);
 const root = await mkdtemp("/tmp/fx-handover-");
 const runtime = path.join(root, "runtime");
 const canonical = path.join(runtime, "daemon.sock");
@@ -112,9 +118,8 @@ async function connect(socketPath) {
     socket.write(`${JSON.stringify(request)}\n`);
     return response;
   };
-  // Must match `DAEMON_PROTOCOL_VERSION` in src-tauri/src/daemon/protocol.rs; the daemon answers a
-  // stale handshake with `protocolMismatch` instead of `handshakeOk`.
-  const handshake = await call({ type: "handshake", version: 5 });
+  // The daemon answers a stale handshake with `protocolMismatch` instead of `handshakeOk`.
+  const handshake = await call({ type: "handshake", version: PROTOCOL_VERSION });
   assert.equal(handshake.type, "handshakeOk", JSON.stringify(handshake));
   ownedPids.add(handshake.pid);
   return {

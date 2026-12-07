@@ -172,7 +172,7 @@ async fn persistent_handover_busy_keeps_its_code_and_reports_nothing_written() {
     }));
     let client = daemon.client();
     let error = tokio::time::timeout(
-        Duration::from_secs(5),
+        super::HANDOVER_BUSY_RETRY_BUDGET + Duration::from_secs(5),
         client.write_terminal("busy-session", b"x".to_vec()),
     )
     .await
@@ -184,7 +184,7 @@ async fn persistent_handover_busy_keeps_its_code_and_reports_nothing_written() {
     assert_eq!(details["kind"], "busy");
 
     let error = tokio::time::timeout(
-        Duration::from_secs(5),
+        super::HANDOVER_BUSY_RETRY_BUDGET + Duration::from_secs(5),
         client.resize_terminal("busy-session", 80, 24),
     )
     .await

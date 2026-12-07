@@ -72,13 +72,18 @@ pub(crate) fn own_generation_key() -> Option<String> {
     })
 }
 
-/// Counts TransferSessions requests this process has served. Kept as an operational counter for
-/// handover diagnostics; it no longer gates the expired-request rollback, because a candidate
-/// that exported sessions and then died must still be abandoned by the predecessor.
+/// Counts TransferSessions requests this process has served. It does not gate the control
+/// channel's expired-request rollback, because a candidate that exported sessions and then died
+/// must still be abandoned there; a handover prepared without a request (no expiry) is abandoned
+/// only while it stays at zero (`abandon_handover_if_never_transferred`).
 static TRANSFERS_STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn note_transfer_started() {
     TRANSFERS_STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn transfers_started() -> u64 {
+    TRANSFERS_STARTED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Writes the request atomically with mode 0600.

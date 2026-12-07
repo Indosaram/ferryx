@@ -552,6 +552,22 @@ impl PtyReaderPhase {
     }
 }
 
+/// Held by the output pump of one session: one `published` per chunk it took from the output channel.
+pub(crate) struct OutputPublishAck {
+    in_flight: Arc<AtomicU64>,
+    park: Arc<(Mutex<()>, parking_lot::Condvar)>,
+}
+
+impl OutputPublishAck {
+    pub(crate) fn published(&self) {
+        if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // Under the park mutex, so an export checking the count cannot miss this wake.
+            let _park = self.park.0.lock();
+            self.park.1.notify_all();
+        }
+    }
+}
+
 /// A PTY reader's completion: resolves when the reader thread returns.
 ///
 /// The reader runs on a dedicated OS thread rather than on the runtime's blocking pool, so this is
@@ -620,6 +636,14 @@ pub struct PtySession {
     /// release into that flag let a close pass stage 1 with the reader still parked.
     pause_released: Arc<AtomicBool>,
     reader_park: Arc<(Mutex<()>, parking_lot::Condvar)>,
+    /// Chunks the reader has handed to the output channel that the output pump has not yet
+    /// published to the hub. A handover snapshot taken while this is non-zero would miss bytes the
+    /// reader already took off the master, and the successor's first output would then reuse
+    /// their sequence numbers.
+    output_in_flight: Arc<AtomicU64>,
+    /// Set once an output pump took this session's [OutputPublishAck]; without a pump nothing
+    /// publishes, so the export has nothing to wait for.
+    publish_ack_attached: AtomicBool,
     /// The TERM grace the close that claimed this session is running, kept at the MAXIMUM over every
     /// close that claimed it.
     ///
@@ -951,6 +975,8 @@ impl PtySession {
         let reader_park_task = Arc::clone(&reader_park);
         let reader_phase = Arc::new(AtomicU64::new(PtyReaderPhase::Starting.as_raw()));
         let reader_phase_task = Arc::clone(&reader_phase);
+        let output_in_flight = Arc::new(AtomicU64::new(0));
+        let output_in_flight_task = Arc::clone(&output_in_flight);
         // The reader owns its own OS thread, never a thread of the runtime's blocking pool: it parks
         // in `read()` for the whole life of the session, and a pool thread held that way is one the
         // close path's own blocking work - the master release above all - would queue behind.
@@ -1001,8 +1027,12 @@ impl PtySession {
                         reader_phase_task.store(PtyReaderPhase::AfterRead.as_raw(), Ordering::Release);
                         record_output_millis(&task_last_output_at);
                         crate::terminal::metrics::record_pty_read(&metrics_session_id, n);
+                        // Counted before the phase is published: an export that accepts a
+                        // before-send reader must already see this chunk as unpublished.
+                        output_in_flight_task.fetch_add(1, Ordering::AcqRel);
                         reader_phase_task.store(PtyReaderPhase::BeforeSend.as_raw(), Ordering::Release);
                         if reader_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                            output_in_flight_task.fetch_sub(1, Ordering::AcqRel);
                             tracing::info!(session_id = %metrics_session_id, "PTY reader ended: output receiver dropped");
                             break;
                         }
@@ -1111,6 +1141,8 @@ impl PtySession {
             reader_paused,
             pause_released,
             reader_park,
+            output_in_flight,
+            publish_ack_attached: AtomicBool::new(false),
             close_grace: Arc::new(Mutex::new(None)),
         })
     }
@@ -1433,6 +1465,42 @@ impl PtySession {
 
     pub fn is_reader_paused(&self) -> bool {
         self.reader_paused.load(Ordering::Acquire)
+    }
+
+    /// Hands the task that publishes this session's output channel into the hub the ack it calls
+    /// after each publish, so a handover export can wait until the hub holds every chunk the reader
+    /// already took off the master.
+    pub(crate) fn take_publish_ack(&self) -> OutputPublishAck {
+        self.publish_ack_attached.store(true, Ordering::Release);
+        OutputPublishAck {
+            in_flight: Arc::clone(&self.output_in_flight),
+            park: Arc::clone(&self.reader_park),
+        }
+    }
+
+    /// Wait, bounded, until every chunk the reader sent has been published to the hub. `true` at
+    /// once when no output pump publishes this session, because then nothing would ever publish it.
+    ///
+    /// The export needs this after the park: a parked reader takes nothing more off the master, but
+    /// chunks it sent before parking may still sit in the output channel. A hub snapshot taken then
+    /// misses them, the successor's reader starts its sequence where the snapshot ended, and its
+    /// first chunks would reuse sequence numbers a client already saw from this daemon.
+    pub fn await_output_published(&self, timeout: Duration) -> bool {
+        if !self.publish_ack_attached.load(Ordering::Acquire) {
+            return true;
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        let mut park = self.reader_park.0.lock();
+        loop {
+            if self.output_in_flight.load(Ordering::Acquire) == 0 {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let _ = self.reader_park.1.wait_for(&mut park, deadline - now);
+        }
     }
 
     /// Record the TERM grace a close is about to run on this session.
@@ -2494,6 +2562,8 @@ impl PtySession {
         let reader_park_task = Arc::clone(&reader_park);
         let reader_phase = Arc::new(AtomicU64::new(PtyReaderPhase::Starting.as_raw()));
         let reader_phase_task = Arc::clone(&reader_phase);
+        let output_in_flight = Arc::new(AtomicU64::new(0));
+        let output_in_flight_task = Arc::clone(&output_in_flight);
 
         // Dedicated thread, for the same reason the spawned reader has one: an adopted reader also
         // parks in `read()` for the whole life of the session.
@@ -2542,8 +2612,12 @@ impl PtySession {
                         reader_phase_task.store(PtyReaderPhase::AfterRead.as_raw(), Ordering::Release);
                         record_output_millis(&task_last_output_at);
                         crate::terminal::metrics::record_pty_read(&metrics_session_id, n);
+                        // Counted before the phase is published: an export that accepts a
+                        // before-send reader must already see this chunk as unpublished.
+                        output_in_flight_task.fetch_add(1, Ordering::AcqRel);
                         reader_phase_task.store(PtyReaderPhase::BeforeSend.as_raw(), Ordering::Release);
                         if reader_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                            output_in_flight_task.fetch_sub(1, Ordering::AcqRel);
                             tracing::info!(session_id = %metrics_session_id, "adopted PTY reader ended: output receiver dropped");
                             break;
                         }
@@ -2642,6 +2716,8 @@ impl PtySession {
             reader_paused,
             pause_released,
             reader_park,
+            output_in_flight,
+            publish_ack_attached: AtomicBool::new(false),
             close_grace: Arc::new(Mutex::new(None)),
         };
 

@@ -1459,8 +1459,11 @@ pub(crate) fn upgrade_route(hello: Option<&crate::daemon::control::HelloReply>) 
 const UPGRADE_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// How long a local write or resize refused with HANDOVER_BUSY is retried. The refusal is given
-/// only while a handover commit is decided, and nothing was written.
-const HANDOVER_BUSY_RETRY_BUDGET: Duration = Duration::from_secs(2);
+/// only while a handover commit is decided, and nothing was written. The commit may hold that
+/// gate for its whole in-flight drain, so a shorter budget would fail keystrokes the commit
+/// would have let through.
+const HANDOVER_BUSY_RETRY_BUDGET: Duration =
+    crate::daemon::handover::COMMIT_DRAIN_DEADLINE.saturating_add(Duration::from_secs(1));
 
 /// The error a daemon `Error` reply to a local write or resize is reported as. The daemon's code
 /// is kept; a HANDOVER_BUSY refusal is marked retryable with nothing written.
@@ -9787,6 +9790,7 @@ mod local_split_transport_tests {
         predecessor.handover_manager.set_retirement_action(move || {
             retired_tx.lock().unwrap().take().unwrap().send(()).unwrap();
         });
+        predecessor.handover_manager.force_prepared_for_test(fixture.root.path().join("legacy.sock"));
         predecessor.handover_manager.commit_handover_v5(&Arc::new(crate::terminal::TerminalService::default())).unwrap();
         tokio::time::timeout(Duration::from_secs(3), retired_rx).await.unwrap().unwrap();
         let peer = async {

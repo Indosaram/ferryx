@@ -1726,6 +1726,8 @@ async fn test_transfer_sessions_excludes_remote_sessions_from_handover() {
         .list_sessions()
         .contains(&remote_id.to_string()));
 
+    // TransferSessions is only served while a handover is prepared.
+    server.handover_manager.force_prepared_for_test(dir.path().join("legacy.sock"));
     let handover_path = dir.path().join("test_handover.sock");
     let listener = crate::daemon::handover_socket::HandoverSocketListener::bind(&handover_path)
         .expect("handover socket bind must succeed");

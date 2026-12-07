@@ -906,6 +906,7 @@ impl TerminalService {
         let reply_service = self.clone();
         let lifecycle = Arc::clone(&self.lifecycle);
         let session_id_clone = session_id.clone();
+        let publish_ack = self.pty_manager.take_publish_ack(&session_id);
         tokio::spawn(async move {
             let _lifecycle_tx = lifecycle_tx;
             while let Some(chunk) = pty_rx.recv().await {
@@ -917,6 +918,9 @@ impl TerminalService {
                     output_hub.publish_with_replies(&session_id_clone, chunk, read_unix_micros)
                 {
                     spawn_program_status_replies(&reply_service, &session_id_clone, replies);
+                }
+                if let Some(ack) = &publish_ack {
+                    ack.published();
                 }
             }
             crate::terminal::metrics::clear_pty_read_timestamps(&session_id_clone);
@@ -950,6 +954,7 @@ impl TerminalService {
         let output_hub = Arc::clone(&self.output_hub);
         let reply_service = self.clone();
         let lifecycle = Arc::clone(&self.lifecycle);
+        let publish_ack = self.pty_manager.take_publish_ack(&session_id);
         tokio::spawn(async move {
             while let Some(chunk) = pty_rx.recv().await {
                 let read_unix_micros = crate::terminal::metrics::take_pty_read_timestamp(
@@ -960,6 +965,9 @@ impl TerminalService {
                     output_hub.publish_with_replies(&session_id, chunk, read_unix_micros)
                 {
                     spawn_program_status_replies(&reply_service, &session_id, replies);
+                }
+                if let Some(ack) = &publish_ack {
+                    ack.published();
                 }
             }
             crate::terminal::metrics::clear_pty_read_timestamps(&session_id);
@@ -1484,6 +1492,41 @@ mod paste_cancel_tests {
         }
         assert!(matches!(registry.begin("s"), Err(PtyError::InputError { bytes_written: 0, .. })));
         assert_eq!(registry.records.lock().len(), MAX_PASTE_RECORDS);
+    }
+
+    /// A handover export must not snapshot the hub while chunks the reader already took off the
+    /// master still wait in the output channel: the successor would continue the sequence from the
+    /// snapshot and reuse the numbers of those chunks. `yes` keeps the channel busy, so the export
+    /// below runs with chunks in flight; once it returns, the hub has published nothing past the
+    /// snapshot and nothing is left to publish.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_export_snapshot_holds_every_chunk_the_reader_already_sent() {
+        let service = TerminalService::default();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "exec yes"]);
+        let (id, rx) = service.pty_manager().spawn(cmd, 80, 24).unwrap();
+        let (_id, _lifecycle) = service.register_output(id.clone(), rx, 80, 24);
+        let session = service.get_session(&id).unwrap();
+        let hub = service.output_hub();
+        let (_history, mut chunks) = hub.subscribe(&id).expect("hub session");
+        chunks.recv().await.expect("the pump publishes output");
+
+        let export = service.pty_manager().export_session(&id).expect("export");
+        let snapshot = export.hub_snapshot.as_ref().expect("hub snapshot");
+        assert!(
+            session.await_output_published(std::time::Duration::ZERO),
+            "chunks left unpublished after the export"
+        );
+        assert_eq!(
+            hub.session_next_sequence(&id),
+            Some(snapshot.next_sequence),
+            "the hub published chunks the snapshot does not hold"
+        );
+
+        drop(export);
+        service.pty_manager().resume_paused_readers();
+        service.close_session(&id).await.unwrap();
     }
 
     #[cfg(target_os = "linux")]

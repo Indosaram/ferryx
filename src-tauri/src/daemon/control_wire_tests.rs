@@ -175,6 +175,34 @@ async fn rejected_commit_after_reader_pause_keeps_the_session_on_the_predecessor
     manager.close_session(&session_id).await.expect("close the resumed session");
 }
 
+/// TransferSessions pauses every exported reader, so a daemon without a prepared handover must
+/// refuse it: nothing would ever commit or abort, and the sessions would stay frozen.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transfer_sessions_is_refused_without_a_prepared_handover() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Arc::new(DaemonServer::new_with_paths(
+        Some(root.path().join("config")),
+        Some(root.path().join("auth")),
+    ));
+    let manager = server.terminal_service.pty_manager();
+    let (session_id, _output) = manager
+        .spawn(portable_pty::CommandBuilder::new("/bin/sh"), 80, 24)
+        .expect("spawn a local session");
+    let reply = data_exchange(
+        &server,
+        DaemonRequest::TransferSessions {
+            handover_socket_path: root.path().join("handover.sock").to_string_lossy().into_owned(),
+        },
+    )
+    .await;
+    assert!(!matches!(reply, DaemonResponse::TransferSessionsOk { .. }), "{reply:?}");
+    let session = manager.get_session(&session_id).expect("the session stays here");
+    assert!(!session.is_reader_paused(), "a refused transfer must not pause the reader");
+    assert!(server.handover_manager.transferred_locals().is_empty());
+    manager.close_session(&session_id).await.expect("close the session");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn stale_handover_expiry_timer_does_not_abandon_newer_prepared_request() {

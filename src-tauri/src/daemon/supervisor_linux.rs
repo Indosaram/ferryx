@@ -587,7 +587,7 @@ pub(crate) fn unit_loaded(systemctl: &dyn Systemctl, name: &str) -> bool {
 }
 
 /// Starts generation unit `name` when it is idle: writes `content` to `path`, reloads systemd when
-/// the file changed, then `start --no-block`. A busy unit gets no `systemctl` mutation and no
+/// the file changed, then `reset-failed` and `start --no-block`. A busy unit gets no `systemctl` mutation and no
 /// rewrite. Never `enable --now`, `restart` or `stop`. Returns whether a start was issued.
 pub(crate) fn ensure_generation_with(
     systemctl: &dyn Systemctl,
@@ -601,7 +601,11 @@ pub(crate) fn ensure_generation_with(
     if write_unit(content, path)? {
         systemctl.run(&["daemon-reload"])?;
     }
-    systemctl.run(&["start", "--no-block", &format!("{name}.service")])?;
+    let unit = format!("{name}.service");
+    // A unit its start limit stopped stays failed and refuses every start; clear it first.
+    // Best effort, exactly as start() does.
+    let _ = systemctl.run(&["reset-failed", &unit]);
+    systemctl.run(&["start", "--no-block", &unit])?;
     Ok(true)
 }
 
@@ -1470,6 +1474,7 @@ mod tests {
                 systemctl.mutations(),
                 [
                     call(&["daemon-reload"]),
+                    call(&["reset-failed", &format!("{name}.service")]),
                     call(&["start", "--no-block", &format!("{name}.service")]),
                 ],
                 "{state}"
@@ -1481,7 +1486,10 @@ mod tests {
         assert_eq!(ensure_generation_with(&systemctl, &name, &path, &content), Ok(true));
         assert_eq!(
             systemctl.mutations(),
-            [call(&["start", "--no-block", &format!("{name}.service")])]
+            [
+                call(&["reset-failed", &format!("{name}.service")]),
+                call(&["start", "--no-block", &format!("{name}.service")]),
+            ]
         );
         for call in systemctl.calls() {
             for forbidden in ["--now", "restart", "stop", "enable", "disable", "kill"] {
@@ -1580,7 +1588,11 @@ mod tests {
         assert_eq!(ensure_generation_with(&systemctl, &name, &path, &render(STAGED)), Ok(true));
         assert_eq!(
             systemctl.mutations(),
-            [call(&["daemon-reload"]), call(&["start", "--no-block", &format!("{name}.service")])]
+            [
+                call(&["daemon-reload"]),
+                call(&["reset-failed", &format!("{name}.service")]),
+                call(&["start", "--no-block", &format!("{name}.service")]),
+            ]
         );
         // Opt-out after the start disables it again without stopping it.
         let systemctl = FakeSystemctl::with_states(&[(&name, "active")]);
