@@ -253,6 +253,7 @@ import { enqueueStrictPersistence } from "./lib/persistenceQueue";
 import { workspaceReducer, requestLocalRecoveryAdmission, localRecoveryBlockReason, type LocalRecoveryAdmissionResult, type WorkspaceAction } from "./state/workspaceStore";
 import {
   createBrowserPaneContent,
+  createMailPaneContent,
   createRemoteDesktopPaneContent,
   type NotificationTarget,
   type PaneContent,
@@ -1325,6 +1326,7 @@ function WorkspaceApp({
     setTabPinned,
     focusPane,
     setPaneView,
+    togglePaneExpanded,
     setPaneRatio,
     setTabGroupRatio,
     equalizePaneRun,
@@ -3056,6 +3058,16 @@ function WorkspaceApp({
       persistSidebarOpen(true);
     }
   }, [isSidebarOpen]);
+  // Mail is a tab on the workspace surface, not an Activity Mode of its own. From Browser or
+  // Remote Desktop mode that surface is hidden, so the rail button must bring it back first or the
+  // tab it activates is painted somewhere the user cannot see.
+  const handleOpenMail = useCallback(() => {
+    if (activityMode !== "worktrees") {
+      setActivityMode("worktrees");
+      saveActivityMode("worktrees");
+    }
+    openMailTab();
+  }, [activityMode, openMailTab]);
   const [revealGroupRequest, setRevealGroupRequest] = useState<{ groupId: string; id: number } | null>(null);
   const revealGroupRequestIdRef = useRef(0);
   const [deleteTarget, setDeleteTarget] = useState<Worktree | null>(null);
@@ -3296,6 +3308,17 @@ function WorkspaceApp({
     }
     focusPane(tabId, leafId);
   }, [focusPane, recordContinuityIntent]);
+  /**
+   * Pane zoom: the leaf covers its tab and its siblings stay mounted but hidden, so a browser,
+   * remote desktop, mail or terminal pane all reach a full-screen form without unmounting. With
+   * no explicit leaf the tab's focused leaf toggles, which is what the shortcut uses.
+   */
+  const handleTogglePaneExpanded = useCallback(
+    (tabId: string, leafId: string) => {
+      togglePaneExpanded(tabId, leafId);
+    },
+    [togglePaneExpanded],
+  );
   // Pane frames and tab dots draw the daemon's group for each pane's session (groupOf).
   const paneActivityBySessionId = useMemo(
     () => Object.keys(attentionBySessionId).length === 0
@@ -4485,6 +4508,22 @@ function WorkspaceApp({
     [reportRuntimeError, splitPane],
   );
 
+  /**
+   * Pane zoom shortcut: toggles the focused leaf of the active tab. Siblings stay mounted, so the
+   * zoom works identically for a terminal, browser, remote desktop or mail pane.
+   */
+  const handleToggleExpandedActive = useCallback(() => {
+    if (activeRemoteHostRef.current) return;
+    const currentState = stateRef.current;
+    const activeTab = currentState.layout.tabs.find((tab) => tab.id === currentState.layout.activeTabId) ?? currentState.layout.tabs[0];
+    if (!activeTab) return;
+    const activeLayout = currentState.layout.layoutsByTabId?.[activeTab.id];
+    if (!activeLayout || activeLayout.root.type === "leaf") return;
+    const activeLeafId = activeLayout.activeLeafId ?? collectLeafIds(activeLayout.root)[0];
+    if (!activeLeafId) return;
+    togglePaneExpanded(activeTab.id, activeLeafId);
+  }, [togglePaneExpanded]);
+
   const handleUnsplitActive = useCallback(() => {
     if (activeRemoteHostRef.current) return;
     const currentState = stateRef.current;
@@ -5277,6 +5316,17 @@ function WorkspaceApp({
   );
 
   /**
+   * Pane toolbar: put the mail client beside this pane. Unlike a browser or a remote desktop, mail
+   * needs no session or host, so the split cannot be refused and has no failure path.
+   */
+  const handleSplitWithMail = useCallback(
+    (tabId: string, leafId: string, direction: PaneDirection) => {
+      void splitPane(tabId, leafId, direction, { content: createMailPaneContent() }).catch(reportRuntimeError);
+    },
+    [reportRuntimeError, splitPane],
+  );
+
+  /**
    * The command palette has no pane to point at, so it resolves the same target a keyboard split
    * does: the focused leaf of the active terminal tab, falling back to the most recent terminal tab
    * because Browser and Remote Desktop mode can own the active tab with no terminal in it.
@@ -5310,6 +5360,15 @@ function WorkspaceApp({
     }
     handleSplitWithRemoteDesktop(target.tabId, target.leafId, "horizontal");
   }, [handleSplitWithRemoteDesktop, paletteSplitTarget, refuseTerminalOpen]);
+
+  const handlePaletteSplitWithMail = useCallback(() => {
+    const target = paletteSplitTarget();
+    if (!target) {
+      refuseTerminalOpen("no-terminal-tab", "Mail pane was not opened: there is no terminal pane to split.");
+      return;
+    }
+    handleSplitWithMail(target.tabId, target.leafId, "horizontal");
+  }, [handleSplitWithMail, paletteSplitTarget, refuseTerminalOpen]);
 
   /**
    * Remote Desktop surfaces that name a machine (the activity sidebar row, a canvas host tab):
@@ -6149,6 +6208,7 @@ function WorkspaceApp({
         "terminal.splitRight": () => handleSplitActive("horizontal"),
         "terminal.splitDown": () => handleSplitActive("vertical"),
         "terminal.unsplit": handleUnsplitActive,
+        "terminal.togglePaneExpanded": handleToggleExpandedActive,
         "terminal.focusNext": browserShortcutsActive ? undefined : () => handleCyclePaneFocus(1),
         "terminal.focusPrevious": browserShortcutsActive ? undefined : () => handleCyclePaneFocus(-1),
         "terminal.focusLeft": browserShortcutsActive ? undefined : () => handleDirectionalPaneFocus("left"),
@@ -6458,7 +6518,7 @@ function WorkspaceApp({
         sidebarOpen={isSidebarOpen}
         onToggleSidebar={toggleSidebar}
         onOpenResources={() => setIsResourcesOpen(true)}
-        onOpenMail={openMailTab}
+        onOpenMail={handleOpenMail}
         mailBadge={mailUnreadCount > 0 ? mailUnreadCount : null}
         onOpenSettings={handleOpenSettings}
         isMac={isMacPlatform}
@@ -6700,6 +6760,7 @@ function WorkspaceApp({
             onSplitPane={handleSplitPane}
             onSplitWithBrowser={handleSplitWithBrowser}
             onSplitWithRemoteDesktop={handleSplitWithRemoteDesktop}
+            onSplitWithMail={handleSplitWithMail}
             onClosePane={handleClosePane}
             onDetachBrowserPane={handleDetachBrowserPane}
             onOpenBrowserFullscreen={handleOpenBrowserFullscreen}
@@ -6707,6 +6768,7 @@ function WorkspaceApp({
             onSetRatio={setPaneRatio}
             onSetGroupRatio={setTabGroupRatio}
             onEqualizePaneRun={equalizePaneRun}
+            onTogglePaneExpanded={handleTogglePaneExpanded}
             onEqualizeGroupRun={equalizeTabGroupRun}
             onSwapPanes={swapPanes}
             onFocusPane={handleContinuityFocusPane}
@@ -6759,7 +6821,8 @@ function WorkspaceApp({
           onNewWindow={isNativeRuntime ? handleNewWindow : undefined}
           onSplitWithBrowser={handlePaletteSplitWithBrowser}
           onSplitWithRemoteDesktop={handlePaletteSplitWithRemoteDesktop}
-          onOpenMail={openMailTab}
+          onSplitWithMail={handlePaletteSplitWithMail}
+          onOpenMail={handleOpenMail}
           appearance={{ ...paletteAppearance, onOpen: () => handleOpenSettings("appearance") }}
           onClose={handleCloseCommandPalette}
         />

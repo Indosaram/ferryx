@@ -854,7 +854,7 @@ export function pruneTabWithoutSessions(
   const activeLeafId = tabLayout.activeLeafId && leafIdSet.has(tabLayout.activeLeafId)
     ? tabLayout.activeLeafId
     : (leafIds[0] ?? tabLayout.activeLeafId);
-  const expandedLeafId = tabLayout.expandedLeafId && leafIdSet.has(tabLayout.expandedLeafId)
+  const expandedLeafId = leafIds.length > 1 && tabLayout.expandedLeafId && leafIdSet.has(tabLayout.expandedLeafId)
     ? tabLayout.expandedLeafId
     : null;
   return {
@@ -1157,7 +1157,12 @@ function normalizeLayoutInternal(state: LayoutState, force: boolean): LayoutStat
     if (existing) {
       const leaves = collectLeafIds(existing.root);
       const activeLeafId = leaves.includes(existing.activeLeafId ?? "") ? existing.activeLeafId : leaves[0] ?? null;
-      const expandedLeafId = leaves.includes(existing.expandedLeafId ?? "") ? existing.expandedLeafId : null;
+      // A single leaf already fills the tab, so an expanded leaf left behind by a closed sibling would
+      // outlive its meaning: the zoomed pane has no divider to restore and a later split would open
+      // hidden behind it. Normalization is the one choke point every layout mutation passes through.
+      const expandedLeafId = leaves.length > 1 && leaves.includes(existing.expandedLeafId ?? "")
+        ? existing.expandedLeafId
+        : null;
       const defaultContent = defaultContentForTab(tab);
 
       const contentsByLeafId: Record<string, PaneContent> = {};
@@ -1347,7 +1352,7 @@ function isNormalizedLayoutState(state: LayoutState): boolean {
     const expandedLeafId = layout.expandedLeafId;
     // A focus or zoom that names a removed leaf leaves the tab rendering an invisible pane.
     if (activeLeafId === null || !leaves.includes(activeLeafId)) return false;
-    if (expandedLeafId !== null && !leaves.includes(expandedLeafId)) return false;
+    if (expandedLeafId !== null && (!leaves.includes(expandedLeafId) || leaves.length < 2)) return false;
     return leaves.every((leafId) => Object.prototype.hasOwnProperty.call(layout.contentsByLeafId, leafId));
   });
 }

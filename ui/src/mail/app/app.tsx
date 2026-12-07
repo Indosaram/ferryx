@@ -41,6 +41,7 @@ import { useConfirm, ConfirmProvider } from "./components/ui/ConfirmDialog";
 import { TooltipProvider } from "./components/ui/Tooltip";
 import { ErrorBoundary } from "./components/ui/ErrorBoundary";
 import { useAutoSync } from "./hooks/useAutoSync";
+import { useOwnsMailSurface } from "./hooks/surfaceOwnership";
 import { useHotkeys } from "./hooks/useHotkeys";
 import { useToolbarConfig } from "./hooks/useToolbarConfig";
 import type { ActionId } from "./types/toolbar";
@@ -145,12 +146,24 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   );
   const accountIds = useMemo(() => new Set(mail.accounts.map((account) => account.id)), [mail.accounts]);
   useTrayBadge(totalUnread);
-  const { playSound } = useNotificationSound(settings.soundEnabled);
-  const { notify } = useNotifications({
+  const ownsSurface = useOwnsMailSurface();
+  const { playSound: playNotificationSound } = useNotificationSound(settings.soundEnabled);
+  const playSound = useCallback(() => {
+    if (ownsSurface()) playNotificationSound();
+  }, [ownsSurface, playNotificationSound]);
+  const { notify: notifySurface } = useNotifications({
     enabled: settings.desktopNotifications,
   });
+  const notify = useCallback(
+    (title: string, body: string) => {
+      if (ownsSurface()) void notifySurface(title, body);
+    },
+    [notifySurface, ownsSurface],
+  );
   useAppLifecycle({
-    onForeground: () => { void mail.syncAllFolders(); },
+    onForeground: () => {
+      if (ownsSurface()) void mail.syncAllFolders();
+    },
   });
   const [showCompose, setShowCompose] = useState(false);
   const [showAddAccount, setShowAddAccount] = useState(false);

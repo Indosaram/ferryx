@@ -46,6 +46,7 @@ export type ShortcutActionId =
   | "terminal.splitRight"
   | "terminal.splitDown"
   | "terminal.unsplit"
+  | "terminal.togglePaneExpanded"
   | "terminal.focusNext"
   | "terminal.focusPrevious"
   | "terminal.focusLeft"
@@ -376,6 +377,13 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = [
     group: "Terminal Panes",
     binding: { key: "d", mod: true, alt: true },
     aliases: [{ key: "w", mod: true, shift: true }],
+    source: "ferryx",
+  },
+  {
+    id: "terminal.togglePaneExpanded",
+    title: "Maximize pane",
+    group: "Terminal Panes",
+    binding: { key: "d", mod: true, shift: true, alt: true },
     source: "ferryx",
   },
   {

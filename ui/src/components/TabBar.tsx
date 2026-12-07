@@ -66,6 +66,8 @@ type TabBarProps = {
    */
   onSplitWithBrowser?: (tabId: string, direction: "horizontal" | "vertical") => void;
   onSplitWithRemoteDesktop?: (tabId: string, direction: "horizontal" | "vertical") => void;
+  /** Splits a terminal tab's focused pane with the mail client. */
+  onSplitWithMail?: (tabId: string, direction: "horizontal" | "vertical") => void;
   /** Whole-tab split, valid for terminal and browser tabs. */
   onMoveTabToSplit?: (tabId: string, edge: TabDropEdge) => void;
   onAdd: (shell?: string) => void;
@@ -168,6 +170,7 @@ export function TabBar({
   onSplitDown,
   onSplitWithBrowser,
   onSplitWithRemoteDesktop,
+  onSplitWithMail,
   onMoveTabToSplit,
   onAdd,
   onAddBrowser,
@@ -483,6 +486,18 @@ export function TabBar({
       actions["split-rd-right"] = () => onSplitWithRemoteDesktop(tab.id, "horizontal");
       actions["split-rd-down"] = () => onSplitWithRemoteDesktop(tab.id, "vertical");
     }
+    if (onSplitWithMail && canSplitTerminal) {
+      items.push({
+        kind: "submenu",
+        label: "Split with mail",
+        items: [
+          { kind: "item", id: "split-mail-right", label: "Right" },
+          { kind: "item", id: "split-mail-down", label: "Down" },
+        ],
+      });
+      actions["split-mail-right"] = () => onSplitWithMail(tab.id, "horizontal");
+      actions["split-mail-down"] = () => onSplitWithMail(tab.id, "vertical");
+    }
     const splitChatAgents = onSplitChat && canSplitTerminal ? chatAgents() : [];
     if (onSplitChat && splitChatAgents.length > 0) {
       const splits: Array<["horizontal" | "vertical", string, string]> = [
@@ -640,7 +655,7 @@ export function TabBar({
       return;
     }
     void listOtherWindows().catch(() => [] as string[]).then(openWithWindows);
-  }, [browserSettings, tabs, handleStartRename, onActivate, onClose, onCloseOthers, onCloseToLeft, onCloseToRight, onDuplicateBrowser, onMoveTabToSplit, onMoveTabToWindow, listOtherWindows, onResetAgentState, onRestartPane, onSplitDown, onSplitRight, onSplitWithBrowser, onSplitWithRemoteDesktop, onSplitChat, chatAgents, onTogglePin, sessionIdForLifecycle, filePathsForTab, onReloadFileTab, onOpenFileExternally, onRevealFileTab]);
+  }, [browserSettings, tabs, handleStartRename, onActivate, onClose, onCloseOthers, onCloseToLeft, onCloseToRight, onDuplicateBrowser, onMoveTabToSplit, onMoveTabToWindow, listOtherWindows, onResetAgentState, onRestartPane, onSplitDown, onSplitRight, onSplitWithBrowser, onSplitWithRemoteDesktop, onSplitWithMail, onSplitChat, chatAgents, onTogglePin, sessionIdForLifecycle, filePathsForTab, onReloadFileTab, onOpenFileExternally, onRevealFileTab]);
 
   const handleCommitRename = useCallback((tabId: string) => {
     const cancelled = renameCancelledRef.current;

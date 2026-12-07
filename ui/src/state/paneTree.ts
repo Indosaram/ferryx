@@ -258,7 +258,7 @@ function mapLeaf(node: PaneNode, targetLeafId: string, replace: (leaf: PaneLeafN
   return node;
 }
 
-function containsLeaf(node: PaneNode, leafId: string): boolean {
+export function containsLeaf(node: PaneNode, leafId: string): boolean {
   if (node.type === "leaf") return node.leafId === leafId;
   return containsLeaf(node.first, leafId) || containsLeaf(node.second, leafId);
 }

@@ -144,6 +144,7 @@ describe("shortcut registry", () => {
       "terminal.splitRight",
       "terminal.splitDown",
       "terminal.unsplit",
+      "terminal.togglePaneExpanded",
       "terminal.focusNext",
       "terminal.focusPrevious",
       "terminal.focusLeft",

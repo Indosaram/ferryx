@@ -42,6 +42,8 @@ export type CommandPaletteProps = {
   onSplitWithBrowser?: () => void;
   /** Splits the focused terminal pane and puts a remote desktop surface in the new pane. */
   onSplitWithRemoteDesktop?: () => void;
+  /** Splits the focused terminal pane and puts the mail client in the new pane. */
+  onSplitWithMail?: () => void;
   /** Opens (or focuses) the mail client tab. */
   onOpenMail?: () => void;
   appearance?: Pick<ReturnType<typeof useAppearanceSettings>, "settings" | "updateSettings"> & { onOpen: () => void };
@@ -70,6 +72,7 @@ export function CommandPalette({
   onNewWindow,
   onSplitWithBrowser,
   onSplitWithRemoteDesktop,
+  onSplitWithMail,
   onOpenMail,
   appearance,
   initialMode = "default",
@@ -115,6 +118,9 @@ export function CommandPalette({
         icon: Monitor,
       });
     }
+    if (onSplitWithMail) {
+      commands.push({ id: "pane.splitWithMail", title: "Split right with mail", run: onSplitWithMail, icon: Mail });
+    }
     if (appearance) {
       commands.push(
         { id: "appearance.cycleTheme", title: "Cycle theme", run: () => cycleAppearanceTheme(appearance.settings, appearance.updateSettings), icon: Palette },
@@ -140,7 +146,7 @@ export function CommandPalette({
       }
     }
     return commands.filter((command) => command.title.toLowerCase().includes(normalizedQuery));
-  }, [appearance, normalizedQuery, onNewWindow, onOpenMail, onShowChanges, onSplitWithBrowser, onSplitWithRemoteDesktop]);
+  }, [appearance, normalizedQuery, onNewWindow, onOpenMail, onShowChanges, onSplitWithBrowser, onSplitWithRemoteDesktop, onSplitWithMail]);
 
   const filteredTabs = useMemo(
     () => tabs.filter((tab) => staticTabLabel(tab).toLowerCase().includes(normalizedQuery)),

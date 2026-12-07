@@ -18,7 +18,7 @@ import {
 } from "@dnd-kit/core";
 import { sortableKeyboardCoordinates } from "@dnd-kit/sortable";
 import { getEventCoordinates } from "@dnd-kit/utilities";
-import { Columns2, Copy, Globe, MessageSquare, Monitor, RotateCcw, Rows2, SquareTerminal, X } from "lucide-react";
+import { Columns2, Copy, Globe, Mail, Maximize2, MessageSquare, Minimize2, Monitor, RotateCcw, Rows2, SquareTerminal, X } from "lucide-react";
 import { continuationOutcomeUnknown, continuationUnknownHeld } from "../lib/agentResume";
 import { getContinuationAffordance } from "../lib/agentResumeAffordance";
 import type { AgentContinueMode, SpawnTerminalRequest } from "../lib/tauri";
@@ -49,6 +49,7 @@ import { createFileTabMenuHandlers } from "../lib/fileTabPaths";
 import { getFilePreview } from "../lib/filePreviewTabRegistry";
 import { revealPath, toIpcError } from "../lib/tauri";
 import {
+  containsLeaf,
   isRedundantSplit as isRedundantPaneSplit,
   resolveSeam,
   type PaneDirection,
@@ -264,6 +265,8 @@ type TerminalSplitViewProps = {
   onSplitWithBrowser?: (tabId: string, leafId: string, direction: PaneDirection) => void;
   /** Places a remote desktop surface beside this pane instead of in its own tab. */
   onSplitWithRemoteDesktop?: (tabId: string, leafId: string, direction: PaneDirection) => void;
+  /** Places the mail client beside this pane instead of in its own tab. */
+  onSplitWithMail?: (tabId: string, leafId: string, direction: PaneDirection) => void;
   onClosePane?: (tabId: string, leafId: string) => void;
   /** Split browser `×` default: drop the split reference, keep the live tab in the store. */
   onDetachBrowserPane?: (browserId: string, tabId: string, leafId: string) => void;
@@ -277,6 +280,8 @@ type TerminalSplitViewProps = {
   onEqualizePaneRun?: (tabId: string, path: string) => void;
   onSwapPanes?: (tabId: string, sourceLeafId: string, targetLeafId: string) => void;
   onFocusPane?: (tabId: string, leafId: string) => void;
+  /** Zoom: make a leaf fill its tab while its siblings stay mounted, or restore the split. */
+  onTogglePaneExpanded?: (tabId: string, leafId: string) => void;
   unreadTabIds?: Record<string, boolean>;
   activityByTabId?: Record<string, ActivitySummary | undefined>;
   activityBySessionId?: Record<string, TerminalActivity>;
@@ -346,6 +351,7 @@ export function TerminalSplitView({
   onSplitPane = NOOP,
   onSplitWithBrowser,
   onSplitWithRemoteDesktop,
+  onSplitWithMail,
   onClosePane = NOOP,
   onDetachBrowserPane,
   onOpenBrowserFullscreen,
@@ -356,6 +362,7 @@ export function TerminalSplitView({
   onEqualizePaneRun = NOOP,
   onSwapPanes = NOOP,
   onFocusPane = NOOP,
+  onTogglePaneExpanded,
   unreadTabIds,
   activityByTabId,
   activityBySessionId,
@@ -622,6 +629,7 @@ export function TerminalSplitView({
     onSplitPane,
     onSplitWithBrowser,
     onSplitWithRemoteDesktop,
+    onSplitWithMail,
     onMoveTabToSplit,
     onClosePane,
     onDetachBrowserPane,
@@ -631,6 +639,7 @@ export function TerminalSplitView({
     onEqualizePaneRun,
     onSwapPanes,
     onFocusPane,
+    onTogglePaneExpanded,
     unreadTabIds,
     activityByTabId,
     activityBySessionId,
@@ -854,6 +863,8 @@ type TabGroupViewProps = {
   onSplitWithBrowser?: (tabId: string, leafId: string, direction: PaneDirection) => void;
   /** Places a remote desktop surface beside a pane of this group instead of in its own tab. */
   onSplitWithRemoteDesktop?: (tabId: string, leafId: string, direction: PaneDirection) => void;
+  /** Places the mail client beside a pane of this group instead of in its own tab. */
+  onSplitWithMail?: (tabId: string, leafId: string, direction: PaneDirection) => void;
   onClosePane: (tabId: string, leafId: string) => void;
   onDetachBrowserPane?: (browserId: string, tabId: string, leafId: string) => void;
   onOpenBrowserFullscreen?: (browserId: string) => void;
@@ -862,6 +873,8 @@ type TabGroupViewProps = {
   onEqualizePaneRun: (tabId: string, path: string) => void;
   onSwapPanes: (tabId: string, sourceLeafId: string, targetLeafId: string) => void;
   onFocusPane: (tabId: string, leafId: string) => void;
+  /** Zoom: make a leaf of this group fill its tab while its siblings stay mounted. */
+  onTogglePaneExpanded?: (tabId: string, leafId: string) => void;
   unreadTabIds?: Record<string, boolean>;
   activityByTabId?: Record<string, ActivitySummary | undefined>;
   activityBySessionId?: Record<string, TerminalActivity>;
@@ -927,12 +940,14 @@ function TabGroupView({
   onSplitPane,
   onSplitWithBrowser,
   onSplitWithRemoteDesktop,
+  onSplitWithMail,
   onMoveTabToSplit,
   onClosePane,
   onSetRatio,
   onEqualizePaneRun,
   onSwapPanes,
   onFocusPane,
+  onTogglePaneExpanded,
   onDetachBrowserPane,
   onOpenBrowserFullscreen,
   onCloseBrowserSession,
@@ -1080,6 +1095,9 @@ function TabGroupView({
             ? (tabId, direction) => splitTabWith(tabId, direction, onSplitWithRemoteDesktop)
             : undefined
         }
+        onSplitWithMail={
+          onSplitWithMail ? (tabId, direction) => splitTabWith(tabId, direction, onSplitWithMail) : undefined
+        }
         onMoveTabToSplit={moveTabToSplitEdge}
         onAdd={(shell) => {
           focusGroup();
@@ -1153,6 +1171,7 @@ function TabGroupView({
                     tab={tab}
                     tabLayout={tabLayout}
                     tabVisible={isTabActive}
+                    expandedLeafId={tabLayout.expandedLeafId ?? null}
                     sessions={sessions}
                     activityBySessionId={activityBySessionId}
                     groupFocused={isFocused && isTabActive}
@@ -1178,6 +1197,10 @@ function TabGroupView({
                     onSetRatio={onSetRatio}
                     onEqualizePaneRun={onEqualizePaneRun}
                     onSwapPanes={onSwapPanes}
+                    onTogglePaneExpanded={onTogglePaneExpanded}
+                    onSplitWithBrowser={onSplitWithBrowser}
+                    onSplitWithRemoteDesktop={onSplitWithRemoteDesktop}
+                    onSplitWithMail={onSplitWithMail}
                     onFocusPane={onFocusPane}
                     onDetachBrowserPane={onDetachBrowserPane}
                     onOpenBrowserFullscreen={onOpenBrowserFullscreen}
@@ -1212,6 +1235,11 @@ type PaneRendererProps = {
   tab: WorkspaceTab;
   tabLayout: TabPaneLayout;
   tabVisible: boolean;
+  /**
+   * The leaf this tab has zoomed, if any. The tree is still rendered in full so every pane stays
+   * mounted; the branches that do not contain the zoomed leaf are hidden instead of unmounted.
+   */
+  expandedLeafId?: string | null;
   sessions: Record<string, TerminalSession>;
   activityBySessionId?: Record<string, TerminalActivity>;
   groupFocused: boolean;
@@ -1243,11 +1271,15 @@ type PaneRendererProps = {
   onSplitWithBrowser?: (tabId: string, leafId: string, direction: PaneDirection) => void;
   /** Places a remote desktop surface beside this leaf instead of in its own tab. */
   onSplitWithRemoteDesktop?: (tabId: string, leafId: string, direction: PaneDirection) => void;
+  /** Places the mail client beside this leaf instead of in its own tab. */
+  onSplitWithMail?: (tabId: string, leafId: string, direction: PaneDirection) => void;
   onClosePane: (tabId: string, leafId: string) => void;
   onSetRatio: (tabId: string, path: string, ratio: number, options?: { isolated?: boolean; seam?: ResolvedSeam | null }) => void;
   onEqualizePaneRun: (tabId: string, path: string) => void;
   onSwapPanes: (tabId: string, sourceLeafId: string, targetLeafId: string) => void;
   onFocusPane: (tabId: string, leafId: string) => void;
+  /** Zoom: make this leaf fill its tab, or restore the split when it is already zoomed. */
+  onTogglePaneExpanded?: (tabId: string, leafId: string) => void;
   onDetachBrowserPane?: (browserId: string, tabId: string, leafId: string) => void;
   onOpenBrowserFullscreen?: (browserId: string) => void;
   onCloseBrowserSession?: (browserId: string) => void;
@@ -1359,6 +1391,7 @@ function paneContentEqual(a: PaneContent, b: PaneContent): boolean {
 }
 
 function arePaneRendererPropsEqual(prev: PaneRendererProps, next: PaneRendererProps): boolean {
+  if (prev.expandedLeafId !== next.expandedLeafId) return false;
   if (prev.tabVisible || next.tabVisible) {
     return shallowEqualProps(prev, next);
   }
@@ -1413,6 +1446,9 @@ const PaneRenderer = React.memo(function PaneRenderer(props: PaneRendererProps) 
       ? toPaneContent(rawContent, sessionId)
       : defaultContentForTab(tab, sessionId);
     const session = sessions[sessionId] ?? FALLBACK_SESSION;
+    // A sibling hidden by pane zoom must report itself invisible: its native browser or remote
+    // desktop surface is a child view that CSS cannot hide on its own.
+    const zoomedElsewhere = props.expandedLeafId != null && props.expandedLeafId !== node.leafId;
     return (
       <PaneLeafView
         leafId={node.leafId}
@@ -1425,7 +1461,8 @@ const PaneRenderer = React.memo(function PaneRenderer(props: PaneRendererProps) 
         isOnlyLeaf={tabLayout.root.type === "leaf"}
         isActive={props.groupFocused && tabLayout.activeLeafId === node.leafId}
         tabVisible={props.tabVisible}
-        browserPanesVisible={browserPanesVisible}
+        browserPanesVisible={browserPanesVisible && !zoomedElsewhere}
+        hiddenByZoom={zoomedElsewhere}
         dropFeedbackLeafId={dropFeedbackLeafId}
         searchOpen={props.searchLeafId === node.leafId}
         onCloseSearch={props.onCloseSearch}
@@ -1442,8 +1479,11 @@ const PaneRenderer = React.memo(function PaneRenderer(props: PaneRendererProps) 
         onSplitPane={props.onSplitPane}
         onSplitWithBrowser={props.onSplitWithBrowser}
         onSplitWithRemoteDesktop={props.onSplitWithRemoteDesktop}
+        onSplitWithMail={props.onSplitWithMail}
         onClosePane={props.onClosePane}
         onFocusPane={props.onFocusPane}
+        onTogglePaneExpanded={props.onTogglePaneExpanded}
+        isExpanded={props.expandedLeafId === node.leafId}
         onDetachBrowserPane={props.onDetachBrowserPane}
         onOpenBrowserFullscreen={props.onOpenBrowserFullscreen}
         onCloseBrowserSession={props.onCloseBrowserSession}
@@ -1456,28 +1496,46 @@ const PaneRenderer = React.memo(function PaneRenderer(props: PaneRendererProps) 
 
   const isHorizontal = node.direction === "horizontal";
   const ratio = node.ratio ?? 0.5;
+  // A zoomed leaf owns the whole split area while its sibling stays mounted: unmounting it would
+  // tear down a native surface or a PTY-backed pane for the duration of the toggle.
+  const expandedLeafId = props.expandedLeafId ?? null;
+  const firstHoldsExpanded = expandedLeafId !== null && containsLeaf(node.first, expandedLeafId);
+  const secondHoldsExpanded = expandedLeafId !== null && containsLeaf(node.second, expandedLeafId);
+  const zoomed = firstHoldsExpanded || secondHoldsExpanded;
+  const hiddenBranch = (hidden: boolean) => (hidden ? { display: "none" as const } : undefined);
   return (
     <div
       className={`relative flex h-full w-full min-h-0 min-w-0 overflow-hidden ${isHorizontal ? "flex-row" : "flex-col"}`}
       data-testid="pane-split"
       data-direction={node.direction}
+      data-pane-zoomed={zoomed ? "true" : undefined}
     >
-      <div className="relative min-h-0 min-w-0 overflow-hidden" style={{ flexBasis: `${ratio * 100}%`, flexGrow: 0, flexShrink: 0 }}>
+      <div
+        className="relative min-h-0 min-w-0 overflow-hidden"
+        style={{ flexBasis: zoomed ? "100%" : `${ratio * 100}%`, flexGrow: zoomed ? 1 : 0, flexShrink: 0, ...hiddenBranch(secondHoldsExpanded) }}
+        data-pane-zoom-hidden={secondHoldsExpanded ? "true" : undefined}
+      >
         <PaneRenderer {...props} node={node.first} path={path ? `${path}.first` : "first"} />
       </div>
-      <PaneResizeDivider
-        direction={node.direction}
-        ratio={ratio}
-        ariaLabel="Resize terminal panes"
-        onDragStart={() => resolveSeam(tabLayout.root, path)}
-        onEqualize={() => props.onEqualizePaneRun(tab.id, path)}
-        onResizeStart={props.onResizeStart}
-        onResizeEnd={props.onResizeEnd}
-        onRatioChange={(newRatio, options) => {
-          props.onSetRatio(tab.id, path, newRatio, options);
-        }}
-      />
-      <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden" style={{ flexBasis: `${(1 - ratio) * 100}%`, flexGrow: 1, flexShrink: 1 }}>
+      {zoomed ? null : (
+        <PaneResizeDivider
+          direction={node.direction}
+          ratio={ratio}
+          ariaLabel="Resize terminal panes"
+          onDragStart={() => resolveSeam(tabLayout.root, path)}
+          onEqualize={() => props.onEqualizePaneRun(tab.id, path)}
+          onResizeStart={props.onResizeStart}
+          onResizeEnd={props.onResizeEnd}
+          onRatioChange={(newRatio, options) => {
+            props.onSetRatio(tab.id, path, newRatio, options);
+          }}
+        />
+      )}
+      <div
+        className="relative min-h-0 min-w-0 overflow-hidden"
+        style={{ flexBasis: zoomed ? "100%" : `${(1 - ratio) * 100}%`, flexGrow: 1, flexShrink: 1, ...hiddenBranch(firstHoldsExpanded) }}
+        data-pane-zoom-hidden={firstHoldsExpanded ? "true" : undefined}
+      >
         <PaneRenderer {...props} node={node.second} path={path ? `${path}.second` : "second"} />
       </div>
     </div>
@@ -1495,6 +1553,8 @@ type PaneLeafViewProps = {
   isOnlyLeaf: boolean;
   isActive: boolean;
   tabVisible: boolean;
+  /** True when pane zoom hides this leaf behind a zoomed sibling. */
+  hiddenByZoom?: boolean;
   browserPanesVisible: boolean;
   dropFeedbackLeafId: string | null;
   searchOpen?: boolean;
@@ -1518,8 +1578,13 @@ type PaneLeafViewProps = {
   onSplitPane: (tabId: string, leafId: string, direction: PaneDirection, options?: SplitPaneOptions) => void;
   onSplitWithBrowser?: (tabId: string, leafId: string, direction: PaneDirection) => void;
   onSplitWithRemoteDesktop?: (tabId: string, leafId: string, direction: PaneDirection) => void;
+  onSplitWithMail?: (tabId: string, leafId: string, direction: PaneDirection) => void;
   onClosePane: (tabId: string, leafId: string) => void;
   onFocusPane: (tabId: string, leafId: string) => void;
+  /** Zoom: this leaf fills the tab while its siblings stay mounted and hidden. */
+  onTogglePaneExpanded?: (tabId: string, leafId: string) => void;
+  /** True when this leaf is the tab's zoomed leaf. */
+  isExpanded?: boolean;
   /** Detach-by-default: drop this browser leaf's split reference, keeping the tab in the store. */
   onDetachBrowserPane?: (browserId: string, tabId: string, leafId: string) => void;
   /** Context menu: show this browser's live tab fullscreen in Browser mode. */
@@ -1546,6 +1611,8 @@ function arePaneLeafPropsEqual(prev: PaneLeafViewProps, next: PaneLeafViewProps)
     prev.activity === next.activity &&
     prev.isOnlyLeaf === next.isOnlyLeaf &&
     prev.isActive === next.isActive &&
+    prev.isExpanded === next.isExpanded &&
+    prev.hiddenByZoom === next.hiddenByZoom &&
     prev.browserPanesVisible === next.browserPanesVisible &&
     prev.dropFeedbackLeafId === next.dropFeedbackLeafId &&
     prev.searchOpen === next.searchOpen &&
@@ -1562,6 +1629,7 @@ function arePaneLeafPropsEqual(prev: PaneLeafViewProps, next: PaneLeafViewProps)
     Boolean(prev.onRestartPane) === Boolean(next.onRestartPane) &&
     Boolean(prev.onBackendSessionUnavailable) === Boolean(next.onBackendSessionUnavailable) &&
     Boolean(prev.onDetachBrowserPane) === Boolean(next.onDetachBrowserPane) &&
+    Boolean(prev.onTogglePaneExpanded) === Boolean(next.onTogglePaneExpanded) &&
     Boolean(prev.onOpenBrowserFullscreen) === Boolean(next.onOpenBrowserFullscreen) &&
     Boolean(prev.onCloseBrowserSession) === Boolean(next.onCloseBrowserSession)
   );
@@ -1578,6 +1646,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
   isOnlyLeaf,
   isActive,
   tabVisible,
+  hiddenByZoom = false,
   browserPanesVisible,
   dropFeedbackLeafId,
   searchOpen,
@@ -1595,8 +1664,11 @@ const PaneLeafView = React.memo(function PaneLeafView({
   onSplitPane,
   onSplitWithBrowser,
   onSplitWithRemoteDesktop,
+  onSplitWithMail,
   onClosePane,
   onFocusPane,
+  onTogglePaneExpanded,
+  isExpanded = false,
   onDetachBrowserPane,
   onOpenBrowserFullscreen,
   onCloseBrowserSession,
@@ -1763,7 +1835,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
   const toggleView = () => onSetPaneView?.(tab.id, leafId, chatShown ? "terminal" : "chat");
 
   return (
-    <NativeTerminalVisibilityProvider visible={tabVisible} occluded={showsDropFeedback}>
+    <NativeTerminalVisibilityProvider visible={tabVisible && !hiddenByZoom} occluded={showsDropFeedback}>
     <div
       ref={(node) => {
         droppable.setNodeRef(node);
@@ -1941,6 +2013,22 @@ const PaneLeafView = React.memo(function PaneLeafView({
           ) : null}
         </div>
         <div className="ml-auto flex items-center gap-0.5">
+          {onTogglePaneExpanded && !isOnlyLeaf ? (
+            <IconButton
+              label={isExpanded ? "Restore split view" : "Maximize pane"}
+              data-testid="pane-toggle-expanded"
+              data-pane-expanded={isExpanded ? "true" : undefined}
+              size="sm"
+              className="size-5 rounded p-0 text-muted-foreground/70 hover:bg-accent/60 hover:text-foreground"
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation();
+                onTogglePaneExpanded(tab.id, leafId);
+              }}
+            >
+              {isExpanded ? <Minimize2 className="size-3" /> : <Maximize2 className="size-3" />}
+            </IconButton>
+          ) : null}
           <ContinueInNewPaneButtons
             modes={continuation?.availableModes}
             onContinue={continueInNewPane}
@@ -2001,6 +2089,21 @@ const PaneLeafView = React.memo(function PaneLeafView({
               }}
             >
               <Monitor className="size-3" />
+            </IconButton>
+          ) : null}
+          {onSplitWithMail ? (
+            <IconButton
+              label="Split pane right with mail"
+              data-testid="pane-split-mail"
+              size="sm"
+              className="size-5 rounded p-0 text-muted-foreground/70 hover:bg-accent/60 hover:text-foreground"
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation();
+                onSplitWithMail(tab.id, leafId, "horizontal");
+              }}
+            >
+              <Mail className="size-3" />
             </IconButton>
           ) : null}
           {!isOnlyLeaf ? (
@@ -2236,7 +2339,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
                   workspaceId={content.workspaceId}
                   worktree={content.worktree}
                   worktreePath={content.worktreePath}
-                  active={tabVisible}
+                  active={tabVisible && !hiddenByZoom}
                 />
               );
             case "remoteDesktop":
@@ -2244,7 +2347,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
                 <RemoteDesktopPane
                   hostId={content.hostId}
                   label={tab.label}
-                  visible={tabVisible}
+                  visible={tabVisible && !hiddenByZoom}
                   occluded={showsDropFeedback}
                 />
               );
@@ -2252,7 +2355,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
               return <DagGraphView runId={content.runId ?? undefined} />;
             }
             case "mail":
-              return <MailPane visible={tabVisible} />;
+              return <MailPane visible={tabVisible && !hiddenByZoom} />;
           }
         })()}
       </div>

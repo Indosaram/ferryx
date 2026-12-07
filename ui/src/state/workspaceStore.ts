@@ -917,6 +917,7 @@ export type WorkspaceAction =
   | { type: "EQUALIZE_TAB_GROUP_RUN"; path: string }
   | { type: "EQUALIZE_PANE_RUN"; tabId: string; path: string }
   | { type: "SWAP_PANES"; tabId: string; sourceLeafId: string; targetLeafId: string }
+  | { type: "TOGGLE_PANE_EXPANDED"; tabId: string; leafId: string }
   | { type: "SESSION_LIFECYCLE"; backendSessionId: string; lifecycle: TerminalLifecycle; incarnation?: string | null; daemonEpoch?: string | null; exitCode?: number | null }
   | {
       type: "SESSION_BACKEND_UNAVAILABLE";
@@ -2981,6 +2982,15 @@ export function useWorkspaceStore({
     (tabId: string, leafId: string, view: PaneView) => dispatch({ type: "SET_PANE_VIEW", tabId, leafId, view }),
     [dispatch],
   );
+  /**
+   * Pane zoom: the leaf fills its tab's split area and its siblings stay mounted but hidden, so
+   * native surfaces and PTY panes survive the toggle. Passing the already-expanded leaf restores
+   * the split.
+   */
+  const togglePaneExpanded = useCallback(
+    (tabId: string, leafId: string) => dispatch({ type: "TOGGLE_PANE_EXPANDED", tabId, leafId }),
+    [dispatch],
+  );
   const setPaneRatio = useCallback(
     (
       tabId: string,
@@ -3558,6 +3568,7 @@ export function useWorkspaceStore({
     commitLaneLifecycle,
     focusPane,
     setPaneView,
+    togglePaneExpanded,
     setPaneRatio,
     equalizePaneRun,
     setTabGroupRatio,
@@ -4847,6 +4858,14 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         found.tabId,
       );
       return clearWorktreeUnreadWhenRead(acknowledged, found.tabId, working);
+    }
+    case "TOGGLE_PANE_EXPANDED": {
+      const layout = layoutReducer(state.layout, {
+        type: "TOGGLE_PANE_EXPANDED",
+        tabId: action.tabId,
+        leafId: action.leafId,
+      });
+      return layout === state.layout ? state : { ...state, layout };
     }
     case "SET_PANE_RATIO": {
       const layout = layoutReducer(state.layout, {
