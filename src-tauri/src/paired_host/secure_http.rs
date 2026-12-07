@@ -43,6 +43,41 @@ pub const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE_HEAD: usize = 64 * 1024;
 /// Bound on an allocation answer.
 const MAX_ALLOCATION_BODY: usize = 64 * 1024;
+/// How long allocations to a relay stay paused after it answers 429 without `Retry-After`.
+const RATE_LIMIT_DEFAULT_COOLDOWN: Duration = Duration::from_secs(10);
+/// Upper bound on a relay-requested pause, so a bad header cannot park a relay for long.
+const RATE_LIMIT_MAX_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Per relay origin: allocations are refused locally until this instant. The relay's admission
+/// limit is per source IP, so every request sent while it is limited only extends the outage
+/// for every machine behind the same address, remote desktop included.
+static RATE_LIMITED_UNTIL: LazyLock<Mutex<HashMap<String, std::time::Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn rate_limit_active(origin: &str, now: std::time::Instant) -> bool {
+    let mut until = RATE_LIMITED_UNTIL
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    match until.get(origin) {
+        Some(deadline) if now < *deadline => true,
+        Some(_) => {
+            until.remove(origin);
+            false
+        }
+        None => false,
+    }
+}
+
+fn record_rate_limit(origin: &str, retry_after: Option<&str>, now: std::time::Instant) {
+    let pause = retry_after
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or(RATE_LIMIT_DEFAULT_COOLDOWN, Duration::from_secs)
+        .clamp(Duration::from_secs(1), RATE_LIMIT_MAX_COOLDOWN);
+    RATE_LIMITED_UNTIL
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(origin.to_owned(), now + pause);
+}
 
 /// The byte stream under a paired-host WebSocket: a network socket (direct or legacy
 /// relay, TLS is layered by `MaybeTlsStream`) or the plaintext end of an encrypted tunnel.
@@ -206,6 +241,9 @@ pub async fn allocate_e2e_session(
     kind: SessionKind,
 ) -> Result<String, ClientError> {
     let origin = relay_origin.trim_end_matches('/');
+    if rate_limit_active(origin, std::time::Instant::now()) {
+        return Err(ClientError::local("RATE_LIMITED"));
+    }
     let request = if kind == SessionKind::default() {
         serde_json::json!({ "machineId": machine_id })
     } else {
@@ -228,6 +266,13 @@ pub async fn allocate_e2e_session(
             })
         })?;
     let status = response.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok());
+        record_rate_limit(origin, retry_after, std::time::Instant::now());
+    }
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -918,7 +963,7 @@ async fn open_mux_channel(target: &SecureTarget<'_>) -> Result<OpenChannelOutcom
     .await
 }
 
-async fn mux_http_request(
+pub(crate) async fn mux_http_request(
     stream: &mut RelayMuxStream,
     method: &str,
     path_and_query: &str,
@@ -933,7 +978,10 @@ async fn mux_http_request(
         tracing::warn!(%error, "paired host mux request write failed");
         return Err((ClientError::local("HOST_UNAVAILABLE"), false));
     }
-    let _ = stream.shutdown().await;
+    // The channel stays open for writing until the response has arrived: the request names
+    // its own length, and a half-close here reaches the host's gateway as a TCP EOF, which
+    // hyper (half_close off) treats as an aborted request and answers by dropping the
+    // connection with no response. Dropping the stream closes the channel afterwards.
     let mut buf = Vec::new();
     let mut chunk = vec![0u8; 16 * 1024];
     loop {
@@ -1033,6 +1081,11 @@ pub async fn shared_request(
         Err(error) => mux_error = Some(error),
     }
     if let Some(error) = mux_error {
+        // A rate-limited relay refuses the legacy session's allocation too; dialing it anyway
+        // only spends the source IP's admission budget that remote desktop also needs.
+        if error.code == "RATE_LIMITED" {
+            return Err(error);
+        }
         tracing::warn!(
             host = %target.host_id,
             generation = target.generation,
@@ -1380,5 +1433,52 @@ mod tests {
         );
         assert_eq!(allocation_error(426, b"").code, "REPAIR_REQUIRED");
         assert_eq!(allocation_error(409, b"").code, "HOST_UNAVAILABLE");
+    }
+
+    /// A relay that answers 429 pauses every allocation to it for its `Retry-After`, so a
+    /// paired client stops spending the source IP's shared admission budget.
+    #[tokio::test]
+    async fn a_rate_limited_relay_is_not_asked_again_until_retry_after() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        let app = axum::Router::new().route(
+            "/api/v1/attach/session",
+            axum::routing::post(move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async {
+                    (
+                        axum::http::StatusCode::TOO_MANY_REQUESTS,
+                        [(axum::http::header::RETRY_AFTER, "30")],
+                        axum::Json(serde_json::json!({ "code": "RATE_LIMITED" })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        for _ in 0..3 {
+            let error = allocate_e2e_session(&http, &origin, "token", "m1", SessionKind::Http)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "RATE_LIMITED");
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let now = std::time::Instant::now();
+        assert!(rate_limit_active(&origin, now));
+        assert!(!rate_limit_active(&origin, now + Duration::from_secs(31)));
+    }
+
+    #[test]
+    fn a_relay_pause_is_bounded_whatever_retry_after_says() {
+        let now = std::time::Instant::now();
+        record_rate_limit("https://pause.example", Some("86400"), now);
+        assert!(rate_limit_active("https://pause.example", now + RATE_LIMIT_MAX_COOLDOWN - Duration::from_secs(1)));
+        assert!(!rate_limit_active("https://pause.example", now + RATE_LIMIT_MAX_COOLDOWN));
+        record_rate_limit("https://default.example", Some("soon"), now);
+        assert!(!rate_limit_active("https://default.example", now + RATE_LIMIT_DEFAULT_COOLDOWN));
     }
 }
