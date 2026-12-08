@@ -192,7 +192,7 @@ workflows:
           bun -e '
             import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
             import { join } from "node:path";
-            import { buildKeeperUniversal, installKeeperIntoApp, assertKeeperInApp, keeperExpectations } from "./scripts/lib/keeper-bundle.mjs";
+            import { buildKeeperUniversal, installKeeperIntoApp, assertKeeperInApp, keeperExpectations, refreshKeeperDigest } from "./scripts/lib/keeper-bundle.mjs";
             import { writeKeeperRollbackManifest, assertKeeperRollbackManifest } from "./scripts/lib/keeper-rollback-manifest.mjs";
             import { produceDsymFromSlices, strippedForShipping, assertDsymGate, isFile } from "./scripts/lib/release-dsym.mjs";
 
@@ -231,6 +231,10 @@ workflows:
             strippedForShipping(shippedBinary);
             const appGate = assertDsymGate({ binaryPath: shippedBinary, dsymDir });
             strippedForShipping(keeperBinary);
+            // strip rewrote the keeper, so keeper.json must describe the bytes that ship; local
+            // finalize refuses a stale digest (KEEPER_DIGEST_MISMATCH).
+            refreshKeeperDigest({ resourceDir: keeperResourceDir });
+            assertKeeperInApp({ appPath });
             const keeperGate = assertDsymGate({ binaryPath: keeperBinary, dsymDir });
 
             const meta = {

@@ -615,6 +615,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_name_two_registered_projects_carry_is_not_resolved_from_disk() {
+        let base = scratch("registered-ambiguous");
+        repo(&base.join("ferryx"), None);
+        let (pool, supervisor_id) = supervisor(vec![base.clone()]).await;
+        for (name, identity) in [("ferryx", "github.com/a/ferryx"), ("ferryx-b", "github.com/b/ferryx")] {
+            let project = create_project(&pool, &supervisor_id, name, identity).await.unwrap();
+            bind_project_host(&pool, &project.project_id, "host-a", &format!("/elsewhere/{name}/.git"))
+                .await
+                .unwrap();
+        }
+        let resolved = resolve_project(&pool, &supervisor_id, "ferryx에서 고쳐줘", "", &[], None, false)
+            .await
+            .unwrap();
+        assert!(resolved.is_none(), "{resolved:?}");
+        assert_eq!(projects(&pool).await.len(), 2, "the disk checkout is not registered");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remote_credentials_are_dropped_from_the_identity() {
+        assert_eq!(
+            normalize_remote("https://x-access-token:gho_SECRET@github.com/Owner/Repo.git"),
+            "https://github.com/owner/repo"
+        );
+        assert_eq!(normalize_remote("https://user@host.example/a/b/"), "https://host.example/a/b");
+        assert_eq!(normalize_remote("git@github.com:Owner/Repo.git"), "git@github.com:owner/repo");
+        assert_eq!(normalize_remote("https://github.com/Owner/Repo"), "https://github.com/owner/repo");
+    }
+
+    #[tokio::test]
     async fn linked_worktrees_skipped_names_and_broken_checkouts_are_not_candidates() {
         let base = scratch("skips");
         let main = base.join("main");

@@ -1603,8 +1603,29 @@ pub mod viewer {
         shared.session_handle.lock().take();
         let _ = session.disconnect();
         shared.audio.lock().stop();
+        // The GUI's stderr goes to /dev/null, so the shared private log is the only durable
+        // place a viewer-side end reason survives; without it an SSH reconnect loop leaves only
+        // the host's "unexpected EOF" and no word on which side gave up or why.
+        crate::daemon::logging::append_record(&viewer_event_record(
+            "rd_viewer_ended",
+            &runtime.host_name.lock(),
+            reason.as_deref(),
+        ));
         status(&frames, "ended", reason.as_deref());
         on_exit();
+    }
+
+    /// One `daemon.log` line for a viewer session event, with its reason when it had one.
+    fn viewer_event_record(event: &str, host: &str, reason: Option<&str>) -> String {
+        let clip = |text: &str| text.chars().take(512).collect::<String>().replace('\n', " ");
+        let unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis());
+        format!(
+            "{event} unix_ms={unix_ms} host={:?} reason={:?}\n",
+            clip(host),
+            clip(reason.unwrap_or("none")),
+        )
     }
 
     fn apply_remote_clipboard(session: &ClientSession, shared: &ViewerShared, text: &str) {
@@ -1779,6 +1800,15 @@ pub mod viewer {
             );
             if now_reconnecting != reconnecting {
                 reconnecting = now_reconnecting;
+                if reconnecting {
+                    // A recovered reconnect never reaches the end record, so a loop of them
+                    // would otherwise leave no viewer-side trace at all.
+                    crate::daemon::logging::append_record(&viewer_event_record(
+                        "rd_viewer_reconnecting",
+                        &runtime.host_name.lock(),
+                        None,
+                    ));
+                }
                 status(
                     frames,
                     if reconnecting {
@@ -2095,6 +2125,16 @@ pub mod viewer {
     mod tests {
         use super::*;
         use std::sync::mpsc;
+
+        #[test]
+        fn viewer_event_record_is_one_parseable_line() {
+            let record = viewer_event_record("rd_viewer_ended", "Pro", Some("lost:\nEOF"));
+            assert!(record.starts_with("rd_viewer_ended unix_ms="));
+            assert!(record.ends_with("host=\"Pro\" reason=\"lost: EOF\"\n"));
+            assert_eq!(record.matches('\n').count(), 1);
+            let none = viewer_event_record("rd_viewer_reconnecting", "Pro", None);
+            assert!(none.ends_with("reason=\"none\"\n"));
+        }
 
         fn frame(id: u32, key: bool) -> QueuedFrame {
             (
@@ -4064,8 +4104,11 @@ mod transport {
         pairing_record(line.trim().as_bytes(), now_unix_ms)
     }
 
+    /// The installed macOS app is tried first: the app updates itself on every release, while a
+    /// `ferryx-cli` on PATH or in `~/.local/bin` can be a copy from months ago whose bridge does
+    /// not survive a reconnect (a 2026.1127.2 copy there dropped every SSH session within seconds).
     const POSIX_RD_BRIDGE_CMD: &str =
-        "for b in ferryx-cli \"$HOME/.local/bin/ferryx-cli\" /usr/local/bin/ferryx-cli /Applications/Ferryx.app/Contents/MacOS/ferryx; do command -v \"$b\" >/dev/null 2>&1 && exec \"$b\" rd-bridge; [ -x \"$b\" ] && exec \"$b\" rd-bridge; done; printf '%s\\n' '{\"error\":{\"code\":\"RD_HOST_OFFLINE\",\"message\":\"Ferryx is not installed on this SSH host\"}}'; exit 127";
+        "for b in /Applications/Ferryx.app/Contents/MacOS/ferryx-cli \"$HOME/Applications/Ferryx.app/Contents/MacOS/ferryx-cli\" ferryx-cli \"$HOME/.local/bin/ferryx-cli\" /usr/local/bin/ferryx-cli /Applications/Ferryx.app/Contents/MacOS/ferryx; do command -v \"$b\" >/dev/null 2>&1 && exec \"$b\" rd-bridge; [ -x \"$b\" ] && exec \"$b\" rd-bridge; done; printf '%s\\n' '{\"error\":{\"code\":\"RD_HOST_OFFLINE\",\"message\":\"Ferryx is not installed on this SSH host\"}}'; exit 127";
 
     const WINDOWS_RD_BRIDGE_SCRIPT: &str = concat!(
         "$candidates = @(",
@@ -5261,6 +5304,16 @@ mod transport {
             let posix_cmd = posix_args.last().expect("posix command");
             assert!(posix_cmd.contains("exec \"$b\" rd-bridge"));
             assert!(posix_cmd.contains("RD_HOST_OFFLINE"));
+            let bundled = posix_cmd
+                .find("/Applications/Ferryx.app/Contents/MacOS/ferryx-cli")
+                .expect("the installed app's CLI is a candidate");
+            let on_path = posix_cmd
+                .find("\"$HOME/.local/bin/ferryx-cli\"")
+                .expect("a user-installed CLI is still a candidate");
+            assert!(
+                bundled < on_path,
+                "the self-updating app bundle must win over a possibly stale CLI copy"
+            );
 
             let win_env = RemoteEnvironment {
                 os: None,
