@@ -5524,14 +5524,17 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         runtime.set_usage_sink(launch.hub.pool.clone()).await;
         // The app conversation calls the typed work tools as the installation's owner
         // (`AppWorkTools`, independent of Slack), and so do the hub's own events in the system
-        // scope (`SystemWorkTools`); Slack owner conversations go to the Slack handler, which
+        // scope (`SystemWorkTools`) and the owner's Telegram chats (`TelegramWorkTools`, the
+        // same path per chat scope); Slack owner conversations go to the Slack handler, which
         // acts only for the authenticated Slack turn in flight.
         let sessions = panel_autonomy::session_tools();
         let mut work_tools = ferryx_hub::supervisor::app_work::AppWorkTools::new(launch.hub.pool.clone());
         let mut system_tools = ferryx_hub::supervisor::system_work::SystemWorkTools::new(launch.hub.pool.clone());
+        let mut telegram_tools = ferryx_hub::chat::telegram::TelegramWorkTools::new(launch.hub.pool.clone());
         if let Some(sessions) = &sessions {
             work_tools = work_tools.with_sessions(sessions.clone());
             system_tools = system_tools.with_sessions(sessions.clone());
+            telegram_tools = telegram_tools.with_sessions(sessions.clone());
         }
         #[cfg(feature = "hub-slack")]
         {
@@ -5539,8 +5542,9 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
             if let Some(sessions) = sessions {
                 slack = slack.with_sessions(sessions);
             }
-            system_tools = system_tools.with_fallback(std::sync::Arc::new(slack));
+            telegram_tools = telegram_tools.with_fallback(std::sync::Arc::new(slack));
         }
+        system_tools = system_tools.with_fallback(std::sync::Arc::new(telegram_tools));
         work_tools = work_tools.with_fallback(std::sync::Arc::new(system_tools));
         runtime.set_work_handler(std::sync::Arc::new(work_tools));
         // What keeps the lead awake: an open lane, an open owner question, a waking message
@@ -5703,16 +5707,21 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         .unwrap_or_else(|| "meta".into());
     // The lead is the owner DM on the home platform: a Discord owner DMs by user id exactly as a
     // Slack owner does, and passing the Slack id on a Discord hub would address nobody.
-    let lead_owner = if ferryx_hub::config::home_platform(
-        launch.config.home_platform.as_deref(),
-    ) == "discord"
-    {
-        launch.config.owner_discord_id.clone()
-    } else {
-        launch.config.owner_slack_id.clone()
+    let home_platform = ferryx_hub::config::home_platform(launch.config.home_platform.as_deref());
+    let lead_owner = match home_platform {
+        "discord" => launch.config.owner_discord_id.clone(),
+        "telegram" => launch.config.owner_telegram_id.clone(),
+        _ => launch.config.owner_slack_id.clone(),
     }
     .filter(|owner| !owner.trim().is_empty())
     .unwrap_or_default();
+    // A Telegram hub has no Slack DM to find: its lead is the owner's private chat, so lane
+    // events and system-turn reports are queued as Telegram rows the connector posts.
+    let lead_fallback = if home_platform == "telegram" && !lead_owner.is_empty() {
+        launch.hub.owner_session().storage_key()
+    } else {
+        lead_fallback
+    };
     if ferryx_hub::autonomy::action_loop_enabled() {
         let action_pool = launch.hub.pool.clone();
         let (owner, fallback) = (lead_owner.clone(), lead_fallback.clone());

@@ -105,16 +105,7 @@ pub enum EngineGap {
 /// since the next use relaunches it and a Slack turn is such a use. An engine that exited early
 /// keeps its fault in health until its backoff ends and a launch succeeds, so it is not ready.
 fn engine_ready(health: Option<&crate::meta::mhc_supervisor::SupervisorHealth>) -> bool {
-    use crate::meta::mhc_supervisor::HealthState;
-    let Some(health) = health else {
-        return false;
-    };
-    match health.state {
-        // A sleeping or cleanly exited engine relaunches on this turn, so it takes new work; one
-        // that exited early keeps its fault until its backoff ends and a launch succeeds.
-        HealthState::Sleeping | HealthState::Exited => health.fault.is_none(),
-        _ => crate::supervisor::cutover::require_engine(Some(health)).is_ok(),
-    }
+    crate::supervisor::cutover::takes_turns(health)
 }
 /// The installed supervisor conversation when this process owns an mhc engine that is ready
 /// for new work; otherwise why not. An installed engine that is still starting, degraded or

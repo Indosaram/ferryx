@@ -1,0 +1,1739 @@
+//! Telegram as an owner chat (plan todo 13). The live connection is compiled only with
+//! `hub-telegram`; parsing, routing and the work tools are always built.
+//!
+//! - **Token.** `FERRYX_HUB_TELEGRAM_TOKEN` (or `_FILE`, or `~/.ferryx/hub/secrets/
+//!   telegram-bot-token`) through [`crate::config::secret_from_env`]. It is never stored in
+//!   the database and never logged: every Bot API URL carries it, so transport errors are
+//!   reported without their URL.
+//! - **Owner.** `FERRYX_HUB_TELEGRAM_OWNER` or `ownerTelegramId`: a numeric user id. Only that
+//!   user's messages in a private chat are handled; anything else (a group, a channel, another
+//!   user, a bot) is ignored and logged at debug, and nothing is ever sent back to it.
+//! - **Long polling only.** `getUpdates` with `offset`, `timeout=50` and
+//!   `allowed_updates=["message","callback_query"]`; no webhook and no public endpoint. The
+//!   next offset is written to `hub_meta.telegram_update_offset` before any update of a batch
+//!   is handled, so a restart never replays one (an update cut short by a crash is dropped,
+//!   never handled twice). HTTP 409 (another poller or a webhook holds the bot) backs off and
+//!   warns; the hub keeps running.
+//! - **Conversation.** An owner message is one turn of the retained supervisor conversation in
+//!   scope `telegram:<chat id>` ([`scope`]). The chat is bound once in
+//!   `supervisor_channel_bindings` (provider `telegram`, no thread), and the turn's work tools
+//!   act through the same scope-to-actor path as the app and the hub's own events
+//!   ([`crate::supervisor::app_work::AppWorkTools`]), as the installation owner with adapter
+//!   `telegram`. A goal admitted there reports back in the chat
+//!   ([`crate::supervisor::goal_report`]). A silence token posts nothing.
+//! - **Delivery.** Replies go through `chat_outbox` with `platform = 'telegram'` and are posted
+//!   at once; [`drain_outbox`] posts every other due Telegram row (system-turn reports, digests,
+//!   rows a failed post left behind) every few seconds instead of waiting for the two-minute
+//!   outbox retry. A message longer than 4096 UTF-16 units is split.
+//! - **Approvals.** An approval notice carries an inline keyboard whose `callback_data` is
+//!   `ap:<prompt_id>:<index>` (at most 64 bytes; a longer one is refused and the notice goes
+//!   out as text). The pane and screen revision it answers are remembered in `hub_meta` under
+//!   `telegram_approval:<prompt_id>`; the owner's click runs [`super::approval::answer_op`] and
+//!   is acknowledged with `answerCallbackQuery`.
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use sqlx::SqlitePool;
+
+use super::approval::{answer_op, ApprovalClick};
+use super::reply::PostedMessage;
+use super::session::SessionKey;
+use crate::agent_control::AgentControl;
+use crate::error::{HubError, Result};
+use crate::meta::mhc_profile::ConversationScope;
+use crate::meta::mhc_supervisor::{
+    MhcSupervisor, SessionTools, WorkToolHandler, WorkToolRejection, WorkToolRequest,
+};
+use crate::supervisor::admission::SubmitOutcome;
+use crate::supervisor::app_work::{AppTurnGuard, AppWorkTools, OwnerChannel};
+use crate::supervisor::ChannelProvider;
+
+pub const PLATFORM: &str = "telegram";
+/// The secret name of the bot token.
+pub const TOKEN_KEY: &str = "FERRYX_HUB_TELEGRAM_TOKEN";
+/// `hub_meta` key of the next `getUpdates` offset.
+pub const OFFSET_KEY: &str = "telegram_update_offset";
+/// `sendMessage` text limit, counted in UTF-16 code units as Telegram counts it.
+pub const MESSAGE_LIMIT: usize = 4096;
+/// `callback_data` limit in bytes.
+pub const CALLBACK_DATA_LIMIT: usize = 64;
+/// Long-poll wait of one `getUpdates`, in seconds.
+pub const POLL_TIMEOUT_SECONDS: u64 = 50;
+pub const ALLOWED_UPDATES: [&str; 2] = ["message", "callback_query"];
+/// The owner gets this when no ready supervisor engine can take his message.
+pub const ENGINE_UNAVAILABLE_NOTICE: &str = "MHC_NOT_RUNNING: the supervisor engine is not running on this hub, so new work cannot be started. Nothing was registered.";
+/// The owner gets this when the hub has no supervisor owner to act for.
+pub const NO_OWNER_NOTICE: &str = "The supervisor is not set up on this hub, so nothing was registered. Finish hub setup in the Ferryx app first.";
+
+const CHANNEL_PREFIX: &str = "telegram:";
+const APPROVAL_PREFIX: &str = "telegram_approval:";
+const CALLBACK_PREFIX: &str = "ap:";
+/// A remembered approval prompt older than this is dropped ([`prune_cards`]).
+const CARD_RETENTION_DAYS: i64 = 7;
+/// How old a queued Telegram row must be before [`drain_outbox`] takes it, so the writer's own
+/// first post normally wins (the send claim keeps a race from posting twice either way).
+const DRAIN_SETTLE_SECONDS: i64 = 3;
+/// How often [`drain_outbox`] runs while the connector is up.
+const DRAIN_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The bot token when one is configured. Tests point it at a stub ([`with_test_api`]).
+pub fn bot_token() -> Option<String> {
+    #[cfg(test)]
+    if let Some((_, token)) = test_api() {
+        return Some(token);
+    }
+    crate::config::secret_from_env(TOKEN_KEY)
+}
+
+// Visible only to the test task that entered `TELEGRAM_API_TEST.scope` (and the tasks it
+// spawns through `spawn_carrying_test_api`); no other test is redirected.
+#[cfg(test)]
+tokio::task_local! {
+    static TELEGRAM_API_TEST: (String, String);
+}
+
+#[cfg(test)]
+fn test_api() -> Option<(String, String)> {
+    TELEGRAM_API_TEST.try_with(Clone::clone).ok()
+}
+
+/// Runs `future` with the Bot API pointed at a stand-in (base URL, token).
+#[cfg(all(test, feature = "hub-telegram"))]
+pub(crate) async fn with_test_api<F: std::future::Future>(
+    base: String,
+    token: String,
+    future: F,
+) -> F::Output {
+    TELEGRAM_API_TEST.scope((base, token), future).await
+}
+
+/// Spawns `future`, keeping a test's Bot API stand-in visible inside the new task.
+#[cfg(feature = "hub-telegram")]
+fn spawn_carrying_test_api<F>(future: F) -> tokio::task::JoinHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    #[cfg(test)]
+    if let Some(pair) = test_api() {
+        return tokio::spawn(TELEGRAM_API_TEST.scope(pair, future));
+    }
+    tokio::spawn(future)
+}
+
+/// The owner conversation of one private chat: scope `telegram:<chat id>`, adapter `telegram`,
+/// and the owner's own words, so it may hand over, pause or resume a session like the app.
+pub(crate) fn owner_channel(chat_id: &str) -> OwnerChannel {
+    OwnerChannel {
+        channel_key: Cow::Owned(format!("{CHANNEL_PREFIX}{chat_id}")),
+        adapter: ChannelProvider::Telegram,
+        owner_authored: true,
+    }
+}
+
+/// The conversation scope of the private chat `chat_id`: no project, `telegram:<chat id>`.
+pub fn scope(chat_id: &str) -> ConversationScope {
+    owner_channel(chat_id).scope()
+}
+
+/// The Telegram channel `scope` belongs to; `None` for every other scope.
+fn channel_of_scope(scope: &ConversationScope) -> Option<OwnerChannel> {
+    let chat = scope.channel_key.strip_prefix(CHANNEL_PREFIX)?;
+    let numeric = !chat.is_empty() && chat.bytes().all(|byte| byte.is_ascii_digit());
+    (scope.project_id.is_none() && numeric).then(|| owner_channel(chat))
+}
+
+/// The typed work tools of Telegram conversations. A request of a `telegram:<chat id>` scope is
+/// answered by the app's handler on that chat's channel ([`AppWorkTools`]): the same
+/// scope-to-actor path as the app and the hub's own events, acting only for the live Telegram
+/// turn the request carries. Every other scope goes to the fallback.
+pub struct TelegramWorkTools {
+    pool: SqlitePool,
+    sessions: Option<Arc<SessionTools>>,
+    fallback: Option<Arc<dyn WorkToolHandler>>,
+}
+
+impl TelegramWorkTools {
+    pub fn new(pool: SqlitePool) -> Self {
+        Self {
+            pool,
+            sessions: None,
+            fallback: None,
+        }
+    }
+
+    /// Serves the session tools (list, read, answer, send, stop) too.
+    pub fn with_sessions(mut self, sessions: Arc<SessionTools>) -> Self {
+        self.sessions = Some(sessions);
+        self
+    }
+
+    /// Answers requests of every scope that is not a Telegram chat's.
+    pub fn with_fallback(mut self, fallback: Arc<dyn WorkToolHandler>) -> Self {
+        self.fallback = Some(fallback);
+        self
+    }
+}
+
+#[async_trait]
+impl WorkToolHandler for TelegramWorkTools {
+    async fn handle(&self, request: WorkToolRequest) -> std::result::Result<Value, WorkToolRejection> {
+        let Some(channel) = channel_of_scope(&request.scope) else {
+            return match &self.fallback {
+                Some(other) => other.handle(request).await,
+                None => Err(WorkToolRejection::new(
+                    "SUPERVISOR_WORK_SCOPE",
+                    "no authenticated owner message is in flight for this conversation turn",
+                )),
+            };
+        };
+        let mut tools = AppWorkTools::on(self.pool.clone(), channel);
+        if let Some(sessions) = &self.sessions {
+            tools = tools.with_sessions(sessions.clone());
+        }
+        tools.handle(request).await
+    }
+}
+
+/// Splits `text` into `sendMessage` parts of at most [`MESSAGE_LIMIT`] UTF-16 units, at the last
+/// line break of a full part when one is in its second half, else exactly at the limit.
+pub fn split_message(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut units = 0usize;
+    for ch in text.chars() {
+        let width = ch.len_utf16();
+        if units + width > MESSAGE_LIMIT {
+            let cut = current
+                .rfind('\n')
+                .filter(|at| *at > current.len() / 2);
+            match cut {
+                Some(at) => {
+                    let rest = current[at + 1..].to_owned();
+                    current.truncate(at);
+                    parts.push(std::mem::take(&mut current));
+                    units = rest.encode_utf16().count();
+                    current = rest;
+                }
+                None => {
+                    parts.push(std::mem::take(&mut current));
+                    units = 0;
+                }
+            }
+        }
+        current.push(ch);
+        units += width;
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts.retain(|part| !part.trim().is_empty());
+    parts
+}
+
+/// `ap:<prompt_id>:<index>`, refused when it would exceed Telegram's 64-byte `callback_data`
+/// limit or the prompt id is empty or holds a `:`.
+pub fn callback_data(prompt_id: &str, index: usize) -> Result<String> {
+    if prompt_id.is_empty() || prompt_id.contains(':') {
+        return Err(HubError::message(
+            "a Telegram approval button needs a prompt id without ':'",
+        ));
+    }
+    let data = format!("{CALLBACK_PREFIX}{prompt_id}:{index}");
+    if data.len() > CALLBACK_DATA_LIMIT {
+        return Err(HubError::message(format!(
+            "Telegram callback_data would be {} bytes; the limit is {CALLBACK_DATA_LIMIT}",
+            data.len()
+        )));
+    }
+    Ok(data)
+}
+
+/// The prompt id and option index of an `ap:` button.
+pub fn parse_callback_data(data: &str) -> Option<(String, u32)> {
+    let (prompt, index) = data.strip_prefix(CALLBACK_PREFIX)?.rsplit_once(':')?;
+    if prompt.is_empty() || prompt.contains(':') {
+        return None;
+    }
+    Some((prompt.to_owned(), index.parse().ok()?))
+}
+
+/// The inline keyboard rows of an approval card, one button per option. `None` when the card
+/// cannot be answered from a button (no options, no pane or revision) or a button's
+/// `callback_data` would be refused: the notice then goes out as text and the prompt stays
+/// answerable from the pane.
+pub fn approval_keyboard(card: &crate::sessions::watch::ApprovalCard) -> Option<Vec<Value>> {
+    if card.options.is_empty() || card.session_id.is_empty() || card.screen_revision.is_empty() {
+        return None;
+    }
+    let mut rows = Vec::new();
+    for (index, label) in card.options.iter().take(25).enumerate() {
+        let data = match callback_data(&card.prompt_id, index) {
+            Ok(data) => data,
+            Err(error) => {
+                tracing::warn!(%error, "the approval notice goes to Telegram without buttons");
+                return None;
+            }
+        };
+        let label: String = if label.trim().is_empty() {
+            format!("Option {}", index + 1)
+        } else {
+            label.chars().take(64).collect()
+        };
+        rows.push(json!([{ "text": label, "callback_data": data }]));
+    }
+    Some(rows)
+}
+
+/// Remembers which pane and screen revision the buttons of `card` answer.
+pub async fn remember_card(
+    conn: &mut sqlx::SqliteConnection,
+    card: &crate::sessions::watch::ApprovalCard,
+) -> Result<()> {
+    let value = json!({
+        "sessionId": card.session_id,
+        "screenRevision": card.screen_revision,
+        "at": crate::storage::now_rfc3339(),
+    });
+    sqlx::query(
+        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(format!("{APPROVAL_PREFIX}{}", card.prompt_id))
+    .bind(value.to_string())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The (pane, screen revision) remembered for `prompt_id`.
+async fn card_for(pool: &SqlitePool, prompt_id: &str) -> Result<Option<(String, String)>> {
+    let value: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+        .bind(format!("{APPROVAL_PREFIX}{prompt_id}"))
+        .fetch_optional(pool)
+        .await?;
+    Ok(value
+        .and_then(|value| serde_json::from_str::<Value>(&value).ok())
+        .and_then(|value| {
+            let session = value.get("sessionId")?.as_str()?.to_owned();
+            let revision = value.get("screenRevision")?.as_str()?.to_owned();
+            (!session.is_empty() && !revision.is_empty()).then_some((session, revision))
+        }))
+}
+
+async fn forget_card(pool: &SqlitePool, prompt_id: &str) -> Result<()> {
+    sqlx::query("DELETE FROM hub_meta WHERE key = ?")
+        .bind(format!("{APPROVAL_PREFIX}{prompt_id}"))
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Drops remembered approval prompts older than a week; their panes moved on long ago.
+pub async fn prune_cards(pool: &SqlitePool, now: chrono::DateTime<chrono::Utc>) -> Result<u64> {
+    let cutoff = (now - chrono::Duration::days(CARD_RETENTION_DAYS)).to_rfc3339();
+    let done = sqlx::query(
+        "DELETE FROM hub_meta WHERE key LIKE 'telegram_approval:%'
+           AND julianday(COALESCE(json_extract(value, '$.at'), '1970-01-01T00:00:00Z')) < julianday(?)",
+    )
+    .bind(cutoff)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected())
+}
+
+/// The `getUpdates` offset a restart resumes from.
+pub async fn stored_offset(pool: &SqlitePool) -> Result<Option<i64>> {
+    let value: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+        .bind(OFFSET_KEY)
+        .fetch_optional(pool)
+        .await?;
+    Ok(value.and_then(|value| value.trim().parse().ok()))
+}
+
+/// Records the next offset. It only moves forward.
+pub async fn store_offset(pool: &SqlitePool, offset: i64) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value
+         WHERE CAST(hub_meta.value AS INTEGER) < CAST(excluded.value AS INTEGER)",
+    )
+    .bind(OFFSET_KEY)
+    .bind(offset.to_string())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// One `getUpdates` entry, reduced to what the connector acts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Update {
+    Message {
+        update_id: i64,
+        chat_id: i64,
+        private: bool,
+        from_id: Option<i64>,
+        from_bot: bool,
+        message_id: i64,
+        text: String,
+        /// The message this one replies to: a notice reply names the notice.
+        reply_to: Option<i64>,
+    },
+    Callback {
+        update_id: i64,
+        id: String,
+        from_id: i64,
+        data: String,
+    },
+    Other {
+        update_id: i64,
+    },
+}
+
+impl Update {
+    pub fn update_id(&self) -> i64 {
+        match self {
+            Self::Message { update_id, .. }
+            | Self::Callback { update_id, .. }
+            | Self::Other { update_id } => *update_id,
+        }
+    }
+}
+
+/// Parses one update; `None` when it has no `update_id`.
+pub fn parse_update(value: &Value) -> Option<Update> {
+    let update_id = value.get("update_id")?.as_i64()?;
+    if let Some(message) = value.get("message") {
+        let (Some(chat_id), Some(message_id)) = (
+            message.pointer("/chat/id").and_then(Value::as_i64),
+            message.get("message_id").and_then(Value::as_i64),
+        ) else {
+            return Some(Update::Other { update_id });
+        };
+        let text = message
+            .get("text")
+            .or_else(|| message.get("caption"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        return Some(Update::Message {
+            update_id,
+            chat_id,
+            private: message.pointer("/chat/type").and_then(Value::as_str) == Some("private"),
+            from_id: message.pointer("/from/id").and_then(Value::as_i64),
+            from_bot: message.pointer("/from/is_bot").and_then(Value::as_bool) == Some(true),
+            message_id,
+            text,
+            reply_to: message
+                .pointer("/reply_to_message/message_id")
+                .and_then(Value::as_i64),
+        });
+    }
+    if let Some(query) = value.get("callback_query") {
+        let (Some(id), Some(from_id)) = (
+            query.get("id").and_then(Value::as_str),
+            query.pointer("/from/id").and_then(Value::as_i64),
+        ) else {
+            return Some(Update::Other { update_id });
+        };
+        return Some(Update::Callback {
+            update_id,
+            id: id.to_owned(),
+            from_id,
+            data: query.get("data").and_then(Value::as_str).unwrap_or("").to_owned(),
+        });
+    }
+    Some(Update::Other { update_id })
+}
+
+/// One turn of the supervisor conversation as the Telegram connector uses it.
+#[async_trait]
+pub trait Conversation: Send + Sync {
+    /// One turn in `scope`; work tools the turn calls carry `turn`.
+    async fn converse(
+        &self,
+        scope: &ConversationScope,
+        turn: u64,
+        message: &str,
+    ) -> std::result::Result<String, String>;
+}
+
+#[async_trait]
+impl Conversation for MhcSupervisor {
+    async fn converse(
+        &self,
+        scope: &ConversationScope,
+        turn: u64,
+        message: &str,
+    ) -> std::result::Result<String, String> {
+        self.converse_in_turn(scope, Some(turn), message)
+            .await
+            .map_err(|fault| format!("{}: {fault}", fault.code()))
+    }
+}
+
+/// Where the conversation comes from.
+#[derive(Clone)]
+pub enum Engine {
+    /// The process's mhc engine, when it is ready for a turn
+    /// ([`crate::supervisor::cutover::takes_turns`]).
+    Installed,
+    /// A given conversation (tests).
+    Fixed(Arc<dyn Conversation>),
+}
+
+impl Engine {
+    fn resolve(&self) -> Option<Arc<dyn Conversation>> {
+        match self {
+            Self::Fixed(conversation) => Some(conversation.clone()),
+            Self::Installed => crate::meta::mhc_supervisor::installed()
+                .filter(|supervisor| {
+                    crate::supervisor::cutover::takes_turns(Some(&supervisor.health()))
+                })
+                .map(|supervisor| Arc::new(supervisor) as Arc<dyn Conversation>),
+        }
+    }
+}
+
+/// What one update did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Handled {
+    /// Not the owner, not a private chat, or nothing to act on. Nothing was sent.
+    Ignored,
+    /// An owner reply to a notice, delivered to that notice's pane.
+    NoticeReply,
+    /// No engine or no owner: the owner got the notice saying so.
+    Unavailable,
+    /// A conversation turn whose reply was queued (and `posted` when a transport took it).
+    Conversed { posted: bool },
+    /// A conversation turn whose answer was a silence token: nothing was posted.
+    Silent,
+    /// An approval click answered its prompt.
+    Answered,
+    /// An approval click that could not be answered; the owner was told why.
+    Refused,
+}
+
+/// The connector: the hub database, the pane control approvals answer through, the owner's
+/// numeric user id and the conversation engine.
+#[derive(Clone)]
+pub struct Telegram {
+    pool: SqlitePool,
+    control: Arc<dyn AgentControl>,
+    owner_id: String,
+    engine: Engine,
+}
+
+/// The owner's turns run one at a time, in the order they arrived.
+fn turn_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    &LOCK
+}
+
+impl Telegram {
+    pub fn new(
+        pool: SqlitePool,
+        control: Arc<dyn AgentControl>,
+        owner_id: &str,
+        engine: Engine,
+    ) -> Self {
+        Self {
+            pool,
+            control,
+            owner_id: owner_id.trim().to_owned(),
+            engine,
+        }
+    }
+
+    fn is_owner(&self, from_id: Option<i64>) -> bool {
+        !self.owner_id.is_empty()
+            && from_id.is_some_and(|id| id.to_string() == self.owner_id)
+    }
+
+    /// Acts on one update. Only the owner's private-chat messages and the owner's button clicks
+    /// do anything; everything else is ignored without a reply.
+    pub async fn handle_update(&self, update: Update) -> Result<Handled> {
+        match update {
+            Update::Message {
+                chat_id,
+                private,
+                from_id,
+                from_bot,
+                message_id,
+                text,
+                reply_to,
+                ..
+            } => {
+                if !private || from_bot || !self.is_owner(from_id) {
+                    tracing::debug!(chat_id, private, "telegram message from someone other than the owner ignored");
+                    return Ok(Handled::Ignored);
+                }
+                let text = text.trim();
+                if text.is_empty() {
+                    return Ok(Handled::Ignored);
+                }
+                let chat = chat_id.to_string();
+                if let Some(notice) = reply_to {
+                    if super::notice_reply::deliver_watch_reply(
+                        self.control.as_ref(),
+                        &self.pool,
+                        PLATFORM,
+                        &chat,
+                        &notice.to_string(),
+                        text,
+                    )
+                    .await
+                    {
+                        return Ok(Handled::NoticeReply);
+                    }
+                }
+                self.converse(&chat, message_id, text).await
+            }
+            Update::Callback {
+                id, from_id, data, ..
+            } => {
+                if !self.is_owner(Some(from_id)) {
+                    tracing::debug!("telegram button click from someone other than the owner ignored");
+                    return Ok(Handled::Ignored);
+                }
+                self.answer_click(&id, &data).await
+            }
+            Update::Other { .. } => Ok(Handled::Ignored),
+        }
+    }
+
+    /// The owner's private chat, as an outbox session: the chat id is the owner's user id.
+    fn session(chat: &str) -> SessionKey {
+        SessionKey::new(PLATFORM, None::<String>, chat, None::<String>, chat)
+    }
+
+    /// Queues `text` for the owner's chat and posts it now; a post that fails stays queued for
+    /// [`drain_outbox`]. Returns whether it was posted.
+    async fn say(&self, chat: &str, text: &str) -> Result<bool> {
+        let key = Self::session(chat).storage_key();
+        let id = sqlx::query(
+            "INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?, ?, ?, ?)",
+        )
+        .bind(&key)
+        .bind(PLATFORM)
+        .bind(text)
+        .bind(crate::storage::now_rfc3339())
+        .execute(&self.pool)
+        .await?
+        .last_insert_rowid();
+        match super::reply::deliver_stored_posted(&self.pool, id, &key, text).await {
+            Ok(Some(posted)) => {
+                crate::report_feedback::posted_from_outbox(&self.pool, id, &posted).await?;
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(error) => {
+                tracing::warn!(%error, outbox_id = id, "telegram reply was not posted; the outbox drain retries it");
+                Ok(false)
+            }
+        }
+    }
+
+    /// The chat's binding to the owner's supervisor, created on first contact.
+    async fn binding(&self, chat: &str, owner: &str) -> Option<String> {
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT binding_id FROM supervisor_channel_bindings
+             WHERE provider = 'telegram' AND channel_id = ? AND thread_id = ''
+               AND owner_principal = ?
+             ORDER BY created_at LIMIT 1",
+        )
+        .bind(chat)
+        .bind(owner)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+        if existing.is_some() {
+            return existing;
+        }
+        let identity = match crate::supervisor::identity_of(&self.pool, owner).await {
+            Ok(identity) => identity?,
+            Err(error) => {
+                tracing::warn!(%error, "the owner's supervisor was not read; the Telegram chat is not bound");
+                return None;
+            }
+        };
+        let address = crate::supervisor::ChannelAddress {
+            provider: ChannelProvider::Telegram,
+            workspace_id: String::new(),
+            account_id: String::new(),
+            channel_id: chat.to_owned(),
+            thread_id: String::new(),
+            owner_principal: owner.to_owned(),
+        };
+        match crate::supervisor::bind_channel(&self.pool, &identity.supervisor_id, &address, None, None)
+            .await
+        {
+            Ok(binding) => Some(binding.binding_id),
+            Err(error) => {
+                tracing::warn!(%error, "the Telegram chat was not bound; its goals report in the app");
+                None
+            }
+        }
+    }
+
+    async fn converse(&self, chat: &str, message_id: i64, text: &str) -> Result<Handled> {
+        let Some(engine) = self.engine.resolve() else {
+            self.say(chat, ENGINE_UNAVAILABLE_NOTICE).await?;
+            return Ok(Handled::Unavailable);
+        };
+        let owner = match crate::supervisor::admission::installation_owner(&self.pool).await {
+            Ok(owner) => owner,
+            Err(error) => {
+                tracing::warn!(%error, "a Telegram owner message has no supervisor owner to act for");
+                self.say(chat, NO_OWNER_NOTICE).await?;
+                return Ok(Handled::Unavailable);
+            }
+        };
+        let binding = self.binding(chat, &owner).await;
+        let _turn = turn_lock().lock().await;
+        let storage_key = Self::session(chat).storage_key();
+        if let Err(error) = super::transcript::record(&self.pool, &storage_key, "user", text).await {
+            tracing::warn!(%error, "telegram owner message was not stored");
+        }
+        let channel = owner_channel(chat);
+        let scope = channel.scope();
+        let guard = AppTurnGuard::begin_bound(channel, &message_id.to_string(), text, binding);
+        let cause = crate::usage::CallCause::new("owner_message:telegram")
+            .events([format!("telegram:{chat}/{message_id}")]);
+        let reply =
+            crate::usage::with_cause(cause, engine.converse(&scope, guard.token(), text)).await;
+        let outcomes = guard.outcomes();
+        drop(guard);
+        let reply = match reply {
+            Ok(reply) if super::reply::is_explicit_silence(&reply) => return Ok(Handled::Silent),
+            Ok(reply) => render_reply(&reply, &outcomes),
+            Err(error) => {
+                tracing::warn!(%error, "telegram supervisor turn failed");
+                failure_text(&error)
+            }
+        };
+        if reply.trim().is_empty() {
+            return Ok(Handled::Silent);
+        }
+        if let Err(error) = super::transcript::record(&self.pool, &storage_key, "assistant", &reply).await {
+            tracing::warn!(%error, "telegram supervisor reply was not stored");
+        }
+        let posted = self.say(chat, &reply).await?;
+        Ok(Handled::Conversed { posted })
+    }
+
+    async fn answer_click(&self, callback_id: &str, data: &str) -> Result<Handled> {
+        let Some((prompt_id, index)) = parse_callback_data(data) else {
+            acknowledge(callback_id, "This button is not one Ferryx sent.").await;
+            return Ok(Handled::Refused);
+        };
+        let Some((session_id, screen_revision)) = card_for(&self.pool, &prompt_id).await? else {
+            acknowledge(callback_id, "This question is no longer open.").await;
+            return Ok(Handled::Refused);
+        };
+        let click = ApprovalClick {
+            session_id,
+            prompt_id: prompt_id.clone(),
+            screen_revision,
+            option_index: index,
+            decision: "once".to_owned(),
+        };
+        let op = answer_op(&click, &format!("telegram-approval-{prompt_id}"));
+        match self.control.execute(None, op).await {
+            Ok(_) => {
+                forget_card(&self.pool, &prompt_id).await?;
+                acknowledge(callback_id, "Answered.").await;
+                Ok(Handled::Answered)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "a Telegram approval click was not answered");
+                let detail: String = error.to_string().chars().take(160).collect();
+                acknowledge(callback_id, &format!("Not answered: {detail}")).await;
+                Ok(Handled::Refused)
+            }
+        }
+    }
+}
+
+/// The reply as the owner reads it: the model's answer, then the acknowledgment of every goal
+/// this turn persisted and the choice any submit is waiting for, so the reply never hides what
+/// admission did.
+fn render_reply(model: &str, outcomes: &[SubmitOutcome]) -> String {
+    let mut parts = vec![model.trim().to_owned()];
+    for outcome in outcomes {
+        let note = match outcome {
+            SubmitOutcome::Admitted(work) | SubmitOutcome::AwaitingOwner(work) => {
+                work.acknowledgment.clone()
+            }
+            SubmitOutcome::NeedsChoice { missing, detail } => {
+                format!("Not registered yet: choose the {missing} first ({detail}).")
+            }
+            SubmitOutcome::Conversational { .. } => continue,
+        };
+        if !note.trim().is_empty() && !parts.iter().any(|part| part.contains(note.trim())) {
+            parts.push(note);
+        }
+    }
+    parts
+        .into_iter()
+        .filter(|part| !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// The owner-facing line of a failed turn: its code, never the raw engine error.
+fn failure_text(error: &str) -> String {
+    let code = error
+        .split(':')
+        .next()
+        .map(str::trim)
+        .filter(|code| !code.is_empty() && code.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
+        .unwrap_or("SUPERVISOR_TURN_FAILED");
+    format!("The supervisor could not answer this message ({code}). Nothing new was registered by it.")
+}
+
+/// Posts every due, undelivered Telegram outbox row: rows queued without a post of their own
+/// (system-turn reports, digests) and rows whose first post failed. The send claim keeps a row
+/// from going out twice. Returns how many were posted.
+pub async fn drain_outbox(pool: &SqlitePool) -> Result<usize> {
+    let now = chrono::Utc::now();
+    let rows: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT id, session_key, text FROM chat_outbox
+          WHERE delivered_at IS NULL AND cancelled_at IS NULL AND platform = 'telegram'
+            AND julianday(COALESCE(report_not_before, created_at)) <= julianday(?)
+            AND (julianday(COALESCE(report_not_before, created_at)) >= julianday(?)
+                 OR EXISTS (SELECT 1 FROM report_delivery_parts p WHERE p.outbox_id = chat_outbox.id))
+          ORDER BY id",
+    )
+    .bind((now - chrono::Duration::seconds(DRAIN_SETTLE_SECONDS)).to_rfc3339())
+    .bind((now - chrono::Duration::hours(24)).to_rfc3339())
+    .fetch_all(pool)
+    .await?;
+    let mut sent = 0;
+    for (id, key, text) in rows {
+        match super::reply::deliver_stored_posted(pool, id, &key, &text).await {
+            Ok(Some(posted)) => {
+                crate::report_feedback::posted_from_outbox(pool, id, &posted).await?;
+                sent += 1;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, outbox_id = id, "telegram outbox row was not posted");
+                return Ok(sent);
+            }
+        }
+    }
+    Ok(sent)
+}
+
+/// [`drain_outbox`] every few seconds, and the approval-prompt prune once an hour.
+pub async fn drain_forever(pool: SqlitePool) {
+    let mut ticks = tokio::time::interval(DRAIN_EVERY);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut pruned_at = std::time::Instant::now();
+    loop {
+        ticks.tick().await;
+        match drain_outbox(&pool).await {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(count, "telegram outbox rows posted"),
+            Err(error) => tracing::warn!(%error, "telegram outbox drain failed"),
+        }
+        if pruned_at.elapsed() >= std::time::Duration::from_secs(3600) {
+            pruned_at = std::time::Instant::now();
+            if let Err(error) = prune_cards(&pool, chrono::Utc::now()).await {
+                tracing::warn!(%error, "old telegram approval prompts were not pruned");
+            }
+        }
+    }
+}
+
+/// 2s, doubling, capped at 60s. Attempt 0 waits 2s.
+pub fn reconnect_backoff(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((2u64 << attempt.min(5)).min(60))
+}
+
+/// A refused or failed Bot API call. Neither variant carries the request URL, which holds the
+/// token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiError {
+    /// Telegram answered `ok: false` (or a non-2xx status).
+    Refused {
+        code: u16,
+        description: String,
+        retry_after: Option<u64>,
+    },
+    /// The request did not complete, or the answer was not readable.
+    Transport(String),
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused {
+                code, description, ..
+            } => write!(f, "telegram refused the call: {code} {description}"),
+            Self::Transport(error) => write!(f, "telegram call failed: {error}"),
+        }
+    }
+}
+
+impl From<ApiError> for HubError {
+    fn from(error: ApiError) -> Self {
+        HubError::message(error.to_string())
+    }
+}
+
+/// Why one poll did not complete.
+#[derive(Debug)]
+pub enum PollError {
+    Api(ApiError),
+    Hub(HubError),
+}
+
+impl std::fmt::Display for PollError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Api(error) => error.fmt(f),
+            Self::Hub(error) => error.fmt(f),
+        }
+    }
+}
+
+impl From<HubError> for PollError {
+    fn from(error: HubError) -> Self {
+        Self::Hub(error)
+    }
+}
+
+/// Answers a button click so the owner's client stops waiting. Best effort.
+async fn acknowledge(callback_id: &str, text: &str) {
+    #[cfg(feature = "hub-telegram")]
+    {
+        let Some(api) = Api::current() else {
+            return;
+        };
+        let body = json!({ "callback_query_id": callback_id, "text": text });
+        if let Err(error) = api.call("answerCallbackQuery", &body, SEND_TIMEOUT).await {
+            tracing::warn!(%error, "telegram button click was not acknowledged");
+        }
+    }
+    #[cfg(not(feature = "hub-telegram"))]
+    {
+        let _ = (callback_id, text);
+    }
+}
+
+#[cfg(feature = "hub-telegram")]
+const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// A Bot API endpoint: base URL and token.
+#[cfg(feature = "hub-telegram")]
+pub struct Api {
+    base: String,
+    token: String,
+}
+
+#[cfg(feature = "hub-telegram")]
+impl Api {
+    /// The configured bot (or a test's stand-in); `None` without a token.
+    pub fn current() -> Option<Self> {
+        // A test talks to its own stand-in or to nothing: never to Telegram with a token the
+        // machine happens to have.
+        #[cfg(test)]
+        {
+            test_api().map(|(base, token)| Self { base, token })
+        }
+        #[cfg(not(test))]
+        {
+            Some(Self {
+                base: "https://api.telegram.org".to_owned(),
+                token: bot_token()?,
+            })
+        }
+    }
+
+    fn client() -> &'static reqwest::Client {
+        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        CLIENT.get_or_init(reqwest::Client::new)
+    }
+
+    /// One Bot API call; the `result` of an `ok` answer.
+    pub async fn call(
+        &self,
+        method: &str,
+        body: &Value,
+        timeout: std::time::Duration,
+    ) -> std::result::Result<Value, ApiError> {
+        let url = format!("{}/bot{}/{method}", self.base, self.token);
+        let response = Self::client()
+            .post(url)
+            .json(body)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|error| ApiError::Transport(error.without_url().to_string()))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|error| ApiError::Transport(error.without_url().to_string()))?;
+        let answer: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if status.is_success() && answer.get("ok").and_then(Value::as_bool) == Some(true) {
+            return Ok(answer.get("result").cloned().unwrap_or(Value::Null));
+        }
+        let code = answer
+            .get("error_code")
+            .and_then(Value::as_u64)
+            .and_then(|code| u16::try_from(code).ok())
+            .unwrap_or(status.as_u16());
+        Err(ApiError::Refused {
+            code,
+            description: answer
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("no description")
+                .chars()
+                .take(300)
+                .collect(),
+            retry_after: answer
+                .pointer("/parameters/retry_after")
+                .and_then(Value::as_u64),
+        })
+    }
+
+    /// Sends `text` to `chat`, split at [`MESSAGE_LIMIT`]: the first part as a reply to
+    /// `reply_to` when given, the keyboard on the last part. Returns the first part's message.
+    async fn send_text(
+        &self,
+        chat: &str,
+        text: &str,
+        reply_to: Option<&str>,
+        keyboard: Option<&[Value]>,
+    ) -> Result<Option<PostedMessage>> {
+        let parts = split_message(text);
+        let last = parts.len().saturating_sub(1);
+        let mut first = None;
+        for (index, part) in parts.iter().enumerate() {
+            let mut body = json!({
+                "chat_id": chat,
+                "text": part,
+                "link_preview_options": { "is_disabled": true },
+            });
+            if let Some(id) = reply_to
+                .filter(|_| index == 0)
+                .and_then(|id| id.parse::<i64>().ok())
+            {
+                body["reply_parameters"] =
+                    json!({ "message_id": id, "allow_sending_without_reply": true });
+            }
+            if let Some(rows) = keyboard.filter(|_| index == last) {
+                body["reply_markup"] = json!({ "inline_keyboard": rows });
+            }
+            let sent = self.call("sendMessage", &body, SEND_TIMEOUT).await?;
+            if index == 0 {
+                first = sent
+                    .get("message_id")
+                    .and_then(Value::as_i64)
+                    .map(|id| id.to_string());
+            }
+        }
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PostedMessage {
+            channel: chat.to_owned(),
+            ts: first,
+        }))
+    }
+}
+
+/// Posts `text` into the session's chat with an optional inline keyboard. `None` when this
+/// process is not the lease holder, no token is configured, or the text is empty.
+pub async fn publish_with_keyboard(
+    session: &SessionKey,
+    text: &str,
+    keyboard: Option<Vec<Value>>,
+) -> Result<Option<PostedMessage>> {
+    #[cfg(feature = "hub-telegram")]
+    {
+        if !crate::holder::is_holder_now() {
+            return Ok(None);
+        }
+        let Some(api) = Api::current() else {
+            return Ok(None);
+        };
+        return api
+            .send_text(&session.channel_id, text, None, keyboard.as_deref())
+            .await;
+    }
+    #[cfg(not(feature = "hub-telegram"))]
+    {
+        let _ = (session, text, keyboard);
+        Ok(None)
+    }
+}
+
+/// Posts `text` and names the message it landed as.
+pub async fn publish_posted(session: &SessionKey, text: &str) -> Result<Option<PostedMessage>> {
+    publish_with_keyboard(session, text, None).await
+}
+
+pub async fn publish(session: &SessionKey, text: &str) -> Result<bool> {
+    Ok(publish_posted(session, text).await?.is_some())
+}
+
+/// Posts `text` into `chat` as a reply to `message_id`.
+pub async fn reply(chat: &str, message_id: &str, text: &str) -> Result<bool> {
+    #[cfg(feature = "hub-telegram")]
+    {
+        if !crate::holder::is_holder_now() {
+            return Ok(false);
+        }
+        let Some(api) = Api::current() else {
+            return Ok(false);
+        };
+        return Ok(api
+            .send_text(chat, text, Some(message_id), None)
+            .await?
+            .is_some());
+    }
+    #[cfg(not(feature = "hub-telegram"))]
+    {
+        let _ = (chat, message_id, text);
+        Ok(false)
+    }
+}
+
+#[cfg(feature = "hub-telegram")]
+impl Telegram {
+    /// One `getUpdates` round: stores the next offset before acting on any update, answers
+    /// button clicks at once, and starts each owner message's turn on its own task (turns run
+    /// one at a time) so a long turn never stops the next click from being read. Returns the
+    /// turn tasks.
+    pub async fn poll_once(
+        &self,
+        api: &Api,
+    ) -> std::result::Result<Vec<tokio::task::JoinHandle<()>>, PollError> {
+        let mut body = json!({
+            "timeout": POLL_TIMEOUT_SECONDS,
+            "allowed_updates": ALLOWED_UPDATES,
+        });
+        if let Some(offset) = stored_offset(&self.pool).await? {
+            body["offset"] = json!(offset);
+        }
+        let wait = std::time::Duration::from_secs(POLL_TIMEOUT_SECONDS + 15);
+        let result = api
+            .call("getUpdates", &body, wait)
+            .await
+            .map_err(PollError::Api)?;
+        let updates: Vec<Update> = result
+            .as_array()
+            .map(|updates| updates.iter().filter_map(parse_update).collect())
+            .unwrap_or_default();
+        if let Some(next) = updates.iter().map(Update::update_id).max() {
+            store_offset(&self.pool, next + 1).await?;
+        }
+        let mut turns = Vec::new();
+        for update in updates {
+            if matches!(update, Update::Message { .. }) {
+                let connector = self.clone();
+                turns.push(spawn_carrying_test_api(async move {
+                    if let Err(error) = connector.handle_update(update).await {
+                        tracing::warn!(%error, "telegram owner message was not handled");
+                    }
+                }));
+            } else if let Err(error) = self.handle_update(update).await {
+                tracing::warn!(%error, "telegram update was not handled");
+            }
+        }
+        Ok(turns)
+    }
+
+    /// Polls for the life of the hub. A failed or refused poll waits `backoff(attempt)` (or
+    /// Telegram's `retry_after`) and tries again; HTTP 409 means another poller or a webhook
+    /// holds this bot's updates, which is a warning, never a crash.
+    pub async fn poll_forever(self, backoff: fn(u32) -> std::time::Duration) {
+        let mut failures = 0u32;
+        loop {
+            let Some(api) = Api::current() else {
+                tracing::warn!("telegram has no bot token; polling waits for one");
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                continue;
+            };
+            let wait = match self.poll_once(&api).await {
+                Ok(_) => {
+                    failures = 0;
+                    continue;
+                }
+                Err(PollError::Api(ApiError::Refused {
+                    code: 409,
+                    description,
+                    ..
+                })) => {
+                    tracing::warn!(%description, "another Telegram poller or a webhook holds this bot's updates; backing off");
+                    backoff(failures)
+                }
+                Err(PollError::Api(ApiError::Refused {
+                    retry_after: Some(seconds),
+                    ..
+                })) => {
+                    tracing::warn!(seconds, "telegram asked the poller to wait");
+                    std::time::Duration::from_secs(seconds.min(300))
+                }
+                Err(error) => {
+                    tracing::warn!(%error, attempt = failures, "telegram poll failed; backing off");
+                    backoff(failures)
+                }
+            };
+            failures = failures.saturating_add(1);
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// The connector for the life of the hub: the poller and the outbox drain.
+    pub async fn serve(self) {
+        let pool = self.pool.clone();
+        tokio::join!(self.poll_forever(reconnect_backoff), drain_forever(pool));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(prompt_id: &str) -> crate::sessions::watch::ApprovalCard {
+        crate::sessions::watch::ApprovalCard {
+            session_id: "pane-1".into(),
+            prompt_id: prompt_id.into(),
+            screen_revision: "rev-1".into(),
+            options: vec!["Yes".into(), "No".into()],
+        }
+    }
+
+    #[test]
+    fn a_long_reply_is_split_at_the_telegram_limit() {
+        let parts = split_message(&"a".repeat(9000));
+        assert_eq!(parts.iter().map(|part| part.len()).collect::<Vec<_>>(), [4096, 4096, 808]);
+        // A line break in the second half of a full part is where it is cut.
+        let text = format!("{}\n{}", "b".repeat(3000), "c".repeat(3000));
+        let parts = split_message(&text);
+        assert_eq!(parts, [ "b".repeat(3000), "c".repeat(3000) ]);
+        // Telegram counts UTF-16 units: an emoji is two of them.
+        let parts = split_message(&"😀".repeat(2049));
+        assert_eq!(parts.iter().map(|part| part.chars().count()).collect::<Vec<_>>(), [2048, 1]);
+        assert!(split_message("  ").is_empty());
+        assert_eq!(split_message("hi"), ["hi"]);
+    }
+
+    #[test]
+    fn an_over_long_callback_data_is_refused() {
+        assert_eq!(callback_data("prompt-7", 1).unwrap(), "ap:prompt-7:1");
+        assert_eq!(parse_callback_data("ap:prompt-7:1"), Some(("prompt-7".into(), 1)));
+        let fits = "p".repeat(CALLBACK_DATA_LIMIT - "ap::0".len());
+        assert_eq!(callback_data(&fits, 0).unwrap().len(), CALLBACK_DATA_LIMIT);
+        let long = format!("{fits}x");
+        let refused = callback_data(&long, 0).unwrap_err().to_string();
+        assert!(refused.contains("65 bytes"), "{refused}");
+        assert!(callback_data("", 0).is_err() && callback_data("a:b", 0).is_err());
+        // A card with such a prompt goes out without buttons rather than with a broken one.
+        assert!(approval_keyboard(&card(&long)).is_none());
+        let rows = approval_keyboard(&card("prompt-7")).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1][0], json!({"text": "No", "callback_data": "ap:prompt-7:1"}));
+        for bad in ["", "ap:", "ap:x", "ap::1", "ap:x:y", "zz:x:1"] {
+            assert_eq!(parse_callback_data(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn updates_parse_to_what_the_connector_acts_on() {
+        let message = json!({"update_id": 5, "message": {"message_id": 9, "text": "hi",
+            "chat": {"id": 42, "type": "private"}, "from": {"id": 42, "is_bot": false},
+            "reply_to_message": {"message_id": 3}}});
+        assert_eq!(
+            parse_update(&message),
+            Some(Update::Message {
+                update_id: 5,
+                chat_id: 42,
+                private: true,
+                from_id: Some(42),
+                from_bot: false,
+                message_id: 9,
+                text: "hi".into(),
+                reply_to: Some(3),
+            })
+        );
+        let click = json!({"update_id": 6, "callback_query": {"id": "cb", "from": {"id": 42}, "data": "ap:p:0"}});
+        assert_eq!(
+            parse_update(&click),
+            Some(Update::Callback { update_id: 6, id: "cb".into(), from_id: 42, data: "ap:p:0".into() })
+        );
+        assert_eq!(parse_update(&json!({"update_id": 7, "edited_message": {}})), Some(Update::Other { update_id: 7 }));
+        assert_eq!(parse_update(&json!({"message": {}})), None);
+    }
+
+    #[test]
+    fn only_a_numeric_telegram_scope_is_a_telegram_channel() {
+        assert_eq!(scope("42").channel_key, "telegram:42");
+        assert!(channel_of_scope(&scope("42")).is_some());
+        for key in ["telegram:", "telegram:abc", "app", "system", "slack:T1:U1:C1:"] {
+            let other = ConversationScope { project_id: None, channel_key: key.into() };
+            assert!(channel_of_scope(&other).is_none(), "{key}");
+        }
+        let projected = ConversationScope { project_id: Some("p".into()), channel_key: "telegram:42".into() };
+        assert!(channel_of_scope(&projected).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_offset_only_moves_forward_and_old_prompts_are_pruned() {
+        let pool = crate::storage::memory().await.unwrap();
+        assert_eq!(stored_offset(&pool).await.unwrap(), None);
+        store_offset(&pool, 10).await.unwrap();
+        store_offset(&pool, 4).await.unwrap();
+        assert_eq!(stored_offset(&pool).await.unwrap(), Some(10));
+        let mut conn = pool.acquire().await.unwrap();
+        remember_card(&mut conn, &card("fresh")).await.unwrap();
+        drop(conn);
+        sqlx::query("INSERT INTO hub_meta(key, value) VALUES('telegram_approval:old', '{\"sessionId\":\"p\",\"screenRevision\":\"r\",\"at\":\"2020-01-01T00:00:00Z\"}')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(prune_cards(&pool, chrono::Utc::now()).await.unwrap(), 1);
+        assert_eq!(card_for(&pool, "fresh").await.unwrap(), Some(("pane-1".into(), "rev-1".into())));
+        assert_eq!(card_for(&pool, "old").await.unwrap(), None);
+    }
+
+    #[test]
+    fn a_failed_turn_tells_the_owner_its_code_only() {
+        assert_eq!(
+            failure_text("MHC_NOT_RUNNING: engine at /secret/path exited"),
+            "The supervisor could not answer this message (MHC_NOT_RUNNING). Nothing new was registered by it."
+        );
+        assert!(failure_text("boom /secret").contains("SUPERVISOR_TURN_FAILED"));
+    }
+}
+
+/// End-to-end checks against a local stand-in of the Bot API: no network, no real token.
+#[cfg(all(test, feature = "hub-telegram"))]
+mod stub_tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::agent_control::{AgentOp, RecordingControl};
+    use crate::meta::mhc_supervisor::tests::{all_capabilities, Harness};
+    use crate::supervisor::system_work::tests::{owner_pool, OWNER};
+
+    const TOKEN: &str = "123456:stub-token";
+    const OWNER_ID: i64 = 4242;
+
+    type Calls = Arc<Mutex<Vec<(String, Value)>>>;
+    type Script = Arc<Mutex<HashMap<String, Vec<(u16, Value)>>>>;
+
+    #[derive(Clone)]
+    struct Stub {
+        calls: Calls,
+        script: Script,
+    }
+
+    async fn record(
+        axum::extract::State(stub): axum::extract::State<Stub>,
+        axum::extract::Path((bot, method)): axum::extract::Path<(String, String)>,
+        body: axum::body::Bytes,
+    ) -> (axum::http::StatusCode, axum::Json<Value>) {
+        if bot != format!("bot{TOKEN}") {
+            return (
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(json!({"ok": false, "error_code": 401, "description": "Unauthorized"})),
+            );
+        }
+        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let count = {
+            let mut calls = stub.calls.lock().unwrap();
+            calls.push((method.clone(), body.clone()));
+            calls.len()
+        };
+        let scripted = stub.script.lock().unwrap().get_mut(&method).and_then(|answers| {
+            (!answers.is_empty()).then(|| if answers.len() > 1 { answers.remove(0) } else { answers[0].clone() })
+        });
+        if let Some((status, answer)) = scripted {
+            return (axum::http::StatusCode::from_u16(status).unwrap(), axum::Json(answer));
+        }
+        let answer = match method.as_str() {
+            "sendMessage" => json!({"ok": true, "result": {"message_id": 1000 + count, "chat": {"id": body["chat_id"]}}}),
+            "getUpdates" => json!({"ok": true, "result": []}),
+            _ => json!({"ok": true, "result": true}),
+        };
+        (axum::http::StatusCode::OK, axum::Json(answer))
+    }
+
+    /// A Bot API stand-in on 127.0.0.1: every call is recorded; `script` answers a method with
+    /// its listed (status, body) pairs in order, the last one repeating.
+    async fn serve_stub(script: Vec<(&str, Vec<(u16, Value)>)>) -> (String, Calls) {
+        let stub = Stub {
+            calls: Arc::default(),
+            script: Arc::new(Mutex::new(
+                script.into_iter().map(|(method, answers)| (method.to_owned(), answers)).collect(),
+            )),
+        };
+        let app = axum::Router::new()
+            .route("/{bot}/{method}", axum::routing::post(record))
+            .with_state(stub.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (base, stub.calls)
+    }
+
+    fn calls_of(calls: &Calls, method: &str) -> Vec<Value> {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == method)
+            .map(|(_, body)| body.clone())
+            .collect()
+    }
+
+    fn private(update_id: i64, from: i64, message_id: i64, text: &str) -> Value {
+        json!({"update_id": update_id, "message": {"message_id": message_id, "text": text,
+            "chat": {"id": from, "type": "private"}, "from": {"id": from, "is_bot": false}}})
+    }
+
+    /// A conversation that answers `reply` and records what it was asked and the offset the
+    /// hub had stored by then.
+    struct Scripted {
+        pool: SqlitePool,
+        reply: String,
+        seen: Mutex<Vec<(String, String, Option<i64>)>>,
+    }
+
+    #[async_trait]
+    impl Conversation for Scripted {
+        async fn converse(
+            &self,
+            scope: &ConversationScope,
+            _turn: u64,
+            message: &str,
+        ) -> std::result::Result<String, String> {
+            let offset = stored_offset(&self.pool).await.unwrap();
+            self.seen
+                .lock()
+                .unwrap()
+                .push((scope.channel_key.clone(), message.to_owned(), offset));
+            Ok(self.reply.clone())
+        }
+    }
+
+    fn scripted(pool: &SqlitePool, reply: &str) -> Arc<Scripted> {
+        Arc::new(Scripted {
+            pool: pool.clone(),
+            reply: reply.to_owned(),
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn card(prompt_id: &str) -> crate::sessions::watch::ApprovalCard {
+        crate::sessions::watch::ApprovalCard {
+            session_id: "pane-1".into(),
+            prompt_id: prompt_id.into(),
+            screen_revision: "rev-1".into(),
+            options: vec!["Yes".into(), "No".into()],
+        }
+    }
+
+    fn connector(pool: &SqlitePool, engine: Engine) -> (Telegram, Arc<RecordingControl>) {
+        let control = Arc::new(RecordingControl::default());
+        let telegram = Telegram::new(pool.clone(), control.clone(), &OWNER_ID.to_string(), engine);
+        (telegram, control)
+    }
+
+    async fn count(pool: &SqlitePool, sql: &str) -> i64 {
+        sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_offset_is_stored_before_handling_and_a_restart_resumes_after_it() {
+        let pool = owner_pool(None).await;
+        let (base, calls) = serve_stub(vec![(
+            "getUpdates",
+            vec![
+                (200, json!({"ok": true, "result": [private(7, 999, 1, "not the owner"), private(8, OWNER_ID, 2, "status?")]})),
+                (200, json!({"ok": true, "result": []})),
+            ],
+        )])
+        .await;
+        let conversation = scripted(&pool, "all quiet");
+        let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
+        with_test_api(base, TOKEN.into(), async {
+            let api = Api::current().unwrap();
+            for turn in telegram.poll_once(&api).await.unwrap() {
+                turn.await.unwrap();
+            }
+            // A restarted connector reads the stored offset: update 8 is never fetched again.
+            let (restarted, _) = connector(&pool, Engine::Fixed(conversation.clone()));
+            assert!(restarted.poll_once(&api).await.unwrap().is_empty());
+        })
+        .await;
+        assert_eq!(stored_offset(&pool).await.unwrap(), Some(9));
+        let polls = calls_of(&calls, "getUpdates");
+        assert_eq!(polls.len(), 2);
+        assert_eq!(polls[0]["timeout"], 50);
+        assert_eq!(polls[0]["allowed_updates"], json!(["message", "callback_query"]));
+        assert!(polls[0].get("offset").is_none(), "{}", polls[0]);
+        assert_eq!(polls[1]["offset"], 9);
+        // The owner's turn ran once, after the offset was already stored.
+        let seen = conversation.seen.lock().unwrap().clone();
+        assert_eq!(seen, [("telegram:4242".to_owned(), "status?".to_owned(), Some(9))]);
+        let sent = calls_of(&calls, "sendMessage");
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["chat_id"], "4242");
+    }
+
+    #[tokio::test]
+    async fn a_non_owner_message_is_ignored_and_answered_by_nobody() {
+        let pool = owner_pool(None).await;
+        let (base, calls) = serve_stub(Vec::new()).await;
+        let conversation = scripted(&pool, "should not run");
+        let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
+        let group = json!({"update_id": 3, "message": {"message_id": 5, "text": "hi bot",
+            "chat": {"id": -100, "type": "group"}, "from": {"id": OWNER_ID, "is_bot": false}}});
+        let bot = json!({"update_id": 4, "message": {"message_id": 6, "text": "hi",
+            "chat": {"id": OWNER_ID, "type": "private"}, "from": {"id": OWNER_ID, "is_bot": true}}});
+        let click = json!({"update_id": 5, "callback_query": {"id": "cb", "from": {"id": 999}, "data": "ap:p:0"}});
+        with_test_api(base, TOKEN.into(), async {
+            for update in [private(1, 999, 1, "hello"), group, bot, click] {
+                let handled = telegram.handle_update(parse_update(&update).unwrap()).await.unwrap();
+                assert_eq!(handled, Handled::Ignored, "{update}");
+            }
+        })
+        .await;
+        assert!(calls.lock().unwrap().is_empty(), "{:?}", calls.lock().unwrap());
+        assert!(conversation.seen.lock().unwrap().is_empty());
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, 0);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_channel_bindings").await, 0);
+    }
+
+    #[tokio::test]
+    async fn an_owner_message_reaches_the_engine_and_its_reply_is_sent() {
+        let pool = owner_pool(None).await;
+        let (base, calls) = serve_stub(Vec::new()).await;
+        let harness = Harness::new("telegram-owner", all_capabilities());
+        let supervisor = harness.supervisor();
+        supervisor.set_work_handler(Arc::new(TelegramWorkTools::new(pool.clone())));
+        let (telegram, _) = connector(&pool, Engine::Fixed(Arc::new(supervisor)));
+        let handled = with_test_api(base.clone(), TOKEN.into(), async {
+            telegram
+                .handle_update(parse_update(&private(1, OWNER_ID, 77, "hello there")).unwrap())
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(handled, Handled::Conversed { posted: true });
+        let sent = calls_of(&calls, "sendMessage");
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["chat_id"], "4242");
+        let text = sent[0]["text"].as_str().unwrap();
+        assert!(text.starts_with("answer:") && text.contains("hello there"), "{text}");
+        // The engine conversed in the chat's own scope.
+        let scope = json!(scope("4242").key());
+        assert!(harness.peer.of_type("open_session").iter().any(|open| open["context"]["ferryx_scope"] == scope));
+        // The chat is bound once, without a thread, to the installation owner.
+        let bound: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT provider, channel_id, thread_id FROM supervisor_channel_bindings",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(bound, [("telegram".to_owned(), "4242".to_owned(), String::new())]);
+        let delivered: i64 = count(&pool, "SELECT COUNT(*) FROM chat_outbox WHERE platform = 'telegram' AND delivered_at IS NOT NULL").await;
+        assert_eq!(delivered, 1);
+        // A submit in the same chat goes through the shared scope-to-actor path as the owner,
+        // with adapter telegram and the chat's binding, so its report comes back here.
+        let work = with_test_api(base, TOKEN.into(), async {
+            telegram
+                .handle_update(parse_update(&private(2, OWNER_ID, 78, "WORK please")).unwrap())
+                .await
+                .unwrap()
+        })
+        .await;
+        assert!(matches!(work, Handled::Conversed { .. }), "{work:?}");
+        let (adapter, source, binding, principal): (String, String, Option<String>, String) = sqlx::query_as(
+            "SELECT r.source_adapter, r.source_message_id, r.channel_binding_id, g.owner_principal
+               FROM supervisor_requests r JOIN supervisor_goals g ON g.goal_id = r.goal_id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((adapter.as_str(), source.as_str(), principal.as_str()), ("telegram", "telegram:4242:78", OWNER));
+        let bound_id: String = sqlx::query_scalar("SELECT binding_id FROM supervisor_channel_bindings")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(binding.as_deref(), Some(bound_id.as_str()));
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_channel_bindings").await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_silence_token_posts_nothing_and_no_engine_says_so() {
+        let pool = owner_pool(None).await;
+        let (base, calls) = serve_stub(Vec::new()).await;
+        let (quiet, _) = connector(&pool, Engine::Fixed(scripted(&pool, "NO_REPLY")));
+        let (absent, _) = connector(&pool, Engine::Installed);
+        with_test_api(base, TOKEN.into(), async {
+            let message = parse_update(&private(1, OWNER_ID, 5, "anything new?")).unwrap();
+            assert_eq!(quiet.handle_update(message.clone()).await.unwrap(), Handled::Silent);
+            assert!(calls_of(&calls, "sendMessage").is_empty());
+            // No mhc engine is installed in this test process.
+            assert_eq!(absent.handle_update(message).await.unwrap(), Handled::Unavailable);
+        })
+        .await;
+        let sent = calls_of(&calls, "sendMessage");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["text"], ENGINE_UNAVAILABLE_NOTICE);
+    }
+
+    #[tokio::test]
+    async fn a_9000_character_reply_is_sent_in_three_messages() {
+        let pool = owner_pool(None).await;
+        let (base, calls) = serve_stub(Vec::new()).await;
+        let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, &"x".repeat(9000))));
+        let handled = with_test_api(base, TOKEN.into(), async {
+            telegram
+                .handle_update(parse_update(&private(1, OWNER_ID, 5, "long one")).unwrap())
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(handled, Handled::Conversed { posted: true });
+        let sent = calls_of(&calls, "sendMessage");
+        let lengths: Vec<usize> = sent.iter().map(|body| body["text"].as_str().unwrap().len()).collect();
+        assert_eq!(lengths, [4096, 4096, 808]);
+        // The outbox row names the first message, which is where a reply to it points.
+        let posted: Option<String> = sqlx::query_scalar("SELECT posted_ts FROM chat_outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(posted.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_approval_click_answers_the_prompt_and_is_acknowledged() {
+        let pool = owner_pool(None).await;
+        let (base, calls) = serve_stub(Vec::new()).await;
+        let (telegram, control) = connector(&pool, Engine::Fixed(scripted(&pool, "unused")));
+        // The notice went out with its keyboard and remembered what its buttons answer.
+        let session = SessionKey::new(PLATFORM, None::<String>, "4242", None::<String>, "4242");
+        with_test_api(base, TOKEN.into(), async {
+            super::super::reply::chat_reply_card(&pool, &session, "Proceed?", Some(&card("prompt-7")))
+                .await
+                .unwrap();
+            let click = json!({"update_id": 9, "callback_query": {"id": "cb-1",
+                "from": {"id": OWNER_ID}, "data": "ap:prompt-7:1"}});
+            assert_eq!(telegram.handle_update(parse_update(&click).unwrap()).await.unwrap(), Handled::Answered);
+            // The prompt is answered once; a second click finds it closed.
+            let again = json!({"update_id": 10, "callback_query": {"id": "cb-2",
+                "from": {"id": OWNER_ID}, "data": "ap:prompt-7:0"}});
+            assert_eq!(telegram.handle_update(parse_update(&again).unwrap()).await.unwrap(), Handled::Refused);
+        })
+        .await;
+        let sent = calls_of(&calls, "sendMessage");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["reply_markup"]["inline_keyboard"][1][0]["callback_data"], "ap:prompt-7:1");
+        let ops = control.ops();
+        assert_eq!(ops.len(), 1, "{ops:?}");
+        match &ops[0].1 {
+            AgentOp::Answer { session_id, prompt_id, screen_revision, answer, request_id } => {
+                assert_eq!((session_id.as_str(), prompt_id.as_str(), screen_revision.as_str()), ("pane-1", "prompt-7", "rev-1"));
+                assert_eq!(answer, &json!({"optionIndex": 1}));
+                assert_eq!(request_id, "telegram-approval-prompt-7");
+            }
+            other => panic!("expected an answer, got {other:?}"),
+        }
+        let acks = calls_of(&calls, "answerCallbackQuery");
+        assert_eq!(acks.len(), 2);
+        assert_eq!(acks[0], json!({"callback_query_id": "cb-1", "text": "Answered."}));
+        assert_eq!(acks[1]["text"], "This question is no longer open.");
+    }
+
+    #[tokio::test]
+    async fn a_queued_report_is_drained_promptly_with_its_keyboard() {
+        let pool = owner_pool(None).await;
+        let (base, calls) = serve_stub(Vec::new()).await;
+        let session = SessionKey::new(PLATFORM, None::<String>, "4242", None::<String>, "4242").storage_key();
+        let old = (chrono::Utc::now() - chrono::Duration::seconds(10)).to_rfc3339();
+        sqlx::query("INSERT INTO chat_outbox(session_key, platform, text, created_at, blocks_json) VALUES(?, 'telegram', 'system turn report', ?, ?)")
+            .bind(&session)
+            .bind(&old)
+            .bind(json!([[{"text": "Yes", "callback_data": "ap:p:0"}]]).to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        // A Slack row is not this connector's to post.
+        sqlx::query("INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES('x', 'slack', 'slack row', ?)")
+            .bind(&old)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let drained = with_test_api(base, TOKEN.into(), drain_outbox(&pool)).await.unwrap();
+        assert_eq!(drained, 1);
+        let sent = calls_of(&calls, "sendMessage");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["text"], "system turn report");
+        assert_eq!(sent[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "ap:p:0");
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox WHERE platform = 'telegram' AND delivered_at IS NULL").await, 0);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox WHERE platform = 'slack' AND delivered_at IS NULL").await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_409_conflict_backs_off_and_keeps_polling() {
+        let pool = owner_pool(None).await;
+        let conflict = json!({"ok": false, "error_code": 409,
+            "description": "Conflict: terminated by other getUpdates request; make sure that only one bot instance is running"});
+        let (base, calls) = serve_stub(vec![("getUpdates", vec![(409, conflict)])]).await;
+        let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, "unused")));
+        let refused = with_test_api(base.clone(), TOKEN.into(), async {
+            telegram.poll_once(&Api::current().unwrap()).await.map(|_| ()).unwrap_err()
+        })
+        .await;
+        assert!(
+            matches!(&refused, PollError::Api(ApiError::Refused { code: 409, .. })),
+            "{refused}"
+        );
+        assert!(!refused.to_string().contains(TOKEN), "the token never reaches an error");
+        // The loop waits and tries again; it neither returns nor panics.
+        let polling = with_test_api(
+            base,
+            TOKEN.into(),
+            telegram.clone().poll_forever(|_| std::time::Duration::from_millis(20)),
+        );
+        let outcome = tokio::time::timeout(std::time::Duration::from_millis(500), polling).await;
+        assert!(outcome.is_err(), "the poller keeps running");
+        assert!(calls_of(&calls, "getUpdates").len() >= 3);
+        assert_eq!(stored_offset(&pool).await.unwrap(), None);
+        assert_eq!(reconnect_backoff(0), std::time::Duration::from_secs(2));
+        assert_eq!(reconnect_backoff(9), std::time::Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn a_transport_error_never_names_the_token() {
+        // Nothing listens on this port.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let error = with_test_api(base, TOKEN.into(), async {
+            Api::current()
+                .unwrap()
+                .call("getMe", &json!({}), std::time::Duration::from_secs(5))
+                .await
+                .unwrap_err()
+        })
+        .await;
+        assert!(matches!(error, ApiError::Transport(_)), "{error}");
+        assert!(!error.to_string().contains("stub-token"), "{error}");
+    }
+}

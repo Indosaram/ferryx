@@ -185,6 +185,14 @@ fn session_of(
         ChannelProvider::Discord => {
             SessionKey::new("discord", Some(channel_id), channel_id, thread, "")
         }
+        // A Telegram binding is the owner's private chat, whose id is the owner's user id.
+        ChannelProvider::Telegram => SessionKey::new(
+            crate::chat::telegram::PLATFORM,
+            None::<String>,
+            channel_id,
+            None::<String>,
+            channel_id,
+        ),
         _ => SessionKey::new(
             "slack",
             None::<String>,
@@ -199,7 +207,7 @@ fn session_of(
 enum Origin {
     /// The app transcript; `phone` when the request came from the phone (its report is pushed).
     App { phone: bool },
-    /// The chat channel and thread of a bound Slack or Discord request.
+    /// The chat channel and thread of a bound Slack, Discord or Telegram request.
     Chat {
         provider: ChannelProvider,
         channel_id: String,
@@ -773,6 +781,65 @@ mod tests {
         assert_eq!(transcripts(&fx.pool).await, 0);
         // Reporting it again finds the same topic in the same state and queues nothing.
         assert!(!report_settled(&fx.pool, &goal_id).await.unwrap());
+    }
+
+    /// A goal the owner asked for in his Telegram chat reports back in that chat, posted at
+    /// settle through `reply.rs` (the test transport stands in for the Bot API), not left for
+    /// the outbox retry.
+    #[tokio::test]
+    async fn a_telegram_goal_is_reported_in_its_private_chat_at_once() {
+        struct Sent(std::sync::Mutex<Vec<(String, String)>>);
+        #[async_trait::async_trait]
+        impl crate::chat::router::Outbound for Sent {
+            async fn send(
+                &self,
+                session: &crate::chat::session::SessionKey,
+                text: &str,
+            ) -> crate::error::Result<()> {
+                self.0.lock().unwrap().push((session.storage_key(), text.to_owned()));
+                Ok(())
+            }
+        }
+        let fx = fixture().await;
+        let address = ChannelAddress {
+            provider: ChannelProvider::Telegram,
+            workspace_id: String::new(),
+            account_id: String::new(),
+            channel_id: "4242".into(),
+            thread_id: String::new(),
+            owner_principal: OWNER.into(),
+        };
+        let binding = bind_channel(&fx.pool, &fx.supervisor_id, &address, None, None)
+            .await
+            .unwrap();
+        let goal_id = fx
+            .goal(fx.request(ChannelProvider::Telegram, Some(binding.binding_id)))
+            .await;
+        settle(&fx.pool, &goal_id, RunState::Completed, Some("the fetch cache is wired")).await;
+        let sent = std::sync::Arc::new(Sent(std::sync::Mutex::new(Vec::new())));
+        let reported = crate::chat::reply::with_transport(sent.clone(), report_settled(&fx.pool, &goal_id))
+            .await
+            .unwrap();
+        assert!(reported);
+        let session = session_of(ChannelProvider::Telegram, "4242", "", OWNER);
+        assert_eq!(
+            (session.platform.as_str(), session.channel_id.as_str(), session.user_id.as_str()),
+            ("telegram", "4242", "4242")
+        );
+        let posted = sent.0.lock().unwrap().clone();
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        assert_eq!(posted[0].0, session.storage_key());
+        assert!(posted[0].1.starts_with("completed: Finish the fetch cache\n"), "{}", posted[0].1);
+        let (platform, delivered): (String, Option<String>) = sqlx::query_as(
+            "SELECT platform, delivered_at FROM chat_outbox WHERE session_key = ?",
+        )
+        .bind(session.storage_key())
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        assert_eq!(platform, "telegram");
+        assert!(delivered.is_some(), "posted at settle, not left for the retry");
+        assert_eq!(transcripts(&fx.pool).await, 0);
     }
 
     #[tokio::test]

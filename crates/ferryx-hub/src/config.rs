@@ -33,8 +33,13 @@ pub struct HubConfig {
     /// Discord channel for owner notices when `home_platform` is Discord
     /// (`DISCORD_HOME_CHANNEL`). Absent means those posts go to the owner DM.
     pub discord_home_channel: Option<String>,
+    /// The owner's numeric Telegram user id (`FERRYX_HUB_TELEGRAM_OWNER`). Only private-chat
+    /// messages from this id reach the supervisor; with `home_platform = "telegram"` owner
+    /// notices go to the private chat with it (a private chat's id is the user's id).
+    pub owner_telegram_id: Option<String>,
     /// Where owner-facing traffic (lead, digest, alerts) goes. omo-gateway reads
-    /// `OMON_HOME_PLATFORM`: `discord` stays Discord, everything else is Slack.
+    /// `OMON_HOME_PLATFORM`: `discord` stays Discord, `telegram` is Telegram, everything else is
+    /// Slack.
     #[serde(default)]
     pub home_platform: Option<String>,
     pub tracker_addr: Option<String>,
@@ -106,6 +111,13 @@ impl HubConfig {
         if let Ok(id) = crate::hub_env::var("FERRYX_HUB_DISCORD_OWNER") {
             config.owner_discord_id = Some(id);
         }
+        if let Ok(id) = crate::hub_env::var("FERRYX_HUB_TELEGRAM_OWNER") {
+            config.owner_telegram_id = Some(id);
+        }
+        config.owner_telegram_id = config
+            .owner_telegram_id
+            .as_deref()
+            .and_then(telegram_owner_from);
         if let Ok(channel) = crate::hub_env::var("DISCORD_HOME_CHANNEL") {
             config.discord_home_channel = normalize_channel_home(&channel);
         }
@@ -119,7 +131,13 @@ impl HubConfig {
         );
         // The hub has one owner, named on the platform that carries owner traffic: the id of the
         // other platform is not a substitute, and the hub never falls back to a person.
-        if config.home_platform.as_deref() == Some("discord") {
+        if config.home_platform.as_deref() == Some("telegram") {
+            if config.owner_telegram_id.is_none() {
+                tracing::error!(
+                    "no hub owner is configured: set FERRYX_HUB_TELEGRAM_OWNER (or ownerTelegramId in the hub config file) to the owner's numeric Telegram user id, since OMON_HOME_PLATFORM is telegram; owner messages, approvals and notices are disabled until then"
+                );
+            }
+        } else if config.home_platform.as_deref() == Some("discord") {
             if config
                 .owner_discord_id
                 .as_deref()
@@ -177,11 +195,13 @@ impl HubConfig {
 }
 
 /// `OMON_HOME_PLATFORM`, resolved to a platform name. Owner traffic follows the configured
-/// platform: `discord` stays Discord, and Slack is the fallback for `slack`, an empty value
-/// and anything unrecognised, so a typo never silently moves the owner's alerts.
+/// platform: `discord` stays Discord, `telegram` stays Telegram, and Slack is the fallback for
+/// `slack`, an empty value and anything unrecognised, so a typo never silently moves the
+/// owner's alerts.
 pub fn home_platform(raw: Option<&str>) -> &'static str {
     match raw.map(str::trim).filter(|value| !value.is_empty()) {
         Some(value) if value.eq_ignore_ascii_case("discord") => "discord",
+        Some(value) if value.eq_ignore_ascii_case("telegram") => "telegram",
         Some(value) if value.eq_ignore_ascii_case("slack") => "slack",
         Some(value) => {
             tracing::warn!(
@@ -203,12 +223,23 @@ pub fn home_platform_from(env: Option<&str>, file: Option<&str>) -> &'static str
     }
     let written = [trimmed(env), trimmed(file)];
     for value in written.into_iter().flatten() {
-        if value.eq_ignore_ascii_case("discord") || value.eq_ignore_ascii_case("slack") {
+        if ["discord", "telegram", "slack"]
+            .iter()
+            .any(|platform| value.eq_ignore_ascii_case(platform))
+        {
             return home_platform(Some(value));
         }
     }
     // Neither setting names a platform: warn about whichever one was written, and stay on Slack.
     home_platform(written[0].or(written[1]))
+}
+
+/// A Telegram user id as the owner setting gives it: digits only (surrounding whitespace is
+/// dropped). Anything else is not an id, so nobody is the owner rather than a wrong person.
+pub fn telegram_owner_from(raw: &str) -> Option<String> {
+    let id = raw.trim();
+    (!id.is_empty() && id.len() <= 20 && id.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| id.to_owned())
 }
 
 /// First Slack channel id in a comma-separated list. A leading `#` is dropped.
@@ -314,6 +345,7 @@ fn omon_secret_name(name: &str) -> Option<&'static str> {
         "SLACK_BOT_TOKEN" => Some("slack-bot-token"),
         "SLACK_APP_TOKEN" => Some("slack-app-token"),
         "DISCORD_TOKEN" | "DISCORD_BOT_TOKEN" => Some("discord-bot-token"),
+        "FERRYX_HUB_TELEGRAM_TOKEN" => Some("telegram-bot-token"),
         "OPENAI_API_KEY" | "OMON_STT_API_KEY" | "OMON_TTS_API_KEY" => Some("openai-api-key"),
         _ => None,
     }
@@ -459,8 +491,10 @@ mod tests {
         for raw in [None, Some(""), Some("slack"), Some("Slack")] {
             assert_eq!(home_platform(raw), "slack");
         }
+        assert_eq!(home_platform(Some("telegram")), "telegram");
+        assert_eq!(home_platform(Some(" Telegram ")), "telegram");
         // A platform the hub cannot post to keeps the owner's alerts where they work.
-        assert_eq!(home_platform(Some("telegram")), "slack");
+        assert_eq!(home_platform(Some("whatsapp")), "slack");
     }
 
     #[test]
@@ -480,6 +514,40 @@ mod tests {
         assert_eq!(home_platform_from(Some("  "), Some("Discord")), "discord");
         assert_eq!(home_platform_from(Some("slack"), Some("discord")), "slack");
         assert_eq!(home_platform_from(None, None), "slack");
-        assert_eq!(home_platform_from(Some("telegram"), Some("discord")), "discord");
+        assert_eq!(home_platform_from(Some("telegram"), Some("discord")), "telegram");
+        assert_eq!(home_platform_from(None, Some("telegram")), "telegram");
+        assert_eq!(home_platform_from(Some("whatsapp"), Some("telegram")), "telegram");
+        assert_eq!(home_platform_from(Some("whatsapp"), None), "slack");
+    }
+
+    #[test]
+    fn the_telegram_owner_is_a_numeric_user_id_from_the_file_or_the_environment() {
+        assert_eq!(telegram_owner_from(" 123456789 ").as_deref(), Some("123456789"));
+        for raw in ["", "  ", "@owner", "-100123", "12a", "123456789012345678901"] {
+            assert_eq!(telegram_owner_from(raw), None, "{raw:?} is not a user id");
+        }
+        let parsed: HubConfig =
+            serde_json::from_str(r#"{"ownerTelegramId":"42","homePlatform":"telegram"}"#).unwrap();
+        assert_eq!(parsed.owner_telegram_id.as_deref(), Some("42"));
+        assert_eq!(home_platform_from(None, parsed.home_platform.as_deref()), "telegram");
+    }
+
+    #[test]
+    fn the_telegram_token_reads_its_hub_secret_file_and_the_environment() {
+        let dir = std::env::temp_dir().join(format!("ferryx-hub-telegram-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".ferryx/hub/secrets")).unwrap();
+        std::fs::write(dir.join(".ferryx/hub/secrets/telegram-bot-token"), "123:from-file\n").unwrap();
+        let read = |path: &Path| std::fs::read_to_string(path).ok();
+        assert_eq!(
+            secret_from_lookup("FERRYX_HUB_TELEGRAM_TOKEN", |_| None, read, Some(&dir)).as_deref(),
+            Some("123:from-file")
+        );
+        let env = |key: &str| (key == "FERRYX_HUB_TELEGRAM_TOKEN").then(|| " 123:from-env ".to_owned());
+        assert_eq!(
+            secret_from_lookup("FERRYX_HUB_TELEGRAM_TOKEN", env, read, Some(&dir)).as_deref(),
+            Some("123:from-env")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

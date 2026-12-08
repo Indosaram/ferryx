@@ -73,6 +73,19 @@ pub async fn chat_reply_card(
         false
     } else if session.platform.eq_ignore_ascii_case("slack") {
         super::slack::publish_card(session, text, card).await?
+    } else if session.platform.eq_ignore_ascii_case(super::telegram::PLATFORM)
+        && !has_test_transport()
+    {
+        // The keyboard names only the prompt and the option; the click finds the pane and the
+        // screen revision from what is remembered here.
+        let keyboard = super::telegram::approval_keyboard(card);
+        if keyboard.is_some() {
+            let mut conn = pool.acquire().await?;
+            super::telegram::remember_card(&mut conn, card).await?;
+        }
+        super::telegram::publish_with_keyboard(session, text, keyboard)
+            .await?
+            .is_some()
     } else {
         publish(session, text).await?
     };
@@ -100,6 +113,9 @@ async fn publish_posted(session: &SessionKey, text: &str) -> Result<Option<Poste
     if session.platform.eq_ignore_ascii_case("discord") && !has_test_transport() {
         return super::discord::publish_posted(session, text).await;
     }
+    if session.platform.eq_ignore_ascii_case(super::telegram::PLATFORM) && !has_test_transport() {
+        return super::telegram::publish_posted(session, text).await;
+    }
     Ok(publish(session, text).await?.then(|| PostedMessage {
         channel: session.channel_id.clone(),
         ts: None,
@@ -125,6 +141,9 @@ async fn publish(session: &SessionKey, text: &str) -> Result<bool> {
     }
     if session.platform.eq_ignore_ascii_case("discord") {
         return super::discord::publish(session, text).await;
+    }
+    if session.platform.eq_ignore_ascii_case(super::telegram::PLATFORM) {
+        return super::telegram::publish(session, text).await;
     }
     let _ = text;
     Ok(false)
@@ -255,6 +274,18 @@ async fn post_claimed(
         return post_slack_chunks(pool, id, session, claim).await;
     }
     let Some(text) = crate::report_gate::prepare_delivery(pool, id).await? else { return Ok(None); };
+    if session.platform.eq_ignore_ascii_case(super::telegram::PLATFORM) && !has_test_transport() {
+        // A queued approval notice keeps its inline keyboard rows where Slack keeps its blocks.
+        let rows: Option<String> = sqlx::query_scalar("SELECT blocks_json FROM chat_outbox WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+        let keyboard = rows
+            .as_deref()
+            .and_then(|rows| serde_json::from_str::<Vec<serde_json::Value>>(rows).ok())
+            .filter(|rows| !rows.is_empty());
+        return super::telegram::publish_with_keyboard(session, &text, keyboard).await;
+    }
     publish_posted(session, &text).await
 }
 

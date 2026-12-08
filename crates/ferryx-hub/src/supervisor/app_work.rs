@@ -46,9 +46,10 @@ pub const APP_CHANNEL: &str = "app";
 /// An owner conversation the hub authenticates itself: its scope and how admission names the
 /// source of a turn's work. The app and the hub's own events ([`super::system_work`]) share one
 /// handler path ([`AppWorkTools`]); only the channel differs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OwnerChannel {
-    pub(crate) channel_key: &'static str,
+    /// A fixed key (`app`, `system`) or one per chat (`telegram:<chat id>`).
+    pub(crate) channel_key: std::borrow::Cow<'static, str>,
     pub(crate) adapter: ChannelProvider,
     /// The turn text is the owner's own words: it may hand over, pause or resume a session and
     /// answer a project question. Hub event text is not, so it never does any of that, and
@@ -79,23 +80,23 @@ fn hub_event_tool(call: &WorkToolCall) -> bool {
 
 /// The app conversation's channel.
 pub(crate) const APP_TURNS: OwnerChannel = OwnerChannel {
-    channel_key: APP_CHANNEL,
+    channel_key: std::borrow::Cow::Borrowed(APP_CHANNEL),
     adapter: ChannelProvider::Desktop,
     owner_authored: true,
 };
 
 impl OwnerChannel {
     /// The conversation scope of every turn of this channel: no project, its channel key.
-    pub(crate) fn scope(self) -> ConversationScope {
+    pub(crate) fn scope(&self) -> ConversationScope {
         ConversationScope {
             project_id: None,
-            channel_key: self.channel_key.to_owned(),
+            channel_key: self.channel_key.clone().into_owned(),
         }
     }
 
     /// The actor of one turn: the installation's `owner`, never the model, with the turn's
     /// text as the source body and `<channel>:<request_id>` as its admission source id.
-    pub(crate) fn actor(self, owner: &str, request_id: &str, body: &str) -> ActorContext {
+    pub(crate) fn actor(&self, owner: &str, request_id: &str, body: &str) -> ActorContext {
         ActorContext {
             principal: owner.to_owned(),
             source_adapter: self.adapter,
@@ -775,6 +776,9 @@ fn names_word(needle: &str, haystack: &str) -> bool {
 /// did.
 struct AppTurn {
     channel: OwnerChannel,
+    /// The chat's channel binding, when the channel has one (a Telegram chat): admission reads
+    /// the bound project from it and a goal report goes back to that chat.
+    binding_id: Option<String>,
     request_id: String,
     text: String,
     question_id: Option<String>,
@@ -813,6 +817,7 @@ impl AppTurnGuard {
     pub fn begin_for_question(request_id: &str, owner_text: &str, question_id: &str) -> Self {
         Self::register(AppTurn {
             channel: APP_TURNS,
+            binding_id: None,
             request_id: request_id.to_owned(),
             text: owner_text.to_owned(),
             question_id: Some(question_id.to_owned()),
@@ -823,8 +828,20 @@ impl AppTurnGuard {
 
     /// Registers one turn of `channel` whose message is `text`.
     pub(crate) fn begin_on(channel: OwnerChannel, request_id: &str, text: &str) -> Self {
+        Self::begin_bound(channel, request_id, text, None)
+    }
+
+    /// [`Self::begin_on`] for a channel bound in `supervisor_channel_bindings`: the turn's
+    /// actor carries `binding_id`.
+    pub(crate) fn begin_bound(
+        channel: OwnerChannel,
+        request_id: &str,
+        text: &str,
+        binding_id: Option<String>,
+    ) -> Self {
         Self::register(AppTurn {
             channel,
+            binding_id,
             request_id: request_id.to_owned(),
             text: text.to_owned(),
             question_id: None,
@@ -849,6 +866,7 @@ impl AppTurnGuard {
     ) -> Self {
         Self::register(AppTurn {
             channel: APP_TURNS,
+            binding_id: None,
             request_id: request_id.to_owned(),
             text: owner_text.to_owned(),
             question_id: None,
@@ -917,26 +935,28 @@ pub async fn converse_for_question(
 
 /// Whether `turn` may act: no token (an untracked caller) or the token of a live turn of
 /// `channel`.
-fn turn_current(channel: OwnerChannel, turn: Option<u64>) -> bool {
+fn turn_current(channel: &OwnerChannel, turn: Option<u64>) -> bool {
     match turn {
         None => true,
         Some(generation) => registry()
             .live
             .get(&generation)
-            .is_some_and(|live| live.channel == channel),
+            .is_some_and(|live| live.channel == *channel),
     }
 }
 
 /// The actor of the live `channel` turn `turn` acts in, for the installation's `owner`; `None`
 /// without a live turn of that channel.
-fn turn_actor(channel: OwnerChannel, owner: &str, turn: Option<u64>) -> Option<ActorContext> {
+fn turn_actor(channel: &OwnerChannel, owner: &str, turn: Option<u64>) -> Option<ActorContext> {
     let generation = turn?;
     let registry = registry();
     let live = registry
         .live
         .get(&generation)
-        .filter(|live| live.channel == channel)?;
-    Some(channel.actor(owner, &live.request_id, &live.text))
+        .filter(|live| live.channel == *channel)?;
+    let mut actor = channel.actor(owner, &live.request_id, &live.text);
+    actor.channel_binding_id = live.binding_id.clone();
+    Some(actor)
 }
 
 fn no_turn() -> WorkToolRejection {
@@ -1042,7 +1062,7 @@ pub(crate) fn proposal_text(work: &SubmitWork) -> String {
 /// nothing and leaves the scope to admission.
 async fn resolve_for_turn(
     pool: &SqlitePool,
-    channel: OwnerChannel,
+    channel: &OwnerChannel,
     owner: &str,
     actor: &ActorContext,
     work: &SubmitWork,
@@ -1195,7 +1215,7 @@ impl WorkToolHandler for AppWorkTools {
                 project,
                 cwd,
             } => {
-                let actor = turn_actor(self.channel, &owner, turn).ok_or_else(no_turn)?;
+                let actor = turn_actor(&self.channel, &owner, turn).ok_or_else(no_turn)?;
                 let mut work = submit_from_call(&title, &requirements, worker, &actor);
                 if let Some(identity) = identity_of(&self.pool, &owner).await.map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))? {
                     if let Some(hinted) = project_of_hints(
@@ -1297,7 +1317,7 @@ impl WorkToolHandler for AppWorkTools {
                 }
                 let work = match resolve_for_turn(
                     &self.pool,
-                    self.channel,
+                    &self.channel,
                     &owner,
                     &actor,
                     &work,
@@ -1399,7 +1419,7 @@ impl WorkToolHandler for AppWorkTools {
             WorkToolCall::Status {
                 goal_id: Some(goal_id),
             } => {
-                if !turn_current(self.channel, turn) {
+                if !turn_current(&self.channel, turn) {
                     return Err(no_turn());
                 }
                 let goal = goal_of(&self.pool, &goal_id)
@@ -1417,7 +1437,7 @@ impl WorkToolHandler for AppWorkTools {
                 }
             }
             call => {
-                if !turn_current(self.channel, turn) {
+                if !turn_current(&self.channel, turn) {
                     return Err(no_turn());
                 }
                 match &self.sessions {
@@ -2605,7 +2625,7 @@ mod tests {
 
         let resolved = resolve_for_turn(
             &pool,
-            APP_TURNS,
+            &APP_TURNS,
             OWNER,
             &actor,
             &work,

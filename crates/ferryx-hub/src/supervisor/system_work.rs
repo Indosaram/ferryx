@@ -46,7 +46,7 @@ pub const SYSTEM_CHANNEL: &str = "system";
 pub const SYSTEM_TURN_SOURCE: &str = "system_turn";
 
 pub(crate) const SYSTEM_TURNS: OwnerChannel = OwnerChannel {
-    channel_key: SYSTEM_CHANNEL,
+    channel_key: std::borrow::Cow::Borrowed(SYSTEM_CHANNEL),
     adapter: ChannelProvider::System,
     owner_authored: false,
 };
