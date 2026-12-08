@@ -309,6 +309,29 @@ pub async fn supervisor_degraded(pool: &SqlitePool) -> bool {
     }
 }
 
+/// `GOAL_LAUNCH_FAILED` while any goal is degraded with a launch failure detail (every
+/// `LAUNCH_FAILED` prefix the dispatcher writes), retried or not: work the owner asked for is
+/// not running. Other degraded goals (a failed verifier) and held or finished goals are not
+/// counted. The message names the count and the oldest failure's detail.
+pub async fn goal_launch_fault(pool: &SqlitePool) -> Result<Option<EngineFault>, SupervisorError> {
+    let prefix = super::dispatcher::LAUNCH_FAILED;
+    let (count, first): (i64, Option<String>) = sqlx::query_as(
+        "SELECT COUNT(*),
+                (SELECT state_detail FROM supervisor_goals
+                  WHERE run_state = 'degraded' AND substr(state_detail, 1, length(?1)) = ?1
+                  ORDER BY updated_at, goal_id LIMIT 1)
+           FROM supervisor_goals
+          WHERE run_state = 'degraded' AND substr(state_detail, 1, length(?1)) = ?1",
+    )
+    .bind(prefix)
+    .fetch_one(pool)
+    .await?;
+    Ok((count > 0).then(|| EngineFault {
+        code: "GOAL_LAUNCH_FAILED".to_owned(),
+        message: format!("{count} goal(s) failed to launch: {}", first.unwrap_or_default()),
+    }))
+}
+
 /// (state text, fault, missing capabilities, step) of the engine view.
 fn engine_reading(engine: &EngineView) -> (String, Option<EngineFault>, Vec<String>, EngineStep) {
     if !engine.installed {
@@ -417,12 +440,17 @@ pub async fn setup_status(
     let uncertain_owner_deliveries = super::obligations::uncertain_deliveries(pool)
         .await
         .map_err(|error| SupervisorError::Storage(error.to_string()))?;
-    let supervisor_healthy = engine_state != DEGRADED && uncertain_owner_deliveries.is_empty();
+    let launch_fault = goal_launch_fault(pool).await?;
+    let supervisor_healthy =
+        engine_state != DEGRADED && uncertain_owner_deliveries.is_empty() && launch_fault.is_none();
     if !uncertain_owner_deliveries.is_empty() {
         engine_fault.get_or_insert(EngineFault {
             code: "OWNER_ANSWER_UNCERTAIN".to_owned(),
             message: format!("{} owner answer delivery obligation(s) are uncertain", uncertain_owner_deliveries.len()),
         });
+    }
+    if let Some(fault) = launch_fault {
+        engine_fault.get_or_insert(fault);
     }
     let restart_required = engine.enabled && !engine.installed;
     let owner = identities(pool).await?.into_iter().next().map(|identity| SetupOwner {

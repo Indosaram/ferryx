@@ -541,6 +541,11 @@ pub async fn status_report_with(
     // never changes `healthy`.
     let measurements = crate::supervisor::measurements::health_summary(pool).await.ok();
     let setup = crate::supervisor::setup::setup_status(pool, engine.clone()).await.ok();
+    // Goals that cannot launch fail `--check` whatever else the engine says: the work is not
+    // running.
+    if let Ok(Some(fault)) = crate::supervisor::setup::goal_launch_fault(pool).await {
+        problems.push(fault.message);
+    }
     if let Some(setup) = setup.as_ref().filter(|setup| setup.engine_enabled && !standby) {
         if setup.next_action == crate::supervisor::setup::NextAction::FixEngine {
             let why = setup.engine_fault.as_ref().map_or_else(
@@ -1153,6 +1158,79 @@ mod tests {
         assert!(!setup.supervisor_healthy);
         // The step it was on is untouched: the failing calls only name the engine.
         assert_eq!(setup.next_action, NextAction::MapProjects);
+    }
+
+    #[tokio::test]
+    async fn a_goal_that_cannot_launch_fails_the_check() {
+        use crate::goals::contract::RequirementSpec;
+        use crate::supervisor::admission::{
+            submit_work, ActorContext, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork,
+        };
+        let pool = crate::storage::memory().await.unwrap();
+        clear_stopped(&pool).await.unwrap();
+        let live = LiveHub {
+            running: true,
+            http_addr: "127.0.0.1:9119".into(),
+            http_bound: true,
+            version: "test".into(),
+            ..LiveHub::default()
+        };
+        let engine = crate::supervisor::setup::EngineView::default();
+        crate::supervisor::provision_owner(&pool, "local:owner", "qa", "qa:qa", "local", "/work/qa/.git")
+            .await
+            .unwrap();
+        let actor = ActorContext {
+            principal: "local:owner".into(),
+            source_adapter: crate::supervisor::ChannelProvider::Cli,
+            source_message_id: "m-1".into(),
+            source_body: "Create result.txt containing READY. Run the verifier.".into(),
+            channel_binding_id: None,
+            choices: OwnerChoices::default(),
+        };
+        let work = SubmitWork {
+            project_id: None,
+            host_id: None,
+            kind: None,
+            title: "Write result.txt".into(),
+            instruction: "Create result.txt containing READY.".into(),
+            requirements: vec![RequirementSpec {
+                id: "r1".into(),
+                text: "result.txt contains READY".into(),
+                verifier: "verify.sh exits 0".into(),
+            }],
+            cwd: None,
+            operations: OperationClass::BASELINE.to_vec(),
+            turn_limit: None,
+        };
+        let SubmitOutcome::Admitted(work) = submit_work(&pool, &actor, &work).await.unwrap() else {
+            panic!("expected an admitted goal");
+        };
+        let set = |state: &'static str, detail: &'static str| {
+            sqlx::query("UPDATE supervisor_goals SET run_state = ?, state_detail = ? WHERE goal_id = ?")
+                .bind(state)
+                .bind(detail)
+                .bind(work.receipt.goal_id.clone())
+                .execute(&pool)
+        };
+
+        set("degraded", "VERIFIER_FAILED: verify.sh exited 1").await.unwrap();
+        let verifier = status_report_with(&pool, &live, &engine).await;
+        assert_eq!(verifier["healthy"], true, "{verifier}");
+        assert_eq!(verifier["supervisorHealthy"], true, "{verifier}");
+
+        let detail = "LAUNCH_FAILED: FERRYX_HUB_WORKSPACE is required before the hub can launch a pane";
+        set("degraded", detail).await.unwrap();
+        let failed = status_report_with(&pool, &live, &engine).await;
+        assert_eq!(failed["supervisorHealthy"], false, "{failed}");
+        assert_eq!(failed["healthy"], false, "{failed}");
+        assert!(!reply_healthy(&failed.to_string()));
+        assert_eq!(failed["problems"], json!([format!("1 goal(s) failed to launch: {detail}")]));
+        assert_eq!(failed["supervisor_setup"]["engine_fault"], "GOAL_LAUNCH_FAILED");
+
+        set("running", detail).await.unwrap();
+        let running = status_report_with(&pool, &live, &engine).await;
+        assert_eq!(running["healthy"], true, "{running}");
+        assert_eq!(running["supervisorHealthy"], true, "{running}");
     }
 
     #[tokio::test]
