@@ -6798,7 +6798,7 @@ impl UdpSender {
         if resent > 0 {
             self.retransmit_at = Some(
                 Instant::now().max(now)
-                    + self.burst_interval(resent * self.budget.max_udp_payload_bytes),
+                    + self.burst_interval(resent * self.budget.max_udp_payload_bytes, 0),
             );
         }
         Ok(())
@@ -6980,9 +6980,9 @@ impl UdpSender {
         let Some(mut pending) = self.pending.take() else {
             return Ok(());
         };
-        if video_expired(&pending.frame, Instant::now()) {
-            return Err(SessionError::Io(io::Error::from(io::ErrorKind::TimedOut)));
-        }
+        // Expiry is decided once, at admission. Once the header is on the wire the client
+        // holds part of this frame: abandoning it breaks the reference chain and corrupts
+        // the picture until the next IDR, which costs far more than finishing late.
         let chunks = pending.frame.data.len().div_ceil(pending.chunk_size);
         let end = (pending.index + self.burst_packets()).min(chunks);
         #[cfg(target_os = "linux")]
@@ -7040,7 +7040,8 @@ impl UdpSender {
         let sent_bytes = (end - pending.index) * self.budget.max_udp_payload_bytes;
         pending.index = end;
         if end < chunks {
-            pending.next_at = Instant::now() + self.burst_interval(sent_bytes);
+            pending.next_at =
+                Instant::now() + self.burst_interval(sent_bytes, pending.frame.data.len());
             self.pending = Some(pending);
             return Ok(());
         }
@@ -7058,7 +7059,10 @@ impl UdpSender {
                 )?;
             }
             pending.next_at = Instant::now()
-                + self.burst_interval(self.burst_packets() * self.budget.max_udp_payload_bytes);
+                + self.burst_interval(
+                    self.burst_packets() * self.budget.max_udp_payload_bytes,
+                    pending.frame.data.len(),
+                );
             self.pending = Some(pending);
             return Ok(());
         }
@@ -7114,13 +7118,21 @@ impl UdpSender {
         (self.send_capacity / (self.budget.max_udp_payload_bytes * 4)).clamp(2, 8)
     }
 
-    fn burst_interval(&self, bytes: usize) -> Duration {
-        // Allow a bounded 4x keyframe catch-up rate, capped by the observed
-        // socket capacity per 2ms. Small buffers therefore slow bursts down.
-        let rate = f64::from(self.bitrate.max(1_000_000)) * 4.0;
+    /// Pacing gap after `bytes` of a frame `frame_bytes` long.
+    ///
+    /// The rate is a 4x catch-up over the encoder target, raised so the whole frame always
+    /// fits in half of [`VIDEO_SEND_DEADLINE`], and capped by the observed socket capacity
+    /// per 2 ms (small buffers still slow bursts down). Tying pacing to the encoder target
+    /// alone let a low ABR rate make large delta frames miss their own deadline: every miss
+    /// cost an IDR and read as loss, which lowered the target and slowed pacing again.
+    fn burst_interval(&self, bytes: usize, frame_bytes: usize) -> Duration {
+        let target_rate = f64::from(self.bitrate.max(1_000_000)) * 4.0;
+        let frame_rate =
+            frame_bytes as f64 * 8.0 / (VIDEO_SEND_DEADLINE.as_secs_f64() / 2.0);
         let capacity_rate =
             self.send_capacity.max(self.budget.max_udp_payload_bytes) as f64 * 8.0 / 0.002;
-        Duration::from_secs_f64(bytes as f64 * 8.0 / rate.min(capacity_rate))
+        let rate = target_rate.max(frame_rate).min(capacity_rate);
+        Duration::from_secs_f64(bytes as f64 * 8.0 / rate)
     }
 
     fn invalidate_reference(&mut self, pipeline: &PipelineSlot) {
@@ -8753,6 +8765,73 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_on_the_wire_finishes_after_its_deadline() {
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let peer = rx.local_addr().unwrap();
+        let mut cipher =
+            DatagramCipher::derive(&[1; 32], &[2; 16], Direction::HostToClient).unwrap();
+        let mut decipher =
+            DatagramCipher::derive(&[1; 32], &[2; 16], Direction::HostToClient).unwrap();
+        let mut sender = UdpSender {
+            incremental: true,
+            send_capacity: 64 * 1024,
+            bitrate: 8_000_000,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let frame = VideoFrame {
+            data: vec![7; SENDER_MAX_VIDEO_CHUNK_BYTES * 20],
+            is_key_frame: false,
+            capture_at: now,
+            encode_started_at: now,
+            encode_completed_at: now,
+        };
+        sender
+            .send_frame(&tx, peer, &mut cipher, 1, 1, frame, now)
+            .unwrap();
+        // The relay stalled pacing past the deadline while the frame was in flight.
+        let pending = sender.pending.as_mut().unwrap();
+        pending.frame.encode_completed_at = now - VIDEO_SEND_DEADLINE * 2;
+        while sender.pending.is_some() {
+            sender.send_video_burst(&tx, peer, &mut cipher).unwrap();
+        }
+        let mut packet = [0; 1500];
+        let mut chunks = 0;
+        while let Ok(size) = rx.recv(&mut packet) {
+            let (header, _) = decipher.open_datagram(&packet[..size]).unwrap();
+            if header.packet_type == PacketType::FrameChunk {
+                chunks += 1;
+            }
+            if chunks == 20 {
+                break;
+            }
+        }
+        assert_eq!(chunks, 20);
+        assert!(!sender.needs_keyframe);
+    }
+
+    #[test]
+    fn pacing_fits_a_large_frame_inside_its_deadline_at_a_low_target() {
+        let sender = UdpSender {
+            send_capacity: 4 * 1024 * 1024,
+            bitrate: 1_500_000,
+            ..Default::default()
+        };
+        let frame_bytes: usize = 400_000;
+        let burst = sender.burst_packets() * sender.budget.max_udp_payload_bytes;
+        let bursts = frame_bytes.div_ceil(burst);
+        let total = sender.burst_interval(burst, frame_bytes) * bursts as u32;
+        assert!(total <= VIDEO_SEND_DEADLINE, "paced {total:?} for a {frame_bytes} byte frame");
+        // Small frames keep the gentler encoder-target pacing.
+        assert_eq!(
+            sender.burst_interval(burst, 1200),
+            sender.burst_interval(burst, 0)
+        );
+    }
+
+    #[test]
     fn video_bursts_leave_audio_a_dispatch_opportunity() {
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -8814,7 +8893,7 @@ mod tests {
             ..Default::default()
         };
         assert!(smaller.burst_packets() < sender.burst_packets());
-        assert!(smaller.burst_interval(1200) > sender.burst_interval(1200));
+        assert!(smaller.burst_interval(1200, 0) > sender.burst_interval(1200, 0));
     }
 
     #[test]
