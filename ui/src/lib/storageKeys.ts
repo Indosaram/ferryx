@@ -171,6 +171,8 @@ export const EXTERNAL_WORKTREE_PROMPT_MUTED_STORAGE_KEY = "ferryx.worktrees.exte
 /** Supervisor setup next-action kinds whose banner the user dismissed ("Not now"). */
 export const SUPERVISOR_SETUP_BANNER_DISMISSED_STORAGE_KEY = "ferryx.supervisor.setupBannerDismissed";
 export const RD_HOST_MACS_STORAGE_KEY = "ferryx.rd.hostMacs";
+/** Remote desktop quality preset per host id (`{ [hostId]: presetId }`); machines differ in link and display. */
+export const RD_HOST_QUALITY_STORAGE_KEY = "ferryx.rd.hostQuality";
 /**
  * The Maho Mini / Peek pane's own geometry: `{ x, y, width, height }` as JSON.
  *

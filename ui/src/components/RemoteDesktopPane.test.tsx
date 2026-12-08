@@ -260,6 +260,43 @@ afterEach(() => {
 });
 
 describe("RemoteDesktopPane", () => {
+  it("keeps the quality preset per machine and re-applies it to a new session", async () => {
+    const first = render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
+    await waitFor(() => expect(remoteDesktopStore.getSession("host-1")?.rdSessionId).toBe("rd-1"));
+    act(() => {
+      channels[0].onmessage(statusFrame("connected"));
+      channels[0].onmessage(metaFrame());
+    });
+    fireEvent.click(screen.getByTestId("rd-quality-trigger"));
+    fireEvent.click(screen.getByTestId("rd-quality-fast"));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("cmd_rd_set_stream_options", {
+        rdSessionId: "rd-1",
+        options: expect.objectContaining({ scalePermille: 750, bitrate: 4_000_000 }),
+      }),
+    );
+    first.unmount();
+    remoteDesktopStore.reset();
+    invoke.mockClear();
+
+    // A second machine starts from the default, untouched by host-1's choice.
+    const other = render(<RemoteDesktopPane hostId="host-2" label="Lab" visible />);
+    await waitFor(() => expect(remoteDesktopStore.getSession("host-2")?.rdSessionId).toBe("rd-1"));
+    expect(invoke).not.toHaveBeenCalledWith("cmd_rd_set_stream_options", expect.anything());
+    other.unmount();
+    remoteDesktopStore.reset();
+    invoke.mockClear();
+
+    // Reconnecting host-1 sends its saved preset to the new session without a click.
+    render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("cmd_rd_set_stream_options", {
+        rdSessionId: "rd-1",
+        options: expect.objectContaining({ scalePermille: 750, bitrate: 4_000_000 }),
+      }),
+    );
+  });
+
   it("connects with the host id, shows status and keeps the session on unmount", async () => {
     const view = render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
     expect(screen.getByTestId("remote-desktop-status")).toHaveTextContent("Connecting");
