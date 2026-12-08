@@ -511,4 +511,83 @@ mod status {
         assert_eq!(value.engine_state, "absent");
         assert!(value.supervisor_healthy);
     }
+
+    /// Admits one goal for the provisioned owner and moves it to `state` with `detail`.
+    async fn goal_in(pool: &SqlitePool, message_id: &str, state: &str, detail: &str) -> String {
+        use crate::goals::contract::RequirementSpec;
+        use crate::supervisor::admission::{
+            submit_work, ActorContext, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork,
+        };
+        let actor = ActorContext {
+            principal: OWNER.into(),
+            source_adapter: ChannelProvider::Cli,
+            source_message_id: message_id.into(),
+            source_body: "Create result.txt containing READY. Run the verifier.".into(),
+            channel_binding_id: None,
+            choices: OwnerChoices::default(),
+        };
+        let work = SubmitWork {
+            project_id: None,
+            host_id: None,
+            kind: None,
+            title: "Write result.txt".into(),
+            instruction: "Create result.txt containing READY.".into(),
+            requirements: vec![RequirementSpec {
+                id: "r1".into(),
+                text: "result.txt contains READY".into(),
+                verifier: "verify.sh exits 0".into(),
+            }],
+            cwd: None,
+            operations: OperationClass::BASELINE.to_vec(),
+            turn_limit: None,
+        };
+        let SubmitOutcome::Admitted(work) = submit_work(pool, &actor, &work).await.unwrap() else {
+            panic!("expected an admitted goal");
+        };
+        let goal_id = work.receipt.goal_id;
+        set_goal(pool, &goal_id, state, detail).await;
+        goal_id
+    }
+
+    async fn set_goal(pool: &SqlitePool, goal_id: &str, state: &str, detail: &str) {
+        sqlx::query("UPDATE supervisor_goals SET run_state = ?, state_detail = ? WHERE goal_id = ?")
+            .bind(state)
+            .bind(detail)
+            .bind(goal_id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_goal_that_cannot_launch_makes_the_supervisor_unhealthy_until_it_runs() {
+        let pool = crate::storage::memory().await.unwrap();
+        provision_owner(&pool, OWNER, "qa-supervisor", REPO, HOST, DIR).await.unwrap();
+        // A goal whose verifier failed is degraded work, not a supervisor that cannot launch.
+        goal_in(&pool, "m-verify", "degraded", "VERIFIER_FAILED: verify.sh exited 1").await;
+        let verifier = setup_status(&pool, ready()).await.unwrap();
+        assert!(verifier.supervisor_healthy);
+        assert!(verifier.engine_fault.is_none());
+
+        let detail = "LAUNCH_FAILED: FERRYX_HUB_WORKSPACE is required before the hub can launch a pane";
+        let launch = goal_in(&pool, "m-launch", "degraded", detail).await;
+        let failed = setup_status(&pool, ready()).await.unwrap();
+        assert!(!failed.supervisor_healthy);
+        assert_eq!(failed.engine_state, "ready", "the engine itself is not degraded");
+        let fault = failed.engine_fault.unwrap();
+        assert_eq!(fault.code, "GOAL_LAUNCH_FAILED");
+        assert_eq!(fault.message, format!("1 goal(s) failed to launch: {detail}"));
+
+        // The config-classified prefix counts the same way; an owner hold with it does not.
+        let config = goal_in(&pool, "m-config", "degraded", "LAUNCH_FAILED_CONFIG: no workspace").await;
+        let both = crate::supervisor::setup::goal_launch_fault(&pool).await.unwrap().unwrap();
+        assert!(both.message.starts_with("2 goal(s) failed to launch: "), "{}", both.message);
+        set_goal(&pool, &config, "awaiting_owner", "LAUNCH_FAILED_CONFIG: no workspace").await;
+
+        // The launch-failed goal running again (a retry launched it) is healthy.
+        set_goal(&pool, &launch, "running", detail).await;
+        let running = setup_status(&pool, ready()).await.unwrap();
+        assert!(running.supervisor_healthy);
+        assert!(running.engine_fault.is_none());
+    }
 }
