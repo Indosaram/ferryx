@@ -4064,8 +4064,11 @@ mod transport {
         pairing_record(line.trim().as_bytes(), now_unix_ms)
     }
 
+    /// The installed macOS app is tried first: the app updates itself on every release, while a
+    /// `ferryx-cli` on PATH or in `~/.local/bin` can be a copy from months ago whose bridge does
+    /// not survive a reconnect (a 2026.1127.2 copy there dropped every SSH session within seconds).
     const POSIX_RD_BRIDGE_CMD: &str =
-        "for b in ferryx-cli \"$HOME/.local/bin/ferryx-cli\" /usr/local/bin/ferryx-cli /Applications/Ferryx.app/Contents/MacOS/ferryx; do command -v \"$b\" >/dev/null 2>&1 && exec \"$b\" rd-bridge; [ -x \"$b\" ] && exec \"$b\" rd-bridge; done; printf '%s\\n' '{\"error\":{\"code\":\"RD_HOST_OFFLINE\",\"message\":\"Ferryx is not installed on this SSH host\"}}'; exit 127";
+        "for b in /Applications/Ferryx.app/Contents/MacOS/ferryx-cli \"$HOME/Applications/Ferryx.app/Contents/MacOS/ferryx-cli\" ferryx-cli \"$HOME/.local/bin/ferryx-cli\" /usr/local/bin/ferryx-cli /Applications/Ferryx.app/Contents/MacOS/ferryx; do command -v \"$b\" >/dev/null 2>&1 && exec \"$b\" rd-bridge; [ -x \"$b\" ] && exec \"$b\" rd-bridge; done; printf '%s\\n' '{\"error\":{\"code\":\"RD_HOST_OFFLINE\",\"message\":\"Ferryx is not installed on this SSH host\"}}'; exit 127";
 
     const WINDOWS_RD_BRIDGE_SCRIPT: &str = concat!(
         "$candidates = @(",
@@ -5261,6 +5264,16 @@ mod transport {
             let posix_cmd = posix_args.last().expect("posix command");
             assert!(posix_cmd.contains("exec \"$b\" rd-bridge"));
             assert!(posix_cmd.contains("RD_HOST_OFFLINE"));
+            let bundled = posix_cmd
+                .find("/Applications/Ferryx.app/Contents/MacOS/ferryx-cli")
+                .expect("the installed app's CLI is a candidate");
+            let on_path = posix_cmd
+                .find("\"$HOME/.local/bin/ferryx-cli\"")
+                .expect("a user-installed CLI is still a candidate");
+            assert!(
+                bundled < on_path,
+                "the self-updating app bundle must win over a possibly stale CLI copy"
+            );
 
             let win_env = RemoteEnvironment {
                 os: None,
