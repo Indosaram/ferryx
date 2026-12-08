@@ -9,9 +9,10 @@
 //!   executable the release manifest lists against its recorded sha256.
 //! - bun (`oven-sh/bun`): the pinned sha256 AND the line of the release's `SHASUMS256.txt`.
 //!
-//! Everything is downloaded and unpacked in `<root>/.staging-<triple>-<uuid>` and the finished
-//! `<triple>/{mhc,bun,fetch.json}` is renamed into place, so a failed or cut-off install leaves
-//! nothing behind. `<root>` is `<home>/.ferryx/hub/runtime/mhc`
+//! Everything is downloaded and unpacked in `<root>/.staging-<triple>-<pid>-<uuid>` under the
+//! cross-process lock `<root>/.install.lock`, and the finished `<triple>/{mhc,bun,fetch.json}` is
+//! swapped into place (old one renamed aside, new one renamed in), so a failed, cut-off or
+//! cancelled install leaves no partial runtime behind. `<root>` is `<home>/.ferryx/hub/runtime/mhc`
 //! ([`ferryx_hub::meta::supervisor::installed_mhc_dir`]); the layout and `fetch.json` stamp are
 //! the bundle's, so the hub resolves it with the same `bundled_mhc_in`/`bundled_bun_dir`.
 
@@ -32,6 +33,13 @@ pub const GITHUB: &str = "https://github.com";
 pub const MHC_INSTALL_FAILED: &str = "MHC_INSTALL_FAILED";
 const STAMP: &str = "fetch.json";
 const STAGING_PREFIX: &str = ".staging-";
+/// A replaced install, renamed aside before the new one is renamed in.
+const OLD_PREFIX: &str = ".old-";
+/// The cross-process install lock in `<root>`.
+const LOCK_FILE: &str = ".install.lock";
+const LOCK_POLL: Duration = Duration::from_millis(200);
+/// A staging dir this old is reaped even when its owner pid still runs (pids are reused).
+const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -161,7 +169,9 @@ static ENSURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Makes sure the hub has an mhc of its own: `FERRYX_HUB_MHC_BIN` or a bundled mhc, else the
 /// pinned runtime under [`ferryx_hub::meta::supervisor::installed_mhc_dir`], installed now when
-/// it is missing or stale. One install runs at a time per process.
+/// it is missing or stale. One install runs at a time per process ([`ENSURE`]) and per install
+/// root across processes (the `<root>/.install.lock` file lock [`ensure_in`] takes), so the CLI's
+/// `ferryx hub setup` and the daemon never install over each other.
 pub async fn ensure() -> Result<Ensured, MhcInstallError> {
     let _one = ENSURE.lock().await;
     let present = tokio::task::spawn_blocking(|| {
@@ -196,6 +206,146 @@ fn release_url(base: &str, repo: &str, tag: &str, name: &str) -> String {
     format!("{}/{repo}/releases/download/{tag}/{name}", base.trim_end_matches('/'))
 }
 
+/// Takes the cross-process install lock `<root>/.install.lock` (an OS file lock: `flock` on
+/// Unix, `LockFileEx` on Windows, released when the file is closed, so a crashed holder never
+/// keeps it). Waits by polling, so dropping the future while it waits gives up cleanly.
+async fn lock_root(root: &Path) -> Result<std::fs::File, MhcInstallError> {
+    let path = root.join(LOCK_FILE);
+    let mut logged = false;
+    loop {
+        let attempt = path.clone();
+        let locked = blocking(move || {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&attempt)?;
+            match file.try_lock() {
+                Ok(()) => Ok(Some(file)),
+                Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+                Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+            }
+        })
+        .await?;
+        if let Some(file) = locked {
+            return Ok(file);
+        }
+        if !logged {
+            tracing::info!(lock = %path.display(), "another process is installing the supervisor runtime; waiting");
+            logged = true;
+        }
+        tokio::time::sleep(LOCK_POLL).await;
+    }
+}
+
+/// This install's staging dir and the install lock. Dropping it without [`Staging::finish`]
+/// (the ensure future was cancelled: hub stop, a handover retiring the generation) removes the
+/// staging dir on a blocking thread and only then releases the lock. Blocking steps hold a clone
+/// of the `Arc` it lives in, so the removal waits for a step that is still running.
+struct Staging {
+    dir: PathBuf,
+    lock: Option<std::fs::File>,
+    armed: bool,
+}
+
+impl Staging {
+    /// Removes the staging dir, then releases the lock.
+    async fn finish(self: std::sync::Arc<Self>) -> Result<(), MhcInstallError> {
+        let Ok(mut staging) = std::sync::Arc::try_unwrap(self) else {
+            // A blocking step still holds it; its drop cleans up.
+            return Ok(());
+        };
+        staging.armed = false;
+        let (dir, lock) = (std::mem::take(&mut staging.dir), staging.lock.take());
+        blocking(move || {
+            remove_staging(&dir);
+            drop(lock);
+            Ok(())
+        })
+        .await
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let (dir, lock) = (std::mem::take(&mut self.dir), self.lock.take());
+        let cleanup = move || {
+            remove_staging(&dir);
+            drop(lock);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(cleanup);
+            }
+            Err(_) => cleanup(),
+        }
+    }
+}
+
+fn remove_staging(dir: &Path) {
+    if let Err(error) = std::fs::remove_dir_all(dir) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(dir = %dir.display(), %error, "mhc install staging dir was not removed; a later install reaps it");
+        }
+    }
+}
+
+/// `<prefix><triple>-<pid>-<32 hex>`: the dir names this module creates in `<root>`.
+fn owned_name(prefix: &str, triple: &str) -> String {
+    format!("{prefix}{triple}-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple())
+}
+
+/// The owner pid in a name [`owned_name`] made. `None` for any other name, such as the
+/// `.staging-<triple>-<hyphenated uuid>` of the first release, which had no pid.
+fn owner_pid(name: &str, prefix: &str) -> Option<u32> {
+    let mut parts = name.strip_prefix(prefix)?.rsplitn(3, '-');
+    let id = parts.next()?;
+    let pid = parts.next()?;
+    parts.next()?;
+    (id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(())?;
+    pid.parse().ok()
+}
+
+/// Leftovers of earlier installs, removed with the install lock held:
+/// - a staging dir whose owner is gone (a dead pid, or this process: it holds the lock, so none
+///   of its installs is running), or older than [`STALE_AFTER`], or without an owner pid and
+///   older than that. A staging dir of another live process is never touched: that is an
+///   install of a build without the lock, still running.
+/// - every set-aside old install (`.old-*`), best effort: on Windows one whose mhc.exe still
+///   runs cannot be deleted yet and is tried again next time.
+fn reap_leftovers(root: &Path, now: std::time::SystemTime, alive: impl Fn(u32) -> bool) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let me = std::process::id();
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(OLD_PREFIX) {
+            let _ = std::fs::remove_dir_all(entry.path());
+            continue;
+        }
+        if !name.starts_with(STAGING_PREFIX) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > STALE_AFTER);
+        let owner_gone = owner_pid(&name, STAGING_PREFIX).is_some_and(|pid| pid == me || !alive(pid));
+        if owner_gone || old {
+            if let Err(error) = std::fs::remove_dir_all(entry.path()) {
+                tracing::debug!(dir = %entry.path().display(), %error, "stale mhc staging dir was not removed");
+            }
+        }
+    }
+}
+
 /// [`ensure`] for an explicit install root, pin, triple and release host.
 pub async fn ensure_in(
     client: &reqwest::Client,
@@ -207,66 +357,55 @@ pub async fn ensure_in(
     let (Some(mhc), Some(bun)) = (pin.mhc.assets.get(triple).cloned(), pin.bun.assets.get(triple).cloned()) else {
         return Err(MhcInstallError::Unsupported(triple.to_owned()));
     };
-    let current = {
+    let check = || {
         let (root, pin, triple) = (root.to_path_buf(), pin.clone(), triple.to_owned());
-        blocking(move || Ok(is_current(&root, &triple, &pin))).await?
+        blocking(move || Ok(is_current(&root, &triple, &pin)))
     };
-    if current {
+    if check().await? {
+        return Ok(Ensured::Current(installed_binary(root, triple)));
+    }
+    {
+        let root = root.to_path_buf();
+        blocking(move || Ok(std::fs::create_dir_all(&root)?)).await?;
+    }
+    let lock = lock_root(root).await?;
+    // Another process may have installed it while this one waited for the lock.
+    if check().await? {
         return Ok(Ensured::Current(installed_binary(root, triple)));
     }
     let staging = {
         let (root, triple) = (root.to_path_buf(), triple.to_owned());
-        blocking(move || {
-            std::fs::create_dir_all(&root)?;
-            remove_stale_staging(&root);
-            let staging = root.join(format!("{STAGING_PREFIX}{triple}-{}", uuid::Uuid::new_v4()));
+        let dir = blocking(move || {
+            reap_leftovers(&root, std::time::SystemTime::now(), ferryx_hub::schedule::process_alive);
+            let staging = root.join(owned_name(STAGING_PREFIX, &triple));
             std::fs::create_dir(&staging)?;
             Ok(staging)
         })
-        .await?
+        .await?;
+        std::sync::Arc::new(Staging { dir, lock: Some(lock), armed: true })
     };
     let result = async {
-        let mhc_archive = staging.join(&mhc.name);
+        let dir = staging.dir.clone();
+        let mhc_archive = dir.join(&mhc.name);
         download_to(client, &release_url(base, &pin.mhc.repo, &pin.mhc.tag, &mhc.name), &mhc_archive, &mhc.name).await?;
         let signature_name = format!("{}.minisig", mhc.name);
         let signature = download_text(client, &release_url(base, &pin.mhc.repo, &pin.mhc.tag, &signature_name), &signature_name).await?;
-        let bun_archive = staging.join(&bun.name);
+        let bun_archive = dir.join(&bun.name);
         download_to(client, &release_url(base, &pin.bun.repo, &pin.bun.tag, &bun.name), &bun_archive, &bun.name).await?;
         let shasums = download_text(client, &release_url(base, &pin.bun.repo, &pin.bun.tag, "SHASUMS256.txt"), "SHASUMS256.txt").await?;
-        let (root, staging, pin, triple) = (root.to_path_buf(), staging.clone(), pin.clone(), triple.to_owned());
+        let (root, held, pin, triple) = (root.to_path_buf(), std::sync::Arc::clone(&staging), pin.clone(), triple.to_owned());
         blocking(move || {
             verify_mhc_archive(&std::fs::read(&mhc_archive)?, &signature, &pin, &triple)?;
             verify_bun_archive(&file_sha256(&bun_archive)?, &shasums, &pin, &triple)?;
-            install_from(&staging, &mhc_archive, &bun_archive, &root, &pin, &triple)
+            install_from(&held.dir, &mhc_archive, &bun_archive, &root, &pin, &triple)
         })
         .await
     }
     .await;
-    let (cleanup_root, cleanup_staging) = (root.to_path_buf(), staging);
-    blocking(move || {
-        if let Err(error) = std::fs::remove_dir_all(&cleanup_staging) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(dir = %cleanup_staging.display(), %error, "mhc install staging dir was not removed");
-            }
-        }
-        // A root that only ever held this failed attempt goes too; a populated one stays.
-        let _ = std::fs::remove_dir(&cleanup_root);
-        Ok(())
-    })
-    .await?;
-    result.map(Ensured::Installed)
-}
-
-/// Staging dirs a crashed earlier install left behind.
-fn remove_stale_staging(root: &Path) {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.filter_map(Result::ok) {
-        if entry.file_name().to_string_lossy().starts_with(STAGING_PREFIX) {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
+    let cleaned = staging.finish().await;
+    let installed = result?;
+    cleaned?;
+    Ok(Ensured::Installed(installed))
 }
 
 async fn download_to(client: &reqwest::Client, url: &str, path: &Path, asset: &str) -> Result<(), MhcInstallError> {
@@ -396,12 +535,46 @@ fn install_from(
     let text = serde_json::to_string_pretty(&stamp).map_err(|error| MhcInstallError::Io(error.to_string()))?;
     std::fs::write(out.join(STAMP), format!("{text}\n"))?;
 
-    let target = root.join(triple);
-    if target.exists() {
-        std::fs::remove_dir_all(&target)?;
-    }
-    std::fs::rename(&out, &target)?;
+    swap_into_place(&out, root, triple)?;
     Ok(installed_binary(root, triple))
+}
+
+/// Replaces `<root>/<triple>` with `out` so the path always holds one whole install: the old
+/// one is renamed aside, the new one renamed in, then the old one deleted best effort. When the
+/// rename in fails the old one is renamed back. On Windows a running mhc.exe may refuse the
+/// rename aside (the install fails and the old one stays whole) or the delete (the aside dir
+/// stays until [`reap_leftovers`] gets it). The resolver only accepts an install with a valid
+/// `fetch.json`, which is written inside `out` before it is renamed in.
+fn swap_into_place(out: &Path, root: &Path, triple: &str) -> Result<(), MhcInstallError> {
+    let target = root.join(triple);
+    let aside = match std::fs::symlink_metadata(&target) {
+        Ok(_) => {
+            let aside = root.join(owned_name(OLD_PREFIX, triple));
+            std::fs::rename(&target, &aside).map_err(|error| {
+                MhcInstallError::Io(format!(
+                    "the installed runtime {} could not be replaced (is an mhc from it still running?): {error}",
+                    target.display()
+                ))
+            })?;
+            Some(aside)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if let Err(error) = std::fs::rename(out, &target) {
+        if let Some(aside) = &aside {
+            if let Err(back) = std::fs::rename(aside, &target) {
+                tracing::warn!(aside = %aside.display(), %back, "the previous mhc runtime was not restored");
+            }
+        }
+        return Err(MhcInstallError::Io(format!("{}: {error}", target.display())));
+    }
+    if let Some(aside) = aside {
+        if let Err(error) = std::fs::remove_dir_all(&aside) {
+            tracing::info!(dir = %aside.display(), %error, "the replaced mhc runtime stays until a later install removes it");
+        }
+    }
+    Ok(())
 }
 
 fn extract(archive: &Path, dest: &Path) -> Result<(), MhcInstallError> {
@@ -623,6 +796,8 @@ mod tests {
         Body(Vec<u8>),
         /// Announces `declared` bytes, sends `sent` and closes the connection.
         CutOff { declared: usize, sent: Vec<u8> },
+        /// Announces `declared` bytes, sends `sent` and then never sends more.
+        Stall { declared: usize, sent: Vec<u8> },
     }
 
     struct Fixture {
@@ -665,14 +840,20 @@ mod tests {
                     counter.fetch_add(1, Ordering::SeqCst);
                     let path = request_line.split_whitespace().nth(1).unwrap_or("/").to_owned();
                     let mut socket = reader.into_inner();
-                    let (status, declared, body) = match routes.get(&path).cloned() {
+                    let route = routes.get(&path).cloned();
+                    let stall = matches!(route, Some(Route::Stall { .. }));
+                    let (status, declared, body) = match route {
                         Some(Route::Body(body)) => ("200 OK", body.len(), body),
-                        Some(Route::CutOff { declared, sent }) => ("200 OK", declared, sent),
+                        Some(Route::CutOff { declared, sent } | Route::Stall { declared, sent }) => ("200 OK", declared, sent),
                         None => ("404 Not Found", 0, Vec::new()),
                     };
                     let head = format!("HTTP/1.1 {status}\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n");
                     let _ = socket.write_all(head.as_bytes()).await;
                     let _ = socket.write_all(&body).await;
+                    let _ = socket.flush().await;
+                    if stall {
+                        std::future::pending::<()>().await;
+                    }
                     let _ = socket.shutdown().await;
                 });
             }
@@ -685,9 +866,22 @@ mod tests {
     }
 
     fn entries(root: &Path) -> Vec<String> {
-        std::fs::read_dir(root)
+        let mut names: Vec<String> = std::fs::read_dir(root)
             .map(|dir| dir.filter_map(Result::ok).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// [`entries`] without the install lock file, which stays once created.
+    fn leftovers(root: &Path) -> Vec<String> {
+        entries(root).into_iter().filter(|name| name != LOCK_FILE).collect()
+    }
+
+    /// True once no one holds the install lock of `root`.
+    fn lock_is_free(root: &Path) -> bool {
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(root.join(LOCK_FILE)).unwrap();
+        file.try_lock().is_ok()
     }
 
     #[tokio::test]
@@ -716,9 +910,10 @@ mod tests {
         assert_eq!(stamp["mhc"]["tag"], "v2026.11.01");
         assert_eq!(stamp["mhc"]["asset"], "mhc-test.tar.gz");
         assert_eq!(stamp["bun"]["sha256"], sha(&release.bun));
-        assert_eq!(entries(&root), vec![TRIPLE.to_owned()], "no staging dir is left");
+        assert_eq!(leftovers(&root), vec![TRIPLE.to_owned()], "no staging dir is left");
         if ferryx_hub::meta::supervisor::host_triple() == TRIPLE {
             assert_eq!(ferryx_hub::meta::supervisor::bundled_mhc_in(&root), Some(binary.clone()));
+            assert_eq!(ferryx_hub::meta::supervisor::installed_mhc_in(&root), Some(binary.clone()), "the stamp makes it resolvable");
             assert_eq!(ferryx_hub::meta::supervisor::bundled_bun_dir(&binary), Some(root.join(TRIPLE).join("bun")));
         }
 
@@ -740,13 +935,13 @@ mod tests {
 
         let error = ensure_in(&client(), &root, &pin, TRIPLE, &fixture.base).await.unwrap_err();
         assert!(matches!(error, MhcInstallError::Checksum { ref asset, .. } if asset == "mhc-test.tar.gz"), "{error}");
-        assert!(!root.exists(), "nothing is left: {:?}", entries(&root));
+        assert_eq!(leftovers(&root), Vec::<String>::new(), "nothing is left but the lock file");
 
         let mut pin = release.pin();
         pin.bun.assets.get_mut(TRIPLE).unwrap().sha256 = "0".repeat(64);
         let error = ensure_in(&client(), &root, &pin, TRIPLE, &fixture.base).await.unwrap_err();
         assert!(matches!(error, MhcInstallError::Checksum { ref asset, .. } if asset == "bun-test.zip"), "{error}");
-        assert!(!root.exists());
+        assert_eq!(leftovers(&root), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -759,7 +954,7 @@ mod tests {
 
         let error = ensure_in(&client(), &root, &release.pin(), TRIPLE, &fixture.base).await.unwrap_err();
         assert!(matches!(error, MhcInstallError::Signature { .. }), "{error}");
-        assert!(!root.exists());
+        assert_eq!(leftovers(&root), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -771,7 +966,7 @@ mod tests {
 
         let error = ensure_in(&client(), &root, &release.pin(), TRIPLE, &fixture.base).await.unwrap_err();
         assert!(matches!(error, MhcInstallError::TrustedComment { ref version, .. } if version == "2026.11.01"), "{error}");
-        assert!(!root.exists());
+        assert_eq!(leftovers(&root), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -788,7 +983,7 @@ mod tests {
 
         let error = ensure_in(&client(), &root, &release.pin(), TRIPLE, &fixture.base).await.unwrap_err();
         assert!(matches!(error, MhcInstallError::Shasums { .. }), "{error}");
-        assert!(!root.exists());
+        assert_eq!(leftovers(&root), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -805,7 +1000,200 @@ mod tests {
 
         let error = ensure_in(&client(), &root, &release.pin(), TRIPLE, &fixture.base).await.unwrap_err();
         assert!(matches!(error, MhcInstallError::Download { ref asset, .. } if asset == "bun-test.zip"), "{error}");
-        assert_eq!(entries(&root), vec!["keep".to_owned()], "no staging dir and no partial triple");
+        assert_eq!(leftovers(&root), vec!["keep".to_owned()], "no staging dir and no partial triple");
+    }
+
+    /// Two installs racing on one root (as the CLI's `hub setup` and the daemon do, each in its
+    /// own process) serialize on the install lock: one downloads and installs, the other finds
+    /// it current, and neither removes the other's staging dir.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_concurrent_ensures_install_once() {
+        let release = Release::new();
+        let fixture = serve(release.good_routes()).await;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runtime/mhc");
+        let pin = release.pin();
+        let (first, second) = (client(), client());
+
+        let (a, b) = tokio::join!(
+            ensure_in(&first, &root, &pin, TRIPLE, &fixture.base),
+            ensure_in(&second, &root, &pin, TRIPLE, &fixture.base),
+        );
+        let binary = installed_binary(&root, TRIPLE);
+        let mut outcomes = vec![a.unwrap(), b.unwrap()];
+        outcomes.sort_by_key(|outcome| matches!(outcome, Ensured::Installed(_)));
+        assert_eq!(outcomes, vec![Ensured::Current(binary.clone()), Ensured::Installed(binary)]);
+        assert_eq!(fixture.hits.load(Ordering::SeqCst), 4, "the release was downloaded once");
+        assert_eq!(leftovers(&root), vec![TRIPLE.to_owned()]);
+        assert!(is_current(&root, TRIPLE, &pin));
+        assert!(lock_is_free(&root));
+    }
+
+    /// While another holder (another process in production) has the lock, ensure waits instead
+    /// of installing next to it, and proceeds once the lock is released.
+    #[tokio::test]
+    async fn ensure_waits_for_a_lock_held_elsewhere() {
+        let release = Release::new();
+        let fixture = serve(release.good_routes()).await;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runtime/mhc");
+        std::fs::create_dir_all(&root).unwrap();
+        let held = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join(LOCK_FILE)).unwrap();
+        held.lock().unwrap();
+        let pin = release.pin();
+        let (client, task_root, base) = (client(), root.clone(), fixture.base.clone());
+        let task = tokio::spawn(async move { ensure_in(&client, &task_root, &pin, TRIPLE, &base).await });
+
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(fixture.hits.load(Ordering::SeqCst), 0, "nothing is downloaded while the lock is held");
+        assert!(leftovers(&root).is_empty(), "no staging dir is made: {:?}", leftovers(&root));
+        drop(held);
+        let installed = tokio::time::timeout(Duration::from_secs(20), task).await.unwrap().unwrap().unwrap();
+        assert_eq!(installed, Ensured::Installed(installed_binary(&root, TRIPLE)));
+    }
+
+    /// Hub stop or a handover aborts the generation's tasks mid-download: the staging dir goes
+    /// and the lock is released, so the next ensure starts clean.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_ensure_removes_its_staging_dir_and_releases_the_lock() {
+        let release = Release::new();
+        let mut routes = release.good_routes();
+        let path = "/o/bun/releases/download/bun-v1.4.4/bun-test.zip".to_owned();
+        routes.insert(path, Route::Stall { declared: release.bun.len(), sent: release.bun[..release.bun.len() / 2].to_vec() });
+        let fixture = serve(routes).await;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runtime/mhc");
+        let (client, task_root, pin, base) = (client(), root.clone(), release.pin(), fixture.base.clone());
+        let task = tokio::spawn(async move { ensure_in(&client, &task_root, &pin, TRIPLE, &base).await });
+
+        // Wait until the stalled bun download is under way inside the staging dir.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while fixture.hits.load(Ordering::SeqCst) < 3 {
+            assert!(std::time::Instant::now() < deadline, "the install never reached the bun download");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let staging: Vec<String> = leftovers(&root).into_iter().filter(|name| name.starts_with(STAGING_PREFIX)).collect();
+        assert_eq!(staging.len(), 1, "{:?}", leftovers(&root));
+        assert!(!lock_is_free(&root), "the install holds the lock");
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !leftovers(&root).is_empty() || !lock_is_free(&root) {
+            assert!(std::time::Instant::now() < deadline, "left behind: {:?}", leftovers(&root));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn write_install(dir: &Path, marker: &str, stamp: Option<&str>) {
+        std::fs::create_dir_all(dir.join("mhc")).unwrap();
+        std::fs::create_dir_all(dir.join("bun")).unwrap();
+        std::fs::write(dir.join("mhc").join(exe_name(TRIPLE, "mhc")), marker).unwrap();
+        std::fs::write(dir.join("mhc/manifest.json"), "{}").unwrap();
+        std::fs::write(dir.join("bun").join(exe_name(TRIPLE, "bun")), marker).unwrap();
+        if let Some(stamp) = stamp {
+            std::fs::write(dir.join(STAMP), stamp).unwrap();
+        }
+    }
+
+    /// A stale install (here: its binary without a stamp, which the resolver never uses) is
+    /// replaced whole; the old one is renamed aside and then removed.
+    #[tokio::test]
+    async fn a_stale_install_is_swapped_out_whole() {
+        let release = Release::new();
+        let fixture = serve(release.good_routes()).await;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runtime/mhc");
+        write_install(&root.join(TRIPLE), "old", None);
+        let pin = release.pin();
+        assert!(!is_current(&root, TRIPLE, &pin), "an install without a stamp is not current");
+
+        let installed = ensure_in(&client(), &root, &pin, TRIPLE, &fixture.base).await.unwrap();
+        assert_eq!(installed, Ensured::Installed(installed_binary(&root, TRIPLE)));
+        assert!(is_current(&root, TRIPLE, &pin));
+        assert_ne!(std::fs::read(installed_binary(&root, TRIPLE)).unwrap(), b"old");
+        assert_eq!(leftovers(&root), vec![TRIPLE.to_owned()], "the set-aside install was deleted");
+    }
+
+    /// When the new install cannot be renamed in, the old one is renamed back, whole.
+    #[test]
+    fn a_failed_rename_in_restores_the_old_install() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_install(&root.join(TRIPLE), "old", Some("{}"));
+
+        let error = swap_into_place(&root.join("missing-out"), root, TRIPLE).unwrap_err();
+        assert!(matches!(error, MhcInstallError::Io(_)), "{error}");
+        assert_eq!(std::fs::read(installed_binary(root, TRIPLE)).unwrap(), b"old");
+        assert_eq!(std::fs::read_to_string(root.join(TRIPLE).join(STAMP)).unwrap(), "{}");
+        assert_eq!(entries(root), vec![TRIPLE.to_owned()], "nothing set aside is left");
+    }
+
+    /// Windows: an open file inside the installed runtime (a running mhc.exe holds its image the
+    /// same way) may refuse the rename aside or the delete. Either way the target is one whole
+    /// install, old or new, never a mix, and a leftover aside dir is reaped once it is free.
+    #[cfg(windows)]
+    #[test]
+    fn an_in_use_install_is_never_left_half_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_install(&root.join(TRIPLE), "old", Some("old-stamp"));
+        let out = root.join("out");
+        write_install(&out, "new", Some("new-stamp"));
+        // FILE_SHARE_READ only: no delete or rename sharing, like a loaded executable image.
+        let busy = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1)
+            .open(installed_binary(root, TRIPLE))
+            .unwrap();
+
+        let outcome = swap_into_place(&out, root, TRIPLE);
+        println!("swap with an open mhc.exe: {outcome:?}; entries {:?}", entries(root));
+        let stamp = std::fs::read_to_string(root.join(TRIPLE).join(STAMP)).unwrap();
+        let binary = std::fs::read(installed_binary(root, TRIPLE)).unwrap();
+        match outcome {
+            Ok(()) => assert_eq!((stamp.as_str(), binary.as_slice()), ("new-stamp", b"new".as_slice())),
+            Err(_) => {
+                assert_eq!((stamp.as_str(), binary.as_slice()), ("old-stamp", b"old".as_slice()));
+                assert!(out.join(STAMP).is_file(), "the new install is untouched for the caller to discard");
+            }
+        }
+        drop(busy);
+        reap_leftovers(root, std::time::SystemTime::now(), |_| true);
+        assert!(entries(root).iter().all(|name| !name.starts_with(OLD_PREFIX)), "{:?}", entries(root));
+    }
+
+    #[test]
+    fn only_staging_dirs_of_gone_owners_or_past_the_bound_are_reaped() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let id = "0123456789abcdef0123456789abcdef";
+        let me = std::process::id();
+        let names = [
+            format!("{STAGING_PREFIX}{TRIPLE}-4242-{id}"),         // live other process
+            format!("{STAGING_PREFIX}{TRIPLE}-4343-{id}"),         // dead process
+            format!("{STAGING_PREFIX}{TRIPLE}-{me}-{id}"),         // this process, which holds the lock
+            format!("{STAGING_PREFIX}{TRIPLE}-0b1c-4d5e-8f90-123456789abc"), // first release: no pid
+            format!("{OLD_PREFIX}{TRIPLE}-4242-{id}"),             // a replaced install
+            TRIPLE.to_owned(),
+        ];
+        for name in &names {
+            std::fs::create_dir_all(root.join(name).join("inner")).unwrap();
+        }
+        assert_eq!(owner_pid(&names[0], STAGING_PREFIX), Some(4242));
+        assert_eq!(owner_pid(&names[3], STAGING_PREFIX), None);
+        let alive = |pid: u32| pid == 4242;
+
+        reap_leftovers(root, std::time::SystemTime::now(), alive);
+        let mut kept = vec![names[0].clone(), names[3].clone(), TRIPLE.to_owned()];
+        kept.sort();
+        assert_eq!(entries(root), kept);
+
+        // Past the bound even a live pid's dir is reaped (pids are reused); the install stays.
+        reap_leftovers(root, std::time::SystemTime::now() + STALE_AFTER + Duration::from_secs(60), alive);
+        assert_eq!(entries(root), vec![TRIPLE.to_owned()]);
     }
 
     #[test]
@@ -857,6 +1245,7 @@ mod live {
         let error = ensure_in(&client, &root, &pin, triple, GITHUB).await.unwrap_err();
         println!("refused: {error}");
         assert!(matches!(error, MhcInstallError::Checksum { .. }), "{error}");
-        assert!(!root.exists());
+        let left: Vec<_> = std::fs::read_dir(&root).unwrap().filter_map(Result::ok).map(|entry| entry.file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from(LOCK_FILE)], "nothing but the lock file is left");
     }
 }

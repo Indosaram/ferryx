@@ -56,6 +56,23 @@ pub fn bundled_mhc_in(dir: &Path) -> Option<PathBuf> {
     binary.is_file().then_some(binary)
 }
 
+/// The mhc of a runtime hub setup installed under `dir` (`<dir>/<host triple>/mhc/mhc[.exe]`),
+/// only when the install is whole: its bun is there and its `fetch.json` stamp, which the
+/// installer writes last before it renames the finished install into place, names an mhc and a
+/// bun release. A binary without that stamp (a cut-off or foreign copy) is never used.
+pub fn installed_mhc_in(dir: &Path) -> Option<PathBuf> {
+    let binary = bundled_mhc_in(dir)?;
+    bundled_bun_dir(&binary)?;
+    let stamp = std::fs::read_to_string(dir.join(host_triple()).join("fetch.json")).ok()?;
+    let stamp: serde_json::Value = serde_json::from_str(&stamp).ok()?;
+    let named = |part: &str| {
+        ["tag", "asset", "sha256"]
+            .iter()
+            .all(|field| stamp[part][field].as_str().is_some_and(|value| !value.trim().is_empty()))
+    };
+    (named("mhc") && named("bun")).then_some(binary)
+}
+
 /// `<home>/.ferryx/hub/runtime/mhc`: where hub setup installs the pinned mhc and bun on demand
 /// (`src-tauri/src/mhc_install.rs`), in the same `<triple>/{mhc,bun}` layout as the bundle.
 pub fn installed_mhc_dir() -> Option<PathBuf> {
@@ -83,7 +100,8 @@ pub fn local_mhc_bin() -> Option<String> {
     )
 }
 
-/// [`mhc_bin`] with its inputs explicit.
+/// [`mhc_bin`] with its inputs explicit. An installed runtime counts only with a valid stamp
+/// ([`installed_mhc_in`]).
 pub fn resolve_mhc_bin(override_bin: Option<String>, executable: Option<&Path>, installed: Option<&Path>) -> String {
     find_mhc_bin(override_bin, executable, installed).unwrap_or_else(|| "mhc".into())
 }
@@ -99,7 +117,7 @@ pub fn find_mhc_bin(override_bin: Option<String>, executable: Option<&Path>, ins
     executable
         .and_then(bundled_mhc_dir_near)
         .and_then(|dir| bundled_mhc_in(&dir))
-        .or_else(|| installed.and_then(bundled_mhc_in))
+        .or_else(|| installed.and_then(installed_mhc_in))
         .map(|binary| binary.to_string_lossy().into_owned())
 }
 
@@ -297,6 +315,15 @@ mod tests {
         assert_eq!(resolve_mhc_bin(Some("  ".into()), Some(&exe), installed), "mhc", "a blank override is ignored");
 
         let setup_installed = write_payload(&installed_dir, true);
+        assert_eq!(
+            resolve_mhc_bin(None, Some(&exe), installed),
+            "mhc",
+            "an installed mhc without its fetch.json stamp is not used"
+        );
+        let stamp_path = installed_dir.join(host_triple()).join("fetch.json");
+        std::fs::write(&stamp_path, r#"{"mhc":{"tag":"v1","asset":"m.tar.gz","sha256":""},"bun":{"tag":"b","asset":"b.zip","sha256":"ff"}}"#).unwrap();
+        assert_eq!(resolve_mhc_bin(None, Some(&exe), installed), "mhc", "a stamp with an empty field is not valid");
+        std::fs::write(&stamp_path, r#"{"mhc":{"tag":"v1","asset":"m.tar.gz","sha256":"aa"},"bun":{"tag":"b","asset":"b.zip","sha256":"ff"}}"#).unwrap();
         assert_eq!(
             resolve_mhc_bin(None, Some(&exe), installed),
             setup_installed.to_string_lossy(),

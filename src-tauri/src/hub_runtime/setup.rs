@@ -401,9 +401,21 @@ async fn ensure_runtime(pool: &ferryx_hub::goals::SqlitePool) -> Result<(), Setu
 /// The upgrade path at hub start: an installation already cut over to the unified intake (it
 /// ran setup on a build that bundled mhc) whose hub resolves no mhc at all, not even on PATH,
 /// installs the pinned runtime once per process in the background. The engine and per-turn
-/// children resolve mhc at each launch, so it takes effect without a restart.
+/// children resolve mhc at each launch, so it takes effect without a restart. A PATH mhc is
+/// looked up the way the hub launches it (`PATHEXT` on Windows, so `mhc.exe` counts). An attempt
+/// cancelled with its generation (hub stop, handover) does not count as the one try: the
+/// install removes its staging dir and the next generation tries again.
 pub(super) async fn ensure_runtime_on_start(pool: ferryx_hub::goals::SqlitePool) {
     static TRIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Clears [`TRIED`] unless the attempt ran to the end.
+    struct Attempt(bool);
+    impl Drop for Attempt {
+        fn drop(&mut self) {
+            if !self.0 {
+                TRIED.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
     let unified = match ferryx_hub::supervisor::cutover::installation_intake(&pool).await {
         Ok(intake) => intake.unified_open,
         Err(error) => {
@@ -415,15 +427,17 @@ pub(super) async fn ensure_runtime_on_start(pool: ferryx_hub::goals::SqlitePool)
         return;
     }
     let resolves = tokio::task::spawn_blocking(|| {
-        ferryx_hub::child_env::which(&ferryx_hub::meta::supervisor::mhc_bin()).is_some()
+        ferryx_hub::child_env::resolve_executable(&ferryx_hub::meta::supervisor::mhc_bin()).is_some()
     })
     .await
     .unwrap_or(true);
     if resolves || TRIED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
+    let mut attempt = Attempt(false);
     // The error is recorded for `hub status`; the hub keeps running without an engine.
     let _ = ensure_runtime(&pool).await;
+    attempt.0 = true;
 }
 
 /// The generation's automatic setup task: on every engine transition to Ready it runs the
