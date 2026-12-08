@@ -61,9 +61,10 @@ use super::{
     RunState, SupervisorError, SupervisorGoal, DISPATCH_COLUMNS,
 };
 use crate::agent_control::{
-    AgentControl, AgentOp, Delivery, StartReceipt, TaskLauncher, WorkerSend, RECEIPT_MISMATCH,
-    STALE_SUPERVISOR_FENCE, SUPERVISOR_NOT_HOLDER,
+    AgentControl, AgentOp, Delivery, StartReceipt, TaskLauncher, WorkerSend,
+    AGENT_LAUNCH_UNAVAILABLE, RECEIPT_MISMATCH, STALE_SUPERVISOR_FENCE, SUPERVISOR_NOT_HOLDER,
 };
+use crate::error::HubError;
 use crate::goals::types::{GoalMode, SendOutcome};
 use crate::lanes::state::LaneStatus;
 use crate::storage::WriteTx;
@@ -92,6 +93,15 @@ pub const GRANT_REVOKED: &str = "GRANT_REVOKED";
 pub const OWNER_APPROVAL_REQUIRED: &str = "OWNER_APPROVAL_REQUIRED";
 pub const TURN_LIMIT: &str = "TURN_LIMIT";
 pub const LAUNCH_FAILED: &str = "LAUNCH_FAILED";
+/// A launch the launcher refused for a setup cause (a [`HubError::Config`] error, or
+/// [`AGENT_LAUNCH_UNAVAILABLE`]); [`Dispatcher::retry_config_failures`] retries it.
+pub const LAUNCH_FAILED_CONFIG: &str = "LAUNCH_FAILED_CONFIG";
+/// The detail launches failed with before [`LAUNCH_FAILED_CONFIG`] existed, when no hub
+/// workspace was configured. Goals held with it are retried like a configuration failure.
+pub const LEGACY_WORKSPACE_LAUNCH_FAILURE: &str =
+    "LAUNCH_FAILED: FERRYX_HUB_WORKSPACE is required before the hub can launch a pane";
+/// How often [`Dispatcher::run`] looks for configuration launch failures to retry.
+pub const CONFIG_RETRY_SWEEP: Duration = Duration::from_secs(60);
 pub const SEND_REFUSED: &str = "SEND_REFUSED";
 pub const LANE_PAUSED: &str = "LANE_PAUSED";
 /// A store error after the claim and before the transmit; nothing was sent.
@@ -102,6 +112,13 @@ pub const START_NOT_RECORDED: &str = "START_NOT_RECORDED";
 /// Restart census: a local PTY run whose pane is not a live session of this daemon any more.
 /// Its end can never be observed; the goal is held, never settled and never resent.
 pub const PTY_RUN_LOST: &str = "PTY_RUN_LOST";
+
+/// A launcher refusal whose cause is setup, not the work: a [`HubError::Config`] error (no
+/// workspace to launch in) or [`AGENT_LAUNCH_UNAVAILABLE`] (no coding agent installed). Fixing
+/// the setup is enough for a retry to launch.
+fn is_config_error(error: &HubError) -> bool {
+    matches!(error, HubError::Config(_)) || error.to_string().starts_with(AGENT_LAUNCH_UNAVAILABLE)
+}
 
 /// The daemon's dispatcher wake, shared by every in-process admission.
 pub fn dispatch_wake() -> Arc<Notify> {
@@ -282,6 +299,10 @@ impl Dispatcher {
         }
         self.reconcile_at_start().await;
         self.census_started_runs().await;
+        let mut retry_sweep = tokio::time::interval(CONFIG_RETRY_SWEEP);
+        retry_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick completes at once; `reconcile_at_start` already swept.
+        retry_sweep.tick().await;
         loop {
             let notified = wake.notified();
             tokio::pin!(notified);
@@ -294,8 +315,51 @@ impl Dispatcher {
             tokio::select! {
                 () = &mut notified => {}
                 () = tokio::time::sleep(self.rescan) => {}
+                _ = retry_sweep.tick() => {
+                    self.retry_config_failures().await;
+                }
             }
         }
+    }
+
+    /// Moves goals held `degraded` for a configuration launch failure back to `ready` with a new
+    /// intent ([`super::requeue_after_launch_failure`]), each at most
+    /// [`super::AUTO_RETRY_LIMIT`] times and once per [`super::AUTO_RETRY_COOLDOWN`], and tells
+    /// the goal's conversation. A goal that is no longer due is skipped. Returns the intents
+    /// written.
+    pub async fn retry_config_failures(&self) -> Vec<Dispatch> {
+        let due = match super::config_failures_due(&self.pool).await {
+            Ok(due) => due,
+            Err(error) => {
+                tracing::warn!(%error, "configuration launch failures were not read");
+                return Vec::new();
+            }
+        };
+        let mut requeued = Vec::new();
+        for (goal_id, revision) in due {
+            match super::requeue_after_launch_failure(&self.pool, &goal_id, revision).await {
+                Ok(dispatch) => {
+                    let reported = match super::auto_retry_count(&self.pool, &goal_id).await {
+                        Ok(attempt) => {
+                            super::goal_report::report_retry(&self.pool, &goal_id, attempt).await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = reported {
+                        tracing::warn!(%goal_id, %error, "the automatic retry was not reported");
+                    }
+                    tracing::info!(%goal_id, request_id = %dispatch.request_id, "a configuration launch failure is retried");
+                    requeued.push(dispatch);
+                }
+                Err(SupervisorError::Sql(error)) => {
+                    tracing::warn!(%goal_id, %error, "a configuration launch failure was not retried");
+                }
+                Err(error) => {
+                    tracing::debug!(%goal_id, %error, "a configuration launch failure is not due for a retry");
+                }
+            }
+        }
+        requeued
     }
 
     /// Startup lane reconciliation: finish recorded closes, probe every open lane's session,
@@ -361,6 +425,7 @@ impl Dispatcher {
                             "unconfirmed supervisor claims held as delivery_uncertain"
                         );
                     }
+                    self.retry_config_failures().await;
                     return;
                 }
                 Err(error) if attempt < RECONCILE_ATTEMPTS => {
@@ -848,7 +913,12 @@ impl Dispatcher {
         let session = match self.launcher.launch_agent_pane(&cwd).await {
             Ok(launched) => launched.session_id,
             Err(error) => {
-                let detail = format!("{LAUNCH_FAILED}: {error}");
+                let code = if is_config_error(&error) {
+                    LAUNCH_FAILED_CONFIG
+                } else {
+                    LAUNCH_FAILED
+                };
+                let detail = format!("{code}: {error}");
                 return Ok(Launch::Held(
                     self.hold_claimed(claimed, RunState::Degraded, detail).await?,
                 ));

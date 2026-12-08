@@ -12,9 +12,11 @@
 //! `memory` covers native owner memory: teach, forget, correct, provenance and learning (todo 15).
 //! `cutover` covers reversible legacy adoption and cutover (todo 16).
 //! `transcript` covers the app conversation transcript (todo 7).
+//! `auto_retry` covers the automatic retry of configuration launch failures (plan todo 4).
 //! `lifecycle` covers migration 0067: `lanes.status` as the one lifecycle authority, the
 //! atomic lane settlement of a terminal goal, and the repair of disagreeing rows.
 mod admission;
+mod auto_retry;
 mod bound_session;
 mod completion;
 mod cutover;
