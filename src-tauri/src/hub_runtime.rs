@@ -628,7 +628,7 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
             eprintln!(
                 "       ferryx hub env import [--from-plist <omo plist>] | ferryx hub env keys"
             );
-            eprintln!("       ferryx hub cron list | ferryx hub cron model <job-id> <provider/model | --clear> | ferryx hub cron approve-rerun <problem-id>");
+            eprintln!("       ferryx hub cron list | ferryx hub cron model <job-id> <provider/model | --clear> | ferryx hub cron approve-rerun <problem-id> | ferryx hub cron run-now <job-id> [--json] [--started-by <caller>]");
             eprintln!("       ferryx hub lease reset-capability");
             eprintln!("       ferryx hub move-here [--force [--confirm]] [--replace-local]");
             eprintln!("       ferryx hub adopt-archived [--goal <id> | --all]");
@@ -722,10 +722,20 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
 /// model. Edits go to the hub database directly, so the daemon does not need a restart: the
 /// scheduler reads the payload at every run. `ferryx hub cron approve-rerun <problem-id>`
 /// approves one more verified rerun of a cron problem waiting on the owner, over the owner-only
-/// hub control socket.
+/// hub control socket. `ferryx hub cron run-now <job-id> [--json] [--started-by <caller>]` runs
+/// one job now and waits for its receipt ([`hub_cron_run_now`]).
 fn hub_cron_cli(args: &[String]) -> i32 {
     const USAGE: &str =
-        "usage: ferryx hub cron list | ferryx hub cron model <job-id> <provider/model | --clear> | ferryx hub cron approve-rerun <problem-id>";
+        "usage: ferryx hub cron list | ferryx hub cron model <job-id> <provider/model | --clear> | ferryx hub cron approve-rerun <problem-id> | ferryx hub cron run-now <job-id> [--json] [--started-by <caller>]";
+    if args.first().map(String::as_str) == Some("run-now") {
+        return match RunNow::parse(&args[1..]) {
+            Some(request) => hub_cron_run_now(&request),
+            None => {
+                eprintln!("{USAGE}");
+                2
+            }
+        };
+    }
     enum Op {
         List,
         Model(String, Option<String>),
@@ -805,6 +815,157 @@ fn hub_cron_cli(args: &[String]) -> i32 {
             }
         }
     })
+}
+
+/// One `ferryx hub cron run-now` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunNow {
+    job: String,
+    json: bool,
+    /// Recorded on the run's `cron_runs.started_by`: `run-now` unless the caller names itself
+    /// (a cron goal's verifier passes `verifier:<goal_id>`).
+    started_by: String,
+}
+
+impl RunNow {
+    fn parse(args: &[String]) -> Option<Self> {
+        let mut job = None;
+        let mut json = false;
+        let mut started_by = None;
+        let mut rest = args.iter();
+        while let Some(arg) = rest.next() {
+            match arg.as_str() {
+                "--json" => json = true,
+                "--started-by" => {
+                    let caller = rest.next()?;
+                    if caller.trim().is_empty() || caller.trim() != caller || started_by.is_some() {
+                        return None;
+                    }
+                    started_by = Some(caller.clone());
+                }
+                other if !other.starts_with('-') && job.is_none() && !other.is_empty() => {
+                    job = Some(other.to_owned());
+                }
+                _ => return None,
+            }
+        }
+        Some(Self {
+            job: job?,
+            json,
+            started_by: started_by
+                .unwrap_or_else(|| ferryx_hub::schedule::STARTED_BY_RUN_NOW.to_owned()),
+        })
+    }
+
+    /// The `cron-run-now.sock` line: `{"id":"<job>","startedBy":"<caller>"}`.
+    fn line(&self) -> String {
+        format!(
+            "{}\n",
+            json!({ "id": self.job, "startedBy": self.started_by })
+        )
+    }
+}
+
+/// Longest wait for a run-now receipt. A cron goal's verifier is itself bounded at 120 s.
+const RUN_NOW_RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Prints the outcome of one run-now receipt line and returns the exit code: 0 only when the
+/// run succeeded (and delivered, when it delivers), 1 otherwise. `--json` prints
+/// `{"runId", "status"}` (plus `error` when there is one).
+fn report_run_now(request: &RunNow, receipt: &str) -> i32 {
+    let receipt: Value = match serde_json::from_str(receipt.trim()) {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            eprintln!("cron run-now: unreadable receipt: {error}");
+            return 1;
+        }
+    };
+    let status = receipt["status"].as_str().unwrap_or("failed");
+    let error = receipt["error"]
+        .as_str()
+        .or_else(|| receipt["last_delivery_error"].as_str());
+    let succeeded = status == "succeeded" && receipt["last_delivery_error"].is_null();
+    let run_id = receipt["run_id"].as_str().unwrap_or("");
+    if request.json {
+        let mut out = json!({ "runId": run_id, "status": status });
+        if let Some(error) = error {
+            out["error"] = json!(error);
+        }
+        println!("{out}");
+    } else {
+        println!("{} {run_id} {status}", request.job);
+        if let Some(error) = error {
+            eprintln!("{error}");
+        }
+    }
+    i32::from(!succeeded)
+}
+
+/// `ferryx hub cron run-now`: on unix over the hub's `cron-run-now.sock`, so the run happens in
+/// the hub that owns the schedule; elsewhere (no socket) in this process on the hub database.
+fn hub_cron_run_now(request: &RunNow) -> i32 {
+    #[cfg(unix)]
+    let receipt = {
+        let (_, socket) = ferryx_hub::schedule::socket_paths(&home_dir());
+        run_now_over_socket(&socket, request)
+    };
+    #[cfg(not(unix))]
+    let receipt = {
+        let config = HubConfig::load().unwrap_or_default();
+        let path = config
+            .database_path
+            .clone()
+            .unwrap_or_else(ferryx_hub::hub::default_database_path);
+        run_now_in_process(&path, request)
+    };
+    match receipt {
+        Ok(receipt) => report_run_now(request, &receipt),
+        Err(error) => {
+            eprintln!("cron run-now: {error}");
+            1
+        }
+    }
+}
+
+/// Sends `request` to the run-now socket at `socket` and reads the one receipt line the hub
+/// writes once the run finished.
+#[cfg(unix)]
+fn run_now_over_socket(socket: &std::path::Path, request: &RunNow) -> Result<String, String> {
+    use std::io::{BufRead, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(socket)
+        .map_err(|error| format!("the hub is not reachable at {}: {error}", socket.display()))?;
+    stream
+        .set_read_timeout(Some(RUN_NOW_RECEIPT_WAIT))
+        .map_err(|error| error.to_string())?;
+    stream
+        .write_all(request.line().as_bytes())
+        .map_err(|error| error.to_string())?;
+    let mut line = String::new();
+    std::io::BufReader::new(stream)
+        .read_line(&mut line)
+        .map_err(|error| format!("no receipt: {error}"))?;
+    if line.trim().is_empty() {
+        return Err("the hub closed the socket without a receipt".into());
+    }
+    Ok(line)
+}
+
+/// Runs the job in this process on the hub database at `database` (targets without the unix
+/// socket), recording `started_by` like the socket does, and returns the receipt line.
+#[cfg_attr(unix, allow(dead_code))]
+fn run_now_in_process(database: &std::path::Path, request: &RunNow) -> Result<String, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let receipt = runtime
+        .block_on(ferryx_hub::schedule::run_now_in_process(
+            database,
+            &request.job,
+            &request.started_by,
+        ))
+        .map_err(|error| error.to_string())?;
+    serde_json::to_string(&receipt).map_err(|error| error.to_string())
 }
 
 fn omo_plist_path() -> std::path::PathBuf {
@@ -7179,6 +7340,85 @@ mod tests {
         assert!(!relayed_from_a_person(Some("hub-auto-prompt-3")));
         assert!(!relayed_from_a_person(Some("lane-ledger-drive-2")));
         assert!(!relayed_from_a_person(None));
+    }
+
+    #[test]
+    fn run_now_parses_its_flags() {
+        let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            RunNow::parse(&args(&["nightly", "--json", "--started-by", "verifier:g1"])),
+            Some(RunNow { job: "nightly".into(), json: true, started_by: "verifier:g1".into() })
+        );
+        let plain = RunNow::parse(&args(&["nightly"])).unwrap();
+        assert_eq!(plain.started_by, "run-now");
+        assert!(!plain.json);
+        let line: Value = serde_json::from_str(plain.line().trim()).unwrap();
+        assert_eq!(line, json!({"id": "nightly", "startedBy": "run-now"}));
+        for bad in [&[][..], &["--json"][..], &["a", "b"][..], &["a", "--started-by"][..], &["a", "--force"][..]] {
+            assert_eq!(RunNow::parse(&args(bad)), None, "{bad:?}");
+        }
+        assert_eq!(hub_cron_cli(&args(&["run-now"])), 2);
+    }
+
+    #[test]
+    fn run_now_exits_zero_only_for_a_successful_receipt() {
+        let request = RunNow { job: "nightly".into(), json: true, started_by: "run-now".into() };
+        let receipt = |status: &str, error: Option<&str>, delivery: Option<&str>| {
+            json!({"job_id": "nightly", "run_id": "r1", "status": status, "output": "ok",
+                   "last_delivery_error": delivery, "error": error})
+            .to_string()
+        };
+        assert_eq!(report_run_now(&request, &receipt("succeeded", None, None)), 0);
+        assert_eq!(report_run_now(&request, &receipt("failed", Some("boom"), None)), 1);
+        assert_eq!(report_run_now(&request, &receipt("succeeded", None, Some("slack down"))), 1);
+        assert_eq!(report_run_now(&request, "not json"), 1);
+    }
+
+    /// A stub hub on a real run-now socket: it records the request line and answers `receipt`.
+    #[cfg(unix)]
+    fn stub_run_now_socket(receipt: &'static str) -> (tempfile::TempDir, std::path::PathBuf, std::thread::JoinHandle<String>) {
+        use std::io::{BufRead, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("cron-run-now.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let served = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            reader.get_mut().write_all(format!("{receipt}\n").as_bytes()).unwrap();
+            line
+        });
+        (dir, socket, served)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_now_over_the_socket_exits_by_the_receipt() {
+        let request = RunNow { job: "nightly".into(), json: true, started_by: "verifier:g1".into() };
+        let (_dir, socket, served) = stub_run_now_socket(
+            r#"{"job_id":"nightly","run_id":"r1","status":"succeeded","output":"ok","last_delivery_error":null,"error":null}"#,
+        );
+        let receipt = run_now_over_socket(&socket, &request).unwrap();
+        assert_eq!(report_run_now(&request, &receipt), 0);
+        let sent: Value = serde_json::from_str(served.join().unwrap().trim()).unwrap();
+        assert_eq!(sent, json!({"id": "nightly", "startedBy": "verifier:g1"}));
+        let (_dir, socket, served) = stub_run_now_socket(
+            r#"{"job_id":"nightly","run_id":"r2","status":"failed","output":null,"last_delivery_error":null,"error":"exit 3"}"#,
+        );
+        let receipt = run_now_over_socket(&socket, &request).unwrap();
+        assert_eq!(report_run_now(&request, &receipt), 1);
+        served.join().unwrap();
+    }
+
+    /// Without the unix socket the CLI runs the job in-process (its recorded caller is tested
+    /// in `ferryx_hub::schedule`); a missing database is a failure, never a silent success.
+    #[cfg(not(unix))]
+    #[test]
+    fn run_now_without_a_socket_needs_the_hub_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = RunNow { job: "nightly".into(), json: true, started_by: "verifier:g1".into() };
+        assert!(run_now_in_process(&dir.path().join("missing.sqlite"), &request).is_err());
     }
 
     #[test]

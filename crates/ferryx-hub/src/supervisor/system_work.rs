@@ -95,6 +95,68 @@ pub async fn submit(
     admission::submit_work(pool, &SYSTEM_TURNS.actor(&owner, request_id, body), work).await
 }
 
+/// Source id prefix (after `system:`) of a cron goal: `system:cron-problem-<problem id>`.
+pub const CRON_SOURCE_PREFIX: &str = "cron-problem-";
+
+/// Admits the fix of cron problem `problem` as hub-originated work, for the installation's
+/// owner, in the project and host `place` names, starting in the job's own working directory
+/// `cwd` (the owner-side choices: the hub resolved them, the model did not). `goal_id` is the id
+/// the goal gets, so its verifier can name it; `hold` commits it `awaiting_owner` with that
+/// typed reason. A replay for the same problem returns the goal it admitted.
+#[allow(clippy::too_many_arguments)]
+pub async fn submit_cron(
+    pool: &SqlitePool,
+    problem: i64,
+    body: &str,
+    work: &SubmitWork,
+    place: (&str, &str),
+    cwd: &str,
+    goal_id: uuid::Uuid,
+    hold: Option<String>,
+) -> Result<SubmitOutcome, AdmissionError> {
+    let owner = admission::installation_owner(pool).await?;
+    let mut actor = SYSTEM_TURNS.actor(&owner, &format!("{CRON_SOURCE_PREFIX}{problem}"), body);
+    actor.choices.project_id = Some(place.0.to_owned());
+    actor.choices.host_id = Some(place.1.to_owned());
+    actor.choices.cwd = Some(cwd.to_owned());
+    admission::submit_hub_work(pool, &actor, work, goal_id, hold).await
+}
+
+/// True for a goal the hub admitted to fix a cron problem ([`submit_cron`]). Its worker edits
+/// the job's live checkout, so the dispatcher starts it there and never in a task worktree.
+pub async fn is_cron_goal(pool: &SqlitePool, goal_id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_requests
+          WHERE goal_id = ? AND source_adapter = 'system' AND source_message_id LIKE ?)",
+    )
+    .bind(goal_id)
+    .bind(format!("{SYSTEM_CHANNEL}:{CRON_SOURCE_PREFIX}%"))
+    .fetch_one(pool)
+    .await
+}
+
+/// The supervisor project and host whose checkout contains a cron job's working directory
+/// `cwd`: the deepest checkout wins, and of one checkout mapped on several hosts this machine's
+/// (`local`) is taken, else the first by host id. `None` when no project contains it.
+pub async fn cron_project(pool: &SqlitePool, cwd: &str) -> Result<Option<(String, String)>, sqlx::Error> {
+    let hosts: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT project_id, host_id, git_common_dir FROM supervisor_project_hosts
+          ORDER BY project_id, host_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let local = crate::agent_control::LOCAL_HOST_ID;
+    Ok(hosts
+        .into_iter()
+        .filter_map(|(project, host, git_common_dir)| {
+            let root = admission::checkout_root(&git_common_dir);
+            admission::within(&root, cwd).then(|| (root.len(), host != local, project, host))
+        })
+        // Deepest checkout first, then this machine, then host id order.
+        .min_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.3.cmp(&b.3)))
+        .map(|(_, _, project, host)| (project, host)))
+}
+
 /// Which loop dispatches lane events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaneEventBrain {

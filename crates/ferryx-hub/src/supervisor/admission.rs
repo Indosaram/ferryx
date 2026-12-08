@@ -456,7 +456,7 @@ async fn submit_scoped(
             ),
         });
     }
-    admit_scoped(pool, &identity, actor, &source, work, owner_hold, None).await
+    admit_scoped(pool, &identity, actor, &source, work, owner_hold, None, None).await
 }
 
 /// The newest goal of the actor's thread binding that is not `completed` or `cancelled`: one
@@ -483,6 +483,30 @@ async fn live_thread_goal(
     .fetch_optional(pool)
     .await?;
     Ok(live)
+}
+
+/// Admits work the hub itself originated (a cron fix) for the installation's owner, with terms
+/// the hub fixed before admission: `goal_id` is the id the goal gets, so its requirements can
+/// name it, and `owner_hold` (a typed reason such as `CRON_CWD_NOT_GIT: ...`) commits it as
+/// `awaiting_owner`. The actor still comes from the hub, never from a model, and the grant is
+/// still bounded by the baseline and the actor's explicit choices. The body is hub text, not
+/// an owner question, so the question heuristic does not apply. A replay of the same source id
+/// returns the goal it admitted.
+pub async fn submit_hub_work(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    work: &SubmitWork,
+    goal_id: uuid::Uuid,
+    owner_hold: Option<String>,
+) -> Result<SubmitOutcome, AdmissionError> {
+    crate::lanes::reconcile::await_startup().await;
+    let identity = authenticate(pool, actor).await?;
+    let source = Source {
+        adapter: actor.source_adapter,
+        message_id: actor.source_message_id.clone(),
+        body: &actor.source_body,
+    };
+    admit_scoped(pool, &identity, actor, &source, work, owner_hold, None, Some(goal_id)).await
 }
 
 /// Explicitly adopts one legacy lane as a new supervisor goal. The legacy lane itself is left
@@ -639,6 +663,7 @@ pub async fn adopt_work(
         &work,
         owner_hold,
         Some((lane_key, legacy_goal_read)),
+        None,
     )
     .await
 }
@@ -754,7 +779,7 @@ pub async fn adopt_session(
         operations: adopt.operations.clone(),
         turn_limit: None,
     };
-    admit_scoped(pool, &identity, actor, &source, &work, None, None).await
+    admit_scoped(pool, &identity, actor, &source, &work, None, None, None).await
 }
 
 /// The goal an earlier admission of this source message created. Checked before any scope is
@@ -783,7 +808,8 @@ async fn replay(
 /// `owner_hold` is a `state_detail` reason that holds the goal for the owner whatever its
 /// scope (an adopted supervised lane). `adopts_lane` names the legacy lane an adoption takes
 /// over and its goal as read; its liveness and that goal are re-checked inside the admission
-/// transaction.
+/// transaction. `goal_id` is a goal id the caller chose ([`AdmitTerms::goal_id`]).
+#[allow(clippy::too_many_arguments)]
 async fn admit_scoped(
     pool: &SqlitePool,
     identity: &SupervisorIdentity,
@@ -792,6 +818,7 @@ async fn admit_scoped(
     work: &SubmitWork,
     owner_hold: Option<String>,
     adopts_lane: Option<(&str, LegacyGoalRead)>,
+    goal_id: Option<uuid::Uuid>,
 ) -> Result<SubmitOutcome, AdmissionError> {
     if let Some(outcome) = replay(pool, identity, source).await? {
         return Ok(outcome);
@@ -876,6 +903,7 @@ async fn admit_scoped(
         legacy_goal_read: adopts_lane.map(|(_, read)| read),
         // Only a handover admits an observed goal; a work admission dispatches.
         observed: false,
+        goal_id,
     };
     let admission = admit_request_bound(pool, &request, &terms, session.as_ref()).await?;
     if admission.duplicate {

@@ -1,10 +1,16 @@
-//! omo-gateway's cron failure triage and auto-fix (`cron/remediate.rs`).
+//! Cron failure triage and auto-fix, ported from the old gateway's `cron/remediate.rs`.
 //!
 //! Each new cron problem queues a `cron_problem` lane event. The dispatcher hands it here:
 //! the judge classifies the root cause, then
 //! - a transient failure of a job with no external effect gets one verified rerun;
-//! - a script bug (or any publishing job) opens a remediation lane with a brief, and the
-//!   lane settles only when a gateway-owned rerun verifies (publishing waits for the owner);
+//! - a script bug (or any publishing job) becomes one supervisor goal admitted by the hub
+//!   ([`open_goal`]): a worker fixes the job's live checkout under an edit-and-test grant, and
+//!   the goal completes only when its verifier (`ferryx-cli hub cron run-now <job> --json
+//!   --started-by verifier:<goal_id>`) proves the job's next run succeeds; a publishing job's
+//!   goal waits for the owner's `ferryx hub cron approve-rerun` instead. A natural recovery
+//!   cancels the goal `CRON_RECOVERED`. While the unified intake is closed (before cutover, or
+//!   after a rollback) the problem opens a legacy `cron-fix-*` remediation lane instead, which
+//!   settles only when a hub-owned rerun verifies;
 //! - login, quota, or payment trouble goes to the owner;
 //! - a host/environment fault (a missing working directory, script or program, recorded by
 //!   `cron_exec` before any judge call) is one owner incident per missing path, whichever jobs
@@ -723,6 +729,12 @@ pub async fn redact_stored_owner_tokens(pool: &SqlitePool) -> Result<u64> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaneRequest {
+    /// The cron problem the work fixes.
+    pub problem: i64,
+    /// The job it fixes, and whether that job publishes externally.
+    pub job: String,
+    pub job_name: String,
+    pub publishes: bool,
     pub key: String,
     /// The issue title the lane shows: the job it repairs, not a generic label.
     pub title: String,
@@ -732,9 +744,37 @@ pub struct LaneRequest {
     pub lead: String,
 }
 
+/// How a script bug's fix was opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Opened {
+    /// A legacy `cron-fix-*` remediation lane under the request's key.
+    Lane,
+    /// A supervisor goal, whose lane the problem now names.
+    Goal { goal_id: String, lane_key: String },
+    /// Nothing was opened: the owner has to act first (`CRON_NO_PROJECT`).
+    NeedsOwner { code: &'static str, detail: String },
+}
+
+/// The job's working directory is in no supervisor project, so no goal can be admitted.
+pub const CRON_NO_PROJECT: &str = "CRON_NO_PROJECT";
+/// The job's working directory is not a git checkout: its goal waits for the owner.
+pub const CRON_CWD_NOT_GIT: &str = "CRON_CWD_NOT_GIT";
+/// The job's median run is too slow for the verifier's 120 s command limit.
+pub const CRON_VERIFY_TOO_SLOW: &str = "CRON_VERIFY_TOO_SLOW";
+/// A publishing job's fix is staged; it completes only after the owner's approved rerun.
+pub const CRON_PUBLISH_APPROVAL: &str = "CRON_PUBLISH_APPROVAL";
+/// Cancel detail of a cron goal whose job succeeded on its own.
+pub const CRON_RECOVERED: &str = "CRON_RECOVERED";
+/// Longest median run, in seconds, whose run-now receipt still fits the verifier's 120 s limit.
+pub const VERIFY_MAX_MEDIAN_SECS: f64 = 100.0;
+
 #[async_trait]
 pub trait Runtime: Send + Sync {
     async fn open_lane(&self, request: LaneRequest) -> Result<()>;
+    /// Opens the fix of a script bug: a legacy lane unless the runtime admits supervisor goals.
+    async fn open_work(&self, request: LaneRequest) -> Result<Opened> {
+        self.open_lane(request).await.map(|()| Opened::Lane)
+    }
     async fn update_lane(&self, _request: LaneRequest) -> Result<()> {
         Ok(())
     }
@@ -826,6 +866,17 @@ pub async fn settle_lane(pool: &SqlitePool, key: &str) -> Result<Option<Vec<Sign
     let Some(problem) = problem_by_lane(pool, key).await? else {
         return Ok(None);
     };
+    // A supervisor goal's verifier already ran the job once for this check; the hub runs no
+    // second rerun of its own. A clean run has fixed the problem by now.
+    if goal_of_lane(pool, key).await?.is_some() {
+        let fixed = problem.status == "fixed";
+        return Ok(Some(vec![SignalResult {
+            signal: "cron goal run".into(),
+            passed: fixed
+                || publishing(&problem.job_id, &job_payload(pool, &problem.job_id).await.unwrap_or(Value::Null)),
+            detail: if fixed { "the job's run succeeded".into() } else { format!("cron problem {} is {}", problem.id, problem.status) },
+        }]));
+    }
     if problem.status == "fixed" {
         return Ok(Some(vec![SignalResult {
             signal: "cron natural success".into(),
@@ -1213,13 +1264,50 @@ impl Remediator {
                     output.as_deref(),
                     &logs,
                 )?;
-                if reuse_active_lane {
+                let opened = if reuse_active_lane {
                     self.runtime.update_lane(request).await?;
-                } else if let Err(error) = self.runtime.open_lane(request).await {
-                    // A live remediation lane holds the one pane: hand the problem back rather
-                    // than leaving it 'remediating' with no lane that could ever settle it.
-                    release_claim(&self.pool, id, &problem.detail).await?;
-                    return Err(error);
+                    Opened::Lane
+                } else {
+                    match self.runtime.open_work(request).await {
+                        Ok(opened) => opened,
+                        Err(error) => {
+                            // A live remediation lane holds the one pane: hand the problem back
+                            // rather than leaving it 'remediating' with nothing that could ever
+                            // settle it.
+                            release_claim(&self.pool, id, &problem.detail).await?;
+                            return Err(error);
+                        }
+                    }
+                };
+                match opened {
+                    Opened::Lane => {}
+                    Opened::Goal { lane_key, .. } => {
+                        // The goal's verifier, not an immediate owner ask, decides a publishing
+                        // fix: its goal waits for the owner once the fix is staged.
+                        sqlx::query("UPDATE cron_problems SET lane_key = ? WHERE CAST(id AS INTEGER) = ?")
+                            .bind(&lane_key)
+                            .bind(id)
+                            .execute(&self.pool)
+                            .await?;
+                        return Ok(());
+                    }
+                    Opened::NeedsOwner { code, detail } => {
+                        sqlx::query("UPDATE cron_problems SET lane_key = NULL WHERE CAST(id AS INTEGER) = ?")
+                            .bind(id)
+                            .execute(&self.pool)
+                            .await?;
+                        problem.lane_key = None;
+                        self.needs_owner(
+                            &problem,
+                            &Outcome::NeedsOwner(text(
+                                "이 작업의 작업 디렉터리를 감독자 프로젝트에 등록",
+                                "add this job's working directory to a supervisor project",
+                            )),
+                            Some(&format!("{code}: {detail}")),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
                 }
                 if publishes {
                     problem.lane_key = Some(key);
@@ -1446,7 +1534,8 @@ impl Remediator {
             (chrono::Utc::now() - chrono::TimeDelta::seconds(STALE_REMEDIATING_SECS)).to_rfc3339();
         let rows: Vec<ProblemRow> = sqlx::query_as(&format!(
             "SELECT {PROBLEM_COLUMNS} WHERE status = 'remediating' AND julianday(updated_at) < julianday(?)
-             AND (lane_key IS NULL OR NOT EXISTS (SELECT 1 FROM lanes WHERE lanes.key = cron_problems.lane_key AND lanes.status NOT IN ('verified_done','closed')))"
+             AND (lane_key IS NULL OR NOT EXISTS (SELECT 1 FROM lanes WHERE lanes.key = cron_problems.lane_key AND lanes.status NOT IN ('verified_done','closed')))
+             AND (lane_key IS NULL OR NOT EXISTS (SELECT 1 FROM supervisor_goals g WHERE g.lane_key = cron_problems.lane_key))"
         ))
         .bind(cutoff)
         .fetch_all(&self.pool)
@@ -1590,6 +1679,7 @@ impl Remediator {
             .await?;
             crate::schedule::close_cron_owner_items(&self.pool, &problem.job_id).await?;
             forget_owner_ask(&self.pool, &problem.job_id).await?;
+            release_publish_hold(&self.pool, &problem).await?;
             // An environment fault reports one recovery for all of its jobs; when the rerun's
             // own clean finish already reported it, this job's fix is only recorded (the
             // problem's owner item was the fault's, so `outcome` keeps it for the digest).
@@ -1721,14 +1811,7 @@ pub fn make_lane(
     let done = if publishing(job, payload) {
         format!("file \".omo/cron-fix/{key}.ready\"")
     } else {
-        let argv = [
-            "omo-gateway",
-            "cron",
-            "run-now",
-            job.as_str(),
-            "--wait",
-            "--json",
-        ];
+        let argv = ["ferryx-cli", "hub", "cron", "run-now", job.as_str(), "--json"];
         format!(
             "command {}",
             serde_json::to_string(&argv).map_err(|error| HubError::message(error.to_string()))?
@@ -1759,6 +1842,10 @@ pub fn make_lane(
         scrub(&logs),
     );
     Ok(LaneRequest {
+        problem: problem.id,
+        job: job.clone(),
+        job_name: payload.get("name").and_then(Value::as_str).unwrap_or(job).to_owned(),
+        publishes: publishing(job, payload),
         key: key.into(),
         title: format!("Cron fix: {job}"),
         cwd,
@@ -1865,13 +1952,26 @@ impl Runtime for HubRuntime {
             &request.key,
             &request.lead,
             "question",
-            &json!({"lane": request.key, "brief": brief, "action": "cron remediation lane queued; drive it with lane.drive"}).to_string(),
+            &json!({"lane": request.key, "brief": brief, "action": "cron remediation lane queued"}).to_string(),
         )
         .await?;
         Ok(())
     }
 
+    async fn open_work(&self, request: LaneRequest) -> Result<Opened> {
+        if !goal_intake(&self.pool).await? {
+            self.open_lane(request).await?;
+            return Ok(Opened::Lane);
+        }
+        open_goal(&self.pool, &request).await
+    }
+
     async fn update_lane(&self, request: LaneRequest) -> Result<()> {
+        // A supervisor goal already fixes this job; its verifier decides, so a repeated
+        // failure adds nothing for a lead to drive.
+        if crate::supervisor::supervisor_owns_lane(&self.pool, &request.key).await? {
+            return Ok(());
+        }
         crate::lanes::dispatch::enqueue(
             &self.pool,
             &request.key,
@@ -1885,7 +1985,11 @@ impl Runtime for HubRuntime {
 
     async fn rerun(&self, job: &str, approved: bool) -> Result<RunReceipt> {
         Box::pin(crate::schedule::run_native_job(
-            &self.pool, job, approved, false,
+            &self.pool,
+            job,
+            approved,
+            false,
+            crate::schedule::STARTED_BY_REMEDIATION,
         ))
         .await
     }
@@ -2142,11 +2246,343 @@ pub async fn acknowledge_digest(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-/// A clean success closes the job's remediation lanes (omo `reconcile_fixed`).
-pub async fn reconcile_fixed(pool: &SqlitePool, job: &str) -> Result<()> {
+/// True when a script bug's fix becomes a supervisor goal: the unified intake is open and the
+/// installation has its one owner to admit it for. Otherwise the legacy lane path runs.
+pub async fn goal_intake(pool: &SqlitePool) -> Result<bool> {
+    if !crate::supervisor::cutover::installation_intake(pool).await?.unified_open {
+        return Ok(false);
+    }
+    Ok(crate::supervisor::admission::installation_owner(pool).await.is_ok())
+}
+
+/// True when `cwd` is inside a git checkout: it or an ancestor holds `.git` (a directory, or
+/// the file of a linked worktree).
+async fn is_git_checkout(cwd: &Path) -> bool {
+    for dir in cwd.ancestors() {
+        if tokio::fs::try_exists(dir.join(".git")).await.unwrap_or(false) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The job's median finished-run duration in seconds over its last 20 finished runs.
+async fn median_run_secs(pool: &SqlitePool, job: &str) -> Result<Option<f64>> {
+    let mut secs: Vec<f64> = sqlx::query_scalar(
+        "SELECT (julianday(finished_at) - julianday(started_at)) * 86400.0 FROM cron_runs
+          WHERE job_id = ? AND finished_at IS NOT NULL AND started_at IS NOT NULL
+            AND julianday(finished_at) IS NOT NULL AND julianday(started_at) IS NOT NULL
+          ORDER BY started_at DESC LIMIT 20",
+    )
+    .bind(job)
+    .fetch_all(pool)
+    .await?;
+    if secs.is_empty() {
+        return Ok(None);
+    }
+    secs.sort_by(f64::total_cmp);
+    let middle = secs.len() / 2;
+    Ok(Some(if secs.len() % 2 == 0 {
+        (secs[middle - 1] + secs[middle]) / 2.0
+    } else {
+        secs[middle]
+    }))
+}
+
+/// The verifier argv of a cron goal: one run-now of the job that records the goal as its caller.
+pub fn verifier_argv(job: &str, goal_id: &str) -> Vec<String> {
+    [
+        "ferryx-cli",
+        "hub",
+        "cron",
+        "run-now",
+        job,
+        "--json",
+        "--started-by",
+        &format!("{}{goal_id}", crate::schedule::STARTED_BY_VERIFIER_PREFIX),
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+/// Admits a script bug's fix as one supervisor goal (plan todo 14): title `Fix cron <job name>`,
+/// the brief as its instruction, an edit-and-test grant, and one requirement `r1` ("the job's
+/// next run succeeds") that Ferryx proves by running the job once through `ferryx-cli hub cron
+/// run-now` (a publishing job: by the staged `.omo/cron-fix/<goal_id>.ready` file, then the
+/// owner's approved rerun). The job's working directory picks the project
+/// ([`crate::supervisor::system_work::cron_project`]); none is [`CRON_NO_PROJECT`] and admits
+/// nothing. A directory that is not a git checkout ([`CRON_CWD_NOT_GIT`]) or a job too slow to
+/// verify ([`CRON_VERIFY_TOO_SLOW`]) is admitted on hold for the owner.
+pub async fn open_goal(pool: &SqlitePool, request: &LaneRequest) -> Result<Opened> {
+    use crate::supervisor::admission::{OperationClass, SubmitOutcome, SubmitWork};
+    use crate::supervisor::system_work;
+    let cwd = request.cwd.to_string_lossy().into_owned();
+    let Some((project, host)) = system_work::cron_project(pool, &cwd).await? else {
+        return Ok(Opened::NeedsOwner {
+            code: CRON_NO_PROJECT,
+            detail: format!("the job's working directory {cwd} is in no supervisor project"),
+        });
+    };
+    let mut holds = Vec::new();
+    if !is_git_checkout(&request.cwd).await {
+        holds.push(format!("{CRON_CWD_NOT_GIT}: the job's working directory {cwd} is not a git checkout"));
+    }
+    if let Some(median) = median_run_secs(pool, &request.job).await? {
+        if median > VERIFY_MAX_MEDIAN_SECS {
+            holds.push(format!(
+                "{CRON_VERIFY_TOO_SLOW}: the job's median run takes {median:.0} s, past the {VERIFY_MAX_MEDIAN_SECS:.0} s a verifier run may take"
+            ));
+        }
+    }
+    let goal_id = uuid::Uuid::new_v4();
+    let verifier = if request.publishes {
+        format!("file \".omo/cron-fix/{goal_id}.ready\"")
+    } else {
+        format!(
+            "command {}",
+            serde_json::to_string(&verifier_argv(&request.job, &goal_id.to_string()))
+                .map_err(|error| HubError::message(error.to_string()))?
+        )
+    };
+    // The brief's legacy `Done =` line names the lane signal; the goal's contract replaces it.
+    let instruction = request
+        .brief
+        .split("\nDone = ")
+        .next()
+        .unwrap_or(&request.brief)
+        .trim_end()
+        .to_owned();
+    let work = SubmitWork {
+        project_id: None,
+        host_id: None,
+        kind: None,
+        title: format!("Fix cron {}", request.job_name),
+        instruction,
+        requirements: vec![crate::goals::contract::RequirementSpec {
+            id: "r1".into(),
+            text: "the job's next run succeeds".into(),
+            verifier,
+        }],
+        cwd: None,
+        operations: vec![OperationClass::Edit, OperationClass::Test],
+        turn_limit: None,
+    };
+    let hold = (!holds.is_empty()).then(|| holds.join("; "));
+    // The hub's own words, the request the goal answers; the brief is its instruction.
+    let body = format!(
+        "Cron job {} failed (problem {}). Fix it so the job's next run succeeds; never publish.",
+        request.job, request.problem
+    );
+    let outcome = system_work::submit_cron(
+        pool,
+        request.problem,
+        &body,
+        &work,
+        (&project, &host),
+        &cwd,
+        goal_id,
+        hold,
+    )
+    .await
+    .map_err(|error| HubError::message(format!("{}: {error}", error.code())))?;
+    match outcome {
+        SubmitOutcome::Admitted(work) | SubmitOutcome::AwaitingOwner(work) => Ok(Opened::Goal {
+            goal_id: work.receipt.goal_id,
+            lane_key: work.receipt.lane_key,
+        }),
+        SubmitOutcome::NeedsChoice { missing, detail } => Ok(Opened::NeedsOwner {
+            code: CRON_NO_PROJECT,
+            detail: format!("{missing}: {detail}"),
+        }),
+        SubmitOutcome::Conversational { reason } => Err(HubError::message(format!(
+            "the cron goal was not admitted: {reason}"
+        ))),
+    }
+}
+
+/// The supervisor goal a cron problem's lane belongs to: `(goal_id, revision, run_state,
+/// state_detail)`.
+async fn goal_of_lane(
+    pool: &SqlitePool,
+    lane_key: &str,
+) -> Result<Option<(String, i64, String, Option<String>)>> {
+    Ok(sqlx::query_as(
+        "SELECT goal_id, revision, run_state, state_detail FROM supervisor_goals WHERE lane_key = ?",
+    )
+    .bind(lane_key)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// The completion gate's hold of a publishing cron goal whose staged fix passed its verifier:
+/// `Some(CRON_PUBLISH_APPROVAL: ...)` until the owner's approved rerun fixed the problem, so a
+/// worker never publishes. `None` for every other goal.
+pub async fn publish_hold(pool: &SqlitePool, lane_key: &str) -> Result<Option<String>> {
+    let Some(problem) = problem_by_lane(pool, lane_key).await? else {
+        return Ok(None);
+    };
+    // A job deleted since keeps no publishing flag of its own; its id may still name one.
+    let payload = job_payload(pool, &problem.job_id).await.unwrap_or(Value::Null);
+    if !publishing(&problem.job_id, &payload) || problem.status == "fixed" {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "{CRON_PUBLISH_APPROVAL}: the fix for publishing job {} is staged; approve its verified rerun with `ferryx hub cron approve-rerun {}`",
+        problem.job_id, problem.id
+    )))
+}
+
+/// After the owner's approved rerun of a publishing job verified, releases its goal's
+/// [`CRON_PUBLISH_APPROVAL`] hold, so the goal goes back to verification and completes.
+async fn release_publish_hold(pool: &SqlitePool, problem: &Problem) -> Result<()> {
+    let Some(lane) = problem.lane_key.as_deref() else {
+        return Ok(());
+    };
+    let Some((goal_id, _, state, detail)) = goal_of_lane(pool, lane).await? else {
+        return Ok(());
+    };
+    if state != "awaiting_owner" || !detail.as_deref().is_some_and(|detail| detail.starts_with(CRON_PUBLISH_APPROVAL)) {
+        return Ok(());
+    }
+    let Some(goal) = crate::supervisor::goal_of(pool, &goal_id).await.map_err(supervisor_error)? else {
+        return Ok(());
+    };
+    crate::supervisor::request::approve_goal(pool, &goal, "ferryx hub cron approve-rerun")
+        .await
+        .map_err(|failure| HubError::message(format!("{}: {}", failure.code, failure.message)))
+}
+
+fn supervisor_error(error: crate::supervisor::SupervisorError) -> HubError {
+    HubError::message(error.to_string())
+}
+
+/// A cron problem's status follows the supervisor goal that fixes it: completed is `fixed`, an
+/// owner cancel `ignored`, `awaiting_owner` or `degraded` `needs_owner` with the goal's detail,
+/// and a live goal keeps (or takes back) `remediating`. A problem the owner approved a rerun for
+/// is left to that rerun. Returns the problems it changed.
+pub async fn follow_goals(pool: &SqlitePool) -> Result<usize> {
+    let rows: Vec<(i64, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT CAST(p.id AS INTEGER), p.status, p.detail, g.run_state, g.state_detail
+           FROM cron_problems p JOIN supervisor_goals g ON g.lane_key = p.lane_key
+          WHERE p.status IN ('open', 'remediating', 'needs_owner')",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut changed = 0;
+    for (id, status, stored, state, goal_detail) in rows {
+        let mut detail = Detail::parse(&stored);
+        let next = match state.as_str() {
+            "completed" => "fixed",
+            "cancelled" if goal_detail.as_deref().is_some_and(|d| d.starts_with(crate::supervisor::request::OWNER_CANCELLED)) => "ignored",
+            "cancelled" => continue,
+            "awaiting_owner" | "degraded" => {
+                if detail.owner_approved {
+                    continue;
+                }
+                "needs_owner"
+            }
+            _ => "remediating",
+        };
+        let goal_note = format!("goal {state}: {}", goal_detail.as_deref().unwrap_or(""));
+        if next == status && (next != "needs_owner" || detail.evidence.as_deref() == Some(goal_note.as_str())) {
+            continue;
+        }
+        if next == "needs_owner" {
+            detail.evidence = Some(goal_note);
+        }
+        let written = sqlx::query(
+            "UPDATE cron_problems SET status = ?, detail = ?, updated_at = ?
+              WHERE CAST(id AS INTEGER) = ? AND status = ? AND detail IS ?",
+        )
+        .bind(next)
+        .bind(detail.encode()?)
+        .bind(update_stamp())
+        .bind(id)
+        .bind(&status)
+        .bind(&stored)
+        .execute(pool)
+        .await?;
+        changed += written.rows_affected() as usize;
+    }
+    Ok(changed)
+}
+
+/// Cancels a supervisor goal whose cron job succeeded on its own, through the goal-control
+/// cancel path, with detail [`CRON_RECOVERED`]. Nothing is posted: a cancelled goal is not
+/// reported.
+async fn cancel_recovered(pool: &SqlitePool, lane_key: &str, job: &str, started_by: &str) -> Result<()> {
+    let Some((goal_id, revision, state, _)) = goal_of_lane(pool, lane_key).await? else {
+        return Ok(());
+    };
+    if matches!(state.as_str(), "completed" | "cancelled") {
+        return Ok(());
+    }
+    let Some(goal) = crate::supervisor::goal_of(pool, &goal_id).await.map_err(supervisor_error)? else {
+        return Ok(());
+    };
+    let detail = format!("{CRON_RECOVERED}: job {job} succeeded on its own (run started by {started_by})");
+    match crate::supervisor::request::cancel_goal(pool, &goal, revision, &detail, crate::sessions::live::control()).await {
+        Ok(stop) => {
+            tracing::info!(goal = %goal_id, job, %stop, "cron goal cancelled: the job recovered on its own");
+            Ok(())
+        }
+        // The goal moved meanwhile; the next clean run decides again.
+        Err(failure) => {
+            tracing::warn!(goal = %goal_id, job, code = %failure.code, "cron goal was not cancelled after a natural recovery");
+            Ok(())
+        }
+    }
+}
+
+/// Who started the clean run that settled `job`: run `run_id`, else the job's latest succeeded
+/// run. `None` when the row records no caller (a run from before migration 0074).
+async fn clean_run_starter(pool: &SqlitePool, job: &str, run_id: Option<&str>) -> Result<Option<String>> {
+    let starter: Option<Option<String>> = match run_id {
+        Some(run) => sqlx::query_scalar("SELECT started_by FROM cron_runs WHERE id = ?")
+            .bind(run)
+            .fetch_optional(pool)
+            .await?,
+        None => sqlx::query_scalar(
+            "SELECT started_by FROM cron_runs WHERE job_id = ? AND status = 'succeeded'
+              ORDER BY julianday(finished_at) DESC, rowid DESC LIMIT 1",
+        )
+        .bind(job)
+        .fetch_optional(pool)
+        .await?,
+    };
+    Ok(starter.flatten())
+}
+
+/// A clean success closes the job's remediation lanes (omo `reconcile_fixed`). A lane a
+/// supervisor goal owns is not closed here: the goal is cancelled [`CRON_RECOVERED`] instead,
+/// unless the clean run is that goal's own verifier run (`verifier:<goal_id>`), which the goal's
+/// verification grades, or a remediation rerun (the owner-approved rerun of a publishing fix,
+/// which completes its goal). `run_id` is the clean run, when known.
+pub async fn reconcile_fixed(pool: &SqlitePool, job: &str, run_id: Option<&str>) -> Result<()> {
+    let owned: Vec<(String, String)> = sqlx::query_as(
+        "SELECT DISTINCT p.lane_key, g.goal_id FROM cron_problems p
+           JOIN supervisor_goals g ON g.lane_key = p.lane_key
+          WHERE p.job_id = ? AND p.status = 'fixed'
+            AND g.run_state NOT IN ('completed', 'cancelled')",
+    )
+    .bind(job)
+    .fetch_all(pool)
+    .await?;
+    if !owned.is_empty() {
+        let starter = clean_run_starter(pool, job, run_id).await?;
+        for (lane, goal_id) in owned {
+            let own_verifier = format!("{}{goal_id}", crate::schedule::STARTED_BY_VERIFIER_PREFIX);
+            match starter.as_deref() {
+                Some(by) if by == own_verifier || by == crate::schedule::STARTED_BY_REMEDIATION => {}
+                by => cancel_recovered(pool, &lane, job, by.unwrap_or("an unrecorded caller")).await?,
+            }
+        }
+    }
     let lanes: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT p.lane_key FROM cron_problems p WHERE p.job_id = ? AND p.status = 'fixed'
            AND p.lane_key IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM supervisor_goals g WHERE g.lane_key = p.lane_key)
            AND NOT EXISTS (SELECT 1 FROM cron_problems o
                             WHERE o.lane_key = p.lane_key AND o.status IN ('open','remediating'))",
     )
@@ -2188,6 +2624,9 @@ pub async fn reconcile_fixed(pool: &SqlitePool, job: &str) -> Result<()> {
 /// The dispatcher's cron branch (omo `lanes::dispatch` tick): undelivered `cron_problem`
 /// events go to the remediator; one that fails stays queued for the next tick.
 pub async fn dispatch_once(pool: &SqlitePool, remediator: &Remediator) -> Result<usize> {
+    if let Err(error) = follow_goals(pool).await {
+        tracing::warn!(%error, "cron problems were not brought in line with their goals");
+    }
     let events: Vec<(i64, String, String)> = sqlx::query_as(
         "SELECT id, lead_session_key, body FROM lane_events WHERE kind = 'cron_problem' AND delivered_at IS NULL AND (release_at IS NULL OR release_at <= ?) ORDER BY id",
     )

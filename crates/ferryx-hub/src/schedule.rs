@@ -557,6 +557,9 @@ pub enum NativeRequest {
     Run {
         id: String,
         force: bool,
+        /// Who asked for the run, recorded on its `cron_runs.started_by`: `run-now` unless the
+        /// caller names itself (`verifier:<goal_id>` for a cron goal's verifier).
+        started_by: String,
     },
     Approve {
         problem_id: i64,
@@ -564,8 +567,21 @@ pub enum NativeRequest {
     },
 }
 
+/// Run-now caller recorded when the request names none.
+pub const STARTED_BY_RUN_NOW: &str = "run-now";
+/// Caller recorded on a run the scheduler started for a due occurrence.
+pub const STARTED_BY_SCHEDULED: &str = "scheduled";
+/// Caller recorded on a rerun cron remediation started itself (a verified or owner-approved rerun).
+pub const STARTED_BY_REMEDIATION: &str = "remediation";
+/// Prefix of the caller a cron goal's verifier records: `verifier:<goal_id>`.
+pub const STARTED_BY_VERIFIER_PREFIX: &str = "verifier:";
+
+/// Longest `startedBy` a run-now request may carry.
+const STARTED_BY_MAX_CHARS: usize = 120;
+
 /// One JSON line. A job id is a JSON string. An approval is an object.
-/// `{"id":"..."}` is accepted for the ferryx helper.
+/// `{"id":"...","startedBy":"..."}` is accepted for the ferryx helper (`ferryx hub cron
+/// run-now`); `startedBy` defaults to [`STARTED_BY_RUN_NOW`].
 pub fn parse_native_request(line: &str) -> Result<NativeRequest> {
     let value: Value = serde_json::from_str(line.trim())
         .map_err(|error| HubError::message(format!("cron socket: {error}")))?;
@@ -576,6 +592,7 @@ pub fn parse_native_request(line: &str) -> Result<NativeRequest> {
         return Ok(NativeRequest::Run {
             id: id.to_owned(),
             force: false,
+            started_by: STARTED_BY_RUN_NOW.to_owned(),
         });
     }
     if let Some(problem_id) = value.get("approve_problem").and_then(Value::as_i64) {
@@ -598,9 +615,26 @@ pub fn parse_native_request(line: &str) -> Result<NativeRequest> {
         .filter(|id| !id.is_empty())
     {
         let force = value.get("force").and_then(Value::as_bool) == Some(true);
+        let started_by = match value.get("startedBy") {
+            None | Some(Value::Null) => STARTED_BY_RUN_NOW.to_owned(),
+            Some(Value::String(caller))
+                if !caller.trim().is_empty()
+                    && caller.trim() == caller
+                    && caller.chars().count() <= STARTED_BY_MAX_CHARS
+                    && !caller.chars().any(char::is_control) =>
+            {
+                caller.clone()
+            }
+            Some(_) => {
+                return Err(HubError::message(
+                    "cron socket startedBy must be a short non-empty string",
+                ))
+            }
+        };
         return Ok(NativeRequest::Run {
             id: id.to_owned(),
             force,
+            started_by,
         });
     }
     Err(HubError::message(
@@ -664,6 +698,7 @@ pub async fn run_native_job(
     job_id: &str,
     approved: bool,
     force: bool,
+    started_by: &str,
 ) -> Result<RunReceipt> {
     let row: Option<(String, i64)> =
         sqlx::query_as("SELECT payload_json, enabled FROM scheduled_jobs WHERE id = ?")
@@ -707,11 +742,12 @@ pub async fn run_native_job(
     let run_id = uuid::Uuid::new_v4().to_string();
     let started = now_rfc3339();
     sqlx::query(
-        "INSERT INTO cron_runs(id, job_id, status, started_at, output) VALUES(?,?, 'running', ?, '')",
+        "INSERT INTO cron_runs(id, job_id, status, started_at, output, started_by) VALUES(?,?, 'running', ?, '', ?)",
     )
     .bind(&run_id)
     .bind(job_id)
     .bind(&started)
+    .bind(started_by)
     .execute(pool)
     .await?;
     let model = cron_model();
@@ -753,7 +789,7 @@ pub async fn run_native_job(
         && last_delivery_error.is_none()
         && expected_output_miss(&payload, output.as_deref().unwrap_or("")).is_none()
     {
-        resolve_after_success(pool, job_id, &now_rfc3339()).await?;
+        resolve_after_success(pool, job_id, &now_rfc3339(), Some(run_id.as_str())).await?;
     }
     Ok(RunReceipt {
         job_id: job_id.to_owned(),
@@ -818,7 +854,7 @@ pub async fn approve_problem(
         .await?;
     // Approval does not override `enabled`. A disabled job stays unrun until
     // someone passes force on the cron socket.
-    run_native_job(pool, &job_id, true, false).await
+    run_native_job(pool, &job_id, true, false, STARTED_BY_REMEDIATION).await
 }
 
 fn failed_receipt(job_id: &str, error: &str) -> RunReceipt {
@@ -834,7 +870,11 @@ fn failed_receipt(job_id: &str, error: &str) -> RunReceipt {
 
 pub async fn handle_native_line(pool: &SqlitePool, line: &str) -> String {
     let response = match parse_native_request(line) {
-        Ok(NativeRequest::Run { id, force }) => run_native_job(pool, &id, false, force).await,
+        Ok(NativeRequest::Run {
+            id,
+            force,
+            started_by,
+        }) => run_native_job(pool, &id, false, force, &started_by).await,
         Ok(NativeRequest::Approve {
             problem_id,
             owner_token,
@@ -1394,12 +1434,13 @@ pub async fn claim_due(
             continue;
         }
         let run_id = uuid::Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO cron_runs(id, job_id, status, owner_pid, lease_until, started_at) VALUES(?,?, 'running', ?, ?, ?)")
+        sqlx::query("INSERT INTO cron_runs(id, job_id, status, owner_pid, lease_until, started_at, started_by) VALUES(?,?, 'running', ?, ?, ?, ?)")
             .bind(&run_id)
             .bind(&id)
             .bind(owner_pid)
             .bind(&lease)
             .bind(&now_text)
+            .bind(STARTED_BY_SCHEDULED)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -1933,6 +1974,26 @@ pub fn ack_command(payload: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// `ferryx hub cron run-now` where the hub serves no run-now socket (non-unix targets): runs
+/// `job` once in this process on the hub database at `database`, as the socket would, recording
+/// `started_by` on its `cron_runs` row. A missing database is an error, never created here.
+pub async fn run_now_in_process(
+    database: &std::path::Path,
+    job: &str,
+    started_by: &str,
+) -> Result<RunReceipt> {
+    if !database.exists() {
+        return Err(HubError::message(format!(
+            "hub database not found at {}",
+            database.display()
+        )));
+    }
+    let pool = crate::storage::connect(database).await?;
+    let receipt = run_native_job(&pool, job, false, false, started_by).await;
+    pool.close().await;
+    receipt
+}
+
 pub async fn run_ack(command: &str) -> Result<()> {
     run_shell(command).await.map(|_| ())
 }
@@ -1966,7 +2027,7 @@ pub(crate) async fn note_run_health(
             let recovered = crate::locale::text("다시 정상적으로 실행됐습니다.", "runs normally again.");
             announce_cron_failure(pool, job_id, &recovered, false).await;
         }
-        return resolve_after_success(pool, job_id, &now_rfc3339()).await;
+        return resolve_after_success(pool, job_id, &now_rfc3339(), Some(run_id)).await;
     };
     let signature = problem_signature(kind, &detail);
     let opened = record_problem(pool, job_id, run_id, kind, &signature, &detail).await?;
@@ -2023,11 +2084,18 @@ async fn settle_failures_before(pool: &SqlitePool, job_id: &str, at: &str) -> Re
 
 /// A clean run of a job settles every failure it recorded before `at`: its open incidents are
 /// resolved, its open, remediating, and owner-waiting problems are fixed, and its owner items
-/// and remediation lanes close. Every path that records a succeeded run ends here.
-pub(crate) async fn resolve_after_success(pool: &SqlitePool, job_id: &str, at: &str) -> Result<()> {
+/// and remediation lanes close. Every path that records a succeeded run ends here. `run_id` is
+/// that clean run, when known: who started it decides whether a cron goal counts it as a
+/// natural recovery ([`crate::cron_remediate::reconcile_fixed`]).
+pub(crate) async fn resolve_after_success(
+    pool: &SqlitePool,
+    job_id: &str,
+    at: &str,
+    run_id: Option<&str>,
+) -> Result<()> {
     settle_failures_before(pool, job_id, at).await?;
     close_cron_owner_items(pool, job_id).await?;
-    crate::cron_remediate::reconcile_fixed(pool, job_id).await?;
+    crate::cron_remediate::reconcile_fixed(pool, job_id, run_id).await?;
     // A clean run after an environment fault whose path is back closes the fault's one item and
     // reports its one recovery result.
     crate::cron_remediate::settle_environment_faults(pool, job_id).await?;
@@ -2060,7 +2128,7 @@ pub async fn reconcile_resolved_cron_failures(pool: &SqlitePool) -> Result<u64> 
     let mut settled = 0;
     for (job_id, at, latest) in rows {
         if latest != 0 {
-            resolve_after_success(pool, &job_id, &at).await?;
+            resolve_after_success(pool, &job_id, &at, None).await?;
         } else {
             settle_failures_before(pool, &job_id, &at).await?;
         }
@@ -2850,14 +2918,16 @@ mod tests {
             parse_native_request("\"job-1\"\n").unwrap(),
             NativeRequest::Run {
                 id: "job-1".into(),
-                force: false
+                force: false,
+                started_by: STARTED_BY_RUN_NOW.into(),
             }
         );
         assert_eq!(
             parse_native_request(r#"{"id":"job-1","force":true}"#).unwrap(),
             NativeRequest::Run {
                 id: "job-1".into(),
-                force: true
+                force: true,
+                started_by: STARTED_BY_RUN_NOW.into(),
             }
         );
         assert_eq!(
@@ -3051,7 +3121,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let refused = run_native_job(&pool, "job-1", false, false).await.unwrap();
+        let refused = run_native_job(&pool, "job-1", false, false, STARTED_BY_RUN_NOW).await.unwrap();
         assert_eq!(refused.status, "failed");
         assert_eq!(
             refused.error.as_deref(),
@@ -3063,9 +3133,75 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(runs, 0);
-        let forced = run_native_job(&pool, "job-1", false, true).await.unwrap();
+        let forced = run_native_job(&pool, "job-1", false, true, STARTED_BY_RUN_NOW).await.unwrap();
         assert_eq!(forced.status, "succeeded");
         assert_eq!(forced.output.as_deref(), Some("hi"));
+    }
+
+    /// The non-unix `ferryx hub cron run-now` path: the job runs in-process on the hub database
+    /// and its run records the caller. (Unix uses the socket, tested above and in src-tauri.)
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn run_now_without_a_socket_runs_in_process_and_records_the_caller() {
+        let dir = std::env::temp_dir().join(format!("fx-run-now-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let database = dir.join("hub.sqlite");
+        assert!(run_now_in_process(&database, "nightly", "verifier:g1").await.is_err());
+        let pool = crate::storage::connect(&database).await.unwrap();
+        sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled) VALUES('nightly','every 1h','{\"command\":\"echo ok\"}',1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let receipt = run_now_in_process(&database, "nightly", "verifier:g1").await.unwrap();
+        assert!(!receipt.run_id.is_empty(), "{receipt:?}");
+        let pool = crate::storage::connect(&database).await.unwrap();
+        let by: Option<String> = sqlx::query_scalar("SELECT started_by FROM cron_runs WHERE id = ?")
+            .bind(&receipt.run_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(by.as_deref(), Some("verifier:g1"));
+    }
+
+    #[tokio::test]
+    async fn every_run_records_who_started_it() {
+        let pool = crate::storage::memory().await.unwrap();
+        sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at) VALUES('job-1','every 1m','{\"command\":\"printf hi\"}',1,'2000-01-01T00:00:00+00:00')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // `ferryx hub cron run-now job-1 --started-by verifier:g1` sends this line.
+        let line = handle_native_line(&pool, r#"{"id":"job-1","startedBy":"verifier:g1"}"#).await;
+        let receipt: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(receipt["status"], "succeeded", "{line}");
+        let plain = handle_native_line(&pool, r#"{"id":"job-1"}"#).await;
+        let plain: Value = serde_json::from_str(&plain).unwrap();
+        let by = |run: &Value| {
+            let pool = pool.clone();
+            let run = run["run_id"].as_str().unwrap().to_owned();
+            async move {
+                sqlx::query_scalar::<_, Option<String>>("SELECT started_by FROM cron_runs WHERE id = ?")
+                    .bind(run)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(by(&receipt).await.as_deref(), Some("verifier:g1"));
+        assert_eq!(by(&plain).await.as_deref(), Some(STARTED_BY_RUN_NOW));
+        let claimed = claim_due(&pool, Utc::now(), std::process::id()).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        let scheduled: Option<String> = sqlx::query_scalar("SELECT started_by FROM cron_runs WHERE id = ?")
+            .bind(&claimed[0].run_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(scheduled.as_deref(), Some(STARTED_BY_SCHEDULED));
+        assert!(parse_native_request(r#"{"id":"job-1","startedBy":""}"#).is_err());
+        assert!(parse_native_request(r#"{"id":"job-1","startedBy":7}"#).is_err());
     }
 
     #[tokio::test]
@@ -3084,7 +3220,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let receipt = run_native_job(&pool, "job-1", false, false).await.unwrap();
+        let receipt = run_native_job(&pool, "job-1", false, false, STARTED_BY_RUN_NOW).await.unwrap();
         assert_eq!(receipt.status, "succeeded");
         assert_eq!(receipt.output.as_deref(), Some("확인해주세요"));
         assert_eq!(
@@ -3924,7 +4060,7 @@ mod tests {
             ]
         );
         // A run-now through the cron socket is a later run of the same job.
-        let receipt = run_native_job(&pool, "job", false, false).await.unwrap();
+        let receipt = run_native_job(&pool, "job", false, false, STARTED_BY_RUN_NOW).await.unwrap();
         assert_eq!(receipt.status, "succeeded");
         assert_eq!(
             incident_states(&pool).await,

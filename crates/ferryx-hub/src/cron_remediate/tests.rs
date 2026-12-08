@@ -46,7 +46,8 @@ async fn concurrent_job_claims_have_one_winner() {
         assert_eq!(claimed, 1);
     }
     pool.close().await;
-    std::fs::remove_dir_all(dir).unwrap();
+    // Windows may still hold the closed database's files for a moment; cleanup is best effort.
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -58,7 +59,7 @@ async fn shared_lane_stays_open_until_all_jobs_are_fixed() {
         .execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO cron_problems(id, job_id, summary, created_at, status, kind, signature, detail, run_id, updated_at, lane_key) SELECT '2', 'other', summary, created_at, 'remediating', kind, 'sig2', detail, 'r1', updated_at, lane_key FROM cron_problems WHERE id = '1'")
         .execute(&pool).await.unwrap();
-    reconcile_fixed(&pool, "job").await.unwrap();
+    reconcile_fixed(&pool, "job", None).await.unwrap();
     let state: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = 'shared-cron'")
         .fetch_one(&pool).await.unwrap();
     assert_eq!(state, "queued");
@@ -67,12 +68,13 @@ async fn shared_lane_stays_open_until_all_jobs_are_fixed() {
     assert_eq!(history, 0);
     sqlx::query("UPDATE cron_problems SET status = 'fixed' WHERE id = '2'")
         .execute(&pool).await.unwrap();
-    reconcile_fixed(&pool, "job").await.unwrap();
+    reconcile_fixed(&pool, "job", None).await.unwrap();
     let state: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = 'shared-cron'")
         .fetch_one(&pool).await.unwrap();
     assert_eq!(state, "verified_done");
     pool.close().await;
-    std::fs::remove_dir_all(dir).unwrap();
+    // Windows may still hold the closed database's files for a moment; cleanup is best effort.
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -87,7 +89,8 @@ async fn dispatch_failure_leaves_delivered_at_null() {
         .fetch_all(&pool).await.unwrap();
     assert_eq!(deliveries, vec![None]);
     pool.close().await;
-    std::fs::remove_dir_all(dir).unwrap();
+    // Windows may still hold the closed database's files for a moment; cleanup is best effort.
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -127,7 +130,8 @@ async fn sibling_loss_stays_queued_then_retries_after_settlement() {
     assert_eq!(dispatch_once(&pool, &r).await.unwrap(), 0);
     assert_eq!(fake.outcomes.lock().unwrap().len(), 1);
     pool.close().await;
-    std::fs::remove_dir_all(dir).unwrap();
+    // Windows may still hold the closed database's files for a moment; cleanup is best effort.
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -145,7 +149,8 @@ async fn successful_claim_consumes_event_once() {
     assert_eq!(dispatch_once(&pool, &r).await.unwrap(), 0);
     assert_eq!(fake.outcomes.lock().unwrap().len(), 1);
     pool.close().await;
-    std::fs::remove_dir_all(dir).unwrap();
+    // Windows may still hold the closed database's files for a moment; cleanup is best effort.
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -472,7 +477,7 @@ async fn a_script_bug_opens_a_lane_that_settles_on_the_hubs_rerun() {
         .contains("Gateway log (UTC):\nDaily Report Traceback"));
     let signals = crate::lanes::signals::parse_signals(&lane.done).unwrap();
     assert!(
-        matches!(&signals[0], crate::lanes::signals::DoneSignal::Command { argv, .. } if argv[3] == "Daily Report")
+        matches!(&signals[0], crate::lanes::signals::DoneSignal::Command { argv, .. } if argv[..4] == ["ferryx-cli", "hub", "cron", "run-now"] && argv[4] == "Daily Report")
     );
     let stored_lane = problem(&pool, id).await.unwrap().unwrap().lane_key;
     assert_eq!(stored_lane.as_deref(), Some(lane.key.as_str()));
@@ -680,7 +685,7 @@ async fn the_hub_runtime_queues_lanes_reruns_and_redacted_outcomes() {
         "{section}"
     );
     // A clean success closes the remediation lane.
-    reconcile_fixed(&pool, "job").await.unwrap();
+    reconcile_fixed(&pool, "job", None).await.unwrap();
     let closed: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
         .bind(&key)
         .fetch_one(&pool)
@@ -1758,4 +1763,383 @@ impl Runtime for Fake {
         self.outcomes.lock().unwrap().push(message.to_owned());
         Ok(())
     }
+}
+
+// Plan todo 14: a script bug's fix is one supervisor goal while the unified intake is open.
+
+/// A checkout directory for a cron job: `<tmp>/<name>` with a `.git` directory unless `git` is
+/// false. Removed by the caller.
+fn job_checkout(git: bool) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("fx-cron-goal-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(dir.join("jobs")).unwrap();
+    if git {
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+    }
+    dir
+}
+
+/// A hub with one owner, one project mapped at `checkout` on this machine, the intake
+/// `(legacy, unified)`, and one open problem of job `job` whose working directory is `cwd`.
+async fn goal_hub(checkout: &Path, cwd: &Path, job: &str, intake: (&str, &str)) -> (SqlitePool, i64) {
+    let (pool, id) = seeded(
+        job,
+        json!({"name": "nightly", "workdir": cwd.to_string_lossy(), "command": "true"}),
+        "Traceback (most recent call last): KeyError 'x'",
+    )
+    .await;
+    let identity = crate::supervisor::ensure_identity(&pool, "desktop:owner").await.unwrap();
+    let project = crate::supervisor::create_project(&pool, &identity.supervisor_id, "jobs", "github.com/example/jobs")
+        .await
+        .unwrap();
+    crate::supervisor::bind_project_host(
+        &pool,
+        &project.project_id,
+        crate::agent_control::LOCAL_HOST_ID,
+        &checkout.join(".git").to_string_lossy(),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO supervisor_cutover(supervisor_id, legacy_intake, unified_intake, origin, updated_at)
+         VALUES(?, ?, ?, 'cutover', '2026-11-08T00:00:00Z')",
+    )
+    .bind(&identity.supervisor_id)
+    .bind(intake.0)
+    .bind(intake.1)
+    .execute(&pool)
+    .await
+    .unwrap();
+    (pool, id)
+}
+
+/// The hub runtime with the owner DM set, posting nothing (its gate still records decisions).
+fn quiet_hub(pool: &SqlitePool, dir: &Path) -> Remediator {
+    let mut hub = HubRuntime::new(pool.clone(), Some("owner-dm".into()));
+    hub.briefs = dir.join("briefs");
+    hub.log_paths = vec![dir.join("missing.log")];
+    hub.transport = false;
+    Remediator {
+        pool: pool.clone(),
+        judge: Judge::scripted(|purpose, _, _| match purpose {
+            Purpose::CronOutcome => "completed".into(),
+            _ => "script_bug_needs_fix".into(),
+        }),
+        runtime: Arc::new(hub),
+    }
+}
+
+async fn count(pool: &SqlitePool, sql: &str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+}
+
+/// `(goal_id, lane_key, run_state, state_detail)` of the one goal.
+async fn the_goal(pool: &SqlitePool) -> (String, String, String, Option<String>) {
+    sqlx::query_as("SELECT goal_id, lane_key, run_state, state_detail FROM supervisor_goals")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_cron_problem_yields_one_verified_supervisor_goal_and_no_lane() {
+    let checkout = job_checkout(true);
+    let cwd = checkout.join("jobs");
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    let r = quiet_hub(&pool, &checkout);
+    crate::lanes::dispatch::enqueue(&pool, "nightly-report", "meta", "cron_problem", &json!({"problem_id": id}).to_string())
+        .await
+        .unwrap();
+    assert_eq!(dispatch_once(&pool, &r).await.unwrap(), 1);
+
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 1);
+    let (goal_id, lane_key, run_state, _) = the_goal(&pool).await;
+    assert_eq!(run_state, "ready");
+    let (adapter, source, principal): (String, String, String) = sqlx::query_as(
+        "SELECT source_adapter, source_message_id, owner_principal FROM supervisor_requests",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (adapter.as_str(), source.as_str(), principal.as_str()),
+        ("system", format!("system:cron-problem-{id}").as_str(), "desktop:owner")
+    );
+    assert!(crate::supervisor::system_work::is_cron_goal(&pool, &goal_id).await.unwrap());
+    // No legacy lane, and nothing tells a lead to drive one.
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM lanes WHERE key LIKE 'cron-fix-%'").await, 0);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_events WHERE body LIKE '%lane.drive%'").await, 0);
+    let stored = problem(&pool, id).await.unwrap().unwrap();
+    assert_eq!(stored.lane_key.as_deref(), Some(lane_key.as_str()));
+    assert_eq!(stored.status, "remediating");
+    // The goal: its title, the job's live checkout, an edit-and-test grant.
+    let (title, lane_cwd): (String, String) = sqlx::query_as("SELECT title, cwd FROM lanes WHERE key = ?")
+        .bind(&lane_key)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(title, "Fix cron nightly");
+    assert_eq!(lane_cwd, cwd.to_string_lossy());
+    let grant = crate::supervisor::admission::goal_grant(&pool, &goal_id).await.unwrap();
+    assert_eq!(
+        grant,
+        vec![
+            crate::supervisor::admission::OperationClass::Edit,
+            crate::supervisor::admission::OperationClass::Test
+        ]
+    );
+    // One requirement whose verifier Ferryx itself runs: the job's run-now, as this goal.
+    let requirements: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT req_id, text, verifier FROM lane_goal_requirements WHERE lane_key = ?")
+            .bind(&lane_key)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(requirements.len(), 1);
+    assert_eq!((requirements[0].0.as_str(), requirements[0].1.as_str()), ("r1", "the job's next run succeeds"));
+    let signal = crate::goals::evidence::verifier_signal(&requirements[0].2);
+    assert!(
+        matches!(&signal, Some(crate::lanes::signals::DoneSignal::Command { argv, .. })
+            if *argv == verifier_argv("nightly-report", &goal_id)
+                && argv[argv.len() - 1] == format!("verifier:{goal_id}")),
+        "{signal:?}"
+    );
+    // The brief is the worker's instruction, without the legacy lane's Done line.
+    let instruction: String = sqlx::query_scalar("SELECT instruction FROM supervisor_dispatches WHERE goal_id = ?")
+        .bind(&goal_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(instruction.contains("Job: nightly-report / nightly"), "{instruction}");
+    assert!(!instruction.contains("Done = "), "{instruction}");
+    assert!(!instruction.contains("lane.drive") && !instruction.contains("omo-gateway"), "{instruction}");
+
+    // A second failure of the same job joins the live goal: still one goal, no lane, no event.
+    sqlx::query("INSERT INTO cron_problems(id, job_id, summary, created_at, status, kind, signature, detail, run_id, updated_at) VALUES('2', 'nightly-report', 'again', ?, 'open', 'failed', 'sig-2', 'again', 'r2', ?)")
+        .bind(now_rfc3339())
+        .bind(now_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+    r.on_problem(2, "meta").await.unwrap();
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 1);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM lanes WHERE key LIKE 'cron-fix-%'").await, 0);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_events WHERE kind = 'question'").await, 0);
+    assert_eq!(problem(&pool, 2).await.unwrap().unwrap().lane_key.as_deref(), Some(lane_key.as_str()));
+    let _ = std::fs::remove_dir_all(checkout);
+}
+
+#[tokio::test]
+async fn with_the_unified_intake_closed_a_cron_problem_still_gets_a_lane() {
+    let checkout = job_checkout(true);
+    let cwd = checkout.join("jobs");
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("open", "closed")).await;
+    let r = quiet_hub(&pool, &checkout);
+    r.on_problem(id, "meta").await.unwrap();
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 0);
+    let key = problem(&pool, id).await.unwrap().unwrap().lane_key.unwrap();
+    assert!(key.starts_with(LANE_KEY_PREFIX), "{key}");
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM lanes WHERE key LIKE 'cron-fix-%'").await, 1);
+    let done: String = sqlx::query_scalar("SELECT done_signals FROM lanes WHERE key = ?")
+        .bind(&key)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(done.contains("ferryx-cli") && !done.contains("omo-gateway"), "{done}");
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_events WHERE body LIKE '%lane.drive%'").await, 0);
+    let _ = std::fs::remove_dir_all(checkout);
+}
+
+#[tokio::test]
+async fn a_job_in_no_supervisor_project_needs_the_owner_and_admits_no_goal() {
+    let checkout = job_checkout(true);
+    let elsewhere = job_checkout(true);
+    let (pool, id) = goal_hub(&checkout, &elsewhere.join("jobs"), "nightly-report", ("stopped", "open")).await;
+    let r = quiet_hub(&pool, &checkout);
+    r.on_problem(id, "meta").await.unwrap();
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 0);
+    let stored = problem(&pool, id).await.unwrap().unwrap();
+    assert_eq!(stored.status, "needs_owner");
+    assert_eq!(stored.lane_key, None);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM lanes").await, 0);
+    let told: Vec<String> = sqlx::query_scalar("SELECT message FROM cron_remediation_outcomes")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(told.iter().any(|message| message.contains(CRON_NO_PROJECT)), "{told:?}");
+    let _ = std::fs::remove_dir_all(checkout);
+    let _ = std::fs::remove_dir_all(elsewhere);
+}
+
+#[tokio::test]
+async fn a_job_whose_cwd_is_not_a_git_checkout_is_held_for_the_owner() {
+    let checkout = job_checkout(false);
+    let cwd = checkout.join("jobs");
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    quiet_hub(&pool, &checkout).on_problem(id, "meta").await.unwrap();
+    let (_, _, state, detail) = the_goal(&pool).await;
+    assert_eq!(state, "awaiting_owner");
+    assert!(detail.as_deref().is_some_and(|detail| detail.starts_with(CRON_CWD_NOT_GIT)), "{detail:?}");
+    // The problem follows its goal: it waits for the owner with the goal's reason.
+    follow_goals(&pool).await.unwrap();
+    let (status, detail) = status(&pool, id).await;
+    assert_eq!(status, "needs_owner");
+    assert!(detail.evidence.as_deref().is_some_and(|evidence| evidence.contains(CRON_CWD_NOT_GIT)), "{detail:?}");
+    let _ = std::fs::remove_dir_all(checkout);
+}
+
+#[tokio::test]
+async fn a_job_too_slow_to_verify_is_held_for_the_owner() {
+    let checkout = job_checkout(true);
+    let cwd = checkout.join("jobs");
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    for (run, secs) in [("s1", 150), ("s2", 180), ("s3", 30)] {
+        let started = chrono::Utc::now() - chrono::TimeDelta::hours(1);
+        let finished = started + chrono::TimeDelta::seconds(secs);
+        sqlx::query("INSERT INTO cron_runs(id, job_id, status, started_at, finished_at, output) VALUES(?, 'nightly-report', 'failed', ?, ?, '')")
+            .bind(run)
+            .bind(started.to_rfc3339())
+            .bind(finished.to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    quiet_hub(&pool, &checkout).on_problem(id, "meta").await.unwrap();
+    let (_, _, state, detail) = the_goal(&pool).await;
+    assert_eq!(state, "awaiting_owner");
+    assert!(detail.as_deref().is_some_and(|detail| detail.starts_with(CRON_VERIFY_TOO_SLOW)), "{detail:?}");
+    let _ = std::fs::remove_dir_all(checkout);
+}
+
+/// Records one clean run of `job` started by `by`, then settles the job as the scheduler does.
+async fn clean_run(pool: &SqlitePool, job: &str, run: &str, by: &str) {
+    let at = now_rfc3339();
+    sqlx::query("INSERT INTO cron_runs(id, job_id, status, started_at, finished_at, output, started_by) VALUES(?, ?, 'succeeded', ?, ?, 'ok', ?)")
+        .bind(run)
+        .bind(job)
+        .bind(&at)
+        .bind(&at)
+        .bind(by)
+        .execute(pool)
+        .await
+        .unwrap();
+    crate::schedule::resolve_after_success(pool, job, &now_rfc3339(), Some(run)).await.unwrap();
+}
+
+#[tokio::test]
+async fn only_a_natural_recovery_cancels_the_goal_and_it_posts_nothing() {
+    let checkout = job_checkout(true);
+    let cwd = checkout.join("jobs");
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    quiet_hub(&pool, &checkout).on_problem(id, "meta").await.unwrap();
+    let (goal_id, _, _, _) = the_goal(&pool).await;
+    let posted = count(&pool, "SELECT COUNT(*) FROM chat_outbox").await;
+    // The goal's own verifier run succeeding is the goal's evidence, not a recovery.
+    clean_run(&pool, "nightly-report", "v1", &format!("verifier:{goal_id}")).await;
+    let (_, _, state, _) = the_goal(&pool).await;
+    assert_eq!(state, "ready");
+    assert_eq!(status(&pool, id).await.0, "fixed");
+    // Another goal's verifier is not this goal's.
+    sqlx::query("UPDATE cron_problems SET status = 'remediating'").execute(&pool).await.unwrap();
+    clean_run(&pool, "nightly-report", "v2", "verifier:another-goal").await;
+    let (_, _, state, detail) = the_goal(&pool).await;
+    assert_eq!(state, "cancelled");
+    assert!(detail.as_deref().is_some_and(|detail| detail.starts_with(CRON_RECOVERED)), "{detail:?}");
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, posted, "a recovery posts nothing");
+    // A cancel that was not the owner's leaves the fixed problem fixed.
+    follow_goals(&pool).await.unwrap();
+    assert_eq!(status(&pool, id).await.0, "fixed");
+    let _ = std::fs::remove_dir_all(checkout);
+}
+
+#[tokio::test]
+async fn a_scheduled_success_cancels_the_goal_recovered() {
+    let checkout = job_checkout(true);
+    let cwd = checkout.join("jobs");
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    quiet_hub(&pool, &checkout).on_problem(id, "meta").await.unwrap();
+    clean_run(&pool, "nightly-report", "s1", crate::schedule::STARTED_BY_SCHEDULED).await;
+    let (_, lane_key, state, detail) = the_goal(&pool).await;
+    assert_eq!(state, "cancelled");
+    assert!(detail.as_deref().is_some_and(|detail| detail.starts_with(CRON_RECOVERED)), "{detail:?}");
+    // The goal's lane is the supervisor's: the legacy close does not touch it.
+    let history: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_history WHERE lane_key = ? AND reason = 'cron natural clean success'")
+        .bind(&lane_key)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(history, 0);
+    let _ = std::fs::remove_dir_all(checkout);
+}
+
+#[tokio::test]
+async fn a_cron_problem_follows_its_goal() {
+    let checkout = job_checkout(true);
+    let cwd = checkout.join("jobs");
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    quiet_hub(&pool, &checkout).on_problem(id, "meta").await.unwrap();
+    let set = |state: &'static str, detail: &'static str| {
+        let pool = pool.clone();
+        async move {
+            // A goal ends only with its lane (migration 0067): close the lane first.
+            if matches!(state, "completed" | "cancelled") {
+                sqlx::query("UPDATE lanes SET status = 'closed' WHERE key IN (SELECT lane_key FROM supervisor_goals)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query("UPDATE supervisor_goals SET run_state = ?, state_detail = ?")
+                .bind(state)
+                .bind(detail)
+                .execute(&pool)
+                .await
+                .unwrap();
+            follow_goals(&pool).await.unwrap();
+        }
+    };
+    set("degraded", "LAUNCH_FAILED: no agent").await;
+    let (state, detail) = status(&pool, id).await;
+    assert_eq!(state, "needs_owner");
+    assert!(detail.evidence.as_deref().is_some_and(|evidence| evidence.contains("LAUNCH_FAILED")), "{detail:?}");
+    set("running", "").await;
+    assert_eq!(status(&pool, id).await.0, "remediating");
+    set("cancelled", "OWNER_CANCELLED: by desktop").await;
+    assert_eq!(status(&pool, id).await.0, "ignored");
+    sqlx::query("UPDATE cron_problems SET status = 'remediating'").execute(&pool).await.unwrap();
+    set("completed", "VERIFIED: {}").await;
+    assert_eq!(status(&pool, id).await.0, "fixed");
+    // A problem following a goal is never swept as stale.
+    sqlx::query("UPDATE cron_problems SET status = 'remediating', updated_at = '2000-01-01T00:00:00+00:00'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(quiet_hub(&pool, &checkout).sweep_stale_remediating().await.unwrap(), 0);
+    let _ = std::fs::remove_dir_all(checkout);
+}
+
+#[tokio::test]
+async fn a_publishing_fix_waits_for_the_owner_after_its_staged_file_passes() {
+    let checkout = job_checkout(true);
+    let cwd = checkout.join("jobs");
+    let (pool, id) = goal_hub(&checkout, &cwd, "omon-playstore-daily-publish", ("stopped", "open")).await;
+    quiet_hub(&pool, &checkout).on_problem(id, "meta").await.unwrap();
+    let (goal_id, lane_key, state, _) = the_goal(&pool).await;
+    assert_eq!(state, "ready");
+    // No immediate owner ask: the goal's staged-file check comes first.
+    assert_eq!(status(&pool, id).await.0, "remediating");
+    let verifier: String = sqlx::query_scalar("SELECT verifier FROM lane_goal_requirements WHERE lane_key = ?")
+        .bind(&lane_key)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        matches!(crate::goals::evidence::verifier_signal(&verifier), Some(crate::lanes::signals::DoneSignal::File { .. })),
+        "{verifier}"
+    );
+    assert!(verifier.contains(&format!(".omo/cron-fix/{goal_id}.ready")), "{verifier}");
+    // Completion holds it for the owner until the approved rerun fixed the problem.
+    let hold = publish_hold(&pool, &lane_key).await.unwrap().unwrap();
+    assert!(hold.starts_with(CRON_PUBLISH_APPROVAL) && hold.contains(&format!("approve-rerun {id}")), "{hold}");
+    sqlx::query("UPDATE cron_problems SET status = 'fixed'").execute(&pool).await.unwrap();
+    assert_eq!(publish_hold(&pool, &lane_key).await.unwrap(), None);
+    let _ = std::fs::remove_dir_all(checkout);
 }

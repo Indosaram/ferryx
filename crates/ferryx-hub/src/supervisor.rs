@@ -696,6 +696,10 @@ pub struct AdmitTerms {
     /// Handover of an existing agent session: commit the goal as `running`, bound to that pane,
     /// with NO dispatch intent; the dispatcher never transmits for it.
     pub observed: bool,
+    /// The id the new goal gets, chosen before admission so its contract can name it (a cron
+    /// goal's verifier records `verifier:<goal_id>`). `None` draws a fresh one. A replay keeps
+    /// the goal it already admitted.
+    pub goal_id: Option<Uuid>,
 }
 
 /// `(revision, turns_used)` of a legacy lane's `lane_goal`, or `None` when it has none: what
@@ -2155,7 +2159,7 @@ pub async fn admit_request_bound(
         }
     }
 
-    let goal_uuid = Uuid::new_v4();
+    let goal_uuid = terms.goal_id.unwrap_or_else(Uuid::new_v4);
     let goal_id = goal_uuid.to_string();
     let lane_key = lane_key_for(&goal_uuid);
     let now = now_rfc3339();

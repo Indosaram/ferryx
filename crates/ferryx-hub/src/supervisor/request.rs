@@ -897,27 +897,8 @@ async fn goal_action(
                 Some(reason) => format!("{OWNER_CANCELLED}: {reason} (by {by})"),
                 None => format!("{OWNER_CANCELLED}: by {by}"),
             };
-            let live = live_run(pool, goal_id).await?;
-            let mut tx = pool.begin_write().await?;
-            let cancelled = super::transition_goal_in(
-                &mut tx,
-                goal_id,
-                expected,
-                goal.run_state,
-                RunState::Cancelled,
-                Some(&detail),
-            )
-            .await?;
-            sqlx::query("UPDATE supervisor_goals SET held_from = NULL, held_detail = NULL WHERE goal_id = ?")
-                .bind(goal_id)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            wakes::poke();
-            extra.insert(
-                "workerStop".into(),
-                stop_worker(context, live, goal_id, cancelled.revision).await,
-            );
+            let stop = cancel_goal(pool, &goal, expected, &detail, context.control.as_ref()).await?;
+            extra.insert("workerStop".into(), stop);
         }
         GoalPayload::Empty if action == Action::Resume => {
             let restored = resume(pool, &goal, expected, &format!("resumed by {by}")).await?;
@@ -951,6 +932,50 @@ async fn goal_action(
         fields.extend(extra);
     }
     Ok(receipt)
+}
+
+/// Cancels `goal` at revision `expected` with `detail`, then stops its live run once through
+/// `control` (`None` reports `not_available`). The goal-control `cancel` action and the hub's
+/// own cancels (a cron goal whose job recovered by itself, `CRON_RECOVERED`) share this one
+/// path. Returns the worker stop's receipt.
+pub async fn cancel_goal(
+    pool: &SqlitePool,
+    goal: &SupervisorGoal,
+    expected: i64,
+    detail: &str,
+    control: Option<&Arc<dyn AgentControl>>,
+) -> Result<Value, RequestFailure> {
+    let goal_id = goal.goal_id.as_str();
+    let live = live_run(pool, goal_id).await?;
+    let mut tx = pool.begin_write().await?;
+    let cancelled = super::transition_goal_in(
+        &mut tx,
+        goal_id,
+        expected,
+        goal.run_state,
+        RunState::Cancelled,
+        Some(detail),
+    )
+    .await?;
+    sqlx::query("UPDATE supervisor_goals SET held_from = NULL, held_detail = NULL WHERE goal_id = ?")
+        .bind(goal_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    wakes::poke();
+    Ok(stop_worker(control, live, goal_id, cancelled.revision).await)
+}
+
+/// The owner's approval of a goal held in `awaiting_owner`, as the goal-control `approve`
+/// action runs it, for an approval the owner gave through another owner-only surface (`ferryx
+/// hub cron approve-rerun`, whose verified rerun releases a cron goal's publish hold). `by`
+/// names that surface.
+pub async fn approve_goal(
+    pool: &SqlitePool,
+    goal: &SupervisorGoal,
+    by: &str,
+) -> Result<(), RequestFailure> {
+    approve(pool, goal, goal.revision, by).await.map(|_| ())
 }
 
 /// Owner resume of a paused goal, in one write transaction under the revision
@@ -1649,7 +1674,7 @@ async fn live_run(
 
 /// Stops a cancelled goal's live run once, after the cancel committed.
 async fn stop_worker(
-    context: &RequestContext,
+    control: Option<&Arc<dyn AgentControl>>,
     live: Option<(Option<String>, String)>,
     goal_id: &str,
     revision: i64,
@@ -1657,7 +1682,7 @@ async fn stop_worker(
     let Some((host, session)) = live else {
         return json!({"state": "no_live_run"});
     };
-    let Some(control) = &context.control else {
+    let Some(control) = control else {
         return json!({"state": "not_available", "sessionId": session,
             "detail": "this process does not reach agent control; stop the worker explicitly"});
     };

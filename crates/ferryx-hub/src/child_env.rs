@@ -44,6 +44,12 @@ pub fn init() -> &'static OsString {
             current.as_deref(),
             home.as_deref(),
         );
+        // A cron goal's verifier runs `ferryx-cli`, which ships beside the binary hosting the
+        // hub (the app bundle's or the install's bin directory).
+        let own_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        let path = with_cli_dir(path, own_dir.as_deref(), platform_pathext().as_deref());
         tracing::info!(path = %Path::new(&path).display(), from_login_shell = login.is_some(), "hub child PATH resolved");
         path
     })
@@ -187,6 +193,27 @@ pub fn fallback_dirs(home: Option<&Path>) -> Vec<PathBuf> {
             .map(PathBuf::from),
     );
     dirs
+}
+
+/// The CLI the hub's own children call back into (`ferryx-cli hub cron run-now`).
+pub const FERRYX_CLI: &str = "ferryx-cli";
+
+/// `path` with `cli_dir` appended when `path` finds no [`FERRYX_CLI`] and `cli_dir` holds one;
+/// otherwise `path` unchanged, so a CLI the owner put on the PATH keeps precedence.
+pub fn with_cli_dir(path: OsString, cli_dir: Option<&Path>, pathext: Option<&OsStr>) -> OsString {
+    let Some(dir) = cli_dir else {
+        return path;
+    };
+    if which_with_pathext(FERRYX_CLI, &path, pathext).is_some() {
+        return path;
+    }
+    let beside = std::env::join_paths([dir]).unwrap_or_default();
+    if which_with_pathext(FERRYX_CLI, &beside, pathext).is_none() {
+        return path;
+    }
+    let mut entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    entries.push(dir.to_path_buf());
+    std::env::join_paths(entries).unwrap_or(path)
 }
 
 /// `extra` (an explicit override), then the login-shell PATH, then the current PATH, then
@@ -341,6 +368,22 @@ mod tests {
         std::env::split_paths(path)
             .map(|dir| dir.display().to_string())
             .collect()
+    }
+
+    #[test]
+    fn the_cli_beside_the_hub_joins_the_path_only_when_the_path_has_none() {
+        let app = TempDir::new();
+        let other = TempDir::new();
+        let bare = std::env::join_paths([other.path()]).unwrap();
+        // No CLI beside the hub: the PATH stays as it is.
+        assert_eq!(with_cli_dir(bare.clone(), Some(app.path()), None), bare);
+        script(app.path(), FERRYX_CLI, "exit 0");
+        let joined = with_cli_dir(bare.clone(), Some(app.path()), None);
+        assert_eq!(split(&joined).last(), Some(&app.path().display().to_string()));
+        assert!(which_in(FERRYX_CLI, &joined).is_some());
+        // A CLI already on the PATH keeps precedence.
+        script(other.path(), FERRYX_CLI, "exit 0");
+        assert_eq!(with_cli_dir(bare.clone(), Some(app.path()), None), bare);
     }
 
     #[test]

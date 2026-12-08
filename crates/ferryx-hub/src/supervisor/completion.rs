@@ -830,6 +830,14 @@ impl CompletionDriver {
             let detail = format!("{SETTLE_REFUSED}: {}", reasons.join("; "));
             return self.hold(goal, RunState::AwaitingOwner, detail).await;
         }
+        // A publishing cron job's staged fix is never published by its worker: the goal waits
+        // for the owner's approved rerun (`ferryx hub cron approve-rerun`), which releases it.
+        if let Some(detail) = crate::cron_remediate::publish_hold(&self.pool, &goal.lane_key)
+            .await
+            .map_err(|error| SupervisorError::Invalid(error.to_string()))?
+        {
+            return self.hold(goal, RunState::AwaitingOwner, detail).await;
+        }
         // The gate passed: the close is decided. Its intent is recorded in the completion's own
         // transaction below, so a skip writes nothing and a crash resumes the same close.
         let source_revision = match cwd {
