@@ -12,10 +12,11 @@
 //!   or the requirement set) makes it stale ([`STALE_SETTLE`]): that instruction goes out, or a
 //!   fresh run against the current requirements is started within the turn budget.
 //! - Before grading, the bound pane is re-read: a pane that is not idle (a quiet-timer idle
-//!   that settled a run early) is not graded and the settle waits. A run whose last non-empty
-//!   screen line starts with [`BLOCKED_LINE`] (the worker contract's way to ask) is not graded
-//!   either: the goal is held `awaiting_owner` with [`WORKER_BLOCKED`] and the question, and the
-//!   settle report carries it to the goal's origin once per revision.
+//!   that settled a run early) is not graded and the settle waits. A run whose final reply ends
+//!   with a [`BLOCKED_LINE`] question (the worker contract's way to ask; found above the agent's
+//!   screen chrome by [`super::worker_screen`]) is not graded either: the goal is held
+//!   `awaiting_owner` with [`WORKER_BLOCKED`] and the question, and the settle report carries it
+//!   to the goal's origin once per revision.
 //! - Evidence is collected fresh from the bound worker session on its host, never from the
 //!   lane's legacy pane, and the existing gap assessment grades it. `complete` is checked by the
 //!   blind convergence evaluation, which gets the contract and attested evidence only (a fresh
@@ -93,10 +94,7 @@ pub const GRANT_EXCEEDED: &str = "GRANT_EXCEEDED";
 pub const REMOTE_CHECK_UNAVAILABLE: &str = "REMOTE_CHECK_UNAVAILABLE";
 /// Hold code: the worker ended its run with a question for the owner ([`BLOCKED_LINE`]).
 pub const WORKER_BLOCKED: &str = "WORKER_BLOCKED";
-/// How a worker asks the owner: a last screen line starting with this, then the question.
-pub const BLOCKED_LINE: &str = "BLOCKED:";
-/// Longest question a [`WORKER_BLOCKED`] hold carries, in characters.
-const BLOCKED_QUESTION_MAX: usize = 500;
+pub use super::worker_screen::{blocked_question, BLOCKED_LINE};
 /// First judge retry delay after a failure; doubled per consecutive failure up to
 /// [`JUDGE_RETRY_MAX`].
 pub const JUDGE_RETRY: Duration = Duration::from_secs(30);
@@ -952,26 +950,6 @@ fn pane_idle(read: Option<&serde_json::Value>) -> bool {
         .pointer("/session/pending")
         .is_some_and(|pending| !pending.is_null() && pending != &serde_json::json!([]));
     matches!(state, Some("idle" | "done")) && !prompt
-}
-
-/// The owner question of a pane whose last non-empty screen line starts with [`BLOCKED_LINE`].
-/// Leading whitespace and list or bullet marks an agent TUI puts before its reply (`⏺`, `•`,
-/// `-`, `>`, `*`, backticks) are ignored; any word before the marker (`NOT BLOCKED: fine`) is
-/// not a question. A question longer than [`BLOCKED_QUESTION_MAX`] is cut there.
-pub fn blocked_question(read: &serde_json::Value) -> Option<String> {
-    let screen = read.pointer("/session/screen/text")?.as_str()?;
-    let last = screen.lines().map(str::trim).rfind(|line| !line.is_empty())?;
-    let line = last.trim_start_matches(|ch: char| {
-        ch.is_whitespace() || matches!(ch, '⏺' | '●' | '•' | '-' | '>' | '*' | '`' | '│' | '|')
-    });
-    let question = line.strip_prefix(BLOCKED_LINE)?;
-    let question = question.trim().trim_end_matches(['`', '*']).trim();
-    let question = if question.is_empty() {
-        "the worker asked for the owner without a question".to_owned()
-    } else {
-        question.chars().take(BLOCKED_QUESTION_MAX).collect()
-    };
-    Some(question)
 }
 
 /// A transition the goal's movement refused is a skip, not an error.

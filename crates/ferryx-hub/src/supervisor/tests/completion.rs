@@ -1502,31 +1502,135 @@ async fn a_blocked_worker_waits_for_the_owner_and_is_reported_once() {
     assert_eq!(goal_state(&pool, &goal).await.0, RunState::AwaitingOwner);
 }
 
-/// Only a line that starts with the marker asks the owner: `NOT BLOCKED: fine` is ordinary
-/// output and the run is graded normally, and so is a `BLOCKED:` line that is not the last.
-#[tokio::test]
-async fn a_screen_that_only_mentions_blocked_is_graded_normally() {
-    for screen in [
-        "$ sh verify.sh\nall checks passed, READY\nNOT BLOCKED: fine\n",
-        "BLOCKED: should I continue?\nanswered in the config, continuing\n$ sh verify.sh\nREADY",
-    ] {
-        let pool = owner_pool().await;
-        let (goal, lane) = admit(&pool, "m-1", None).await;
-        let control = idle_control();
-        dispatcher(&pool, control.clone(), PANE).drain().await;
-        let _repo = use_clean_repo(&pool, &lane, "READY").await;
-        show_screen(&control, screen);
-        settle(&pool, PANE, 1_000).await;
+/// The measured agent screens (`src-tauri/src/agent_detect/fixtures/screens`): each ends in its
+/// agent's chrome (turn summary, composer, footer). With the anchor line their last reply ends
+/// on, and the prefixes of a new reply line and of its continuation rows.
+const AGENT_SCREENS: [(&str, &str, &str, &str, &str); 4] = [
+    (
+        "claude/done",
+        include_str!("../../../../../src-tauri/src/agent_detect/fixtures/screens/claude/done.screen"),
+        "It doesn't affect this ls command.",
+        "⏺ ",
+        "  ",
+    ),
+    (
+        "claude/after-turn-idle",
+        include_str!(
+            "../../../../../src-tauri/src/agent_detect/fixtures/screens/claude/after-turn-idle.screen"
+        ),
+        "plain ls.",
+        "⏺ ",
+        "  ",
+    ),
+    (
+        "codex/done",
+        include_str!("../../../../../src-tauri/src/agent_detect/fixtures/screens/codex/done.screen"),
+        "Command completed successfully.",
+        "• ",
+        "  ",
+    ),
+    (
+        "pi/done",
+        include_str!("../../../../../src-tauri/src/agent_detect/fixtures/screens/pi/done.screen"),
+        "now exists as an empty file",
+        " ",
+        " ",
+    ),
+];
 
-        let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
-        completion_scheduler(&pool, model.clone(), control)
-            .tick(epoch())
-            .await
-            .unwrap();
-        let (state, detail) = goal_state(&pool, &goal).await;
-        assert_eq!(state, RunState::Completed, "{screen}: {detail}");
-        assert!(detail.starts_with(VERIFIED), "{detail}");
-        assert_eq!(model.prompts().len(), 2, "{screen}: graded");
+/// `screen` with `rows` inserted after the last line containing `anchor`.
+fn insert_after(screen: &str, anchor: &str, rows: &[String]) -> String {
+    let mut lines: Vec<String> = screen.lines().map(str::to_owned).collect();
+    let at = lines
+        .iter()
+        .rposition(|line| line.contains(anchor))
+        .unwrap_or_else(|| panic!("no line contains {anchor:?}"))
+        + 1;
+    for (offset, row) in rows.iter().enumerate() {
+        lines.insert(at + offset, row.clone());
+    }
+    lines.join("\n")
+}
+
+/// Runs one admitted goal to its settle with `screen` on the bound pane, grades it with a model
+/// that would complete it, and returns (goal id, its state and detail, judge prompts).
+async fn settle_with_screen(screen: &str) -> (SqlitePool, String, RunState, String, usize) {
+    let pool = owner_pool().await;
+    let (goal, lane) = admit(&pool, "m-1", None).await;
+    let control = idle_control();
+    dispatcher(&pool, control.clone(), PANE).drain().await;
+    let repo = use_clean_repo(&pool, &lane, "READY").await;
+    show_screen(&control, screen);
+    settle(&pool, PANE, 1_000).await;
+    let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
+    completion_scheduler(&pool, model.clone(), control)
+        .tick(epoch())
+        .await
+        .unwrap();
+    drop(repo);
+    let (state, detail) = goal_state(&pool, &goal).await;
+    let prompts = model.prompts().len();
+    (pool, goal, state, detail, prompts)
+}
+
+/// Each real agent screen with a `BLOCKED:` reply above its chrome holds the goal for the owner
+/// with the question and reports it once; the run is never graded.
+#[tokio::test]
+async fn a_blocked_reply_above_each_agents_screen_chrome_waits_for_the_owner() {
+    let question = "Which staging token should the verifier use?";
+    for (name, screen, anchor, prefix, _) in AGENT_SCREENS {
+        let screen = insert_after(
+            screen,
+            anchor,
+            &[String::new(), format!("{prefix}BLOCKED: {question}")],
+        );
+        let (pool, goal, state, detail, prompts) = settle_with_screen(&screen).await;
+        assert_eq!(state, RunState::AwaitingOwner, "{name}: {detail}");
+        assert_eq!(detail, format!("{WORKER_BLOCKED}: {question}"), "{name}");
+        assert_eq!(prompts, 0, "{name}: a blocked run is never graded");
+        let reports = reports_of(&pool, &goal).await;
+        assert_eq!(reports.len(), 1, "{name}: {reports:?}");
+        assert!(reports[0].starts_with("needs owner: Write result.txt\n"), "{name}: {reports:?}");
+        assert!(reports[0].contains(question), "{name}: {reports:?}");
+    }
+}
+
+/// On the same chrome, a mention (`NOT BLOCKED: fine`) and the echoed instruction wrapped so a
+/// row starts with `BLOCKED:` are ordinary output: the run is graded and completes.
+#[tokio::test]
+async fn a_mention_or_the_echoed_contract_on_agent_chrome_is_graded_normally() {
+    let mut screens = Vec::new();
+    for (name, screen, anchor, prefix, _) in AGENT_SCREENS {
+        screens.push((
+            format!("{name} + NOT BLOCKED"),
+            insert_after(screen, anchor, &[String::new(), format!("{prefix}NOT BLOCKED: fine")]),
+        ));
+    }
+    let (_, claude_done, _, _, _) = AGENT_SCREENS[0];
+    let echoed = insert_after(
+        claude_done,
+        "run the shell command: ls -la",
+        &[
+            "  Create result.txt containing READY. When you finish, end with a summary of at most three sentences. If you".to_owned(),
+            "  need the owner, write one line starting with `".to_owned(),
+            "  BLOCKED:` followed by the question, then stop. After you finish, stay idle: do not poll or start other work.".to_owned(),
+        ],
+    );
+    screens.push(("claude/done + wrapped echoed instruction".into(), echoed));
+    let bare = insert_after(
+        claude_done,
+        "It doesn't affect this ls command.",
+        &[
+            String::new(),
+            "BLOCKED:` followed by the question, then stop. After you finish, stay idle: do not poll or start other work.".to_owned(),
+        ],
+    );
+    screens.push(("claude/done + contract row above the chrome".into(), bare));
+    for (name, screen) in screens {
+        let (_, _, state, detail, prompts) = settle_with_screen(&screen).await;
+        assert_eq!(state, RunState::Completed, "{name}: {detail}");
+        assert!(detail.starts_with(VERIFIED), "{name}: {detail}");
+        assert_eq!(prompts, 2, "{name}: graded");
     }
 }
 
