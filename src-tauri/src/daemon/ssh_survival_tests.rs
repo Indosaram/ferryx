@@ -1542,6 +1542,131 @@ async fn ssh_session_stays_with_the_committed_predecessor_and_the_successor_rest
     assert!(manifest.routes.iter().all(|r| r.legacy_socket_path != legacy), "A's route outlived A");
 }
 
+fn retained_agent_state(value: &str) -> crate::daemon::agent_state::AgentState {
+    crate::daemon::agent_state::AgentState {
+        session_id: "retained-ssh".into(),
+        state: value.into(),
+        agent: Some("claude".into()),
+        provider_session: None,
+        detail: None,
+        origin: crate::daemon::protocol::AgentStateOrigin::Agent,
+        outcome: None,
+        kind: None,
+    }
+}
+
+/// Reads attach-stream lines until an agentState frame arrives, within a bounded wait.
+async fn next_agent_state_frame<R: tokio::io::AsyncBufRead + Unpin>(
+    lines: &mut tokio::io::Lines<R>,
+) -> serde_json::Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = lines.next_line().await.unwrap().expect("attach stream closed");
+            let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if frame["type"] == "agentState" {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("no agentState frame reached the attached client")
+}
+
+/// Regression for agent status freezing after every app upgrade: a committed predecessor keeps
+/// its SSH session (GAP-10), and that session's agent reports only ever reach the predecessor.
+/// A client attached through the successor must keep receiving every later state change as a
+/// live edge, not only the state the predecessor held when the successor first attached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_ssh_agent_state_changes_reach_clients_attached_through_the_successor() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let predecessor = Arc::new(DaemonServer::new_with_paths(
+        Some(dir.path().join("pred/config")),
+        Some(dir.path().join("pred/auth")),
+    ));
+    let descriptor: crate::terminal::remote::RemoteSessionDescriptor = serde_json::from_value(
+        handover_persistence_record("retained-ssh", "retained-target")["descriptor"].clone(),
+    )
+    .unwrap();
+    let (_reads_tx, reads_rx) = tokio::sync::mpsc::unbounded_channel();
+    let helper = Arc::new(LiveFakeHelper {
+        reads: tokio::sync::Mutex::new(reads_rx),
+        written: tokio::sync::watch::channel(Vec::new()).0,
+    });
+    predecessor
+        .terminal_service
+        .remote()
+        .live_import(
+            crate::terminal::remote::RemoteExportState {
+                descriptor,
+                generation: 1,
+                pending_size: None,
+                pid: Some(crate::ssh::bridge::RemotePid(SSH_FIXTURE_REMOTE_PID)),
+                bridge_transfer: None,
+            },
+            Some(helper as Arc<dyn crate::terminal::remote::Transport>),
+        )
+        .unwrap();
+    let legacy = dir.path().join("legacy-agent.sock");
+    Arc::clone(&predecessor)
+        .serve_legacy_handover_socket(tokio::net::UnixListener::bind(&legacy).unwrap());
+    predecessor.handover_manager.force_prepared_for_test(legacy.clone());
+    predecessor.handover_manager.set_retirement_action(|| {});
+    let manager = Arc::clone(&predecessor.handover_manager);
+    let service = Arc::clone(&predecessor.terminal_service);
+    tokio::task::spawn_blocking(move || manager.commit_handover_v5(&service))
+        .await
+        .unwrap()
+        .expect("commit with a retained SSH session");
+
+    let successor = Arc::new(DaemonServer::new_with_paths(
+        Some(dir.path().join("succ/config")),
+        Some(dir.path().join("succ/auth")),
+    ));
+    successor
+        .session_router
+        .adopt_routes_from_manifest_at(dir.path().join("handover_routes.json"))
+        .await
+        .unwrap();
+    assert!(successor.session_router.find_legacy_peer_for_session("retained-ssh").is_some());
+
+    // The agent was idle when the GUI attached through the new daemon.
+    predecessor.agent_states.publish_canonical(retained_agent_state("idle"));
+    let (client, stream) = tokio::io::duplex(64 * 1024);
+    let serving = tokio::spawn(Arc::clone(&successor).handle_client(stream));
+    let (read, mut write) = tokio::io::split(client);
+    let mut lines = BufReader::new(read).lines();
+    let mut attach = serde_json::to_vec(&DaemonRequest::Attach {
+        session_id: "retained-ssh".into(),
+        after_sequence: None,
+    })
+    .unwrap();
+    attach.push(b'\n');
+    write.write_all(&attach).await.unwrap();
+    let baseline = next_agent_state_frame(&mut lines).await;
+    assert_eq!(baseline["state"], "idle");
+    assert_eq!(baseline["isSnapshot"], true, "the predecessor's state on attach is a quiet baseline");
+
+    // Every later turn of the remote agent is reported to the predecessor only.
+    for value in ["working", "blocked", "idle"] {
+        predecessor.agent_states.publish_canonical(retained_agent_state(value));
+        let frame = next_agent_state_frame(&mut lines).await;
+        assert_eq!(frame["state"], value, "the attached client missed a live state change");
+        assert_ne!(frame["isSnapshot"], true, "a live change must not be delivered as a quiet snapshot");
+        assert_eq!(
+            successor.agent_states.current("retained-ssh").map(|state| state.state),
+            Some(value.to_string()),
+        );
+    }
+
+    drop(write);
+    serving.abort();
+    predecessor.terminal_service.remote().close("retained-ssh").await.unwrap();
+}
+
 /// A failed durable-snapshot read must abort the checkpoint without overwriting
 /// the prior bytes: preservation failure is an error, never a destructive write.
 #[tokio::test]

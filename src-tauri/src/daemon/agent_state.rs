@@ -351,17 +351,26 @@ impl AgentStateHub {
         });
     }
 
-    /// The successor owns the report socket. Predecessor frames are only a quiet
-    /// baseline; replaying their backlog through multiple attaches must not mint live edges.
-    pub fn publish_legacy(&self, state: AgentState, _is_snapshot: bool) -> bool {
+    /// Publishes a frame read from a predecessor's attach stream.
+    ///
+    /// A predecessor that kept SSH/paired sessions across an upgrade is still the only producer
+    /// of their state: their agents report through its remote runtime, never through this
+    /// daemon's report socket. Its live frames are therefore live edges here. Only its replay
+    /// is quiet: the first state seen for a session is a baseline, and a snapshot (what every
+    /// new attach starts with) never replaces a state already retained, so re-attaching cannot
+    /// mint a completion. A frame equal to the retained state (the same edge delivered by a
+    /// second attach stream) is not re-broadcast.
+    pub fn publish_legacy(&self, state: AgentState, is_snapshot: bool) -> bool {
         let mut retained = self.retained.lock();
-        if retained.contains_key(&state.session_id) {
-            return false;
-        }
+        let baseline = match retained.get(&state.session_id) {
+            None => true,
+            Some(current) if is_snapshot || *current == state => return false,
+            Some(_) => false,
+        };
         retained.insert(state.session_id.clone(), state.clone());
         let _ = self.tx.send(AgentStateUpdate {
             state,
-            is_snapshot: true,
+            is_snapshot: baseline,
         });
         true
     }
@@ -1107,12 +1116,12 @@ mod tests {
     }
 
     #[test]
-    fn canonical_report_wins_over_stale_and_duplicate_legacy_reports() {
+    fn legacy_snapshots_and_duplicates_never_replace_the_retained_state() {
         let hub = Arc::new(AgentStateHub::new(8));
         assert!(hub.publish_legacy(state("s1", "blocked"), false));
         hub.publish_canonical(state("s1", "working"));
-        assert!(!hub.publish_legacy(state("s1", "idle"), false));
         assert!(!hub.publish_legacy(state("s1", "blocked"), true));
+        assert!(!hub.publish_legacy(state("s1", "working"), false));
         assert_eq!(hub.current("s1"), Some(state("s1", "working")));
     }
 
@@ -1176,12 +1185,21 @@ mod tests {
     }
 
     #[test]
-    fn predecessor_backlog_is_a_quiet_baseline_not_a_new_completion() {
+    fn predecessor_first_frame_is_a_quiet_baseline_and_later_frames_are_live_edges() {
         let hub = Arc::new(AgentStateHub::new(8));
         let mut subscription = hub.subscribe("s1");
         hub.publish_legacy(state("s1", "idle"), false);
         assert!(subscription.receiver.try_recv().unwrap().is_snapshot);
-        assert!(!hub.publish_legacy(state("s1", "working"), false));
+        // A session the predecessor kept across an upgrade has no other producer: its agent's
+        // next turns must reach this daemon's subscribers as live edges, or the session's
+        // status freezes at the baseline until the pane is reopened.
+        for value in ["working", "blocked", "idle"] {
+            assert!(hub.publish_legacy(state("s1", value), false));
+            let update = subscription.receiver.try_recv().unwrap();
+            assert_eq!(update.state.state, value);
+            assert!(!update.is_snapshot);
+        }
+        assert_eq!(hub.current("s1"), Some(state("s1", "idle")));
     }
 
     #[test]
