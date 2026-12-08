@@ -6,7 +6,11 @@
 // reports itself is `addTabToFavorites`. Components stay presentational.
 
 import { toast } from "sonner";
-import { closeBrowser, createBrowser } from "../../../lib/browserTauri";
+import {
+  browserSessionPendingOnShow,
+  ensureBrowserSessionOnShow,
+  suspendBrowserSession,
+} from "../../../state/browserSessionHydration";
 
 import {
   selectFavoriteTabs,
@@ -16,38 +20,17 @@ import {
   type BrowserWorktreeTag,
 } from "../../../state/browserStore";
 
-const sessionTransitions = new Map<string, Promise<void>>();
-
+/** Unloads a tab; the close is shared with restores so they run in order. */
 export function suspendMahoTab(store: BrowserStore, browserId: string): Promise<void> {
-  const existing = sessionTransitions.get(browserId);
-  if (existing) return existing;
-  const tab = store.getState().tabs[browserId];
-  if (!tab || tab.suspended) return Promise.resolve();
-  // Clear active ownership before closing so the canvas releases its native surface.
-  store.setSuspended(browserId, true);
-  const task = closeBrowser(browserId).catch((error: unknown) => {
-    store.setSuspended(browserId, false);
-    throw error;
-  }).finally(() => sessionTransitions.delete(browserId));
-  sessionTransitions.set(browserId, task);
-  return task;
+  return suspendBrowserSession(browserId, store);
 }
 
 export async function activateMahoTab(store: BrowserStore, browserId: string, onActivate?: (id: string) => void): Promise<void> {
-  const pending = sessionTransitions.get(browserId);
-  if (pending) await pending;
+  // Waits for a pending Unload, then recreates the session on the same browserId if it is suspended.
+  // A live tab activates in the same tick, as a click on it expects.
+  if (browserSessionPendingOnShow(browserId, store)) await ensureBrowserSessionOnShow(browserId, store);
   const tab = store.getState().tabs[browserId];
   if (!tab) return;
-  if (tab.suspended) {
-    let task = sessionTransitions.get(browserId);
-    if (!task) {
-      task = createBrowser({ browserId, url: tab.url, profile: tab.profileId, visible: false })
-        .then(() => { store.setSuspended(browserId, false); })
-        .finally(() => sessionTransitions.delete(browserId));
-      sessionTransitions.set(browserId, task);
-    }
-    await task;
-  }
   if (onActivate) onActivate(browserId);
   else { store.touch(browserId); store.setActiveSpace(tab.spaceId); }
 }

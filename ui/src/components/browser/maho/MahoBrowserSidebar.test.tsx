@@ -45,7 +45,11 @@ const toastMocks = vi.hoisted(() => ({
 
 vi.mock("sonner", () => ({ toast: toastMocks, Toaster: () => null }));
 const lifecycleMock = vi.hoisted(() => ({ close: vi.fn(), create: vi.fn() }));
-vi.mock("../../../lib/browserTauri", () => ({ closeBrowser: lifecycleMock.close, createBrowser: lifecycleMock.create }));
+vi.mock("../../../lib/browserTauri", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../lib/browserTauri")>()),
+  closeBrowser: lifecycleMock.close,
+  ensureBrowser: lifecycleMock.create,
+}));
 const menuMock = vi.hoisted(() => ({ open: vi.fn() }));
 vi.mock("../../../lib/nativeMenu", () => ({ openNativePopupMenu: menuMock.open }));
 

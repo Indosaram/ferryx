@@ -50,7 +50,7 @@ import { useAppearanceSettings, useApplyAppearanceSettings } from "./lib/appeara
 import { workspaceName } from "./lib/branchFilter";
 import { collectDagWatchRoots, isLocalDagProject, remoteProjectsWatchKey } from "./lib/dagWatchRoots";
 import { loadBrowserSettings, newBrowserTabUrl } from "./lib/browserSettings";
-import { BROWSER_SHORTCUT_EVENT, browserActivityModeIndex, browserTabIdForBrowserId, closeBrowser, ensureBrowser, navigateBrowser, onBrowserLinkClicked, onBrowserOpenRequested, onBrowserPopupCloseRequested, onBrowserSessionCreated, onBrowserShortcutRequested, onBrowserTabSwitch, openExternalUrl, popupOpenerLink, reportBrowserAdoption, browserTabSelectIndex, browserWorkspaceSelectIndex, type BrowserReloadOptions, type BrowserShortcutAction, type BrowserShortcutDomEvent } from "./lib/browserTauri";
+import { BROWSER_SHORTCUT_EVENT, browserActivityModeIndex, browserTabIdForBrowserId, closeBrowser, navigateBrowser, onBrowserLinkClicked, onBrowserOpenRequested, onBrowserPopupCloseRequested, onBrowserSessionCreated, onBrowserShortcutRequested, onBrowserTabSwitch, openExternalUrl, popupOpenerLink, reportBrowserAdoption, browserTabSelectIndex, browserWorkspaceSelectIndex, type BrowserReloadOptions, type BrowserShortcutAction, type BrowserShortcutDomEvent } from "./lib/browserTauri";
 import { startInboundUrlDelivery } from "./lib/inboundUrls";
 import { printBrowser, stepBrowserZoom } from "./lib/browserSystem";
 import { browserTabNavigation } from "./lib/browserTabNavigation";
@@ -285,7 +285,7 @@ import { maybeShowWindowsStoreMigrationNotice } from "./lib/windowsStoreMigratio
 import { collectLeafIds, type PaneDirection, type PaneView } from "./state/paneTree";
 import { usePendingWorktree } from "./state/pendingWorktree";
 import { findDirectionalLeafId, type PaneFocusDirection } from "./state/paneGeometry";
-import { useBrowserSessionHydration } from "./state/browserSessionHydration";
+import { ensureBrowserSessionOnShow, useBrowserSessionHydration } from "./state/browserSessionHydration";
 import { preloadWorkspaceSnapshots, useWorkspaceRestore } from "./state/workspaceRestore";
 import { clearHmrWorkspaceState, getHmrWorkspaceState } from "./state/hmrWorkspaceState";
 import { clearWorkspaceSnapshot, getWorkspaceSnapshot, listWorkspaceSnapshots, subscribeWorkspaceSnapshots } from "./state/workspaceSnapshotCache";
@@ -5446,19 +5446,9 @@ function WorkspaceApp({
       }
       const targetTabId = activeTab.id;
       const worktreeTag = tab.worktreeTag;
-      // A suspended tab has no backend session: `ensureBrowser` restores the SAME browserId, so the
-      // pane shows the clicked tab instead of a blank surface.
-      const suspended = tab.suspended === true;
-      const prepare = suspended
-        ? ensureBrowser({
-          browserId,
-          url: tab.url,
-          ...(worktreeTag ? { workspaceId: worktreeTag.workspaceId, worktreePath: worktreeTag.worktreePath } : {}),
-          ...(tab.profileId ? { profile: tab.profileId } : {}),
-          visible: false,
-        }).then(() => browserStore.setSuspended(browserId, false))
-        : Promise.resolve();
-      void prepare
+      // A suspended tab has no backend session: it is restored on the SAME browserId through the
+      // shared on-show path, so the pane shows the clicked tab and no other caller creates it twice.
+      void ensureBrowserSessionOnShow(browserId)
         .then(() => splitPane(targetTabId, targetLeafId, "horizontal", {
           content: createBrowserPaneContent({
             browserId: tab.browserId,

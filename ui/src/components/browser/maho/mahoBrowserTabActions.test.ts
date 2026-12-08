@@ -3,7 +3,11 @@ import { createBrowserStore } from "../../../state/browserStore";
 import { activateMahoTab, suspendMahoTab } from "./mahoBrowserTabActions";
 
 const ipc = vi.hoisted(() => ({ close: vi.fn(), create: vi.fn() }));
-vi.mock("../../../lib/browserTauri", () => ({ closeBrowser: ipc.close, createBrowser: ipc.create }));
+vi.mock("../../../lib/browserTauri", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../lib/browserTauri")>()),
+  closeBrowser: ipc.close,
+  ensureBrowser: ipc.create,
+}));
 
 beforeEach(() => { ipc.close.mockReset(); ipc.create.mockReset(); });
 
