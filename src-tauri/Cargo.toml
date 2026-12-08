@@ -27,12 +27,12 @@ required-features = []
 [[bin]]
 name = "ferryx-account"
 path = "src/bin/account.rs"
-required-features = []
+required-features = ["server"]
 
 [[bin]]
 name = "ferryx-relay"
 path = "src/bin/relay.rs"
-required-features = []
+required-features = ["server"]
 
 [[example]]
 name = "native_terminal_renderer_poc"
@@ -82,6 +82,10 @@ desktop = [
 # classifier headless harness. Compile-time gated; never enabled in release
 # builds. No code outside #[cfg(feature = "local-split-qa")] is reachable.
 local-split-qa = []
+# Gates the relay/account server binaries (`ferryx-relay`, `ferryx-account`). Off by default so
+# tauri-cli, which skips bins whose required features are off, keeps them out of the desktop
+# bundle. Build them with `--no-default-features --features server`.
+server = []
 # Todo 9 QA only: a genuinely incompatible daemon (DAEMON_PROTOCOL_VERSION 6) used as the old owner
 # against a normal build, so the update-pending path is exercised against a real process.
 qa-protocol-bump = ["local-split-qa"]

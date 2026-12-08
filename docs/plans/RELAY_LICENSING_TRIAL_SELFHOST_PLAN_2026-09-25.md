@@ -670,7 +670,7 @@ self-host 경로 보존이 이 설계의 1번 제약이다. 근거: (i) 계정 �
 - `cargo test --manifest-path src-tauri/Cargo.toml --lib remote::relay_server::tests::host_proxy_refuses_a_foreign_owner` → 404 + `{"code":"OWNERSHIP_MISMATCH"}` (오늘 이 경로는 200을 반환하므로 RED가 먼저 관측되어야 한다).
 - `cargo test --manifest-path src-tauri/Cargo.toml --lib remote::relay_server::tests::self_host_relay_without_account_state_keeps_serving_machine_tokens` → `relay_router`(:2160) + `test-machine-token`으로 `/api/v1/attach/session`이 404(계정 아님)이고 정적 토큰 control 채널은 유지됨. **self-host 회귀 방지선.**
 - 수동 실측:
-  - `cargo run --manifest-path src-tauri/Cargo.toml --bin ferryx-relay -- --port 8787 --machine-token test-token`
+  - `cargo run --manifest-path src-tauri/Cargo.toml --features server --bin ferryx-relay -- --port 8787 --machine-token test-token`
   - `curl -sS -o /tmp/attach.json -w '%{http_code}\n' -X POST http://127.0.0.1:8787/api/v1/attach/session -H "Authorization: Bearer $SESSION" -H 'content-type: application/json' -d '{"machineId":"m-1"}'` → 정상 200 `{"sessionId":...,"machineId":"m-1","opaque":true}`, 만료 계정 403 `TRIAL_EXPIRED`.
   - `curl -sS -X POST http://127.0.0.1:8787/api/account/v1/machines/enroll/challenge -H 'content-type: application/json' -d '{"machineId":"m-4"}'` → 200 `{"nonce":...,"timestamp":...,"audience":...,"expiresAt":...}`(account_protocol.rs:13-19 필드명).
 
@@ -938,7 +938,7 @@ past_due는 **릴레이(원격 접속)만** 잠근다. 로컬 터미널·워크�
 
 ```bash
 export FERRYX_ACCOUNT_BIND=127.0.0.1:43822 FERRYX_BILLING_WEBHOOK_SECRET=dev-secret
-cargo run --manifest-path src-tauri/Cargo.toml --bin ferryx-account &
+cargo run --manifest-path src-tauri/Cargo.toml --features server --bin ferryx-account &
 BODY='{"event_id":"evt_1","event_type":"subscription.activated","data":{"subscription_id":"sub_1","user_id":"u1","plan":"pro","seats":1,"current_period_end":1790000000}}'
 T=$(date +%s); V1=$(printf '%s.%s' "$T" "$BODY" | openssl dgst -sha256 -hmac dev-secret -hex | awk '{print $2}')
 curl -sS -i -X POST http://127.0.0.1:43822/api/account/v1/billing/webhook/paddle \
@@ -1137,7 +1137,7 @@ curl -sS -i -X POST http://127.0.0.1:43822/api/account/v1/billing/webhook/paddle
    → D+22 없음, D+23 `TrialEndingSoft`, D+29 `TrialEndingFinal`, D+30 `TrialExpired`; `mail_log` 기록 후 같은 `now` 재호출 시 빈 vec.
 3. store 마이그레이션: `cargo test --manifest-path src-tauri/Cargo.toml --lib account::store`
    → 구버전 store JSON 로드 성공(`#[serde(default)]`), 만료 레코드 purge, login_codes 는 purge 제외 유지(`store.rs:167-171`).
-4. 매직링크 실발송(로컬): `FERRYX_ACCOUNT_ORIGIN=http://127.0.0.1:43822 FERRYX_ACCOUNT_DATA_DIR=$(mktemp -d) FERRYX_MAIL_DIR=$(mktemp -d) cargo run --manifest-path src-tauri/Cargo.toml --bin ferryx-account` 실행 후
+4. 매직링크 실발송(로컬): `FERRYX_ACCOUNT_ORIGIN=http://127.0.0.1:43822 FERRYX_ACCOUNT_DATA_DIR=$(mktemp -d) FERRYX_MAIL_DIR=$(mktemp -d) cargo run --manifest-path src-tauri/Cargo.toml --features server --bin ferryx-account` 실행 후
    `curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:43822/api/account/v1/login/request -H 'content-type: application/json' -d '{"email":"e2e@example.com"}'`
    → `202`, `FERRYX_MAIL_DIR` 파일 수 `+1`.
 5. 요청 제한: 같은 주소로 6회 반복 → 6번째 `429`(`LOGIN_RATE_LIMITED`, `service.rs:595-599`), 다른 주소는 `202`.
@@ -1607,7 +1607,7 @@ CREATE INDEX license_keys_user_id ON license_keys(user_id);
 
 ## 5. 셀프호스팅 운영
 
-- **설치(로컬 전용 정책 준수)**: 릴리스 자동화는 호스팅 CI에서 금지된다(`AGENTS.md:103`~`AGENTS.md:106`, `scripts/release-workflow-policy.mjs:18`, `:63`, `:202`). 릴레이는 서명이 필요 없는 서버 바이너리이므로 `cargo build --release --bin ferryx-relay`로 소스에서 직접 빌드하거나 유지관리자의 로컬 릴리스 산출물을 받아 `/home/<user>/bin/ferryx-relay`에 복사한다(데스크톱 앱 배포 토폴로지는 `docs/releases/LOCAL_RELEASE_RUNBOOK.md:3`~`:5`, `:13`~`:17`).
+- **설치(로컬 전용 정책 준수)**: 릴리스 자동화는 호스팅 CI에서 금지된다(`AGENTS.md:103`~`AGENTS.md:106`, `scripts/release-workflow-policy.mjs:18`, `:63`, `:202`). 릴레이는 서명이 필요 없는 서버 바이너리이므로 `cargo build --release --features server --bin ferryx-relay`로 소스에서 직접 빌드하거나 유지관리자의 로컬 릴리스 산출물을 받아 `/home/<user>/bin/ferryx-relay`에 복사한다(데스크톱 앱 배포 토폴로지는 `docs/releases/LOCAL_RELEASE_RUNBOOK.md:3`~`:5`, `:13`~`:17`).
 - **단위 파일/기동**: systemd 유닛 + drop-in(§2.4), 기본 포트 8787(`bin/relay.rs:30`), 데이터 디렉터리 `~/.ferryx/account-data`(`bin/relay.rs:92`) 또는 `FERRYX_ACCOUNT_DATA_DIR`(`bin/relay.rs:133`).
 - **계정 서비스 없이 실행**: 오늘은 릴레이가 항상 계정 라우터를 병합하고 데이터 디렉터리가 없으면 종료한다(`bin/relay.rs:153`, `relay_server.rs:2233`). (신규) `FERRYX_DEPLOYMENT_MODE=selfhost` 또는 `FERRYX_DEPLOYMENT_MODE=selfhost`을 추가해 `relay_router_with_account(state, key, None)` 경로로 기동하고, 이때 계정 API 라우트는 404로 남긴다. 이 모드에서 라이선스 검증은 수행하지 않는다(라이선스 서버 없는 셀프호스트는 기존과 동일하게 전 기능 사용).
 - **텔레마트리**: 기본 **없음**(결정 D2). 로그는 journald에 로컬 보존(`bin/relay.rs:105`), `/metrics`는 루프백 전용, 아웃바운드 전화(home) 없음. 텔레마트리를 켜는 배포는 운영자 옵트인이어야 한다.
@@ -1640,7 +1640,7 @@ CREATE INDEX license_keys_user_id ON license_keys(user_id);
 인수 테스트(리터럴 명령 + 기대 관측):
 
 1. 마이그레이션 단위: `cargo test --manifest-path src-tauri/Cargo.toml --lib account::store_sqlite` → `json_store_migrates_without_losing_rows`, `migration_is_idempotent`, `unique_machine_id_is_enforced` 포함 `test result: ok. N passed; 0 failed`, EXIT=0.
-2. 드라이런: `FERRYX_ACCOUNT_DATA_DIR=/tmp/ferryx-mig-fixture cargo run --manifest-path src-tauri/Cargo.toml --bin ferryx-account -- migrate --dry-run` → `MIGRATION_DRY_RUN users=6 machines=3` 출력, `account-store.json` mtime 불변. 이어 `--apply` 실행 시 `MIGRATION_APPLIED users=6 machines=3 version=1`.
+2. 드라이런: `FERRYX_ACCOUNT_DATA_DIR=/tmp/ferryx-mig-fixture cargo run --manifest-path src-tauri/Cargo.toml --features server --bin ferryx-account -- migrate --dry-run` → `MIGRATION_DRY_RUN users=6 machines=3` 출력, `account-store.json` mtime 불변. 이어 `--apply` 실행 시 `MIGRATION_APPLIED users=6 machines=3 version=1`.
 3. 복구 리허설: `scripts/relay/restore-drill.sh --backup /var/lib/ferryx/backups/account-latest.db` → `RESTORE_DRILL_PASS integrity=ok users=6 machines=3`, EXIT=0.
 4. 어뷰징 회귀: `cargo test --manifest-path src-tauri/Cargo.toml --lib account::license` → `license_beyond_machine_limit_is_refused`, `expired_license_fails_closed`; `cargo test --manifest-path src-tauri/Cargo.toml --lib account::payments` → `forged_webhook_signature_is_rejected`, `replayed_provider_event_is_applied_once`.
 5. 키 회전 회귀: `cargo test --manifest-path src-tauri/Cargo.toml --lib remote::account_grants` → `unknown_key_id_is_rejected`, `previous_key_id_is_accepted_during_rotation` (기존 `account_grants.rs:89` 게이트 테스트와 함께 green).
@@ -1720,7 +1720,7 @@ CREATE INDEX license_keys_user_id ON license_keys(user_id);
 | **T-MIGRATE** | JSON→SQLite 마이그레이션 **+ 실제 롤백 + 손실 0 검증** | 단일 리터럴: `rm -rf /tmp/mig-test && cp -r ~/.ferryx/account-data /tmp/mig-test && scripts/relay/migrate-json-to-sqlite.sh --data-dir /tmp/mig-test --apply --verify --rollback --verify-rollback` | 스크립트가 순서대로 ① dry-run(변경 0, `rows=users:N,machines:M`) ② apply(SQLite 생성, JSON 원본 보존) ③ verify(행 수·SHA-256 일치, exit 0) ④ **rollback 실행**(SQLite→JSON 역추출 후 원본과 병합, 전환 이후 쓰기 0 확인) ⑤ verify-rollback(병합 결과 == 원본 + 신규 쓰기, 손실 0). 각 단계 실패 시 exit ≠ 0 이고 원본 JSON은 불변 |
 | **T-UI** | 라이선스 상태 9종 렌더 | `bun run --cwd ui test src/state/licenseStore.test.ts` | 전 상태 렌더, 로컬 차단 0 |
 | **T-LOCAL** | 계정/라이선스 없이 로컬 사용 | `bun run --cwd ui test src/components/settings/PlanSection.test.tsx` | 계정 프롬프트 0회, 로컬 기능 정상 |
-| **T-DEPLOY-MODE** | commercial 모드에서 계정 키 부재로 기동 | 단일 명령: `FERRYX_DEPLOYMENT_MODE=commercial FERRYX_RELAY_ACCOUNT_PUBLIC_KEY= timeout 20 cargo run --manifest-path src-tauri/Cargo.toml --bin ferryx-relay & sleep 3; curl -s -o /tmp/r.json -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"machineId":"m1"}' http://127.0.0.1:8787/api/v1/attach/session; cat /tmp/r.json; kill %1` | stdout **503** + body `{"code":"DEPLOYMENT_MISCONFIGURED"}`, 기존 세션 유지 |
+| **T-DEPLOY-MODE** | commercial 모드에서 계정 키 부재로 기동 | 단일 명령: `FERRYX_DEPLOYMENT_MODE=commercial FERRYX_RELAY_ACCOUNT_PUBLIC_KEY= timeout 20 cargo run --manifest-path src-tauri/Cargo.toml --features server --bin ferryx-relay & sleep 3; curl -s -o /tmp/r.json -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"machineId":"m1"}' http://127.0.0.1:8787/api/v1/attach/session; cat /tmp/r.json; kill %1` | stdout **503** + body `{"code":"DEPLOYMENT_MISCONFIGURED"}`, 기존 세션 유지 |
 | **T-SELFHOST-ENROLL** | `selfhost` 모드 무계정 relay에서 등록→페어링→attach→터널 4단계 | `cargo test --manifest-path src-tauri/Cargo.toml --lib remote::relay_server::tests::selfhost_enrollment_through_tunnel` | 4단계 모두 성공(계정 라우터 미마운트 상태) |
 | **T-TUNNEL-NEG** | capability 없이 **4개 터널 경로 전부** 직접 호출 / 비소유자 프록시 | `cargo test --manifest-path src-tauri/Cargo.toml --lib remote::relay_server::tests::tunnel_requires_capability_for_all_routes` | `/tunnel/control`, `/tunnel/data/{s}`, `/tunnel/client/{s}`, `/tunnel/opaque/{s}` 각각 capability 없음=**401**; 비소유자 `/host/{machine}`=**404**(의도적 차이: 인증 실패 401 vs 존재 비노출 404) |
 | **T-LICENSE-BIND** | 라이선스를 타 계정·타 deployment로 재사용 | `cargo test --manifest-path src-tauri/Cargo.toml --lib account::license::tests::license_is_bound_to_account_and_deployment` | 위조/재사용 모두 Err |

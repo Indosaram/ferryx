@@ -61,7 +61,7 @@ writeFileSync(process.argv[2], JSON.stringify(c));
 
 bun tauri build --target "$triple" --no-bundle -c "$no_updater"
 cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features remote-desktop --target "$triple" --bin ferryx-cli
-cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --target "$triple" --bin ferryx-account --bin ferryx-relay
+cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features server --target "$triple" --bin ferryx-account --bin ferryx-relay
 cargo build --manifest-path crates/ferryx-rd/Cargo.toml --release -p ferryx-rd-app --features cli --target "$triple" --bin ferryx-rd-client
 rm -rf "$rel/bundle/macos/Ferryx.app"
 bun tauri build --target "$triple" --bundles app -c "$bundle_overlay"

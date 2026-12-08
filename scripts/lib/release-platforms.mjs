@@ -1986,7 +1986,8 @@ export async function buildHost({
         );
 
         // ferryx-cli includes remote-desktop hosting by default (no GUI/Tauri stack); server-only
-        // binaries (ferryx-account, ferryx-relay) build without default features.
+        // binaries (ferryx-account, ferryx-relay) build with `--no-default-features --features
+        // server`.
         for (const triple of ["aarch64-apple-darwin"]) {
           runMacExec(
             "cargo",
@@ -2001,7 +2002,7 @@ export async function buildHost({
             "cargo",
             [
               "build", "--manifest-path", join(isolatedSource, "src-tauri", "Cargo.toml"), "--release",
-              "--no-default-features", "--target", triple,
+              "--no-default-features", "--features", "server", "--target", triple,
               "--bin", "ferryx-account", "--bin", "ferryx-relay",
             ],
             { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: buildTimeoutMs },

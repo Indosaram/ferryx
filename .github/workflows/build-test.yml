@@ -568,7 +568,7 @@ jobs:
         run: bun scripts/fetch-ffmpeg.mjs --target ${{ matrix.target }}
 
       - name: Cargo Check
-        run: cargo check --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }}
+        run: cargo check --manifest-path src-tauri/Cargo.toml --features server --target ${{ matrix.target }}
 
       # cargo check does not invoke link.exe, so it cannot catch mismatched Ghostty static and
       # import library directives. Link the Windows binary before allowing a release-tag PR through.

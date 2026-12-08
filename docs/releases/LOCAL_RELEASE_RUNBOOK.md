@@ -1044,7 +1044,7 @@ The production relay (`relay.ferryx.dev`) runs the standalone `ferryx-relay` bin
 the release profile:
 
 ```bash
-cd src-tauri && cargo build --release --no-default-features --bin ferryx-relay
+cd src-tauri && cargo build --release --no-default-features --features server --bin ferryx-relay
 # output: $CARGO_TARGET_DIR/release/ferryx-relay (default src-tauri/target/release/ferryx-relay)
 ```
 
