@@ -745,19 +745,12 @@ pub async fn submit(pool: &SqlitePool, report: &Report) -> Result<Decision> {
 /// delivered topic state in `report_topics`. The caller posts only when this returns `Sent`.
 pub async fn submit_checked(pool: &SqlitePool, report: &Report, stale: bool) -> Result<Decision> {
     let mut tx = pool.begin_write().await?;
-    let decision = submit_in(&mut tx, report, stale, None).await?;
+    let decision = submit_in(&mut tx, report, stale).await?;
     tx.commit().await?;
     Ok(decision)
 }
 
-/// `identical_in`: the session and text whose identical repeat within [`IDENTICAL_WINDOW`]
-/// turns a `Sent` verdict into `Duplicate`.
-async fn submit_in(
-    conn: &mut sqlx::SqliteConnection,
-    report: &Report,
-    stale: bool,
-    identical_in: Option<(&str, &str)>,
-) -> Result<Decision> {
+async fn submit_in(conn: &mut sqlx::SqliteConnection, report: &Report, stale: bool) -> Result<Decision> {
     let prior: Option<TopicRow> = sqlx::query_as(
         "SELECT topic_key, last_state_hash, last_sent_at, salience FROM report_topics WHERE topic_key = ?",
     )
@@ -780,15 +773,7 @@ async fn submit_in(
         }
         _ => false,
     };
-    // The same unsolicited text queued to the same session moments ago is a repeat whatever its
-    // topic; it is recorded as a duplicate and its topic state is not counted as told.
-    let identical = match identical_in {
-        Some((session, text)) if decision == Decision::Sent && !told_by_incident && !report.reply_to_owner => {
-            recent_identical_in(&mut *conn, session, text, IDENTICAL_WINDOW).await?
-        }
-        _ => false,
-    };
-    let decision = if told_by_incident || identical { Decision::Duplicate } else { decision };
+    let decision = if told_by_incident { Decision::Duplicate } else { decision };
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "INSERT INTO report_suppressions(report_id, source, topic_key, salience, decision, rule_ref, state_hash, created_at, incident)
@@ -845,19 +830,16 @@ async fn submit_in(
     Ok(decision)
 }
 
-/// Commits the decision, retry row and feedback identity together. An unsolicited text that is
-/// identical to one queued to the same session within [`IDENTICAL_WINDOW`] is recorded as a
-/// duplicate delivery and gets no second outbox row, whatever its topic.
+/// Commits the decision, retry row and feedback identity together. A repeat is judged by the
+/// report's own identity (topic state, incident, session novelty), never by its text alone: two
+/// distinct events may share a sentence and both reach the owner.
 pub async fn queue(
     pool: &SqlitePool,
     session: &str,
     report: &Report,
     stale: bool,
 ) -> Result<(Decision, Option<i64>)> {
-    let mut tx = pool.begin_write().await?;
-    let queued = queue_content_in(&mut tx, session, report, stale, &report.body, (None, None), true).await?;
-    tx.commit().await?;
-    Ok(queued)
+    queue_delivery(pool, session, report, stale, &report.body, None).await
 }
 
 /// How long an identical text to the same session is not posted again.
@@ -917,7 +899,7 @@ pub(crate) async fn queue_delivery_in(
     text: &str,
     obligation: Option<&str>,
 ) -> Result<(Decision, Option<i64>)> {
-    queue_content_in(conn, session, report, stale, text, (obligation, None), false).await
+    queue_content_in(conn, session, report, stale, text, (obligation, None)).await
 }
 
 pub(crate) async fn queue_card_in(
@@ -928,7 +910,7 @@ pub(crate) async fn queue_card_in(
     text: &str,
     blocks: &[serde_json::Value],
 ) -> Result<(Decision, Option<i64>)> {
-    queue_content_in(conn, session, report, stale, text, (None, Some(blocks)), false).await
+    queue_content_in(conn, session, report, stale, text, (None, Some(blocks))).await
 }
 
 async fn queue_content_in(
@@ -938,10 +920,9 @@ async fn queue_content_in(
     stale: bool,
     text: &str,
     content: (Option<&str>, Option<&[serde_json::Value]>),
-    check_identical: bool,
 ) -> Result<(Decision, Option<i64>)> {
     let (obligation, blocks) = content;
-    let decision = submit_in(conn, report, stale, check_identical.then_some((session, text))).await?;
+    let decision = submit_in(conn, report, stale).await?;
     let mut outbox_id = None;
     let deferred = decision == Decision::Digest && blocks.is_some();
     if decision == Decision::Sent || deferred {
@@ -1887,38 +1868,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn three_identical_notices_within_a_minute_yield_one_outbox_row() {
+    async fn distinct_events_sharing_text_are_both_posted_and_a_same_event_repeat_is_not() {
         let pool = crate::storage::memory().await.unwrap();
         let body = "서버 인증서가 만료되었습니다. 갱신을 확인해 주세요.";
-        // Three producers raise the same text under three topics within a minute.
-        let mut verdicts = Vec::new();
-        for topic in ["a", "b", "c"] {
-            verdicts.push(queue(&pool, "owner", &action(&format!("cert:{topic}"), body), false).await.unwrap().0);
-        }
-        assert_eq!(verdicts, [Decision::Sent, Decision::Duplicate, Decision::Duplicate]);
-        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox").fetch_one(&pool).await.unwrap();
-        assert_eq!(rows, 1);
-        assert_eq!(decisions(&pool).await, ["sent", "duplicate", "duplicate"]);
-        assert!(recent_identical(&pool, "owner", body, IDENTICAL_WINDOW).await.unwrap());
-        // The same text to another session is not a repeat.
-        assert!(!recent_identical(&pool, "other", body, IDENTICAL_WINDOW).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn two_different_notices_within_ten_minutes_are_both_posted() {
-        let pool = crate::storage::memory().await.unwrap();
-        let first = action("cert:a", "서버 인증서가 만료되었습니다. 갱신을 확인해 주세요.");
-        let second = action("cert:b", "백업 디스크가 가득 찼습니다. 정리를 확인해 주세요.");
-        assert_eq!(queue(&pool, "owner", &first, false).await.unwrap().0, Decision::Sent);
-        assert_eq!(queue(&pool, "owner", &second, false).await.unwrap().0, Decision::Sent);
+        // Two items with their own identity share a sentence: both reach the owner.
+        assert_eq!(queue(&pool, "owner", &action("cert:a", body), false).await.unwrap().0, Decision::Sent);
+        assert_eq!(queue(&pool, "owner", &action("cert:b", body), false).await.unwrap().0, Decision::Sent);
+        // The same item raised again with nothing changed is a duplicate.
+        assert_eq!(queue(&pool, "owner", &action("cert:a", body), false).await.unwrap().0, Decision::Duplicate);
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox").fetch_one(&pool).await.unwrap();
         assert_eq!(rows, 2);
-        // An identical text older than the window is posted again.
+        // recent_identical sees the text in this session only, and only inside the window.
+        assert!(recent_identical(&pool, "owner", body, IDENTICAL_WINDOW).await.unwrap());
+        assert!(!recent_identical(&pool, "other", body, IDENTICAL_WINDOW).await.unwrap());
         sqlx::query("UPDATE chat_outbox SET created_at = ?")
             .bind((Utc::now() - chrono::Duration::minutes(11)).to_rfc3339())
             .execute(&pool).await.unwrap();
-        let later = action("cert:c", "서버 인증서가 만료되었습니다. 갱신을 확인해 주세요.");
-        assert_eq!(queue(&pool, "owner", &later, false).await.unwrap().0, Decision::Sent);
+        assert!(!recent_identical(&pool, "owner", body, IDENTICAL_WINDOW).await.unwrap());
     }
 
     async fn obligation(pool: &SqlitePool, id: &str) -> (String, Option<String>) {
