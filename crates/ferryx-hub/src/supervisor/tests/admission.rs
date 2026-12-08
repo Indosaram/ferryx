@@ -947,7 +947,7 @@ async fn a_lane_with_no_installed_agent_is_held_and_types_nothing() {
         matches!(
             &results[..],
             [DispatchResult::Held { state: RunState::Degraded, detail, .. }]
-                if detail.starts_with("LAUNCH_FAILED:") && detail.contains(AGENT_LAUNCH_UNAVAILABLE)
+                if detail.starts_with("LAUNCH_FAILED_CONFIG:") && detail.contains(AGENT_LAUNCH_UNAVAILABLE)
         ),
         "{results:?}"
     );

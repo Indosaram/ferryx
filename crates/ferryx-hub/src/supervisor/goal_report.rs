@@ -195,6 +195,131 @@ fn session_of(
     }
 }
 
+/// Where a goal's reports go: the conversation its request came from, or the app transcript.
+enum Origin {
+    /// The app transcript; `phone` when the request came from the phone (its report is pushed).
+    App { phone: bool },
+    /// The chat channel and thread of a bound Slack or Discord request.
+    Chat {
+        provider: ChannelProvider,
+        channel_id: String,
+        thread_id: String,
+        source_message_id: String,
+    },
+}
+
+/// The origin of the request that admitted `goal_id`. A goal with no request, or a chat request
+/// whose binding is gone, reports in the app transcript, which is always the owner's.
+async fn origin_of(pool: &SqlitePool, goal_id: &str) -> Result<Origin, SupervisorError> {
+    let origin: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT source_adapter, source_message_id, channel_binding_id
+         FROM supervisor_requests WHERE goal_id = ? ORDER BY id LIMIT 1",
+    )
+    .bind(goal_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((adapter, source_message_id, binding)) = origin else {
+        return Ok(Origin::App { phone: false });
+    };
+    let binding = match binding {
+        None => None,
+        Some(binding_id) => sqlx::query_as::<_, (String, String, String)>(
+            "SELECT provider, channel_id, thread_id FROM supervisor_channel_bindings
+             WHERE binding_id = ?",
+        )
+        .bind(&binding_id)
+        .fetch_optional(pool)
+        .await?,
+    };
+    let provider = ChannelProvider::from_str(&adapter)?;
+    let chat_origin = binding.filter(|_| {
+        !matches!(
+            provider,
+            ChannelProvider::Desktop
+                | ChannelProvider::Phone
+                | ChannelProvider::Cli
+                | ChannelProvider::Mcp
+                | ChannelProvider::Import
+        )
+    });
+    let Some((provider_text, channel_id, thread_id)) = chat_origin else {
+        return Ok(Origin::App {
+            phone: provider == ChannelProvider::Phone,
+        });
+    };
+    Ok(Origin::Chat {
+        provider: ChannelProvider::from_str(&provider_text)?,
+        channel_id,
+        thread_id,
+        source_message_id,
+    })
+}
+
+/// The key of the line announcing automatic retry `attempt` of `goal_id`: its transcript request
+/// id and its chat topic, so the line is written once per attempt.
+pub fn retry_key(goal_id: &str, attempt: u32) -> String {
+    format!("goal-retry:{goal_id}:a{attempt}")
+}
+
+/// Tells the conversation `goal_id` came from that automatic retry `attempt` started, once per
+/// attempt: queued into the same chat thread through the owner alert outbox, or written to the
+/// app transcript. Returns whether something new was written.
+pub async fn report_retry(
+    pool: &SqlitePool,
+    goal_id: &str,
+    attempt: u32,
+) -> Result<bool, SupervisorError> {
+    let key = retry_key(goal_id, attempt);
+    let body = format!(
+        "Retrying after a setup error (attempt {attempt} of {})",
+        super::AUTO_RETRY_LIMIT
+    );
+    let origin = origin_of(pool, goal_id).await?;
+    let (provider, channel_id, thread_id, source_message_id) = match origin {
+        Origin::App { .. } => return append_transcript(pool, &key, &body, None).await,
+        Origin::Chat {
+            provider,
+            channel_id,
+            thread_id,
+            source_message_id,
+        } => (provider, channel_id, thread_id, source_message_id),
+    };
+    let goal = super::goal_of(pool, goal_id)
+        .await?
+        .ok_or_else(|| SupervisorError::NotFound {
+            kind: "goal",
+            id: goal_id.to_owned(),
+        })?;
+    let session = session_of(provider, &channel_id, &thread_id, &goal.owner_principal);
+    let mut report = Report::new(
+        Uuid::new_v4().to_string(),
+        "supervisor-goal",
+        &key,
+        Salience::Result,
+        &body,
+    )
+    .with_state(&key)
+    .with_origin(&source_message_id);
+    report.reply_to_owner = true;
+    let (_, outbox_id) = crate::report_gate::queue_delivery(
+        pool,
+        &session.storage_key(),
+        &report,
+        false,
+        &body,
+        None,
+    )
+    .await
+    .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
+    let Some(outbox_id) = outbox_id else {
+        return Ok(false);
+    };
+    crate::owner_alert::post_queued(pool, outbox_id, &session.storage_key(), &body)
+        .await
+        .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
+    Ok(true)
+}
+
 /// Report the settle of `goal_id` in the conversation it came from, once. Returns whether
 /// something new was written; `false` when the goal is not settled, when it is already reported,
 /// or when the report would be empty.
@@ -236,49 +361,23 @@ pub async fn report_settled(pool: &SqlitePool, goal_id: &str) -> Result<bool, Su
         return Ok(false);
     }
     let key = report_key(goal_id, goal.revision, goal.run_state);
-    let origin: Option<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT source_adapter, source_message_id, channel_binding_id
-         FROM supervisor_requests WHERE goal_id = ? ORDER BY id LIMIT 1",
-    )
-    .bind(goal_id)
-    .fetch_optional(pool)
-    .await?;
     let notice = ReportNotice {
         goal_id: goal_id.to_owned(),
         state: goal.run_state,
         title: title.clone(),
     };
-    let Some((adapter, source_message_id, binding)) = origin else {
-        // A goal with no request is not reachable from a conversation: report it in the app
-        // transcript, which is always the owner's.
-        return append_transcript(pool, &key, &body, None).await;
-    };
-    let binding = match binding {
-        None => None,
-        Some(binding_id) => sqlx::query_as::<_, (String, String, String)>(
-            "SELECT provider, channel_id, thread_id FROM supervisor_channel_bindings
-             WHERE binding_id = ?",
-        )
-        .bind(&binding_id)
-        .fetch_optional(pool)
-        .await?,
-    };
-    let provider = ChannelProvider::from_str(&adapter)?;
-    let chat_origin = binding.filter(|_| {
-        !matches!(
+    let origin = origin_of(pool, goal_id).await?;
+    let (provider, channel_id, thread_id, source_message_id) = match origin {
+        Origin::App { phone } => {
+            return append_transcript(pool, &key, &body, phone.then_some(notice)).await;
+        }
+        Origin::Chat {
             provider,
-            ChannelProvider::Desktop
-                | ChannelProvider::Phone
-                | ChannelProvider::Cli
-                | ChannelProvider::Mcp
-                | ChannelProvider::Import
-        )
-    });
-    let Some((provider_text, channel_id, thread_id)) = chat_origin else {
-        let push = (provider == ChannelProvider::Phone).then_some(notice);
-        return append_transcript(pool, &key, &body, push).await;
+            channel_id,
+            thread_id,
+            source_message_id,
+        } => (provider, channel_id, thread_id, source_message_id),
     };
-    let provider = ChannelProvider::from_str(&provider_text)?;
     let session = session_of(provider, &channel_id, &thread_id, &goal.owner_principal);
     let already: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM supervisor_goal_reports
