@@ -1,10 +1,13 @@
-import { Columns2, GitCommitHorizontal, MessageSquare, Pencil, Plus, RefreshCw, Rows2, Trash2, Upload } from "lucide-react";
+import { Bot, Columns2, GitCommitHorizontal, MessageSquare, Pencil, Plus, RefreshCw, Rows2, Trash2, Upload } from "lucide-react";
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { cn } from "../lib/cn";
+import { agentDisplayNameForType, normalizeTerminalTitle } from "../lib/agentTitle";
 import {
   addNote,
+  clearNotes,
   deleteNote,
+  formatDiffNotes,
   MAX_NOTE_EXCERPT_LINES,
   updateNoteBody,
   useDiffNotes,
@@ -12,18 +15,26 @@ import {
   type DiffNoteDraft,
 } from "../lib/diffNotes";
 import { highlightLines } from "../lib/previewHighlight";
+import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
+import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
+import { HAND_OFF_AGENT } from "../lib/supervisorPanel/prLane";
+import { staticTabLabel } from "../lib/tabTitle";
 import {
   commitWorktree,
+  deliverToAgent,
   getWorktreeDiff,
   getChangesStatus,
   pushWorktree,
+  spawnAgent,
   stageWorktreePaths,
   toIpcError,
   unstageWorktreePaths,
   type ChangesTarget,
   type GitDiffScope,
 } from "../lib/tauri";
-import type { DirtyFile, StructuredIpcError, WorktreeIdentity } from "../lib/types";
+import { isTerminalTab, type DirtyFile, type StructuredIpcError, type WorktreeIdentity } from "../lib/types";
+import { listWorkspaceSnapshots } from "../state/workspaceSnapshotCache";
+import { normalizeWorktreePath } from "./sidebar/sidebarSupervisor";
 import { SegmentedControl } from "./ui/SegmentedControl";
 
 export type ChangesPanelProps = {
@@ -772,15 +783,130 @@ function NoteEditor({
   );
 }
 
+const AGENT_NOTES_PREFIX = "Review notes on this worktree's diff:\n\n";
+
+type AgentTarget = { backendSessionId: string; title: string };
+
+/**
+ * Live agent panes in this worktree, read from every local workspace store snapshot at send
+ * time: a session with a real (non-standby) backend id and a detected agent type. SSH and paired
+ * workspaces are skipped, because a delivery goes to this machine's daemon. Titles are the pane's
+ * live terminal title, else its tab label, else the agent's name.
+ */
+function liveAgentTargets(worktreePath: string): AgentTarget[] {
+  const targets: AgentTarget[] = [];
+  const wanted = normalizeWorktreePath(worktreePath);
+  for (const [workspaceId, state] of listWorkspaceSnapshots()) {
+    if (isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId)) continue;
+    const tabLabels = new Map<string, string>();
+    for (const tab of state.layout.tabs) {
+      if (!isTerminalTab(tab)) continue;
+      const leafSessions = Object.values(state.layout.layoutsByTabId[tab.id]?.sessionIdsByLeafId ?? {});
+      for (const sessionId of [tab.sessionId, ...leafSessions]) {
+        if (!tabLabels.has(sessionId)) tabLabels.set(sessionId, staticTabLabel(tab));
+      }
+    }
+    for (const [sessionId, session] of Object.entries(state.sessions)) {
+      const backendSessionId = session.backendSessionId;
+      if (!session.worktreePath || normalizeWorktreePath(session.worktreePath) !== wanted) continue;
+      if (!backendSessionId || isStandbyBackendSessionId(backendSessionId)) continue;
+      if (!session.agentType || session.lifecycle === "exited" || session.lifecycle === "failed") continue;
+      const liveTitle = normalizeTerminalTitle(state.activityBySessionId?.[sessionId]?.title ?? "");
+      const title = liveTitle || tabLabels.get(sessionId) || agentDisplayNameForType(session.agentType) || session.agentType;
+      targets.push({ backendSessionId, title });
+    }
+  }
+  return targets;
+}
+
 /** Every note on this worktree, across files, with edit and delete. The header row holds the bar's actions. */
 function DiffNotesBar({ worktreePath, notes }: { worktreePath: string; notes: readonly DiffNote[] }) {
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+  const [picker, setPicker] = useState<AgentTarget[] | null>(null);
+  const [sendError, setSendError] = useState<StructuredIpcError | null>(null);
+  // One request id per (target, text): a retry of the same send reuses it so the daemon
+  // deduplicates it; a changed note or another target is a new send.
+  const attempt = useRef<{ key: string; requestId: string } | null>(null);
+
+  const send = async (target: AgentTarget | null) => {
+    if (sending) return;
+    const text = AGENT_NOTES_PREFIX + formatDiffNotes(notes);
+    const key = `${target?.backendSessionId ?? "spawn"}\u0000${text}`;
+    if (attempt.current?.key !== key) attempt.current = { key, requestId: crypto.randomUUID() };
+    const { requestId } = attempt.current;
+    setPicker(null);
+    setSending(true);
+    setSendError(null);
+    try {
+      if (target) {
+        const { delivery } = await deliverToAgent({ sessionId: target.backendSessionId, text, requestId });
+        // `notReady` typed nothing: keep the notes and the request id so "Send" can be retried.
+        if (delivery.stage === "notReady") {
+          setSendError({ code: delivery.code, message: "The agent is busy, try again when it is idle.", details: {} });
+          return;
+        }
+      } else {
+        // A spawn reply names the new pane and has no stage: resolving means the pane opened.
+        await spawnAgent({ agent: HAND_OFF_AGENT, cwd: worktreePath, prompt: text, requestId });
+      }
+      attempt.current = null;
+      clearNotes(worktreePath);
+    } catch (error) {
+      setSendError(toIpcError(error));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const sendToAgent = () => {
+    const targets = liveAgentTargets(worktreePath);
+    if (targets.length > 1) {
+      setSendError(null);
+      setPicker(targets);
+      return;
+    }
+    void send(targets[0] ?? null);
+  };
+
   if (notes.length === 0) return null;
   return (
     <section aria-label="Notes" data-testid="diff-notes-bar" className="max-h-48 shrink-0 overflow-y-auto border-b border-border bg-muted/20 px-3 py-1.5 text-xs scrollbar-sleek">
       <div className="flex h-6 items-center gap-2">
         <h3 className="flex-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Notes ({notes.length})</h3>
+        <button
+          type="button"
+          onClick={sendToAgent}
+          disabled={sending}
+          className="inline-flex h-6 items-center gap-1 rounded-md bg-primary px-2 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:pointer-events-none disabled:opacity-50"
+        >
+          <Bot className="size-3.5" />
+          {sending ? "Sending..." : "Send to agent"}
+        </button>
       </div>
+      {picker ? (
+        <div role="group" aria-label="Choose an agent" className="mb-1 flex flex-wrap items-center gap-1 rounded border border-border bg-background px-2 py-1">
+          <span className="text-[11px] text-muted-foreground">Several agents run in this worktree:</span>
+          {picker.map((target) => (
+            <button
+              key={target.backendSessionId}
+              type="button"
+              onClick={() => void send(target)}
+              className="h-6 max-w-56 truncate rounded-md border border-input px-2 text-xs hover:bg-accent"
+            >
+              {target.title}
+            </button>
+          ))}
+          <button type="button" onClick={() => setPicker(null)} className="h-6 rounded-md px-2 text-xs text-muted-foreground hover:bg-accent">
+            Cancel
+          </button>
+        </div>
+      ) : null}
+      {sendError ? (
+        <div role="alert" data-testid="diff-notes-send-error" data-error-code={sendError.code} className="mb-1 rounded border border-destructive/40 bg-destructive/10 px-2 py-1 text-destructive">
+          Not sent ({sendError.code}): {sendError.message}
+        </div>
+      ) : null}
       <ul className="m-0 list-none p-0">
         {notes.map((note) => (
           <li key={note.id} data-testid="diff-note" className="py-1">

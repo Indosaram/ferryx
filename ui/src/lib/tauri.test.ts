@@ -14,6 +14,7 @@ vi.mock("@tauri-apps/api/event", () => events);
 
 import {
   attachTerminal,
+  deliverToAgent,
   dispatchNotification,
   probeNotificationDelivery,
   createWorktree,
@@ -245,6 +246,14 @@ describe("Tauri IPC wrapper contract", () => {
     core.invoke.mockResolvedValueOnce([RUST_ADOPT_PAYLOAD, { bogus: true }]);
     await expect(takePendingWindowAdoptions()).resolves.toEqual([RUST_ADOPT_PAYLOAD]);
     expect(core.invoke).toHaveBeenCalledWith("cmd_window_take_pending_adoptions", undefined);
+  });
+  it("delivers to an agent through cmd_agent_deliver with camelCase arguments", async () => {
+    core.invoke.mockReset();
+    core.isTauri.mockReturnValue(true);
+    const reply = { delivery: { stage: "started", requestId: "r1", sessionId: "pane-1", runId: "run-1" } };
+    core.invoke.mockResolvedValueOnce(reply);
+    await expect(deliverToAgent({ sessionId: "pane-1", text: "notes", requestId: "r1" })).resolves.toEqual(reply);
+    expect(core.invoke).toHaveBeenCalledExactlyOnceWith("cmd_agent_deliver", { sessionId: "pane-1", text: "notes", requestId: "r1" });
   });
   it("moves sessions through cmd_window_move_sessions with camelCase arguments", async () => {
     core.invoke.mockReset();

@@ -2,6 +2,9 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { clearNotes, formatDiffNotes, getNotes } from "../lib/diffNotes";
+import type { TerminalSession } from "../lib/types";
+import { clearWorkspaceSnapshot, setWorkspaceSnapshot } from "../state/workspaceSnapshotCache";
+import type { WorkspaceState } from "../state/workspaceStore";
 import { ChangesPanel, groupChanges } from "./ChangesPanel";
 
 const core = vi.hoisted(() => ({
@@ -423,5 +426,167 @@ describe("ChangesPanel line notes", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add note on old line 2" }));
     writeNote("split note");
     expect(getNotes(WT_PATH)).toMatchObject([{ filePath: "README.md", side: "old", startLine: 2, endLine: 2, lineText: "-old line" }]);
+  });
+});
+
+describe("ChangesPanel send notes to agent", () => {
+  const WT_PATH = "/repo/wt/feature";
+  const PREFIX = "Review notes on this worktree's diff:\n\n";
+  let agentReply: (command: string) => Promise<unknown>;
+  const started = { delivery: { stage: "started", requestId: "r", sessionId: "s", runId: "run-1" } };
+  const reply = async (command: string) =>
+    command === "cmd_agent_deliver" ? started : { session: { sessionId: "spawned", agent: "claude", parent: null, depth: 0, name: null } };
+
+  const agentSession = (id: string, backendSessionId: string | null, overrides: Partial<TerminalSession> = {}): TerminalSession => ({
+    id,
+    cwd: WT_PATH,
+    worktreePath: WT_PATH,
+    workspaceId: "workspace-main",
+    worktree,
+    backendSessionId,
+    lifecycle: "running",
+    agentType: "claude",
+    ...overrides,
+  });
+
+  const seedSessions = (sessions: TerminalSession[], workspaceId = "workspace-main") => {
+    setWorkspaceSnapshot(workspaceId, {
+      workspaceId,
+      worktrees: [],
+      activeWorktreePath: WT_PATH,
+      sessions: Object.fromEntries(sessions.map((session) => [session.id, session])),
+      layout: { tabs: [], activeTabId: null, layoutsByTabId: {} },
+      unreadTabIds: {},
+      unreadWorktreePaths: {},
+    } as WorkspaceState);
+  };
+
+  beforeEach(() => {
+    core.invoke.mockReset();
+    clearNotes(WT_PATH);
+    clearWorkspaceSnapshot();
+    agentReply = reply;
+    core.invoke.mockImplementation(async (command: string, args?: { request?: Record<string, unknown> }) => {
+      switch (command) {
+        case "cmd_worktree_changes_status":
+          return { isDirty: true, files: [{ statusCode: " M", path: "README.md" }] };
+        case "cmd_worktree_diff":
+          return README_PATCH;
+        case "cmd_agent_deliver":
+        case "cmd_agent_spawn":
+          return agentReply(command);
+        default:
+          throw new Error(`unexpected command ${command} ${JSON.stringify(args)}`);
+      }
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    clearNotes(WT_PATH);
+    clearWorkspaceSnapshot();
+  });
+
+  const addOneNote = async () => {
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Add note on new line 2" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Note" }), { target: { value: "rename this" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    return PREFIX + formatDiffNotes(getNotes(WT_PATH));
+  };
+
+  const agentCalls = () => core.invoke.mock.calls.filter(([command]) => command === "cmd_agent_deliver" || command === "cmd_agent_spawn");
+
+  it("delivers to the one live local agent in the worktree and clears the notes", async () => {
+    seedSessions([
+      // The same worktree written with a trailing slash and a doubled separator still matches.
+      agentSession("pane-agent", "backend-agent", { worktreePath: "/repo//wt/feature/" }),
+      agentSession("pane-shell", "backend-shell", { agentType: null }),
+      agentSession("pane-other", "backend-other", { worktreePath: "/repo/wt/other" }),
+      agentSession("pane-exited", "backend-exited", { lifecycle: "exited" }),
+    ]);
+    // Same path on an SSH host and on a paired computer: not this machine's panes.
+    seedSessions([agentSession("pane-ssh", "backend-ssh")], "ssh:devbox");
+    seedSessions([agentSession("pane-paired", "backend-paired")], "daemon:laptop");
+    const text = await addOneNote();
+
+    fireEvent.click(screen.getByRole("button", { name: "Send to agent" }));
+
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Notes" })).toBeNull());
+    expect(agentCalls()).toEqual([
+      ["cmd_agent_deliver", { sessionId: "backend-agent", text, requestId: expect.any(String) }],
+    ]);
+    expect(text).toContain("File: README.md");
+    expect(text).toContain('User comment: "rename this"');
+    expect(getNotes(WT_PATH)).toEqual([]);
+  });
+
+  it("spawns the hand-off agent in the worktree with the notes as its prompt when no agent runs", async () => {
+    seedSessions([agentSession("pane-gone", null)]);
+    const text = await addOneNote();
+
+    fireEvent.click(screen.getByRole("button", { name: "Send to agent" }));
+
+    await waitFor(() => expect(getNotes(WT_PATH)).toEqual([]));
+    expect(agentCalls()).toEqual([
+      ["cmd_agent_spawn", { agent: "claude", cwd: WT_PATH, prompt: text, requestId: expect.any(String) }],
+    ]);
+  });
+
+  it("keeps the notes and shows the error code when the send is refused, and retries with the same request id", async () => {
+    seedSessions([agentSession("pane-agent", "backend-agent")]);
+    agentReply = () => Promise.reject({ code: "FORBIDDEN", message: "agent control is off", details: {} });
+    await addOneNote();
+
+    fireEvent.click(screen.getByRole("button", { name: "Send to agent" }));
+
+    const alert = await screen.findByTestId("diff-notes-send-error");
+    expect(alert.getAttribute("data-error-code")).toBe("FORBIDDEN");
+    expect(alert).toHaveTextContent("agent control is off");
+    expect(getNotes(WT_PATH)).toHaveLength(1);
+    expect(screen.getByRole("region", { name: "Notes" })).toHaveTextContent("Notes (1)");
+
+    agentReply = reply;
+    fireEvent.click(screen.getByRole("button", { name: "Send to agent" }));
+    await waitFor(() => expect(getNotes(WT_PATH)).toEqual([]));
+    const [first, second] = agentCalls().map(([, args]) => (args as { requestId: string }).requestId);
+    expect(second).toBe(first);
+  });
+
+  it("keeps the notes and shows PANE_NOT_READY when the agent is busy, then retries with the same request id", async () => {
+    seedSessions([agentSession("pane-agent", "backend-agent")]);
+    agentReply = async () => ({ delivery: { stage: "notReady", requestId: "r", sessionId: "backend-agent", code: "PANE_NOT_READY" } });
+    await addOneNote();
+
+    fireEvent.click(screen.getByRole("button", { name: "Send to agent" }));
+
+    const alert = await screen.findByTestId("diff-notes-send-error");
+    expect(alert.getAttribute("data-error-code")).toBe("PANE_NOT_READY");
+    expect(alert).toHaveTextContent("busy, try again");
+    expect(getNotes(WT_PATH)).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Send to agent" })).toBeEnabled();
+
+    agentReply = reply;
+    fireEvent.click(screen.getByRole("button", { name: "Send to agent" }));
+    await waitFor(() => expect(getNotes(WT_PATH)).toEqual([]));
+    const ids = agentCalls().map(([, args]) => (args as { requestId: string }).requestId);
+    expect(ids).toHaveLength(2);
+    expect(ids[1]).toBe(ids[0]);
+  });
+
+  it("asks which agent to use when several run in the worktree", async () => {
+    seedSessions([
+      agentSession("pane-a", "backend-a"),
+      agentSession("pane-b", "backend-b", { agentType: "codex" }),
+    ]);
+    await addOneNote();
+
+    fireEvent.click(screen.getByRole("button", { name: "Send to agent" }));
+    const picker = screen.getByRole("group", { name: "Choose an agent" });
+    expect(agentCalls()).toEqual([]);
+    fireEvent.click(within(picker).getByRole("button", { name: "Codex" }));
+
+    await waitFor(() => expect(getNotes(WT_PATH)).toEqual([]));
+    expect(agentCalls()).toEqual([["cmd_agent_deliver", expect.objectContaining({ sessionId: "backend-b" })]]);
   });
 });

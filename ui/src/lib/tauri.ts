@@ -677,6 +677,30 @@ export async function spawnAgent(request: {
 }
 
 /**
+ * What a delivery learned (`DeliveryReport` in `src-tauri/src/agent_control/delivery.rs`).
+ * `started`: the pane started a turn only this request can have caused. `accepted`: the text
+ * was typed but no start attributable to it was seen; never resend it. `notReady`: nothing was
+ * typed because the pane was busy, so the same send can be tried again.
+ */
+export type AgentDeliveryReport =
+  | { stage: "started"; requestId: string; sessionId: string; runId: string }
+  | { stage: "accepted"; requestId: string; sessionId: string; code: string }
+  | { stage: "notReady"; requestId: string; sessionId: string; code: string };
+
+/**
+ * Type text into a live agent pane (agent control `Deliver`). `requestId` makes the daemon
+ * deduplicate a retry, so the same send is never delivered twice.
+ */
+export async function deliverToAgent(request: {
+  sessionId: string;
+  text: string;
+  requestId: string;
+}): Promise<{ delivery: AgentDeliveryReport }> {
+  if (!isTauri()) throw toIpcError(new Error("The supervisor is reachable only in the desktop app"));
+  return invokeCommand<{ delivery: AgentDeliveryReport }>("cmd_agent_deliver", request);
+}
+
+/**
  * Panel writes. Each names the Tauri command `docs/plans/SUPERVISOR_PANEL_CONTRACT.md` fixes for
  * it; none of them is registered in `src-tauri` on every build, and a missing command rejects
  * (never resolves), so the caller shows the failure instead of a success that did not happen.

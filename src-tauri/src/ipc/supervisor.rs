@@ -446,6 +446,29 @@ pub async fn cmd_agent_spawn(
     control_result(daemon_client.send_request(request).await?)
 }
 
+/// Deliver text to a live agent pane on this machine (agent control `Deliver`). `request_id`
+/// makes a retry deduplicate, so the same send is never typed into the pane twice. The reply is
+/// `{ delivery }` with its stage; `observe_ms: 0` waits the default turn-start deadline.
+#[tauri::command]
+pub async fn cmd_agent_deliver(
+    daemon_client: tauri::State<'_, Arc<DaemonClient>>,
+    session_id: String,
+    text: String,
+    request_id: String,
+) -> Result<serde_json::Value, IpcError> {
+    control_result(daemon_client.send_request(deliver_request(session_id, text, request_id)).await?)
+}
+
+fn deliver_request(session_id: String, text: String, request_id: String) -> DaemonRequest {
+    DaemonRequest::AgentControl {
+        request: AgentControlOp::Deliver { session_id, text, request_id, observe_ms: 0 },
+        host_id: None,
+        // The owner's own send: never a supervisor request, so it carries no lease fence.
+        supervisor_fence: None,
+        supervisor_account: None,
+    }
+}
+
 /// Runs automatic supervisor setup in the daemon-hosted hub; returns the fresh SetupStatus.
 #[tauri::command]
 pub async fn cmd_supervisor_setup_run(
@@ -790,6 +813,26 @@ mod tests {
         let error = hub_start_from(standby).unwrap_err();
         assert_eq!(error.code, IpcErrorCode::Custom("SUPERVISOR_STANDBY".into()));
         assert_eq!(error.details, Some(serde_json::json!({"holderMachineId": "mach-b", "holderLabel": "Laptop B"})));
+    }
+
+    #[test]
+    fn a_deliver_is_a_local_unfenced_agent_control_deliver_with_the_default_turn_start_wait() {
+        let request = deliver_request("pane-1".into(), "Review notes".into(), "r1".into());
+        let DaemonRequest::AgentControl { request, host_id, supervisor_fence, supervisor_account } = request else {
+            panic!("a deliver is an agent control request");
+        };
+        assert_eq!(
+            request,
+            AgentControlOp::Deliver {
+                session_id: "pane-1".into(),
+                text: "Review notes".into(),
+                request_id: "r1".into(),
+                observe_ms: 0,
+            }
+        );
+        assert_eq!(host_id, None);
+        assert!(supervisor_fence.is_none());
+        assert!(supervisor_account.is_none());
     }
 
     #[test]
