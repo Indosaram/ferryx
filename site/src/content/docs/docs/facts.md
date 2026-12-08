@@ -77,8 +77,8 @@ Detection drives the pane status indicator, notifications, and the macOS Dock at
 
 | Fact | Value | Source |
 | :--- | :--- | :--- |
-| Managed worktree path | `.orca-worktrees/<workspace-id>/<slug>` inside the repository | `src-tauri/src/worktree/manager.rs` |
-| Branch naming | `orca/<workspace-id>/<slug>` | `src-tauri/src/worktree/` |
+| Managed worktree path | `.ferryx-worktrees/<workspace-id>/<slug>` inside the repository | `src-tauri/src/worktree/naming.rs` |
+| Branch naming | `<prefix>/<workspace-id>/<slug>`; the prefix defaults to `ferryx` and is set per repository. A repository that already has `.orca-worktrees` (the older location, instead of `.ferryx-worktrees`) keeps the `orca` prefix and that directory unless you set a prefix | `src-tauri/src/worktree/naming.rs` |
 | Path safety | Managed worktree paths are jailed to the repository root | `src-tauri/src/worktree/` |
 
 The application manages worktree creation, naming, and removal using these conventions.
@@ -91,6 +91,7 @@ The application manages worktree creation, naming, and removal using these conve
 | Transport | Unix domain socket on Unix; loopback TCP on Windows | `src-tauri/src/daemon/` |
 | Output buffer | 512 KiB ring buffer per session with monotonic sequence numbers | `src-tauri/src/terminal/output_hub.rs` |
 | Reconnect behaviour | Missed output is replayed; if the buffer wrapped, the client is told there is a gap instead of being shown a corrupted transcript | `src-tauri/src/terminal/output_hub.rs` |
+| After a daemon or host restart | Processes do not survive. The conversation of a supported agent can be resumed in a new pane: <!-- agents:resumable -->`claude`, `codex`, `antigravity`, `opencode`, `pi`, `prime-agent`, `mimo-code`, `droid`, `grok`, `devin`, `omp`, `omo`, `kimi`, `gjc`, `copilot`, `cursor`, `cursor-agent`, `cline`, `crush`, and `maho`<!-- /agents:resumable --> | `ui/src/lib/agentResume.ts` (`RESUMABLE_TUI_AGENTS`) |
 
 Closing or reloading the desktop window does not kill running agent processes while their daemon
 remains alive. Stopping the daemon or rebooting its host can end live PTYs.
@@ -104,6 +105,8 @@ remains alive. Stopping the daemon or rebooting its host can end live PTYs.
 | Mobile terminal | Custom DOM grid, no xterm.js dependency | `ui/src/remote/` |
 | Off-LAN access | Configurable outbound relay tunnel; no inbound SSH port or public IP required | `src-tauri/src/remote/` |
 | Paired machine path | Relay first; a live session upgrades to a direct QUIC path (UDP, IPv4) when both sides trust each other, and falls back to the relay on loss | `src-tauri/src/paired_host/`, `src-tauri/src/terminal/paired_runtime.rs` |
+| Relay encryption | Relay traffic is end-to-end encrypted with `Noise_IK_25519_ChaChaPoly_BLAKE2s`, and the relay refuses plaintext by default. Devices paired by PIN have no attach key and are told to re-pair ([security](/docs/security/)) | `src-tauri/src/remote/attach_crypto.rs`, `src-tauri/src/remote/relay_server.rs` |
+| Direct path | End-to-end encrypted between the two machines; the relay only carries the signed offer and answer. The account service is part of the trust root unless you pin keys manually ([security](/docs/security/#the-relay-host-is-part-of-the-trust-root)) | `src-tauri/src/paired_host/` |
 
 A terminal exposed over a network is a shell on your machine. Keep remote access off unless you need
 it, and prefer a trusted network path.

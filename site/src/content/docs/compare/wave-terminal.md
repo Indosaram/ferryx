@@ -32,7 +32,7 @@ Project links: [waveterm.dev](https://waveterm.dev/) and [github.com/wavetermdev
 
 Ferryx is designed around running multiple coding agents in parallel, each isolated in its own git worktree. Concretely:
 
-- Git worktree isolation: each managed worktree lives in `.orca-worktrees/wt-<slug>` on a branch named `orca/<workspace-id>/<slug>`.
+- Git worktree isolation: each managed worktree lives in `.ferryx-worktrees/<workspace-id>/<slug>` on a branch named `ferryx/<workspace-id>/<slug>`.
 - A headless Rust PTY daemon owns the pseudoterminals. Closing or reloading the GUI doesn't kill running agent processes.
 - Output is buffered in a ring buffer with monotonic sequence numbers, so a reconnect replays what you missed.
 - Terminal parsing runs through libghostty-vt, with GPU rendering via WGPU on a native child surface.
@@ -53,7 +53,7 @@ The [technical architecture](/docs/architecture/) page goes deeper on the intern
 The differences come down to architecture and scope, not to one tool being better:
 
 - Different job. Wave optimizes for one powerful workspace terminal that sees your files. Ferryx optimizes for many parallel agents, each isolated in its own git worktree.
-- Worktree isolation. Ferryx gives every managed checkout its own worktree under `.orca-worktrees/wt-<slug>` and its own `orca/<workspace-id>/<slug>` branch, so agents don't fight over one directory. Worktree orchestration isn't part of Wave's documented feature set.
+- Worktree isolation. Ferryx gives every managed checkout its own worktree under `.ferryx-worktrees/<workspace-id>/<slug>` and its own `ferryx/<workspace-id>/<slug>` branch, so agents don't fight over one directory. Worktree orchestration isn't part of Wave's documented feature set.
 - Process survival. Ferryx's headless Rust PTY daemon owns the pseudoterminals, so agent processes keep running when the GUI closes or reloads, and the ring buffer replays missed output on reconnect. That design exists because long agent runs shouldn't die with their window.
 - Implementation. Ferryx is Rust and Tauri v2 with no Electron, parses terminal output through libghostty-vt, and renders with WGPU on a native child surface. Wave is a Go application. We list these as architecture facts, not as a performance claim.
 

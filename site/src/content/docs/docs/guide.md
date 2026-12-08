@@ -34,8 +34,8 @@ workspaces and ⌘B shows or hides the sidebar.
 
 Each line under a project is a checkout. The primary checkout is marked `primary`; every other
 line is a Git worktree on its own branch, so an agent working there cannot touch the files of
-another. Worktrees that Ferryx creates live under `.orca-worktrees/<workspace-id>/<slug>` on a
-branch named `orca/<workspace-id>/<slug>`, and existing worktrees of the repository are
+another. Worktrees that Ferryx creates live under `.ferryx-worktrees/<workspace-id>/<slug>` on a
+branch named `ferryx/<workspace-id>/<slug>`, and existing worktrees of the repository are
 detected and listed too. Selecting a line opens (or focuses) a terminal in that checkout.
 
 ![Selecting the feature/live-demo worktree in the sidebar opens a terminal in that checkout](/images/docs/guide/worktrees.png)

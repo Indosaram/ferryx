@@ -10,7 +10,8 @@
 
 Claude Code, Codex and any CLI agent keep running when you close the app, remote Linux boxes
 connect without SSH, and every tab shows which agent is waiting on you. Native Rust on Tauri v2
-with a libghostty terminal core; no Electron. A lane supervisor is on `main` for the next release.
+with a libghostty terminal core; no Electron. The release ships a supervisor that runs agent work
+from Slack or Discord and checks it before reporting.
 
 [**Download**](https://github.com/Indosaram/ferryx/releases/latest) &nbsp;·&nbsp;
 [**Website**](https://ferryx.dev/) &nbsp;·&nbsp;

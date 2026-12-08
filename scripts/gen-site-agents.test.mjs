@@ -4,7 +4,17 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writ
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { CAPABILITIES, MANIFEST_DIR, fillRegions, formatList, generate, readAgents } from "./gen-site-agents.mjs";
+import {
+  CAPABILITIES,
+  MANIFEST_DIR,
+  RESUME_SOURCE,
+  fillRegions,
+  formatList,
+  generate,
+  readAgents,
+  readResumableAgents,
+} from "./gen-site-agents.mjs";
+import { RESUMABLE_TUI_AGENTS } from "../ui/src/lib/agentResume";
 
 const SCRIPT = join(import.meta.dir, "gen-site-agents.mjs");
 
@@ -51,6 +61,12 @@ describe("gen-site-agents", () => {
     expect(formatList(["A", "B", "C"])).toBe("A, B, and C");
   });
 
+  test("the resumable region lists RESUMABLE_TUI_AGENTS in source order", () => {
+    expect(readResumableAgents()).toEqual([...RESUMABLE_TUI_AGENTS]);
+    const out = fillRegions("r=<!-- agents:resumable -->x<!-- /agents:resumable -->", [], ["claude", "codex", "pi"]);
+    expect(out).toBe("r=<!-- agents:resumable -->`claude`, `codex`, and `pi`<!-- /agents:resumable -->");
+  });
+
   test("writes agents.json and refreshes regions in markdown content", () => {
     const box = sandbox();
     try {
@@ -86,6 +102,8 @@ describe("gen-site-agents", () => {
       mkdirSync(join(root, "scripts"), { recursive: true });
       mkdirSync(join(root, "site/src/content"), { recursive: true });
       cpSync(SCRIPT, join(root, "scripts/gen-site-agents.mjs"));
+      mkdirSync(join(root, "ui/src/lib"), { recursive: true });
+      cpSync(RESUME_SOURCE, join(root, "ui/src/lib/agentResume.ts"));
       cpSync(MANIFEST_DIR, manifestDir, { recursive: true });
       const ok = spawnSync(process.execPath, [join(root, "scripts/gen-site-agents.mjs")], { encoding: "utf8" });
       expect(ok.status).toBe(0);
