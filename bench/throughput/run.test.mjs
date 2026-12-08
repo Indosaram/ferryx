@@ -2,39 +2,53 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, watch, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  CLI_COMMANDS, DEFAULT_CLI_RUNS, DEFAULT_PAYLOAD_BYTES, DEFAULT_RUNS, THROUGHPUT_SCHEMA, ThroughputError,
-  FrameReader, SEED_SESSION_ID, SEED_TAB_ID, assertExecutables, benchEnv, bundleInfoPlist, calculateMiBps,
-  HELPER_BUNDLE_NAME, createMarkerCounter, detectBuildProfile, ffmpegSourceCandidates, macosHelperBundle, isFfmpegLibrary, stageFfmpeg, doneMarker, exeProvenance, guiSessionSeed, parseArgs, payloadCommand,
-  plistVersion, seedGuiLayout, summarizeLatency, summarizePty, validateThroughput, workspaceIdForRoot,
+  CLI_COMMANDS, CLI_MEASURES, DEFAULT_CLI_RUNS, DEFAULT_PAYLOAD_BYTES, DEFAULT_RUNS, THROUGHPUT_SCHEMA, ThroughputError,
+  FrameReader, HELPER_BUNDLE_NAME, SEED_SESSION_ID, SEED_TAB_ID, assertExecutables, benchEnv, buildLabel, bundleInfoPlist,
+  calculateMiBps, countPayloadBytes, createPayloadCounter, detectBuildProfile, doneMarker, exeProvenance,
+  ffmpegSourceCandidates, guiSessionSeed, isFfmpegLibrary, macosHelperBundle, parseArgs, payloadCommand, plistVersion,
+  prepareBenchHome, seedGuiLayout, stageFfmpeg, startMarker, summarizeColdStart, summarizeLatency, summarizePty,
+  validateThroughput, workspaceIdForRoot,
 } from './run.mjs';
 
 const RUN = fileURLToPath(new URL('./run.mjs', import.meta.url));
 const COMMIT = '5d5499806a1b207849778f488b4e3e7b821a751b';
 
 const SHA = 'a'.repeat(64);
-const exe = (p, over = {}) => ({ path: p, sha256: SHA, version: '2026.1208.1', buildProfile: 'debug', commit: COMMIT, ...over });
-const run = (over = {}) => ({ payloadBytes: 1024, receivedBytes: 1024, droppedChunks: 0, ms: 10, mibps: 0.1, ...over });
-const pty = (samples = [run()]) => ({ payloadBytes: 1024, runs: samples.length, medianMiBps: 120.5, p95MiBps: 140.25, samples });
+const MIB = 1024 * 1024;
+const prov = (over = {}) => {
+  const r = { source: 'cargo-target', version: '2026.1208.1', buildProfile: 'debug', commit: 'unknown', tree: 'unknown', ...over };
+  return { ...r, label: buildLabel(r) };
+};
+const exe = (p, over = {}) => ({ path: p, sha256: SHA, ...prov(over) });
+const DAEMON = exe('/t/debug/ferryx');
+const GUI = exe('/t/debug/bundle/macos/Q.app/Contents/MacOS/ferryx', { tree: 'dirty' });
+const sample = (ms, over = {}) => ({ payloadBytes: MIB, receivedBytes: MIB, droppedChunks: 0, ms, ...over });
+const pty = (rows = [100, 20, 33.333, 50, 25].map((ms) => sample(ms))) => summarizePty(MIB, rows, DAEMON.label);
+const cli = (runs = 20) => CLI_COMMANDS.map((argv) => summarizeLatency(argv, Array.from({ length: runs }, (_, i) => i + 1), DAEMON.label));
 const doc = (over = {}) => ({
   schema: THROUGHPUT_SCHEMA,
   version: '2026.1208.1',
-  commit: COMMIT,
+  commit: 'unknown',
+  tree: 'unknown',
   platform: 'macos',
   date: '2026-12-08T00:00:00.000Z',
   buildProfile: 'debug',
-  executables: { daemon: exe('/t/debug/ferryx'), cli: exe('/t/debug/ferryx-cli') },
+  requested: { payloadBytes: MIB, runs: 5, cliRuns: 20 },
+  executables: { daemon: DAEMON, cli: exe('/t/debug/ferryx-cli') },
   sessionCount: 1,
   pty: pty(),
-  cli: [{ argv: ['api', 'list'], runs: 20, p50Ms: 12.5, p95Ms: 20 }],
+  cli: cli(),
   coldStart: null,
   ...over,
 });
+const guiDoc = (over = {}) => doc({ executables: { ...doc().executables, gui: GUI }, coldStart: summarizeColdStart([2305, 1908.8, 1789.1, 2393.3, 1819.5], GUI.label), ...over });
 
+const host = { darwin: 'macos', linux: 'linux', win32: 'windows' }[process.platform];
 const isUsage = (e) => e instanceof ThroughputError && e.code === 'THROUGHPUT_USAGE';
 
 test('parseArgs defaults to a 256 MiB payload, 5 runs, 20 CLI runs and the sibling ferryx-cli', () => {
@@ -63,6 +77,8 @@ test('parseArgs reads every flag; --gui-exe also serves as the daemon', () => {
   assert.equal(o.daemonExe, '/qa/Ferryx.app/Contents/MacOS/ferryx');
   assert.equal(o.cliExe, '/qa/Ferryx.app/Contents/MacOS/ferryx-cli');
   assert.deepEqual([o.payloadBytes, o.runs, o.cliRuns, o.out, o.commit], [4096, 3, 2, 'x.json', COMMIT]);
+  const g = parseArgs(['--platform', 'macos', '--gui-exe', '/q/debug/Q.app/Contents/MacOS/ferryx', '--daemon-exe', '/A.app/Contents/MacOS/ferryx', '--build-profile', 'release', '--gui-dirty', '--gui-commit', 'unknown', '--clean'], { host: 'macos' });
+  assert.deepEqual([g.daemonExe, g.cliExe, g.guiTree, g.guiCommit, g.tree, g.buildProfile], ['/A.app/Contents/MacOS/ferryx', '/A.app/Contents/MacOS/ferryx-cli', 'dirty', 'unknown', 'clean', 'release']);
   const w = parseArgs(['--platform', 'windows', '--isolated-daemon', '--daemon-exe', 'C:/b/ferryx.exe', '--cli-exe', 'C:/b/cli.exe'], { host: 'windows' });
   assert.equal(w.cliExe, 'C:/b/cli.exe');
 });
@@ -78,6 +94,9 @@ test('parseArgs refuses bad input with THROUGHPUT_USAGE', () => {
     ['--platform', 'linux', '--isolated-daemon', '--daemon-exe', 'x', '--cli-runs', 'a'],
     ['--platform', 'windows', '--isolated-daemon', '--daemon-exe', 'x'],
     ['--platform', 'linux', '--out'],
+    ['--platform', 'linux', '--isolated-daemon', '--daemon-exe', 'x', '--commit', 'HEAD'],
+    ['--platform', 'linux', '--isolated-daemon', '--daemon-exe', 'x', '--gui-dirty'],
+    ['--platform', 'linux', '--isolated-daemon', '--daemon-exe', 'x', '--gui-commit', 'abcdef1'],
     ['--bogus'],
   ];
   for (const argv of bad) assert.throws(() => parseArgs(argv, { host: 'linux' }), isUsage, argv.join(' '));
@@ -90,16 +109,51 @@ test('assertExecutables refuses a missing executable with THROUGHPUT_EXE_MISSING
   );
 });
 
-test('payloadCommand emits exactly the payload and then the done marker', () => {
-  assert.equal(payloadCommand('linux', 268435456, 'r0'), "head -c 268435456 /dev/zero | tr '\\0' 'a'; printf 'FXB_%s_DONE\\n' 'r0'\n");
-  assert.equal(payloadCommand('macos', 10, 'r1'), "head -c 10 /dev/zero | tr '\\0' 'a'; printf 'FXB_%s_DONE\\n' 'r1'\n");
+test('payloadCommand emits the start marker, exactly the payload, then the done marker', () => {
+  assert.equal(payloadCommand('linux', 268435456, 'r0'), "printf 'FXB_%s_GO\\n' 'r0'; head -c 268435456 /dev/zero | tr '\\0' 'a'; printf 'FXB_%s_DONE\\n' 'r0'\n");
+  assert.equal(payloadCommand('macos', 10, 'r1'), "printf 'FXB_%s_GO\\n' 'r1'; head -c 10 /dev/zero | tr '\\0' 'a'; printf 'FXB_%s_DONE\\n' 'r1'\n");
   const win = payloadCommand('windows', 65536 * 2 + 5, 'r2');
   assert.match(win, /1\.\.2 \| ForEach-Object/);
-  assert.match(win, /'a' \* 5\)/);
-  assert.match(win, /'FXB_\{0\}_DONE' -f 'r2'/);
-  assert.ok(win.endsWith('\r'));
-  // The echoed command line must never contain the literal marker, or counting would stop early.
-  for (const platform of ['linux', 'macos', 'windows']) assert.ok(!payloadCommand(platform, 1, 'r3').includes(doneMarker('r3')), platform);
+  assert.match(win, /\[Console\]::Out\.Write\('a' \* 5\)/);
+  assert.match(win, /'FXB_\{0\}_GO' -f 'r2'.*'FXB_\{0\}_DONE' -f 'r2'/);
+  assert.ok(win.endsWith('\r') && !win.endsWith('\n'));
+  // Echoed command lines must never contain the literal markers, or counting would start/stop early.
+  for (const platform of ['linux', 'macos', 'windows']) {
+    for (const bytes of [1, 4096, 65536, 65537]) {
+      const line = payloadCommand(platform, bytes, 'r3');
+      assert.ok(!line.includes(doneMarker('r3')) && !line.includes(startMarker('r3')), `${platform} ${bytes}`);
+    }
+  }
+  assert.throws(() => payloadCommand('linux', 1, 'ra'), (e) => e.code === 'THROUGHPUT_INVALID', "a token holding 'a' would count");
+});
+
+test('payloadCommand on Windows emits no loop when the payload is under one chunk', () => {
+  // PowerShell's `1..0` enumerates 1 and 0, which would write two extra chunks.
+  const seed = payloadCommand('windows', 4096, 'seed');
+  assert.ok(!/\.\./.test(seed), seed);
+  assert.match(seed, /\[Console\]::Out\.Write\('a' \* 4096\)/);
+  const exact = payloadCommand('windows', 65536, 'r0');
+  assert.match(exact, /1\.\.1 \| ForEach-Object/);
+  assert.ok(!/'a' \* 0\)/.test(exact), 'no empty tail write');
+});
+
+test('createPayloadCounter counts only 0x61 between its own markers, split anywhere', () => {
+  const c = createPayloadCounter('r0');
+  // Echo of the command (holds 'a's), a previous run's prompt and the start marker split in two.
+  assert.equal(c.feed(Buffer.from("$ printf 'FXB_%s_GO' 'r0'; head ... tr '\\0' 'a'\r\nFXB_r")), false);
+  assert.equal(c.bytes, 0, 'nothing counts before the start marker');
+  assert.equal(c.feed(Buffer.from('0_GO\r\naaaa\x1b[K')), false);
+  assert.equal(c.feed(Buffer.from('aa\r\nFXB_r')), false);
+  assert.equal(c.feed(Buffer.from('0_DONE\r\n$ aaa')), true);
+  assert.equal(c.bytes, 6, 'control sequences and CRLF are not payload');
+  assert.equal(c.feed('aaaa'), true, 'stays done');
+  assert.equal(c.bytes, 6);
+  const big = createPayloadCounter('r1');
+  big.feed(Buffer.from('FXB_r1_GO\n'));
+  big.feed(Buffer.alloc(300_000, 0x61));
+  assert.equal(big.feed(Buffer.from('aaFXB_r1_DONE')), true);
+  assert.equal(big.bytes, 300_002);
+  assert.equal(countPayloadBytes(Buffer.from('xaxa')), 2);
 });
 
 test('FrameReader cuts newline-delimited JSON across arbitrary Buffer splits', () => {
@@ -111,101 +165,143 @@ test('FrameReader cuts newline-delimited JSON across arbitrary Buffer splits', (
   assert.deepEqual(seen, [{ type: 'output', data: 'YQ==' }, { type: 'writeOk' }, { a: 1 }]);
 });
 
-test('createMarkerCounter counts bytes before the marker, including a marker split across chunks', () => {
-  const c = createMarkerCounter(doneMarker('r0'));
-  assert.equal(c.feed(Buffer.from('aaaa')), false);
-  assert.equal(c.feed(Buffer.from('aaFXB_r')), false);
-  assert.equal(c.feed(Buffer.from('0_DONE\r\n$ ')), true);
-  assert.equal(c.bytes, 6);
-  assert.equal(c.feed('more'), true, 'stays done');
-  assert.equal(c.bytes, 6);
-  const raw = createMarkerCounter('MARK');
-  assert.equal(raw.feed(Buffer.from([0xff, 0xfe, 0x4d])), false);
-  assert.equal(raw.feed('ARK'), true);
-  assert.equal(raw.bytes, 2, 'non-UTF-8 bytes count one each');
-});
-
-test('summaries use the shared median/percentile helpers', () => {
-  assert.equal(calculateMiBps(1024 * 1024, 500), 2);
+test('summaries use the shared median/percentile helpers and keep their samples', () => {
+  assert.equal(calculateMiBps(MIB, 500), 2);
   assert.throws(() => calculateMiBps(1, 0), (e) => e.code === 'THROUGHPUT_INVALID');
-  const mib = 1024 * 1024;
-  const s = summarizePty(mib, [100, 20, 33.333, 50, 25].map((ms) => ({ payloadBytes: mib, receivedBytes: mib, droppedChunks: 0, ms })));
-  assert.deepEqual([s.runs, s.medianMiBps, s.p95MiBps], [5, 30, 50]);
-  assert.deepEqual(s.samples[0], { payloadBytes: mib, receivedBytes: mib, droppedChunks: 0, ms: 100, mibps: 10 });
+  const s = pty();
+  assert.deepEqual([s.runs, s.medianMiBps, s.p95MiBps, s.p5MiBps, s.minMiBps], [5, 30, 50, 10, 10]);
+  assert.deepEqual(s.samples[0], { payloadBytes: MIB, receivedBytes: MIB, droppedChunks: 0, ms: 100, mibps: 10 });
+  assert.equal(s.build, DAEMON.label);
   const ms = Array.from({ length: 20 }, (_, i) => i + 1);
-  assert.deepEqual(summarizeLatency(CLI_COMMANDS[0], ms), { argv: ['api', 'list'], runs: 20, p50Ms: 11, p95Ms: 20 });
+  const l = summarizeLatency(CLI_COMMANDS[0], ms, 'b');
+  assert.deepEqual([l.argv, l.runs, l.p50Ms, l.p95Ms, l.build, l.samplesMs], [['api', 'list'], 20, 11, 20, 'b', ms]);
+  assert.match(l.measures, /process start only.*never contacts the daemon/);
+  assert.match(summarizeLatency(CLI_COMMANDS[1], ms).measures, /round trip to the isolated daemon/);
   assert.deepEqual(CLI_COMMANDS.map((a) => a.join(' ')), ['api list', 'agents list --json']);
+  assert.deepEqual(summarizeColdStart([3, 1, 2.00049], 'g'), { runs: 3, medianMs: 2, build: 'g', samplesMs: [3, 1, 2] });
 });
 
 test('validateThroughput accepts both modes and refuses nulls and bad shapes', () => {
   assert.equal(validateThroughput(doc()).coldStart, null);
-  const gui = { ...doc().executables, gui: exe('/t/debug/bundle/macos/F.app/Contents/MacOS/ferryx') };
-  assert.equal(validateThroughput(doc({ executables: gui, coldStart: { runs: 5, medianMs: 812.4 } })).coldStart.medianMs, 812.4);
-  assert.throws(() => validateThroughput(doc({ coldStart: { runs: 5, medianMs: 812.4 } })), (e) => e.code === 'THROUGHPUT_INVALID' && /executables.gui/.test(e.message));
-  const nullField = (e) => e.code === 'THROUGHPUT_NULL_FIELD';
-  assert.throws(() => validateThroughput(doc({ commit: null })), nullField);
-  assert.throws(() => validateThroughput(doc({ pty: { payloadBytes: 1, runs: 5, medianMiBps: null, p95MiBps: 1 } })), (e) => nullField(e) && /medianMiBps/.test(e.message));
-  assert.throws(() => validateThroughput(doc({ cli: [{ argv: ['api', 'list'], runs: 20, p50Ms: Number.NaN, p95Ms: 1 }] })), nullField);
-  assert.throws(() => validateThroughput(doc({ coldStart: { runs: 5, medianMs: null } })), nullField);
+  assert.equal(validateThroughput(guiDoc()).coldStart.medianMs, 1908.8);
   const invalid = (e) => e.code === 'THROUGHPUT_INVALID';
+  const nullField = (e) => e.code === 'THROUGHPUT_NULL_FIELD';
+  assert.throws(() => validateThroughput(doc({ coldStart: guiDoc().coldStart })), (e) => invalid(e) && /executables.gui/.test(e.message));
+  assert.throws(() => validateThroughput(doc({ commit: null })), nullField);
+  assert.throws(() => validateThroughput(doc({ pty: { ...pty(), medianMiBps: null } })), (e) => nullField(e) && /medianMiBps/.test(e.message));
+  assert.throws(() => validateThroughput(doc({ cli: [{ ...cli()[0], p50Ms: Number.NaN }, cli()[1]] })), nullField);
+  assert.throws(() => validateThroughput(guiDoc({ coldStart: { ...guiDoc().coldStart, medianMs: null } })), nullField);
   const { coldStart, ...noCold } = doc();
   assert.equal(coldStart, null);
   assert.throws(() => validateThroughput(noCold), invalid);
   assert.throws(() => validateThroughput(doc({ schema: 'ferryx-footprint/v1' })), invalid);
   assert.throws(() => validateThroughput(doc({ platform: 'bsd' })), invalid);
   assert.throws(() => validateThroughput(doc({ date: 'yesterday' })), invalid);
-  assert.throws(() => validateThroughput(doc({ pty: { payloadBytes: 1024, runs: 5, medianMiBps: 0, p95MiBps: 1 } })), invalid);
-  assert.throws(() => validateThroughput(doc({ cli: [] })), invalid);
-  assert.throws(() => validateThroughput(doc({ cli: [{ argv: [], runs: 20, p50Ms: 1, p95Ms: 2 }] })), invalid);
-  assert.throws(() => validateThroughput(doc({ cli: [{ argv: ['api'], runs: 20, p50Ms: 3, p95Ms: 2 }] })), invalid);
-  assert.throws(() => validateThroughput(doc({ coldStart: { runs: 0, medianMs: 1 } })), invalid);
-  assert.throws(() => validateThroughput(doc({ buildProfile: 'fast' })), invalid);
-  assert.throws(() => validateThroughput(doc({ executables: { daemon: exe('/x', { sha256: 'nope' }), cli: exe('/y') } })), invalid);
-  assert.throws(() => validateThroughput(doc({ executables: { daemon: exe('/x', { version: '' }), cli: exe('/y') } })), invalid);
-  assert.throws(() => validateThroughput(doc({ executables: { daemon: exe('/x', { buildProfile: 'fast' }), cli: exe('/y') } })), invalid);
-  assert.throws(() => validateThroughput(doc({ executables: { daemon: exe('/x', { commit: null }), cli: exe('/y') } })), (e) => e.code === 'THROUGHPUT_NULL_FIELD');
+  assert.throws(() => validateThroughput(doc({ buildProfile: 'release' })), invalid, 'top level must be the daemon');
+  assert.throws(() => validateThroughput(doc({ commit: 'abcdef1' })), invalid, 'top level must be the daemon');
+  assert.throws(() => validateThroughput(doc({ executables: { daemon: { ...DAEMON, sha256: 'nope' }, cli: DAEMON } })), invalid);
+  assert.throws(() => validateThroughput(doc({ executables: { daemon: { ...DAEMON, tree: 'maybe' }, cli: DAEMON } })), invalid);
+  assert.throws(() => validateThroughput(doc({ executables: { daemon: { ...DAEMON, commit: 'HEAD' }, cli: DAEMON } })), invalid);
+  assert.throws(() => validateThroughput(doc({ executables: { daemon: { ...DAEMON, label: 'clean release' }, cli: DAEMON } })), invalid);
   assert.throws(() => validateThroughput(doc({ sessionCount: 0 })), invalid);
-  assert.throws(() => validateThroughput(doc({ pty: { ...pty(), runs: 2 } })), invalid);
+  assert.throws(() => validateThroughput(doc({ requested: { payloadBytes: MIB, runs: 4, cliRuns: 20 } })), invalid);
 });
 
-test('validateThroughput rejects a lossy PTY run: short read or dropped chunks', () => {
+test('validateThroughput enforces the contract: coldStart, both CLI commands, recomputed summaries', () => {
+  const invalid = (e) => e.code === 'THROUGHPUT_INVALID';
+  // coldStart null with a GUI present.
+  assert.throws(() => validateThroughput(guiDoc({ coldStart: null })), (e) => invalid(e) && /executables.gui is present/.test(e.message));
+  // cli without agents list --json, out of order, extra, or with the wrong run count.
+  const [api, agents] = cli();
+  assert.throws(() => validateThroughput(doc({ cli: [api] })), invalid);
+  assert.throws(() => validateThroughput(doc({ cli: [agents, api] })), invalid);
+  assert.throws(() => validateThroughput(doc({ cli: [api, agents, api] })), invalid);
+  assert.throws(() => validateThroughput(doc({ cli: cli(19) })), (e) => invalid(e) && /ran 19 times, requested 20/.test(e.message));
+  assert.throws(() => validateThroughput(doc({ cli: [{ ...api, measures: 'latency' }, agents] })), invalid);
+  assert.throws(() => validateThroughput(doc({ cli: [{ ...api, p50Ms: 5 }, agents] })), (e) => invalid(e) && /do not match the samples/.test(e.message));
+  assert.throws(() => validateThroughput(doc({ cli: [{ ...api, p95Ms: 99 }, agents] })), invalid);
+  // pty summaries that do not match the samples, and non-positive samples.
+  for (const key of ['medianMiBps', 'p95MiBps', 'p5MiBps', 'minMiBps']) {
+    assert.throws(() => validateThroughput(doc({ pty: { ...pty(), [key]: 9999 } })), (e) => invalid(e) && new RegExp(key).test(e.message), key);
+  }
+  const bad = pty();
+  bad.samples[2] = { ...bad.samples[2], mibps: -1 };
+  assert.throws(() => validateThroughput(doc({ pty: bad })), (e) => invalid(e) && /mibps -1 must be positive/.test(e.message));
+  const off = pty();
+  off.samples[2] = { ...off.samples[2], mibps: 31 };
+  assert.throws(() => validateThroughput(doc({ pty: off })), (e) => invalid(e) && /does not match/.test(e.message));
+  assert.throws(() => validateThroughput(doc({ pty: pty([sample(10)]) })), invalid, 'fewer runs than requested');
+  // coldStart median recomputed; runs as requested.
+  assert.throws(() => validateThroughput(guiDoc({ coldStart: { ...guiDoc().coldStart, medianMs: 1500 } })), (e) => invalid(e) && /does not match the samples/.test(e.message));
+  assert.throws(() => validateThroughput(guiDoc({ coldStart: summarizeColdStart([1, 2, 3], GUI.label) })), invalid);
+  assert.throws(() => validateThroughput(guiDoc({ coldStart: { ...guiDoc().coldStart, build: DAEMON.label } })), invalid);
+});
+
+test('validateThroughput rejects a lossy or over-counted PTY run', () => {
   const lossy = (e) => e.code === 'THROUGHPUT_LOSSY';
-  assert.throws(() => validateThroughput(doc({ pty: pty([run(), run({ receivedBytes: 1023 })]) })), (e) => lossy(e) && /run 1: received 1023 of 1024/.test(e.message));
-  assert.throws(() => validateThroughput(doc({ pty: pty([run({ droppedChunks: 3 })]) })), (e) => lossy(e) && /3 output chunks were dropped/.test(e.message));
+  const rows = (over) => [100, 20, 33.333, 50, 25].map((ms, i) => sample(ms, i === 1 ? over : {}));
+  assert.throws(() => validateThroughput(doc({ pty: pty(rows({ receivedBytes: MIB - 1 })) })), (e) => lossy(e) && new RegExp(`run 1: received ${MIB - 1} of ${MIB}`).test(e.message));
+  assert.throws(() => validateThroughput(doc({ pty: pty(rows({ droppedChunks: 3 })) })), (e) => lossy(e) && /3 output chunks were dropped/.test(e.message));
+  assert.throws(() => validateThroughput(doc({ pty: pty(rows({ receivedBytes: MIB + 1 })) })), (e) => e.code === 'THROUGHPUT_INVALID' && /more than/.test(e.message));
 });
 
-test('exeProvenance: a cargo build is this checkout, an installed bundle reports its own version', () => {
+test('exeProvenance never reads the checkout HEAD: commit and tree are stated or unknown', () => {
   const plist = '<plist><dict><key>CFBundleShortVersionString</key>\n\t<string>2026.1208.1</string></dict></plist>';
   assert.equal(plistVersion(plist), '2026.1208.1');
   assert.equal(plistVersion('<plist/>'), null);
   assert.equal(bundleInfoPlist('/Applications/Ferryx.app/Contents/MacOS/ferryx'), '/Applications/Ferryx.app/Contents/Info.plist');
   assert.equal(bundleInfoPlist('/t/debug/ferryx'), null);
-  const deps = { readPlist: () => plist, branchVersion: () => '2026.1208.2', headCommit: () => COMMIT };
+  const deps = { readPlist: () => plist, branchVersion: () => '2026.1208.2' };
   assert.deepEqual(
     exeProvenance('/Applications/Ferryx.app/Contents/MacOS/ferryx', { buildProfile: 'release' }, deps),
-    { version: '2026.1208.1', buildProfile: 'release', commit: 'installed-app:2026.1208.1' },
-    'an installed app never claims HEAD',
+    { source: 'installed-app', version: '2026.1208.1', buildProfile: 'release', commit: 'unknown', tree: 'unknown', label: 'installed-app 2026.1208.1 release, tree state unknown, commit unknown' },
   );
-  assert.deepEqual(exeProvenance('/t/debug/ferryx', {}, deps), { version: '2026.1208.2', buildProfile: 'debug', commit: COMMIT });
-  assert.deepEqual(
-    exeProvenance('/t/debug/bundle/macos/Q.app/Contents/MacOS/ferryx', {}, deps),
-    { version: '2026.1208.1', buildProfile: 'debug', commit: COMMIT },
-    'a QA bundle from a cargo target is a checkout build with its bundle version',
-  );
-  assert.equal(exeProvenance('/Applications/Ferryx.app/Contents/MacOS/ferryx', { buildProfile: 'release', commit: 'abc' }, deps).commit, 'abc');
+  assert.deepEqual(exeProvenance('/t/debug/ferryx', {}, deps), { source: 'cargo-target', version: '2026.1208.2', buildProfile: 'debug', commit: 'unknown', tree: 'unknown', label: 'cargo-target 2026.1208.2 debug, tree state unknown, commit unknown' });
+  const qa = exeProvenance('/t/debug/bundle/macos/Q.app/Contents/MacOS/ferryx', { tree: 'dirty' }, deps);
+  assert.equal(qa.label, 'cargo-target 2026.1208.1 debug, dirty tree, commit unknown');
+  assert.equal(exeProvenance('/t/release/ferryx', { commit: 'abcdef1', tree: 'clean' }, deps).label, 'cargo-target 2026.1208.2 release, clean tree, commit abcdef1');
 });
 
-test('benchEnv drops every inherited Ferryx variable and points each location at the run', () => {
-  const layout = { root: '/r/ferryx-throughput-x', runtime: '/tmp/ffp-x', data: '/r/data', sessions: '/r/sessions' };
+test('benchEnv drops inherited Ferryx variables and names no path under the real home', () => {
+  const root = '/r/ferryx-throughput-x';
+  const layout = { root, runtime: '/tmp/ffp-x', data: `${root}/data`, sessions: `${root}/sessions` };
+  const home = '/Users/someone';
   const env = benchEnv(layout, 'macos', {
-    PATH: '/bin', FERRYX_SESSION_ID: 'user-pane', FERRYX_AGENT_STATE_PORT: '1', FERRYX_AGENT_STATE_TOKEN: 't',
+    PATH: `${home}/.bun/bin:/usr/bin:${home}/.local/bin:/bin`, HOME: home, ZDOTDIR: `${home}/.zsh`, FPATH: `${home}/.oh-my-zsh/f`,
+    NVM_DIR: `${home}/.nvm`, TMPDIR: '/var/folders/x/T/', SHELL: '/bin/zsh', LANG: 'en_US.UTF-8',
+    FERRYX_SESSION_ID: 'user-pane', FERRYX_AGENT_STATE_PORT: '1', FERRYX_AGENT_STATE_TOKEN: 't', FERRYX_KEEPER_DIR: `${home}/.ferryx/keeper`,
     FERRYX_LEGACY_RUNTIME_DIR: '/tmp/rorca-501', FERRYX_FORWARDER_SOCKET: '/s', RORCA_X: '1', ORCA_Y: '1', FERRYX_DATA_DIR: '/user',
-  });
-  assert.equal(env.PATH, '/bin');
-  for (const key of ['FERRYX_SESSION_ID', 'FERRYX_AGENT_STATE_PORT', 'FERRYX_AGENT_STATE_TOKEN', 'FERRYX_LEGACY_RUNTIME_DIR', 'FERRYX_FORWARDER_SOCKET', 'RORCA_X', 'ORCA_Y']) {
+  }, home);
+  for (const [key, value] of Object.entries(env)) assert.ok(!String(value).includes(home), `${key}=${value} names the real home`);
+  assert.equal(env.PATH, '/usr/bin:/bin');
+  assert.deepEqual([env.TMPDIR, env.SHELL, env.LANG], ['/var/folders/x/T/', '/bin/zsh', 'en_US.UTF-8']);
+  for (const key of ['FERRYX_SESSION_ID', 'FERRYX_AGENT_STATE_PORT', 'FERRYX_AGENT_STATE_TOKEN', 'FERRYX_LEGACY_RUNTIME_DIR', 'FERRYX_FORWARDER_SOCKET', 'RORCA_X', 'ORCA_Y', 'ZDOTDIR', 'FPATH', 'NVM_DIR']) {
     assert.equal(key in env, false, key);
   }
-  assert.deepEqual([env.FERRYX_DATA_DIR, env.FERRYX_RUNTIME_DIR, env.FERRYX_SESSION_DIR, env.FERRYX_DAEMON_PLIST_PATH], ['/r/data', '/tmp/ffp-x', '/r/sessions', path.join('/r/ferryx-throughput-x', 'LaunchAgents')]);
+  assert.deepEqual(
+    [env.HOME, env.FERRYX_KEEPER_DIR, env.FERRYX_PTY_KEEPER_PLIST_PATH, env.FERRYX_DATA_DIR, env.FERRYX_RUNTIME_DIR, env.FERRYX_SESSION_DIR, env.FERRYX_DAEMON_PLIST_PATH, env.XDG_CONFIG_HOME],
+    [`${root}/home`, `${root}/keeper`, `${root}/LaunchAgents/keeper.plist`, `${root}/data`, '/tmp/ffp-x', `${root}/sessions`, `${root}/LaunchAgents`, `${root}/home/.config`],
+  );
+  // Every location the run names lives under the run root or its runtime dir.
+  for (const key of Object.keys(env).filter((k) => /^(FERRYX_|XDG_|HOME$)/.test(k) && !['FERRYX_DAEMON_SUPERVISOR_NAME'].includes(k))) {
+    assert.ok(env[key].startsWith(root) || env[key].startsWith(layout.runtime), `${key}=${env[key]}`);
+  }
+  const win = benchEnv({ ...layout, root: 'C:/r' }, 'windows', { USERPROFILE: 'C:\\Users\\x', APPDATA: 'C:\\Users\\x\\AppData\\Roaming', Path: 'C:\\Users\\x\\bin;C:\\Windows' }, 'C:\\Users\\x');
+  assert.equal(win.USERPROFILE, path.join('C:/r', 'home'));
+  assert.ok(!String(win.APPDATA).includes('Users'));
+});
+
+test('benchEnv against this host names nothing under the real home, and the bench home has shell rc files', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'ferryx-throughput-test-'));
+  try {
+    const env = benchEnv({ root, runtime: path.join(root, 'run'), data: path.join(root, 'data'), sessions: path.join(root, 'sessions') }, host);
+    const realHome = homedir();
+    for (const [key, value] of Object.entries(env)) assert.ok(!String(value).includes(realHome), `${key} names ${realHome}`);
+    prepareBenchHome(env);
+    assert.equal(readFileSync(path.join(env.HOME, '.zshrc'), 'utf8'), '');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('stageFfmpeg copies a bundle\'s FFmpeg libraries beside the staged daemon like runtime_stage.rs', () => {
@@ -293,8 +389,6 @@ function runBench(args) {
     child.once('close', (status) => resolve({ status, stdout, stderr }));
   });
 }
-
-const host = { darwin: 'macos', linux: 'linux', win32: 'windows' }[process.platform];
 
 test('a missing --daemon-exe exits 1 with a typed error and writes no file', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'ferryx-throughput-test-'));

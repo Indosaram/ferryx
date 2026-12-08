@@ -229,15 +229,26 @@ export function validateFootprint(doc) {
 function shQuote(s) { return `'${String(s).replace(/'/g, `'\\''`)}'`; }
 function psQuote(s) { return `'${String(s).replace(/'/g, "''")}'`; }
 
+/**
+ * The platform switch every benchmark session line goes through (this file's loadCommand and
+ * bench/throughput's payloadCommand): Windows sessions run PowerShell and submit with CR, every
+ * other platform runs a POSIX shell and submits with LF. `build` gets the platform's shell kind.
+ */
+export function sessionLine(platform, build) {
+  return platform === 'windows' ? `${build('powershell')}\r` : `${build('posix')}\n`;
+}
+
 /** Line a session runs: the payload, then a done marker file; the shell then stays idle. */
 export function loadCommand(platform, payloadBytes, doneFile) {
-  if (platform === 'windows') {
-    const chunk = 65536;
-    const rounds = Math.ceil(payloadBytes / (2 * chunk));
-    return `1..${rounds} | ForEach-Object { [Console]::Out.Write("y\`n" * ${chunk}) }; New-Item -ItemType File -Force ${psQuote(doneFile)} | Out-Null\r`;
-  }
-  // `head -c` takes a plain byte count on both GNU and BSD; BSD head rejects the 50M suffix.
-  return `yes | head -c ${payloadBytes}; : > ${shQuote(doneFile)}\n`;
+  return sessionLine(platform, (shell) => {
+    if (shell === 'powershell') {
+      const chunk = 65536;
+      const rounds = Math.ceil(payloadBytes / (2 * chunk));
+      return `1..${rounds} | ForEach-Object { [Console]::Out.Write("y\`n" * ${chunk}) }; New-Item -ItemType File -Force ${psQuote(doneFile)} | Out-Null`;
+    }
+    // `head -c` takes a plain byte count on both GNU and BSD; BSD head rejects the 50M suffix.
+    return `yes | head -c ${payloadBytes}; : > ${shQuote(doneFile)}`;
+  });
 }
 
 export function gitCommit() {
