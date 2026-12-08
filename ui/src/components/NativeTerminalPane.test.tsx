@@ -1952,7 +1952,7 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
         requestId: expect.stringMatching(/^req-/),
         event: {
           action: "Motion",
-          button: null,
+          button: "Left",
           position: { x: 62, y: 34 },
           modifiers: {
             shift: false,
@@ -1970,7 +1970,7 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
         requestId: expect.stringMatching(/^req-/),
         event: {
           action: "Release",
-          button: null,
+          button: "Left",
           position: { x: 62, y: 34 },
           modifiers: {
             shift: false,
@@ -1983,6 +1983,72 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
           timestampNs: expect.any(Number),
         },
       });
+    });
+  });
+
+  it("flushes coalesced drag motion before the release so a short drag still selects", async () => {
+    tauriCoreMocks.invoke.mockResolvedValue({
+      cols: 80,
+      rows: 24,
+      rebuiltRows: 1,
+      reusedRows: 23,
+      cursorCol: 3,
+      cursorRow: 2,
+      cellWidthPx: 10,
+      cellHeightPx: 20,
+    });
+    const session = createSession("term-session-1");
+    const { getByTestId } = await renderNative(<NativeTerminalPane sessionId="term-session-1" session={session} />);
+    const textarea = getByTestId("native-terminal-focus-sink") as HTMLTextAreaElement;
+    await waitFor(() => {
+      expect(textarea.style.width).toBe("10px");
+      expect(textarea.style.height).toBe("20px");
+    });
+    const container = getByTestId("native-terminal-pane");
+    tauriCoreMocks.invoke.mockClear();
+
+    const press = new MouseEvent("pointerdown", {
+      bubbles: true,
+      button: 0,
+      cancelable: true,
+      clientX: 24,
+      clientY: 36,
+    });
+    Object.defineProperty(press, "pointerId", { value: 9 });
+    const move = new MouseEvent("pointermove", {
+      bubbles: true,
+      cancelable: true,
+      clientX: 52,
+      clientY: 26,
+    });
+    Object.defineProperty(move, "pointerId", { value: 9 });
+    const release = new MouseEvent("pointerup", {
+      bubbles: true,
+      cancelable: true,
+      clientX: 52,
+      clientY: 26,
+    });
+    Object.defineProperty(release, "pointerId", { value: 9 });
+
+    // The pointer never survives a full animation frame, so the motion stays coalesced.
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 1);
+
+    act(() => {
+      container.dispatchEvent(press);
+      document.dispatchEvent(move);
+      document.dispatchEvent(release);
+    });
+
+    await waitFor(() => {
+      const actions = tauriCoreMocks.invoke.mock.calls
+        .filter(([command]) => command === "cmd_native_terminal_mouse")
+        .map(([, args]) => args.event);
+      expect(actions.map((event) => [event.action, event.button])).toEqual([
+        ["Press", "Left"],
+        ["Motion", "Left"],
+        ["Release", "Left"],
+      ]);
+      expect(actions[1]?.position).toEqual({ x: 42, y: 6 });
     });
   });
 

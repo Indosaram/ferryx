@@ -2382,10 +2382,12 @@ export function NativeTerminalPane({
             pendingMotionRef.current = null;
             motionFrameRef.current = null;
             if (!data || pointerDragRef.current?.pointerId !== data.pointerId) return;
+            // A held left button, so the backend can tell this drag from hover motion
+            // and both extend the native selection and report the drag to a tracking TUI.
             sendMouse({
               ...data,
               getModifierState: () => false,
-            }, "Motion", null);
+            }, "Motion", "Left");
           });
         }
       }
@@ -2435,9 +2437,21 @@ export function NativeTerminalPane({
           cancelAnimationFrame(motionFrameRef.current);
           motionFrameRef.current = null;
         }
+        // Flush the coalesced motion that never made it out of the animation frame:
+        // a short drag would otherwise reach the backend as press+release at the same
+        // cell and select nothing.
+        const pending = pendingMotionRef.current;
         pendingMotionRef.current = null;
+        if (pending && pending.pointerId === event.pointerId) {
+          sendMouse({
+            ...pending,
+            getModifierState: () => false,
+          }, "Motion", "Left");
+        }
         pointerDragRef.current = null;
-        sendMouse(event, "Release", null);
+        // SGR release carries the button that was released (Ghostty encodes a null button as
+        // code 3), so a tracking TUI sees press 0 / release 0 for the same left click.
+        sendMouse(event, "Release", "Left");
       }
     };
     window.addEventListener("pointerdown", onDown, true);

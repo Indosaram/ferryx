@@ -34,8 +34,9 @@ use crate::native_terminal::surface_host::{
     NativeTerminalBoundsRequest, NativeTerminalSurfaceHostState, NativeTerminalSurfaceReceipt,
 };
 use crate::native_terminal::{
-    KeyModifiers, MemoryUsage, MouseAction, MouseEvent, MousePosition, MouseRendererSize,
-    NativeTerminalError, NativeTerminalInput, ScrollViewport, TerminalEngine, TerminalWheelOutcome,
+    KeyModifiers, MemoryUsage, MouseAction, MouseButton, MouseEvent, MousePosition,
+    MouseRendererSize, NativeTerminalError, NativeTerminalInput, ScrollViewport, TerminalEngine,
+    TerminalWheelOutcome,
 };
 
 #[derive(Debug, Deserialize)]
@@ -3748,9 +3749,31 @@ pub(crate) fn authoritative_mouse_event(
     })
 }
 
+/// Routes one mouse event to the two native-terminal consumers: the selection
+/// gesture and the PTY mouse report. Returns `(select, report)`.
+///
+/// Without mouse tracking the terminal owns the pointer, so every button event is
+/// a selection gesture and nothing is written to the PTY. Shift is the escape
+/// hatch while a program tracks the mouse. With tracking on and no shift, a plain
+/// left press/drag/release does BOTH: it installs the native selection the user
+/// is dragging out and reports the same event so TUI hit-testing (Claude Code,
+/// editors, `less`) keeps working. Motion without a held button is hover only and
+/// must never start or extend a selection, otherwise moving the pointer across a
+/// tracking pane would wipe the user's selection.
+///
+/// Selection is decided from `action`/`button` alone because `MouseEvent` is a
+/// wire struct shared with the renderer; adding a field would break every caller.
 pub fn native_mouse_routes(tracking: bool, event: &MouseEvent) -> (bool, bool) {
-    let report = tracking && !event.modifiers.shift;
-    (!report, report)
+    if !tracking || event.modifiers.shift {
+        return (true, false);
+    }
+    let select = match event.action {
+        MouseAction::Press | MouseAction::Release => {
+            matches!(event.button, None | Some(MouseButton::Left))
+        }
+        MouseAction::Motion => event.button == Some(MouseButton::Left),
+    };
+    (select, true)
 }
 
 #[tauri::command]

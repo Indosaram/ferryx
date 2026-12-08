@@ -922,14 +922,28 @@ fn command_wheel_rows_never_wrap_i16() {
         &NativeTerminalScrollBehavior::Delta { rows: 0 }, None).expect("zero"), TerminalWheelOutcome::None);
 }
 
+/// A tracking pane must keep its PTY mouse reports (TUI hit-testing) while a plain left
+/// drag still paints a native selection, because shift is an undiscoverable escape hatch.
+/// Returns `(select, report)`.
+fn expected_mouse_routes(action: MouseAction, button: Option<MouseButton>) -> (bool, bool) {
+    match (action, button) {
+        (MouseAction::Press | MouseAction::Release, None | Some(MouseButton::Left)) => (true, true),
+        (MouseAction::Press | MouseAction::Release, Some(_)) => (false, true),
+        // A held-button drag extends the selection; bare motion is hover and must not.
+        (MouseAction::Motion, Some(MouseButton::Left)) => (true, true),
+        (MouseAction::Motion, _) => (false, true),
+    }
+}
+
 #[test]
-fn command_mouse_tracking_reports_plain_buttons_and_hover() {
+fn command_mouse_tracking_reports_buttons_and_selects_on_plain_left_drag() {
     use ferryx_lib::ipc::native_terminal::native_mouse_routes;
     use ferryx_lib::native_terminal::MouseRendererSize;
     for (action, button, expected) in [
         (MouseAction::Press, Some(MouseButton::Left), "\x1b[<0;3;4M"),
         (MouseAction::Press, Some(MouseButton::Middle), "\x1b[<1;3;4M"),
         (MouseAction::Press, Some(MouseButton::Right), "\x1b[<2;3;4M"),
+        (MouseAction::Motion, Some(MouseButton::Left), "\x1b[<32;3;4M"),
         (MouseAction::Motion, None, "\x1b[<35;3;4M"),
         (MouseAction::Release, Some(MouseButton::Right), "\x1b[<2;3;4m"),
     ] {
@@ -941,11 +955,109 @@ fn command_mouse_tracking_reports_plain_buttons_and_hover() {
                 screen_width: 800, screen_height: 480, cell_width: 10, cell_height: 20,
                 padding_top: 0, padding_bottom: 0, padding_left: 0, padding_right: 0,
             }) };
-        let (select, report) = native_mouse_routes(term.mouse_tracking_enabled().expect("mode"), &event);
+        let tracking = term.mouse_tracking_enabled().expect("mode");
+        let (select, report) = native_mouse_routes(tracking, &event);
+        assert_eq!((select, report), expected_mouse_routes(action, button), "{action:?} {button:?}");
+        // Tracking panes still receive the bytes for the same event that selects.
         let bytes = if report { term.encode_mouse(&event).expect("actual Ghostty encoder") } else { Vec::new() };
         assert_eq!(bytes, expected.as_bytes(), "{action:?} {button:?}");
-        assert!(!select);
+        // Shift is the escape hatch: selection only, no PTY write.
         let shifted = MouseEvent { modifiers: KeyModifiers { shift: true, ..Default::default() }, ..event };
         assert_eq!(native_mouse_routes(true, &shifted), (true, false));
+        // An untracked term owns the pointer: every button event is a selection.
+        let untracked = NativeTerminal::new(80, 24).expect("terminal");
+        assert!(!untracked.mouse_tracking_enabled().expect("mode"));
+        assert_eq!(native_mouse_routes(false, &event), (true, false));
     }
+}
+
+/// End-to-end shape of the bug this guards: a TUI that enables mouse tracking (Claude Code
+/// sends 1000/1002/1003/1006) made every plain left drag a PTY report, so the pane never
+/// selected anything. The same drag must now both paint the selection and still be reported.
+#[test]
+fn command_plain_left_drag_selects_text_while_tracking_tui_still_sees_the_drag() {
+    use ferryx_lib::ipc::native_terminal::native_mouse_routes;
+    use ferryx_lib::native_terminal::MouseRendererSize;
+
+    let size = MouseRendererSize {
+        screen_width: 800,
+        screen_height: 480,
+        cell_width: 10,
+        cell_height: 20,
+        padding_top: 0,
+        padding_bottom: 0,
+        padding_left: 0,
+        padding_right: 0,
+    };
+    let mut term = NativeTerminal::new(80, 24).expect("terminal");
+    term.feed(b"hello selectable world\r\n").expect("row 0 text");
+    term.feed(b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h")
+        .expect("mouse tracking on, exactly as Claude Code enables it");
+    assert!(term.mouse_tracking_enabled().expect("mode"));
+
+    // Press on column 0, drag past the end of the text, release there.
+    let mut reported = Vec::new();
+    for (action, button, x, expected) in [
+        (MouseAction::Press, Some(MouseButton::Left), 5.0, "\x1b[<0;1;1M"),
+        (MouseAction::Motion, Some(MouseButton::Left), 225.0, "\x1b[<32;23;1M"),
+        (MouseAction::Release, Some(MouseButton::Left), 225.0, "\x1b[<0;23;1m"),
+    ] {
+        let event = MouseEvent {
+            action,
+            button,
+            position: MousePosition { x, y: 10.0 },
+            modifiers: KeyModifiers::default(),
+            timestamp_ns: None,
+            size: Some(size),
+        };
+        let (select, report) = native_mouse_routes(true, &event);
+        assert!(select, "{action:?} must drive the native selection");
+        assert!(report, "{action:?} must still reach the tracking TUI");
+        let bytes = term.encode_mouse(&event).expect("encoder");
+        assert_eq!(bytes, expected.as_bytes(), "{action:?}");
+        reported.extend(bytes);
+        term.handle_mouse_gesture(&event).expect("selection gesture");
+    }
+
+    let selected = term
+        .selection_text()
+        .expect("query drag selection")
+        .expect("a plain left drag must leave a native selection");
+    assert_eq!(
+        selected.trim_end(),
+        "hello selectable world",
+        "selection must cover the dragged range"
+    );
+    assert_eq!(
+        reported,
+        b"\x1b[<0;1;1M\x1b[<32;23;1M\x1b[<0;23;1m".to_vec(),
+        "the TUI must see press, drag and release for the same gesture"
+    );
+
+    // Button-event tracking (1002) is what most TUIs enable. The encoder drops a release
+    // that names no button, so the frontend must send the released button or the program
+    // never sees the gesture end and keeps its own click state stuck.
+    let mut button_mode = NativeTerminal::new(80, 24).expect("terminal");
+    button_mode
+        .feed(b"\x1b[?1002h\x1b[?1006h")
+        .expect("button-event tracking");
+    assert!(button_mode.mouse_tracking_enabled().expect("mode"));
+    let release = MouseEvent {
+        action: MouseAction::Release,
+        button: Some(MouseButton::Left),
+        position: MousePosition { x: 25.0, y: 10.0 },
+        modifiers: KeyModifiers::default(),
+        timestamp_ns: None,
+        size: Some(size),
+    };
+    assert_eq!(
+        button_mode.encode_mouse(&release).expect("encoder"),
+        b"\x1b[<0;3;1m",
+        "a named left release must reach the program"
+    );
+    let unnamed = MouseEvent { button: None, ..release };
+    assert!(
+        button_mode.encode_mouse(&unnamed).expect("encoder").is_empty(),
+        "a release with no button is not reported under 1002"
+    );
 }

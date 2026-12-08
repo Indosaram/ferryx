@@ -30,3 +30,47 @@ In Ferryx native terminal (libghostty-vt + WGPU native surface), dragging with t
 - Cargo contract test: `cargo test --manifest-path src-tauri/Cargo.toml --test native_terminal_renderer_contract test_pointer_drag_selection_renders_visible_selection_artifact_png` (passed with visible gold selection background RGBA validation).
 - Frontend Vitest suite: `bun run --cwd ui test src/components/NativeTerminalPane.test.tsx` (all pointer press, drag selection, and mouse tracking tests passed).
 - User manual E2E check in live `bun tauri dev` environment confirmed text drag selection is fully functional.
+
+## 5. Follow-up Regression: Tracking TUIs Lost Drag Selection (Claude Code)
+
+### Symptom
+Inside Claude Code (and any program that enables terminal mouse tracking) a plain left drag
+produced no text selection at all, so there was nothing to copy.
+
+### Cause
+Commit `a0d76b20b` ("fix(windows): resolve PRs #2/#3") replaced the `is_plain_left_selection`
+policy with `native_mouse_routes`, which made the routing mutually exclusive: with tracking on,
+the PTY got every unshifted event and the selection gesture got nothing. Claude Code enables
+`1000/1002/1003/1006` in its alternate screen, so `mouse_tracking_enabled` was always true and
+every drag was swallowed as a mouse report. Shift (the only override) was undiscoverable.
+
+### Policy (current)
+`native_mouse_routes(tracking, event) -> (select, report)`:
+
+| State | Press / Release | Motion (held left) | Motion (no button) |
+|-------|-----------------|--------------------|--------------------|
+| tracking off | select | select | select |
+| tracking on + Shift | select | select | select |
+| tracking on | select + report | select + report | report only |
+
+Nothing is written to the PTY when tracking is off or Shift is held. Hover motion is report-only
+so moving the pointer across a tracking pane never starts or extends a selection.
+
+Frontend contract that makes the backend distinction possible (`NativeTerminalPane.tsx`):
+
+- Drag motion is sent as `"Motion", "Left"` so the backend can separate a held-button drag
+  from hover motion.
+- On `pointerup` the coalesced motion is flushed before the release, so a short drag still
+  reaches the backend as press -> motion -> release instead of a degenerate same-cell click.
+- Release is sent as `"Release", "Left"`; SGR encodes a null button as code 3, and a release
+  naming no button is dropped entirely under button-event tracking (`1002`), which would leave
+  the program's own click state stuck.
+
+### Verification
+- `cargo test --manifest-path src-tauri/Cargo.toml --test native_terminal_input_boundary_contract`:
+  `command_mouse_tracking_reports_buttons_and_selects_on_plain_left_drag` covers every
+  action/button pair, and `command_plain_left_drag_selects_text_while_tracking_tui_still_sees_the_drag`
+  feeds Claude Code's exact tracking modes, asserts the selected text, and asserts the TUI receives
+  press/drag/release.
+- `bun run --cwd ui test src/components/NativeTerminalPane` covers the frontend drag contract,
+  including the flush-before-release case.
