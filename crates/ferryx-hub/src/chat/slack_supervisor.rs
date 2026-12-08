@@ -37,7 +37,7 @@ use crate::meta::mhc_supervisor::{
 };
 use crate::supervisor::admission::{self, ActorContext, OwnerChoices, SubmitOutcome};
 use crate::supervisor::app_work::submit_from_call;
-use crate::supervisor::{goal_of, ChannelProvider};
+use crate::supervisor::{goal_of, ChannelProvider, RunState, SupervisorGoal};
 
 /// Added to a reply that claims work was accepted, or that follows a tried submit, when
 /// nothing was persisted.
@@ -154,6 +154,40 @@ pub struct TurnRecord {
     pub status_used: bool,
     /// The reply names an existing goal of this owner.
     pub cites_owned_goal: bool,
+    /// A goal the reply names or the thread is bound to is held `degraded`, so it is not
+    /// running ([`stalled_goal`]).
+    pub stalled: Option<StalledGoal>,
+}
+
+/// A goal of this owner held `degraded`, as the reply has to report it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StalledGoal {
+    /// The goal's `state_detail`, its failure code first.
+    pub detail: String,
+    pub retry: RetryStatus,
+}
+
+/// Whether a degraded goal comes back by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryStatus {
+    /// A configuration launch failure with automatic retries left.
+    Automatic,
+    /// A configuration launch failure that used all [`crate::supervisor::AUTO_RETRY_LIMIT`]
+    /// retries.
+    UsedUp,
+    /// Any other failure: only the owner brings it back.
+    OwnerOnly,
+}
+
+impl StalledGoal {
+    fn note(&self) -> String {
+        let retry = match self.retry {
+            RetryStatus::Automatic => "It will retry automatically",
+            RetryStatus::UsedUp => "Retries are used up; tell me to retry or correct it",
+            RetryStatus::OwnerOnly => "It will not retry by itself; tell me to retry or correct it",
+        };
+        format!("This work is not running: {}. {retry}.", self.detail)
+    }
 }
 
 impl TurnRecord {
@@ -625,7 +659,7 @@ fn acceptance_claim() -> &'static Regex {
     static CLAIM: OnceLock<Regex> = OnceLock::new();
     CLAIM.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(registered|accepted|admitted|queued|submitted|created a goal|kicked (it )?off|started (on |the )?work(ing)?|started on it|working on (it|this|that)|i'?m on it|i'?ll get (it|this|that) done)\b|^\W*on it\b|접수|등록(했|됐|되었|완료|해\s*두)|시작(했|할게|하겠|합니다|됐|되었)|진행(했|할게|하겠|합니다|중)",
+            r"(?i)\b(registered|accepted|admitted|queued|submitted|created a goal|kicked (it )?off|started (on |the )?work(ing)?|started on it|working on (it|this|that)|i'?m on it|i'?ll get (it|this|that) done)\b|^\W*on it\b|접수|등록(했|됐|되었|완료|해\s*두)|시작(했|할게|하겠|합니다|됐|되었)|진행\s*(했|할게|하겠|합니다|중)",
         )
         .expect("acceptance pattern compiles")
     })
@@ -642,6 +676,9 @@ pub fn claims_acceptance(text: &str) -> bool {
 /// - No submit was tried and the body reads as an acceptance: the notice is appended, never
 ///   substituted (the wording check is a heuristic), unless the turn read an existing goal of
 ///   this owner or the reply names one (a status answer about earlier work).
+/// - A goal the reply names or the thread is bound to is degraded ([`TurnRecord::stalled`]):
+///   its failure and retry status are appended, and unless this turn persisted a goal a body
+///   claiming acceptance or progress is replaced by that note.
 pub fn render_reply(model: &str, record: &TurnRecord) -> String {
     let mut persisted = false;
     let mut notes = Vec::new();
@@ -661,12 +698,21 @@ pub fn render_reply(model: &str, record: &TurnRecord) -> String {
         notes.push(format!("The work submission was refused ({code})."));
     }
     let status_answer = record.status_used || record.cites_owned_goal;
-    let claim = !persisted && !status_answer && claims_acceptance(model);
-    let body = if claim && record.submit_attempted() {
+    let claims = claims_acceptance(model);
+    // A degraded goal exists, so the "nothing was registered" notice would be wrong; its own
+    // note takes the claim's place.
+    let stalled_claim = !persisted && record.stalled.is_some() && claims;
+    let claim = !persisted && !status_answer && record.stalled.is_none() && claims;
+    let body = if stalled_claim {
+        String::new()
+    } else if claim && record.submit_attempted() {
         NO_GOAL_NOTICE.to_owned()
     } else {
         model.trim().to_owned()
     };
+    if let Some(stalled) = &record.stalled {
+        notes.push(stalled.note());
+    }
     if !persisted && (record.submit_attempted() || claim) && body != NO_GOAL_NOTICE {
         notes.push(NO_GOAL_NOTICE.to_owned());
     }
@@ -687,16 +733,76 @@ fn goal_id_pattern() -> &'static Regex {
     })
 }
 
-/// Whether `reply` names a persisted goal owned by `principal`.
-async fn cites_owned_goal(pool: &SqlitePool, principal: &str, reply: &str) -> bool {
+/// The persisted goals owned by `principal` that `reply` names.
+async fn owned_goals_cited(pool: &SqlitePool, principal: &str, reply: &str) -> Vec<SupervisorGoal> {
+    let mut goals = Vec::new();
     for id in goal_id_pattern().find_iter(reply) {
         if let Ok(Some(goal)) = goal_of(pool, id.as_str()).await {
             if goal.owner_principal == principal {
-                return true;
+                goals.push(goal);
             }
         }
     }
-    false
+    goals
+}
+
+/// The degraded goal of `principal` the reply cites (`cited`) or, failing that, the latest one
+/// bound to the Slack thread `thread` of `channel`: by its lane's thread, its channel binding,
+/// or the binding of the request that admitted it. `None` when no such goal is degraded.
+async fn stalled_goal(
+    pool: &SqlitePool,
+    principal: &str,
+    cited: &[SupervisorGoal],
+    channel: &str,
+    thread: Option<&str>,
+) -> Option<StalledGoal> {
+    let goal = match cited.iter().find(|goal| goal.run_state == RunState::Degraded) {
+        Some(goal) => goal.clone(),
+        None => {
+            let thread = thread?;
+            let bound: Option<String> = sqlx::query_scalar(
+                "SELECT g.goal_id FROM supervisor_goals g
+                  WHERE g.owner_principal = ?1 AND g.run_state = 'degraded' AND (
+                        g.lane_key IN (SELECT key FROM lanes WHERE thread_channel_id = ?2)
+                     OR g.goal_id IN (SELECT b.goal_id FROM supervisor_channel_bindings b
+                         WHERE b.provider = 'slack' AND b.channel_id = ?3 AND b.thread_id = ?4
+                           AND b.owner_principal = ?1)
+                     OR g.goal_id IN (SELECT r.goal_id FROM supervisor_requests r
+                         JOIN supervisor_channel_bindings b ON b.binding_id = r.channel_binding_id
+                         WHERE b.provider = 'slack' AND b.channel_id = ?3 AND b.thread_id = ?4))
+                  ORDER BY g.updated_at DESC, g.goal_id LIMIT 1",
+            )
+            .bind(principal)
+            .bind(crate::lanes::threads::thread_ref(channel, thread))
+            .bind(channel)
+            .bind(thread)
+            .fetch_optional(pool)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "the goals bound to this thread were not read");
+                None
+            });
+            goal_of(pool, &bound?).await.ok().flatten()?
+        }
+    };
+    let detail = goal.state_detail.clone().unwrap_or_else(|| RunState::Degraded.as_str().to_owned());
+    let retry = if !crate::supervisor::is_config_launch_failure(&detail) {
+        RetryStatus::OwnerOnly
+    } else {
+        // An unreadable retry record lets no retry run, so it reads as used up.
+        let count = crate::supervisor::auto_retry_count(pool, &goal.goal_id)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, goal_id = %goal.goal_id, "the goal's retry record was not read");
+                crate::supervisor::AUTO_RETRY_LIMIT
+            });
+        if count < crate::supervisor::AUTO_RETRY_LIMIT {
+            RetryStatus::Automatic
+        } else {
+            RetryStatus::UsedUp
+        }
+    };
+    Some(StalledGoal { detail, retry })
 }
 
 /// How an owner message reached the supervisor.
@@ -1230,7 +1336,16 @@ pub async fn try_handle(
         }
     };
     let (model, claims) = super::report_claims::strip_reply(&model);
-    record.cites_owned_goal = cites_owned_goal(pool, &routed.principal, &model).await;
+    let cited = owned_goals_cited(pool, &routed.principal, &model).await;
+    record.cites_owned_goal = !cited.is_empty();
+    record.stalled = stalled_goal(
+        pool,
+        &routed.principal,
+        &cited,
+        &admitted.channel,
+        admitted.reply_thread.as_deref(),
+    )
+    .await;
     let text = render_reply(&model, &record);
     let answer = OwnerAnswer {
         channel: &admitted.channel,
@@ -2177,6 +2292,141 @@ mod tests {
         assert_eq!(replies.len(), 1, "{replies:?}");
         let text = replies[0]["text"].as_str().unwrap_or("");
         assert!(text.contains("No work was registered"), "{text}");
+    }
+
+    /// A goal admitted from the owner's Slack thread `root` of `channel`, then moved to
+    /// `state` with `detail`. Returns its id.
+    async fn thread_goal(pool: &SqlitePool, channel: &str, root: &str, state: RunState, detail: Option<&str>) -> String {
+        let (supervisor_id, project_id): (String, String) =
+            sqlx::query_as("SELECT supervisor_id, project_id FROM supervisor_projects LIMIT 1")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let binding = bind_channel(pool, &supervisor_id, &ChannelAddress {
+            provider: ChannelProvider::Slack, workspace_id: "T1".into(), account_id: "UBOT".into(),
+            channel_id: channel.into(), thread_id: root.into(), owner_principal: OWNER.into(),
+        }, Some(&project_id), None).await.unwrap();
+        let actor = ActorContext {
+            principal: OWNER.into(),
+            source_adapter: ChannelProvider::Slack,
+            source_message_id: format!("{channel}/{root}"),
+            source_body: WORK.into(),
+            original_body: None,
+            channel_binding_id: Some(binding.binding_id),
+            choices: OwnerChoices::default(),
+        };
+        let work = crate::supervisor::admission::SubmitWork {
+            project_id: None,
+            host_id: None,
+            kind: None,
+            title: "Write result.txt".into(),
+            instruction: WORK.into(),
+            requirements: vec![crate::goals::contract::RequirementSpec {
+                id: "r1".into(),
+                text: "result.txt contains READY".into(),
+                verifier: "verify.sh exits 0".into(),
+            }],
+            cwd: None,
+            operations: crate::supervisor::admission::OperationClass::BASELINE.to_vec(),
+            turn_limit: None,
+        };
+        let goal_id = match crate::supervisor::admission::submit_work(pool, &actor, &work).await.unwrap() {
+            SubmitOutcome::Admitted(work) => work.receipt.goal_id,
+            other => panic!("expected an admitted goal, got {other:?}"),
+        };
+        sqlx::query("UPDATE supervisor_goals SET run_state = ?, state_detail = ? WHERE goal_id = ?")
+            .bind(state.as_str())
+            .bind(detail)
+            .bind(&goal_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        goal_id
+    }
+
+    async fn set_retry_count(pool: &SqlitePool, goal_id: &str, count: u32) {
+        sqlx::query("INSERT OR REPLACE INTO hub_meta(key, value) VALUES(?, ?)")
+            .bind(format!("supervisor.auto_retry.{goal_id}"))
+            .bind(json!({"count": count, "lastAt": "2000-01-01T00:00:00+00:00"}).to_string())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn reply_in_thread(pool: &SqlitePool, channel: &str, root: &str, ts: &str, model: &str) -> String {
+        let config = slack_config(false);
+        let fake = FakeConversation::new(pool, false, model);
+        let admitted = admit(&config, &thread_message("UOWNER", channel, ts, root, "어떻게 되고 있어?"), "UBOT", true)
+            .expect("owner thread reply admitted");
+        let (base, _calls) = serve_scripted("UBOT", Vec::new()).await;
+        with_test_api(base, "xoxb-test".into(), async {
+            try_handle(&config, pool, &admitted, "어떻게 되고 있어?", None, fake.as_ref()).await
+        })
+        .await
+        .expect("supervised")
+    }
+
+    #[tokio::test]
+    async fn a_progress_claim_in_a_thread_bound_to_a_degraded_goal_shows_the_failure_instead() {
+        let (pool, _, _) = owner_pool().await;
+        let detail = format!("{}: no coding agent is installed", crate::supervisor::dispatcher::LAUNCH_FAILED_CONFIG);
+        let goal_id = thread_goal(&pool, "CSTALL", "9101.000001", RunState::Degraded, Some(&detail)).await;
+        set_retry_count(&pool, &goal_id, 1).await;
+        let claim = "작업 진행 중이에요";
+        assert!(claims_acceptance(claim));
+        let shown = reply_in_thread(&pool, "CSTALL", "9101.000001", "9101.000002", claim).await;
+        assert!(shown.contains(crate::supervisor::dispatcher::LAUNCH_FAILED_CONFIG), "{shown}");
+        assert!(!shown.contains(claim), "{shown}");
+        assert!(!claims_acceptance(&shown), "{shown}");
+        assert!(!shown.contains(NO_GOAL_NOTICE), "a goal exists: {shown}");
+
+        // The same goal running again: the model's reply is shown as it is.
+        sqlx::query("UPDATE supervisor_goals SET run_state = 'running', state_detail = NULL WHERE goal_id = ?")
+            .bind(&goal_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let shown = reply_in_thread(&pool, "CSTALL", "9101.000001", "9101.000003", "The build is halfway.").await;
+        assert_eq!(shown, "The build is halfway.");
+    }
+
+    #[tokio::test]
+    async fn a_degraded_goal_reports_its_retry_status() {
+        let (pool, _, _) = owner_pool().await;
+        let config_detail = format!("{}: no coding agent is installed", crate::supervisor::dispatcher::LAUNCH_FAILED_CONFIG);
+        let config = thread_goal(&pool, "CRETRY", "9201.000001", RunState::Degraded, Some(&config_detail)).await;
+        thread_goal(
+            &pool, "CRETRY", "9202.000001", RunState::Degraded,
+            Some(crate::supervisor::dispatcher::LEGACY_WORKSPACE_LAUNCH_FAILURE),
+        ).await;
+        let other = thread_goal(&pool, "CRETRY", "9203.000001", RunState::Degraded, Some("VERIFIER_FAILED: r1")).await;
+        let stalled = |root: &'static str| {
+            let pool = pool.clone();
+            async move { stalled_goal(&pool, OWNER, &[], "CRETRY", Some(root)).await.expect("degraded goal") }
+        };
+        set_retry_count(&pool, &config, 1).await;
+        let shown = stalled("9201.000001").await;
+        assert_eq!((shown.detail.as_str(), shown.retry), (config_detail.as_str(), RetryStatus::Automatic));
+        set_retry_count(&pool, &config, crate::supervisor::AUTO_RETRY_LIMIT).await;
+        assert_eq!(stalled("9201.000001").await.retry, RetryStatus::UsedUp);
+        assert_eq!(stalled("9202.000001").await.retry, RetryStatus::Automatic, "no record yet");
+        let shown = stalled("9203.000001").await;
+        assert_eq!((shown.detail.as_str(), shown.retry), ("VERIFIER_FAILED: r1", RetryStatus::OwnerOnly));
+        // A goal the reply cites is found without any thread.
+        let cited = goal_of(&pool, &other).await.unwrap().unwrap();
+        assert_eq!(stalled_goal(&pool, OWNER, &[cited], "D0", None).await.unwrap().retry, RetryStatus::OwnerOnly);
+        // Another owner's goals and an unbound thread report nothing.
+        assert_eq!(stalled_goal(&pool, "slack:T1:USOMEONE", &[], "CRETRY", Some("9203.000001")).await, None);
+        assert_eq!(stalled_goal(&pool, OWNER, &[], "CRETRY", Some("9999.000001")).await, None);
+
+        // The rendered note carries the code; a non-claim body stays in front of it.
+        let record = TurnRecord {
+            stalled: Some(stalled("9203.000001").await),
+            ..TurnRecord::default()
+        };
+        let shown = render_reply("Here is the status.", &record);
+        assert!(shown.starts_with("Here is the status."), "{shown}");
+        assert!(shown.contains("VERIFIER_FAILED"), "{shown}");
     }
 
     #[tokio::test]
