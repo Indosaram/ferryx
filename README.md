@@ -143,7 +143,9 @@ Windows renders emoji without color.
 
 Workspace state snapshots automatically and the GUI can reattach to a running daemon.
 Closing the GUI leaves daemon-owned processes running; stopping the daemon or rebooting
-the host can still end live PTYs.
+the host can still end live PTYs. The session survival, memory footprint and throughput
+results measured for each release, and which upgrades keep live sessions, are on the
+[reliability page](https://ferryx.dev/docs/reliability/).
 
 - Layout snapshots
 - Daemon survives the GUI

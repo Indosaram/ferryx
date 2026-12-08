@@ -5,6 +5,7 @@ import starlight from '@astrojs/starlight';
 import sitemap from '@astrojs/sitemap';
 import react from '@astrojs/react';
 import tailwind from '@astrojs/tailwind';
+import { reliabilityDataPlugin } from './src/lib/reliability.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const baseUrl = process.env.BASE_URL
@@ -96,6 +97,7 @@ export default defineConfig({
             { label: 'License FAQ', slug: 'docs/license' },
             { label: 'Self-hosted relay', slug: 'docs/self-hosted-relay' },
             { label: 'Security & operations', slug: 'docs/security' },
+            { label: 'Reliability results', slug: 'docs/reliability' },
             { label: 'Privacy', slug: 'privacy' },
             {
               label: 'Security policy',
@@ -160,7 +162,8 @@ export default defineConfig({
     tailwind({ applyBaseStyles: false }),
   ],
   vite: {
-    plugins: [uiAtFallback()],
+    // site/src/data/reliability is written at release time by scripts/release-local.mjs.
+    plugins: [uiAtFallback(), reliabilityDataPlugin(path.resolve(__dirname, './src/data/reliability'))],
     resolve: {
       alias: {
         '@tauri-apps/api/core': path.resolve(__dirname, './src/mock/core.ts'),

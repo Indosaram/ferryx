@@ -1,0 +1,62 @@
+---
+title: Reliability results
+description: Session survival, memory footprint and terminal throughput measured for each Ferryx release, with the date, version and build of every result, and the known limits.
+---
+
+import ReliabilityResults from '../../../components/ReliabilityResults.astro';
+
+This page shows what the release process measured, as it was measured. The release script copies
+the results into the site when a release is published; every table below names the version, commit
+and date it comes from, and the throughput rows name the exact build that ran.
+
+<ReliabilityResults section="release" />
+
+## Session survival
+
+Before a release is drafted, the daemon-lifetime QA suite runs on macOS, Linux and Windows. Each
+scenario restarts, upgrades or disturbs the app around live terminal sessions and counts how many
+sessions are still there afterwards.
+
+<ReliabilityResults section="survival" />
+
+## Memory footprint
+
+The footprint benchmark (`bench/footprint/run.mjs`) opens 1, 10 and 30 sessions on an isolated
+instance. Each session prints a burst of output and then stays an idle shell. It then samples the
+memory of the GUI and the daemon (macOS: `footprint`, Linux: `smaps_rollup`), the daemon's open
+files, and the size of the staged daemon runtimes.
+
+<ReliabilityResults section="footprint" />
+
+## Throughput and latency
+
+The throughput benchmark (`bench/throughput/run.mjs`) writes a fixed payload through one PTY and
+times its delivery to a client, times two `ferryx-cli` calls, and times a GUI cold start to its
+first frame. Each row records the build label the benchmark took from the binary it ran: where it
+came from, its version, debug or release, and the commit and tree state when they are known.
+
+<ReliabilityResults section="throughput" />
+
+## Known survival limits
+
+These hold for every release, whatever the tables above show:
+
+- **Stopping the daemon ends its sessions.** The daemon owns the terminals. Quitting the app leaves
+  it running, but stopping the daemon itself (for example by killing its process) ends the shells
+  it owns. The exception is macOS from 2026.1203.1, where the PTY keeper holds the terminals across
+  a daemon crash; stopping the keeper as well ends them.
+- **Rebooting or logging out ends live terminals.** Programs running in a terminal do not survive
+  a restart of the host. After the reboot Ferryx restores the workspace layout, not the running
+  processes.
+
+## Upgrade compatibility
+
+Whether live terminals survive an upgrade depends on the version you upgrade **from**:
+
+| Upgrading from | Live terminals across the upgrade |
+| :--- | :--- |
+| 2026.10.11.1 and earlier | Not guaranteed. These versions replaced the running daemon during an upgrade, and upgrades in September and October 2026 lost live sessions. Finish or save running work before upgrading from them. |
+| 2026.1107.2 and later | The old daemon is not stopped. Each daemon build runs as its own OS job (a launchd job on macOS, a systemd user unit on Linux, a scheduled task on Windows); the upgrade starts the new build next to it, and the old one keeps its sessions until they end. Older builds with no session left are cleaned up, always keeping the current and one previous build. |
+| 2026.1203.1 and later, macOS | Adds the PTY keeper, which holds the terminals so a daemon crash no longer ends them. Rolling back to a version older than 2026.1203.1 is refused while the keeper holds sessions. |
+
+See [Troubleshooting](/docs/troubleshooting/) if a session did not come back.
