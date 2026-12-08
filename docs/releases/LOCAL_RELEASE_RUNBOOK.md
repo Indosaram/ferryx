@@ -212,12 +212,23 @@ same checks `scripts/fetch-mhc.mjs` makes (mhc sha256 + minisign signature with 
 and tag; bun sha256 + `SHASUMS256.txt`). A failed install shows as `MHC_INSTALL_FAILED` in
 `ferryx hub setup --status` and `ferryx hub status`.
 
+The default release pipeline (`scripts/lib/release-platforms.mjs`), the local notarized build
+(`scripts/build-notarized-local.mjs`) and `scripts/build-msix.ps1` download and package no mhc.
+
 For an offline package that ships the runtime, build with the overlay config, which restores the
-`fetch-mhc.mjs` step in `beforeBuildCommand` and the `mhc` resource:
+`fetch-mhc.mjs` step in `beforeBuildCommand` and the `mhc` resource. The `--config` path is
+relative to the repository root, so run the command from the repository root (not from
+`src-tauri/`):
 
 ```bash
+# from the repository root
 cargo tauri build --config src-tauri/tauri.offline-mhc.conf.json
 ```
+
+The matching opt-ins elsewhere: `bun scripts/build-notarized-local.mjs <worktree> --offline-mhc`
+(fetches the runtime first and passes the same `--config`), and `scripts/build-msix.ps1
+-BundleMhc` (requires `src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc`, from
+`bun scripts/fetch-mhc.mjs --target x86_64-pc-windows-msvc`, and copies it into the package).
 
 The hub prefers a bundled mhc over the installed one, so an offline package never downloads.
 
