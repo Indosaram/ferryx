@@ -29,6 +29,7 @@ use sqlx::SqlitePool;
 use super::admission::{
     self, ActorContext, AdmissionError, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork,
 };
+use super::discovery;
 use super::panel_contract::SessionRef;
 use super::{goal_of, identity_of, ChannelProvider, ExecutionKind};
 use crate::goals::contract::RequirementSpec;
@@ -361,7 +362,9 @@ pub struct ProjectResolution {
 ///    the supervisor's own question. The proposal title gets no say in it, so a title the model
 ///    derived from an earlier turn cannot turn a one-name answer into a refusal;
 /// 3. else the single project whose name or repository identity basename the owner message and
-///    the proposal title name as a whole word, case-insensitively.
+///    the proposal title name as a whole word, case-insensitively;
+/// 4. else the single repository on this host's disk ([`discovery::local_candidates`]) they
+///    name that way, registered as a project mapped on this host.
 ///
 /// Several matches are refused (`None`), never guessed. `host_id` is the project's host when it
 /// has exactly one. `None` leaves the project to admission, which then asks the owner and lists
@@ -384,7 +387,7 @@ pub async fn resolve_project(
     let project_id = match (mentioned, answering) {
         (Some(project_id), _) => project_id,
         (None, Some(project_id)) => project_id,
-        (None, None) => match project_of_names(pool, supervisor_id, owner_text, title).await? {
+        (None, None) => match project_of_names_or_disk(pool, supervisor_id, owner_text, title).await? {
             Some(project_id) => project_id,
             None => return Ok(None),
         },
@@ -396,9 +399,10 @@ pub async fn resolve_project(
 }
 
 /// The single project the model's `submit` hints name: the `project` hint as a project name or
-/// repository basename, else the project whose checkout contains the `cwd` hint. A `project`
-/// hint that names no single project decides nothing, and the `cwd` is not consulted then:
-/// the owner is asked instead of a project being guessed.
+/// repository basename (or the single repository on this host's disk it names), else the
+/// project whose checkout contains the `cwd` hint. A `project` hint that names no single
+/// project decides nothing, and the `cwd` is not consulted then: the owner is asked instead of
+/// a project being guessed.
 pub(crate) async fn project_of_hints(
     pool: &SqlitePool,
     supervisor_id: &str,
@@ -406,7 +410,7 @@ pub(crate) async fn project_of_hints(
     cwd: Option<&str>,
 ) -> Result<Option<String>, AdmissionError> {
     if let Some(project) = project {
-        return project_of_names(pool, supervisor_id, project, "").await;
+        return project_of_names_or_disk(pool, supervisor_id, project, "").await;
     }
     let Some(cwd) = cwd.and_then(canonical_path) else {
         return Ok(None);
@@ -530,6 +534,30 @@ async fn project_of_names(
     matched.dedup();
     Ok(match matched.as_slice() {
         [only] => Some(only.clone()),
+        _ => None,
+    })
+}
+
+/// [`project_of_names`], else the single repository on this host's disk whose directory name
+/// the text names as a whole word, registered on first use. Several such repositories are
+/// refused.
+async fn project_of_names_or_disk(
+    pool: &SqlitePool,
+    supervisor_id: &str,
+    owner_text: &str,
+    title: &str,
+) -> Result<Option<String>, AdmissionError> {
+    if let Some(project_id) = project_of_names(pool, supervisor_id, owner_text, title).await? {
+        return Ok(Some(project_id));
+    }
+    let named = format!("{owner_text}\n{title}");
+    let candidates = discovery::local_candidates(pool, supervisor_id).await?;
+    let matched: Vec<&discovery::Candidate> = candidates
+        .iter()
+        .filter(|candidate| names_word(&candidate.name, &named))
+        .collect();
+    Ok(match matched.as_slice() {
+        [only] => Some(discovery::register(pool, supervisor_id, only).await?),
         _ => None,
     })
 }
