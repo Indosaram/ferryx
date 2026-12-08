@@ -62,7 +62,7 @@ struct PeerFlags {
 
 /// A scripted engine. Its "disk" (session files and their ids) outlives one connection, so a
 /// relaunch sees the sessions an earlier engine created.
-struct Peer {
+pub(crate) struct Peer {
     capabilities: Vec<String>,
     dir: PathBuf,
     frames: Mutex<Vec<Value>>,
@@ -326,6 +326,8 @@ impl Peer {
                     self.emit(json!({"type": "model_changed", "sessionId": handle,
                         "model": {"provider": "other", "id": "other-model"}, "thinkingLevel": "high", "source": "fallback"}));
                     self.assistant(&handle, "answered by another model");
+                } else if message.contains("SAY_NOTHING") {
+                    self.assistant(&handle, "NO_REPLY");
                 } else if message.contains("APP_SESSIONS") {
                     let durable = self.handles.lock().unwrap()[&handle].clone();
                     self.emit(json!({"type": "extension_event", "sessionId": handle,
@@ -387,11 +389,11 @@ impl Peer {
         }
     }
 
-    fn frames(&self) -> Vec<Value> {
+    pub(crate) fn frames(&self) -> Vec<Value> {
         self.frames.lock().unwrap().clone()
     }
 
-    fn of_type(&self, kind: &str) -> Vec<Value> {
+    pub(crate) fn of_type(&self, kind: &str) -> Vec<Value> {
         self.frames()
             .into_iter()
             .filter(|frame| frame["type"] == kind)
@@ -409,7 +411,7 @@ impl Peer {
     }
 
     /// Waits, subscribed before checking, until the received frames satisfy `predicate`.
-    async fn wait_for(&self, what: &str, predicate: impl Fn(&[Value]) -> bool) {
+    pub(crate) async fn wait_for(&self, what: &str, predicate: impl Fn(&[Value]) -> bool) {
         let mut changed = self.changed.subscribe();
         let reached = tokio::time::timeout(WAIT, async {
             loop {
@@ -494,21 +496,21 @@ fn config() -> MhcProfileConfig {
     }
 }
 
-fn all_capabilities() -> Vec<String> {
+pub(crate) fn all_capabilities() -> Vec<String> {
     REQUIRED_CAPABILITIES
         .iter()
         .map(|capability| (*capability).to_owned())
         .collect()
 }
 
-struct Harness {
+pub(crate) struct Harness {
     dir: TempDir,
-    peer: Arc<Peer>,
+    pub(crate) peer: Arc<Peer>,
     launcher: Arc<FakeLauncher>,
 }
 
 impl Harness {
-    fn new(tag: &str, capabilities: Vec<String>) -> Self {
+    pub(crate) fn new(tag: &str, capabilities: Vec<String>) -> Self {
         let dir = TempDir::new(tag);
         let peer = Peer::new(dir.path().join("engine-sessions"), capabilities);
         let launcher = Arc::new(FakeLauncher {
@@ -528,7 +530,7 @@ impl Harness {
         MhcProfile::resolve(&self.data(), Path::new(parent), config)
     }
 
-    fn supervisor(&self) -> MhcSupervisor {
+    pub(crate) fn supervisor(&self) -> MhcSupervisor {
         MhcSupervisor::new(self.profile("/parent", config()), self.launcher.clone())
     }
 }

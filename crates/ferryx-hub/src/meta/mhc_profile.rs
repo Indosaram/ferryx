@@ -70,6 +70,18 @@ addresses, and one saying \"이 세션 계속\" or \"resume this session\" resum
 
 `supervisor_work_status` reports the admitted work of this conversation. Pass the `goal_id` of an
 earlier receipt to read one goal instead.
+
+## Hub events
+
+Messages in the system conversation come from the hub, never from the owner: lane events, inbox
+alerts, cron problems and worker reports, starting with `[LANE_EVENT]`. Nobody there is waiting
+for an answer.
+
+- When an event needs work a worker can do, call `supervisor_submit_work` with requirements a
+  verifier can check. The hub decides what the work may do; anything beyond editing, testing and
+  committing waits for the owner.
+- When nothing needs the owner, answer exactly `NO_REPLY`.
+- Otherwise write to the owner only what needs him, in one or two factual sentences.
 ";
 /// Bare executable name, looked up on the hub child PATH when neither `FERRYX_HUB_MHC_BIN` nor
 /// a bundled mhc is found ([`MhcProfileConfig::from_env_in`] defaults to the bundled one).

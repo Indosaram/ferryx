@@ -5520,12 +5520,15 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         // cause and usage in this hub's `supervisor_model_calls`.
         runtime.set_usage_sink(launch.hub.pool.clone()).await;
         // The app conversation calls the typed work tools as the installation's owner
-        // (`AppWorkTools`, independent of Slack); Slack owner conversations go to the Slack
-        // handler, which acts only for the authenticated Slack turn in flight.
+        // (`AppWorkTools`, independent of Slack), and so do the hub's own events in the system
+        // scope (`SystemWorkTools`); Slack owner conversations go to the Slack handler, which
+        // acts only for the authenticated Slack turn in flight.
         let sessions = panel_autonomy::session_tools();
         let mut work_tools = ferryx_hub::supervisor::app_work::AppWorkTools::new(launch.hub.pool.clone());
+        let mut system_tools = ferryx_hub::supervisor::system_work::SystemWorkTools::new(launch.hub.pool.clone());
         if let Some(sessions) = &sessions {
             work_tools = work_tools.with_sessions(sessions.clone());
+            system_tools = system_tools.with_sessions(sessions.clone());
         }
         #[cfg(feature = "hub-slack")]
         {
@@ -5533,8 +5536,9 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
             if let Some(sessions) = sessions {
                 slack = slack.with_sessions(sessions);
             }
-            work_tools = work_tools.with_fallback(std::sync::Arc::new(slack));
+            system_tools = system_tools.with_fallback(std::sync::Arc::new(slack));
         }
+        work_tools = work_tools.with_fallback(std::sync::Arc::new(system_tools));
         runtime.set_work_handler(std::sync::Arc::new(work_tools));
         // What keeps the lead awake: an open lane, an open owner question, a waking message
         // nobody consumed. With nothing outstanding the lead sleeps after five idle minutes and
@@ -5743,13 +5747,27 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
             }
         }));
     }
+    // After the cutover (and on a fresh install) lane events run in the supervisor engine with
+    // its work tools, whatever chat platform is configured; before it the Slack loop below runs
+    // them. `system_work::lane_event_brain` picks exactly one per tick; with no engine (a hub
+    // without `FERRYX_HUB_MHC_SUPERVISOR`) it is always the Slack loop.
+    let lanes = ferryx_hub::supervisor::system_work::LaneDispatch::new(mhc_supervisor.is_some());
+    if let Some(engine) = mhc_supervisor.clone() {
+        let pool = launch.hub.pool.clone();
+        let lanes = lanes.clone();
+        let (owner, fallback) = (lead_owner.clone(), lead_fallback.clone());
+        tasks.push(tokio::spawn(async move {
+            let lead = ferryx_hub::lanes::lead::resolve(&pool, &owner, &fallback).await;
+            ferryx_hub::supervisor::system_work::serve(pool, engine, lead, lanes).await;
+        }));
+    }
     #[cfg(feature = "hub-slack")]
     if let Some(config) = ferryx_hub::chat::slack_turn::installed() {
         let pool = launch.hub.pool.clone();
         let (owner, fallback) = (lead_owner, lead_fallback);
         tasks.push(tokio::spawn(async move {
             let lead = ferryx_hub::lanes::lead::resolve(&pool, &owner, &fallback).await;
-            ferryx_hub::chat::slack_turn::serve_lane_events(config, pool, lead).await;
+            ferryx_hub::chat::slack_turn::serve_lane_events(config, pool, lead, lanes).await;
         }));
     }
     tasks.push(tokio::spawn(ferryx_hub::owner_alert::serve_delivery(

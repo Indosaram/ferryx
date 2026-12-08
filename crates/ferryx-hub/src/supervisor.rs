@@ -4121,6 +4121,7 @@ pub mod rules;
 pub mod session_control;
 pub mod settings;
 pub mod setup;
+pub mod system_work;
 pub mod transcript;
 pub mod undo;
 pub mod wakes;

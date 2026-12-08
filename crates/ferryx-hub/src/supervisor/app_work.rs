@@ -43,12 +43,52 @@ use crate::meta::mhc_supervisor::{
 /// The conversation channel of the app.
 pub const APP_CHANNEL: &str = "app";
 
+/// An owner conversation the hub authenticates itself: its scope and how admission names the
+/// source of a turn's work. The app and the hub's own events ([`super::system_work`]) share one
+/// handler path ([`AppWorkTools`]); only the channel differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OwnerChannel {
+    pub(crate) channel_key: &'static str,
+    pub(crate) adapter: ChannelProvider,
+    /// The turn text is the owner's own words: it may hand over, pause or resume a session and
+    /// answer a project question. Hub event text is not, so it never does any of that.
+    pub(crate) owner_authored: bool,
+}
+
+/// The app conversation's channel.
+pub(crate) const APP_TURNS: OwnerChannel = OwnerChannel {
+    channel_key: APP_CHANNEL,
+    adapter: ChannelProvider::Desktop,
+    owner_authored: true,
+};
+
+impl OwnerChannel {
+    /// The conversation scope of every turn of this channel: no project, its channel key.
+    pub(crate) fn scope(self) -> ConversationScope {
+        ConversationScope {
+            project_id: None,
+            channel_key: self.channel_key.to_owned(),
+        }
+    }
+
+    /// The actor of one turn: the installation's `owner`, never the model, with the turn's
+    /// text as the source body and `<channel>:<request_id>` as its admission source id.
+    pub(crate) fn actor(self, owner: &str, request_id: &str, body: &str) -> ActorContext {
+        ActorContext {
+            principal: owner.to_owned(),
+            source_adapter: self.adapter,
+            source_message_id: format!("{}:{request_id}", self.channel_key),
+            source_body: body.to_owned(),
+            original_body: None,
+            channel_binding_id: None,
+            choices: OwnerChoices::default(),
+        }
+    }
+}
+
 /// The conversation scope of every app turn: no project, channel `"app"`.
 pub fn app_scope() -> ConversationScope {
-    ConversationScope {
-        project_id: None,
-        channel_key: APP_CHANNEL.to_owned(),
-    }
+    APP_TURNS.scope()
 }
 
 /// The requirement a worker is graded against for one piece of the owner's own text: `r1`-style
@@ -709,9 +749,10 @@ fn names_word(needle: &str, haystack: &str) -> bool {
     false
 }
 
-/// An app turn in flight: the owner's message, the sessions it addressed and what its submits
+/// A turn in flight: its channel, the message, the sessions it addressed and what its submits
 /// did.
 struct AppTurn {
+    channel: OwnerChannel,
     request_id: String,
     text: String,
     question_id: Option<String>,
@@ -748,16 +789,33 @@ impl AppTurnGuard {
     }
 
     pub fn begin_for_question(request_id: &str, owner_text: &str, question_id: &str) -> Self {
-        let mut registry = registry();
-        registry.next += 1;
-        let generation = registry.next;
-        registry.live.insert(generation, AppTurn {
+        Self::register(AppTurn {
+            channel: APP_TURNS,
             request_id: request_id.to_owned(),
             text: owner_text.to_owned(),
             question_id: Some(question_id.to_owned()),
             mentions: Vec::new(),
             outcomes: Vec::new(),
-        });
+        })
+    }
+
+    /// Registers one turn of `channel` whose message is `text`.
+    pub(crate) fn begin_on(channel: OwnerChannel, request_id: &str, text: &str) -> Self {
+        Self::register(AppTurn {
+            channel,
+            request_id: request_id.to_owned(),
+            text: text.to_owned(),
+            question_id: None,
+            mentions: Vec::new(),
+            outcomes: Vec::new(),
+        })
+    }
+
+    fn register(turn: AppTurn) -> Self {
+        let mut registry = registry();
+        registry.next += 1;
+        let generation = registry.next;
+        registry.live.insert(generation, turn);
         Self { generation }
     }
 
@@ -767,20 +825,14 @@ impl AppTurnGuard {
         owner_text: &str,
         mentions: Vec<SessionRef>,
     ) -> Self {
-        let mut registry = registry();
-        registry.next += 1;
-        let generation = registry.next;
-        registry.live.insert(
-            generation,
-            AppTurn {
-                request_id: request_id.to_owned(),
-                text: owner_text.to_owned(),
-                question_id: None,
-                mentions,
-                outcomes: Vec::new(),
-            },
-        );
-        Self { generation }
+        Self::register(AppTurn {
+            channel: APP_TURNS,
+            request_id: request_id.to_owned(),
+            text: owner_text.to_owned(),
+            question_id: None,
+            mentions,
+            outcomes: Vec::new(),
+        })
     }
 
     /// The turn token to pass to `MhcSupervisor::converse_in_turn`.
@@ -841,12 +893,28 @@ pub async fn converse_for_question(
         .await
 }
 
-/// Whether `turn` may act: no token (an untracked caller) or the token of a live app turn.
-fn turn_current(turn: Option<u64>) -> bool {
+/// Whether `turn` may act: no token (an untracked caller) or the token of a live turn of
+/// `channel`.
+fn turn_current(channel: OwnerChannel, turn: Option<u64>) -> bool {
     match turn {
         None => true,
-        Some(generation) => registry().live.contains_key(&generation),
+        Some(generation) => registry()
+            .live
+            .get(&generation)
+            .is_some_and(|live| live.channel == channel),
     }
+}
+
+/// The actor of the live `channel` turn `turn` acts in, for the installation's `owner`; `None`
+/// without a live turn of that channel.
+fn turn_actor(channel: OwnerChannel, owner: &str, turn: Option<u64>) -> Option<ActorContext> {
+    let generation = turn?;
+    let registry = registry();
+    let live = registry
+        .live
+        .get(&generation)
+        .filter(|live| live.channel == channel)?;
+    Some(channel.actor(owner, &live.request_id, &live.text))
 }
 
 fn no_turn() -> WorkToolRejection {
@@ -952,6 +1020,7 @@ pub(crate) fn proposal_text(work: &SubmitWork) -> String {
 /// nothing and leaves the scope to admission.
 async fn resolve_for_turn(
     pool: &SqlitePool,
+    channel: OwnerChannel,
     owner: &str,
     actor: &ActorContext,
     work: &SubmitWork,
@@ -999,7 +1068,8 @@ async fn resolve_for_turn(
                     .map(|live| live.mentions.clone())
                     .unwrap_or_default(),
             };
-            let asked = project_question(pool, owner).await?.is_some();
+            let asked = channel.owner_authored
+                && project_question(pool, owner).await?.is_some();
             let Some(resolved) = resolve_project(
                 pool,
                 &identity.supervisor_id,
@@ -1029,14 +1099,21 @@ async fn resolve_for_turn(
 /// The work tools of the app conversation, with an optional handler for every other scope.
 pub struct AppWorkTools {
     pool: SqlitePool,
+    channel: OwnerChannel,
     sessions: Option<Arc<SessionTools>>,
     fallback: Option<Arc<dyn WorkToolHandler>>,
 }
 
 impl AppWorkTools {
     pub fn new(pool: SqlitePool) -> Self {
+        Self::on(pool, APP_TURNS)
+    }
+
+    /// The same tools serving `channel`'s scope instead of the app's.
+    pub(crate) fn on(pool: SqlitePool, channel: OwnerChannel) -> Self {
         Self {
             pool,
+            channel,
             sessions: None,
             fallback: None,
         }
@@ -1048,7 +1125,7 @@ impl AppWorkTools {
         self
     }
 
-    /// Answers requests of every scope but the app's (the Slack handler).
+    /// Answers requests of every scope but this channel's (the next handler of the chain).
     pub fn with_fallback(mut self, fallback: Arc<dyn WorkToolHandler>) -> Self {
         self.fallback = Some(fallback);
         self
@@ -1058,7 +1135,7 @@ impl AppWorkTools {
 #[async_trait]
 impl WorkToolHandler for AppWorkTools {
     async fn handle(&self, request: WorkToolRequest) -> Result<Value, WorkToolRejection> {
-        if request.scope != app_scope() {
+        if request.scope != self.channel.scope() {
             return match &self.fallback {
                 Some(other) => other.handle(request).await,
                 None => Err(no_turn()),
@@ -1076,19 +1153,7 @@ impl WorkToolHandler for AppWorkTools {
                 project,
                 cwd,
             } => {
-                let actor = turn
-                    .and_then(|generation| {
-                        registry().live.get(&generation).map(|live| ActorContext {
-                            principal: owner.clone(),
-                            source_adapter: ChannelProvider::Desktop,
-                            source_message_id: format!("app:{}", live.request_id),
-                            source_body: live.text.clone(),
-                            original_body: None,
-                            channel_binding_id: None,
-                            choices: OwnerChoices::default(),
-                        })
-                    })
-                    .ok_or_else(no_turn)?;
+                let actor = turn_actor(self.channel, &owner, turn).ok_or_else(no_turn)?;
                 let mut work = submit_from_call(&title, &requirements, worker, &actor);
                 if let Some(identity) = identity_of(&self.pool, &owner).await.map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))? {
                     if let Some(hinted) = project_of_hints(
@@ -1136,7 +1201,9 @@ impl WorkToolHandler for AppWorkTools {
                 }
                 // The owner's own words pause or resume the ownership loop of a session the
                 // supervisor already owns; nothing is admitted and no text reaches the pane.
-                if let Some(command) = OwnershipCommand::of(&actor.source_body) {
+                if let Some(command) = OwnershipCommand::of(&actor.source_body)
+                    .filter(|_| self.channel.owner_authored)
+                {
                     let outcome = ownership_turn(&self.pool, &owner, command, turn)
                         .await
                         .map_err(|error| refused(&error))?;
@@ -1151,7 +1218,7 @@ impl WorkToolHandler for AppWorkTools {
                 }
                 // The owner hands an already running session over in its own words, for exactly
                 // one addressed session; admission observes it and types nothing into it.
-                if asks_for_handover(&actor.source_body) {
+                if self.channel.owner_authored && asks_for_handover(&actor.source_body) {
                     let outcome = handover_turn(
                         &self.pool,
                         &owner,
@@ -1188,6 +1255,7 @@ impl WorkToolHandler for AppWorkTools {
                 }
                 let work = match resolve_for_turn(
                     &self.pool,
+                    self.channel,
                     &owner,
                     &actor,
                     &work,
@@ -1201,8 +1269,10 @@ impl WorkToolHandler for AppWorkTools {
                 };
                 let outcome = admission::handle_message(&self.pool, &actor, Some(&work)).await;
                 let outcome = match outcome {
+                    // Only the owner can answer a question; a hub event's choice stays open.
                     Ok(SubmitOutcome::NeedsChoice { missing, detail })
-                        if missing == "project" || missing == "host" =>
+                        if self.channel.owner_authored
+                            && (missing == "project" || missing == "host") =>
                     {
                         let identity = identity_of(&self.pool, &owner)
                             .await
@@ -1258,8 +1328,10 @@ impl WorkToolHandler for AppWorkTools {
                     }
                     _ => None,
                 };
-                if let Err(error) = record_project_choice(&self.pool, &owner, legacy_answer_marker).await {
-                    tracing::warn!(%error, owner = %owner, "legacy project answer marker was not recorded");
+                if self.channel.owner_authored {
+                    if let Err(error) = record_project_choice(&self.pool, &owner, legacy_answer_marker).await {
+                        tracing::warn!(%error, owner = %owner, "legacy project answer marker was not recorded");
+                    }
                 }
                 if let Some(generation) = turn {
                     if let Some(live) = registry().live.get_mut(&generation) {
@@ -1285,7 +1357,7 @@ impl WorkToolHandler for AppWorkTools {
             WorkToolCall::Status {
                 goal_id: Some(goal_id),
             } => {
-                if !turn_current(turn) {
+                if !turn_current(self.channel, turn) {
                     return Err(no_turn());
                 }
                 let goal = goal_of(&self.pool, &goal_id)
@@ -1303,7 +1375,7 @@ impl WorkToolHandler for AppWorkTools {
                 }
             }
             call => {
-                if !turn_current(turn) {
+                if !turn_current(self.channel, turn) {
                     return Err(no_turn());
                 }
                 match &self.sessions {
@@ -2407,6 +2479,7 @@ mod tests {
 
         let resolved = resolve_for_turn(
             &pool,
+            APP_TURNS,
             OWNER,
             &actor,
             &work,

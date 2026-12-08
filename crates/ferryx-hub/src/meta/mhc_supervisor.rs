@@ -3380,4 +3380,4 @@ pub fn model_when(configured: bool) -> Option<Arc<dyn ModelTurn>> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

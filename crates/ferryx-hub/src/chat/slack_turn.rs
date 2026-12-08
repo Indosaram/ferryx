@@ -2112,9 +2112,15 @@ fn is_owner_dm(key: &SessionKey, owner: &str) -> bool {
 }
 
 /// omo-gateway's lane-event dispatcher on the Slack turn path: every 5s queued lane events
-/// become a system turn in the owner DM (urgent) or the home channel (routine), and owner alerts
-/// queued in `chat_outbox` are posted to their session's channel.
-pub async fn serve_lane_events(config: &'static SlackTurnConfig, pool: SqlitePool, lead: String) {
+/// become a system turn in the owner DM (urgent) or the home channel (routine) while the legacy
+/// intake is open (after it, `supervisor::system_work::serve` runs them in the engine), and owner
+/// alerts queued in `chat_outbox` are posted to their session's channel.
+pub async fn serve_lane_events(
+    config: &'static SlackTurnConfig,
+    pool: SqlitePool,
+    lead: String,
+    lanes: crate::supervisor::system_work::LaneDispatch,
+) {
     let mut ticks = tokio::time::interval(std::time::Duration::from_secs(5));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_sweep: Option<std::time::Instant> = None;
@@ -2126,11 +2132,10 @@ pub async fn serve_lane_events(config: &'static SlackTurnConfig, pool: SqlitePoo
             sweep_report_lessons(&pool).await;
         }
         let turn_pool = pool.clone();
-        if let Err(error) =
-            crate::lanes::dispatch::dispatch_tick(&pool, chrono::Utc::now(), |key, text| {
-                system_turn(config, turn_pool.clone(), key, text)
-            })
-            .await
+        if let Err(error) = legacy_lane_tick(&lanes, &pool, chrono::Utc::now(), |key, text| {
+            system_turn(config, turn_pool.clone(), key, text)
+        })
+        .await
         {
             tracing::warn!(%error, "lane event dispatch tick failed; events remain queued");
         }
@@ -2138,6 +2143,23 @@ pub async fn serve_lane_events(config: &'static SlackTurnConfig, pool: SqlitePoo
             tracing::warn!(%error, "slack outbox was not drained");
         }
     }
+}
+
+/// One lane-event tick of the legacy loop: `admit` (the legacy system turn) runs only when
+/// `system_work::lane_event_brain` picks the legacy loop.
+async fn legacy_lane_tick<A, F>(
+    lanes: &crate::supervisor::system_work::LaneDispatch,
+    pool: &SqlitePool,
+    now: chrono::DateTime<chrono::Utc>,
+    admit: A,
+) -> Result<usize>
+where
+    A: FnMut(SessionKey, String) -> F,
+    F: std::future::Future<Output = bool>,
+{
+    Ok(lanes
+        .tick(pool, now, crate::supervisor::system_work::LaneEventBrain::Legacy, admit)
+        .await?)
 }
 
 /// The dashboard's direct chat (omo `POST /api/sessions/{id}/chat` and the websocket
@@ -3179,5 +3201,81 @@ mod tests {
         drop(trigger);
         drop(second);
         drop(first);
+    }
+
+    /// One tick of both lane-event loops, as the hub runs them: the legacy Slack loop with a
+    /// recorder in place of `system_turn`, and the engine loop. Returns the legacy admits.
+    /// `turns` is `None` when the hub runs no engine.
+    async fn both_loops(
+        pool: &SqlitePool,
+        lanes: &crate::supervisor::system_work::LaneDispatch,
+        turns: Option<&crate::supervisor::system_work::SystemTurns>,
+    ) -> usize {
+        let legacy = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = legacy.clone();
+        let now = chrono::Utc::now();
+        legacy_lane_tick(lanes, pool, now, move |_, _| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { true }
+        })
+        .await
+        .unwrap();
+        if let Some(turns) = turns {
+            turns.tick(now).await.unwrap();
+            turns.settled().await;
+        }
+        legacy.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn lane_events_reach(intake: Option<(&str, &str)>, tag: &str) -> (usize, Vec<String>) {
+        use crate::supervisor::system_work::{tests as system, SystemTurns};
+        let pool = system::owner_pool(intake).await;
+        system::queue_event(&pool, &system::dm(), "action_loop", "a routine bot-handled item").await;
+        let (harness, supervisor) = system::engine(tag, &pool);
+        let lanes = crate::supervisor::system_work::LaneDispatch::new(true);
+        let turns = SystemTurns::new(pool.clone(), supervisor, system::dm(), lanes.clone());
+        let legacy = both_loops(&pool, &lanes, Some(&turns)).await;
+        let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(open, 0, "exactly one loop admitted the event");
+        (legacy, system::system_prompts(&harness))
+    }
+
+    #[tokio::test]
+    async fn after_cutover_a_queued_action_loop_event_reaches_the_engine_not_system_turn() {
+        let (legacy, engine) = lane_events_reach(Some(("stopped", "open")), "lanes-cutover").await;
+        assert_eq!(legacy, 0);
+        assert_eq!(engine.len(), 1, "{engine:?}");
+        assert!(engine[0].contains("action_loop"), "{engine:?}");
+    }
+
+    #[tokio::test]
+    async fn with_the_legacy_intake_open_lane_events_still_run_as_system_turns() {
+        let (legacy, engine) = lane_events_reach(Some(("open", "closed")), "lanes-legacy").await;
+        assert_eq!(legacy, 1);
+        assert!(engine.is_empty(), "{engine:?}");
+    }
+
+    #[tokio::test]
+    async fn a_fresh_install_routes_lane_events_through_the_engine() {
+        let (legacy, engine) = lane_events_reach(None, "lanes-idle").await;
+        assert_eq!(legacy, 0);
+        assert_eq!(engine.len(), 1, "{engine:?}");
+    }
+
+    #[tokio::test]
+    async fn a_fresh_install_without_an_engine_still_runs_lane_events_as_system_turns() {
+        use crate::supervisor::system_work::{tests as system, LaneDispatch};
+        let pool = system::owner_pool(None).await;
+        system::queue_event(&pool, &system::dm(), "cron_problem", "a cron job failed").await;
+        let legacy = both_loops(&pool, &LaneDispatch::new(false), None).await;
+        assert_eq!(legacy, 1);
+        let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(open, 0, "the lane_events row was delivered");
     }
 }
