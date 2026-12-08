@@ -39,11 +39,8 @@ afterEach(() => vi.restoreAllMocks());
 describe("setupStartup", () => {
   it("runs the command as the pane's startup program on every platform", () => {
     expect(setupStartup("bun install", false)).toEqual({ kind: "agentLaunch", command: "/bin/sh", args: ["-c", "bun install"] });
-    expect(setupStartup("bun install", true)).toEqual({
-      kind: "agentLaunch",
-      command: "powershell.exe",
-      args: ["-NoLogo", "-Command", "bun install"],
-    });
+    const windowsCommand = `bun install && echo "it's ready"`;
+    expect(setupStartup(windowsCommand, true)).toEqual({ kind: "setupCommand", command: windowsCommand });
   });
 });
 

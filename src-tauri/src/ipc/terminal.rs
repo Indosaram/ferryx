@@ -120,6 +120,17 @@ fn require_agent_launch(supported: bool) -> Result<(), IpcError> {
     ))
 }
 
+/// A daemon without the setup-command capability gets a structured refusal, never the attempt.
+fn require_setup_command(supported: bool) -> Result<(), IpcError> {
+    if supported {
+        return Ok(());
+    }
+    Err(IpcError::new(
+        IpcErrorCode::Unsupported,
+        "The running daemon cannot start a worktree setup command as the pane's startup command",
+    ))
+}
+
 /// A QA run may pin the shell the product spawns panes with.
 ///
 /// The QA harness serves the frontend on the same origin the host user's real app uses, and
@@ -4461,7 +4472,11 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
         // A paired host spawns only a shell or an agent resume; never drop an agent launch silently.
         if matches!(
             request.startup,
-            Some(TerminalStartup::RemoteSsh { .. } | TerminalStartup::AgentLaunch { .. })
+            Some(
+                TerminalStartup::RemoteSsh { .. }
+                    | TerminalStartup::AgentLaunch { .. }
+                    | TerminalStartup::SetupCommand { .. }
+            )
         ) {
             return Err(crate::ssh::projects::unsupported());
         }
@@ -5110,6 +5125,9 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
         // the UI a structured UNSUPPORTED instead so it can fall back to typing the command.
         if matches!(request.startup, Some(TerminalStartup::AgentLaunch { .. })) {
             require_agent_launch(daemon_client.supports_agent_launch().await)?;
+        }
+        if matches!(request.startup, Some(TerminalStartup::SetupCommand { .. })) {
+            require_setup_command(daemon_client.supports_setup_command().await)?;
         }
         if matches!(request.startup, Some(TerminalStartup::AgentContinue { .. })) {
             require_terminal_continue(daemon_client.supports_terminal_continue().await)?;
@@ -5898,6 +5916,13 @@ mod tests {
     fn agent_launch_on_a_daemon_without_the_capability_is_refused_as_unsupported() {
         assert!(require_agent_launch(true).is_ok());
         let refusal = require_agent_launch(false).expect_err("older daemon must be refused");
+        assert_eq!(refusal.code, IpcErrorCode::Unsupported);
+    }
+
+    #[test]
+    fn setup_command_on_a_daemon_without_the_capability_is_refused_as_unsupported() {
+        assert!(require_setup_command(true).is_ok());
+        let refusal = require_setup_command(false).expect_err("older daemon must be refused");
         assert_eq!(refusal.code, IpcErrorCode::Unsupported);
     }
 

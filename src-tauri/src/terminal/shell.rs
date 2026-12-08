@@ -649,6 +649,14 @@ where
                 args: args.clone(),
             })
         }
+        Some(TerminalStartup::SetupCommand { command }) => {
+            if command.trim().is_empty() {
+                return Err(AgentResumeError::EmptyLaunchCommand);
+            }
+            let shell =
+                resolve_shell_command_pure(preference, platform, &is_executable_on_path, &get_env);
+            Ok(setup_command_plan(command, shell, platform, &is_executable_on_path))
+        }
         None => Ok(resolve_shell_command_pure(
             preference,
             platform,
@@ -703,6 +711,102 @@ pub fn resolve_startup_command(
         cmd.arg(arg);
     }
     Ok(cmd)
+}
+
+/// Run a repository's worktree setup command as the pane's first program and leave the pane in
+/// the user's shell (`shell`) when it ends.
+///
+/// macOS/Linux: `/bin/sh -c <command>`, wrapped exactly like an agent launch.
+///
+/// Windows: the PowerShell the default-shell logic prefers (pwsh.exe when installed, else
+/// powershell.exe) runs the command, handed over with `-EncodedCommand` so no quote or `&&` is
+/// ever re-parsed by the Windows command-line builder. The command is parsed only when it runs,
+/// so a parse error is printed instead of ending the pane. When the user's shell is that same
+/// PowerShell the process stays open (`-NoExit`); any other shell (cmd.exe, wsl.exe, a custom one)
+/// is started once the command ends.
+pub fn setup_command_plan<P>(
+    command: &str,
+    shell: ShellCommandPlan,
+    platform: TargetPlatform,
+    is_executable_on_path: P,
+) -> ShellCommandPlan
+where
+    P: Fn(&str) -> bool,
+{
+    match platform {
+        TargetPlatform::MacOS | TargetPlatform::Linux => wrap_agent_with_return_shell(
+            ShellCommandPlan {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), command.to_string()],
+            },
+            shell,
+            platform,
+            // `/bin/sh` runs the command itself, so the wrapper never needs a fallback.
+            |_| true,
+        ),
+        TargetPlatform::Windows => {
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
+            let setup_shell = resolve_shell_command_pure(
+                None,
+                TargetPlatform::Windows,
+                is_executable_on_path,
+                |_| None,
+            )
+            .program;
+            let mut script = format!(
+                "try {{ . ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')))) }} catch {{ $_ | Out-Host }}",
+                STANDARD.encode(command.as_bytes())
+            );
+            let stays_open = windows_executable_name(&shell.program)
+                == windows_executable_name(&setup_shell);
+            let (program, mut args) = if stays_open {
+                (shell.program, shell.args)
+            } else {
+                script.push_str("\n& ");
+                script.push_str(&powershell_single_quote(&shell.program));
+                for arg in &shell.args {
+                    script.push(' ');
+                    script.push_str(&powershell_single_quote(arg));
+                }
+                (setup_shell, Vec::new())
+            };
+            args.push("-NoLogo".to_string());
+            if stays_open {
+                args.push("-NoExit".to_string());
+            }
+            args.push("-EncodedCommand".to_string());
+            args.push(powershell_encoded_command(&script));
+            ShellCommandPlan { program, args }
+        }
+    }
+}
+
+/// `-EncodedCommand` takes base64 of the script's UTF-16LE bytes.
+pub fn powershell_encoded_command(script: &str) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    STANDARD.encode(bytes)
+}
+
+/// A PowerShell single-quoted literal. PowerShell also ends a single-quoted string at the
+/// typographic single quotes, so every one of them is doubled too.
+fn powershell_single_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('\'');
+    for ch in value.chars() {
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            quoted.push(ch);
+        }
+        quoted.push(ch);
+    }
+    quoted.push('\'');
+    quoted
+}
+
+/// `C:\Program Files\PowerShell\7\pwsh.exe` and `pwsh` both name `pwsh`.
+fn windows_executable_name(program: &str) -> String {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+    name.strip_suffix(".exe").map(str::to_string).unwrap_or(name)
 }
 
 /// POSIX wrapper that runs a resumed agent and then replaces itself with the user's shell.
@@ -1828,6 +1932,123 @@ mod tests {
             wrap_agent_with_return_shell(quoted.clone(), plan("pwsh.exe", &[]), TargetPlatform::Windows, |_| true),
             quoted
         );
+    }
+
+    /// The script inside `-EncodedCommand`, and the setup command embedded in it.
+    fn decode_setup(plan: &ShellCommandPlan) -> (String, String) {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let at = plan.args.iter().position(|arg| arg == "-EncodedCommand").expect("-EncodedCommand");
+        let bytes = STANDARD.decode(&plan.args[at + 1]).expect("base64 script");
+        let units: Vec<u16> = bytes.chunks(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        let script = String::from_utf16(&units).expect("utf-16 script");
+        let start = script.find("FromBase64String('").expect("embedded command") + "FromBase64String('".len();
+        let end = start + script[start..].find('\'').expect("end of embedded command");
+        let command = String::from_utf8(STANDARD.decode(&script[start..end]).unwrap()).unwrap();
+        (script, command)
+    }
+
+    const SETUP: &str = r#"bun install && bun run build && echo "it's ready""#;
+
+    #[test]
+    fn windows_setup_runs_in_pwsh_when_installed_and_stays_in_it() {
+        let shell = resolve_shell_command_pure(None, TargetPlatform::Windows, |exe| exe == "pwsh.exe", |_| None);
+        let plan = setup_command_plan(SETUP, shell, TargetPlatform::Windows, |exe| exe == "pwsh.exe");
+        assert_eq!(plan.program, "pwsh.exe");
+        assert_eq!(plan.args[..3], ["-NoLogo", "-NoExit", "-EncodedCommand"]);
+        assert_eq!(plan.args.len(), 4);
+        // Nothing the Windows command-line builder would re-escape reaches the argv.
+        assert!(plan.args.iter().all(|arg| !arg.contains('"') && !arg.contains(' ')));
+        let (script, command) = decode_setup(&plan);
+        assert_eq!(command, SETUP);
+        assert!(!script.contains("& '"), "the pane stays in this PowerShell: {script}");
+    }
+
+    #[test]
+    fn windows_setup_falls_back_to_windows_powershell_without_pwsh() {
+        let shell = resolve_shell_command_pure(None, TargetPlatform::Windows, |_| false, |_| None);
+        let plan = setup_command_plan(SETUP, shell, TargetPlatform::Windows, |_| false);
+        assert_eq!(plan.program, "powershell.exe");
+        assert_eq!(plan.args[..3], ["-NoLogo", "-NoExit", "-EncodedCommand"]);
+        assert_eq!(decode_setup(&plan).1, SETUP);
+    }
+
+    #[test]
+    fn windows_setup_in_a_custom_pwsh_path_keeps_that_program_and_its_args() {
+        let shell = plan(r"C:\Program Files\PowerShell\7\pwsh.exe", &["-NoProfile"]);
+        let wrapped = setup_command_plan("echo hi", shell, TargetPlatform::Windows, |exe| exe == "pwsh");
+        assert_eq!(wrapped.program, r"C:\Program Files\PowerShell\7\pwsh.exe");
+        assert_eq!(wrapped.args[..4], ["-NoProfile", "-NoLogo", "-NoExit", "-EncodedCommand"]);
+    }
+
+    #[test]
+    fn windows_setup_returns_to_cmd_or_another_shell_after_the_command() {
+        for (shell, installed, setup_shell, tail) in [
+            (plan("cmd.exe", &[]), true, "pwsh.exe", "\n& 'cmd.exe'"),
+            (plan("cmd.exe", &[]), false, "powershell.exe", "\n& 'cmd.exe'"),
+            (plan("powershell.exe", &[]), true, "pwsh.exe", "\n& 'powershell.exe'"),
+            (plan(r"C:\it's\my shell.exe", &["/k", "‘x’"]), true, "pwsh.exe", "\n& 'C:\\it''s\\my shell.exe' '/k' '‘‘x’’'"),
+        ] {
+            let wrapped = setup_command_plan(SETUP, shell, TargetPlatform::Windows, |exe| installed && exe == "pwsh.exe");
+            assert_eq!(wrapped.program, setup_shell);
+            assert_eq!(wrapped.args[..2], ["-NoLogo", "-EncodedCommand"], "no -NoExit: the return shell follows");
+            let (script, command) = decode_setup(&wrapped);
+            assert_eq!(command, SETUP);
+            assert!(script.ends_with(tail), "{script:?} should end with {tail:?}");
+            // A failing or unparsable command is caught, so the return shell still starts.
+            assert!(script.starts_with("try { . ([scriptblock]::Create("), "{script}");
+            assert!(script.contains("catch { $_ | Out-Host }"), "{script}");
+        }
+    }
+
+    #[test]
+    fn unix_setup_is_sh_c_wrapped_like_an_agent_launch() {
+        for platform in [TargetPlatform::MacOS, TargetPlatform::Linux] {
+            let wrapped = setup_command_plan(SETUP, plan("/bin/zsh", &["-l"]), platform, |_| true);
+            assert_eq!(
+                wrapped,
+                wrap_agent_with_return_shell(plan("/bin/sh", &["-c", SETUP]), plan("/bin/zsh", &["-l"]), platform, |_| true)
+            );
+        }
+    }
+
+    #[test]
+    fn setup_startup_resolves_through_the_users_shell_preference() {
+        let startup = TerminalStartup::SetupCommand { command: SETUP.to_string() };
+        let resolved = resolve_startup_command_pure(Some("cmd"), Some(&startup), TargetPlatform::Windows, |exe| exe == "pwsh.exe", |_| None).unwrap();
+        assert_eq!(resolved.program, "pwsh.exe");
+        assert!(decode_setup(&resolved).0.ends_with("\n& 'cmd.exe'"));
+        let resolved = resolve_startup_command_pure(None, Some(&startup), TargetPlatform::Linux, |_| true, |_| Some("/bin/bash".into())).unwrap();
+        assert_eq!(resolved.program, "/bin/sh");
+        assert!(resolved.args.contains(&SETUP.to_string()));
+        assert!(matches!(
+            resolve_startup_command_pure(None, Some(&TerminalStartup::SetupCommand { command: "  ".into() }), TargetPlatform::Windows, |_| true, |_| None),
+            Err(AgentResumeError::EmptyLaunchCommand)
+        ));
+        let wire = serde_json::to_value(&startup).unwrap();
+        assert_eq!(wire, serde_json::json!({ "kind": "setupCommand", "command": SETUP }));
+    }
+
+    /// Runs the real PowerShell: quotes survive, the command runs, and the return shell starts.
+    #[cfg(windows)]
+    #[test]
+    fn windows_setup_runs_in_powershell_then_starts_the_return_shell() {
+        let pwsh = is_on_path("pwsh.exe") || is_on_path("pwsh");
+        let command = if pwsh {
+            r#"Write-Output "setup ""quoted"" ok" && Write-Output 'it''s'"#
+        } else {
+            r#"Write-Output "setup ""quoted"" ok"; Write-Output 'it''s'"#
+        };
+        let wrapped = setup_command_plan(command, plan("cmd.exe", &["/c", "echo returned-to-shell"]), TargetPlatform::Windows, is_on_path);
+        assert_eq!(wrapped.program, if pwsh { "pwsh.exe" } else { "powershell.exe" });
+        let output = std::process::Command::new(&wrapped.program).args(&wrapped.args).output().expect("run PowerShell");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("setup \"quoted\" ok"), "{stdout} / {}", String::from_utf8_lossy(&output.stderr));
+        assert!(stdout.contains("it's"), "{stdout}");
+        assert!(stdout.contains("returned-to-shell"), "{stdout}");
+        // An unparsable command prints its error and the return shell still starts.
+        let broken = setup_command_plan("Write-Output (", plan("cmd.exe", &["/c", "echo returned-to-shell"]), TargetPlatform::Windows, is_on_path);
+        let output = std::process::Command::new(&broken.program).args(&broken.args).output().expect("run PowerShell");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("returned-to-shell"));
     }
 
     #[cfg(unix)]

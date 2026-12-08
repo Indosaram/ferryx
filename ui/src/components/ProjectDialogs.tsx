@@ -1093,7 +1093,7 @@ export function AddWorktreeDialog({
                     onChange={(event) => setSetupCommand(event.target.value)}
                   />
                   <span className="block text-[10px] text-muted-foreground/70">
-                    Runs in a terminal in every new worktree of this repository
+                    Runs in a terminal in every new worktree of this repository, under /bin/sh on macOS and Linux and PowerShell on Windows
                   </span>
                 </label>
               ) : null}

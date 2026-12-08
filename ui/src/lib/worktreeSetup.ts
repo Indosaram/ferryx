@@ -19,11 +19,15 @@ export type CreatedWorktreeStep = {
 /**
  * The spawn startup that runs `command` as the pane's first program, the way an agent launch
  * does, so it cannot lose keystrokes to a shell that is still starting (PSReadLine). The daemon
- * wraps it so the pane drops into the user's shell when it ends.
+ * drops the pane into the user's shell when it ends.
+ *
+ * macOS/Linux: `/bin/sh -c <command>`. Windows: the daemon picks the PowerShell (pwsh.exe when
+ * installed, else powershell.exe), encodes the command, and returns to whatever the user's shell
+ * is, so the desktop never builds a Windows command line here.
  */
 export function setupStartup(command: string, windows = isWindowsHost()): NonNullable<SpawnTerminalRequest["startup"]> {
   return windows
-    ? { kind: "agentLaunch", command: "powershell.exe", args: ["-NoLogo", "-Command", command] }
+    ? { kind: "setupCommand", command }
     : { kind: "agentLaunch", command: "/bin/sh", args: ["-c", command] };
 }
 

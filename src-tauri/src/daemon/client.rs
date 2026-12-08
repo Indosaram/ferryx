@@ -5121,6 +5121,16 @@ impl DaemonClient {
         )
     }
 
+    /// Whether the daemon spawns `TerminalStartup::SetupCommand`. An older daemon cannot decode
+    /// that startup, so callers gate on this instead.
+    pub async fn supports_setup_command(&self) -> bool {
+        matches!(
+            self.send_request(DaemonRequest::GetCapabilities).await,
+            Ok(DaemonResponse::CapabilitiesOk { capabilities })
+                if capabilities.iter().any(|c| c == crate::daemon::protocol::SETUP_COMMAND_CAPABILITY)
+        )
+    }
+
     pub async fn supports_terminal_continue(&self) -> bool {
         matches!(
             self.send_request(DaemonRequest::GetCapabilities).await,

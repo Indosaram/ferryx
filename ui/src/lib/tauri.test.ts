@@ -530,6 +530,19 @@ describe("Tauri IPC wrapper contract", () => {
     });
   });
 
+  it("forwards a setupCommand startup with only its command", async () => {
+    core.invoke.mockResolvedValue({ sessionId: "backend-setup-1" });
+    const { spawnTerminalDetailed } = await import("./tauri");
+    const command = `bun install && echo "it's ready"`;
+    await spawnTerminalDetailed({
+      workspaceId: "workspace-main",
+      worktree: null,
+      startup: { kind: "setupCommand", command, args: ["-x"] } as never,
+    });
+    const call = core.invoke.mock.calls.at(-1)?.[1] as { request: { startup: unknown } };
+    expect(call.request.startup).toEqual({ kind: "setupCommand", command });
+  });
+
   it("sends worktree create DTOs in camelCase", async () => {
     core.invoke.mockResolvedValue({});
 

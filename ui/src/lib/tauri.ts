@@ -212,6 +212,9 @@ export type SpawnTerminalRequest = {
     kind: "agentLaunch";
     command: string;
     args: string[];
+  } | {
+    kind: "setupCommand";
+    command: string;
   } | null;
   createOnly?: boolean | null;
   preparedLocalSplit?: import("./types").PreparedLocalSplit | null;
@@ -852,6 +855,9 @@ function sanitizeSpawnStartup(startup: SpawnTerminalRequest["startup"]): SpawnTe
       command: String(startup.command ?? ""),
       args: Array.isArray(startup.args) ? startup.args.map(String) : [],
     };
+  }
+  if (startup.kind === "setupCommand") {
+    return { kind: "setupCommand", command: String(startup.command ?? "") };
   }
   if (startup.kind === "agentContinue") {
     if (startup.mode !== "fork" && startup.mode !== "resume") return null;

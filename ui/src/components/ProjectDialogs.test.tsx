@@ -1446,7 +1446,7 @@ describe("AddWorktreeDialog agent and typed ref", () => {
 
     const field = screen.getByRole("textbox", { name: "Setup command" });
     expect(field).toHaveValue("make setup");
-    expect(screen.getByText("Runs in a terminal in every new worktree of this repository")).toBeInTheDocument();
+    expect(screen.getByText("Runs in a terminal in every new worktree of this repository, under /bin/sh on macOS and Linux and PowerShell on Windows")).toBeInTheDocument();
     fireEvent.change(field, { target: { value: "  bun install  " } });
     fireEvent.change(screen.getByLabelText("Worktree slug"), { target: { value: "release-fix" } });
     await act(async () => {
