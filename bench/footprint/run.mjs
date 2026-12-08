@@ -240,13 +240,13 @@ export function loadCommand(platform, payloadBytes, doneFile) {
   return `yes | head -c ${payloadBytes}; : > ${shQuote(doneFile)}\n`;
 }
 
-function gitCommit() {
+export function gitCommit() {
   const r = spawnSync('git', ['-C', REPO, 'rev-parse', 'HEAD'], { encoding: 'utf8' });
   const sha = (r.stdout ?? '').trim();
   return r.status === 0 && /^[0-9a-f]{40}$/.test(sha) ? sha : null;
 }
 
-function appVersion() {
+export function appVersion() {
   return JSON.parse(readFileSync(path.join(REPO, 'src-tauri', 'tauri.conf.json'), 'utf8')).version;
 }
 
@@ -262,8 +262,8 @@ export function stageDaemon(daemonExe, dataDir, version) {
   return staged;
 }
 
-function isolatedLayout() {
-  const root = mkdtempSync(path.join(os.tmpdir(), 'ferryx-footprint-'));
+export function isolatedLayout(prefix = 'ferryx-footprint-') {
+  const root = mkdtempSync(path.join(os.tmpdir(), prefix));
   // Unix socket paths are capped near 104 bytes and the macOS tmpdir is long: keep runtime short.
   const runtime = process.platform === 'win32' ? path.join(root, 'run') : mkdtempSync('/tmp/ffp-');
   const layout = { root, runtime, data: path.join(root, 'data'), sessions: path.join(root, 'sessions'), done: path.join(root, 'done'), repo: path.join(root, 'repo') };
@@ -309,8 +309,9 @@ export function assertAlive(procs) {
   for (const p of procs) if (p.armed && p.exit) throw diedError(p);
 }
 
-function waitLine(child, prefix, deadlineMs) {
-  const lines = readline.createInterface({ input: child.stdout });
+/** Resolves with the first line of `input` (default: the child's stdout) starting with prefix. */
+export function waitLine(child, prefix, deadlineMs, input = child.stdout) {
+  const lines = readline.createInterface({ input });
   return withDeadline(new Promise((resolve, reject) => {
     lines.on('line', (line) => { if (line.startsWith(prefix)) { lines.close(); resolve(line); } });
     child.once('exit', (code, signal) => reject(new FootprintError('FOOTPRINT_LAUNCH_FAILED', `exited before ${prefix} (code ${code}, signal ${signal})`)));
@@ -318,7 +319,7 @@ function waitLine(child, prefix, deadlineMs) {
 }
 
 /** Connects once the data endpoint accepts, retrying on each runtime-dir change event. */
-function connectWhenReady(layout, platform, deadlineMs) {
+export function connectWhenReady(layout, platform, deadlineMs) {
   let watcher;
   return withDeadline(new Promise((resolve, reject) => {
     let busy = false;
@@ -358,13 +359,13 @@ function waitForFiles(dir, names, deadlineMs) {
   }), deadlineMs, `payload done markers (${pending.size} pending)`).finally(() => watcher?.close());
 }
 
-async function call(conn, frame, expect, deadlineMs = 60_000) {
+export async function call(conn, frame, expect, deadlineMs = 60_000) {
   const resp = await conn.call(frame, deadlineMs);
   if (resp?.type !== expect) throw new FootprintError('FOOTPRINT_PROTOCOL', `${frame.type}: expected ${expect}, got ${JSON.stringify(resp)}`);
   return resp;
 }
 
-function killChild(state) {
+export function killChild(state) {
   if (!state || state.exit) return Promise.resolve();
   state.child.kill('SIGKILL');
   return state.exited;
