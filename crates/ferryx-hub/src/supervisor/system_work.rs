@@ -195,11 +195,16 @@ impl SystemTurns {
     }
 
     /// One lane-event tick, when [`lane_event_brain`] picks the engine. Returns the batches
-    /// admitted to a system turn.
+    /// admitted to a system turn: at most one. `dispatch_tick` awaits the store between
+    /// batches, and a turn that ends in that gap (a failed launch) frees `busy`, so the tick
+    /// itself refuses every batch after its first admission; the rest wait for the next tick.
     pub async fn tick(&self, now: chrono::DateTime<chrono::Utc>) -> crate::Result<usize> {
+        let mut admitted = false;
         self.lanes
             .tick(&self.pool, now, LaneEventBrain::Engine, |key, text| {
-                std::future::ready(self.admit(key, text))
+                let admit = !admitted && self.admit(key, text);
+                admitted |= admit;
+                std::future::ready(admit)
             })
             .await
     }
@@ -494,13 +499,11 @@ pub(crate) mod tests {
         let (harness, supervisor) = engine("system-failed", &pool);
         harness.fail_launches(true);
         let turns = SystemTurns::new(pool.clone(), supervisor, dm(), LaneDispatch::new(true));
-        // A failed launch ends a turn at once, so the second batch may run in the same tick.
-        let mut admitted = 0;
-        for _ in 0..2 {
-            admitted += turns.tick(chrono::Utc::now()).await.unwrap();
-            turns.settled().await;
-        }
-        assert_eq!(admitted, 2);
+        // A failed launch ends its turn at once; the next batch still waits for the next tick.
+        assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
+        turns.settled().await;
+        assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
+        turns.settled().await;
         assert!(harness.peer.of_type("prompt").is_empty());
         let decided: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT topic_key, salience, decision FROM report_suppressions WHERE source = 'system_turn' ORDER BY id",
