@@ -903,6 +903,8 @@ export type WorkspaceAction =
       tabId: string;
       leafId: string;
     }
+  /** The host ended this browser session: drop every pane and tab that shows it, in any layout. */
+  | { type: "BROWSER_SESSION_GONE"; browserId: string }
   | { type: "FOCUS_PANE"; tabId: string; leafId: string }
   | { type: "SET_PANE_VIEW"; tabId: string; leafId: string; view: PaneView }
   | {
@@ -3061,7 +3063,7 @@ export function useWorkspaceStore({
   }, []);
 
   const createBrowserTab = useCallback(
-    async (url = "http://localhost:3000", label?: string, options?: { worktreePath?: string; profileId?: string; browserId?: string; opener?: { browserId: string; handle: string } }) => {
+    async (url = "http://localhost:3000", label?: string, options?: { worktreePath?: string; profileId?: string; browserId?: string; opener?: { browserId: string; handle: string }; background?: boolean }) => {
       const capturedWorktreePath = options?.worktreePath ?? stateRef.current.activeWorktreePath ?? undefined;
       const targetWorktree = capturedWorktreePath
         ? stateRef.current.worktrees.find((wt) => wt.path === capturedWorktreePath)
@@ -3116,7 +3118,13 @@ export function useWorkspaceStore({
         worktreePath: targetWorktree?.path,
       };
 
-      dispatch({ type: "ADD_TAB_WITH_SESSION", tab: browserTab, targetWorktreePath: capturedWorktreePath });
+      dispatch({
+        type: "ADD_TAB_WITH_SESSION",
+        tab: browserTab,
+        targetWorktreePath: capturedWorktreePath,
+        // A background tab (middle-click) lands in the strip without taking focus.
+        activate: options?.background ? false : undefined,
+      });
       return tabId;
     },
     [dispatch, workspaceId],
@@ -3309,6 +3317,7 @@ export function useWorkspaceStore({
     (
       browserState: BrowserState | BrowserSessionCreatedPayload["browser"],
       targetWorkspaceId?: string | null,
+      options?: { activate?: boolean },
     ): string | null => {
       const allTabs = [
         ...stateRef.current.layout.tabs,
@@ -3357,7 +3366,7 @@ export function useWorkspaceStore({
         worktreePath: targetWorktree?.path,
       };
 
-      dispatch({ type: "ADD_TAB_WITH_SESSION", tab: browserTab, targetWorktreePath });
+      dispatch({ type: "ADD_TAB_WITH_SESSION", tab: browserTab, targetWorktreePath, activate: options?.activate });
       return tabId;
     },
     [dispatch],
@@ -4709,6 +4718,35 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       delete activityBySessionId[closingSessionId];
       return { ...candidateState, sessions, activityBySessionId };
     }
+    case "BROWSER_SESSION_GONE": {
+      // Only browser leaves showing this session go. A terminal pane in the same tab keeps its
+      // session (no PTY is closed here), and a tab left with no pane at all is closed outright,
+      // pinned or not: a pinned tab with no session would only be a blank pane.
+      let next = state;
+      const layouts = [state.layout, ...Object.values(state.worktreeLayouts ?? {})];
+      for (const layout of layouts) {
+        for (const tab of layout.tabs) {
+          const leafIds = browserLeafIdsForTab(layout, tab.id, action.browserId);
+          const ownsSession = tab.kind === "browser" && tab.browserId === action.browserId;
+          if (leafIds.length === 0 && !ownsSession) continue;
+          const tabLayout = layout.layoutsByTabId[tab.id];
+          const remaining = tabLayout ? collectLeafIds(tabLayout.root).filter((leafId) => !leafIds.includes(leafId)) : [];
+          // A legacy browser tab may name the session without a browser leaf: it closes only when
+          // no terminal pane would go with it.
+          const holdsTerminal = leafIds.length === 0 && getTabSessionIdsForLayout(layout, tab.id).size > 0;
+          if (remaining.length === 0 || (leafIds.length === 0 && !holdsTerminal)) {
+            next = workspaceReducer(next, { type: "CLOSE_TAB", tabId: tab.id });
+            continue;
+          }
+          next = updateLayoutHoldingTab(next, tab.id, (current) => {
+            let updated = current;
+            for (const leafId of leafIds) updated = layoutReducer(updated, { type: "CLOSE_PANE", tabId: tab.id, leafId });
+            return ownsSession ? retypeTabToSurvivingPane(updated, tab.id) : updated;
+          });
+        }
+      }
+      return next;
+    }
     case "CLOSE_TAB": {
       const closingSessionIds = getTabSessionIds(state, action.tabId);
       const sessions = { ...state.sessions };
@@ -5976,6 +6014,55 @@ function isSessionReferencedOutsideTab(state: WorkspaceState, sessionId: string,
 
 function isSessionReferenced(state: WorkspaceState, sessionId: string): boolean {
   return getAllTabs(state).some((tab) => getTabSessionIds(state, tab.id).has(sessionId));
+}
+
+/** The leaves of `tabId`'s pane tree that show `browserId`. */
+function browserLeafIdsForTab(layout: LayoutState, tabId: string, browserId: string): string[] {
+  const tabLayout = layout.layoutsByTabId[tabId];
+  if (!tabLayout) return [];
+  return collectLeafIds(tabLayout.root).filter((leafId) => {
+    const content = tabLayout.contentsByLeafId?.[leafId];
+    return content?.kind === "browser" && (content.browser?.browserId ?? content.browserId) === browserId;
+  });
+}
+
+/** Applies `update` to whichever layout (on screen or parked) holds `tabId`. */
+function updateLayoutHoldingTab(
+  state: WorkspaceState,
+  tabId: string,
+  update: (layout: LayoutState) => LayoutState,
+): WorkspaceState {
+  if (state.layout.tabs.some((tab) => tab.id === tabId)) return { ...state, layout: update(state.layout) };
+  const entry = Object.entries(state.worktreeLayouts ?? {}).find(([, layout]) => layout.tabs.some((tab) => tab.id === tabId));
+  if (!entry) return state;
+  return { ...state, worktreeLayouts: { ...state.worktreeLayouts, [entry[0]]: update(entry[1]) } };
+}
+
+/**
+ * A browser tab whose own session is gone but which still holds other panes becomes a tab of a
+ * surviving pane, so nothing keeps naming the dead browser id: the focused pane when it has a tab
+ * type, else a terminal pane, else any other typed pane. A `dag` pane has no tab type, so a tab
+ * left with only those keeps its shell with the browser id cleared, which restore skips.
+ */
+function retypeTabToSurvivingPane(layout: LayoutState, tabId: string): LayoutState {
+  const tabLayout = layout.layoutsByTabId[tabId];
+  const tab = layout.tabs.find((candidate) => candidate.id === tabId);
+  if (!tabLayout || !tab) return layout;
+  const leafIds = collectLeafIds(tabLayout.root);
+  const typedTabForLeaf = (leafId: string) => {
+    const sessionId = tabLayout.sessionIdsByLeafId[leafId] ?? "";
+    // Absent content is a terminal pane: layouts saved before panes carried content only name sessions.
+    const content = tabLayout.contentsByLeafId?.[leafId] ?? (sessionId ? createTerminalPaneContent(sessionId) : undefined);
+    return { content, tab: createTabForPaneContent(tab.id, tab.label, content, sessionId, { pinned: tab.pinned }) };
+  };
+  const candidates = leafIds.map(typedTabForLeaf);
+  const focused = tabLayout.activeLeafId ? candidates[leafIds.indexOf(tabLayout.activeLeafId)] : undefined;
+  const retyped = focused?.tab
+    ?? candidates.find((candidate) => candidate.content?.kind === "terminal" && candidate.tab)?.tab
+    ?? candidates.find((candidate) => candidate.tab)?.tab
+    ?? (tab.kind === "browser" ? { ...tab, browserId: "" } : null);
+  if (!retyped) return layout;
+  return { ...layout, tabs: layout.tabs.map((candidate) => (candidate.id === tabId ? retyped : candidate)) };
 }
 
 function getBrowserIdForTab(layout: LayoutState, tabId: string, paneBrowserId?: string): string | undefined {

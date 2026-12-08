@@ -1,10 +1,10 @@
-// Maho Command Bar (`Cmd+L` / `Cmd+T` / URL Pill click).
+// Maho Command Bar (`Cmd+L` / `Cmd+T` / address click).
 //
 // One centered palette that searches and ranks every place a page can come from:
 // the open tabs of the global `browserStore` (highest boost - they are already
 // live, so switching costs nothing), the Favorites grid (a favorite is a store tab
 // in the `favorite` section, so it carries the same boost plus a bonus), host
-// bookmarks, local browsing history, and finally a synthesized address / web-search
+// bookmarks, the host's browsing history, and finally a synthesized address / web-search
 // row driven by `normalizeBrowserAddress` + `searchUrlFor`.
 //
 // NATIVE OCCLUSION. `lib/nativeTerminalVisibility.tsx` has no imperative
@@ -29,10 +29,18 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 
-import { fuzzyMatchScore, loadBrowserHistory, type BrowserHistoryEntry } from "../../../lib/browserHistory";
-import { normalizeSuggestionUrl, useBookmarks, type Bookmark } from "../../../lib/browserLibrary";
+import { fuzzyMatchScore } from "../../../lib/browserHistory";
+import { focusAppWebview, focusBrowser } from "../../../lib/browserTauri";
+import {
+  listHostHistory,
+  normalizeSuggestionUrl,
+  useBookmarks,
+  type Bookmark,
+  type HostHistoryEntry,
+} from "../../../lib/browserLibrary";
 import {
   normalizeBrowserAddress,
+  PRIVATE_BROWSER_PROFILE,
   searchUrlFor,
   useBrowserSettings,
   type BrowserSearchEngine,
@@ -54,7 +62,11 @@ export type MahoCommandBarTarget = "current" | "new-tab" | "mini";
 /** `navigate` is the `Cmd+L` face; `new-tab` is the `Cmd+T` face; `ask` attaches the page agent. */
 export type MahoCommandBarMode = "navigate" | "new-tab" | "all-tabs" | "commands" | "ask";
 
-export type MahoBrowserCommand = { id: string; title: string; run: () => void; disabled?: boolean };
+/**
+ * `movesFocus`: the command puts the keyboard somewhere itself (closing the tab, opening a panel
+ * that focuses its field), so the bar's close hands no focus back over it.
+ */
+export type MahoBrowserCommand = { id: string; title: string; run: () => void; disabled?: boolean; movesFocus?: boolean };
 export type MahoSiteSearch = { keyword: string; name: string; urlTemplate: string };
 
 // MahoCommandModel::ExpandSiteSearchTemplate accepts all three template tokens.
@@ -98,6 +110,8 @@ export type MahoCommandBarResult = {
   subtitle: string;
   /** Present for open tabs: choosing the row switches instead of navigating. */
   browserId?: string;
+  /** Present for a private open tab: opening the row anywhere else keeps it in this profile. */
+  profileId?: string;
   /** Present for open tabs: the Space badge. */
   spaceName?: string;
   spaceColor?: string;
@@ -116,9 +130,14 @@ export type MahoCommandBarInput = {
   tabs: readonly BrowserStoreTab[];
   spaces: Readonly<Record<string, BrowserSpace>>;
   bookmarks: readonly Bookmark[];
-  history: readonly BrowserHistoryEntry[];
+  history: readonly HostHistoryEntry[];
   settings: BrowserSettingsState;
   mode?: MahoCommandBarMode;
+  /**
+   * The bar is shown over a private tab: only then does a search offer private tabs. "Show all
+   * tabs" lists them from any tab, and their rows carry the private `profileId`.
+   */
+  privateContext?: boolean;
 };
 
 export type MahoCommandBarProps = {
@@ -132,11 +151,14 @@ export type MahoCommandBarProps = {
   onClose: () => void;
   /** An open tab was chosen: switch to it rather than navigate. */
   onSelectOpenTab: (browserId: string) => void;
-  onNavigate: (url: string, target: MahoCommandBarTarget) => void;
+  /** `profileId` is set for a private tab's row, so its address never opens outside that profile. */
+  onNavigate: (url: string, target: MahoCommandBarTarget, profileId?: string) => void;
   /** Dispatches an Ask Agent prompt attached to the active browser page. */
   onAskPage?: (prompt: string) => void;
   activePageTitle?: string | null;
   activePageUrl?: string | null;
+  /** The tab shown behind the bar: a close that navigates nowhere gives its page the keyboard back. */
+  activeBrowserId?: string | null;
 };
 
 /** Open tabs outrank every other source; the boost is what keeps search below them. */
@@ -214,6 +236,8 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
   };
 
   for (const tab of input.tabs) {
+    // "Show all tabs" lists every tab of the window, as the Ctrl+Tab switcher it is opened from does.
+    if (tab.private && !input.privateContext && !allTabs) continue;
     const title = tab.title.trim() || compactUrl(tab.url);
     const match = query ? candidateScore(query, tab.url, title) : 1;
     if (match <= 0) continue;
@@ -226,6 +250,7 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
       url: tab.url,
       subtitle: compactUrl(tab.url),
       browserId: tab.browserId,
+      ...(tab.private ? { profileId: PRIVATE_BROWSER_PROFILE.id } : {}),
       spaceName: space?.name ?? DEFAULT_SPACE_NAME,
       spaceColor: space?.color ?? DEFAULT_SPACE_COLOR,
       favorite,
@@ -258,7 +283,7 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
       const match = candidateScore(query, entry.url, title);
       if (match <= 0) continue;
       consider({
-        id: `history:${entry.id}`,
+        id: `history:${entry.url}`,
         source: "history",
         title,
         url: entry.url,
@@ -266,7 +291,7 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
         favorite: false,
         isSearch: false,
         score: SOURCE_WEIGHT.history + match,
-        recency: entry.visitedAt,
+        recency: entry.lastVisitedAt,
       });
     }
   }
@@ -305,12 +330,24 @@ export function MahoCommandBar({
   onAskPage,
   activePageTitle,
   activePageUrl,
+  activeBrowserId,
 }: MahoCommandBarProps) {
   const [query, setQuery] = useState(initialQuery ?? "");
   const [selectedIndex, setSelectedIndex] = useState(0);
-  const [history, setHistory] = useState<BrowserHistoryEntry[]>([]);
+  const [history, setHistory] = useState<HostHistoryEntry[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
+  const activeBrowserIdRef = useRef(activeBrowserId ?? null);
+  activeBrowserIdRef.current = activeBrowserId ?? null;
+  // Set when the bar closes because a row navigated, switched tabs or asked the agent, so no
+  // focus goes back. A command row (Reload, Copy URL) moves no focus and is closed like Esc.
+  const navigatedRef = useRef(false);
+  // Set when the bar closes for a command that moves focus itself: the close hands nothing back.
+  const commandMovesFocusRef = useRef(false);
+  // Set while the bar unmounts (Browser mode left): the page is being hidden then, so it gets
+  // no keyboard. Declared before the open effect so its cleanup runs first.
+  const unmountingRef = useRef(false);
+  useEffect(() => () => { unmountingRef.current = true; }, []);
   const listboxId = useId();
   const { settings } = useBrowserSettings();
   const { tree } = useBookmarks();
@@ -375,24 +412,51 @@ export function MahoCommandBar({
         history: settings.rememberBrowsingHistory ? history : [],
         settings,
         mode,
+        privateContext: Boolean(activeBrowserId && tabs[activeBrowserId]?.private),
       });
     },
-    [activePageTitle, activePageUrl, activeSite, askMode, commands, commandsMode, history, matchedSite?.query, mode, query, settings, siteSearch, siteUrl, spaces, tabs, tree.bookmarks],
+    [activeBrowserId, activePageTitle, activePageUrl, activeSite, askMode, commands, commandsMode, history, matchedSite?.query, mode, query, settings, siteSearch, siteUrl, spaces, tabs, tree.bookmarks],
   );
 
   // Opening remembers who had focus and takes it. Kept on `open` alone so a second face
   // (`Cmd+T` while already open) does not capture the palette's own input as the opener;
   // the cleanup runs on close and on unmount, which is exactly when focus goes back.
+  // A page-focused Cmd/Ctrl+L opens the bar while the native page view still holds OS keyboard
+  // focus, so the DOM focus alone would leave typed keys in the page: the app webview takes the
+  // keyboard back first, and the field is focused again once that native move landed.
   useEffect(() => {
     if (!open) return;
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const input = inputRef.current;
-    input?.focus();
-    input?.select();
+    // While the native page view holds OS keyboard focus the app document has none.
+    const pageHadFocus = !document.hasFocus();
+    const pageBrowserId = activeBrowserIdRef.current;
+    let closed = false;
+    const focusField = () => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    };
+    const nativeFocus = focusAppWebview();
+    focusField();
+    void nativeFocus.catch(() => undefined).then(() => {
+      if (!closed) focusField();
+    });
     return () => {
+      closed = true;
       const opener = openerRef.current;
       openerRef.current = null;
-      if (opener?.isConnected) opener.focus();
+      // An opener inside a hidden surface (the worktree layout behind Browser mode) gets no focus
+      // back: focusing it would wake that layout and activate its tab behind the Maho canvas.
+      // Closing without going anywhere (Esc, backdrop) hands the keyboard back to the page that
+      // had it, as a browser's address bar does; a navigation focuses the page on its own.
+      if (unmountingRef.current) return;
+      if (commandMovesFocusRef.current) {
+        commandMovesFocusRef.current = false;
+        navigatedRef.current = false;
+        return;
+      }
+      if (pageHadFocus && pageBrowserId && !navigatedRef.current) void focusBrowser(pageBrowserId).catch(() => undefined);
+      else if (opener?.isConnected && !opener.closest('[hidden], [aria-hidden="true"]')) opener.focus();
+      navigatedRef.current = false;
     };
   }, [open]);
 
@@ -406,10 +470,22 @@ export function MahoCommandBar({
     setSelectedIndex(0);
   }, [initialQuery, mode, open]);
 
+  // History lives in the host store (the same source as the classic omnibox); the latest query wins.
+  const historyQuery = query.trim();
   useEffect(() => {
-    if (!open) return;
-    setHistory(loadBrowserHistory());
-  }, [open]);
+    if (!open || !historyQuery || !settings.rememberBrowsingHistory) {
+      setHistory([]);
+      return;
+    }
+    let stale = false;
+    void Promise.resolve()
+      .then(() => listHostHistory(historyQuery, undefined, 50))
+      .then((entries) => { if (!stale) setHistory(entries ?? []); })
+      .catch(() => { if (!stale) setHistory([]); });
+    return () => {
+      stale = true;
+    };
+  }, [historyQuery, open, settings.rememberBrowsingHistory]);
 
   // Escape is handled on the window so it works wherever focus sits inside the
   // palette; the input's own handler leaves it to this listener.
@@ -454,13 +530,16 @@ export function MahoCommandBar({
     if (row.id === "action:ask-agent") {
       const prompt = row.title.trim();
       if (!prompt || !onAskPage) return;
+      navigatedRef.current = true;
       onClose();
       onAskPage(prompt);
       return;
     }
     if (row.commandId) {
+      const command = commands.find((candidate) => candidate.id === row.commandId);
+      commandMovesFocusRef.current = command?.movesFocus === true;
       onClose();
-      commands.find((command) => command.id === row.commandId)?.run();
+      command?.run();
       return;
     }
     const matchesTypedAddress = typedAddressKey !== null
@@ -469,12 +548,15 @@ export function MahoCommandBar({
       && (matchesTypedAddress || (row.source === "action" && mode === "new-tab"))
       ? "new-tab"
       : target;
+    navigatedRef.current = true;
     if (row.source === "tab" && row.browserId && resolved === "current") {
       onSelectOpenTab(row.browserId);
       onClose();
       return;
     }
-    onNavigate(row.url, resolved);
+    // Only a private tab's row names a profile; other rows keep the two-argument call.
+    if (row.profileId) onNavigate(row.url, resolved, row.profileId);
+    else onNavigate(row.url, resolved);
     onClose();
   }, [commands, mode, onAskPage, onClose, onNavigate, onSelectOpenTab, typedAddressKey]);
 
@@ -528,6 +610,7 @@ export function MahoCommandBar({
         aria-modal="true"
         aria-label="Maho command bar"
         data-maho-command-bar="true"
+        data-maho-tab-chords=""
         className="maho-command-panel"
         onMouseDown={(event) => event.stopPropagation()}
       >
@@ -544,6 +627,11 @@ export function MahoCommandBar({
             aria-autocomplete="list"
             aria-activedescendant={activeOptionId}
             data-testid="maho-command-bar-input"
+            // An address or search term is not prose: the OS must not correct it. A macOS correction
+            // bubble would also take the first Escape, leaving the bar open.
+            spellCheck={false}
+            autoCorrect="off"
+            autoCapitalize="off"
             value={query}
             placeholder={askMode ? "Ask agent to work on this page…" : commandsMode ? "Search commands…" : activeSite ? "Search…" : mode === "all-tabs" ? "Search tabs…" : "Search or Enter URL…"}
             onChange={(event) => {

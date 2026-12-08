@@ -91,9 +91,255 @@ pub async fn eval_isolated(browser_id: &str, script: &str) -> Result<String, Bro
     }
 }
 
-/// Drops the tab's cached world (tab closed).
+/// Drops the tab's cached world and capture records (tab closed).
 pub fn forget(browser_id: &str) {
     WORLDS.lock().remove(browser_id);
+    ARMED.lock().retain(|(tab, _)| tab != browser_id);
+    ARM_BACKOFF.lock().remove(browser_id);
+    POLICY_SCRIPTS.lock().remove(browser_id);
+}
+
+/// The cookies Chromium would send to `urls`, HttpOnly ones included (`document.cookie` cannot
+/// see those). No urls means the current page and its frames.
+pub async fn cookies(browser_id: &str, urls: &[String]) -> Result<Vec<cookie::Cookie<'static>>, BrowserError> {
+    let params = if urls.is_empty() { json!({}) } else { json!({ "urls": urls }) };
+    let result = call(browser_id, "Network.getCookies", params).await?;
+    crate::browser::sign_in_handoff::cdp_cookies(&result)
+        .into_iter()
+        .map(crate::browser::cookie_from_imported)
+        .collect()
+}
+
+/// `Network.setCookie` params for one cookie; `url` scopes a cookie that names no domain.
+fn set_cookie_params(cookie: &crate::browser::PersistedCookie, url: &str) -> Value {
+    let mut params = json!({
+        "name": cookie.name,
+        "value": cookie.value,
+        "path": cookie.path.as_deref().filter(|path| path.starts_with('/')).unwrap_or("/"),
+        "secure": cookie.secure,
+        "httpOnly": cookie.http_only,
+    });
+    match cookie.domain.as_deref().map(str::trim).filter(|domain| !domain.is_empty()) {
+        Some(domain) => params["domain"] = json!(domain),
+        None => params["url"] = json!(url),
+    }
+    if let Some(expires) = cookie.expires_unix {
+        params["expires"] = json!(expires);
+    }
+    let same_site = match cookie.same_site.as_deref() {
+        Some("strict") => Some("Strict"),
+        Some("lax") => Some("Lax"),
+        Some("none") => Some("None"),
+        _ => None,
+    };
+    if let Some(same_site) = same_site {
+        params["sameSite"] = json!(same_site);
+    }
+    params
+}
+
+/// Sets one cookie in the tab's profile, HttpOnly and SameSite kept.
+pub async fn set_cookie(browser_id: &str, cookie: &crate::browser::PersistedCookie, url: &str) -> Result<(), BrowserError> {
+    let result = call(browser_id, "Network.setCookie", set_cookie_params(cookie, url)).await?;
+    // Older CDP answers `success: false` instead of an error for a cookie it refused.
+    if result.get("success").and_then(Value::as_bool) == Some(false) {
+        return Err(BrowserError::AutomationFailed(format!("Chromium refused cookie '{}'", cookie.name)));
+    }
+    Ok(())
+}
+
+/// Deletes the cookie `name` that `url` would receive (narrowed by domain and path when given).
+pub async fn delete_cookie(
+    browser_id: &str,
+    name: &str,
+    url: &str,
+    domain: Option<&str>,
+    path: Option<&str>,
+) -> Result<(), BrowserError> {
+    let mut params = json!({ "name": name, "url": url });
+    if let Some(domain) = domain {
+        params["domain"] = json!(domain);
+    }
+    if let Some(path) = path {
+        params["path"] = json!(path);
+    }
+    call(browser_id, "Network.deleteCookies", params).await.map(|_| ())
+}
+
+/// Records the page's console into `window.__FERRYX_BROWSER_CONSOLE__`, the ring the system
+/// webview's guest bridge keeps, so the same drain script reads both engines. It wraps the
+/// console only: Chromium keeps showing page dialogs itself.
+const CONSOLE_CAPTURE_SCRIPT: &str = r#"(() => {
+  if (window.__ferryxConsoleCapture) return;
+  Object.defineProperty(window, '__ferryxConsoleCapture', { value: true });
+  const ring = (window.__FERRYX_BROWSER_CONSOLE__ = window.__FERRYX_BROWSER_CONSOLE__ || []);
+  const push = (level, text) => {
+    while (ring.length >= 500) ring.shift();
+    ring.push({ level: String(level), text: String(text), atMs: Date.now() });
+  };
+  const show = (arg) => {
+    if (arg === null) return 'null';
+    if (arg === undefined) return 'undefined';
+    if (typeof arg === 'object') { try { return JSON.stringify(arg); } catch (_) { return String(arg); } }
+    return String(arg);
+  };
+  ['log', 'info', 'warn', 'error'].forEach((level) => {
+    const original = console[level];
+    if (typeof original !== 'function') return;
+    console[level] = function (...args) {
+      try { push(level, args.map(show).join(' ')); } catch (_) {}
+      return original.apply(this, args);
+    };
+  });
+  window.addEventListener('error', (event) => {
+    try {
+      push('error', event.error && event.error.stack ? String(event.error.stack) : `${event.message} at ${event.filename}:${event.lineno}:${event.colno}`);
+    } catch (_) {}
+  });
+})()"#;
+
+/// Records page dialogs the way the system webview's guest bridge does, logging them in
+/// `window.__FERRYX_BROWSER_DIALOGS__` so the shared drain, policy and handle scripts work on
+/// both engines. Under the default `passthrough` policy the page's own `alert`/`confirm`/`prompt`
+/// still runs and the person answers it (`handled: false`, `action: 'native'`, `result` = what
+/// they chose), so arming changes nothing a human sees. Once an agent sets a policy or arms a
+/// next action, `window.__FERRYX_DIALOG_STATE__` answers the dialog instead.
+const DIALOG_CAPTURE_SCRIPT: &str = r#"(() => {
+  if (window.__ferryxDialogCapture) return;
+  Object.defineProperty(window, '__ferryxDialogCapture', { value: true });
+  const history = (window.__FERRYX_BROWSER_DIALOGS__ = window.__FERRYX_BROWSER_DIALOGS__ || []);
+  const state = (window.__FERRYX_DIALOG_STATE__ = window.__FERRYX_DIALOG_STATE__ || { policy: 'passthrough', pending: null, nextAction: null });
+  const native = {
+    alert: typeof window.alert === 'function' ? window.alert.bind(window) : null,
+    confirm: typeof window.confirm === 'function' ? window.confirm.bind(window) : null,
+    prompt: typeof window.prompt === 'function' ? window.prompt.bind(window) : null,
+  };
+  const push = (entry) => {
+    history.push(entry);
+    if (history.length > 100) history.shift();
+  };
+  const record = (type, message, defaultValue) => {
+    const next = state.nextAction;
+    if (!(next && next.action) && state.policy === 'passthrough') {
+      const atMs = Date.now();
+      const original = native[type];
+      const answer = original ? (type === 'prompt' ? original(message, defaultValue) : original(message)) : undefined;
+      push({
+        id: atMs.toString(36) + Math.random().toString(36).slice(2, 6),
+        type, message: String(message),
+        defaultValue: defaultValue !== undefined && defaultValue !== null ? String(defaultValue) : null,
+        atMs, handled: false, action: 'native',
+        result: answer === undefined || answer === null ? null : String(answer),
+      });
+      if (type === 'confirm') return answer === true;
+      if (type === 'prompt') return answer === undefined ? null : answer;
+      return undefined;
+    }
+    state.nextAction = null;
+    const accept = next && next.action ? next.action === 'accept' : state.policy === 'auto-accept';
+    let result;
+    if (type === 'confirm') result = accept ? 'true' : 'false';
+    else if (type === 'prompt') {
+      const typed = next && next.promptText !== undefined && next.promptText !== null ? next.promptText : defaultValue;
+      result = accept ? String(typed === undefined || typed === null ? '' : typed) : null;
+    } else result = accept ? 'ok' : 'dismissed';
+    const entry = {
+      id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      type, message: String(message),
+      defaultValue: defaultValue !== undefined && defaultValue !== null ? String(defaultValue) : null,
+      atMs: Date.now(), handled: true, action: accept ? 'accept' : 'dismiss', result,
+    };
+    state.pending = entry;
+    push(entry);
+    if (type === 'confirm') return result === 'true';
+    if (type === 'prompt') return result;
+    return undefined;
+  };
+  window.alert = function (message) { record('alert', message); };
+  window.confirm = function (message) { return record('confirm', message); };
+  window.prompt = function (message, defaultValue) { return record('prompt', message, defaultValue); };
+})()"#;
+
+/// Which capture scripts each tab already runs at document start.
+static ARMED: LazyLock<Mutex<std::collections::HashSet<(String, &'static str)>>> = LazyLock::new(Default::default);
+
+/// Runs a capture script in the tab's current document now and in every later one at
+/// document start (page world, before page scripts). Installed once per tab.
+async fn arm(browser_id: &str, script: &'static str) -> Result<(), BrowserError> {
+    let key = (browser_id.to_string(), script);
+    if ARMED.lock().contains(&key) {
+        return Ok(());
+    }
+    call(browser_id, "Page.addScriptToEvaluateOnNewDocument", json!({ "source": script })).await?;
+    eval(browser_id, script).await?;
+    ARMED.lock().insert(key);
+    Ok(())
+}
+
+/// Starts console capture in the tab. Output logged before the first call is not recorded.
+pub async fn arm_console(browser_id: &str) -> Result<(), BrowserError> {
+    arm(browser_id, CONSOLE_CAPTURE_SCRIPT).await
+}
+
+/// Starts dialog capture in the tab. Dialogs are recorded from then on; the person still answers
+/// them until an agent sets a policy.
+pub async fn arm_dialogs(browser_id: &str) -> Result<(), BrowserError> {
+    arm(browser_id, DIALOG_CAPTURE_SCRIPT).await?;
+    ARM_BACKOFF.lock().remove(browser_id);
+    Ok(())
+}
+
+/// The new-document script identifier of each tab's dialog policy, so a later policy replaces it.
+static POLICY_SCRIPTS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+
+/// Sets the tab's dialog policy in the current document and in every later one: capture is
+/// armed, the previous policy's new-document script is removed and this policy's is added
+/// (Chromium runs scripts at document start in the order they were added, after the capture).
+pub async fn set_dialog_policy(browser_id: &str, policy: &str) -> Result<(), BrowserError> {
+    arm_dialogs(browser_id).await?;
+    let script = crate::browser::guest::build_dialog_policy_script(policy);
+    let previous = POLICY_SCRIPTS.lock().remove(browser_id);
+    if let Some(identifier) = previous {
+        // A stale identifier (the engine restarted, or the script already went with its target)
+        // must not stop the new policy from being installed.
+        if let Err(error) =
+            call(browser_id, "Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": identifier })).await
+        {
+            tracing::debug!(%browser_id, %error, "the previous dialog policy script was not removed");
+        }
+    }
+    let added = call(browser_id, "Page.addScriptToEvaluateOnNewDocument", json!({ "source": script })).await?;
+    if let Some(identifier) = added.get("identifier").and_then(Value::as_str) {
+        POLICY_SCRIPTS.lock().insert(browser_id.to_string(), identifier.to_string());
+    }
+    eval(browser_id, &script).await?;
+    Ok(())
+}
+
+/// How long a tab whose agent-triggered arm failed is left alone before the next try. A failing
+/// arm can wait out [`CALL_TIMEOUT`], and it must not add that wait to every agent command.
+const ARM_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+
+/// When each tab's last agent-triggered dialog arm failed.
+static ARM_BACKOFF: LazyLock<Mutex<HashMap<String, std::time::Instant>>> = LazyLock::new(Default::default);
+
+/// [`arm_dialogs`] for the implicit arm that precedes an agent command. After a failure the tab
+/// is skipped for [`ARM_RETRY_BACKOFF`] (`Ok`, nothing sent), so the commands in that window run
+/// at once. A policy or respond call arms through [`arm_dialogs`] and ignores the backoff.
+pub async fn arm_dialogs_for_agent(browser_id: &str) -> Result<(), BrowserError> {
+    arm_dialogs_for_agent_at(browser_id, std::time::Instant::now()).await
+}
+
+async fn arm_dialogs_for_agent_at(browser_id: &str, now: std::time::Instant) -> Result<(), BrowserError> {
+    let failed_at = ARM_BACKOFF.lock().get(browser_id).copied();
+    if failed_at.is_some_and(|at| now.saturating_duration_since(at) < ARM_RETRY_BACKOFF) {
+        return Ok(());
+    }
+    let armed = arm_dialogs(browser_id).await;
+    if armed.is_err() {
+        ARM_BACKOFF.lock().insert(browser_id.to_string(), now);
+    }
+    armed
 }
 
 /// Runs an element action addressed by ref. Clicks are trusted mouse input at the element's
@@ -803,5 +1049,224 @@ mod tests {
         assert!(cdp.methods().contains(&"Input.dispatchKeyEvent".to_string()));
         assert!(cdp.methods().contains(&"Input.dispatchMouseEvent".to_string()));
         assert!(!cdp.methods().contains(&"Input.insertText".to_string()));
+    }
+
+    #[tokio::test]
+    async fn cookies_come_from_the_engine_jar_with_http_only_ones_kept() {
+        let cdp = FakeCdp::start("cookies", |method, _| match method {
+            "Network.getCookies" => Reply::Ok(json!({ "cookies": [
+                { "name": "sid", "value": "s3cret", "domain": "app.test", "path": "/", "httpOnly": true,
+                  "secure": true, "session": true, "expires": -1, "sameSite": "Lax" },
+                { "name": "", "value": "nameless" }
+            ] })),
+            _ => Reply::Ok(json!({})),
+        });
+        let jar = cookies(&cdp.tab, &["https://app.test/a".into()]).await.unwrap();
+        assert_eq!(jar.len(), 1, "a nameless cookie is skipped");
+        assert_eq!((jar[0].name(), jar[0].value(), jar[0].http_only()), ("sid", "s3cret", Some(true)));
+        assert_eq!(jar[0].same_site(), Some(cookie::SameSite::Lax));
+        assert_eq!(cdp.calls()[0].1, json!({ "urls": ["https://app.test/a"] }));
+        cookies(&cdp.tab, &[]).await.unwrap();
+        assert_eq!(cdp.calls()[1].1, json!({}), "no urls reads the current page's cookies");
+    }
+
+    #[tokio::test]
+    async fn cookie_writes_keep_their_attributes_and_a_refusal_is_an_error() {
+        let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let refusing = Arc::clone(&refuse);
+        let cdp = FakeCdp::start("cookie-writes", move |_, _| {
+            Reply::Ok(json!({ "success": !refusing.load(Ordering::SeqCst) }))
+        });
+        let mut cookie = crate::browser::PersistedCookie {
+            name: "sid".into(),
+            value: "v".into(),
+            domain: None,
+            path: None,
+            expires_unix: Some(2_000_000_000),
+            secure: true,
+            http_only: true,
+            same_site: Some("strict".into()),
+        };
+        set_cookie(&cdp.tab, &cookie, "https://app.test/").await.unwrap();
+        assert_eq!(
+            cdp.calls()[0],
+            ("Network.setCookie".to_string(), json!({
+                "name": "sid", "value": "v", "path": "/", "secure": true, "httpOnly": true,
+                "url": "https://app.test/", "expires": 2_000_000_000, "sameSite": "Strict"
+            }))
+        );
+        cookie.domain = Some(".app.test".into());
+        set_cookie(&cdp.tab, &cookie, "https://app.test/").await.unwrap();
+        assert_eq!(cdp.calls()[1].1["domain"], ".app.test");
+        assert!(cdp.calls()[1].1.get("url").is_none(), "a domain cookie needs no url");
+        refuse.store(true, Ordering::SeqCst);
+        assert!(set_cookie(&cdp.tab, &cookie, "https://app.test/").await.is_err());
+
+        delete_cookie(&cdp.tab, "sid", "https://app.test/", None, Some("/x")).await.unwrap();
+        assert_eq!(
+            cdp.calls()[3],
+            ("Network.deleteCookies".to_string(), json!({ "name": "sid", "url": "https://app.test/", "path": "/x" }))
+        );
+    }
+
+    #[tokio::test]
+    async fn console_and_dialog_capture_are_installed_once_per_tab() {
+        let cdp = FakeCdp::start("console-dialog-capture", |method, _| match method {
+            "Runtime.evaluate" => Reply::Ok(json!({ "result": { "type": "undefined" } })),
+            _ => Reply::Ok(json!({ "identifier": "1" })),
+        });
+        arm_console(&cdp.tab).await.unwrap();
+        arm_console(&cdp.tab).await.unwrap();
+        arm_dialogs(&cdp.tab).await.unwrap();
+        assert_eq!(
+            cdp.methods(),
+            ["Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate", "Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate"]
+        );
+        assert_eq!(cdp.calls()[0].1["source"], CONSOLE_CAPTURE_SCRIPT);
+        assert_eq!(cdp.calls()[2].1["source"], DIALOG_CAPTURE_SCRIPT);
+        // Both write the rings the shared drain scripts read.
+        assert!(CONSOLE_CAPTURE_SCRIPT.contains("__FERRYX_BROWSER_CONSOLE__"));
+        assert!(DIALOG_CAPTURE_SCRIPT.contains("__FERRYX_BROWSER_DIALOGS__"));
+        assert!(DIALOG_CAPTURE_SCRIPT.contains("__FERRYX_DIALOG_STATE__"));
+        // Arming never answers a dialog for the person: the default policy passes it through.
+        assert!(DIALOG_CAPTURE_SCRIPT.contains("policy: 'passthrough'"));
+        assert!(!DIALOG_CAPTURE_SCRIPT.contains("policy: 'auto-dismiss'"));
+
+        // A closed tab is armed again when it comes back under the same id.
+        forget(&cdp.tab);
+        arm_console(&cdp.tab).await.unwrap();
+        assert_eq!(cdp.methods().len(), 6);
+    }
+
+    /// r4 M: a dialog policy is installed for every new document of the tab, not only the
+    /// current one, and a second policy replaces the first one's script instead of stacking.
+    #[tokio::test]
+    async fn a_dialog_policy_survives_a_new_document_and_replaces_the_previous_one() {
+        let next = Arc::new(AtomicI64::new(1));
+        let issued = Arc::clone(&next);
+        let cdp = FakeCdp::start("policy-new-document", move |method, _| match method {
+            "Runtime.evaluate" => Reply::Ok(json!({ "result": { "type": "undefined" } })),
+            "Page.addScriptToEvaluateOnNewDocument" => {
+                Reply::Ok(json!({ "identifier": issued.fetch_add(1, Ordering::SeqCst).to_string() }))
+            }
+            _ => Reply::Ok(json!({})),
+        });
+        set_dialog_policy(&cdp.tab, "auto-accept").await.unwrap();
+        set_dialog_policy(&cdp.tab, "auto-dismiss").await.unwrap();
+        let calls = cdp.calls();
+        let methods: Vec<&str> = calls.iter().map(|(method, _)| method.as_str()).collect();
+        assert_eq!(
+            methods,
+            [
+                // Capture (identifier 1), then the first policy (identifier 2) for new documents
+                // and the current one.
+                "Page.addScriptToEvaluateOnNewDocument",
+                "Runtime.evaluate",
+                "Page.addScriptToEvaluateOnNewDocument",
+                "Runtime.evaluate",
+                // The second policy removes the first one's script before adding its own.
+                "Page.removeScriptToEvaluateOnNewDocument",
+                "Page.addScriptToEvaluateOnNewDocument",
+                "Runtime.evaluate",
+            ]
+        );
+        let source = |index: usize| calls[index].1["source"].as_str().unwrap_or_default().to_string();
+        assert!(source(2).contains("state.policy = \"auto-accept\""), "{}", source(2));
+        assert_eq!(calls[4].1, json!({ "identifier": "2" }));
+        assert!(source(5).contains("state.policy = \"auto-dismiss\""), "{}", source(5));
+        // A closed tab forgets its policy script: nothing is removed when it comes back.
+        forget(&cdp.tab);
+        set_dialog_policy(&cdp.tab, "auto-accept").await.unwrap();
+        assert!(!cdp.methods()[7..].contains(&"Page.removeScriptToEvaluateOnNewDocument".to_string()));
+    }
+
+    /// r4 L: a call that times out while the page shows a dialog nobody answers names the dialog.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_blocked_by_an_open_dialog_says_so() {
+        use ferryx_browser_engine_protocol::Event;
+        let cdp = FakeCdp::start("dialog-blocking", |_, _| Reply::Silent);
+        cef_engine::fake::event(&Event::DialogOpened {
+            tab: cdp.tab.clone(),
+            kind: "confirm".into(),
+            message: "Leave this page?".into(),
+        });
+        let blocked = eval(&cdp.tab, "1").await;
+        assert_eq!(
+            blocked,
+            Err(BrowserError::DialogBlocking { kind: "confirm".into(), message: "Leave this page?".into() })
+        );
+        let error = IpcError::from(blocked.unwrap_err());
+        assert_eq!(serde_json::to_value(&error.code).unwrap(), "BROWSER_DIALOG_BLOCKING");
+        assert_eq!(error.details, Some(json!({ "type": "confirm", "message": "Leave this page?" })));
+        // Once the dialog closed, a timeout is a plain timeout again.
+        cef_engine::fake::event(&Event::DialogClosed { tab: cdp.tab.clone() });
+        assert_eq!(
+            eval(&cdp.tab, "1").await,
+            Err(BrowserError::AutomationFailed("Runtime.evaluate timed out in the Chromium engine".into()))
+        );
+        // r5: a load that starts takes the old document's dialog with it, even with no
+        // DialogClosed from the engine.
+        cef_engine::fake::event(&Event::DialogOpened { tab: cdp.tab.clone(), kind: "alert".into(), message: "Hi".into() });
+        cef_engine::fake::event(&Event::Loading {
+            tab: cdp.tab.clone(),
+            loading: true,
+            can_go_back: false,
+            can_go_forward: false,
+            url: None,
+        });
+        assert_eq!(
+            eval(&cdp.tab, "1").await,
+            Err(BrowserError::AutomationFailed("Runtime.evaluate timed out in the Chromium engine".into()))
+        );
+    }
+
+    /// r5: a previous policy script the engine no longer knows (a stale identifier) does not
+    /// stop the new policy.
+    #[tokio::test]
+    async fn a_stale_policy_script_identifier_does_not_fail_the_new_policy() {
+        let cdp = FakeCdp::start("stale-policy-script", |method, _| match method {
+            "Runtime.evaluate" => Reply::Ok(json!({ "result": { "type": "undefined" } })),
+            "Page.removeScriptToEvaluateOnNewDocument" => Reply::Fail("No script with given id found"),
+            _ => Reply::Ok(json!({ "identifier": "7" })),
+        });
+        set_dialog_policy(&cdp.tab, "auto-accept").await.unwrap();
+        set_dialog_policy(&cdp.tab, "auto-dismiss").await.unwrap();
+        let methods = cdp.methods();
+        assert_eq!(
+            methods[methods.len() - 3..],
+            [
+                "Page.removeScriptToEvaluateOnNewDocument".to_string(),
+                "Page.addScriptToEvaluateOnNewDocument".to_string(),
+                "Runtime.evaluate".to_string(),
+            ]
+        );
+    }
+
+    /// r3 C: a failed implicit arm is retried only after the backoff, so the agent commands in
+    /// between send nothing and wait for nothing; a success clears the backoff.
+    #[tokio::test]
+    async fn a_failed_agent_arm_backs_off_per_tab() {
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let failing = Arc::clone(&fail);
+        let cdp = FakeCdp::start("arm-backoff", move |method, _| match method {
+            _ if failing.load(Ordering::SeqCst) => Reply::Fail("Target closed"),
+            "Runtime.evaluate" => Reply::Ok(json!({ "result": { "type": "undefined" } })),
+            _ => Reply::Ok(json!({ "identifier": "1" })),
+        });
+        let start = std::time::Instant::now();
+        assert!(arm_dialogs_for_agent_at(&cdp.tab, start).await.is_err());
+        assert_eq!(cdp.methods().len(), 1, "the failed arm sent one call");
+        // Inside the backoff: nothing is sent, so the command is not delayed.
+        assert!(arm_dialogs_for_agent_at(&cdp.tab, start + Duration::from_secs(5)).await.is_ok());
+        assert!(arm_dialogs_for_agent_at(&cdp.tab, start + Duration::from_secs(29)).await.is_ok());
+        assert_eq!(cdp.methods().len(), 1, "no retry inside the backoff");
+        // After it: retried, and this time armed.
+        fail.store(false, Ordering::SeqCst);
+        arm_dialogs_for_agent_at(&cdp.tab, start + ARM_RETRY_BACKOFF).await.unwrap();
+        assert_eq!(
+            cdp.methods()[1..],
+            ["Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate"]
+        );
+        assert!(!ARM_BACKOFF.lock().contains_key(&cdp.tab), "a success clears the backoff");
     }
 }

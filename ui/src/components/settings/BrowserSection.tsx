@@ -405,7 +405,7 @@ export function BrowserSection() {
               </SelectContent>
             </Select>
           </SettingRow>
-          <SettingRow label="Command/Ctrl-click a link" description="On macOS this is Command-click. On Windows and Linux it is Ctrl-click.">
+          <SettingRow label="Command/Ctrl-click or middle-click a link" description="On macOS this is Command-click. On Windows and Linux it is Ctrl-click. Links that open a new window follow this setting too.">
             <Select
               value={settings.modifierClickTarget}
               onValueChange={(value) => void update({ modifierClickTarget: value === "builtin" ? "builtin" : "external" })}

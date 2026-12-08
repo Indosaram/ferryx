@@ -840,6 +840,18 @@ export function MahoAgentTasksSection({
                 >
                   Deny
                 </Button>
+                {approval.kind === "nativeCapability" ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-5 px-1.5 text-[10px]"
+                    disabled={activity.busy}
+                    onClick={() => void activity.resolveApproval(approval.id, "approveForSession")}
+                  >
+                    Allow for this session
+                  </Button>
+                ) : null}
                 <Button
                   type="button"
                   size="sm"

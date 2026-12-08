@@ -21,8 +21,8 @@ Download it from Settings > Browser > Chromium Engine. The button reads Download
 
 | Item | Value |
 | --- | --- |
-| Engine version | `156.2.0-ferryx.1` (`ENGINE_VERSION` in `src-tauri/src/browser/engine_install.rs`) |
-| Install dir | `<app data>/browser-engine/156.2.0-ferryx.1` |
+| Engine version | `156.2.0-ferryx.2` (`ENGINE_VERSION` in `src-tauri/src/browser/engine_install.rs`); an installed `156.2.0-ferryx.1` still runs (`SUPPORTED_ENGINE_VERSIONS`) |
+| Install dir | `<app data>/browser-engine/156.2.0-ferryx.2` |
 | Profile data | `<app data>/browser-cef/<profile>` |
 | Private tabs | In memory, no profile dir |
 | Data root override | `FERRYX_DATA_DIR` replaces `<app data>` for the install dir and the profile dirs |
@@ -74,7 +74,7 @@ Limits of the re-fetch: it is a second request, so a one-time URL or a POST-only
 
 ## Capabilities per OS
 
-"Yes" means it was checked by hand or by a gate in the 2026-11-01 plan status. "Not verified" means the sources don't say. "Not available" means the engine doesn't exist on that OS yet.
+"Yes" means it was checked by hand or by a gate in the 2026-11-01 plan status. "In code" means the 2026-12-07 browser parity work implemented it, but it has not been run on that OS yet (Windows and Linux code has not been compiled either). "Not verified" means the sources don't say. "Not available" means the engine doesn't exist on that OS yet.
 
 | Capability | macOS webview | macOS Chromium | Windows webview | Windows Chromium | Linux webview | Linux Chromium (X11 / XWayland) |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -83,8 +83,21 @@ Limits of the re-fetch: it is a second request, so a one-time URL or a POST-only
 | Extension management | No | Yes, Settings > Browser > Extensions | No | Yes, Settings > Browser > Extensions | No | Yes, Settings > Browser > Extensions |
 | Shared logins and cookies across tabs of a profile | Not verified | Yes, one engine per profile | Not verified | Yes, one engine per profile | Not verified | One engine per profile, not verified by hand |
 | Cookie persistence across restart | Not verified | Yes, checked by killing the engine | Not verified | Yes, checked by killing the engine | Not verified | Not verified |
-| Popups, target=_blank, window.open as Ferryx tabs | Not verified | Yes | Not verified | Yes | Not verified | Not verified |
-| DevTools | Not verified | Not verified | Not verified | Not verified | Not verified | Not verified |
+| Popups, target=_blank, window.open as Ferryx tabs | In code: a user-initiated popup opens a tab, anything else asks first with "Open in new tab?" | Yes. In code: popups without a user gesture are blocked, a background disposition opens without focus, and each opener is rate-capped | In code, as macOS webview | Yes, plus the macOS Chromium gating (in code) | In code, as macOS webview | Not verified; the gating is in code |
+| DevTools | Not verified | In code, opened through the engine (`cef_engine::show_devtools`) | Not verified | In code, as macOS Chromium | Not verified | In code, as macOS Chromium |
+| Page and blank tab follow the Ferryx theme | In code (`NSAppearance` and the under-page background) | In code (engine color scheme and background) | In code (WebView2 profile color scheme; the default and private profiles share the app's profile) | In code | In code (GTK prefer-dark) | In code |
+| Typed load-error codes (dns, connection-refused, timeout, offline, tls, ats, not-found, network) | In code. `ats` (NSURLErrorDomain -1022) now appears only in a bundle without the plain-http exception below, such as a dev bundle whose `Info.plist` was written before it | No. A refused engine reload or navigate ends the load with its message, without a code | In code | No, as macOS Chromium | In code | No, as macOS Chromium |
+| Reload or Retry after a failed load | In code: loads the address the engine reported with the failure (`BrowserState.failedUrl`, from `NSErrorFailingURLStringKey`), else the tab's `url`, not the page still on screen; the CLI and remote `reload` do the same | Engine reload | In code, as macOS webview (the address from the navigation's `NavigationStarting`, after redirects) | Engine reload | In code, as macOS webview (WebKitGTK's failing URI) | Engine reload |
+| Certificate and HTTP auth challenges | In code ("Proceed once", credentials form) | In code, with engine `156.2.0-ferryx.2`: certificate errors, HTTP logins and proxy logins use the same challenge bar (`cef_engine/challenges.rs`). With `ferryx.1` installed, Chromium's defaults apply (error page or raw 401) | In code | In code, as macOS Chromium | In code | In code, as macOS Chromium |
+| Plain `http://` pages | In code: `src-tauri/Info.plist` (and the dev bundle plist from `scripts/macos-dev-runner.sh`) sets App Transport Security `NSAllowsArbitraryLoadsInWebContent`, so WKWebView loads them; the app's own URLSession traffic keeps full ATS | Not affected by that key: the engine is a separate app on its own network stack | Not applicable (no ATS) | Not applicable (no ATS) | Not applicable (no ATS) | Not applicable (no ATS) |
+| Address bar connection marker | In code (`ui/src/components/browser/UrlSecurityIcon.tsx`, before the host in the classic toolbar and in Browser mode's contents header, `ui/src/components/browser/maho/MahoContentsHeader.tsx`, whose address button names the state): a lock for https, an open lock "Not secure" for http, a warning "Not secure (certificate error)" for https on a host the tab's engine loads past a certificate the user accepted (`BrowserState.certificateOverridden`, `src-tauri/src/browser/certificate_overrides.rs`); none for about:, file: or data: | The classic toolbar is hidden and the tab draws its own; Browser mode's contents header still shows the marker, from the host's `certificateOverridden` | In code, as macOS webview | As macOS Chromium | In code, as macOS webview | As macOS Chromium |
+| Crash restore | Not applicable | In code: the engine restarts up to 3 times per 60 s and reopens its tabs at their URLs; after that the pane offers Reload | Not applicable | In code, as macOS Chromium | Not applicable | In code, as macOS Chromium |
+| Agent cookie read includes `HttpOnly` | In code (the webview cookie store) | In code (CDP `Network.getCookies`) | In code | In code | In code | In code |
+| Hard reload | `reloadFromOrigin` | Engine reload with ignore-cache | In code (CDP `Page.reload` with `ignoreCache`) | Engine reload with ignore-cache | `reload_bypass_cache` | Engine reload with ignore-cache |
+| Back/forward from the engine's own history | WKWebView history | Engine history | In code (WebView2 `GoBack`/`GoForward`, `HistoryChanged`) | Engine history | In code (WebKitGTK back-forward list) | Engine history |
+| Trusted agent keypress | Yes, AppKit `NSEvent` | Yes, CDP key events | In code (CDP `Input.dispatchKeyEvent`) | Yes, CDP key events | No, typed `UNSUPPORTED` | Not verified |
+| User agent | Safari UA, no Chrome token | Engine default, not spoofed | Chrome UA with the installed WebView2 major version | Engine default, not spoofed | WebKitGTK Safari UA, no Chrome token | Engine default, not spoofed |
+| Local `file://` types | html, htm, xhtml, pdf, png, jpg, jpeg, gif, webp, txt, md and json (no svg), on every engine (`LOCAL_FILE_EXTENSIONS` in `src-tauri/src/browser/security.rs`) | Same | Same | Same | Same | Same |
 | Named profiles | No, macOS WebKit rejects them | Yes, `browser-cef/<profile>` | Yes | Yes, `browser-cef/<profile>` | Yes | Yes, `browser-cef/<profile>` |
 | Sandbox | Not verified | Not verified, engine is ad-hoc signed and needs a separately signed app | Not verified | Yes, after the AppContainer read grant | Not verified | Namespace sandbox where user namespaces are allowed, otherwise off (see Linux) |
 
@@ -162,8 +175,9 @@ engine is their in-app path. Cancelling any handoff leaves the original tab as i
 ## Known gaps
 
 - Linux on native Wayland: no in-pane Chromium (see Linux).
+- Chromium tabs: no typed load-error codes. Certificate and HTTP/proxy auth challenges need engine `156.2.0-ferryx.2`; a tab on an installed `ferryx.1` gets Chromium's defaults.
 - Developer ID signing of the downloaded macOS engine.
-- The release manifest asset: `MANIFEST_URL` points at the `browser-engine-156.2.0-ferryx.1` GitHub release, which isn't published yet.
+- The release manifest asset: `MANIFEST_URL` points at the `browser-engine-156.2.0-ferryx.2` GitHub release, which isn't published yet.
 
 ## Source
 

@@ -121,7 +121,7 @@ pub struct ImportBrowserCookiesResult {
 }
 
 /// Which engine draws a browser tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BrowserEngine {
     /// The platform webview (WKWebView, WebView2, WebKitGTK).
@@ -147,6 +147,18 @@ pub struct BrowserState {
     pub can_go_forward: bool,
     pub zoom_factor: f64,
     pub load_error: Option<String>,
+    /// Machine-readable reason for `load_error` (`dns`, `timeout`, `tls`, ...); the UI branches
+    /// on this, never on the message.
+    #[serde(default)]
+    pub load_error_code: Option<String>,
+    /// The address the current load failure is for, as the engine reported it: a load the page
+    /// started can fail before it commits, while `url` is still the previous page's. The error
+    /// panel and Retry use it; cleared with `load_error_code`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_url: Option<String>,
+    /// A private tab that could not get its own data store and shares the default one.
+    #[serde(default)]
+    pub private_profile_degraded: bool,
     pub visible: bool,
     /// The guest -> host channel this tab has. Old persisted state has no field and
     /// loads as `Unavailable`, the conservative kind.
@@ -154,6 +166,15 @@ pub struct BrowserState {
     pub trusted_bridge: crate::browser::bridge::TrustedBridgeKind,
     #[serde(default)]
     pub engine: BrowserEngine,
+    /// The tab's engine loads this URL's host past an untrusted certificate the user accepted
+    /// (see `browser::certificate_overrides`), so an https address is not a secure connection.
+    #[serde(default)]
+    pub certificate_overridden: bool,
+    /// Increases with every session the manager registers, across ids: a session re-created
+    /// under the same `browser_id` always has a larger value than the one it replaced, which
+    /// `generation` (a per-session document counter starting at 1) cannot promise.
+    #[serde(default)]
+    pub session_sequence: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -205,6 +226,9 @@ impl From<BrowserState> for BrowserSessionSummary {
 pub struct BrowserSessionCreatedPayload {
     pub browser: BrowserState,
     pub workspace_id: Option<String>,
+    /// The page asked for a background tab (CEF `new_background_tab`): add it without focus.
+    #[serde(default)]
+    pub background: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -219,9 +243,17 @@ pub struct BrowserStateChangedPayload {
     pub can_go_forward: bool,
     pub zoom_factor: f64,
     pub load_error: Option<String>,
+    #[serde(default)]
+    pub load_error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_url: Option<String>,
+    #[serde(default)]
+    pub private_profile_degraded: bool,
     /// Lets the toolbar re-read the pick capability when the bridge kind changes.
     pub trusted_bridge: crate::browser::bridge::TrustedBridgeKind,
     pub engine: BrowserEngine,
+    #[serde(default)]
+    pub certificate_overridden: bool,
 }
 
 impl From<&BrowserState> for BrowserStateChangedPayload {
@@ -236,8 +268,12 @@ impl From<&BrowserState> for BrowserStateChangedPayload {
             can_go_forward: state.can_go_forward,
             zoom_factor: state.zoom_factor,
             load_error: state.load_error.clone(),
+            load_error_code: state.load_error_code.clone(),
+            failed_url: state.failed_url.clone(),
+            private_profile_degraded: state.private_profile_degraded,
             trusted_bridge: state.trusted_bridge,
             engine: state.engine,
+            certificate_overridden: state.certificate_overridden,
         }
     }
 }
@@ -255,13 +291,39 @@ pub struct BrowserOpenRequestedPayload {
     /// Set when this open came from a page's `window.open`: the opener page's popup id.
     #[serde(default)]
     pub popup_handle: Option<String>,
+    /// The id the new tab must be created with, when the host already bound it: a native
+    /// new-window tab, whose broker popupOpen may link its handle to this id before it exists.
+    #[serde(default)]
+    pub new_browser_id: Option<String>,
+}
+
+/// Why the host reports a session gone, so the UI can tell a tab that never came up (kept with
+/// its error, like a failed restore) from one that was closed (dropped and archived).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BrowserCloseReason {
+    /// The page called `window.close()`, a popup handle was closed, or the CLI or an agent
+    /// closed the tab.
+    #[default]
+    Closed,
+    /// The engine could not create (or adopt) the tab's browser.
+    CreateFailed,
+    /// The tab's engine process ended without crashing and took the tab with it.
+    EngineExited,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserCloseRequestedPayload {
-    /// The popup tab whose own page called `window.close()`.
+    /// The tab the host ended or wants closed.
     pub browser_id: String,
+    #[serde(default)]
+    pub reason: BrowserCloseReason,
+    /// [`BrowserState::session_sequence`] of the session being closed, when one was registered:
+    /// a close that arrives after the same id was created again names an older session and is
+    /// ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_sequence: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -294,8 +356,134 @@ pub struct BrowserLinkClickedPayload {
     pub browser_id: String,
     pub target_url: String,
     pub modifier: bool,
+    /// The anchor asked for a new browsing context (`target="_blank"`).
+    #[serde(default)]
+    pub blank: bool,
+    /// The new tab should open without taking focus.
+    #[serde(default)]
+    pub background: bool,
     pub profile_id: BrowserProfileId,
     pub worktree_path: Option<String>,
+}
+
+/// What a page asked for that needs the user's answer before the load can go on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BrowserChallengeKind {
+    /// The server's certificate is not trusted.
+    Certificate,
+    /// HTTP Basic/Digest (or NTLM) authentication.
+    Credentials,
+}
+
+/// Event name for [`BrowserChallenge`].
+pub const BROWSER_CHALLENGE_EVENT: &str = "browser_challenge";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserChallenge {
+    pub browser_id: String,
+    pub challenge_id: String,
+    pub kind: BrowserChallengeKind,
+    pub host: String,
+    #[serde(default)]
+    pub realm: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// The user's answer to a [`BrowserChallenge`]. Its `Debug` hides the password.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "action")]
+pub enum BrowserChallengeAnswer {
+    /// Certificate: proceed this once.
+    Proceed,
+    /// Either kind: stop the load.
+    Cancel,
+    Credentials { username: String, password: String },
+}
+
+impl std::fmt::Debug for BrowserChallengeAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Proceed => f.write_str("Proceed"),
+            Self::Cancel => f.write_str("Cancel"),
+            Self::Credentials { username, .. } => {
+                f.debug_struct("Credentials").field("username", username).field("password", &"<redacted>").finish()
+            }
+        }
+    }
+}
+
+/// The app theme web content follows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserAppearance {
+    /// The scheme in effect now: the app's choice, or the OS scheme when `system` is set.
+    pub dark: bool,
+    /// The app theme is "system": engines follow the OS scheme themselves instead of pinning
+    /// `dark`, so a later OS switch reaches pages without a push.
+    #[serde(default)]
+    pub system: bool,
+    /// `#rrggbb` painted behind a page before it draws.
+    #[serde(default)]
+    pub background: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BrowserSchemeKind {
+    /// http(s): offered as a new Ferryx tab.
+    Web,
+    /// mailto:, tel:, custom app schemes: offered to the OS handler.
+    External,
+}
+
+/// Event name for [`BrowserNewWindowOffer`].
+pub const BROWSER_NEW_WINDOW_OFFER_EVENT: &str = "browser_new_window_offer";
+
+/// A new window or external link the page asked for without a proven user gesture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserNewWindowOffer {
+    pub browser_id: String,
+    pub url: String,
+    pub scheme_kind: BrowserSchemeKind,
+}
+
+/// Event name for [`BrowserEngineCrashedPayload`].
+pub const BROWSER_ENGINE_CRASHED_EVENT: &str = "browser_engine_crashed";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserEngineCrashedTab {
+    pub browser_id: String,
+    pub url: String,
+}
+
+/// The Chromium engine of `profile` died; `will_retry` is false once restarts gave up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserEngineCrashedPayload {
+    pub profile: String,
+    pub tabs: Vec<BrowserEngineCrashedTab>,
+    pub will_retry: bool,
+}
+
+/// Event name for [`BrowserPermissionRefusedPayload`].
+pub const BROWSER_PERMISSION_REFUSED_EVENT: &str = "browser_permission_refused";
+
+/// Refusal code: the OS gives this app no location service.
+pub const GEOLOCATION_UNAVAILABLE_CODE: &str = "GEOLOCATION_UNAVAILABLE";
+
+/// A permission Ferryx refused on its own, without asking, with the reason as a code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserPermissionRefusedPayload {
+    pub browser_id: String,
+    pub origin: String,
+    pub kind: String,
+    pub code: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -710,6 +898,40 @@ pub struct RemoteSnapshotRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_close_payload_names_its_reason_and_session_and_old_payloads_still_parse() {
+        let payload = BrowserCloseRequestedPayload {
+            browser_id: "b1".into(),
+            reason: BrowserCloseReason::CreateFailed,
+            session_sequence: Some(7),
+        };
+        assert_eq!(
+            serde_json::to_value(&payload).unwrap(),
+            serde_json::json!({ "browserId": "b1", "reason": "createFailed", "sessionSequence": 7 })
+        );
+        let exited = BrowserCloseRequestedPayload {
+            browser_id: "b2".into(),
+            reason: BrowserCloseReason::EngineExited,
+            session_sequence: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&exited).unwrap(),
+            serde_json::json!({ "browserId": "b2", "reason": "engineExited" })
+        );
+        let old: BrowserCloseRequestedPayload = serde_json::from_str(r#"{"browserId":"b3"}"#).unwrap();
+        assert_eq!(old.reason, BrowserCloseReason::Closed);
+        assert_eq!(old.session_sequence, None);
+    }
+
+    #[test]
+    fn a_challenge_answer_debug_hides_the_password() {
+        let answer = BrowserChallengeAnswer::Credentials { username: "me@corp".into(), password: "hunter2".into() };
+        for debug in [format!("{answer:?}"), format!("{answer:#?}"), format!("{:?}", Some(&answer))] {
+            assert!(!debug.contains("hunter2"), "{debug}");
+            assert!(debug.contains("me@corp"), "{debug}");
+        }
+    }
 
     #[test]
     fn logical_rect_rejects_non_finite_fields() {

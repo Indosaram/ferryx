@@ -67,7 +67,7 @@ pub fn open_or_migrate_with_owner(
     owner: Box<dyn OwnerTransport>,
     legacy_keystore: &dyn KeyStore,
 ) -> Result<MigrationOutcome, VaultError> {
-    let mut store = VaultStore::connect(owner)?;
+    let store = VaultStore::connect(owner)?;
     let legacy_path = legacy_dir.join(STORE_FILE);
     if !legacy_path.exists() {
         return Ok(MigrationOutcome { store, status: MigrationStatus::NoLegacyStore });
@@ -83,7 +83,7 @@ pub fn open_or_migrate_with_owner(
         Err(error) => return abort_to_legacy_fallback(legacy_dir, legacy_keystore, error),
     };
 
-    if let Err(error) = import_and_verify(&mut store, &records) {
+    if let Err(error) = import_and_verify(&store, &records) {
         // The broker or the user's presence decision may be the cause: keep serving the legacy
         // logins read-only and retry on the next launch. Nothing needs undoing, because a retry
         // skips what this attempt stored.
@@ -100,7 +100,7 @@ pub fn open_or_migrate_with_owner(
     })
 }
 
-fn import_and_verify(store: &mut VaultStore, records: &[LegacyRecord]) -> Result<(), VaultError> {
+fn import_and_verify(store: &VaultStore, records: &[LegacyRecord]) -> Result<(), VaultError> {
     let logins: Vec<NewLogin<'_>> = records
         .iter()
         .map(|record| NewLogin {

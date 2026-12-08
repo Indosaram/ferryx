@@ -47,6 +47,9 @@ Web browser public key credential request).
 
 - `src-tauri/Info.plist` (merged by Tauri into the bundle) declares `CFBundleURLTypes` for
   http/https. This needs no entitlement and is always on.
+- The same `Info.plist` sets App Transport Security `NSAllowsArbitraryLoadsInWebContent`, so
+  plain `http://` pages load in WKWebView tabs (the app's own URLSession traffic keeps full ATS).
+  It also needs no entitlement; `scripts/macos-dev-runner.sh` writes it into the dev bundle plist.
 - `src-tauri/entitlements/web-browser.entitlements` holds `com.apple.developer.web-browser`.
 - `src-tauri/entitlements/tauri.web-browser.conf.json` points the macOS bundle at that file.
 - Enable both together for a release once Apple grants the entitlement and the provisioning

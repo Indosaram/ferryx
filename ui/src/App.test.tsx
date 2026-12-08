@@ -282,6 +282,8 @@ vi.mock("./lib/tauri", () => ({
   onSelectTabMenu: native.onSelectTabMenu,
   onNextTabMenu: native.onNextTabMenu,
   onPrevTabMenu: native.onPrevTabMenu,
+  onCycleNextTabMenu: async () => () => undefined,
+  onCyclePrevTabMenu: async () => () => undefined,
   onSplitRightMenu: native.onSplitRightMenu,
   onSplitDownMenu: native.onSplitDownMenu,
   onCommandPaletteMenu: native.onCommandPaletteMenu,
@@ -1263,6 +1265,71 @@ describe("App project workspace flow", () => {
     }
   });
 
+  it("reopens a closed browser split pane through the reopen-closed shortcut", async () => {
+    const browser = await import("./lib/browserTauri");
+    let shortcut!: (payload: import("./lib/browserTauri").BrowserShortcutRequestedPayload) => void;
+    const subscribed = vi.spyOn(browser, "onBrowserShortcutRequested").mockImplementation(async (next) => {
+      shortcut = next;
+      return () => undefined;
+    });
+    const previousLayout = workspace.storeState.layout;
+    workspace.storeState.layout = {
+      ...previousLayout,
+      tabs: previousLayout.tabs.map((tab) => (tab.id === "tab-1" ? { ...tab, kind: "terminal" } : tab)),
+      layoutsByTabId: {
+        ...previousLayout.layoutsByTabId,
+        "tab-1": {
+          root: { type: "split", direction: "horizontal", first: { type: "leaf", leafId: "leaf-1" }, second: { type: "leaf", leafId: "leaf-2" }, ratio: 0.5 },
+          activeLeafId: "leaf-2",
+          expandedLeafId: null,
+          sessionIdsByLeafId: { "leaf-1": "sess-1" },
+          contentsByLeafId: {
+            "leaf-1": { kind: "terminal", sessionId: "sess-1" },
+            "leaf-2": { kind: "browser", browser: { browserId: "pane-browser", url: "https://split.test/page", profileId: "work", worktreePath: "/repo" } },
+          },
+        },
+      },
+    } as any;
+    try {
+      render(<App />);
+      await waitFor(() => expect(native.onCloseTabMenu).toHaveBeenCalledOnce());
+      await waitFor(() => expect(subscribed).toHaveBeenCalled());
+      native.closeMenuHandler?.();
+      await waitFor(() => expect(workspace.closePane).toHaveBeenCalledWith("tab-1", "leaf-2"));
+      act(() => shortcut({ browserId: "", action: "tab-reopen-closed" } as never));
+      expect(workspace.createBrowserTab).toHaveBeenCalledWith("https://split.test/page", undefined, { profileId: "work", worktreePath: "/repo" });
+    } finally {
+      workspace.storeState.layout = previousLayout;
+      subscribed.mockRestore();
+    }
+  });
+
+  it("reopens into the Maho Space in Browser mode instead of the worktree layout", async () => {
+    const browser = await import("./lib/browserTauri");
+    const maho = await import("./components/browser/maho/MahoBrowserShell");
+    const { sharedClosedTabStack } = await import("./lib/closedTabStack");
+    localStorage.setItem("ferryx.activity.mode", "browser");
+    sharedClosedTabStack().push({ kind: "browser", url: "https://maho.test/closed" });
+    let shortcut!: (payload: import("./lib/browserTauri").BrowserShortcutRequestedPayload) => void;
+    const subscribed = vi.spyOn(browser, "onBrowserShortcutRequested").mockImplementation(async (next) => {
+      shortcut = next;
+      return () => undefined;
+    });
+    const reopen = vi.spyOn(maho, "reopenClosedTabInBrowserMode").mockResolvedValue(true);
+    try {
+      render(<App />);
+      await waitFor(() => expect(subscribed).toHaveBeenCalled());
+      act(() => shortcut({ browserId: "", action: "tab-reopen-closed" } as never));
+      expect(reopen).toHaveBeenCalledTimes(1);
+      expect(workspace.createBrowserTab).not.toHaveBeenCalledWith("https://maho.test/closed", undefined, expect.anything());
+      // The worktree path did not consume the entry; the Maho reopen owns it.
+      expect(sharedClosedTabStack().pop()).toEqual({ kind: "browser", url: "https://maho.test/closed" });
+    } finally {
+      reopen.mockRestore();
+      subscribed.mockRestore();
+    }
+  });
+
   it("routes the web Cmd+W shortcut to close the focused pane in a split terminal tab", async () => {
     const previousLayout = workspace.storeState.layout;
     workspace.storeState.layout = {
@@ -1345,6 +1412,382 @@ describe("App project workspace flow", () => {
     } finally {
       openExternalUrlSpy.mockRestore();
     }
+  });
+
+  it("routes a page-focused native Cmd+W to the Maho tab in Browser mode, not the hidden worktree pane", async () => {
+    const browser = await import("./lib/browserTauri");
+    const { BROWSER_MODE_SHORTCUT_EVENT } = await import("./components/browser/maho/MahoBrowserShell");
+    localStorage.setItem("ferryx.activity.mode", "browser");
+    let listener!: (payload: import("./lib/browserTauri").BrowserShortcutRequestedPayload) => void;
+    const subscribed = vi.spyOn(browser, "onBrowserShortcutRequested").mockImplementation(async (next) => {
+      listener = next;
+      return () => undefined;
+    });
+    const actions: string[] = [];
+    const record = (event: Event) => actions.push((event as CustomEvent<{ action: string }>).detail.action);
+    window.addEventListener(BROWSER_MODE_SHORTCUT_EVENT, record);
+    try {
+      render(<App />);
+      await waitFor(() => expect(subscribed).toHaveBeenCalled());
+      act(() => listener({ browserId: "browser-1", action: "tab-close" } as never));
+      expect(actions).toEqual(["close-tab"]);
+      expect(workspace.closePane).not.toHaveBeenCalled();
+      expect(workspace.closeTab).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener(BROWSER_MODE_SHORTCUT_EVENT, record);
+      subscribed.mockRestore();
+    }
+  });
+
+  describe("page link clicks", () => {
+    const base = { browserId: "browser-1", targetUrl: "https://example.com/next", modifier: false, profileId: "default", worktreePath: "/repo" };
+
+    async function deliverLinkClick(payload: import("./lib/browserTauri").BrowserLinkClickedPayload) {
+      const browser = await import("./lib/browserTauri");
+      let listener!: (payload: import("./lib/browserTauri").BrowserLinkClickedPayload) => void;
+      const subscribed = vi.spyOn(browser, "onBrowserLinkClicked").mockImplementation(async (next) => {
+        listener = next;
+        return () => undefined;
+      });
+      const navigate = vi.spyOn(browser, "navigateBrowser").mockResolvedValue(undefined as never);
+      const external = vi.spyOn(browser, "openExternalUrl").mockResolvedValue();
+      try {
+        render(<App />);
+        await waitFor(() => expect(subscribed).toHaveBeenCalled());
+        act(() => listener(payload));
+        return { navigate: [...navigate.mock.calls], external: [...external.mock.calls] };
+      } finally {
+        for (const spy of [subscribed, navigate, external]) spy.mockRestore();
+      }
+    }
+
+    it("opens a _blank link in a new built-in tab", async () => {
+      const calls = await deliverLinkClick({ ...base, blank: true });
+      expect(workspace.createBrowserTab).toHaveBeenCalledWith(base.targetUrl, undefined, { profileId: "default", worktreePath: "/repo", background: false });
+      expect(calls.navigate).toEqual([]);
+      expect(calls.external).toEqual([]);
+    });
+
+    it("opens a middle-clicked link in a background built-in tab", async () => {
+      await deliverLinkClick({ ...base, modifier: true, background: true });
+      expect(workspace.createBrowserTab).toHaveBeenCalledWith(base.targetUrl, undefined, { profileId: "default", worktreePath: "/repo", background: true });
+    });
+
+    it("navigates the same tab on a plain click", async () => {
+      const calls = await deliverLinkClick(base);
+      expect(calls.navigate).toEqual([["browser-1", base.targetUrl]]);
+      expect(workspace.createBrowserTab).not.toHaveBeenCalledWith(base.targetUrl, expect.anything(), expect.anything());
+    });
+
+    it("opens the system browser when the user chose it for modifier clicks", async () => {
+      const { saveBrowserSettings } = await import("./lib/browserSettings");
+      saveBrowserSettings({ modifierClickTarget: "external" });
+      const calls = await deliverLinkClick({ ...base, modifier: true });
+      expect(calls.external).toEqual([[base.targetUrl]]);
+      expect(calls.navigate).toEqual([]);
+    });
+  });
+
+  describe("browser new-window and external-scheme offers", () => {
+    type Offer = import("./lib/browserTauri").BrowserNewWindowOffer;
+    type ToastOptions = { action: { label: string; onClick: () => void }; onDismiss: () => void };
+
+    async function renderWithOffers() {
+      const browser = await import("./lib/browserTauri");
+      const { toast } = await import("./components/ui/sonner");
+      let listener!: (offer: Offer) => void;
+      const subscribed = vi.spyOn(browser, "onBrowserNewWindowOffer").mockImplementation(async (next) => {
+        listener = next;
+        return () => undefined;
+      });
+      const scheme = vi.spyOn(browser, "openExternalScheme").mockResolvedValue();
+      const dismissed = vi.spyOn(browser, "dismissNewWindowOffer").mockResolvedValue();
+      const toastMock = vi.mocked(toast);
+      toastMock.mockClear();
+      const view = render(<App />);
+      await waitFor(() => expect(subscribed).toHaveBeenCalled());
+      const offerCalls = () => toastMock.mock.calls.filter(([, options]) =>
+        String((options as { id?: string } | undefined)?.id ?? "").startsWith("browser-offer:"));
+      return {
+        deliver: (offer: Offer) => act(() => listener(offer)),
+        offerCalls,
+        options: (index: number) => offerCalls()[index][1] as unknown as ToastOptions,
+        scheme,
+        dismissed,
+        unmount: () => view.unmount(),
+        restore: () => { subscribed.mockRestore(); scheme.mockRestore(); dismissed.mockRestore(); },
+      };
+    }
+
+    // F_links r7 N2: a settled prompt's late onDismiss (sonner runs it a frame after
+    // toast.dismiss) must not free the host slot a same-URL re-offer now holds.
+    it("keeps a same-URL re-offer's host slot when the settled prompt dismisses late", async () => {
+      const browser = await import("./lib/browserTauri");
+      let openListener!: Parameters<typeof browser.onBrowserOpenRequested>[0];
+      const opens = vi.spyOn(browser, "onBrowserOpenRequested").mockImplementation(async (next) => {
+        openListener = next;
+        return () => undefined;
+      });
+      const harness = await renderWithOffers();
+      try {
+        await waitFor(() => expect(opens).toHaveBeenCalled());
+        const url = "https://popup.test/";
+        harness.deliver({ browserId: "browser-1", url, schemeKind: "web" });
+        // The page's popup for that URL settles prompt 0; the tab then offers the same URL again.
+        act(() => openListener({ browserId: "browser-1", targetUrl: url, profileId: "default", openerBrowserId: "browser-1", popupHandle: "h1" } as Parameters<typeof openListener>[0]));
+        harness.deliver({ browserId: "browser-1", url, schemeKind: "web" });
+        expect(harness.offerCalls()).toHaveLength(2);
+        harness.dismissed.mockClear();
+        act(() => harness.options(0).onDismiss());
+        expect(harness.dismissed).not.toHaveBeenCalled();
+        // Prompt 1 still holds the tab's slot, so a further offer is dropped.
+        harness.deliver({ browserId: "browser-1", url: "https://other.test/", schemeKind: "web" });
+        expect(harness.offerCalls()).toHaveLength(2);
+        // Dismissing prompt 1 itself frees the host slot, and the next offer is shown.
+        act(() => harness.options(1).onDismiss());
+        expect(harness.dismissed.mock.calls).toEqual([["browser-1", url]]);
+        harness.deliver({ browserId: "browser-1", url: "https://next.test/", schemeKind: "web" });
+        expect(harness.offerCalls()).toHaveLength(3);
+      } finally {
+        harness.restore();
+        opens.mockRestore();
+      }
+    });
+
+    it("frees the host's pending offers when the listener is torn down", async () => {
+      const harness = await renderWithOffers();
+      try {
+        harness.deliver({ browserId: "browser-1", url: "https://popup.test/", schemeKind: "web" });
+        harness.deliver({ browserId: "browser-2", url: "mailto:a@b.test", schemeKind: "external" });
+        harness.deliver({ browserId: "browser-3", url: "https://settled.test/", schemeKind: "web" });
+        act(() => harness.options(2).onDismiss());
+        harness.dismissed.mockClear();
+        harness.unmount();
+        expect(harness.dismissed.mock.calls).toEqual([
+          ["browser-1", "https://popup.test/"],
+          ["browser-2", "mailto:a@b.test"],
+        ]);
+      } finally {
+        harness.restore();
+      }
+    });
+
+    it("creates a native new-window tab with the id the host bound its popup handle to", async () => {
+      const browser = await import("./lib/browserTauri");
+      let openListener!: Parameters<typeof browser.onBrowserOpenRequested>[0];
+      const subscribed = vi.spyOn(browser, "onBrowserOpenRequested").mockImplementation(async (next) => {
+        openListener = next;
+        return () => undefined;
+      });
+      try {
+        render(<App />);
+        await waitFor(() => expect(subscribed).toHaveBeenCalled());
+        act(() => openListener({ browserId: "opener-1", targetUrl: "https://popup.test/", profileId: "default", newBrowserId: "native-tab-1" }));
+        expect(workspace.createBrowserTab).toHaveBeenCalledWith("https://popup.test/", undefined, {
+          profileId: "default",
+          worktreePath: undefined,
+          browserId: "native-tab-1",
+          opener: undefined,
+        });
+      } finally {
+        subscribed.mockRestore();
+      }
+    });
+
+    it("creates nothing while a remote host is active and has the host drop the native tab's link", async () => {
+      const browser = await import("./lib/browserTauri");
+      const { remoteHostStore } = await import("./state/remoteHostStore");
+      let openListener!: Parameters<typeof browser.onBrowserOpenRequested>[0];
+      const subscribed = vi.spyOn(browser, "onBrowserOpenRequested").mockImplementation(async (next) => {
+        openListener = next;
+        return () => undefined;
+      });
+      const declined = vi.spyOn(browser, "declineNativePopup").mockResolvedValue();
+      remoteHostStore.setHosts([{
+        hostId: "open-remote-host",
+        name: "Studio Mac",
+        address: "100.64.0.12",
+        transport: "tailscale",
+        authStatus: "paired",
+        online: true,
+      }]);
+      remoteHostStore.setActiveHost("open-remote-host");
+      try {
+        render(<App />);
+        await waitFor(() => expect(subscribed).toHaveBeenCalled());
+        workspace.createBrowserTab.mockClear();
+        act(() => openListener({ browserId: "opener-1", targetUrl: "https://popup.test/", profileId: "default", newBrowserId: "native-tab-1" }));
+        // A broker popup carries no host-made tab id, so there is nothing to drop.
+        act(() => openListener({ browserId: "opener-1", targetUrl: "https://other.test/", profileId: "default" }));
+        expect(workspace.createBrowserTab).not.toHaveBeenCalled();
+        expect(declined.mock.calls).toEqual([["opener-1", "native-tab-1"]]);
+      } finally {
+        subscribed.mockRestore();
+        declined.mockRestore();
+        remoteHostStore.reset();
+      }
+    });
+
+    it("has the host drop a native tab's link when creating that tab fails", async () => {
+      const browser = await import("./lib/browserTauri");
+      let openListener!: Parameters<typeof browser.onBrowserOpenRequested>[0];
+      const subscribed = vi.spyOn(browser, "onBrowserOpenRequested").mockImplementation(async (next) => {
+        openListener = next;
+        return () => undefined;
+      });
+      const declined = vi.spyOn(browser, "declineNativePopup").mockResolvedValue();
+      try {
+        render(<App />);
+        await waitFor(() => expect(subscribed).toHaveBeenCalled());
+        workspace.createBrowserTab.mockRejectedValueOnce(new Error("create failed"));
+        act(() => openListener({ browserId: "opener-1", targetUrl: "https://popup.test/", profileId: "default", newBrowserId: "native-tab-1" }));
+        await waitFor(() => expect(declined.mock.calls).toEqual([["opener-1", "native-tab-1"]]));
+        // A failed broker popup has no host-made id, so there is nothing to drop.
+        const brokerFailure = new Error("broker create failed");
+        workspace.createBrowserTab.mockRejectedValueOnce(brokerFailure);
+        act(() => openListener({ browserId: "opener-1", targetUrl: "https://other.test/", profileId: "default" }));
+        await waitFor(() => expect(workspace.reportRuntimeError).toHaveBeenCalledWith(brokerFailure));
+        expect(declined).toHaveBeenCalledTimes(1);
+      } finally {
+        subscribed.mockRestore();
+        declined.mockRestore();
+      }
+    });
+
+    it("takes down a tab's offer prompt when the page's popup for that URL opens", async () => {
+      const browser = await import("./lib/browserTauri");
+      const { toast } = await import("./components/ui/sonner");
+      let openListener!: Parameters<typeof browser.onBrowserOpenRequested>[0];
+      const opens = vi.spyOn(browser, "onBrowserOpenRequested").mockImplementation(async (next) => {
+        openListener = next;
+        return () => undefined;
+      });
+      const harness = await renderWithOffers();
+      try {
+        await waitFor(() => expect(opens).toHaveBeenCalled());
+        harness.deliver({ browserId: "browser-1", url: "https://popup.test/", schemeKind: "web" });
+        harness.deliver({ browserId: "browser-2", url: "https://keep.test/", schemeKind: "web" });
+        vi.mocked(toast.dismiss).mockClear();
+        act(() => openListener({ browserId: "browser-1", targetUrl: "https://popup.test/", profileId: "default", openerBrowserId: "browser-1", popupHandle: "h1" } as Parameters<typeof openListener>[0]));
+        // Another URL from the same tab, and another tab's prompt, stay up.
+        act(() => openListener({ browserId: "browser-2", targetUrl: "https://elsewhere.test/", profileId: "default" }));
+        expect(vi.mocked(toast.dismiss).mock.calls).toEqual([[(harness.options(0) as unknown as { id: string }).id]]);
+        // The prompt is settled: the tab may offer again at once.
+        harness.deliver({ browserId: "browser-1", url: "https://next.test/", schemeKind: "web" });
+        // r6 D4: the next prompt has its own id, and the settled prompt's late onDismiss (sonner
+        // runs it a frame after toast.dismiss) neither frees the new slot nor takes the new prompt.
+        const next = harness.options(2) as unknown as { id: string };
+        expect(next.id).not.toBe((harness.options(0) as unknown as { id: string }).id);
+        harness.dismissed.mockClear();
+        act(() => harness.options(0).onDismiss());
+        harness.deliver({ browserId: "browser-1", url: "https://swap.test/", schemeKind: "web" });
+        expect(harness.offerCalls()).toHaveLength(3);
+        expect(harness.offerCalls().map(([, options]) => (options as unknown as { description: string }).description))
+          .toEqual(["https://popup.test/", "https://keep.test/", "https://next.test/"]);
+      } finally {
+        harness.restore();
+        opens.mockRestore();
+      }
+    });
+
+    it("frees the host's pending offer when a web offer is accepted", async () => {
+      const harness = await renderWithOffers();
+      try {
+        harness.deliver({ browserId: "browser-1", url: "https://popup.test/", schemeKind: "web" });
+        act(() => harness.options(0).action.onClick());
+        expect(harness.dismissed.mock.calls).toEqual([["browser-1", "https://popup.test/"]]);
+        // An external confirm takes the offer itself, so it is not dismissed as well.
+        harness.deliver({ browserId: "browser-2", url: "mailto:a@b.test", schemeKind: "external" });
+        act(() => harness.options(1).action.onClick());
+        expect(harness.dismissed.mock.calls).toEqual([["browser-1", "https://popup.test/"]]);
+      } finally {
+        harness.restore();
+      }
+    });
+
+    it("frees the host's pending offer without a prompt while a remote host is active", async () => {
+      const { remoteHostStore } = await import("./state/remoteHostStore");
+      remoteHostStore.setHosts([{
+        hostId: "offer-remote-host",
+        name: "Studio Mac",
+        address: "100.64.0.12",
+        transport: "tailscale",
+        authStatus: "paired",
+        online: true,
+      }]);
+      remoteHostStore.setActiveHost("offer-remote-host");
+      const harness = await renderWithOffers();
+      try {
+        harness.deliver({ browserId: "browser-1", url: "https://popup.test/", schemeKind: "web" });
+        expect(harness.offerCalls()).toHaveLength(0);
+        expect(harness.dismissed.mock.calls).toEqual([["browser-1", "https://popup.test/"]]);
+      } finally {
+        harness.restore();
+        remoteHostStore.reset();
+      }
+    });
+
+    it("opens an offered web window in a new tab only after Open is clicked", async () => {
+      const harness = await renderWithOffers();
+      try {
+        harness.deliver({ browserId: "browser-1", url: "https://popup.test/", schemeKind: "web" });
+        expect(harness.offerCalls()).toHaveLength(1);
+        expect(harness.offerCalls()[0][0]).toBe("Open in new tab?");
+        expect(workspace.createBrowserTab).not.toHaveBeenCalledWith("https://popup.test/", expect.anything(), expect.anything());
+        act(() => harness.options(0).action.onClick());
+        expect(harness.options(0).action.label).toBe("Open");
+        expect(workspace.createBrowserTab).toHaveBeenCalledWith("https://popup.test/", undefined, { profileId: undefined, worktreePath: undefined });
+        expect(harness.scheme).not.toHaveBeenCalled();
+      } finally {
+        harness.restore();
+      }
+    });
+
+    it("hands a confirmed external scheme to the OS through openExternalScheme", async () => {
+      const harness = await renderWithOffers();
+      try {
+        harness.deliver({ browserId: "browser-1", url: "mailto:a@b.test", schemeKind: "external" });
+        expect(harness.offerCalls()[0][0]).toBe("Open this link in another app?");
+        act(() => harness.options(0).action.onClick());
+        expect(harness.scheme).toHaveBeenCalledWith("browser-1", "mailto:a@b.test");
+        expect(workspace.createBrowserTab).not.toHaveBeenCalledWith("mailto:a@b.test", expect.anything(), expect.anything());
+      } finally {
+        harness.restore();
+      }
+    });
+
+    it("keeps one pending prompt per tab until it is settled", async () => {
+      const harness = await renderWithOffers();
+      try {
+        harness.deliver({ browserId: "browser-1", url: "https://one.test/", schemeKind: "web" });
+        harness.deliver({ browserId: "browser-1", url: "https://two.test/", schemeKind: "web" });
+        harness.deliver({ browserId: "browser-2", url: "https://other.test/", schemeKind: "web" });
+        expect(harness.offerCalls().map(([, options]) => (options as unknown as { description: string }).description))
+          .toEqual(["https://one.test/", "https://other.test/"]);
+        act(() => harness.options(0).onDismiss());
+        harness.deliver({ browserId: "browser-1", url: "https://three.test/", schemeKind: "web" });
+        expect(harness.offerCalls()).toHaveLength(3);
+      } finally {
+        harness.restore();
+      }
+    });
+
+    it("frees the host's pending offer when a prompt is dismissed or expires", async () => {
+      const harness = await renderWithOffers();
+      try {
+        harness.deliver({ browserId: "browser-1", url: "mailto:a@b.test", schemeKind: "external" });
+        harness.deliver({ browserId: "browser-2", url: "https://two.test/", schemeKind: "web" });
+        act(() => harness.options(0).onDismiss());
+        act(() => (harness.options(1) as unknown as { onAutoClose: () => void }).onAutoClose());
+        expect(harness.dismissed.mock.calls).toEqual([
+          ["browser-1", "mailto:a@b.test"],
+          ["browser-2", "https://two.test/"],
+        ]);
+        expect(harness.scheme).not.toHaveBeenCalled();
+      } finally {
+        harness.restore();
+      }
+    });
   });
 
   it("shows tab close confirmation when confirmCloseTab is enabled, cancelling on reject and closing on confirm", async () => {
@@ -5514,6 +5957,41 @@ describe("App project workspace flow", () => {
         onCreatedSpy.mockRestore();
       }
     });
+
+    it("(4) adopts a background popup without activating or focusing it", async () => {
+      const browser = await import("./lib/browserTauri");
+      const { remoteHostStore } = await import("./state/remoteHostStore");
+      const { browserStore } = await import("./state/browserStore");
+
+      let sessionCreatedListener!: (payload: typeof samplePayload & { background?: boolean }) => void;
+      const onCreatedSpy = vi.spyOn(browser, "onBrowserSessionCreated").mockImplementation(async (listener) => {
+        sessionCreatedListener = listener;
+        return () => undefined;
+      });
+      const touchSpy = vi.spyOn(browserStore, "touch");
+      remoteHostStore.reset();
+      workspace.adoptBrowserSession.mockReturnValue("tab-browser-adopted");
+
+      try {
+        render(<App />);
+        await waitFor(() => expect(onCreatedSpy).toHaveBeenCalled());
+
+        act(() => {
+          sessionCreatedListener({ ...samplePayload, background: true });
+        });
+        expect(workspace.adoptBrowserSession).toHaveBeenCalledWith(samplePayload.browser, "orca-lite", { activate: false });
+        expect(touchSpy).not.toHaveBeenCalledWith(samplePayload.browser.browserId);
+
+        act(() => {
+          sessionCreatedListener({ ...samplePayload, browser: { ...samplePayload.browser, browserId: "browser-session-2" } });
+        });
+        expect(touchSpy).toHaveBeenCalledWith("browser-session-2");
+      } finally {
+        remoteHostStore.reset();
+        touchSpy.mockRestore();
+        onCreatedSpy.mockRestore();
+      }
+    });
   });
 
   describe("T2 clause (a) adoption reporting reaches the CLI", () => {
@@ -5632,6 +6110,257 @@ describe("App project workspace flow", () => {
         onCreatedSpy.mockRestore();
       }
     });
+
+    it("drops a CLI-closed tab from Browser mode so selection falls back to the surviving tab", async () => {
+      const browser = await import("./lib/browserTauri");
+      const { remoteHostStore } = await import("./state/remoteHostStore");
+      const { browserStore, selectActiveBrowserId, selectMruTabs } = await import("./state/browserStore");
+      const { sessionCreatedListener, onCreatedSpy, reportSpy } = await mountAdoptionListener();
+      let closeRequested!: (payload: { browserId: string }) => void;
+      const onCloseSpy = vi.spyOn(browser, "onBrowserPopupCloseRequested").mockImplementation(async (listener) => {
+        closeRequested = listener;
+        return () => undefined;
+      });
+      const closeBrowserSpy = vi.spyOn(browser, "closeBrowser").mockResolvedValue();
+
+      remoteHostStore.reset();
+      browserStore.reset();
+      workspace.adoptBrowserSession.mockReturnValue("tab-browser-adopted");
+
+      try {
+        render(<App />);
+        await waitFor(() => expect(onCreatedSpy).toHaveBeenCalled());
+        await waitFor(() => expect(onCloseSpy).toHaveBeenCalled());
+
+        act(() => {
+          sessionCreatedListener()(samplePayload);
+          sessionCreatedListener()({ ...samplePayload, browser: { ...samplePayload.browser, browserId: "cli-tab-b" } });
+        });
+        expect(selectActiveBrowserId(browserStore.getState())).toBe("cli-tab-b");
+
+        // `ferryx browser close --browser-id cli-tab-b`: the host already ended the session.
+        act(() => closeRequested({ browserId: "cli-tab-b" }));
+
+        const state = browserStore.getState();
+        expect(state.tabs["cli-tab-b"]).toBeUndefined();
+        expect(selectActiveBrowserId(state)).toBeNull();
+        expect(selectMruTabs(state).map((tab) => tab.browserId)).toEqual(["browser-session-1"]);
+        expect(closeBrowserSpy).toHaveBeenCalledWith("cli-tab-b", undefined);
+        expect(workspace.closeTab).not.toHaveBeenCalled();
+      } finally {
+        browserStore.reset();
+        remoteHostStore.reset();
+        closeBrowserSpy.mockRestore();
+        onCloseSpy.mockRestore();
+        reportSpy.mockRestore();
+        onCreatedSpy.mockRestore();
+      }
+    });
+
+    async function mountCloseRequestListener() {
+      const browser = await import("./lib/browserTauri");
+      let closeRequested!: (payload: import("./lib/browserTauri").BrowserCloseRequestedPayload) => void;
+      const onCloseSpy = vi.spyOn(browser, "onBrowserPopupCloseRequested").mockImplementation(async (listener) => {
+        closeRequested = listener;
+        return () => undefined;
+      });
+      const closeBrowserSpy = vi.spyOn(browser, "closeBrowser").mockResolvedValue();
+      render(<App />);
+      await waitFor(() => expect(onCloseSpy).toHaveBeenCalled());
+      return { closeRequested: () => closeRequested, onCloseSpy, closeBrowserSpy };
+    }
+
+    it("ends the session and drops it from every layout even when a layout tab owns it", async () => {
+      const { browserStore } = await import("./state/browserStore");
+      browserStore.reset();
+      workspace.dispatchWorkspaceAction.mockClear();
+      // A browser tab parked in another worktree: a WebKit popup there called window.close().
+      workspace.storeState.worktreeLayouts = {
+        "/repo/feature": {
+          tabs: [{ id: "tab-parked", kind: "browser", label: "Popup", url: "https://example.com", browserId: "popup-1" }],
+          activeTabId: "tab-parked",
+          layoutsByTabId: {},
+        } as any,
+      };
+      const { closeRequested, onCloseSpy, closeBrowserSpy } = await mountCloseRequestListener();
+      try {
+        act(() => closeRequested()({ browserId: "popup-1" }));
+
+        expect(closeBrowserSpy).toHaveBeenCalledWith("popup-1", undefined);
+        expect(workspace.dispatchWorkspaceAction).toHaveBeenCalledWith({ type: "BROWSER_SESSION_GONE", browserId: "popup-1" });
+      } finally {
+        browserStore.reset();
+        closeBrowserSpy.mockRestore();
+        onCloseSpy.mockRestore();
+      }
+    });
+
+    it("still releases the local Browser mode row while a paired host is on screen", async () => {
+      const { remoteHostStore } = await import("./state/remoteHostStore");
+      const { browserStore } = await import("./state/browserStore");
+      browserStore.reset();
+      browserStore.upsertTab({ browserId: "cli-local", url: "https://example.com/local" });
+      remoteHostStore.setHosts([makeHost()]);
+      remoteHostStore.setActiveHost("t2-adoption-host");
+      workspace.dispatchWorkspaceAction.mockClear();
+      const { closeRequested, onCloseSpy, closeBrowserSpy } = await mountCloseRequestListener();
+      try {
+        act(() => closeRequested()({ browserId: "cli-local" }));
+
+        expect(browserStore.getState().tabs["cli-local"]).toBeUndefined();
+        expect(closeBrowserSpy).toHaveBeenCalledWith("cli-local", undefined);
+        // The paired host's layout lives in RemoteHostConnection; the workspace store is still this
+        // machine's, so its layout drops the session too instead of keeping a dead tab.
+        expect(workspace.dispatchWorkspaceAction).toHaveBeenCalledWith({ type: "BROWSER_SESSION_GONE", browserId: "cli-local" });
+      } finally {
+        browserStore.reset();
+        remoteHostStore.reset();
+        closeBrowserSpy.mockRestore();
+        onCloseSpy.mockRestore();
+      }
+    });
+
+    it.each([
+      ["createFailed", "BROWSER_CREATE_FAILED"],
+      ["engineExited", "BROWSER_HOST_UNAVAILABLE"],
+    ] as const)("keeps the row and the panes of a tab whose session %s, with its error", async (reason, code) => {
+      const { browserStore } = await import("./state/browserStore");
+      browserStore.reset();
+      browserStore.upsertTab({ browserId: "today-1", url: "https://example.com/today" });
+      workspace.dispatchWorkspaceAction.mockClear();
+      const { closeRequested, onCloseSpy, closeBrowserSpy } = await mountCloseRequestListener();
+      try {
+        act(() => closeRequested()({ browserId: "today-1", reason }));
+
+        const tab = browserStore.getState().tabs["today-1"];
+        expect(tab).toBeDefined();
+        expect(tab?.hydrationError).toBe(code);
+        expect(browserStore.getState().archive).toHaveLength(0);
+        expect(workspace.dispatchWorkspaceAction).not.toHaveBeenCalledWith(
+          expect.objectContaining({ type: "BROWSER_SESSION_GONE" }),
+        );
+        // The dead host session still ends, so the next open creates it again.
+        expect(closeBrowserSpy).toHaveBeenCalledWith("today-1", undefined);
+      } finally {
+        browserStore.reset();
+        closeBrowserSpy.mockRestore();
+        onCloseSpy.mockRestore();
+      }
+    });
+
+    it("keeps a workspace pane with no Browser-mode row in place with the failure when its session never came up", async () => {
+      const { browserStore } = await import("./state/browserStore");
+      const { useBrowserSessionFailure } = await import("./state/browserSessionFailures");
+      browserStore.reset();
+      workspace.dispatchWorkspaceAction.mockClear();
+      const { closeRequested, onCloseSpy, closeBrowserSpy } = await mountCloseRequestListener();
+      const failure = { current: null as string | null };
+      function Probe() {
+        failure.current = useBrowserSessionFailure("split-only");
+        return null;
+      }
+      render(<Probe />);
+      try {
+        act(() => closeRequested()({ browserId: "split-only", reason: "createFailed" }));
+
+        expect(failure.current).toBe("BROWSER_CREATE_FAILED");
+        expect(workspace.dispatchWorkspaceAction).not.toHaveBeenCalledWith(
+          expect.objectContaining({ type: "BROWSER_SESSION_GONE" }),
+        );
+        expect(closeBrowserSpy).toHaveBeenCalledWith("split-only", undefined);
+      } finally {
+        browserStore.reset();
+        closeBrowserSpy.mockRestore();
+        onCloseSpy.mockRestore();
+      }
+    });
+
+    it("handles a close waiting on a create after the listener is gone, and stops waiting on a create that never answers", async () => {
+      const browser = await import("./lib/browserTauri");
+      const { browserStore } = await import("./state/browserStore");
+      browserStore.reset();
+      browserStore.upsertTab({ browserId: "racing", url: "https://example.com/racing" });
+      browserStore.upsertTab({ browserId: "stuck", url: "https://example.com/stuck" });
+      let answerCreate!: () => void;
+      const pendingSpy = vi.spyOn(browser, "pendingBrowserCreate").mockImplementation((browserId) => (
+        browserId === "racing" ? new Promise<void>((resolve) => { answerCreate = resolve; }) : new Promise<never>(() => undefined)
+      ));
+      const { closeRequested, onCloseSpy, closeBrowserSpy } = await mountCloseRequestListener();
+      vi.useFakeTimers();
+      try {
+        act(() => {
+          closeRequested()({ browserId: "racing", reason: "closed" });
+          closeRequested()({ browserId: "stuck", reason: "closed" });
+        });
+        cleanup();
+        await act(async () => { answerCreate(); });
+        expect(browserStore.getState().tabs["racing"]).toBeUndefined();
+        expect(closeBrowserSpy).toHaveBeenCalledWith("racing", undefined);
+
+        expect(closeBrowserSpy).not.toHaveBeenCalledWith("stuck", undefined);
+        await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+        expect(browserStore.getState().tabs["stuck"]).toBeUndefined();
+        expect(closeBrowserSpy).toHaveBeenCalledWith("stuck", undefined);
+      } finally {
+        vi.useRealTimers();
+        browserStore.reset();
+        pendingSpy.mockRestore();
+        closeBrowserSpy.mockRestore();
+        onCloseSpy.mockRestore();
+      }
+    });
+
+    it("names the event's session when a close times out waiting on a create, so the host keeps a newer one", async () => {
+      const browser = await import("./lib/browserTauri");
+      const { browserStore } = await import("./state/browserStore");
+      browserStore.reset();
+      browserStore.upsertTab({ browserId: "slow", url: "https://example.com/slow" });
+      const pendingSpy = vi.spyOn(browser, "pendingBrowserCreate").mockImplementation(() => new Promise<never>(() => undefined));
+      const { closeRequested, onCloseSpy, closeBrowserSpy } = await mountCloseRequestListener();
+      vi.useFakeTimers();
+      try {
+        act(() => closeRequested()({ browserId: "slow", reason: "closed", sessionSequence: 3 }));
+        await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+        // The create is still on its way, so the UI cannot tell whether it replaced session 3;
+        // the host can, because the close names session 3.
+        expect(closeBrowserSpy).toHaveBeenCalledWith("slow", 3);
+      } finally {
+        vi.useRealTimers();
+        browserStore.reset();
+        pendingSpy.mockRestore();
+        closeBrowserSpy.mockRestore();
+        onCloseSpy.mockRestore();
+      }
+    });
+
+    it("ignores a close for a session that was re-created under the same id", async () => {
+      const browser = await import("./lib/browserTauri");
+      const { browserStore } = await import("./state/browserStore");
+      browserStore.reset();
+      browserStore.upsertTab({ browserId: "reborn", url: "https://example.com/reborn" });
+      // The row was reactivated: the host registered a newer session for the same id.
+      browser.noteBrowserSession({ browserId: "reborn", sessionSequence: 9 });
+      workspace.dispatchWorkspaceAction.mockClear();
+      const { closeRequested, onCloseSpy, closeBrowserSpy } = await mountCloseRequestListener();
+      try {
+        act(() => closeRequested()({ browserId: "reborn", reason: "closed", sessionSequence: 4 }));
+
+        expect(browserStore.getState().tabs["reborn"]).toBeDefined();
+        expect(closeBrowserSpy).not.toHaveBeenCalled();
+        expect(workspace.dispatchWorkspaceAction).not.toHaveBeenCalledWith(
+          expect.objectContaining({ type: "BROWSER_SESSION_GONE" }),
+        );
+
+        // The current session's own close still goes through.
+        act(() => closeRequested()({ browserId: "reborn", reason: "closed", sessionSequence: 9 }));
+        expect(browserStore.getState().tabs["reborn"]).toBeUndefined();
+        expect(closeBrowserSpy).toHaveBeenCalledWith("reborn", 9);
+      } finally {
+        browserStore.reset();
+        closeBrowserSpy.mockRestore();
+        onCloseSpy.mockRestore();
+      }
+    });
   });
 
   describe("T9 browser_tab_switch activates the owning layout tab", () => {
@@ -5709,6 +6438,36 @@ describe("App project workspace flow", () => {
 
         expect(workspace.activateTab).toHaveBeenCalledWith("tab-1");
         expect(workspace.activateTab).not.toHaveBeenCalledWith("tab-2");
+      } finally {
+        onTabSwitchSpy.mockRestore();
+      }
+    });
+
+    it("leaves Browser mode for Worktrees when only a worktree layout shows the browser", async () => {
+      const { browserStore } = await import("./state/browserStore");
+      browserStore.reset();
+      localStorage.setItem("ferryx.activity.mode", "browser");
+      workspace.storeState.layout = {
+        ...workspace.storeState.layout,
+        activeTabId: "tab-1",
+        tabs: [
+          { id: "tab-1", label: "main", sessionId: "sess-1" },
+          { id: "tab-browser-split", kind: "browser", label: "Split", browserId: "browser-split-only", url: "https://split.test" },
+        ],
+      } as any;
+      const { listener, onTabSwitchSpy } = await mountTabSwitchListener();
+
+      try {
+        render(<App />);
+        await waitFor(() => expect(onTabSwitchSpy).toHaveBeenCalled());
+        workspace.activateTab.mockClear();
+
+        act(() => {
+          listener()({ browserId: "browser-split-only", index: 0 });
+        });
+
+        expect(workspace.activateTab).toHaveBeenCalledWith("tab-browser-split");
+        expect(localStorage.getItem("ferryx.activity.mode")).toBe("worktrees");
       } finally {
         onTabSwitchSpy.mockRestore();
       }

@@ -67,11 +67,23 @@ fn catalog_tools() -> Vec<CatalogTool> {
                 &["url"],
             ),
         ),
-        (ToolId::Snapshot, "observe", "Observe a tab: interactive elements with refs for browser_act", tab_schema()),
+        (
+            ToolId::Snapshot,
+            "observe",
+            "Observe a tab: interactive elements with refs for browser_act, or with mode \"text\" the page in reading order (headings, landmarks, [ref] role \"name\" lines and visible text; form values are never read)",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["elements", "text"] },
+                    "max_chars": { "type": "integer", "minimum": 1, "maximum": 200000 },
+                }),
+                &["tab_id"],
+            ),
+        ),
         (
             ToolId::Act,
             "act",
-            "Act on an element ref from the latest observe of the same generation",
+            "Act on an element ref from the latest observe of the same generation; BROWSER_DIALOG_BLOCKING (details: type, message) means a page dialog nobody answered blocks the page: set a dialog policy or ask the user",
             object_schema(
                 json!({
                     "tab_id": { "type": "string" },
@@ -119,7 +131,7 @@ fn catalog_tools() -> Vec<CatalogTool> {
         (
             ToolId::Eval,
             "eval",
-            "Evaluate a script in a tab (needs an eval grant)",
+            "Evaluate a script in a tab (needs an eval grant); BROWSER_DIALOG_BLOCKING (details: type, message) means a page dialog nobody answered blocks the page",
             object_schema(json!({ "tab_id": { "type": "string" }, "script": { "type": "string" } }), &["tab_id", "script"]),
         ),
         (
@@ -171,6 +183,72 @@ fn catalog_tools() -> Vec<CatalogTool> {
                 &["tab_id"],
             ),
         ),
+        (ToolId::GetState, "get_state", "Read a tab's URL, title, engine and visibility", tab_schema()),
+        (
+            ToolId::Console,
+            "console",
+            "Read a tab's console messages (needs a read grant)",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "errors_only": { "type": "boolean" },
+                    "clear": { "type": "boolean" },
+                }),
+                &["tab_id"],
+            ),
+        ),
+        (ToolId::CookiesRead, "cookies", "List a tab's cookies (needs an eval grant)", tab_schema()),
+        (
+            ToolId::StorageRead,
+            "storage",
+            "Read a tab's localStorage or sessionStorage (needs an eval grant); no key reads all",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["local", "session"] },
+                    "key": { "type": "string" },
+                }),
+                &["tab_id"],
+            ),
+        ),
+        (
+            ToolId::DialogList,
+            "dialog_list",
+            "List a tab's recent JavaScript dialogs; until a dialog policy is set the user answers them (handled: false, action: native)",
+            tab_schema(),
+        ),
+        (
+            ToolId::DialogRespond,
+            "dialog_respond",
+            "Accept or dismiss the dialog a tab's dialog policy last answered; with no policy set the user answers dialogs and there is none",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["accept", "dismiss"] },
+                    "prompt_text": { "type": "string" },
+                }),
+                &["tab_id", "action"],
+            ),
+        ),
+        (ToolId::DownloadList, "download_list", "List downloads from tabs this controller may see", object_schema(json!({}), &[])),
+        (
+            ToolId::Focus,
+            "focus",
+            "Bring a tab's window to the front (needs a native capability; a session approval covers later calls)",
+            tab_schema(),
+        ),
+        (
+            ToolId::TabActivate,
+            "tab_activate",
+            "Make a tab the active tab (needs a native capability; a session approval covers later calls)",
+            tab_schema(),
+        ),
+        (
+            ToolId::Screenshot,
+            "screenshot",
+            "Capture a tab as a PNG image. Without `path` it is saved to the controller's agent screenshot folder with no approval; another path needs a file capability for that path",
+            object_schema(json!({ "tab_id": { "type": "string" }, "path": { "type": "string" } }), &["tab_id"]),
+        ),
     ]
 }
 
@@ -197,6 +275,18 @@ fn tools() -> Vec<McpTool> {
                 "scopes": { "type": "array", "items": { "type": "string", "enum": ["read", "interact", "eval"] } },
             }),
             &["origin", "scopes"],
+        ),
+    });
+    tools.push(McpTool {
+        name: "browser_request_capability".into(),
+        op: "request_capability",
+        description: "Ask the desktop user for a one-time file or native capability (screenshot to a path, focus, tab activate, upload, native input); returns a pending approval id",
+        schema: object_schema(
+            json!({
+                "tool": { "type": "string", "description": "Tool name, for example browser_screenshot or browser_focus" },
+                "path": { "type": "string", "description": "The one file a file tool may use" },
+            }),
+            &["tool"],
         ),
     });
     tools.push(McpTool {
@@ -269,7 +359,60 @@ async fn call_tool<T: Transport>(transport: &T, id: Value, params: Option<&Value
         Ok(call) => pipe::execute(transport, call).await,
         Err(error) => Err(error),
     };
+    if tool.op == "screenshot" {
+        return result(id, screenshot_result(outcome).await);
+    }
     result(id, tool_result(outcome))
+}
+
+/// Longest edge and pixel count of a screenshot returned inline.
+const MAX_IMAGE_EDGE: u32 = 2048;
+const MAX_IMAGE_PIXELS: u64 = 4_000_000;
+
+/// The saved PNG, scaled down to the inline limits and base64 encoded.
+fn inline_png(path: &str) -> Result<String, String> {
+    use base64::Engine as _;
+    let image = image::open(path).map_err(|error| format!("cannot read screenshot {path}: {error}"))?;
+    let (width, height) = (image.width().max(1), image.height().max(1));
+    let edge = f64::from(MAX_IMAGE_EDGE) / f64::from(width.max(height));
+    let area = (MAX_IMAGE_PIXELS as f64 / (f64::from(width) * f64::from(height))).sqrt();
+    let scale = edge.min(area).min(1.0);
+    let image = if scale < 1.0 {
+        let fit = |side: u32| ((f64::from(side) * scale).floor() as u32).max(1);
+        image.resize_exact(fit(width), fit(height), image::imageops::FilterType::Triangle)
+    } else {
+        image
+    };
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .map_err(|error| format!("cannot encode screenshot: {error}"))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes.into_inner()))
+}
+
+/// A screenshot tool result: the saved path as text plus the image itself.
+async fn screenshot_result(outcome: Result<Value, CallError>) -> Value {
+    let Ok(value) = &outcome else { return tool_result(outcome) };
+    let Some(path) = value.get("path").and_then(Value::as_str).map(str::to_string) else {
+        return tool_result(outcome);
+    };
+    let encoded = tokio::task::spawn_blocking(move || inline_png(&path))
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()));
+    match encoded {
+        Ok(data) => {
+            let mut answer = tool_result(outcome);
+            if let Some(content) = answer["content"].as_array_mut() {
+                content.push(json!({ "type": "image", "data": data, "mimeType": "image/png" }));
+            }
+            answer
+        }
+        Err(message) => tool_result(Err(CallError {
+            code: "BROWSER_SCREENSHOT_UNREADABLE".into(),
+            message,
+            details: Some(value.clone()),
+        })),
+    }
 }
 
 /// Answers one JSON-RPC message; notifications get no response.
@@ -331,6 +474,7 @@ pub async fn run_stdio(controller: Option<String>) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::browser::agent::pipe::tests::FakeTransport;
+    use crate::browser::agent::wire::AgentRequest;
 
     async fn exchange(transport: &impl Transport, message: Value) -> Value {
         handle(transport, Ok(message)).await.expect("a request gets a response")
@@ -380,6 +524,16 @@ mod tests {
             "browser_native_input",
             "browser_request_help",
             "browser_request_grant",
+            "browser_request_capability",
+            "browser_get_state",
+            "browser_console",
+            "browser_cookies_read",
+            "browser_storage_read",
+            "browser_dialog_list",
+            "browser_dialog_respond",
+            "browser_download_list",
+            "browser_focus",
+            "browser_tab_activate",
         ] {
             assert!(names.contains(&expected), "{expected} is advertised: {names:?}");
         }
@@ -398,6 +552,49 @@ mod tests {
         let invalid = exchange(&fake, call(3, "browser_snapshot", json!({}))).await;
         assert_eq!(invalid["result"]["isError"], true);
         assert_eq!(fake.seen.borrow().len(), 2, "an invalid call is not sent");
+    }
+
+    #[tokio::test]
+    async fn screenshot_returns_a_capped_png_image_block() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake = FakeTransport::default();
+        *fake.screenshot_dir.borrow_mut() = Some(dir.path().to_path_buf());
+        let shot = exchange(&fake, call(1, "browser_screenshot", json!({ "tab_id": "t1" }))).await;
+        assert_eq!(shot["result"]["isError"], false, "{shot}");
+        let content = shot["result"]["content"].as_array().expect("content");
+        let image = content.iter().find(|block| block["type"] == "image").expect("image block");
+        assert_eq!(image["mimeType"], "image/png");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(image["data"].as_str().expect("base64 data"))
+            .expect("valid base64");
+        let decoded = image::load_from_memory(&bytes).expect("a PNG");
+        // 3000x1000 is scaled to the 2048 px edge (and stays under 4 MP).
+        assert_eq!((decoded.width(), decoded.height()), (2048, 682));
+        assert_eq!(
+            shot["result"]["structuredContent"]["path"],
+            dir.path().join("fresh.png").to_string_lossy().as_ref()
+        );
+    }
+
+    #[tokio::test]
+    async fn request_capability_opens_an_approval_for_the_catalog_tool() {
+        let fake = FakeTransport::default();
+        let pending = exchange(
+            &fake,
+            call(1, "browser_request_capability", json!({ "tool": "browser_screenshot", "path": "/tmp/s.png" })),
+        )
+        .await;
+        assert_eq!(pending["result"]["structuredContent"]["approvalId"], "a1", "{pending}");
+        assert_eq!(
+            *fake.agent_seen.borrow(),
+            vec![AgentRequest::Grant {
+                origin: None,
+                scopes: Vec::new(),
+                tool: Some("browser.screenshot".into()),
+                path: Some("/tmp/s.png".into()),
+            }]
+        );
     }
 
     #[tokio::test]
@@ -468,6 +665,10 @@ mod tests {
 
             async fn agent(&self, _request: AgentRequest) -> Result<AgentResponse, String> {
                 Err("the controller sub-protocol is not exercised here".into())
+            }
+
+            fn screenshot_path(&self) -> Result<String, String> {
+                Err("screenshots are not exercised here".into())
             }
         }
 

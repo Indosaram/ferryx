@@ -27,7 +27,7 @@
   // The host's op, copied by own properties onto a null-prototype object before anything
   // reads it: a getter the page put on Object.prototype never answers a missing field.
   var op = Object.create(null);
-  var OP_FIELDS = ['op', 'key', 'isolated', 'max', 'ref', 'expect', 'action', 'check'];
+  var OP_FIELDS = ['op', 'key', 'isolated', 'max', 'ref', 'expect', 'action', 'check', 'mode', 'maxChars'];
   for (var f = 0; f < OP_FIELDS.length; f += 1) {
     var field = Object.getOwnPropertyDescriptor(input, OP_FIELDS[f]);
     op[OP_FIELDS[f]] = field ? field.value : null;
@@ -294,6 +294,101 @@
   }
 
   function fail(code, message) { return { ok: false, code: code, message: message }; }
+
+  // Text mode: the page's reading order as lines. Headings `#`..`######`, landmarks
+  // `[nav]`, interactive elements `[<ref>] role "name"` (the same refs an observe issues),
+  // and visible text runs. Form values are never read; hidden subtrees, scripts and styles are
+  // skipped; output stops at `maxChars` with `truncated`.
+  var SKIP_TEXT = { script: 1, style: 1, noscript: 1, template: 1, svg: 1, head: 1, iframe: 1, frame: 1, object: 1, embed: 1, input: 1, textarea: 1, select: 1 };
+  var LANDMARKS = { nav: 'nav', main: 'main', header: 'banner', footer: 'contentinfo', aside: 'complementary', form: 'form', search: 'search' };
+  var LANDMARK_ROLES = { navigation: 'nav', main: 'main', banner: 'banner', contentinfo: 'contentinfo', complementary: 'complementary', form: 'form', search: 'search', region: 'region' };
+  var HEADINGS = { h1: 1, h2: 2, h3: 3, h4: 4, h5: 5, h6: 6 };
+  // Roles a text line names as one ref; any other `[role]` or `[tabindex]` container is walked.
+  var LEAF_ROLES = { link: 1, button: 1, textbox: 1, searchbox: 1, checkbox: 1, radio: 1, combobox: 1, listbox: 1, slider: 1, spinbutton: 1, switch: 1, tab: 1, menuitem: 1, menuitemcheckbox: 1, menuitemradio: 1, option: 1 };
+  M.childNodes = getter('Node', 'childNodes');
+  M.nodeType = getter('Node', 'nodeType');
+  M.data = getter('CharacterData', 'data');
+  M.matches = method('Element', 'matches');
+  function observeText(store) {
+    var budget = op.maxChars || 20000;
+    var lines = [];
+    var used = 0;
+    var truncated = false;
+    var run = '';
+    var elements = [];
+    function emit(line) {
+      if (truncated || !line) return;
+      if (used + line.length + 1 > budget) {
+        var room = budget - used;
+        if (room > 1) push(lines, call(M.slice, line, [0, room - 1]));
+        truncated = true;
+        return;
+      }
+      push(lines, line);
+      used += line.length + 1;
+    }
+    function flush() {
+      var text = clean(run, budget);
+      run = '';
+      if (text) emit(text);
+    }
+    function walk(node, depth) {
+      if (truncated || depth > 200) return;
+      var kids = call(M.childNodes, node);
+      var length = call(M.listLength, kids);
+      for (var i = 0; i < length && !truncated; i += 1) {
+        var child = kids[i];
+        var type = call(M.nodeType, child);
+        if (type === 3) { run += ' ' + call(M.data, child); continue; }
+        if (type !== 1) continue;
+        var tag = tagOf(child);
+        if (SKIP_TEXT[tag] && !(tag === 'input' || tag === 'textarea' || tag === 'select')) continue;
+        if (hiddenSelf(child)) continue;
+        if (tag === 'input' && call(M.inputType, child) === 'hidden') continue;
+        var shadow = call(M.shadow, child);
+        var role = call(M.matches, child, [CANDIDATES]) ? roleOf(child, tag) : '';
+        if ((LEAF_ROLES[role] || SKIP_TEXT[tag]) && role && elements.length < (op.max || 1000)) {
+          flush();
+          var name = nameOf(child, tag);
+          var reference = refFor(store, child);
+          // The host records these like an observe's, so a text-mode ref can be acted on.
+          push(elements, {
+            reference: reference, role: role, name: name, tagName: tag,
+            disabled: call(M.hasAttr, child, ['disabled']) || attr(child, 'aria-disabled') === 'true',
+            checked: checkedOf(child, tag, role),
+          });
+          emit('[' + reference + '] ' + role + ' "' + name + '"');
+          // A link or button's own text is its name; do not repeat it as a text run.
+          if (shadow) walk(shadow, depth + 1);
+          continue;
+        }
+        if (SKIP_TEXT[tag]) continue;
+        var level = HEADINGS[tag];
+        if (level) {
+          flush();
+          emit(call(M.slice, '######', [0, level]) + ' ' + clean(call(M.text, child), 300));
+          continue;
+        }
+        var explicit = attr(child, 'role');
+        var landmark = explicit ? LANDMARK_ROLES[explicit] : LANDMARKS[tag];
+        if (landmark) { flush(); emit('[' + landmark + ']'); }
+        var block = tag === 'p' || tag === 'div' || tag === 'li' || tag === 'tr' || tag === 'br' || tag === 'section' || tag === 'article' || landmark;
+        if (block) flush();
+        if (shadow) walk(shadow, depth + 1);
+        walk(child, depth + 1);
+        if (block) flush();
+      }
+    }
+    var body = call(M.body, document);
+    if (body) walk(body, 0);
+    flush();
+    var text = '';
+    for (var l = 0; l < lines.length; l += 1) text += (l ? '\n' : '') + lines[l];
+    return {
+      ok: true, url: '' + location.href, title: clean(call(M.title, document), 1024), doc: store.doc,
+      elements: elements, frames: [], truncated: truncated, text: text,
+    };
+  }
   function resolve(store) {
     var ref = '' + op.ref;
     var dot = call(M.indexOf, ref, ['.']);
@@ -506,7 +601,7 @@
 
   try {
     if (op.op === 'check') return check();
-    if (op.op === 'observe') return observe(storeFor(true));
+    if (op.op === 'observe') return op.mode === 'text' ? observeText(storeFor(true)) : observe(storeFor(true));
     var store = storeFor(false);
     if (!store) {
       if (op.op === 'resolveFileInput') throw new P.Error('FERRYX_UPLOAD_ERR:stale:this document has not been observed; observe again');

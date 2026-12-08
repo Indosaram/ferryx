@@ -217,7 +217,9 @@ pub fn classify_cli(request: &BrowserCliRequest) -> Result<Classification, Autho
         }
         R::List | R::TabList => Classification::new(ToolId::List, Target::Global),
         R::Identify => Classification::new(ToolId::Identify, Target::Global),
-        R::Snapshot { browser_id } => Classification::new(ToolId::Snapshot, browser(browser_id)),
+        R::Snapshot { browser_id } | R::SnapshotText { browser_id, .. } => {
+            Classification::new(ToolId::Snapshot, browser(browser_id))
+        }
         R::Act { request } => Classification::new(ToolId::Act, browser(&request.browser_id)),
         R::OpenFile { .. } => Classification::new(ToolId::OpenFile, Target::Global),
         R::OpenInboundUrl { .. } => Classification::new(ToolId::OpenInboundUrl, Target::Global),

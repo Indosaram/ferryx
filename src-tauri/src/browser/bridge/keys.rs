@@ -105,10 +105,34 @@ pub struct NativeBinding {
 }
 
 /// Sparse user overrides keyed by TS action id (ui/src/lib/shortcuts.ts `ShortcutActionId`).
-/// A binding replaces every default chord of the action (aliases included); `None` unbinds it,
+/// A value replaces every default chord of the action with its own chords; `None` unbinds it,
 /// so its chord is no longer intercepted and reaches the webview/PTY. Absent ids keep the
 /// default chords, which equal the legacy hardcoded predicates.
-pub type NativeOverrides = HashMap<String, Option<NativeBinding>>;
+pub type NativeOverrides = HashMap<String, Option<NativeBindings>>;
+
+/// One override value: a single binding (a user remap), or a primary binding followed by its
+/// aliases (a preset entry such as terminal-first `tab.next`), all of which stay live.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(untagged)]
+pub enum NativeBindings {
+    One(NativeBinding),
+    Many(Vec<NativeBinding>),
+}
+
+impl NativeBindings {
+    fn all(&self) -> &[NativeBinding] {
+        match self {
+            Self::One(binding) => std::slice::from_ref(binding),
+            Self::Many(bindings) => bindings,
+        }
+    }
+}
+
+impl From<NativeBinding> for NativeBindings {
+    fn from(binding: NativeBinding) -> Self {
+        Self::One(binding)
+    }
+}
 
 /// Read by every native key source, including the Windows accelerator callback thread.
 #[cfg(not(test))]
@@ -229,6 +253,38 @@ pub const MONITOR_ACTION_IDS: [(&str, &str, Option<u8>); 31] = [
     ("activity.mode3", "menu_select_activity_mode", Some(3)),
     ("activity.mode4", "menu_select_activity_mode", Some(4)),
 ];
+
+/// Guest action a native key source emits when Control is released while a browser guest owns
+/// OS focus. The page keeps the key event (it is never consumed); the Maho tab switcher commits
+/// on it, because the app webview's DOM keyup never fires while the guest has focus.
+pub const CONTROL_RELEASED_ACTION: &str = "control-released";
+
+/// `tab.next`/`tab.previous` each carry two gestures: bare Ctrl+Tab and Ctrl+PageUp/PageDown walk
+/// the tab switcher (it commits on Control key-up), while every other chord bound to the action
+/// (Mod+Shift+] / [ by default, the terminal-first Alt+PageUp/PageDown, or any user rebinding)
+/// steps straight to the adjacent tab. Both resolve to the same TS action, so the matched chord
+/// picks these ids instead: (TS action, guest id, macOS monitor event).
+const DIRECT_TAB_STEP_IDS: [(&str, &str, &str); 2] = [
+    ("tab.next", "tab-cycle-next", "menu_cycle_next_tab"),
+    ("tab.previous", "tab-cycle-previous", "menu_cycle_prev_tab"),
+];
+
+/// A chord that opens the tab switcher: bare Ctrl (no Cmd/Meta, no Alt) on Tab, PageUp or
+/// PageDown. Only these get the Control key-up that commits the switcher.
+fn is_switcher_chord(chord: &Chord) -> bool {
+    chord.ctrl && !chord.meta && !chord.alt && matches!(chord.key, KeyId::Tab | KeyId::PageUp | KeyId::PageDown)
+}
+
+/// The (guest id, monitor event) for a matched `ts` action unless the chord is a switcher chord.
+fn direct_tab_step(ts: &str, candidates: &[Chord]) -> Option<(&'static str, &'static str)> {
+    if candidates.iter().any(is_switcher_chord) {
+        return None;
+    }
+    DIRECT_TAB_STEP_IDS
+        .into_iter()
+        .find(|(id, ..)| *id == ts)
+        .map(|(_, guest, event)| (guest, event))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NativeConsumer {
@@ -365,9 +421,9 @@ fn lookup(
 ) -> Option<&'static str> {
     if let Some(overrides) = overrides {
         let overridden = ids.clone().find(|id| match overrides.get(*id) {
-            Some(Some(binding)) => {
+            Some(Some(bindings)) => bindings.all().iter().any(|binding| {
                 binding_chord(binding, platform).is_some_and(|chord| candidates.contains(&chord))
-            }
+            }),
             _ => false,
         });
         if overridden.is_some() {
@@ -395,6 +451,9 @@ pub fn chord_to_action_in(
 ) -> Option<&'static str> {
     let ids = BROWSER_ACTION_IDS.iter().map(|(ts, _)| *ts);
     let ts = lookup(ids, NativeConsumer::BrowserGuest, overrides, &[chord], platform)?;
+    if let Some((guest, _)) = direct_tab_step(ts, &[chord]) {
+        return Some(guest);
+    }
     BROWSER_ACTION_IDS
         .iter()
         .find(|(id, _)| *id == ts)
@@ -413,6 +472,9 @@ pub fn monitor_action_in(
 ) -> Option<(&'static str, Option<u8>)> {
     let ids = MONITOR_ACTION_IDS.iter().map(|(ts, ..)| *ts);
     let ts = lookup(ids, NativeConsumer::MacMonitor, overrides, candidates, KeyPlatform::Mac)?;
+    if let Some((_, event)) = direct_tab_step(ts, candidates) {
+        return Some((event, None));
+    }
     MONITOR_ACTION_IDS
         .iter()
         .find(|(id, ..)| *id == ts)
@@ -432,7 +494,8 @@ pub fn menu_accelerator_in(
     match overrides.and_then(|overrides| overrides.get(ts_id)) {
         None => Some(default.to_string()),
         Some(None) => None,
-        Some(Some(binding)) => accelerator_string(binding),
+        // A menu item shows one accelerator: the primary binding.
+        Some(Some(bindings)) => bindings.all().first().and_then(accelerator_string),
     }
 }
 
@@ -503,8 +566,8 @@ fn legacy_chord_to_action(chord: Chord, platform: KeyPlatform) -> Option<&'stati
                 KeyId::Letter('t') => Some("tab-reopen-closed"),
                 KeyId::Letter('d') => Some("split-down"),
                 KeyId::Equal => Some("zoom-in"),
-                KeyId::BracketRight => Some("tab-next"),
-                KeyId::BracketLeft => Some("tab-previous"),
+                KeyId::BracketRight => Some("tab-cycle-next"),
+                KeyId::BracketLeft => Some("tab-cycle-previous"),
                 _ => None,
             }
         };
@@ -613,8 +676,8 @@ mod tests {
             (KeyId::Letter('t'), true, "tab-reopen-closed"),
             (KeyId::Letter('d'), true, "split-down"),
             (KeyId::Equal, true, "zoom-in"),
-            (KeyId::BracketRight, true, "tab-next"),
-            (KeyId::BracketLeft, true, "tab-previous"),
+            (KeyId::BracketRight, true, "tab-cycle-next"),
+            (KeyId::BracketLeft, true, "tab-cycle-previous"),
         ];
         for platform in PLATFORMS {
             for (key, shift, action) in table {
@@ -655,6 +718,78 @@ mod tests {
             assert_eq!(chord_to_action(chord(KeyId::PageDown, true, false, false, false), platform), Some("tab-next"));
             assert_eq!(chord_to_action(chord(KeyId::PageUp, true, false, false, false), platform), Some("tab-previous"));
         }
+    }
+
+    #[test]
+    fn bracket_chords_step_tabs_directly_while_ctrl_tab_keeps_the_switcher() {
+        for platform in PLATFORMS {
+            assert_eq!(chord_to_action(primary(platform, KeyId::BracketRight, true), platform), Some("tab-cycle-next"));
+            assert_eq!(chord_to_action(primary(platform, KeyId::BracketLeft, true), platform), Some("tab-cycle-previous"));
+            assert_eq!(chord_to_action(chord(KeyId::Tab, true, false, false, false), platform), Some("tab-next"));
+        }
+        let mac = |key, shift| chord(key, false, true, false, shift);
+        assert_eq!(monitor_action_in(None, &[mac(KeyId::BracketRight, true)]), Some(("menu_cycle_next_tab", None)));
+        assert_eq!(monitor_action_in(None, &[mac(KeyId::BracketLeft, true)]), Some(("menu_cycle_prev_tab", None)));
+        assert_eq!(monitor_action_in(None, &[chord(KeyId::Tab, true, false, false, false)]), Some(("menu_next_tab", None)));
+        assert_eq!(monitor_action_in(None, &[chord(KeyId::Tab, true, false, false, true)]), Some(("menu_prev_tab", None)));
+        // Ctrl+PageUp/PageDown stay switcher chords too.
+        assert_eq!(chord_to_action(chord(KeyId::PageDown, true, false, false, false), KeyPlatform::Linux), Some("tab-next"));
+    }
+
+    #[test]
+    fn a_rebound_tab_step_chord_steps_directly() {
+        // Any chord the user binds that is not Tab/PageUp/PageDown is a direct step: the switcher
+        // commits on Control key-up, which a Cmd/Alt chord never sends.
+        let table = overrides(&[
+            ("tab.next", Some(binding("n", true, false, true, false))),
+            ("tab.previous", Some(binding("PageUp", false, true, false, false))),
+        ]);
+        let rebound = |platform| {
+            let mut c = primary(platform, KeyId::Letter('n'), false);
+            c.alt = true;
+            c
+        };
+        for platform in PLATFORMS {
+            assert_eq!(chord_to_action_in(Some(&table), rebound(platform), platform), Some("tab-cycle-next"));
+            assert_eq!(
+                chord_to_action_in(Some(&table), chord(KeyId::PageUp, true, false, false, false), platform),
+                Some("tab-previous")
+            );
+        }
+        assert_eq!(
+            monitor_action_in(Some(&table), &[rebound(KeyPlatform::Mac)]),
+            Some(("menu_cycle_next_tab", None))
+        );
+        assert_eq!(
+            monitor_action_in(Some(&table), &[chord(KeyId::PageUp, true, false, false, false)]),
+            Some(("menu_prev_tab", None))
+        );
+    }
+
+    #[test]
+    fn terminal_first_alt_page_keys_step_directly() {
+        // The terminal-first preset (Windows/Linux) pushes Alt+PageDown/PageUp as the tab.next/
+        // previous primary bindings. Alt sends no Control key-up, so they must not open the switcher.
+        let table = overrides(&[
+            ("tab.next", Some(binding("PageDown", false, false, true, false))),
+            ("tab.previous", Some(binding("PageUp", false, false, true, false))),
+        ]);
+        for platform in [KeyPlatform::Windows, KeyPlatform::Linux] {
+            assert_eq!(
+                chord_to_action_in(Some(&table), chord(KeyId::PageDown, false, false, true, false), platform),
+                Some("tab-cycle-next")
+            );
+            assert_eq!(
+                chord_to_action_in(Some(&table), chord(KeyId::PageUp, false, false, true, false), platform),
+                Some("tab-cycle-previous")
+            );
+        }
+        // Ctrl+Alt+PageDown bound by a user is not bare Ctrl either.
+        let ctrl_alt = overrides(&[("tab.next", Some(binding("PageDown", false, true, true, false)))]);
+        assert_eq!(
+            chord_to_action_in(Some(&ctrl_alt), chord(KeyId::PageDown, true, false, true, false), KeyPlatform::Linux),
+            Some("tab-cycle-next")
+        );
     }
 
     #[test]
@@ -718,7 +853,28 @@ mod tests {
     }
 
     fn overrides(entries: &[(&str, Option<NativeBinding>)]) -> NativeOverrides {
-        entries.iter().map(|(id, b)| (id.to_string(), b.clone())).collect()
+        entries.iter().map(|(id, b)| (id.to_string(), b.clone().map(NativeBindings::from))).collect()
+    }
+
+    #[test]
+    fn a_binding_list_keeps_every_alias() {
+        // The UI pushes a preset entry as [primary, ...aliases] (nativeShortcutTableFor): the
+        // terminal-first tab.next keeps Mod+Shift+], Ctrl+PageDown and Ctrl+Tab beside Alt+PageDown.
+        let table: NativeOverrides = serde_json::from_str(
+            r#"{"tab.next": [{"key": "PageDown", "alt": true}, {"key": "]", "mod": true, "shift": true},
+                {"key": "PageDown", "control": true}, {"key": "Tab", "control": true}],
+               "tab.close": {"key": "w", "mod": true}}"#,
+        )
+        .expect("a binding list and a single binding both parse");
+        for platform in [KeyPlatform::Windows, KeyPlatform::Linux] {
+            let at = |c| chord_to_action_in(Some(&table), c, platform);
+            assert_eq!(at(chord(KeyId::PageDown, false, false, true, false)), Some("tab-cycle-next"));
+            assert_eq!(at(chord(KeyId::BracketRight, true, false, false, true)), Some("tab-cycle-next"));
+            assert_eq!(at(chord(KeyId::PageDown, true, false, false, false)), Some("tab-next"));
+            assert_eq!(at(chord(KeyId::Tab, true, false, false, false)), Some("tab-next"));
+            assert_eq!(at(chord(KeyId::Letter('w'), true, false, false, false)), Some("tab-close"));
+        }
+        assert_eq!(menu_accelerator_in(Some(&table), "tab.next", "Ctrl+Tab").as_deref(), Some("Alt+PageDown"));
     }
 
     const ALL_KEYS: [KeyId; 23] = [
@@ -884,7 +1040,8 @@ mod tests {
             for c in every_chord() {
                 if let Some(native) = legacy_chord_to_action(c, platform) {
                     assert!(
-                        BROWSER_ACTION_IDS.iter().any(|(_, n)| *n == native),
+                        BROWSER_ACTION_IDS.iter().any(|(_, n)| *n == native)
+                            || DIRECT_TAB_STEP_IDS.iter().any(|(_, guest, _)| *guest == native),
                         "{native} has no TS counterpart"
                     );
                 }

@@ -80,6 +80,11 @@ pub enum BrowserCliCommand {
     Snapshot {
         browser_id: String,
     },
+    /// `snapshot --mode text [--max-chars <n>]`: the page as reading-order text with refs.
+    SnapshotText {
+        browser_id: String,
+        max_chars: Option<u32>,
+    },
     Click {
         browser_id: String,
         generation: u64,
@@ -151,7 +156,9 @@ pub enum BrowserCliCommand {
     },
     Screenshot {
         browser_id: String,
-        out_path: String,
+        /// `None`: a fresh file in the controller's agent screenshot directory, which the app
+        /// admits without an approval.
+        out_path: Option<String>,
     },
     Console {
         browser_id: String,
@@ -335,10 +342,12 @@ pub enum DownloadCliAction {
     Cancel { id: String },
 }
 
-/// Dialog policies the guest bridge actually implements (`browser/guest.rs`,
-/// `recordDialog`): only `auto-accept` is special-cased and every other value
-/// falls through to the auto-dismiss branch. Anything else is therefore rejected
-/// at parse time instead of silently behaving like `auto-dismiss`.
+/// Dialog policies an agent can set (`browser/guest.rs` `recordDialog` and
+/// `cef_backend.rs` `DIALOG_CAPTURE_SCRIPT`). Before any is set, both engines use
+/// `passthrough` (the person answers the page's dialogs and they are only
+/// recorded); once set, `auto-accept` is special-cased and every other value falls
+/// through to the auto-dismiss branch. Anything else is therefore rejected at
+/// parse time instead of silently behaving like `auto-dismiss`.
 const DIALOG_POLICIES: [&str; 2] = ["auto-dismiss", "auto-accept"];
 
 fn parse_dialog_policy(value: &str) -> Result<String, String> {
@@ -418,6 +427,9 @@ where
     if args.get(2).is_some_and(|arg| arg == "pipe" || arg == "mcp") {
         return Err(BROWSER_ADAPTER_ROUTE.into());
     }
+    if args.get(2).is_some_and(|arg| arg == "driver") {
+        return Err(BROWSER_DRIVER_ROUTE.into());
+    }
     match args.get(2).map(String::as_str) {
         Some("vault") => {
             use crate::ipc::browser_cli::BrowserVaultCliAction as A;
@@ -482,7 +494,16 @@ where
         }
         Some("snapshot") => {
             let browser_id = required_option(&args, "--browser-id")?;
-            Ok(BrowserCliCommand::Snapshot { browser_id })
+            match optional_option(&args, "--mode")?.as_deref() {
+                None | Some("elements") => Ok(BrowserCliCommand::Snapshot { browser_id }),
+                Some("text") => Ok(BrowserCliCommand::SnapshotText {
+                    browser_id,
+                    max_chars: optional_option(&args, "--max-chars")?
+                        .map(|value| value.parse().map_err(|_| "--max-chars must be an unsigned integer"))
+                        .transpose()?,
+                }),
+                Some(other) => Err(format!("unknown snapshot --mode {other:?}: use elements or text")),
+            }
         }
         Some("click") => {
             let browser_id = required_option(&args, "--browser-id")?;
@@ -617,7 +638,7 @@ where
         }
         Some("screenshot") => {
             let browser_id = required_option(&args, "--browser-id")?;
-            let out_path = required_option(&args, "--out")?;
+            let out_path = optional_option(&args, "--out")?;
             Ok(BrowserCliCommand::Screenshot {
                 browser_id,
                 out_path,
@@ -1813,6 +1834,13 @@ fn browser_remote_command(
         BrowserCliCommand::Forward { .. } => Ok(("forward".into(), None)),
         BrowserCliCommand::Reload { .. } => Ok(("reload".into(), None)),
         BrowserCliCommand::Snapshot { .. } => Ok(("snapshot".into(), None)),
+        BrowserCliCommand::SnapshotText { max_chars, .. } => Ok((
+            "snapshot".into(),
+            value(vec![
+                ("mode", "text".into()),
+                ("maxChars", max_chars.map_or(serde_json::Value::Null, |chars| chars.into())),
+            ]),
+        )),
         BrowserCliCommand::Url { .. } | BrowserCliCommand::Title { .. } => {
             Ok(("getState".into(), None))
         }
@@ -1879,8 +1907,8 @@ fn browser_remote_command(
             code: "BROWSER_UNSUPPORTED_ON_HOST",
             message: format!(
                 "`{}` runs only against this machine's browser; a paired host accepts \
-                 navigate, back, forward, reload, click, fill, keypress, wait, snapshot and \
-                 getState",
+                 navigate, back, forward, reload, click, fill, keypress, wait, snapshot \
+                 (elements or text) and getState",
                 browser_cli_verb(other)
             ),
         }),
@@ -1900,7 +1928,7 @@ fn browser_cli_verb(command: &BrowserCliCommand) -> &'static str {
         BrowserCliCommand::Identify => "identify",
         BrowserCliCommand::Url { .. } => "url",
         BrowserCliCommand::Title { .. } => "title",
-        BrowserCliCommand::Snapshot { .. } => "snapshot",
+        BrowserCliCommand::Snapshot { .. } | BrowserCliCommand::SnapshotText { .. } => "snapshot",
         BrowserCliCommand::Click { .. } => "click",
         BrowserCliCommand::Fill { .. } => "fill",
         BrowserCliCommand::Keypress { .. } => "keypress",
@@ -1957,6 +1985,9 @@ fn browser_cli_request(command: BrowserCliCommand) -> BrowserCliRequest {
         BrowserCliCommand::Url { browser_id } => BrowserCliRequest::Snapshot { browser_id },
         BrowserCliCommand::Title { browser_id } => BrowserCliRequest::Snapshot { browser_id },
         BrowserCliCommand::Snapshot { browser_id } => BrowserCliRequest::Snapshot { browser_id },
+        BrowserCliCommand::SnapshotText { browser_id, max_chars } => {
+            BrowserCliRequest::SnapshotText { browser_id, max_chars }
+        }
         BrowserCliCommand::Click {
             browser_id,
             generation,
@@ -2119,7 +2150,8 @@ fn browser_cli_request(command: BrowserCliCommand) -> BrowserCliRequest {
             out_path,
         } => BrowserCliRequest::Screenshot {
             browser_id,
-            out_path,
+            // `run_browser_cli` names the agent-directory file first; an empty path is refused.
+            out_path: out_path.unwrap_or_default(),
         },
         BrowserCliCommand::Console {
             browser_id,
@@ -4498,6 +4530,10 @@ fn format_browser_cli_response(
             BrowserCliCommand::Title { .. } => Ok(snapshot.title),
             _ => serde_json::to_string(&snapshot).map_err(|error| error.to_string()),
         },
+        response @ BrowserCliResponse::SnapshotText { .. } => {
+            // JSON, so the generation an act on these refs needs travels with the text.
+            serde_json::to_string(&response).map_err(|error| error.to_string())
+        }
         BrowserCliResponse::Acted { outcome } => {
             let mut printed = serde_json::json!({ "type": "acted" });
             printed["dispatched"] = serde_json::json!(outcome.dispatched);
@@ -4891,6 +4927,7 @@ pub fn run_browser_cli(command: BrowserCliCommand) -> Result<(), String> {
     let cwd = std::env::current_dir()
         .map_err(|error| format!("failed to read current directory: {error}"))?;
     let home = cli_home_dir();
+    let command = with_default_screenshot_path(command)?;
     let request = absolutize_browser_cli_paths(
         with_cli_postcondition(browser_cli_request(command.clone()))?,
         &cwd,
@@ -4904,6 +4941,25 @@ pub fn run_browser_cli(command: BrowserCliCommand) -> Result<(), String> {
     Ok(())
 }
 
+/// A screenshot without `--out` goes to a fresh file in the selected controller's agent
+/// screenshot directory, which the app admits with no approval card.
+fn with_default_screenshot_path(command: BrowserCliCommand) -> Result<BrowserCliCommand, String> {
+    let BrowserCliCommand::Screenshot { browser_id, out_path: None } = command else {
+        return Ok(command);
+    };
+    let controller = match crate::browser::agent::client::store_dir() {
+        Some(dir) => crate::browser::agent::client::load_auth(
+            &dir,
+            crate::ipc::browser_cli::CLI_CONTROLLER.lock().as_deref(),
+        )?,
+        None => None,
+    };
+    let out_path = crate::browser::agent::authority::new_agent_screenshot_path(
+        controller.as_ref().map(|auth| auth.id.as_str()),
+    )?;
+    Ok(BrowserCliCommand::Screenshot { browser_id, out_path: Some(out_path) })
+}
+
 /// The browser id a command acts on, or `None` for the commands that name none.
 fn browser_command_id(command: &BrowserCliCommand) -> Option<&str> {
     match command {
@@ -4915,6 +4971,7 @@ fn browser_command_id(command: &BrowserCliCommand) -> Option<&str> {
         | BrowserCliCommand::Url { browser_id }
         | BrowserCliCommand::Title { browser_id }
         | BrowserCliCommand::Snapshot { browser_id }
+        | BrowserCliCommand::SnapshotText { browser_id, .. }
         | BrowserCliCommand::Click { browser_id, .. }
         | BrowserCliCommand::Fill { browser_id, .. }
         | BrowserCliCommand::Keypress { browser_id, .. }
@@ -4974,16 +5031,220 @@ pub fn run_browser_cli_on_host(
         code: "BROWSER_CLI_UNAVAILABLE",
         message,
     })?;
-    let response = runtime
-        .block_on(crate::daemon::browser_command::request_browser_daemon(
-            browser_id,
-            command_name,
-            params,
-            Some(host.to_string()),
-        ))
-        .map_err(daemon_refusal)?;
+    let stored = stored_host_lease(&crate::daemon::server::get_runtime_dir(), host, &browser_id);
+    let response = run_host_command_with(
+        |command, params, lease| {
+            runtime.block_on(crate::daemon::browser_command::request_browser_daemon(
+                browser_id.clone(),
+                command.to_string(),
+                params,
+                Some(host.to_string()),
+                lease,
+            ))
+        },
+        stored,
+        &command_name,
+        params,
+    )?;
     println!("{response}");
     Ok(())
+}
+
+/// The lease `browser driver claim` stored for this browser on `host`, with its file. A missing
+/// or unreadable lease is no lease: the command then goes unfenced and the host decides, so a
+/// read-only command never fails over a lease it does not need.
+fn stored_host_lease(
+    runtime_dir: &std::path::Path,
+    host: &str,
+    browser_id: &str,
+) -> Option<(std::path::PathBuf, crate::daemon::browser_command::BrowserLeaseFields)> {
+    use crate::daemon::browser_command as lease_store;
+    let path = match lease_store::lease_path(runtime_dir, host, browser_id) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("warning: no driver lease is used: {message}");
+            return None;
+        }
+    };
+    match lease_store::load_lease(&path) {
+        Ok(lease) => lease.map(|lease| (path, lease)),
+        Err(message) => {
+            eprintln!("warning: the stored driver lease is ignored: {message}");
+            None
+        }
+    }
+}
+
+/// One host command fenced by the stored lease. `send` runs one browser command on the host
+/// and answers its printed JSON or its error JSON.
+///
+/// A read (`getState`, `snapshot`) needs no lease and goes without the tuple, so a lease whose
+/// tab was recreated cannot break it. A mutation first renews the lease (its TTL is shorter
+/// than most agent turns), then carries the document generation it was issued against: the
+/// command's own `--generation`, else the host's current one from an unfenced `getState`. The
+/// stored claim-time generation goes stale after the first navigation, so it is never sent. A
+/// host that refuses the lease as forbidden or stale has dropped it, so the stored file is
+/// removed too.
+fn run_host_command_with(
+    mut send: impl FnMut(
+        &str,
+        Option<serde_json::Value>,
+        crate::daemon::browser_command::BrowserLeaseFields,
+    ) -> Result<String, String>,
+    stored: Option<(std::path::PathBuf, crate::daemon::browser_command::BrowserLeaseFields)>,
+    command: &str,
+    params: Option<serde_json::Value>,
+) -> Result<String, HostRefusal> {
+    let unfenced = crate::daemon::browser_command::BrowserLeaseFields::default;
+    let Some((path, stored)) = stored.filter(|_| !matches!(command, "getState" | "snapshot")) else {
+        return send(command, params, unfenced()).map_err(daemon_refusal);
+    };
+    let mut lease = crate::daemon::browser_command::BrowserLeaseFields {
+        document_generation: None,
+        ..stored
+    };
+    let forget_on_refusal = |answer: String| {
+        let refusal = daemon_refusal(answer);
+        if drops_lease(&refusal) {
+            if let Err(error) = crate::daemon::browser_command::remove_lease(&path) {
+                eprintln!("warning: the refused driver lease was not removed: {error}");
+            }
+        }
+        refusal
+    };
+    send("driverHeartbeat", None, lease.clone()).map_err(forget_on_refusal)?;
+    let generation = match params
+        .as_ref()
+        .and_then(|params| params.get("documentGeneration"))
+        .and_then(serde_json::Value::as_u64)
+    {
+        Some(generation) => generation,
+        None => {
+            let state = send("getState", None, unfenced()).map_err(daemon_refusal)?;
+            state_generation(&state).ok_or_else(|| HostRefusal {
+                code: "BROWSER_CLI_FAILED",
+                message: "the host's getState answer names no document generation".into(),
+            })?
+        }
+    };
+    lease.document_generation = Some(generation);
+    send(command, params, lease).map_err(forget_on_refusal)
+}
+
+/// The document generation in a printed `getState` answer (`value.generation`, a decimal
+/// string or a number).
+fn state_generation(answer: &str) -> Option<u64> {
+    let answer: serde_json::Value = serde_json::from_str(answer).ok()?;
+    match answer.get("value")?.get("generation")? {
+        serde_json::Value::String(text) => text.parse().ok(),
+        serde_json::Value::Number(number) => number.as_u64(),
+        _ => None,
+    }
+}
+
+/// `browser driver` only reaches a paired host; it is parsed by [`parse_browser_driver_cli`].
+const BROWSER_DRIVER_ROUTE: &str =
+    "`browser driver claim|release|heartbeat` drives a paired host: run `ferryx <host> browser driver ...`";
+
+/// One driver lease call of `ferryx <host> browser driver <claim|release|heartbeat> --browser-id <id>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserDriverAction {
+    Claim,
+    Release,
+    Heartbeat,
+}
+
+impl BrowserDriverAction {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Claim => "driverClaim",
+            Self::Release => "driverRelease",
+            Self::Heartbeat => "driverHeartbeat",
+        }
+    }
+}
+
+/// `Some` when `args` (with `--host` already taken) is `browser driver ...`.
+pub fn parse_browser_driver_cli<I, T>(args: I) -> Option<Result<(BrowserDriverAction, String), String>>
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<str>,
+{
+    let args = args.into_iter().map(|arg| arg.as_ref().to_string()).collect::<Vec<_>>();
+    if args.get(1).is_none_or(|arg| arg != "browser") || args.get(2).is_none_or(|arg| arg != "driver") {
+        return None;
+    }
+    let action = match args.get(3).map(String::as_str) {
+        Some("claim") => BrowserDriverAction::Claim,
+        Some("release") => BrowserDriverAction::Release,
+        Some("heartbeat") => BrowserDriverAction::Heartbeat,
+        _ => return Some(Err("expected browser driver <claim|release|heartbeat> --browser-id <id>".into())),
+    };
+    Some(required_option(&args, "--browser-id").map(|browser_id| (action, browser_id)))
+}
+
+/// Runs one driver lease call on `host`. A claim stores the fencing tuple the host answers
+/// with in this user's runtime dir, so later `ferryx <host> browser ...` commands, heartbeats
+/// and the release carry it; a release forgets it once the host accepts.
+pub fn run_browser_driver_on_host(
+    host: &str,
+    (action, browser_id): (BrowserDriverAction, String),
+) -> Result<(), HostRefusal> {
+    use crate::daemon::browser_command as lease_store;
+    let refusal = |code: &'static str| move |message: String| HostRefusal { code, message };
+    let path = lease_store::lease_path(&crate::daemon::server::get_runtime_dir(), host, &browser_id)
+        .map_err(refusal("BROWSER_CLI_INVALID"))?;
+    let lease = match action {
+        BrowserDriverAction::Claim => lease_store::BrowserLeaseFields::default(),
+        BrowserDriverAction::Release | BrowserDriverAction::Heartbeat => lease_store::load_lease(&path)
+            .map_err(refusal("BROWSER_DRIVER_LEASE_UNREADABLE"))?
+            .ok_or_else(|| HostRefusal {
+                code: "BROWSER_DRIVER_NO_LEASE",
+                message: format!("no driver lease is held for {browser_id} on {host}; run `browser driver claim` first"),
+            })?,
+    };
+    let runtime = browser_cli_runtime().map_err(refusal("BROWSER_CLI_UNAVAILABLE"))?;
+    let response = runtime
+        .block_on(lease_store::request_browser_daemon(
+            browser_id,
+            action.command().into(),
+            None,
+            Some(host.to_string()),
+            lease,
+        ))
+        .map_err(|answer| {
+            let refusal = daemon_refusal(answer);
+            // The host has already dropped a lease it refuses as forbidden or stale.
+            if action != BrowserDriverAction::Claim && drops_lease(&refusal) {
+                if let Err(error) = lease_store::remove_lease(&path) {
+                    eprintln!("warning: the refused driver lease was not removed: {error}");
+                }
+            }
+            refusal
+        })?;
+    let answer: serde_json::Value = serde_json::from_str(&response).unwrap_or_default();
+    let value = answer.get("value").cloned().unwrap_or_default();
+    match action {
+        BrowserDriverAction::Claim => {
+            let lease = lease_store::BrowserLeaseFields::from_claim(&value)
+                .map_err(refusal("BROWSER_DRIVER_CLAIM_MALFORMED"))?;
+            lease_store::store_lease(&path, &lease).map_err(refusal("BROWSER_DRIVER_LEASE_UNWRITABLE"))?;
+        }
+        // A beat answers only `expiresInMs`; the stored tuple stays as claimed.
+        BrowserDriverAction::Heartbeat => {}
+        BrowserDriverAction::Release => {
+            lease_store::remove_lease(&path).map_err(refusal("BROWSER_DRIVER_LEASE_UNWRITABLE"))?;
+        }
+    }
+    println!("{response}");
+    Ok(())
+}
+
+/// A host refusing the lease as forbidden or as a stale identity (its tab was recreated or the
+/// desktop reclaimed it) has dropped it; the stored copy can never be admitted again. A stale
+/// document generation (`BROWSER_STALE_GENERATION`) does not: the page only navigated.
+fn drops_lease(refusal: &HostRefusal) -> bool {
+    matches!(refusal.code, "BROWSER_FORBIDDEN" | "BROWSER_STALE_IDENTITY")
 }
 
 /// A daemon answer already carries its own `code`; keep it instead of inventing a new one.
@@ -5001,8 +5262,24 @@ fn daemon_refusal(answer: String) -> HostRefusal {
     let code = match code {
         "TARGET_UNSUPPORTED" => "TARGET_UNSUPPORTED",
         "BROWSER_FORBIDDEN" => "BROWSER_FORBIDDEN",
+        "BROWSER_STALE_IDENTITY" => "BROWSER_STALE_IDENTITY",
+        "BROWSER_STALE_GENERATION" => "BROWSER_STALE_GENERATION",
+        "BROWSER_STALE_REF" => "BROWSER_STALE_REF",
+        "BROWSER_URL_SCHEME_DENIED" => "BROWSER_URL_SCHEME_DENIED",
         "BROWSER_EVAL_APPROVAL_REQUIRED" => "BROWSER_EVAL_REQUIRES_LOCAL_APPROVAL",
+        "BROWSER_DRIVER_BUSY" => "BROWSER_DRIVER_BUSY",
+        "RATE_LIMITED" => "RATE_LIMITED",
+        "BROWSER_NOT_FOUND" => "BROWSER_NOT_FOUND",
+        "BROWSER_DIALOG_BLOCKING" => "BROWSER_DIALOG_BLOCKING",
         _ => "BROWSER_CLI_FAILED",
+    };
+    // A paired host's answer carries no page text, only the dialog type in its details; name it
+    // so the caller knows which dialog policy to set.
+    let message = match parsed.pointer("/details/type").and_then(serde_json::Value::as_str) {
+        Some(kind) if code == "BROWSER_DIALOG_BLOCKING" && !message.contains(kind) => {
+            format!("{message} (a JavaScript {kind} dialog is open)")
+        }
+        _ => message,
     };
     HostRefusal { code, message }
 }
@@ -7042,7 +7319,7 @@ mod tests {
         assert_eq!(
             browser_cli_request(BrowserCliCommand::Screenshot {
                 browser_id: "b-1".into(),
-                out_path: "/tmp/shot.png".into(),
+                out_path: Some("/tmp/shot.png".into()),
             }),
             BrowserCliRequest::Screenshot {
                 browser_id: "b-1".into(),
@@ -7791,6 +8068,43 @@ mod tests {
     }
 
     #[test]
+    fn browser_snapshot_text_mode_and_driver_verbs_parse() {
+        let snapshot = |extra: &[&str]| {
+            let mut args = vec!["ferryx", "browser", "snapshot", "--browser-id", "b1"];
+            args.extend_from_slice(extra);
+            parse_browser_cli(args)
+        };
+        assert_eq!(
+            snapshot(&["--mode", "text", "--max-chars", "900"]).unwrap(),
+            BrowserCliCommand::SnapshotText { browser_id: "b1".into(), max_chars: Some(900) }
+        );
+        assert_eq!(snapshot(&[]).unwrap(), BrowserCliCommand::Snapshot { browser_id: "b1".into() });
+        assert!(snapshot(&["--mode", "pixels"]).is_err());
+        assert!(snapshot(&["--mode", "text", "--max-chars", "-1"]).is_err());
+        assert_eq!(
+            browser_cli_request(BrowserCliCommand::SnapshotText { browser_id: "b1".into(), max_chars: None }),
+            BrowserCliRequest::SnapshotText { browser_id: "b1".into(), max_chars: None }
+        );
+
+        for (verb, action) in [
+            ("claim", BrowserDriverAction::Claim),
+            ("release", BrowserDriverAction::Release),
+            ("heartbeat", BrowserDriverAction::Heartbeat),
+        ] {
+            let parsed = parse_browser_driver_cli(["ferryx", "browser", "driver", verb, "--browser-id", "b1"]);
+            assert_eq!(parsed, Some(Ok((action, "b1".to_string()))));
+        }
+        assert!(parse_browser_driver_cli(["ferryx", "browser", "driver", "steal", "--browser-id", "b1"])
+            .unwrap()
+            .is_err());
+        assert_eq!(parse_browser_driver_cli(["ferryx", "browser", "snapshot"]), None);
+        // Without a host, `browser driver` is refused rather than run on the local browser.
+        assert!(parse_browser_cli(["ferryx", "browser", "driver", "claim", "--browser-id", "b1"])
+            .unwrap_err()
+            .contains("<host>"));
+    }
+
+    #[test]
     fn browser_screenshot_cli_parsing() {
         let args = vec![
             "ferryx",
@@ -7805,8 +8119,12 @@ mod tests {
             parse_browser_cli(&args).expect("parse screenshot"),
             BrowserCliCommand::Screenshot {
                 browser_id: "b-1".into(),
-                out_path: "/tmp/shot.png".into(),
+                out_path: Some("/tmp/shot.png".into()),
             }
+        );
+        assert_eq!(
+            parse_browser_cli(["ferryx", "browser", "screenshot", "--browser-id", "b-1"]).expect("--out is optional"),
+            BrowserCliCommand::Screenshot { browser_id: "b-1".into(), out_path: None }
         );
     }
 
@@ -9360,6 +9678,224 @@ mod tests {
         };
         assert_eq!(map(unchanged.clone()), unchanged);
         assert_eq!(map(BrowserCliRequest::List), BrowserCliRequest::List);
+    }
+
+    fn stored_lease_fixture(dir: &std::path::Path) -> (std::path::PathBuf, crate::daemon::browser_command::BrowserLeaseFields) {
+        let lease = crate::daemon::browser_command::BrowserLeaseFields {
+            lease_epoch: Some(7),
+            device_id: Some("dev".into()),
+            connection_id: Some("conn".into()),
+            browser_instance_id: Some("inst".into()),
+            desktop_epoch: Some(3),
+            document_generation: Some(1),
+        };
+        let path = crate::daemon::browser_command::lease_path(dir, "https://relay.x/host/m-1", "b1").unwrap();
+        crate::daemon::browser_command::store_lease(&path, &lease).unwrap();
+        (path, lease)
+    }
+
+    /// 26b: a mutation renews the lease first and carries the current generation (from
+    /// getState when the command names none), never the claim-time one.
+    #[test]
+    fn a_host_mutation_heartbeats_and_sends_the_current_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let stored = stored_host_lease(dir.path(), "https://relay.x/host/m-1", "b1");
+        assert!(stored.is_none(), "no file is no lease");
+        let (_path, _) = stored_lease_fixture(dir.path());
+        let stored = stored_host_lease(dir.path(), "https://relay.x/host/m-1", "b1");
+        assert!(stored.is_some());
+
+        let mut calls = Vec::new();
+        let answer = run_host_command_with(
+            |command, _params, lease| {
+                calls.push((command.to_string(), lease.document_generation, lease.lease_epoch));
+                Ok(match command {
+                    "getState" => r#"{"ok":true,"value":{"generation":"5"}}"#.to_string(),
+                    _ => r#"{"ok":true}"#.to_string(),
+                })
+            },
+            stored.clone(),
+            "navigate",
+            Some(serde_json::json!({ "url": "https://example.com" })),
+        )
+        .unwrap();
+        assert_eq!(answer, r#"{"ok":true}"#);
+        assert_eq!(
+            calls,
+            vec![
+                ("driverHeartbeat".to_string(), None, Some(7)),
+                // The pre-flight read goes unfenced, like any read.
+                ("getState".to_string(), None, None),
+                ("navigate".to_string(), Some(5), Some(7)),
+            ]
+        );
+
+        calls.clear();
+        run_host_command_with(
+            |command, _params, lease| {
+                calls.push((command.to_string(), lease.document_generation, lease.lease_epoch));
+                Ok(r#"{"ok":true}"#.to_string())
+            },
+            stored,
+            "click",
+            Some(serde_json::json!({ "reference": "e1", "documentGeneration": 9 })),
+        )
+        .unwrap();
+        assert_eq!(
+            calls,
+            vec![
+                ("driverHeartbeat".to_string(), None, Some(7)),
+                ("click".to_string(), Some(9), Some(7)),
+            ]
+        );
+    }
+
+    /// A read needs no lease renewal, and a command without a stored lease goes unfenced.
+    #[test]
+    fn a_text_snapshot_is_forwarded_to_a_host_as_a_text_mode_snapshot() {
+        let (command, params) = browser_remote_command(&BrowserCliCommand::SnapshotText {
+            browser_id: "b1".into(),
+            max_chars: Some(900),
+        })
+        .unwrap();
+        assert_eq!(command, "snapshot");
+        assert_eq!(params, Some(serde_json::json!({ "mode": "text", "maxChars": 900 })));
+    }
+
+    #[test]
+    fn a_host_read_or_an_unleased_command_is_sent_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut calls = Vec::new();
+        run_host_command_with(
+            |command, _params, lease| {
+                calls.push((command.to_string(), lease));
+                Ok(r#"{"ok":true}"#.to_string())
+            },
+            None,
+            "navigate",
+            None,
+        )
+        .unwrap();
+        stored_lease_fixture(dir.path());
+        for read in ["snapshot", "getState"] {
+            let stored = stored_host_lease(dir.path(), "https://relay.x/host/m-1", "b1");
+            assert!(stored.is_some());
+            run_host_command_with(
+                |command, _params, lease| {
+                    calls.push((command.to_string(), lease));
+                    Ok(r#"{"ok":true}"#.to_string())
+                },
+                stored,
+                read,
+                None,
+            )
+            .unwrap();
+        }
+        // A read carries no part of the stored tuple: a lease whose tab was recreated (stale
+        // instance id) must not break it.
+        let unfenced = crate::daemon::browser_command::BrowserLeaseFields::default;
+        assert_eq!(
+            calls,
+            vec![
+                ("navigate".to_string(), unfenced()),
+                ("snapshot".to_string(), unfenced()),
+                ("getState".to_string(), unfenced()),
+            ]
+        );
+    }
+
+    /// D13: a host that refuses the lease has dropped it, so the stored file goes too; a busy
+    /// or rate-limited claim keeps its own code.
+    #[test]
+    fn a_refused_lease_is_forgotten_and_driver_codes_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = stored_lease_fixture(dir.path());
+        let stored = stored_host_lease(dir.path(), "https://relay.x/host/m-1", "b1");
+        let refused = run_host_command_with(
+            |_command, _params, _lease| {
+                Err(r#"{"ok":false,"code":"BROWSER_FORBIDDEN","message":"stale lease"}"#.to_string())
+            },
+            stored,
+            "reload",
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, "BROWSER_FORBIDDEN");
+        assert!(!path.exists(), "the refused lease file is removed");
+
+        // A stale identity (the tab was recreated) is a dropped lease too.
+        let (path, _) = stored_lease_fixture(dir.path());
+        let stored = stored_host_lease(dir.path(), "https://relay.x/host/m-1", "b1");
+        let stale = run_host_command_with(
+            |_command, _params, _lease| {
+                Err(r#"{"ok":false,"code":"BROWSER_STALE_IDENTITY","message":"Stale instance ID"}"#.to_string())
+            },
+            stored,
+            "click",
+            Some(serde_json::json!({ "reference": "e1", "documentGeneration": 2 })),
+        )
+        .unwrap_err();
+        assert_eq!(stale.code, "BROWSER_STALE_IDENTITY");
+        assert!(!path.exists(), "a stale-identity lease file is removed");
+
+        for code in ["BROWSER_DRIVER_BUSY", "RATE_LIMITED"] {
+            let refusal = daemon_refusal(format!(r#"{{"ok":false,"code":"{code}","message":"m"}}"#));
+            assert_eq!(refusal.code, code);
+        }
+        let blocked = daemon_refusal(
+            r#"{"ok":false,"code":"BROWSER_DIALOG_BLOCKING","message":"m","details":{"type":"confirm"}}"#.into(),
+        );
+        assert_eq!(blocked.code, "BROWSER_DIALOG_BLOCKING");
+        assert!(blocked.message.contains("confirm"), "{}", blocked.message);
+    }
+
+    /// r3 A: a stale document generation means the page navigated, not that the lease died; the
+    /// stored lease stays so the next command (with a fresh generation) is still admitted.
+    #[test]
+    fn a_stale_generation_keeps_the_lease_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = stored_lease_fixture(dir.path());
+        let stored = stored_host_lease(dir.path(), "https://relay.x/host/m-1", "b1");
+        let stale = run_host_command_with(
+            |command, _params, _lease| match command {
+                "driverHeartbeat" => Ok(r#"{"ok":true}"#.to_string()),
+                _ => Err(r#"{"ok":false,"code":"BROWSER_STALE_GENERATION","message":"Stale document generation"}"#
+                    .to_string()),
+            },
+            stored,
+            "click",
+            Some(serde_json::json!({ "reference": "e1", "documentGeneration": 2 })),
+        )
+        .unwrap_err();
+        assert_eq!(stale.code, "BROWSER_STALE_GENERATION");
+        assert!(path.exists(), "a stale generation keeps the lease file");
+        assert!(stored_host_lease(dir.path(), "https://relay.x/host/m-1", "b1").is_some());
+    }
+
+    /// A stale ref (the page changed after the snapshot) and a denied URL scheme refuse one
+    /// command, not the lease: each keeps its code and the stored lease file.
+    #[test]
+    fn a_stale_ref_or_denied_scheme_keeps_the_lease_file() {
+        for (code, command, params) in [
+            ("BROWSER_STALE_REF", "click", serde_json::json!({ "reference": "e1", "documentGeneration": 2 })),
+            ("BROWSER_URL_SCHEME_DENIED", "navigate", serde_json::json!({ "url": "file:///etc/passwd", "documentGeneration": 2 })),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (path, _) = stored_lease_fixture(dir.path());
+            let stored = stored_host_lease(dir.path(), "https://relay.x/host/m-1", "b1");
+            let refused = run_host_command_with(
+                |sent, _params, _lease| match sent {
+                    "driverHeartbeat" => Ok(r#"{"ok":true}"#.to_string()),
+                    _ => Err(format!(r#"{{"ok":false,"code":"{code}","message":"refused"}}"#)),
+                },
+                stored,
+                command,
+                Some(params),
+            )
+            .unwrap_err();
+            assert_eq!(refused.code, code);
+            assert!(path.exists(), "{code} keeps the lease file");
+        }
     }
 
     #[test]

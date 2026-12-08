@@ -174,7 +174,113 @@ pub enum Command {
     /// Manages the profile's extensions through the engine's hidden `chrome://extensions`
     /// page; the answer is [`Event::Extensions`] with the same `id`. Not tab scoped.
     Extensions { id: u32, call: ExtensionCall },
+    /// Tells the engine the Ferryx theme: dark or light, and the page background to paint
+    /// before a page draws (a CSS color without spaces). `system` (the app theme is "system")
+    /// lets Chrome follow the OS scheme instead of pinning `dark`. Not tab scoped.
+    Appearance { dark: bool, system: bool, background: Option<String> },
+    /// Opens the engine's DevTools window for the tab.
+    ShowDevTools { tab: String },
+    /// Answers [`Event::Challenge`] `request`. An unknown request (already closed) is ignored.
+    AnswerChallenge { request: u64, answer: ChallengeAnswer },
 }
+
+/// What a page load needs the user to settle before it goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChallengeKind {
+    /// The server's certificate is not trusted.
+    Certificate,
+    /// The server asks for a user name and password (HTTP Basic, Digest, NTLM).
+    Credentials,
+    /// A proxy asks for a user name and password.
+    Proxy,
+}
+
+impl ChallengeKind {
+    fn token(self) -> &'static str {
+        match self {
+            Self::Certificate => "cert",
+            Self::Credentials => "auth",
+            Self::Proxy => "proxy",
+        }
+    }
+
+    fn parse(token: &str) -> Option<Self> {
+        match token {
+            "cert" => Some(Self::Certificate),
+            "auth" => Some(Self::Credentials),
+            "proxy" => Some(Self::Proxy),
+            _ => None,
+        }
+    }
+}
+
+/// The user's answer to [`Event::Challenge`]. Its `Debug` (and so [`Command`]'s) hides the
+/// password.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ChallengeAnswer {
+    /// Certificate: load the page this once anyway.
+    Proceed,
+    /// Either kind: stop the load.
+    Cancel,
+    Credentials { user: String, password: String },
+}
+
+impl std::fmt::Debug for ChallengeAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Proceed => f.write_str("Proceed"),
+            Self::Cancel => f.write_str("Cancel"),
+            Self::Credentials { user, .. } => {
+                f.debug_struct("Credentials").field("user", user).field("password", &"<redacted>").finish()
+            }
+        }
+    }
+}
+
+/// Why a tab's browser is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClosedReason {
+    /// The browser closed: its page called `window.close()`, a shortcut closed it.
+    #[default]
+    Page,
+    /// The engine could not create the tab's browser, or had no popup left to adopt.
+    CreateFailed,
+    /// The engine process ended without a crash, taking the tab with it. Ferryx reports this
+    /// itself; an engine never writes it.
+    EngineExited,
+}
+
+impl ClosedReason {
+    fn token(self) -> Option<&'static str> {
+        match self {
+            Self::Page => None,
+            Self::CreateFailed => Some("create-failed"),
+            Self::EngineExited => Some("engine-exited"),
+        }
+    }
+
+    /// An unknown token from a newer engine still closes the tab, as a plain close.
+    fn parse(token: &str) -> Self {
+        match token {
+            "create-failed" => Self::CreateFailed,
+            "engine-exited" => Self::EngineExited,
+            _ => Self::Page,
+        }
+    }
+}
+
+/// One tab a crashed engine had open, with the last URL Ferryx knew for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrashedTab {
+    pub tab: String,
+    pub url: String,
+}
+
+/// Marks the optional disposition field of a `popup` line; `=` cannot start a URL scheme, so
+/// an old line (URL right after the handle) never carries it.
+const POPUP_DISPOSITION_PREFIX: &str = "disposition=";
+/// Marks the optional opener field of a `popup` line, written before the disposition.
+const POPUP_OPENER_PREFIX: &str = "opener=";
 
 /// Engine to Ferryx.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,12 +289,23 @@ pub enum Event {
     Created { tab: String, handle: u64 },
     /// The engine opened a window on its own (a new tab, a popup); Ferryx answers with
     /// [`Command::Adopt`] once it made a tab for it.
-    Popup { popup: u32, handle: u64, url: String },
+    /// `disposition` is how the page asked for it (`new_foreground_tab`, `new_popup`, ...), when
+    /// the engine reports it. `opener` is the tab whose page opened it; None for windows
+    /// Chrome's own UI opened.
+    Popup { popup: u32, handle: u64, url: String, disposition: Option<String>, opener: Option<String> },
     Address { tab: String, url: String },
     Title { tab: String, title: String },
-    Loading { tab: String, loading: bool, can_go_back: bool, can_go_forward: bool },
-    /// The tab's browser closed inside the engine (the page, a shortcut, a crash).
-    Closed { tab: String },
+    /// `url` is the main frame's URL when the state changed. It is an optional trailing field:
+    /// a line from an engine that predates it (`156.2.0-ferryx.1`) parses with `None`, and an
+    /// older Ferryx reads the first four fields and ignores it.
+    Loading { tab: String, loading: bool, can_go_back: bool, can_go_forward: bool, url: Option<String> },
+    /// The tab's browser closed inside the engine (the page, a shortcut, a crash), or never
+    /// came up. `reason` is an optional trailing field: an engine that predates it writes
+    /// `closed <tab>`, which parses as [`ClosedReason::Page`], and an older Ferryx reads the tab
+    /// and ignores the rest.
+    Closed { tab: String, reason: ClosedReason },
+    /// The engine's browser process died; `tabs` are the tabs it had open.
+    Crashed { tabs: Vec<CrashedTab> },
     /// A page in `tab` asks to use `kinds`; the engine holds the request until Ferryx answers
     /// with [`Command::Permission`]. Nothing is granted without that answer.
     PermissionRequest { tab: String, request: u64, kinds: Vec<PermissionKind>, origin: String },
@@ -217,6 +334,26 @@ pub enum Event {
     /// The answer to [`Command::Extensions`]: `result` is one line of JSON (the extension list
     /// for [`ExtensionCall::List`]), or `{"message":...}` when `ok` is false.
     Extensions { id: u32, ok: bool, result: String },
+    /// A load in `tab` waits for the user: an untrusted certificate or a login. The engine holds
+    /// it until Ferryx answers with [`Command::AnswerChallenge`]. `host` is the server (with its
+    /// port when that is not the scheme's), `realm` the login realm, `detail` the certificate
+    /// error and subject.
+    Challenge {
+        tab: String,
+        request: u64,
+        kind: ChallengeKind,
+        host: String,
+        realm: Option<String>,
+        detail: Option<String>,
+    },
+    /// The engine dropped an unanswered challenge (its tab closed): the prompt goes.
+    ChallengeClosed { tab: String, request: u64 },
+    /// The tab's page opened a JavaScript dialog (`kind` is `alert`, `confirm`, `prompt` or
+    /// `beforeunload`), which blocks the page's script until it closes. Reported from CDP
+    /// `Page.javascriptDialogOpening`; an older Ferryx drops the unknown line.
+    DialogOpened { tab: String, kind: String, message: String },
+    /// The tab's JavaScript dialog closed (`Page.javascriptDialogClosed`).
+    DialogClosed { tab: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -486,6 +623,44 @@ pub fn json_string(value: &str) -> String {
     out
 }
 
+/// One space-free field that decodes back to exactly `value`: `%`, whitespace and line breaks
+/// are percent-encoded, an empty value is `-` and a value that is just `-` is `%2D`.
+fn exact_field(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '%' | ' ' | '\t' | '\r' | '\n' => out.push_str(&format!("%{:02X}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    match out.as_str() {
+        "" => "-".to_string(),
+        "-" => "%2D".to_string(),
+        _ => out,
+    }
+}
+
+/// Reverses [`exact_field`]; a broken escape or invalid UTF-8 refuses the field.
+fn parse_exact_field(field: &str) -> Option<String> {
+    if field == "-" {
+        return Some(String::new());
+    }
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = field.get(index + 1..index + 3).filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 fn one_line(text: &str) -> String {
     text.replace(['\r', '\n'], " ")
 }
@@ -576,6 +751,20 @@ impl Command {
             Self::Fill { tab, script } => format!("fill {tab} {}", one_line(script)),
             Self::Focus { tab, address } => format!("focus {tab} {}", flag(*address)),
             Self::Extensions { id, call } => format!("extensions {id} {}", call.fields()),
+            Self::Appearance { dark, system, background } => format!(
+                "appearance {} {} {}",
+                flag(*dark),
+                token_field(background.as_deref().unwrap_or_default()),
+                flag(*system)
+            ),
+            Self::ShowDevTools { tab } => format!("showdevtools {tab}"),
+            Self::AnswerChallenge { request, answer } => match answer {
+                ChallengeAnswer::Proceed => format!("challenge {request} proceed"),
+                ChallengeAnswer::Cancel => format!("challenge {request} cancel"),
+                ChallengeAnswer::Credentials { user, password } => {
+                    format!("challenge {request} creds {} {}", exact_field(user), exact_field(password))
+                }
+            },
         }
     }
 
@@ -688,6 +877,38 @@ impl Command {
                 let (parts, call) = fields(rest, 1)?;
                 Some(Self::Extensions { id: parts[0].parse().ok()?, call: ExtensionCall::parse(call)? })
             }
+            "appearance" => {
+                let (parts, tail) = fields(rest, 2)?;
+                let background = parse_token_field(parts[1]);
+                // The trailing `system` flag is optional so a line without it still parses.
+                let system = if tail.is_empty() { false } else { parse_flag(tail)? };
+                Some(Self::Appearance {
+                    dark: parse_flag(parts[0])?,
+                    system,
+                    background: (!background.is_empty()).then_some(background),
+                })
+            }
+            "showdevtools" => Some(Self::ShowDevTools { tab: tab_only(rest)? }),
+            "challenge" => {
+                let (parts, tail) = fields(rest, 2)?;
+                let request = parts[0].parse().ok()?;
+                let answer = match (parts[1], tail) {
+                    ("proceed", "") => ChallengeAnswer::Proceed,
+                    ("cancel", "") => ChallengeAnswer::Cancel,
+                    ("creds", tail) => {
+                        let (creds, rest) = fields(tail, 2)?;
+                        if !rest.is_empty() {
+                            return None;
+                        }
+                        ChallengeAnswer::Credentials {
+                            user: parse_exact_field(creds[0])?,
+                            password: parse_exact_field(creds[1])?,
+                        }
+                    }
+                    _ => return None,
+                };
+                Some(Self::AnswerChallenge { request, answer })
+            }
             _ => None,
         }
     }
@@ -697,16 +918,39 @@ impl Event {
     pub fn to_line(&self) -> String {
         let body = match self {
             Self::Created { tab, handle } => format!("created {tab} {handle}"),
-            Self::Popup { popup, handle, url } => format!("popup {popup} {handle} {}", one_line(url)),
+            Self::Popup { popup, handle, url, disposition, opener } => {
+                let mut line = format!("popup {popup} {handle} ");
+                if let Some(opener) = opener {
+                    line.push_str(&format!("{POPUP_OPENER_PREFIX}{} ", token_field(opener)));
+                }
+                if let Some(disposition) = disposition {
+                    line.push_str(&format!("{POPUP_DISPOSITION_PREFIX}{} ", token_field(disposition)));
+                }
+                line.push_str(&one_line(url));
+                line
+            }
             Self::Address { tab, url } => format!("address {tab} {}", one_line(url)),
             Self::Title { tab, title } => format!("title {tab} {}", one_line(title)),
-            Self::Loading { tab, loading, can_go_back, can_go_forward } => format!(
-                "loading {tab} {} {} {}",
-                flag(*loading),
-                flag(*can_go_back),
-                flag(*can_go_forward)
-            ),
-            Self::Closed { tab } => format!("closed {tab}"),
+            Self::Loading { tab, loading, can_go_back, can_go_forward, url } => {
+                let mut line =
+                    format!("loading {tab} {} {} {}", flag(*loading), flag(*can_go_back), flag(*can_go_forward));
+                if let Some(url) = url.as_deref().filter(|url| !url.is_empty()) {
+                    line.push(' ');
+                    line.push_str(&one_line(url));
+                }
+                line
+            }
+            Self::Closed { tab, reason } => match reason.token() {
+                Some(token) => format!("closed {tab} {token}"),
+                None => format!("closed {tab}"),
+            },
+            Self::Crashed { tabs } => {
+                let mut line = "crashed".to_string();
+                for CrashedTab { tab, url } in tabs {
+                    line.push_str(&format!(" {tab} {}", token_field(url)));
+                }
+                line
+            }
             Self::PermissionRequest { tab, request, kinds, origin } => {
                 format!("permission-request {tab} {request} {} {}", kinds_field(kinds), one_line(origin))
             }
@@ -746,6 +990,18 @@ impl Event {
             }
             Self::FormSubmitted { tab, payload } => format!("form {tab} {}", one_line(payload)),
             Self::Extensions { id, ok, result } => format!("extensions {id} {} {}", flag(*ok), one_line(result)),
+            Self::Challenge { tab, request, kind, host, realm, detail } => format!(
+                "challenge {tab} {request} {} {} {} {}",
+                kind.token(),
+                exact_field(host),
+                realm.as_deref().map_or_else(|| "-".to_string(), exact_field),
+                one_line(detail.as_deref().unwrap_or_default())
+            ),
+            Self::ChallengeClosed { tab, request } => format!("challenge-closed {tab} {request}"),
+            Self::DialogOpened { tab, kind, message } => {
+                format!("dialog {tab} {} {}", exact_field(kind), one_line(message))
+            }
+            Self::DialogClosed { tab } => format!("dialog-closed {tab}"),
         };
         format!("{EVENT_PREFIX}{body}")
     }
@@ -760,11 +1016,27 @@ impl Event {
                 Some(Self::Created { tab: parts[0].to_string(), handle: parts[1].parse().ok()? })
             }
             "popup" => {
-                let (parts, url) = fields(rest, 2)?;
+                let (parts, tail) = fields(rest, 2)?;
+                let (opener, tail) = match tail.strip_prefix(POPUP_OPENER_PREFIX) {
+                    Some(tagged) => {
+                        let (opener, rest) = tagged.split_once(' ').unwrap_or((tagged, ""));
+                        (Some(parse_token_field(opener)), rest)
+                    }
+                    None => (None, tail),
+                };
+                let (disposition, url) = match tail.strip_prefix(POPUP_DISPOSITION_PREFIX) {
+                    Some(tagged) => {
+                        let (disposition, url) = tagged.split_once(' ').unwrap_or((tagged, ""));
+                        (Some(parse_token_field(disposition)), url)
+                    }
+                    None => (None, tail),
+                };
                 Some(Self::Popup {
                     popup: parts[0].parse().ok()?,
                     handle: parts[1].parse().ok()?,
                     url: url.to_string(),
+                    disposition,
+                    opener,
                 })
             }
             "address" => {
@@ -776,15 +1048,31 @@ impl Event {
                 Some(Self::Title { tab: parts[0].to_string(), title: title.to_string() })
             }
             "loading" => {
-                let (parts, _) = fields(rest, 4)?;
+                let (parts, url) = fields(rest, 4)?;
                 Some(Self::Loading {
                     tab: parts[0].to_string(),
                     loading: parse_flag(parts[1])?,
                     can_go_back: parse_flag(parts[2])?,
                     can_go_forward: parse_flag(parts[3])?,
+                    url: (!url.is_empty()).then(|| url.to_string()),
                 })
             }
-            "closed" => Some(Self::Closed { tab: fields(rest, 1)?.0[0].to_string() }),
+            "closed" => {
+                let (parts, reason) = fields(rest, 1)?;
+                Some(Self::Closed { tab: parts[0].to_string(), reason: ClosedReason::parse(reason.trim()) })
+            }
+            "crashed" => {
+                let parts: Vec<&str> = rest.split(' ').filter(|part| !part.is_empty()).collect();
+                if parts.len() % 2 != 0 {
+                    return None;
+                }
+                Some(Self::Crashed {
+                    tabs: parts
+                        .chunks(2)
+                        .map(|pair| CrashedTab { tab: pair[0].to_string(), url: parse_token_field(pair[1]) })
+                        .collect(),
+                })
+            }
             "permission-request" => {
                 let (parts, origin) = fields(rest, 3)?;
                 Some(Self::PermissionRequest {
@@ -878,6 +1166,34 @@ impl Event {
                     result: result.to_string(),
                 })
             }
+            "challenge" => {
+                let (parts, detail) = fields(rest, 5)?;
+                let realm = parse_exact_field(parts[4])?;
+                Some(Self::Challenge {
+                    tab: parts[0].to_string(),
+                    request: parts[1].parse().ok()?,
+                    kind: ChallengeKind::parse(parts[2])?,
+                    host: parse_exact_field(parts[3])?,
+                    realm: (!realm.is_empty()).then_some(realm),
+                    detail: (!detail.is_empty()).then(|| detail.to_string()),
+                })
+            }
+            "challenge-closed" => {
+                let (parts, _) = fields(rest, 2)?;
+                Some(Self::ChallengeClosed { tab: parts[0].to_string(), request: parts[1].parse().ok()? })
+            }
+            "dialog" => {
+                let (parts, message) = fields(rest, 2)?;
+                Some(Self::DialogOpened {
+                    tab: parts[0].to_string(),
+                    kind: parse_exact_field(parts[1])?,
+                    message: message.to_string(),
+                })
+            }
+            "dialog-closed" => {
+                let (parts, _) = fields(rest, 1)?;
+                Some(Self::DialogClosed { tab: parts[0].to_string() })
+            }
             _ => None,
         }
     }
@@ -923,6 +1239,15 @@ mod tests {
             Command::ImportCookies { path: "/data/browser-cef/default/ferryx import.tsv".into() },
             Command::Focus { tab: tab.clone(), address: true },
             Command::Focus { tab: tab.clone(), address: false },
+            Command::Appearance { dark: true, system: false, background: Some("#1e1e1e".into()) },
+            Command::Appearance { dark: false, system: true, background: None },
+            Command::ShowDevTools { tab: tab.clone() },
+            Command::AnswerChallenge { request: u64::MAX, answer: ChallengeAnswer::Proceed },
+            Command::AnswerChallenge { request: 0, answer: ChallengeAnswer::Cancel },
+            Command::AnswerChallenge {
+                request: 9,
+                answer: ChallengeAnswer::Credentials { user: "me@corp".into(), password: "hunter2".into() },
+            },
         ];
         for command in commands {
             assert_eq!(Command::parse(&command.to_line()), Some(command));
@@ -930,14 +1255,99 @@ mod tests {
     }
 
     #[test]
+    fn a_challenge_answer_debug_hides_the_password() {
+        let answer = ChallengeAnswer::Credentials { user: "me@corp".into(), password: "hunter2".into() };
+        let command = Command::AnswerChallenge { request: 9, answer: answer.clone() };
+        for debug in [format!("{answer:?}"), format!("{command:?}"), format!("{command:#?}")] {
+            assert!(!debug.contains("hunter2"), "{debug}");
+            assert!(debug.contains("me@corp"), "{debug}");
+        }
+    }
+
+    #[test]
+    fn an_appearance_line_without_the_system_flag_still_parses() {
+        assert_eq!(
+            Command::parse("appearance 1 #1e1e1e"),
+            Some(Command::Appearance { dark: true, system: false, background: Some("#1e1e1e".into()) })
+        );
+        assert_eq!(Command::parse("appearance 1 - x"), None);
+    }
+
+    #[test]
+    fn credentials_with_spaces_percent_signs_and_line_breaks_survive() {
+        let tricky = [
+            ("DOMAIN\\me you", "100% sure\nreally\r\n"),
+            ("", ""),
+            ("-", "%2D"),
+            (" ", "\t"),
+            ("élève", "密碼 %zz"),
+        ];
+        for (user, password) in tricky {
+            let command = Command::AnswerChallenge {
+                request: 3,
+                answer: ChallengeAnswer::Credentials { user: user.into(), password: password.into() },
+            };
+            let line = command.to_line();
+            assert!(!line.contains(['\n', '\r']), "{line:?}");
+            assert_eq!(Command::parse(&line), Some(command));
+        }
+    }
+
+    #[test]
+    fn challenge_lines_with_a_bad_kind_or_action_are_refused() {
+        assert_eq!(Event::parse("@ferryx challenge b1 4 telepathy a.test - "), None);
+        assert_eq!(Event::parse("@ferryx challenge b1 x cert a.test - "), None);
+        assert_eq!(Event::parse("@ferryx challenge b1 4 auth a.test %zz "), None);
+        assert_eq!(Event::parse("@ferryx challenge b1 4 auth"), None);
+        assert_eq!(Event::parse("@ferryx challenge-closed b1 x"), None);
+        assert_eq!(Command::parse("challenge 4 maybe"), None);
+        assert_eq!(Command::parse("challenge x proceed"), None);
+        assert_eq!(Command::parse("challenge 4 proceed now"), None);
+        assert_eq!(Command::parse("challenge 4 creds onlyuser"), None);
+        assert_eq!(Command::parse("challenge 4 creds a b c"), None);
+        assert_eq!(Command::parse("challenge 4 creds a%2 b"), None);
+        assert_eq!(Command::parse("challenge 4 creds a %FF"), None);
+        assert_eq!(Command::parse("challenge 4 creds a %+1"), None);
+    }
+
+    #[test]
     fn every_event_survives_a_round_trip() {
         let tab = "b1".to_string();
         let events = [
             Event::Created { tab: tab.clone(), handle: 132_456 },
-            Event::Popup { popup: 3, handle: 0, url: "chrome://newtab/".into() },
+            Event::Popup { popup: 3, handle: 0, url: "chrome://newtab/".into(), disposition: None, opener: None },
+            Event::Popup {
+                popup: 4,
+                handle: 9,
+                url: "https://a.test/x".into(),
+                disposition: Some("new_background_tab".into()),
+                opener: None,
+            },
+            Event::Popup {
+                popup: 5,
+                handle: 9,
+                url: "https://a.test/y".into(),
+                disposition: Some("new_popup".into()),
+                opener: Some("b1".into()),
+            },
+            Event::Popup { popup: 6, handle: 0, url: "https://a.test/z".into(), disposition: None, opener: Some("b2".into()) },
+            Event::Crashed { tabs: Vec::new() },
+            Event::Crashed {
+                tabs: vec![
+                    CrashedTab { tab: "b1".into(), url: "https://a.test/".into() },
+                    CrashedTab { tab: "b2".into(), url: String::new() },
+                ],
+            },
             Event::Address { tab: tab.clone(), url: "https://a.test/".into() },
             Event::Title { tab: tab.clone(), title: "Inbox (3) - mail".into() },
-            Event::Loading { tab: tab.clone(), loading: false, can_go_back: true, can_go_forward: false },
+            Event::Loading { tab: tab.clone(), loading: false, can_go_back: true, can_go_forward: false, url: None },
+            Event::Loading {
+                tab: tab.clone(),
+                loading: true,
+                can_go_back: false,
+                can_go_forward: false,
+                url: Some("https://a.test/a b?q=1".into()),
+            },
             Event::PermissionRequest {
                 tab: tab.clone(),
                 request: 42,
@@ -959,11 +1369,76 @@ mod tests {
                 result: r#"{"result":{"type":"string","value":"a b"}}"#.into(),
             },
             Event::Devtools { tab: tab.clone(), id: 10, ok: false, result: r#"{"message":"no browser"}"#.into() },
-            Event::Closed { tab },
+            Event::Challenge {
+                tab: tab.clone(),
+                request: 5,
+                kind: ChallengeKind::Certificate,
+                host: "self-signed.badssl.com".into(),
+                realm: None,
+                detail: Some("ERR_CERT_AUTHORITY_INVALID; self-signed.badssl.com".into()),
+            },
+            Event::Challenge {
+                tab: tab.clone(),
+                request: 6,
+                kind: ChallengeKind::Credentials,
+                host: "intranet.test:8080".into(),
+                realm: Some("Staff only, 100% private".into()),
+                detail: None,
+            },
+            Event::Challenge {
+                tab: tab.clone(),
+                request: 7,
+                kind: ChallengeKind::Proxy,
+                host: "proxy.corp:3128".into(),
+                realm: Some("-".into()),
+                detail: None,
+            },
+            Event::ChallengeClosed { tab: tab.clone(), request: 7 },
+            Event::DialogOpened { tab: tab.clone(), kind: "confirm".into(), message: "Leave this page? 100% sure".into() },
+            Event::DialogOpened { tab: tab.clone(), kind: "alert".into(), message: String::new() },
+            Event::DialogClosed { tab: tab.clone() },
+            Event::Closed { tab: tab.clone(), reason: ClosedReason::CreateFailed },
+            Event::Closed { tab: tab.clone(), reason: ClosedReason::EngineExited },
+            Event::Closed { tab, reason: ClosedReason::Page },
         ];
         for event in events {
             assert_eq!(Event::parse(&event.to_line()), Some(event));
         }
+    }
+
+    /// R6: a loading line from engine `156.2.0-ferryx.1` (no URL) still parses, and the new
+    /// line keeps the four fields an older Ferryx parser reads first.
+    #[test]
+    fn a_loading_line_carries_the_main_frame_url_and_old_lines_still_parse() {
+        assert_eq!(
+            Event::parse("@ferryx loading b1 0 1 0"),
+            Some(Event::Loading { tab: "b1".into(), loading: false, can_go_back: true, can_go_forward: false, url: None })
+        );
+        let event = Event::Loading {
+            tab: "b1".into(),
+            loading: false,
+            can_go_back: true,
+            can_go_forward: false,
+            url: Some("https://a.test/next".into()),
+        };
+        assert_eq!(event.to_line(), "@ferryx loading b1 0 1 0 https://a.test/next");
+        assert_eq!(Event::parse(&event.to_line()), Some(event));
+    }
+
+    /// A closed line from an engine that predates the reason is a plain close, a plain close
+    /// still writes the old line, and an unknown reason from a newer engine closes the tab.
+    #[test]
+    fn a_closed_line_carries_why_and_old_lines_still_parse() {
+        assert_eq!(Event::parse("@ferryx closed b1"), Some(Event::Closed { tab: "b1".into(), reason: ClosedReason::Page }));
+        assert_eq!(Event::Closed { tab: "b1".into(), reason: ClosedReason::Page }.to_line(), "@ferryx closed b1");
+        assert_eq!(
+            Event::Closed { tab: "b1".into(), reason: ClosedReason::CreateFailed }.to_line(),
+            "@ferryx closed b1 create-failed"
+        );
+        assert_eq!(
+            Event::parse("@ferryx closed b1 future-reason"),
+            Some(Event::Closed { tab: "b1".into(), reason: ClosedReason::Page })
+        );
     }
 
     #[test]
@@ -991,13 +1466,20 @@ mod tests {
         assert_eq!(Command::parse("permission x 1"), None);
         assert_eq!(Event::parse("@ferryx permission-request b1 7 camera,teleport https://a.test"), None);
         assert_eq!(Event::parse("@ferryx media-access b1 1"), None);
+        assert_eq!(Event::parse("@ferryx crashed b1"), None);
+        assert_eq!(Command::parse("appearance maybe -"), None);
+        assert_eq!(Command::parse("showdevtools"), None);
+        assert_eq!(
+            Event::parse("@ferryx popup 1 0 https://a.test/"),
+            Some(Event::Popup { popup: 1, handle: 0, url: "https://a.test/".into(), disposition: None, opener: None })
+        );
     }
 
     #[test]
     fn a_crlf_line_from_a_windows_pipe_parses() {
         assert_eq!(
             Event::parse("@ferryx closed b1\r\n"),
-            Some(Event::Closed { tab: "b1".into() })
+            Some(Event::Closed { tab: "b1".into(), reason: ClosedReason::Page })
         );
         assert_eq!(Command::parse("hide b1\r"), Some(Command::Hide { tab: "b1".into() }));
     }

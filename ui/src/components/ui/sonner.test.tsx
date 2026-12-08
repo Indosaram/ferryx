@@ -7,6 +7,8 @@ import {
   saveAppearanceSettings,
 } from "../../lib/appearanceSettings";
 import { Toaster, useToastTheme } from "./sonner";
+import { showStarNagToast } from "../star-nag/StarNagToast";
+import { isBrowserModeBlockedByModal } from "../../lib/shortcuts";
 
 describe("sonner Toaster and useToastTheme", () => {
   afterEach(() => {
@@ -148,5 +150,16 @@ describe("sonner Toaster and useToastTheme", () => {
     const path = await import("node:path");
     const indexCss = fs.readFileSync(path.resolve(__dirname, "../../index.css"), "utf8");
     expect(indexCss).toContain("sonner/dist/styles.css");
+  });
+
+  // F_theme r10: the star toast is a role="dialog" card, not a modal; it must not block the
+  // Browser-mode tab chords.
+  it("the star toast does not block the Browser-mode tab chords", async () => {
+    render(<Toaster />);
+    act(() => {
+      showStarNagToast({ mode: "web", onStar: async () => true, onOpenWeb: async () => true, onDismissed: () => undefined });
+    });
+    await waitFor(() => expect(document.querySelector('[role="dialog"][aria-label="Star Ferryx on GitHub"]')).not.toBeNull());
+    expect(isBrowserModeBlockedByModal()).toBe(false);
   });
 });

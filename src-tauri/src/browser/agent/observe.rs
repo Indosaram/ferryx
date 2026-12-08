@@ -37,7 +37,7 @@ fn store_key() -> &'static str {
 fn script(mut op: Value) -> String {
     if let Value::Object(fields) = &mut op {
         fields.insert("key".into(), Value::from(store_key()));
-        for name in ["isolated", "max", "ref", "expect", "action", "check"] {
+        for name in ["isolated", "max", "ref", "expect", "action", "check", "mode", "maxChars"] {
             fields.entry(name).or_insert(Value::Null);
         }
     }
@@ -51,6 +51,22 @@ pub fn observe_script(isolated: bool) -> String {
         "op": "observe",
         "isolated": isolated,
         "max": MAX_OBSERVED_ELEMENTS,
+    }))
+}
+
+/// Most characters a text-mode observe returns by default, and the most a caller may ask for.
+pub const DEFAULT_TEXT_CHARS: u32 = 20_000;
+pub const MAX_TEXT_CHARS: u32 = 200_000;
+
+/// The text-mode observe: the page in reading order (headings, landmarks, `[ref] role "name"`
+/// lines and visible text), at most `max_chars` characters. Form values are never read.
+pub fn observe_text_script(isolated: bool, max_chars: Option<u32>) -> String {
+    script(json!({
+        "op": "observe",
+        "mode": "text",
+        "isolated": isolated,
+        "max": MAX_OBSERVED_ELEMENTS,
+        "maxChars": max_chars.unwrap_or(DEFAULT_TEXT_CHARS).clamp(1, MAX_TEXT_CHARS),
     }))
 }
 
@@ -259,6 +275,9 @@ pub struct Observation {
     pub frames: Vec<BrowserAutomationFrame>,
     #[serde(default)]
     pub truncated: bool,
+    /// The text-mode page text; empty for an element observe.
+    #[serde(default)]
+    pub text: String,
 }
 
 /// An evaluation result is the JSON text of the script's value; a value that is itself a
@@ -367,6 +386,19 @@ mod tests {
         assert!(direct.truncated);
         assert_eq!(direct.frames[0].src, "https://b.test/frame");
         assert_eq!(direct.elements[0].fingerprint(), "button\nbutton\nSave");
+    }
+
+    #[test]
+    fn text_mode_scripts_carry_a_bounded_budget_and_parse_the_text() {
+        let text = observe_text_script(true, None);
+        assert!(text.contains(r#""mode":"text""#) && text.contains(r#""maxChars":20000"#));
+        assert!(observe_text_script(false, Some(u32::MAX)).contains(r#""maxChars":200000"#));
+        assert!(observe_text_script(false, Some(0)).contains(r#""maxChars":1"#));
+        assert!(observe_script(false).contains(r#""mode":null"#), "an element observe names no mode");
+        let page = r##"{"ok":true,"url":"https://a.test/","title":"A","doc":"d1","elements":[{"reference":"d1.1","role":"button","name":"Save","tagName":"button"}],"frames":[],"truncated":false,"text":"# Docs\n[d1.1] button \"Save\""}"##;
+        let observed = parse_observation(page).expect("text observe");
+        assert_eq!(observed.text, "# Docs\n[d1.1] button \"Save\"");
+        assert_eq!(observed.elements[0].reference, "d1.1");
     }
 
     #[test]

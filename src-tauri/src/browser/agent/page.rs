@@ -818,6 +818,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_inspection_ops_on_an_engine_tab_reach_the_engine_not_a_webview() {
+        use crate::ipc::browser::{
+            browser_get_dialogs, browser_set_dialog_policy, console_browser_session, cookies_browser_session,
+            storage_browser_session_extended, BrowserCookieParams, BrowserStorageParams,
+        };
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        let cdp = FakeCdp::start("page-inspect", |method, params| match method {
+            "Network.getCookies" => Reply::Ok(json!({ "cookies": [
+                { "name": "sid", "value": "httponly", "httpOnly": true, "domain": "fixture.test", "path": "/" }
+            ] })),
+            "Runtime.evaluate" => {
+                let expression = params["expression"].as_str().unwrap_or_default();
+                let value = if expression.contains("__FERRYX_BROWSER_CONSOLE__ ||") {
+                    json!(r#"[{"level":"error","text":"boom","atMs":1}]"#)
+                } else if expression.contains("__FERRYX_BROWSER_DIALOGS__ ||") {
+                    json!("[]")
+                } else if expression.contains("localStorage") {
+                    json!("v1")
+                } else {
+                    return Reply::Ok(json!({ "result": { "type": "undefined" } }));
+                };
+                Reply::Ok(json!({ "result": { "type": "string", "value": value } }))
+            }
+            _ => Reply::Ok(json!({})),
+        });
+        session(&manager, &cdp.tab);
+
+        let console = console_browser_session(app.handle(), &manager, &cdp.tab, false, false).await.unwrap();
+        assert_eq!((console.len(), console[0].text.as_str()), (1, "boom"));
+        let cookies = cookies_browser_session(
+            app.handle(),
+            &manager,
+            &cdp.tab,
+            BrowserCookieParams { action: "list", name: None, value: None, domain: None, path: None },
+        )
+        .await
+        .unwrap();
+        assert_eq!((cookies[0].name.as_str(), cookies[0].value.as_str()), ("sid", "httponly"));
+        let stored = storage_browser_session_extended(
+            app.handle(),
+            &manager,
+            &cdp.tab,
+            BrowserStorageParams { kind: "local", action: "get", key: Some("k"), value: None, clear_all: false, url: None, domain: None },
+        )
+        .await
+        .unwrap();
+        assert!(stored.is_some());
+        browser_set_dialog_policy(app.handle(), &manager, &cdp.tab, "auto-accept").await.unwrap();
+        assert!(browser_get_dialogs(app.handle(), &manager, &cdp.tab).await.unwrap().is_empty());
+        // A bad cookie write is refused before the engine is asked anything.
+        let before = cdp.calls().len();
+        let refused = cookies_browser_session(
+            app.handle(),
+            &manager,
+            &cdp.tab,
+            BrowserCookieParams { action: "set", name: Some("a;b"), value: None, domain: None, path: None },
+        )
+        .await
+        .expect_err("a forbidden character");
+        assert_eq!(refused.code, IpcErrorCode::InvalidArgument);
+        assert_eq!(cdp.calls().len(), before);
+        assert!(cdp.methods().contains(&"Page.addScriptToEvaluateOnNewDocument".to_string()));
+    }
+
+    #[tokio::test]
     async fn native_input_on_non_engine_tab_returns_platform_unsupported() {
         let err = native_input(
             "non-engine-tab-id",

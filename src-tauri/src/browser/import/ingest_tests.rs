@@ -29,9 +29,9 @@ impl TestVault {
 impl PasswordVault for TestVault {
     fn with_vault(
         &self,
-        f: &mut dyn FnMut(&mut VaultStore) -> Result<(), VaultError>,
+        f: &mut dyn FnMut(&VaultStore) -> Result<(), VaultError>,
     ) -> Result<(), VaultError> {
-        f(&mut VaultStore::open(self.dir.path(), &self.keystore)?)
+        f(&VaultStore::open(self.dir.path(), &self.keystore)?)
     }
 }
 

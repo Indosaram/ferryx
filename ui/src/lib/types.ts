@@ -412,10 +412,30 @@ export type BrowserState = {
   canGoForward: boolean;
   zoomFactor: number;
   loadError?: string | null;
+  /** Machine-readable reason for `loadError`; branch on this, never on the message. */
+  loadErrorCode?: BrowserLoadErrorCode | null;
+  /** A private tab that had to share the default data store. */
+  privateProfileDegraded?: boolean;
   visible: boolean;
   /** "chromium" tabs draw their own toolbar, menus and extension buttons. */
   engine?: BrowserEngine;
+  /** The engine loads this page past an untrusted certificate the user accepted. */
+  certificateOverridden?: boolean;
+  /** Grows with every session the host registers, so a re-created id has a larger value. */
+  sessionSequence?: number;
 };
+
+/** Load failure codes the host reports; unknown future codes still arrive as strings. */
+export type BrowserLoadErrorCode =
+  | "dns"
+  | "connection-refused"
+  | "timeout"
+  | "offline"
+  | "tls"
+  | "ats"
+  | "not-found"
+  | "network"
+  | (string & {});
 
 export type BrowserEngine = "system" | "chromium";
 

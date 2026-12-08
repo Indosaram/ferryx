@@ -51,7 +51,9 @@ export type BrowserAgentOverview = {
   controllers: BrowserAgentController[];
 };
 
-export type ApprovalResolution = "approveOnce" | "approvePersistent" | "deny";
+/** `approveForSession` is accepted only for native capabilities (focus, tab activate) and lasts
+ * until the controller is revoked or pairs again. */
+export type ApprovalResolution = "approveOnce" | "approvePersistent" | "approveForSession" | "deny";
 
 export function getBrowserAgentOverview(): Promise<BrowserAgentOverview> {
   return invoke<BrowserAgentOverview>("cmd_browser_agent_overview");

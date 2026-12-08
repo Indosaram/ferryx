@@ -7,13 +7,13 @@
 
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { Globe, GripVertical, Minus, PanelRight, X } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { CircleAlert, Globe, GripVertical, Minus, PanelRight, X } from "lucide-react";
+import { useEffect, useId, useRef } from "react";
 import { toast } from "sonner";
 import { openNativePopupMenu } from "../../../lib/nativeMenu";
 
 import { browserStore, type BrowserStore, type BrowserStoreTab } from "../../../state/browserStore";
-import { activateMahoTab, addTabToFavorites, displayUrl, mahoDragId, moveTabToPinned, moveTabToToday, suspendMahoTab, worktreeTagLabel } from "./mahoBrowserTabActions";
+import { activateMahoTab, addTabToFavorites, displayUrl, mahoDragId, moveTabToPinned, moveTabToToday, suspendMahoTab, tabErrorText, worktreeTagLabel } from "./mahoBrowserTabActions";
 
 export type MahoBrowserTabRowProps = {
   tab: BrowserStoreTab;
@@ -44,6 +44,8 @@ export function MahoBrowserTabRow({
   const unload = tab.section === "pinned" && !tab.suspended;
   const label = tab.title.trim() || displayUrl(tab.url);
   const worktree = tab.worktreeTag ? worktreeTagLabel(tab.worktreeTag) : null;
+  const errorText = tabErrorText(tab);
+  const errorTextId = useId();
 
   return (
     <div
@@ -52,6 +54,7 @@ export function MahoBrowserTabRow({
       data-selected={active ? "true" : undefined}
       data-dragging={isDragging ? "true" : undefined}
       data-suspended={tab.suspended ? "true" : undefined}
+      data-error={tab.hydrationError ?? undefined}
       data-beside={onOpenBesideTerminal ? "true" : undefined}
       onKeyDown={(event) => {
         if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
@@ -94,8 +97,9 @@ export function MahoBrowserTabRow({
         type="button"
         className="maho-tab-row__main"
         aria-label={`${sectionLabel ? `${sectionLabel}: ` : ""}${label}`}
+        aria-describedby={errorText ? errorTextId : undefined}
         aria-current={active ? "page" : undefined}
-        title={displayUrl(tab.url)}
+        title={errorText ? `${displayUrl(tab.url)}\n${errorText}` : displayUrl(tab.url)}
         data-browser-id={tab.browserId}
         onClick={() => { void activateMahoTab(store, tab.browserId, onActivate).catch(() => toast.error("Could not restore tab")); }}
       >
@@ -113,7 +117,15 @@ export function MahoBrowserTabRow({
           </span>
         ) : null}
         {tab.agentControlled ? <span className="maho-agent-badge" title="Agent controlled" aria-hidden="true" /> : null}
+        {errorText ? (
+          <span className="maho-tab-row__error" title={errorText} data-testid={`maho-tab-error-${tab.browserId}`} aria-hidden="true">
+            <CircleAlert />
+          </span>
+        ) : null}
       </button>
+      {/* WebKit does not expose aria-description, and the error icon is decorative, so the
+          description is real (visually hidden) text the main button points at. */}
+      {errorText ? <span id={errorTextId} className="sr-only">{errorText}</span> : null}
       <span className="maho-tab-row__actions">
         {onOpenBesideTerminal ? (
           <button

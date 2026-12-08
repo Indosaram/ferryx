@@ -160,6 +160,20 @@ fn on_event(browser: &mut Browser, method: &str, params: &Value) {
                 super::emit(Event::FormSubmitted { tab, payload: payload.to_string() });
             }
         }
+        // The same channel (Page.enable above) tells Ferryx a page dialog is blocking the tab,
+        // so an agent call that times out behind it can say why.
+        "Page.javascriptDialogOpening" => {
+            if let Some(super::Key::Tab(tab)) = super::key_of(browser) {
+                let kind = params["type"].as_str().unwrap_or("alert").to_string();
+                let message: String = params["message"].as_str().unwrap_or_default().chars().take(1024).collect();
+                super::emit(Event::DialogOpened { tab, kind, message });
+            }
+        }
+        "Page.javascriptDialogClosed" => {
+            if let Some(super::Key::Tab(tab)) = super::key_of(browser) {
+                super::emit(Event::DialogClosed { tab });
+            }
+        }
         _ => {}
     }
 }

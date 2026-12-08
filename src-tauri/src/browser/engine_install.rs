@@ -32,15 +32,15 @@ use std::time::Duration;
 
 /// The engine version this build drives. The engine's switches and window handling change with
 /// the Ferryx side, so the app only installs the build made for it.
-pub const ENGINE_VERSION: &str = "156.2.0-ferryx.1";
+pub const ENGINE_VERSION: &str = "156.2.0-ferryx.2";
 
 /// Engine versions this build can run: the one it installs first, then older builds that speak
 /// the same protocol and may stay active through a rollback.
-pub const SUPPORTED_ENGINE_VERSIONS: &[&str] = &[ENGINE_VERSION];
+pub const SUPPORTED_ENGINE_VERSIONS: &[&str] = &[ENGINE_VERSION, "156.2.0-ferryx.1"];
 
 /// Where the per-version manifest is published.
 pub const MANIFEST_URL: &str =
-    "https://github.com/Indosaram/ferryx/releases/download/browser-engine-156.2.0-ferryx.1/manifest.json";
+    "https://github.com/Indosaram/ferryx/releases/download/browser-engine-156.2.0-ferryx.2/manifest.json";
 
 /// Public keys (base64 of the 32 key bytes) whose manifest signatures this build accepts.
 /// `scripts/browser-engine/release-engine.mjs keygen` prints the line to add here; the private
@@ -921,7 +921,8 @@ mod tests {
         let signature = include_str!("fixtures/engine-release/manifest.json.sig");
         let shipped: Vec<VerifyingKey> = TRUSTED_MANIFEST_KEYS.iter().filter_map(|key| parse_public_key(key)).collect();
         let parsed = verify_manifest(manifest, signature, &shipped).expect("release signature verifies");
-        assert_eq!(parsed.version, ENGINE_VERSION);
+        // The fixture is a published engine's manifest; it may predate this build's engine.
+        assert!(SUPPORTED_ENGINE_VERSIONS.contains(&parsed.version.as_str()), "{}", parsed.version);
         assert!(!parsed.platforms.is_empty());
         let mut tampered = manifest.to_vec();
         tampered.push(b'\n');

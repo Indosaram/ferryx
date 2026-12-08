@@ -6,7 +6,7 @@ Browser sync is deliberately not built. Nothing from the browser is uploaded tod
 
 | Data | Where it lives today | Source |
 | --- | --- | --- |
-| Browsing history | UI `localStorage`, key `ferryx.browser.history`, capped at 100 entries. Moves to a host-side store in plan todo 12 | `ui/src/lib/browserHistory.ts`, `ui/src/lib/storageKeys.ts` |
+| Browsing history | Host SQLite store `<app data>/browser/history.sqlite`: one row per URL plus up to 50 visit times per URL. Private tabs are never recorded. The classic omnibox and Browser mode's command bar both read it. The old `localStorage` key `ferryx.browser.history` (100 entries) is imported once and then removed | `src-tauri/src/browser/library/history.rs`, `ui/src/lib/browserLibrary.ts` |
 | History on/off flag | `localStorage`, key `ferryx.browser.history.enabled` | `ui/src/lib/browserSettings.ts` |
 | Scroll positions | `localStorage`, key `ferryx.browser.scroll-positions`, capped at 200 URL keys, cleared with history | `ui/src/lib/browserHistory.ts` |
 | Open tabs and session restore | Layout written by `ui/src/lib/sessionPersistence.ts` into the host's `session_state.json`. Browser tabs are saved only when `restoreTabsOnLaunch` is on, and never for the private profile | `src-tauri/src/session/mod.rs`, `src-tauri/src/daemon/server.rs` |
@@ -24,7 +24,7 @@ Browser sync is deliberately not built. Nothing from the browser is uploaded tod
 
 | Data | Stable ids and timestamps kept | Missing for a merge |
 | --- | --- | --- |
-| History entry | `id`, `browserId`, `visitedAt` (ms) | Device id, tombstones for deletes (Clear removes the whole key), no per-entry update time, 100-entry cap drops old data |
+| History entry | `url` (unique), `title`, `visitCount`, `lastVisitedAt` and visit times (ms) | Device id, a stable id other than the URL, tombstones for deletes (delete and clear remove rows), 50-visit cap per URL drops old visits |
 | Scroll position | None. Keyed by `<browserId>:<url>` and `<url>` | Ids, timestamps. Not worth syncing |
 | Open tabs | Tab `id`, `browserId`, `profileId`, `worktreePath` | Timestamps, device id. Worktree paths are machine-local |
 | Bookmarks | To be decided in todo 11 | Give each bookmark and folder a GUID, `createdAt`, `updatedAt` and a tombstone from the start |

@@ -64,6 +64,7 @@ pub enum IpcErrorCode {
     BrowserTabNotFound,
     BrowserHostUnavailable,
     BrowserDialogNotFound,
+    BrowserDialogBlocking,
     BrowserDownloadCancelled,
     BrowserAutomationSnapshotStale,
     BrowserAutomationTargetNotFound,
@@ -243,6 +244,7 @@ impl IpcErrorCode {
             "BROWSER_TAB_NOT_FOUND" => Self::BrowserTabNotFound,
             "BROWSER_HOST_UNAVAILABLE" => Self::BrowserHostUnavailable,
             "BROWSER_DIALOG_NOT_FOUND" => Self::BrowserDialogNotFound,
+            "BROWSER_DIALOG_BLOCKING" => Self::BrowserDialogBlocking,
             "BROWSER_DOWNLOAD_CANCELLED" => Self::BrowserDownloadCancelled,
             "BROWSER_AUTOMATION_SNAPSHOT_STALE" => Self::BrowserStaleRef,
             "BROWSER_AUTOMATION_TARGET_NOT_FOUND" => Self::BrowserInvalidReference,
@@ -575,6 +577,11 @@ impl From<crate::browser::BrowserError> for IpcError {
                 IpcErrorCode::BrowserAutomationFailed
             }
             crate::browser::BrowserError::CliUnavailable(_) => IpcErrorCode::BrowserCliUnavailable,
+            // The dialog's type and text, so the caller can answer it or set a policy.
+            crate::browser::BrowserError::DialogBlocking { kind, message: text } => {
+                return Self::new(IpcErrorCode::BrowserDialogBlocking, message)
+                    .with_details(json!({ "type": kind, "message": text }));
+            }
             crate::browser::BrowserError::PlatformUnsupported(_) => IpcErrorCode::Unsupported,
             crate::browser::BrowserError::Internal(_) => IpcErrorCode::InternalError,
             // Keeps the authority code and details (pairing command, epochs, tool).
@@ -688,6 +695,7 @@ mod tests {
             (IpcErrorCode::BrowserTabNotFound, "\"BROWSER_TAB_NOT_FOUND\"", "BROWSER_TAB_NOT_FOUND"),
             (IpcErrorCode::BrowserHostUnavailable, "\"BROWSER_HOST_UNAVAILABLE\"", "BROWSER_HOST_UNAVAILABLE"),
             (IpcErrorCode::BrowserDialogNotFound, "\"BROWSER_DIALOG_NOT_FOUND\"", "BROWSER_DIALOG_NOT_FOUND"),
+            (IpcErrorCode::BrowserDialogBlocking, "\"BROWSER_DIALOG_BLOCKING\"", "BROWSER_DIALOG_BLOCKING"),
             (IpcErrorCode::BrowserDownloadCancelled, "\"BROWSER_DOWNLOAD_CANCELLED\"", "BROWSER_DOWNLOAD_CANCELLED"),
         ];
 

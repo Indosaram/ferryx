@@ -50,7 +50,7 @@ import { useAppearanceSettings, useApplyAppearanceSettings } from "./lib/appeara
 import { workspaceName } from "./lib/branchFilter";
 import { collectDagWatchRoots, isLocalDagProject, remoteProjectsWatchKey } from "./lib/dagWatchRoots";
 import { loadBrowserSettings, newBrowserTabUrl } from "./lib/browserSettings";
-import { BROWSER_SHORTCUT_EVENT, browserActivityModeIndex, browserTabIdForBrowserId, closeBrowser, ensureBrowser, navigateBrowser, onBrowserLinkClicked, onBrowserOpenRequested, onBrowserPopupCloseRequested, onBrowserSessionCreated, onBrowserShortcutRequested, onBrowserTabSwitch, openExternalUrl, popupOpenerLink, reportBrowserAdoption, browserTabSelectIndex, browserWorkspaceSelectIndex, type BrowserReloadOptions, type BrowserShortcutAction, type BrowserShortcutDomEvent } from "./lib/browserTauri";
+import { BROWSER_SHORTCUT_EVENT, browserActivityModeIndex, browserTabIdForBrowserId, closeBrowser, declineNativePopup, ensureBrowser, isSupersededBrowserClose, pendingBrowserCreate, navigateBrowser, onBrowserLinkClicked, onBrowserNewWindowOffer, onBrowserOpenRequested, onBrowserPopupCloseRequested, onBrowserSessionCreated, onBrowserShortcutRequested, onBrowserTabSwitch, dismissNewWindowOffer, openExternalScheme, openExternalUrl, popupOpenerLink, reportBrowserAdoption, browserTabSelectIndex, browserWorkspaceSelectIndex, type BrowserCloseRequestedPayload, type BrowserReloadOptions, type BrowserShortcutAction, type BrowserShortcutDomEvent } from "./lib/browserTauri";
 import { startInboundUrlDelivery } from "./lib/inboundUrls";
 import { printBrowser, stepBrowserZoom } from "./lib/browserSystem";
 import { browserTabNavigation } from "./lib/browserTabNavigation";
@@ -62,6 +62,7 @@ import {
   adoptCliBrowserSession,
   closeBrowserSessionFromSplit,
   detachBrowserFromWorktreeSplit,
+  releaseHostClosedBrowserSession,
   focusAdoptedBrowser,
   handleWorktreeDeletedForBrowsers,
   openBrowserInWorktreeSplit,
@@ -71,6 +72,7 @@ import { browserStore, selectActiveBrowserId, useBrowserStore } from "./state/br
 import {
   BROWSER_MODE_SHORTCUT_EVENT,
   MahoBrowserMiniPane,
+  reopenClosedTabInBrowserMode,
   useMahoBrowserRuntime,
   useMahoBrowserShell,
   type BrowserModeShortcutDetail,
@@ -85,6 +87,7 @@ import { getSessionStatusSnapshot, recordOptimisticAck, useSessionStatusSnapshot
 import { getSetupStatus, setupFinished, setupProjectsFrom } from "./lib/supervisorSetup";
 import { DesktopSupervisorSetupBanner } from "./components/supervisor/DesktopSupervisorSetupBanner";
 import { getNativeWindowFocused, startNativeWindowFocusTracking } from "./lib/nativeWindowFocus";
+import { NativeTerminalVisibilityProvider } from "./lib/nativeTerminalVisibility";
 import { PRIMARY_WINDOW_LABEL, currentWindowLabel, isPrimaryWindow, windowScopedStorageKey } from "./lib/windowIdentity";
 import {
   forwardNotificationTarget,
@@ -105,7 +108,7 @@ import { planOrphanAdoption } from "./state/orphanAdoption";
 import { movedEverySession, planTabMove } from "./state/windowMove";
 import { serializeWorkspaceState, sessionPersistenceKey } from "./lib/sessionPersistence";
 import { setLocalSplitPersistence } from "./lib/localSplitLifecycle";
-import { isMacShortcutPlatform, resolvedShortcuts, routeBrowserModeShortcut, shortcutLabel, useShortcuts } from "./lib/shortcuts";
+import { isBrowserModeBlockedByModal, isBrowserModeLayoutAction, isMacShortcutPlatform, NATIVE_BROWSER_MODE_SWALLOW, resolvedShortcuts, routeBrowserModeShortcut, routeNativeBrowserModeShortcut, shortcutLabel, useShortcuts } from "./lib/shortcuts";
 import { useShortcutOverrides, useShortcutPreset } from "./lib/shortcutOverrides";
 import { initUpdateToasts } from "./lib/updateToast";
 // Wave 3a cross-platform onboarding, release notes, and getting started checklist
@@ -186,6 +189,8 @@ import {
   onSelectTabMenu,
   onNextTabMenu,
   onPrevTabMenu,
+  onCycleNextTabMenu,
+  onCyclePrevTabMenu,
   onSplitRightMenu,
   onSplitDownMenu,
   onCommandPaletteMenu,
@@ -265,7 +270,7 @@ import { subscribeNotificationActivations } from "./lib/notificationActivation";
 import { ensureTerminalEvents } from "./lib/terminalEvents";
 import { useTerminalSettings } from "./lib/terminalSettings";
 import { resolveWorktreeOwnerId } from "./lib/worktreeOwnership";
-import { createClosedTabStack } from "./lib/closedTabStack";
+import { sharedClosedTabStack } from "./lib/closedTabStack";
 import { assessClose, reassessConfirmedClose, type CloseTarget } from "./lib/closeGuard";
 import { switchDebug } from "./lib/switchDebug";
 import { useInactiveProjectWorktrees } from "./state/inactiveProjectWorktrees";
@@ -286,6 +291,7 @@ import { collectLeafIds, type PaneDirection, type PaneView } from "./state/paneT
 import { usePendingWorktree } from "./state/pendingWorktree";
 import { findDirectionalLeafId, type PaneFocusDirection } from "./state/paneGeometry";
 import { useBrowserSessionHydration } from "./state/browserSessionHydration";
+import { markBrowserSessionFailure } from "./state/browserSessionFailures";
 import { preloadWorkspaceSnapshots, useWorkspaceRestore } from "./state/workspaceRestore";
 import { clearHmrWorkspaceState, getHmrWorkspaceState } from "./state/hmrWorkspaceState";
 import { clearWorkspaceSnapshot, getWorkspaceSnapshot, listWorkspaceSnapshots, subscribeWorkspaceSnapshots } from "./state/workspaceSnapshotCache";
@@ -297,13 +303,15 @@ import { layoutSyncHostTransport, useLayoutSync, usePairedLayoutAdapter } from "
 import { publishPersistedLayouts } from "./state/layoutSync";
 import { listPairedProjectWorktrees } from "./state/pairedProjectWorktrees";
 import { useMailUnreadCount } from "./mail/unreadStore";
-import { getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectNotificationWorkspaceLabel, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, LANE_LIFECYCLE_UNDO_MS, pendingLaneLifecycleState, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceState } from "./state/workspaceStore";
+import { getCloseBatchTabIds, getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectNotificationWorkspaceLabel, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, LANE_LIFECYCLE_UNDO_MS, pendingLaneLifecycleState, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceState } from "./state/workspaceStore";
 import { activityStateOfGroup, groupOf, type AttentionBySessionId } from "./lib/attentionGroup";
 
 export { ACTIVE_PROJECT_STORAGE_KEY, PROJECTS_STORAGE_KEY, SIDEBAR_OPEN_STORAGE_KEY };
 const DEFAULT_PROJECT: RegisteredProject = { workspaceId: DEFAULT_WORKSPACE_ID, repoRoot: ".", gitRoot: null };
+// One shared load: the preload and React.lazy must resolve the same module, not import it twice.
+let settingsDialogLoad: Promise<{ default: typeof import("./components/SettingsDialog").SettingsDialog }> | null = null;
 const loadSettingsDialog = () =>
-  import("./components/SettingsDialog").then((m) => ({ default: m.SettingsDialog }));
+  (settingsDialogLoad ??= import("./components/SettingsDialog").then((m) => ({ default: m.SettingsDialog })));
 const SettingsDialog = lazy(loadSettingsDialog);
 const SystemResourcesDialog = lazy(() =>
   import("./components/SystemResourcesDialog").then((m) => ({ default: m.SystemResourcesDialog }))
@@ -1029,6 +1037,33 @@ export function deriveFocusedTerminal(
 /** No daemon judgment yet (or a store double without one): every pane uses groupOf's state mapping. */
 const NO_ATTENTION: AttentionBySessionId = {};
 
+/**
+ * Browser mode's answer to a native shortcut or menu action (by its native action id): a tab
+ * action goes to the Maho shell, a worktree-layout action is dropped. Returns true when Browser
+ * mode took the action, so the caller must not run its handler on the hidden worktree layout.
+ */
+function routeActionToBrowserMode(action: string, mode: ActivityMode): boolean {
+  const mahoAction = routeNativeBrowserModeShortcut(action, mode);
+  if (!mahoAction) return false;
+  // A modal over Browser mode owns the chord: the hidden Maho tab must not close or change.
+  if (mahoAction !== NATIVE_BROWSER_MODE_SWALLOW && !isBrowserModeBlockedByModal()) {
+    window.dispatchEvent(new CustomEvent<BrowserModeShortcutDetail>(BROWSER_MODE_SHORTCUT_EVENT, {
+      detail: { action: mahoAction },
+    }));
+  }
+  return true;
+}
+
+/** App-focused Cmd/Ctrl+D in Browser mode bookmarks the Maho tab on screen, the same as the
+ * page-focused chord; the Maho pane (minimal chrome) answers the bookmark event itself. */
+function bookmarkActiveMahoTab(): void {
+  const browserId = selectActiveBrowserId(browserStore.getState());
+  if (!browserId) return;
+  window.dispatchEvent(new CustomEvent(BROWSER_SHORTCUT_EVENT, {
+    detail: { browserId, action: "bookmark-page" },
+  }) satisfies BrowserShortcutDomEvent);
+}
+
 function publishableBackendSessionId(id: string | null | undefined): string | undefined {
   if (!id || isStandbyBackendSessionId(id)) return undefined;
   return id;
@@ -1045,6 +1080,9 @@ function publishedPaneSessionId(session: TerminalSession | undefined, exited: bo
 
 /** Remote entries address a pane, not just a tab, so a split tab exposes each PTY separately. */
 const REMOTE_PANE_SEPARATOR = "::";
+
+/** How long a host close waits for a create of the same id before it is handled anyway. */
+const PENDING_CREATE_CLOSE_WAIT_MS = 10_000;
 
 export function remotePaneId(tabId: string, leafId: string | null): string {
   return leafId ? `${tabId}${REMOTE_PANE_SEPARATOR}${leafId}` : tabId;
@@ -3037,6 +3075,9 @@ function WorkspaceApp({
   // The Activity Bar's mode: the rail is always visible, so this (not the drawer width) decides what
   // the main area shows. Persisted per window under `ferryx.activity.mode`.
   const [activityMode, setActivityMode] = useState<ActivityMode>(loadActivityMode);
+  // Read by the long-lived native shortcut subscription, which must not resubscribe per mode.
+  const activityModeRef = useRef(activityMode);
+  activityModeRef.current = activityMode;
   // Each mode's drawer remembers its own width. The Browser and Remote Desktop drawers own their
   // resize handles; these read the same keys so their width survives that work.
 
@@ -4226,6 +4267,9 @@ function WorkspaceApp({
     let unlisten: (() => void) | null = null;
     let cancelled = false;
     void onNewTerminalTabMenu(() => {
+      // Browser mode shows no worktree layout, so the macOS monitor's Cmd+T (and the menu item)
+      // opens a Maho tab instead of an invisible terminal tab.
+      if (!activeRemoteHostRef.current && routeActionToBrowserMode("tab-new-browser", activityModeRef.current)) return;
       // Delegate even while a remote host is active: handleAddTerminalTab() refuses with a visible
       // reason, where returning here left the native "New Tab" menu item doing nothing at all.
       handleAddTerminalTab();
@@ -4239,47 +4283,29 @@ function WorkspaceApp({
     };
   }, [handleAddTerminalTab]);
 
-  const closedTabStackRef = useRef(createClosedTabStack());
+  // Shared with Browser mode and persisted (never private tabs), so a closed tab or split pane
+  // can be reopened from either surface and after a restart.
+  const closedTabStackRef = useRef(sharedClosedTabStack());
   const closingTargetsRef = useRef(new Set<string>());
 
-  const performClose = useCallback(
-    (target: CloseTarget) => {
-      const key = target.kind === "pane"
-        ? `pane:${target.tabId}:${target.leafId}`
-        : target.kind === "batch"
-          ? `batch:${target.mode}:${target.tabId}`
-          : `tab:${target.tabId}`;
-      if (closingTargetsRef.current.has(key)) return;
-      closingTargetsRef.current.add(key);
-      const settle = () => closingTargetsRef.current.delete(key);
+  const rememberClosedBrowser = useCallback(
+    (browser: { url?: string; profileId?: string; worktreePath?: string }) => {
+      if (!browser.url) return;
+      closedTabStackRef.current.push({
+        kind: "browser",
+        url: browser.url,
+        profileId: browser.profileId,
+        worktreePath: browser.worktreePath,
+      });
+    },
+    [],
+  );
 
-      if (target.kind === "batch") {
-        const batch = target.mode === "others"
-          ? closeOtherTabs(target.tabId)
-          : target.mode === "right"
-            ? closeTabsToRight(target.tabId)
-            : closeTabsToLeft(target.tabId);
-        void batch.catch(reportRuntimeError).finally(settle);
-        return;
-      }
-
-      // A pane close stays a pane close: the store's `closePane` delegates to `closeTab`
-      // itself when the leaf is the tab's only pane, so promoting here would change which
-      // store command runs for every split-less tab.
-      if (target.kind === "pane") {
-        void closePane(target.tabId, target.leafId).catch(reportRuntimeError).finally(settle);
-        return;
-      }
-
-      const currentState = stateRef.current;
-      const tab = getTabById(currentState, target.tabId);
-      if (tab?.kind === "browser" && tab.url) {
-        closedTabStackRef.current.push({
-          kind: "browser",
-          url: tab.url,
-          profileId: tab.profileId,
-          worktreePath: tab.worktreePath,
-        });
+  const rememberClosedTab = useCallback(
+    (tabId: string) => {
+      const tab = getTabById(stateRef.current, tabId);
+      if (tab?.kind === "browser") {
+        rememberClosedBrowser(tab);
       } else if (tab?.kind === "file") {
         closedTabStackRef.current.push({
           kind: "file",
@@ -4297,9 +4323,55 @@ function WorkspaceApp({
           },
         });
       }
+    },
+    [rememberClosedBrowser],
+  );
+
+  const performClose = useCallback(
+    (target: CloseTarget) => {
+      const key = target.kind === "pane"
+        ? `pane:${target.tabId}:${target.leafId}`
+        : target.kind === "batch"
+          ? `batch:${target.mode}:${target.tabId}`
+          : `tab:${target.tabId}`;
+      if (closingTargetsRef.current.has(key)) return;
+      closingTargetsRef.current.add(key);
+      const settle = () => closingTargetsRef.current.delete(key);
+
+      if (target.kind === "batch") {
+        // Each tab in the batch is reopenable on its own, in the order it was closed.
+        for (const tabId of getCloseBatchTabIds(stateRef.current, target.tabId, target.mode)) {
+          rememberClosedTab(tabId);
+        }
+        const batch = target.mode === "others"
+          ? closeOtherTabs(target.tabId)
+          : target.mode === "right"
+            ? closeTabsToRight(target.tabId)
+            : closeTabsToLeft(target.tabId);
+        void batch.catch(reportRuntimeError).finally(settle);
+        return;
+      }
+
+      // A pane close stays a pane close: the store's `closePane` delegates to `closeTab`
+      // itself when the leaf is the tab's only pane, so promoting here would change which
+      // store command runs for every split-less tab.
+      if (target.kind === "pane") {
+        const tabLayout = getTabLayoutById(stateRef.current, target.tabId);
+        const content = tabLayout?.contentsByLeafId?.[target.leafId];
+        if (content?.kind === "browser") {
+          rememberClosedBrowser(content.browser ?? content);
+        } else if (!content && (!tabLayout || tabLayout.root.type === "leaf")) {
+          // A split-less tab may carry no per-leaf content: closing its only pane closes the tab.
+          rememberClosedTab(target.tabId);
+        }
+        void closePane(target.tabId, target.leafId).catch(reportRuntimeError).finally(settle);
+        return;
+      }
+
+      rememberClosedTab(target.tabId);
       void closeTab(target.tabId).catch(reportRuntimeError).finally(settle);
     },
-    [closeOtherTabs, closePane, closeTab, closeTabsToLeft, closeTabsToRight, reportRuntimeError],
+    [closeOtherTabs, closePane, closeTab, closeTabsToLeft, closeTabsToRight, rememberClosedBrowser, rememberClosedTab, reportRuntimeError],
   );
 
   const requestClose = useCallback(
@@ -4356,6 +4428,12 @@ function WorkspaceApp({
 
   const handleReopenClosedBrowserTab = useCallback(() => {
     if (activeRemoteHostRef.current) return;
+    // Browser mode reopens into the Maho Space on screen, never into the hidden worktree layout.
+    // A file preview on top of the stack has no Browser-mode surface and stays for Worktrees.
+    if (activityModeRef.current === "browser") {
+      void reopenClosedTabInBrowserMode().catch(reportRuntimeError);
+      return;
+    }
     const entry = closedTabStackRef.current.pop();
     if (!entry) return;
     if (entry.kind === "file") {
@@ -4609,9 +4687,12 @@ function WorkspaceApp({
         ladderLength: ladder.length,
         target: describeLadderRow(target),
       });
-      if (target) handleSelectWorktree(target);
+      if (!target) return;
+      // The worktree opens in Worktrees mode; selected from Browser mode it would stay hidden.
+      if (activityModeRef.current === "browser") selectActivityMode("worktrees");
+      handleSelectWorktree(target);
     },
-    [handleSelectWorktree],
+    [handleSelectWorktree, selectActivityMode],
   );
 
   const { settings: terminalSettings, updateSettings: updateTerminalSettings } = useTerminalSettings();
@@ -5522,6 +5603,9 @@ function WorkspaceApp({
     void onCloseTabMenu(() => {
       if (activeRemoteHostRef.current) return;
       if (forwardCapturedRemoteDesktopShortcut("cmdW")) return;
+      // The macOS monitor sends an app-focused Cmd+W here: in Browser mode it closes the Maho
+      // tab on screen, never a pane of the hidden worktree layout.
+      if (routeActionToBrowserMode("tab-close", activityModeRef.current)) return;
       handleCloseActiveSurface();
     }).then((dispose) => {
       if (cancelled) dispose();
@@ -5533,16 +5617,47 @@ function WorkspaceApp({
     };
   }, [handleCloseActiveSurface]);
 
+  // A page asked for a new window or an external scheme (mailto:, tel:, ...) without a proven
+  // user gesture, so the host denied it and asks here instead (the offer listener below). One
+  // prompt per tab, keyed by the tab's id with the URL it offers; the open listener reads it too.
+  const pendingBrowserOffersRef = useRef(new Map<string, { url: string; toastId: string }>());
+  const browserOfferSeqRef = useRef(0);
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void onBrowserOpenRequested((payload) => {
-      if (activeRemoteHostRef.current) return;
+      // The host sends this only to the window that owns the opener tab (emit_to_opener_window),
+      // so this window alone creates the tab or declines it.
+      if (activeRemoteHostRef.current) {
+        // Nothing is created while a remote host owns the window, so the host drops the link
+        // and claim it made for a native new-window tab.
+        if (payload.newBrowserId) {
+          void declineNativePopup(payload.browserId, payload.newBrowserId).catch(reportRuntimeError);
+        }
+        return;
+      }
+      // A broker popup for the URL this tab's prompt offers settles that prompt: the host took
+      // the offer, so one click does not leave a new tab and an "Open in new tab?" prompt.
+      const pendingOffers = pendingBrowserOffersRef.current;
+      const settledOffer = pendingOffers.get(payload.browserId);
+      if (settledOffer?.url === payload.targetUrl) {
+        pendingOffers.delete(payload.browserId);
+        toast.dismiss(settledOffer.toastId);
+      }
+      const newBrowserId = payload.newBrowserId ?? undefined;
       void createBrowserTab(payload.targetUrl, undefined, {
         profileId: payload.profileId,
         worktreePath: payload.worktreePath ?? undefined,
+        // A native new-window tab: the host chose this id (and linked it for a scripted open).
+        browserId: newBrowserId,
         opener: popupOpenerLink(payload),
-      }).catch(reportRuntimeError);
+      }).catch((error: unknown) => {
+        reportRuntimeError(error);
+        // No tab was created, so the host drops the link and claim it made for this id.
+        if (newBrowserId) {
+          void declineNativePopup(payload.browserId, newBrowserId).catch(reportRuntimeError);
+        }
+      });
     }).then((cleanup) => {
       if (disposed) cleanup();
       else unlisten = cleanup;
@@ -5553,21 +5668,131 @@ function WorkspaceApp({
     };
   }, [createBrowserTab, reportRuntimeError]);
 
+  // The offer prompts. Further offers from a tab are dropped while its prompt is up, so a page
+  // cannot swap the URL under the user's cursor or stack prompts.
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    // A popup's own page called window.close(): close the tab the host created for it. That
-    // close path is also what tells the opener its handle is closed, so a library polling
-    // popup.closed sees the cancel instead of waiting forever.
+    const pending = pendingBrowserOffersRef.current;
+    void onBrowserNewWindowOffer((offer) => {
+      // No prompt shows while a remote host owns the window, so the host's slot is freed at once.
+      if (activeRemoteHostRef.current) {
+        void dismissNewWindowOffer(offer.browserId, offer.url).catch(reportRuntimeError);
+        return;
+      }
+      if (pending.has(offer.browserId)) return;
+      // Each prompt has its own id, so taking one down never removes a newer prompt for the tab.
+      browserOfferSeqRef.current += 1;
+      const toastId = `browser-offer:${offer.browserId}:${browserOfferSeqRef.current}`;
+      pending.set(offer.browserId, { url: offer.url, toastId });
+      // Only this prompt's own entry: a late dismiss of a settled prompt must not free a newer one.
+      // Returns whether it removed that entry.
+      const settle = () => {
+        if (pending.get(offer.browserId)?.toastId !== toastId) return false;
+        pending.delete(offer.browserId);
+        return true;
+      };
+      // The host holds one pending offer per tab; a prompt that goes away unanswered frees it.
+      // A prompt already settled (by an answer or the page's own popup) frees nothing, so its
+      // late onDismiss cannot release the slot a newer prompt for the same URL holds.
+      const dismiss = () => {
+        if (settle()) void dismissNewWindowOffer(offer.browserId, offer.url).catch(reportRuntimeError);
+      };
+      const external = offer.schemeKind === "external";
+      const open = () => {
+        settle();
+        if (external) {
+          void openExternalScheme(offer.browserId, offer.url).catch(reportRuntimeError);
+          return;
+        }
+        // Only an external confirm takes the host's offer; a web accept frees it here.
+        void dismissNewWindowOffer(offer.browserId, offer.url).catch(reportRuntimeError);
+        const tabs = [
+          ...stateRef.current.layout.tabs,
+          ...Object.values(stateRef.current.worktreeLayouts ?? {}).flatMap((layout) => layout.tabs),
+        ];
+        const tabId = browserTabIdForBrowserId(tabs, offer.browserId);
+        const opener = tabId ? getTabById(stateRef.current, tabId) : undefined;
+        const source = opener?.kind === "browser" ? opener : undefined;
+        void createBrowserTab(offer.url, undefined, {
+          profileId: source?.profileId,
+          worktreePath: source?.worktreePath,
+        }).catch(reportRuntimeError);
+      };
+      toast(external ? "Open this link in another app?" : "Open in new tab?", {
+        id: toastId,
+        description: offer.url,
+        action: { label: "Open", onClick: open },
+        onDismiss: dismiss,
+        onAutoClose: dismiss,
+      });
+    }).then((cleanup) => {
+      if (disposed) cleanup();
+      else unlisten = cleanup;
+    }).catch(reportRuntimeError);
+    return () => {
+      disposed = true;
+      unlisten?.();
+      // The prompts outlive this listener (a main-webview reload or an effect re-run), so free
+      // the host's slots now and take down the prompts that could no longer be confirmed.
+      for (const [browserId, { url, toastId }] of pending) {
+        toast.dismiss(toastId);
+        void dismissNewWindowOffer(browserId, url).catch(reportRuntimeError);
+      }
+      pending.clear();
+    };
+  }, [createBrowserTab, reportRuntimeError]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    // The host ended a session the person did not close: a popup's page called window.close(),
+    // the CLI or an agent closed the tab, or the Chromium engine reported it closed. The session
+    // must leave everywhere it is shown, while what the person curated (pinned and favorite rows)
+    // is only unloaded and no terminal pane sharing a tab with it is touched.
+    const handleClose = (payload: BrowserCloseRequestedPayload) => {
+      const { browserId } = payload;
+      // A close for a session that was since re-created under this id must not end the new one.
+      if (isSupersededBrowserClose(payload)) return;
+      if (payload.reason === "createFailed" || payload.reason === "engineExited") {
+        // The tab never came up or lost its engine: its row and every pane showing it keep their
+        // place with the error and a retry, and only the dead host session ends so a retry
+        // creates it again.
+        markBrowserSessionFailure(
+          browserStore,
+          browserId,
+          payload.reason === "createFailed" ? "BROWSER_CREATE_FAILED" : "BROWSER_HOST_UNAVAILABLE",
+        );
+        void closeBrowser(browserId, payload.sessionSequence).catch(reportRuntimeError);
+        return;
+      }
+      // browserStore and the workspace store are both this machine's, whatever the window shows:
+      // a paired host on screen keeps its own layout in RemoteHostConnection, so the local layout
+      // still has to drop the session or it comes back to a dead tab.
+      releaseHostClosedBrowserSession(browserId, browserStore);
+      browserTabNavigation.forget(browserId);
+      dispatchWorkspaceAction({ type: "BROWSER_SESSION_GONE", browserId });
+      // Always end the session: the close is idempotent once the host already did, and for a
+      // WebKit popup's window.close() it is what tears the webview down and flips the opener's
+      // popup.closed, wherever (or whether) a layout shows it. The close names the session the
+      // event was for, so a close handled after the wait below timed out cannot end a session the
+      // same id was created again as.
+      void closeBrowser(browserId, payload.sessionSequence).catch(reportRuntimeError);
+    };
     void onBrowserPopupCloseRequested((payload) => {
-      if (activeRemoteHostRef.current) return;
-      const tabs = [
-        ...stateRef.current.layout.tabs,
-        ...Object.values(stateRef.current.worktreeLayouts ?? {}).flatMap((layout) => layout.tabs),
-      ];
-      const tabId = browserTabIdForBrowserId(tabs, payload.browserId);
-      if (!tabId) return;
-      void closeTab(tabId).catch(reportRuntimeError);
+      // A create for this id still on its way may be the session that replaces the closed one;
+      // its answer decides whether this close is stale. The wait is bounded, because a create
+      // that never answers must not hold the close forever, and the close still runs after this
+      // listener is disposed: it only updates module stores and IPC, and no successor listener
+      // would receive the event again.
+      const pending = pendingBrowserCreate(payload.browserId);
+      if (!pending) {
+        handleClose(payload);
+        return;
+      }
+      void withTimeout(pending, PENDING_CREATE_CLOSE_WAIT_MS, "browser create before close")
+        .catch(() => undefined)
+        .then(() => handleClose(payload));
     }).then((cleanup) => {
       if (disposed) cleanup();
       else unlisten = cleanup;
@@ -5576,7 +5801,7 @@ function WorkspaceApp({
       disposed = true;
       unlisten?.();
     };
-  }, [closeTab, reportRuntimeError]);
+  }, [dispatchWorkspaceAction, reportRuntimeError]);
 
   useEffect(() => {
     let disposed = false;
@@ -5589,10 +5814,13 @@ function WorkspaceApp({
         void openExternalUrl(payload.targetUrl).catch(reportRuntimeError);
         return;
       }
-      if (payload.modifier) {
+      // `_blank`, Cmd/Ctrl-click and middle-click ask for a new browsing context; a plain click
+      // stays in the tab it came from.
+      if (payload.modifier || payload.blank || payload.background) {
         void createBrowserTab(payload.targetUrl, undefined, {
           profileId: payload.profileId,
           worktreePath: payload.worktreePath ?? undefined,
+          background: payload.background === true,
         }).catch(reportRuntimeError);
         return;
       }
@@ -5737,7 +5965,10 @@ function WorkspaceApp({
       }
       // The store already holds a live tab for this session (a split pane or a Maho tab), so the
       // session is on screen even when no worktree layout tab needs to be created for it.
-      const adoptedTabId = adoptBrowserSession(payload.browser, payload.workspaceId ?? undefined);
+      // A background popup (CEF `new_background_tab`) joins the strip without taking focus.
+      const adoptedTabId = payload.background
+        ? adoptBrowserSession(payload.browser, payload.workspaceId ?? undefined, { activate: false })
+        : adoptBrowserSession(payload.browser, payload.workspaceId ?? undefined);
       if (!adoptedTabId) {
         toast.warning("Browser tab was not shown: session could not be adopted.");
         void reportBrowserAdoption(payload.browser.browserId, false, "adopt-failed").catch(reportRuntimeError);
@@ -5747,8 +5978,8 @@ function WorkspaceApp({
       // mode, with no layout tab and no reload. Store-only work, so the CLI ack stays inside 3s.
       adoptCliBrowserSession(payload.browser, payload.workspaceId ?? undefined, null, browserStore);
       // Make the adopted session the active tab of its Space, so switching to Browser mode lands
-      // on the page the CLI/agent just opened.
-      focusAdoptedBrowser(payload.browser.browserId, browserStore);
+      // on the page the CLI/agent just opened. A background popup leaves focus where it is.
+      if (!payload.background) focusAdoptedBrowser(payload.browser.browserId, browserStore);
       void reportBrowserAdoption(payload.browser.browserId, true).catch(reportRuntimeError);
     }).then((cleanup) => {
       if (disposed) cleanup();
@@ -5767,8 +5998,16 @@ function WorkspaceApp({
     let unlisten: (() => void) | undefined;
     void onBrowserTabSwitch((payload) => {
       const { browserId } = payload;
-      const resolved = resolveBrowserTabSwitch(browserId, browserStore, stateRef.current.layout);
+      const resolved = resolveBrowserTabSwitch(
+        browserId,
+        browserStore,
+        stateRef.current.layout,
+        activityModeRef.current === "browser",
+      );
       if (resolved.target === "split") {
+        // Only a worktree layout shows this browser (Browser mode has no row for it), and that
+        // layout is hidden behind Browser mode; selected from there it would stay hidden.
+        if (activityModeRef.current === "browser") selectActivityMode("worktrees");
         handleSelectTerminalTab(resolved.tabId);
         if (resolved.leafId) handleContinuityFocusPane(resolved.tabId, resolved.leafId);
         return;
@@ -5875,6 +6114,8 @@ function WorkspaceApp({
     let unlistenSelectTab: (() => void) | null = null;
     let unlistenNextTab: (() => void) | null = null;
     let unlistenPrevTab: (() => void) | null = null;
+    let unlistenCycleNextTab: (() => void) | null = null;
+    let unlistenCyclePrevTab: (() => void) | null = null;
     let unlistenSplitRight: (() => void) | null = null;
     let unlistenSplitDown: (() => void) | null = null;
     let unlistenCmdPalette: (() => void) | null = null;
@@ -5885,14 +6126,19 @@ function WorkspaceApp({
 
     void onSelectTabMenu((digit) => {
       if (activeRemoteHostRef.current) return;
+      // In Browser mode Cmd+N activates Maho tab N, never a tab of the hidden worktree layout.
+      if (routeActionToBrowserMode(`tab-select-${digit}`, activityModeRef.current)) return;
       handleSelectTerminalTabByIndex(digit - 1);
     }).then((dispose) => {
       if (cancelled) dispose();
       else unlistenSelectTab = dispose;
     });
 
+    // Ctrl+Tab reaches these from the macOS monitor; Browser mode walks the Maho switcher
+    // instead of the hidden worktree tabs.
     void onNextTabMenu(() => {
       if (activeRemoteHostRef.current) return;
+      if (routeActionToBrowserMode("tab-next", activityModeRef.current)) return;
       handleCycleTab(1);
     }).then((dispose) => {
       if (cancelled) dispose();
@@ -5901,14 +6147,41 @@ function WorkspaceApp({
 
     void onPrevTabMenu(() => {
       if (activeRemoteHostRef.current) return;
+      if (routeActionToBrowserMode("tab-previous", activityModeRef.current)) return;
       handleCycleTab(-1);
     }).then((dispose) => {
       if (cancelled) dispose();
       else unlistenPrevTab = dispose;
     });
 
+    // Cmd+Shift+] / [ reach these from the macOS monitor; Browser mode steps straight to the
+    // adjacent Maho tab, with no switcher.
+    void onCycleNextTabMenu(() => {
+      if (activeRemoteHostRef.current) return;
+      if (routeActionToBrowserMode("tab-cycle-next", activityModeRef.current)) return;
+      handleCycleTab(1);
+    }).then((dispose) => {
+      if (cancelled) dispose();
+      else unlistenCycleNextTab = dispose;
+    });
+
+    void onCyclePrevTabMenu(() => {
+      if (activeRemoteHostRef.current) return;
+      if (routeActionToBrowserMode("tab-cycle-previous", activityModeRef.current)) return;
+      handleCycleTab(-1);
+    }).then((dispose) => {
+      if (cancelled) dispose();
+      else unlistenCyclePrevTab = dispose;
+    });
+
     void onSplitRightMenu(() => {
       if (activeRemoteHostRef.current) return;
+      // Before the bookmark route: in Browser mode a worktree browser tab is hidden, so Cmd+D
+      // neither splits nor bookmarks it; it bookmarks the Maho tab on screen.
+      if (activityModeRef.current === "browser") {
+        bookmarkActiveMahoTab();
+        return;
+      }
       if (routeSplitEventToBrowserRef.current("right")) return;
       handleSplitActive("horizontal");
     }).then((dispose) => {
@@ -5918,6 +6191,7 @@ function WorkspaceApp({
 
     void onSplitDownMenu(() => {
       if (activeRemoteHostRef.current) return;
+      if (isBrowserModeLayoutAction("split-down", activityModeRef.current)) return;
       if (routeSplitEventToBrowserRef.current("down")) return;
       handleSplitActive("vertical");
     }).then((dispose) => {
@@ -5961,6 +6235,8 @@ function WorkspaceApp({
       unlistenSelectTab?.();
       unlistenNextTab?.();
       unlistenPrevTab?.();
+      unlistenCycleNextTab?.();
+      unlistenCyclePrevTab?.();
       unlistenSplitRight?.();
       unlistenSplitDown?.();
       unlistenCmdPalette?.();
@@ -6020,11 +6296,23 @@ function WorkspaceApp({
     void onBrowserShortcutRequested((payload) => {
       if (activeRemoteHostRef.current) return;
       const action = payload.action;
-      if (action === "tab-next") {
+      // In Browser mode the tab chords belong to the Maho tabs on screen, never to the hidden
+      // worktree layout (a page-focused Cmd+W must not close a terminal pane), and layout-only
+      // chords (split, new terminal, Cmd+1..9) are dropped instead of changing the hidden layout.
+      const mahoAction = routeNativeBrowserModeShortcut(action, activityModeRef.current);
+      if (mahoAction === NATIVE_BROWSER_MODE_SWALLOW) return;
+      if (mahoAction) {
+        if (isBrowserModeBlockedByModal()) return;
+        window.dispatchEvent(new CustomEvent<BrowserModeShortcutDetail>(BROWSER_MODE_SHORTCUT_EVENT, {
+          detail: { action: mahoAction },
+        }));
+        return;
+      }
+      if (action === "tab-next" || action === "tab-cycle-next") {
         handleCycleTab(1);
         return;
       }
-      if (action === "tab-previous") {
+      if (action === "tab-previous" || action === "tab-cycle-previous") {
         handleCycleTab(-1);
         return;
       }
@@ -6139,12 +6427,13 @@ function WorkspaceApp({
    */
   useEffect(() => {
     if (activeRemoteHost) return;
-    const isMac = isMacShortcutPlatform();
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
-      const action = routeBrowserModeShortcut(event, activityMode, isMac);
+      const action = routeBrowserModeShortcut(event, activityMode);
       if (!action) return;
       if (event.target instanceof Element && event.target.closest("[data-shortcut-recorder]")) return;
+      // Settings or another modal over Browser mode: the switcher must not open behind it.
+      if (isBrowserModeBlockedByModal()) return;
       event.preventDefault();
       window.dispatchEvent(new CustomEvent<BrowserModeShortcutDetail>(BROWSER_MODE_SHORTCUT_EVENT, {
         detail: { action },
@@ -6158,6 +6447,22 @@ function WorkspaceApp({
   ]);
   const shortcutHandlers = useMemo(
     () => {
+      // App-focused chords that change the worktree layout (or bookmark its browser tab) do
+      // nothing in Browser mode, where that layout is hidden, and tab chords go to Maho; the same
+      // table as the page-focused native path. Read at keypress, so the memo need not track the mode.
+      const inLayoutMode = (action: string, run: () => void) => () => {
+        if (routeActionToBrowserMode(action, activityModeRef.current)) return;
+        run();
+      };
+      // Mod+D in Browser mode bookmarks the Maho tab on screen (as the page-focused chord does),
+      // whichever of the two Mod+D bindings matched first.
+      const bookmarkInBrowserMode = (run: () => void) => () => {
+        if (activityModeRef.current === "browser") {
+          bookmarkActiveMahoTab();
+          return;
+        }
+        run();
+      };
       if (activeRemoteHost) {
         return {
           // Keep the binding live so the refusal is visible: without a handler the shortcut is
@@ -6169,33 +6474,40 @@ function WorkspaceApp({
         };
       }
       return {
-        "tab.newTerminal": handleAddTerminalTab,
+        // Browser mode answers these chords (or the user's rebinding) on the Maho tabs, the same
+        // as the page-focused native path and the menu: new tab, close tab, command bar.
+        "tab.newTerminal": inLayoutMode("tab-new-browser", handleAddTerminalTab),
         "tab.newChat": chatViewAvailable ? handleNewChatShortcut : undefined,
         "tab.newBrowser": () => void createBrowserTab(newBrowserTabUrl()).catch(reportRuntimeError),
         "tab.reopenClosed": handleReopenClosedBrowserTab,
-        "tab.close": handleCloseActiveSurface,
-        "browser.focusAddress": browserShortcutsActive ? () => dispatchBrowserShortcut("focus-address") : undefined,
+        "tab.close": inLayoutMode("tab-close", handleCloseActiveSurface),
+        "browser.focusAddress": browserShortcutsActive || activityMode === "browser"
+          ? inLayoutMode("focus-address", () => dispatchBrowserShortcut("focus-address"))
+          : undefined,
         "browser.reload": browserShortcutsActive ? () => dispatchBrowserShortcut("reload") : undefined,
         "browser.hardReload": browserShortcutsActive ? () => dispatchBrowserShortcut("reload-hard") : undefined,
         "browser.back": browserShortcutsActive ? () => dispatchBrowserShortcut("back") : undefined,
         "browser.forward": browserShortcutsActive ? () => dispatchBrowserShortcut("forward") : undefined,
         "browser.find": browserShortcutsActive ? () => dispatchBrowserShortcut("find") : undefined,
-        "browser.bookmarkPage": browserShortcutsActive ? () => dispatchBrowserShortcut("bookmark-page") : undefined,
+        "browser.bookmarkPage": browserShortcutsActive ? bookmarkInBrowserMode(() => dispatchBrowserShortcut("bookmark-page")) : undefined,
         "browser.print": browserShortcutsActive && shortcutBrowserId ? () => handleBrowserPrint(shortcutBrowserId) : undefined,
         "browser.zoomIn": browserShortcutsActive && shortcutBrowserId ? () => void handleBrowserZoom(shortcutBrowserId, "in") : undefined,
         "browser.zoomOut": browserShortcutsActive && shortcutBrowserId ? () => void handleBrowserZoom(shortcutBrowserId, "out") : undefined,
         "browser.zoomReset": browserShortcutsActive && shortcutBrowserId ? () => void handleBrowserZoom(shortcutBrowserId, "reset") : undefined,
-        "tab.next": () => handleCycleTab(1),
-        "tab.previous": () => handleCycleTab(-1),
-        "tab.select1": () => handleSelectTerminalTabByIndex(0),
-        "tab.select2": () => handleSelectTerminalTabByIndex(1),
-        "tab.select3": () => handleSelectTerminalTabByIndex(2),
-        "tab.select4": () => handleSelectTerminalTabByIndex(3),
-        "tab.select5": () => handleSelectTerminalTabByIndex(4),
-        "tab.select6": () => handleSelectTerminalTabByIndex(5),
-        "tab.select7": () => handleSelectTerminalTabByIndex(6),
-        "tab.select8": () => handleSelectTerminalTabByIndex(7),
-        "tab.select9": () => handleSelectTerminalTabByIndex(8),
+        // Bare Ctrl+Tab and Ctrl+PageUp/PageDown never reach here in Browser mode (the router above
+        // opens the switcher for them), so whatever chord matched is a direct step: Mod+Shift+] / [,
+        // the terminal-first Alt+PageUp/PageDown, or a user rebinding.
+        "tab.next": inLayoutMode("tab-cycle-next", () => handleCycleTab(1)),
+        "tab.previous": inLayoutMode("tab-cycle-previous", () => handleCycleTab(-1)),
+        "tab.select1": inLayoutMode("tab-select-1", () => handleSelectTerminalTabByIndex(0)),
+        "tab.select2": inLayoutMode("tab-select-2", () => handleSelectTerminalTabByIndex(1)),
+        "tab.select3": inLayoutMode("tab-select-3", () => handleSelectTerminalTabByIndex(2)),
+        "tab.select4": inLayoutMode("tab-select-4", () => handleSelectTerminalTabByIndex(3)),
+        "tab.select5": inLayoutMode("tab-select-5", () => handleSelectTerminalTabByIndex(4)),
+        "tab.select6": inLayoutMode("tab-select-6", () => handleSelectTerminalTabByIndex(5)),
+        "tab.select7": inLayoutMode("tab-select-7", () => handleSelectTerminalTabByIndex(6)),
+        "tab.select8": inLayoutMode("tab-select-8", () => handleSelectTerminalTabByIndex(7)),
+        "tab.select9": inLayoutMode("tab-select-9", () => handleSelectTerminalTabByIndex(8)),
         "workspace.select1": () => handleSelectWorktreeByIndex(0),
         "workspace.select2": () => handleSelectWorktreeByIndex(1),
         "workspace.select3": () => handleSelectWorktreeByIndex(2),
@@ -6205,8 +6517,8 @@ function WorkspaceApp({
         "workspace.select7": () => handleSelectWorktreeByIndex(6),
         "workspace.select8": () => handleSelectWorktreeByIndex(7),
         "workspace.select9": () => handleSelectWorktreeByIndex(8),
-        "terminal.splitRight": () => handleSplitActive("horizontal"),
-        "terminal.splitDown": () => handleSplitActive("vertical"),
+        "terminal.splitRight": bookmarkInBrowserMode(() => handleSplitActive("horizontal")),
+        "terminal.splitDown": inLayoutMode("split-down", () => handleSplitActive("vertical")),
         "terminal.unsplit": handleUnsplitActive,
         "terminal.togglePaneExpanded": handleToggleExpandedActive,
         "terminal.focusNext": browserShortcutsActive ? undefined : () => handleCyclePaneFocus(1),
@@ -6272,11 +6584,13 @@ function WorkspaceApp({
       reportRuntimeError,
       toggleSidebar,
       selectActivityMode,
+      // Only for whether Mod+L has a handler at all; the routing itself reads the ref.
+      activityMode,
     ],
   );
   const { overrides: shortcutOverrides } = useShortcutOverrides();
   const { preset: shortcutPreset } = useShortcutPreset();
-  useShortcuts(shortcutHandlers, { overrides: shortcutOverrides, preset: shortcutPreset });
+  useShortcuts(shortcutHandlers, { overrides: shortcutOverrides, preset: shortcutPreset, browserMode: activityMode === "browser" });
 
   const setupProgressItems = useMemo(() => {
     if (!setupProgressCtx) return [];
@@ -6373,6 +6687,9 @@ function WorkspaceApp({
     // The rail's beside button: put the clicked tab in a pane next to the focused terminal,
     // which is the one thing Browser mode could not do before (it only had fullscreen).
     onOpenBesideTerminal: handleOpenBrowserBeside,
+    // A tab closed in Browser mode ends its session, so no worktree layout may keep (and persist)
+    // a pane for it.
+    onSessionClosed: (browserId) => dispatchWorkspaceAction({ type: "BROWSER_SESSION_GONE", browserId }),
     // The chip's Details reveals the Agent Tasks section, which lives in the drawer. Opening it
     // also persists the drawer, the way selecting a mode with a drawer does.
     onOpenDrawer: isSidebarOpen ? undefined : () => {
@@ -6611,6 +6928,9 @@ function WorkspaceApp({
           workspaceSurfaceVisible ? "flex" : "hidden",
         )}
       >
+        {/* Browser and Remote Desktop hide this surface: its terminals then behave as inactive
+            tabs (attached, no surface, no focus grabs) instead of focusing a hidden input. */}
+        <NativeTerminalVisibilityProvider visible={workspaceSurfaceVisible}>
         <InsecureTransportBanner />
         <RemoteBrowserSharingIndicator
           isSharing={remoteBrowserSharingActive}
@@ -6723,6 +7043,7 @@ function WorkspaceApp({
         ) : activeWorktree ? (
           <TerminalSplitView
             layout={state.layout}
+            workspaceId={activeProject.workspaceId}
             fileTabWorktreePath={activeWorktree.path}
             targetHostPlatform={targetHostPlatform}
             sessions={state.sessions}
@@ -6793,6 +7114,7 @@ function WorkspaceApp({
             {runtimeError ? `Workspace unavailable (${runtimeError.code})` : "No workspace available"}
           </div>
         )}
+        </NativeTerminalVisibilityProvider>
       </main>
       {/* The Transient Mini Pane's slot outside Browser mode: Shift+click on a terminal link peeks
           beside the terminal, in the same right split a worktree browser pane uses. Browser mode
@@ -6828,9 +7150,11 @@ function WorkspaceApp({
         />
       ) : null}
       {isSettingsOpen ? (
+        // The fallback has no data-testid: a placeholder sharing the dialog's test id is matched by
+        // a query and then detached when the lazy module swaps in, one microtask later.
         <Suspense
           fallback={
-            <div data-testid="settings-dialog" role="dialog" aria-label="Settings" className="fixed inset-0 z-50 flex overflow-hidden bg-background">
+            <div role="dialog" aria-label="Settings" className="fixed inset-0 z-50 flex overflow-hidden bg-background">
               <div className="w-[280px] shrink-0 border-r border-border" />
               <div className="min-w-0 flex-1" />
             </div>

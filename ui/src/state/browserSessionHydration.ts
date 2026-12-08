@@ -29,6 +29,7 @@ import {
   type BrowserStoreState,
   type BrowserStoreTab,
 } from "./browserStore";
+import { markBrowserSessionFailure } from "./browserSessionFailures";
 import type { WorkspaceState } from "./workspaceStore";
 
 export const BROWSER_SCROLL_RESTORED_EVENT = "ferryx:browser-scroll-restored";
@@ -350,21 +351,6 @@ export type GlobalHydrationResult = {
   skipped: string[];
 };
 
-/**
- * Marks a tab whose backend session could not be created. `ensureBrowser` runs first, so a tab
- * that is already alive in the host keeps its state; a tab whose session is gone shows its reload
- * affordance instead of throwing through the caller.
- */
-function markTabHydrationFailure(store: BrowserStore, browserId: string, code: string): void {
-  if (!store.getState().tabs[browserId]) return;
-  if (store.getState().tabs[browserId]?.hydrationError === code) return;
-  store.setState((prev) => {
-    const current = prev.tabs[browserId];
-    if (!current || current.hydrationError === code) return prev;
-    return { ...prev, tabs: { ...prev.tabs, [browserId]: { ...current, hydrationError: code } } };
-  });
-}
-
 function applyHydratedSession(store: BrowserStore, browserId: string, browserState: BrowserState | null): void {
   const url = browserState?.url?.trim();
   const title = browserState?.title?.trim();
@@ -439,9 +425,10 @@ export async function hydrateGlobalBrowserStore(
         result.hydrated.push(target.browserId);
       })
       .catch((error: unknown) => {
-        // Structured IPC code only: the message wording is not part of the contract.
+        // Structured IPC code only: the message wording is not part of the contract. The tab is
+        // marked instead of the error throwing through the caller, so its row offers the retry.
         const code = extractBrowserErrorCode(error);
-        markTabHydrationFailure(store, target.browserId, code);
+        markBrowserSessionFailure(store, target.browserId, code);
         result.failed.push({ browserId: target.browserId, code });
       })
       .finally(() => {

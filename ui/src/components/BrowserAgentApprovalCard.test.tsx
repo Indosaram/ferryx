@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BrowserAgentApprovalCard } from "./BrowserAgentApprovalCard";
 import type { BrowserAgentApproval, BrowserAgentOverview } from "../lib/browserAgent";
 import { useNativeTerminalVisibility } from "../lib/nativeTerminalVisibility";
+import { isBrowserModeBlockedByModal } from "../lib/shortcuts";
 
 function NativeSurfaceProbe() {
   return <span data-testid="native-surface-probe">{String(useNativeTerminalVisibility())}</span>;
@@ -93,6 +94,20 @@ describe("BrowserAgentApprovalCard", () => {
     await vi.waitFor(() => expect(agent.resolveBrowserAgentApproval).toHaveBeenCalledWith("a2", "deny"));
   });
 
+  it("allows a native capability for the session", async () => {
+    backend([{ id: "a4", kind: "nativeCapability", controller: controllerId, tool: "browser.focus", expiresInMs: 60_000 }]);
+    render(<BrowserAgentApprovalCard />);
+    fireEvent.click(await screen.findByRole("button", { name: "Allow for this session" }));
+    await vi.waitFor(() => expect(agent.resolveBrowserAgentApproval).toHaveBeenCalledWith("a4", "approveForSession"));
+  });
+
+  it("offers the session approval only for native capabilities", async () => {
+    backend([grant]);
+    render(<BrowserAgentApprovalCard />);
+    await screen.findByRole("button", { name: "Approve" });
+    expect(screen.queryByRole("button", { name: "Allow for this session" })).toBeNull();
+  });
+
   it("names the one file a file capability may use", async () => {
     const capability: BrowserAgentApproval = {
       id: "a3",
@@ -139,5 +154,13 @@ describe("BrowserAgentApprovalCard", () => {
     expect(screen.getByTestId("native-surface-probe")).toHaveTextContent("true");
     await screen.findByTestId("browser-agent-approval");
     await vi.waitFor(() => expect(screen.getByTestId("native-surface-probe")).toHaveTextContent("false"));
+  });
+
+  // F_theme r10: the card is not a modal, so the Browser-mode tab chords stay live while it shows.
+  it("does not block the Browser-mode tab chords while pending", async () => {
+    backend([grant]);
+    render(<BrowserAgentApprovalCard />);
+    await screen.findByTestId("browser-agent-approval");
+    expect(isBrowserModeBlockedByModal()).toBe(false);
   });
 });

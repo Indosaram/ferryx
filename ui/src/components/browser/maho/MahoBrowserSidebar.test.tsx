@@ -26,7 +26,6 @@ import { MahoPinnedSection } from "./MahoPinnedSection";
 import { MahoSidebarFooter } from "./MahoSidebarFooter";
 import { MahoSidebarTopBar } from "./MahoSidebarTopBar";
 import { MahoTodayList } from "./MahoTodayList";
-import { MahoUrlPill } from "./MahoUrlPill";
 import {
   FAVORITE_LIMIT_MESSAGE,
   applyMahoDrop,
@@ -44,8 +43,8 @@ const toastMocks = vi.hoisted(() => ({
 }));
 
 vi.mock("sonner", () => ({ toast: toastMocks, Toaster: () => null }));
-const lifecycleMock = vi.hoisted(() => ({ close: vi.fn(), create: vi.fn() }));
-vi.mock("../../../lib/browserTauri", () => ({ closeBrowser: lifecycleMock.close, createBrowser: lifecycleMock.create }));
+const lifecycleMock = vi.hoisted(() => ({ close: vi.fn(), create: vi.fn(), ensure: vi.fn() }));
+vi.mock("../../../lib/browserTauri", () => ({ closeBrowser: lifecycleMock.close, createBrowser: lifecycleMock.create, ensureBrowser: lifecycleMock.ensure }));
 const menuMock = vi.hoisted(() => ({ open: vi.fn() }));
 vi.mock("../../../lib/nativeMenu", () => ({ openNativePopupMenu: menuMock.open }));
 
@@ -312,6 +311,53 @@ describe("Pinned and folders", () => {
     expect(screen.getByRole("button", { name: "Unload Saved" })).toBeInTheDocument();
   });
 
+  it("marks a row whose session failed and recreates it on activation, keeping the error on failure", async () => {
+    const store = makeStore();
+    addTab(store, "broken", { title: "Broken", section: "pinned" });
+    store.setState((prev) => ({ ...prev, tabs: { ...prev.tabs, broken: { ...prev.tabs.broken, hydrationError: "BROWSER_CREATE_FAILED" } } }));
+    const onActivate = vi.fn();
+    const { container } = withDnd(<MahoPinnedSection store={store} onActivateTab={onActivate} />);
+    const row = () => container.querySelector(".maho-tab-row") as HTMLElement;
+    const main = screen.getByRole("button", { name: "Pinned: Broken" });
+
+    expect(row().getAttribute("data-error")).toBe("BROWSER_CREATE_FAILED");
+    expect(screen.getByTestId("maho-tab-error-broken")).toBeInTheDocument();
+    // A referenced element, not aria-description, which WebKit does not expose to VoiceOver.
+    expect(main).not.toHaveAttribute("aria-description");
+    expect(main).toHaveAccessibleDescription(/retry/);
+    expect(main).not.toHaveAccessibleDescription(/BROWSER_CREATE_FAILED/);
+
+    lifecycleMock.ensure.mockRejectedValueOnce({ code: "BROWSER_CREATE_FAILED" });
+    await act(async () => { fireEvent.click(main); });
+    expect(toastMocks.error).toHaveBeenCalledWith("Could not restore tab");
+    expect(store.getState().tabs.broken.hydrationError).toBe("BROWSER_CREATE_FAILED");
+    expect(onActivate).not.toHaveBeenCalled();
+
+    lifecycleMock.ensure.mockResolvedValueOnce({});
+    await act(async () => { fireEvent.click(main); });
+    expect(lifecycleMock.ensure).toHaveBeenLastCalledWith(expect.objectContaining({ browserId: "broken", url: "https://broken.example.com/", visible: false }));
+    expect(store.getState().tabs.broken.hydrationError).toBeUndefined();
+    expect(main).not.toHaveAttribute("aria-describedby");
+    expect(row().getAttribute("data-error")).toBeNull();
+    expect(screen.queryByTestId("maho-tab-error-broken")).toBeNull();
+    expect(onActivate).toHaveBeenCalledWith("broken");
+  });
+
+  it("marks an errored favorite tile and recreates its session when opened", async () => {
+    const store = makeStore();
+    addTab(store, "fav", { title: "Fav", section: "favorite" });
+    store.setState((prev) => ({ ...prev, tabs: { ...prev.tabs, fav: { ...prev.tabs.fav, hydrationError: "BROWSER_HOST_UNAVAILABLE" } } }));
+    withDnd(<MahoFavoritesGrid store={store} />);
+
+    expect(screen.getByTestId("maho-tab-error-fav")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open Fav" })).toHaveAccessibleDescription(/retry/);
+    lifecycleMock.ensure.mockResolvedValueOnce({});
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Open Fav" })); });
+    expect(lifecycleMock.ensure).toHaveBeenLastCalledWith(expect.objectContaining({ browserId: "fav", visible: false }));
+    expect(store.getState().tabs.fav.hydrationError).toBeUndefined();
+    expect(screen.queryByTestId("maho-tab-error-fav")).toBeNull();
+  });
+
   it("renders the Space icon in the footer dots and the Space header, and retints it from the popover", () => {
     const store = makeStore();
     store.setSpaceIcon(DEFAULT_SPACE_ID, "Rocket");
@@ -465,27 +511,9 @@ describe("Action row", () => {
 });
 
 describe("URL pill, top bar and accessibility", () => {
-  it("shows the clean host, opens the Command Bar, and copies the URL", () => {
-    const store = makeStore();
-    addTab(store, "github", { url: "https://www.github.com/ferryx/ui", title: "GitHub" });
-    const onOpenCommandBar = vi.fn();
-    const onCopyUrl = vi.fn();
-    render(
-      <MahoUrlPill
-        tab={store.getState().tabs.github}
-        onOpenCommandBar={onOpenCommandBar}
-        onCopyUrl={onCopyUrl}
-      />,
-    );
-
+  it("reduces a URL to its clean host", () => {
     expect(displayHost("https://www.github.com/ferryx/ui")).toBe("github.com");
     expect(displayHost("about:blank")).toBe("New Tab");
-
-    fireEvent.click(screen.getByRole("button", { name: "Address: github.com" }));
-    expect(onOpenCommandBar).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(screen.getByRole("button", { name: "Copy URL" }));
-    expect(onCopyUrl).toHaveBeenCalledWith("https://www.github.com/ferryx/ui");
   });
 
   it("keeps address and navigation controls in the contents header, not the sidebar", () => {

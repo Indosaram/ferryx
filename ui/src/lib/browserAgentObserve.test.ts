@@ -11,7 +11,7 @@ import { describe, expect, it } from "vitest";
 
 const SOURCE = readFileSync(resolve(__dirname, "../../../src-tauri/src/browser/agent/observe.js"), "utf8");
 const KEY = "__ferryxAgentTest";
-const FIELDS = ["isolated", "max", "ref", "expect", "action", "check"] as const;
+const FIELDS = ["isolated", "max", "ref", "expect", "action", "check", "mode", "maxChars"] as const;
 
 type ObservedElement = {
   reference: string;
@@ -224,5 +224,50 @@ describe("agent observe.js", () => {
     const result = run({ op: "observe", max: 3 }) as Observation;
     expect(result.elements).toHaveLength(3);
     expect(result.truncated).toBe(true);
+  });
+
+  it("text mode lists headings, landmarks, refs and text in order and never reads values", () => {
+    const { run, act, fingerprint } = page(`
+      <nav><a href="/docs">Docs</a></nav>
+      <main>
+        <h1>Release notes</h1>
+        <p>Version   two adds
+          <b>tabs</b>.</p>
+        <label for="pw">Password</label><input id="pw" type="password" value="ferryx-fixture-password-7f3c9a">
+        <textarea aria-label="Draft">secret draft text</textarea>
+        <div hidden><h2>Hidden heading</h2></div>
+        <script>var leaked = "script-body";</script>
+        <button>Save</button>
+      </main>`);
+    const result = run({ op: "observe", mode: "text", max: 1000 }) as Observation & { text: string };
+    expect(result.ok).toBe(true);
+    const lines = result.text.split("\n");
+    const save = result.elements.find((element) => element.role === "button" && element.name === "Save");
+    const docs = result.elements.find((element) => element.role === "link" && element.name === "Docs");
+    expect(save && docs).toBeTruthy();
+    expect(lines).toEqual([
+      "[nav]",
+      `[${docs!.reference}] link "Docs"`,
+      "[main]",
+      "# Release notes",
+      "Version two adds tabs .",
+      "Password",
+      expect.stringMatching(/^\[.+\] textbox "Password"$/),
+      expect.stringMatching(/^\[.+\] textbox "Draft"$/),
+      `[${save!.reference}] button "Save"`,
+    ]);
+    for (const leaked of ["ferryx-fixture-password-7f3c9a", "secret draft text", "Hidden heading", "script-body"]) {
+      expect(JSON.stringify(result)).not.toContain(leaked);
+    }
+    // A text-mode ref is the same node ref an observe issues, so it can be acted on.
+    expect(act(save!, { type: "click" }, fingerprint(save!))).toEqual({ ok: true });
+  });
+
+  it("text mode stops at maxChars and reports truncation", () => {
+    const { run } = page(Array.from({ length: 50 }, (_, index) => `<p>Paragraph number ${index}</p>`).join(""));
+    const result = run({ op: "observe", mode: "text", maxChars: 100 }) as Observation & { text: string };
+    expect(result.truncated).toBe(true);
+    expect(result.text.length).toBeLessThanOrEqual(100);
+    expect(result.text.startsWith("Paragraph number 0\nParagraph number 1")).toBe(true);
   });
 });

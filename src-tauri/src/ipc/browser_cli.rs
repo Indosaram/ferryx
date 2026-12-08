@@ -55,6 +55,15 @@ pub enum BrowserCliRequest {
     Snapshot {
         browser_id: String,
     },
+    /// The text-mode observe (`snapshot --mode text`): the page in reading order with element
+    /// refs, bounded by `max_chars`. Classified and granted exactly like `Snapshot`.
+    #[serde(rename_all = "camelCase")]
+    SnapshotText {
+        #[serde(alias = "browser_id")]
+        browser_id: String,
+        #[serde(default, alias = "max_chars")]
+        max_chars: Option<u32>,
+    },
     Act {
         request: BrowserAutomationRequest,
     },
@@ -780,13 +789,11 @@ impl RemoteBrowserOperation {
     }
 }
 
-/// Maps a URL policy failure on a remote operation onto the remote error codes:
-/// a scheme denial is a policy refusal, a malformed URL is a bad request.
+/// Maps a URL policy failure on a remote operation onto the remote error codes: a malformed
+/// URL is a bad request. A scheme denial keeps `BROWSER_URL_SCHEME_DENIED`, the local CLI's
+/// code: it refuses this URL, not the driver lease (`BROWSER_FORBIDDEN` would drop it).
 fn remote_url_error_to_ipc(e: IpcError) -> IpcError {
     match e.code {
-        IpcErrorCode::BrowserUrlSchemeDenied => {
-            IpcError::new(IpcErrorCode::Custom("BROWSER_FORBIDDEN".into()), e.message)
-        }
         IpcErrorCode::BrowserUrlInvalid => IpcError::new(
             IpcErrorCode::Custom("BROWSER_INVALID_REQUEST".into()),
             e.message,
@@ -860,22 +867,26 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
     op.validate()?;
     // Direct mutations carry no driver lease or identity fence; only `execute` runs the
     // command guard. They are refused after their parameters were validated.
+    let refused = || {
+        IpcError::new(
+            IpcErrorCode::Custom("BROWSER_FORBIDDEN".into()),
+            "direct remote mutations are refused; use the execute operation with a driver lease",
+        )
+    };
     if matches!(
         op,
         RemoteBrowserOperation::Navigate { .. }
             | RemoteBrowserOperation::Back { .. }
             | RemoteBrowserOperation::Forward { .. }
-            | RemoteBrowserOperation::Reload { .. }
             | RemoteBrowserOperation::Click { .. }
             | RemoteBrowserOperation::Fill { .. }
             | RemoteBrowserOperation::Keypress { .. }
     ) {
-        return Err(IpcError::new(
-            IpcErrorCode::Custom("BROWSER_FORBIDDEN".into()),
-            "direct remote mutations are refused; use the execute operation with a driver lease",
-        ));
+        return Err(refused());
     }
     match op {
+        // A paired remote reloads through the GUI executor's driver path.
+        RemoteBrowserOperation::Reload { .. } => Err(refused()),
         RemoteBrowserOperation::Navigate { browser_id, url } => {
             // A framed remote operation: the Remote URL policy applies (file:// denied).
             // A scheme denial is a policy refusal; a malformed URL stays a bad request.
@@ -900,25 +911,6 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
         RemoteBrowserOperation::Forward { browser_id } => {
             crate::ipc::browser::history_navigation(app, manager, &browser_id, true)?;
             let state = manager.get_state(&browser_id)?;
-            serde_json::to_value(&state)
-                .map_err(|e| IpcError::new(IpcErrorCode::BrowserAutomationFailed, e.to_string()))
-        }
-        RemoteBrowserOperation::Reload { browser_id } => {
-            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-            if crate::browser::cef_engine::is_cef_tab(&browser_id) {
-                let state = manager.begin_reload(&browser_id)?;
-                crate::browser::cef_engine::reload(&browser_id, false)?;
-                return serde_json::to_value(&state).map_err(|e| {
-                    IpcError::new(IpcErrorCode::BrowserAutomationFailed, e.to_string())
-                });
-            }
-            let state = manager.begin_reload(&browser_id)?;
-            let webview = app
-                .get_webview(&state.webview_label)
-                .ok_or_else(|| BrowserError::WebviewNotFound(state.webview_label.clone()))?;
-            webview
-                .reload()
-                .map_err(|e| BrowserError::Internal(e.to_string()))?;
             serde_json::to_value(&state)
                 .map_err(|e| IpcError::new(IpcErrorCode::BrowserAutomationFailed, e.to_string()))
         }
@@ -1290,9 +1282,11 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
                             | crate::browser::remote_service::RemoteServiceError::DesktopReclaimed => {
                                 IpcError::new(IpcErrorCode::Custom("BROWSER_FORBIDDEN".into()), e.to_string())
                             }
-                            crate::browser::remote_service::RemoteServiceError::StaleInstance
-                            | crate::browser::remote_service::RemoteServiceError::StaleGeneration => {
+                            crate::browser::remote_service::RemoteServiceError::StaleInstance => {
                                 IpcError::new(IpcErrorCode::Custom("BROWSER_STALE_IDENTITY".into()), e.to_string())
+                            }
+                            crate::browser::remote_service::RemoteServiceError::StaleGeneration => {
+                                IpcError::new(IpcErrorCode::Custom("BROWSER_STALE_GENERATION".into()), e.to_string())
                             }
                             other => IpcError::new(IpcErrorCode::Custom("BROWSER_EXECUTION_FAILED".into()), other.to_string()),
                         })?;
@@ -1335,7 +1329,7 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
                 let state = manager.get_state(&browser_id)?;
                 if gen_str != &state.generation.to_string() {
                     return Err(IpcError::new(
-                        IpcErrorCode::Custom("BROWSER_STALE_IDENTITY".into()),
+                        IpcErrorCode::Custom("BROWSER_STALE_GENERATION".into()),
                         format!(
                             "Stale document generation: expected {}, got {gen_str}",
                             state.generation
@@ -1758,6 +1752,16 @@ pub enum BrowserCliResponse {
     Snapshot {
         snapshot: BrowserAutomationSnapshot,
     },
+    /// A text-mode observe: refs in `text` act like an element observe's.
+    #[serde(rename_all = "camelCase")]
+    SnapshotText {
+        browser_id: String,
+        generation: u64,
+        url: String,
+        title: String,
+        text: String,
+        truncated: bool,
+    },
     /// `dispatched`/`applied` are flattened into the response; an old client that reads only
     /// `type` still sees `acted`.
     Acted {
@@ -1873,6 +1877,32 @@ pub enum BrowserCliResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         details: Option<serde_json::Value>,
     },
+}
+
+/// Closes a tab for `ferryx browser close` / `tab close`, then tells the GUI the tab is gone the
+/// same way a page's own `window.close()` does, so the window drops its tab row and moves
+/// selection instead of keeping a tab whose session no longer exists.
+#[cfg(feature = "desktop")]
+async fn close_cli_browser_session<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    browser_id: &str,
+) -> BrowserCliResponse {
+    let session_sequence = manager.session_sequence(browser_id);
+    if let Err(error) = close_browser_session(app, manager, browser_id, None).await {
+        return error_response(error);
+    }
+    if let Err(error) = app.emit(
+        crate::browser::guest::BROWSER_CLOSE_REQUESTED_EVENT,
+        crate::browser::model::BrowserCloseRequestedPayload {
+            browser_id: browser_id.to_string(),
+            reason: crate::browser::model::BrowserCloseReason::Closed,
+            session_sequence,
+        },
+    ) {
+        tracing::warn!(%browser_id, %error, "could not tell the GUI a CLI-closed tab is gone");
+    }
+    BrowserCliResponse::Closed
 }
 
 /// Builds the error response for an IPC failure, keeping its code, message and details.
@@ -2326,6 +2356,15 @@ fn remote_browser_error_to_ipc(e: crate::remote::browser_backend::RemoteBrowserE
         RemoteBrowserError::StaleFrame(msg) => {
             IpcError::new(IpcErrorCode::Custom("BROWSER_STALE_FRAME".into()), msg)
         }
+        RemoteBrowserError::StaleIdentity(msg) => {
+            IpcError::new(IpcErrorCode::Custom("BROWSER_STALE_IDENTITY".into()), msg)
+        }
+        RemoteBrowserError::StaleGeneration(msg) => {
+            IpcError::new(IpcErrorCode::Custom("BROWSER_STALE_GENERATION".into()), msg)
+        }
+        // The same typed codes the local CLI answers with for a stale ref and a denied scheme.
+        RemoteBrowserError::StaleRef(msg) => IpcError::new(IpcErrorCode::BrowserStaleRef, msg),
+        RemoteBrowserError::SchemeDenied(msg) => IpcError::new(IpcErrorCode::BrowserUrlSchemeDenied, msg),
         RemoteBrowserError::Forbidden(msg) => {
             IpcError::new(IpcErrorCode::Custom("BROWSER_FORBIDDEN".into()), msg)
         }
@@ -2352,6 +2391,11 @@ fn remote_browser_error_to_ipc(e: crate::remote::browser_backend::RemoteBrowserE
             IpcError::new(IpcErrorCode::Custom("BROWSER_DRIVER_BUSY".into()), msg)
         }
         RemoteBrowserError::RateLimited(msg) => IpcError::new(IpcErrorCode::RateLimited, msg),
+        RemoteBrowserError::DialogBlocking { kind, message } => IpcError::new(
+            IpcErrorCode::BrowserDialogBlocking,
+            format!("A JavaScript {kind} dialog is blocking the page: {message}"),
+        )
+        .with_details(serde_json::json!({ "type": kind, "message": message })),
     }
 }
 
@@ -2775,13 +2819,22 @@ where
 /// CLI reload, matching `cmd_browser_reload` without a hard reload: the GUI toolbar is told
 /// about the loading state, and a failed reload clears `loading` and records the error
 /// instead of leaving the session stuck. The webview is resolved first, so a missing one
-/// leaves the session untouched. An engine (CEF) tab has no webview and reloads in the engine.
+/// leaves the session untouched. An engine (CEF) tab has no webview: it goes through
+/// [`crate::ipc::browser::reload_engine_tab`], which also reopens a tab its engine gave up on.
 #[cfg(feature = "desktop")]
-fn reload_browser_session<R: tauri::Runtime>(
+async fn reload_browser_session<R: tauri::Runtime>(
     app: &AppHandle<R>,
     manager: &Arc<BrowserManager>,
     browser_id: &str,
 ) -> Result<(), IpcError> {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if crate::ipc::browser::reload_engine_tab(app, manager, browser_id, false).await?.is_some() {
+        return Ok(());
+    }
+    // As in `cmd_browser_reload`: after a failed load the failed address is loaded again.
+    if let Some(url) = manager.failed_load_url(browser_id)? {
+        return crate::ipc::browser::navigate_browser_session(app, manager, browser_id, &url).await;
+    }
     let emit_state = |state: &crate::browser::BrowserState| {
         let _ = app.emit(
             crate::ipc::browser::BROWSER_STATE_CHANGED_EVENT,
@@ -2802,13 +2855,6 @@ fn reload_browser_session<R: tauri::Runtime>(
         }
         BrowserError::NavigationFailed(message).into()
     };
-    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    if crate::browser::cef_engine::is_cef_tab(browser_id) {
-        let state = manager.begin_reload(browser_id)?;
-        emit_state(&state);
-        return crate::browser::cef_engine::reload(browser_id, false)
-            .map_err(|error| reload_failed(error.to_string()));
-    }
     let label = manager.get_webview_label(browser_id)?;
     let webview = app
         .get_webview(&label)
@@ -2820,12 +2866,58 @@ fn reload_browser_session<R: tauri::Runtime>(
         .map_err(|error| reload_failed(error.to_string()))
 }
 
+/// A text-mode observe. The refs it names are recorded exactly like an element observe's, so
+/// `act` accepts them at the returned generation; text and names are redacted the same way.
+#[cfg(feature = "desktop")]
+pub(crate) async fn browser_text_snapshot<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    browser_id: String,
+    max_chars: Option<u32>,
+) -> Result<BrowserCliResponse, IpcError> {
+    use crate::browser::agent::{observe, page, redact};
+    let state = manager.get_state(&browser_id)?;
+    let isolated = page::agent_world_isolated(&browser_id);
+    let script = observe::observe_text_script(isolated, max_chars);
+    let raw = page::eval_agent(app, manager, &browser_id, script).await?;
+    let observation = observe::parse_observation(&raw)?;
+    manager.record_observed_refs(
+        &browser_id,
+        state.generation,
+        observation
+            .elements
+            .iter()
+            .map(|element| (element.reference.clone(), element.fingerprint()))
+            .collect(),
+    )?;
+    Ok(BrowserCliResponse::SnapshotText {
+        browser_id,
+        generation: state.generation,
+        url: redact::redact_url(&observation.url),
+        title: redact::redact_text(&observation.title).into_owned(),
+        text: redact::redact_text(&observation.text).into_owned(),
+        truncated: observation.truncated,
+    })
+}
+
 #[cfg(feature = "desktop")]
 async fn execute_request<R: tauri::Runtime>(
     app: &AppHandle<R>,
     manager: &Arc<BrowserManager>,
     request: BrowserCliRequest,
 ) -> BrowserCliResponse {
+    // Every request here is an agent or CLI command (pipe and MCP arrive the same way); one
+    // that drives a tab starts its dialog capture, a close does not.
+    if let Ok(crate::browser::agent::Classification {
+        tool,
+        target: crate::browser::agent::Target::Browser(browser_id),
+        ..
+    }) = crate::browser::agent::classify_cli(&request)
+    {
+        if tool != crate::browser::agent::ToolId::Close {
+            crate::ipc::browser::arm_agent_dialogs(&browser_id).await;
+        }
+    }
     match request {
         BrowserCliRequest::Vault { browser_id, action } => {
             match crate::browser::agent::service::execute_vault(app, manager, &browser_id, action)
@@ -2872,6 +2964,12 @@ async fn execute_request<R: tauri::Runtime>(
                 Err(error) => error_response(error),
             }
         }
+        BrowserCliRequest::SnapshotText { browser_id, max_chars } => {
+            match browser_text_snapshot(app, manager, browser_id, max_chars).await {
+                Ok(response) => response,
+                Err(error) => error_response(error),
+            }
+        }
         BrowserCliRequest::Act { mut request } => {
             // A postcondition wait is bounded like `wait`, inside the CLI's response timeout.
             request.postcondition = request.postcondition.map(clamp_cli_wait_condition);
@@ -2904,6 +3002,7 @@ async fn execute_request<R: tauri::Runtime>(
                     let payload = BrowserSessionCreatedPayload {
                         browser: state.clone(),
                         workspace_id,
+                        background: false,
                     };
                     // The waiter must exist before the GUI can answer this event.
                     let adoption_rx = crate::browser::adoption::expect(&state.browser_id);
@@ -2914,7 +3013,7 @@ async fn execute_request<R: tauri::Runtime>(
                         crate::browser::adoption::forget(&state.browser_id);
                         // The session exists but no tab will own it: do not leave it behind.
                         if let Err(close_error) =
-                            close_browser_session(app, manager, &state.browser_id).await
+                            close_browser_session(app, manager, &state.browser_id, None).await
                         {
                             tracing::warn!(browser_id = %state.browser_id, error = %close_error.message, "could not close an undelivered browser session");
                         }
@@ -2959,16 +3058,13 @@ async fn execute_request<R: tauri::Runtime>(
             }
         }
         BrowserCliRequest::Reload { browser_id } => {
-            match reload_browser_session(app, manager, &browser_id) {
+            match reload_browser_session(app, manager, &browser_id).await {
                 Ok(()) => BrowserCliResponse::Navigated,
                 Err(error) => error_response(error),
             }
         }
         BrowserCliRequest::Close { browser_id } => {
-            match close_browser_session(app, manager, &browser_id).await {
-                Ok(()) => BrowserCliResponse::Closed,
-                Err(error) => error_response(error),
-            }
+            close_cli_browser_session(app, manager, &browser_id).await
         }
         BrowserCliRequest::Identify => BrowserCliResponse::Identified {
             browser: identify_browser_session(manager),
@@ -3121,6 +3217,7 @@ async fn execute_request<R: tauri::Runtime>(
                     let payload = BrowserSessionCreatedPayload {
                         browser: state.clone(),
                         workspace_id,
+                        background: false,
                     };
                     // The waiter must exist before the GUI can answer this event.
                     let adoption_rx = crate::browser::adoption::expect(&state.browser_id);
@@ -3131,7 +3228,7 @@ async fn execute_request<R: tauri::Runtime>(
                         crate::browser::adoption::forget(&state.browser_id);
                         // The session exists but no tab will own it: do not leave it behind.
                         if let Err(close_error) =
-                            close_browser_session(app, manager, &state.browser_id).await
+                            close_browser_session(app, manager, &state.browser_id, None).await
                         {
                             tracing::warn!(browser_id = %state.browser_id, error = %close_error.message, "could not close an undelivered browser session");
                         }
@@ -3252,10 +3349,7 @@ async fn execute_request<R: tauri::Runtime>(
                 }
             };
 
-            match close_browser_session(app, manager, &target_id).await {
-                Ok(()) => BrowserCliResponse::Closed,
-                Err(error) => error_response(error),
-            }
+            close_cli_browser_session(app, manager, &target_id).await
         }
         BrowserCliRequest::StateSave {
             browser_id,
@@ -5336,7 +5430,7 @@ mod tests {
             .expect_err("remote navigate to a local file must be refused");
         assert_eq!(
             ipc_error_code_string(err.code.clone()),
-            "BROWSER_FORBIDDEN",
+            "BROWSER_URL_SCHEME_DENIED",
             "{err:?}"
         );
         assert_eq!(manager.get_state(&state.browser_id).unwrap().url, state.url);
@@ -7061,6 +7155,52 @@ mod tests {
         }
     }
 
+    /// D9: the first CLI command that drives a Chromium tab arms its dialog capture, once; the
+    /// commands after it do not arm again.
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn the_first_cli_command_on_an_engine_tab_arms_dialog_capture_once() {
+        use ferryx_browser_engine_protocol::{Command as EngineCommand, Event as EngineEvent};
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let recorded = Arc::clone(&calls);
+        crate::browser::cef_engine::fake::install(
+            "cli-arms-profile",
+            &["cli-arms"],
+            Arc::new(move |line: &str| {
+                let Some(EngineCommand::Devtools { tab, id, method, params }) = EngineCommand::parse(line) else {
+                    return Some(Vec::new());
+                };
+                let params: serde_json::Value = serde_json::from_str(&params).expect("CDP params are JSON");
+                recorded.lock().unwrap().push((method, params));
+                let result = serde_json::json!({ "identifier": "1", "result": { "type": "undefined" } }).to_string();
+                Some(vec![EngineEvent::Devtools { tab, id, ok: true, result }.to_line()])
+            }),
+        );
+        for _ in 0..2 {
+            let response = execute_request(
+                app.handle(),
+                &manager,
+                BrowserCliRequest::Eval { browser_id: "cli-arms".into(), script: "void 0".into() },
+            )
+            .await;
+            assert!(matches!(response, BrowserCliResponse::Evaluated { .. }), "{response:?}");
+        }
+        let calls = calls.lock().unwrap().clone();
+        let methods: Vec<&str> = calls.iter().map(|(method, _)| method.as_str()).collect();
+        // Arming (install + run in the current document), then the two evals.
+        assert_eq!(
+            methods,
+            ["Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate", "Runtime.evaluate", "Runtime.evaluate"]
+        );
+        assert!(calls[0].1["source"].as_str().unwrap_or_default().contains("__ferryxDialogCapture"));
+        crate::browser::cef_engine::fake::remove("cli-arms-profile");
+        crate::browser::agent::cef_backend::forget("cli-arms");
+    }
+
     #[tokio::test]
     async fn tab_switch_reports_an_out_of_range_index() {
         // Given two tabs, when the CLI asks for index 5, then the range check answers with the
@@ -7384,6 +7524,37 @@ mod tests {
         );
     }
 
+    /// R3: `ferryx browser reload` on a tab its crashed engine gave up on goes to the reopen,
+    /// like the desktop Reload button, instead of failing with a missing webview. With no
+    /// engine to reopen it in (this test), the load ends with the reason.
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn cli_reload_of_a_gone_engine_tab_reopens_it() {
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        let state = register_remote_session(&manager, "b-reload-gone");
+        manager
+            .set_engine(&state.browser_id, crate::browser::BrowserEngine::Chromium)
+            .expect("engine");
+        let resp = execute_request(
+            app.handle(),
+            &manager,
+            BrowserCliRequest::Reload {
+                browser_id: state.browser_id.clone(),
+            },
+        )
+        .await;
+        let BrowserCliResponse::Error { code, message, .. } = &resp else {
+            panic!("no engine to reopen the tab in: {resp:?}");
+        };
+        assert_ne!(code, "WEBVIEW_NOT_FOUND", "{resp:?}");
+        let after = manager.get_state(&state.browser_id).expect("state");
+        assert!(after.generation > state.generation, "the reload started a load");
+        assert!(!after.loading, "the reopen failure ends the load");
+        assert_eq!(after.load_error.as_deref(), Some(message.as_str()));
+        assert!(!crate::browser::cef_engine::is_opening(&state.browser_id));
+    }
+
     #[tokio::test]
     async fn f8_cli_reload_reports_state_and_leaves_a_missing_webview_session_untouched() {
         use tauri::Listener;
@@ -7608,6 +7779,22 @@ mod tests {
         assert_eq!(ipc_error_code_string(busy.code), "BROWSER_DRIVER_BUSY");
         let limited = remote_browser_error_to_ipc(RemoteBrowserError::RateLimited("slow".into()));
         assert_eq!(ipc_error_code_string(limited.code), "RATE_LIMITED");
+        let stale = remote_browser_error_to_ipc(RemoteBrowserError::StaleIdentity("recreated".into()));
+        assert_eq!(ipc_error_code_string(stale.code), "BROWSER_STALE_IDENTITY");
+        let navigated = remote_browser_error_to_ipc(RemoteBrowserError::StaleGeneration("navigated".into()));
+        assert_eq!(ipc_error_code_string(navigated.code), "BROWSER_STALE_GENERATION");
+        // A stale ref and a denied scheme keep the local CLI's own codes, never BROWSER_FORBIDDEN.
+        let stale_ref = remote_browser_error_to_ipc(RemoteBrowserError::StaleRef("changed".into()));
+        assert_eq!(ipc_error_code_string(stale_ref.code), "BROWSER_STALE_REF");
+        assert_eq!(ipc_error_code_string(IpcError::from(crate::browser::BrowserError::AutomationSnapshotStale).code), "BROWSER_STALE_REF");
+        let denied = remote_browser_error_to_ipc(RemoteBrowserError::SchemeDenied("file:".into()));
+        assert_eq!(ipc_error_code_string(denied.code), "BROWSER_URL_SCHEME_DENIED");
+        let blocked = remote_browser_error_to_ipc(RemoteBrowserError::DialogBlocking {
+            kind: "alert".into(),
+            message: "Saved".into(),
+        });
+        assert_eq!(blocked.details, Some(serde_json::json!({ "type": "alert", "message": "Saved" })));
+        assert_eq!(ipc_error_code_string(blocked.code), "BROWSER_DIALOG_BLOCKING");
     }
 
     /// A request for an item must never answer "is this string the stored password?". The reply to

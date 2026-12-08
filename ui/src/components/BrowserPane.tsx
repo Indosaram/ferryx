@@ -13,6 +13,7 @@ import {
   clearBrowserFind,
   downloadBrowserUrlToFolder,
   downloadBrowserUrlWithSession,
+  ensureBrowser,
   extractBrowserErrorCode,
   findBrowser,
   focusBrowser,
@@ -20,6 +21,7 @@ import {
   listBrowsers,
   onBrowserDownloadRequested,
   onBrowserDownloadUpdated,
+  onBrowserEngineCrashed,
   onBrowserShortcutRequested,
   openExternalUrl,
   type BrowserDisplayError,
@@ -31,17 +33,20 @@ import {
 } from "../lib/browserTauri";
 import {
   BROWSER_LIBRARY_OPEN_EVENT,
+  addBookmark,
+  deleteBookmark,
+  findBookmarkByUrl,
   useBookmarks,
   type BrowserLibraryOpenDetail,
 } from "../lib/browserLibrary";
-import { PRIVATE_BROWSER_PROFILE, useBrowserSettings } from "../lib/browserSettings";
+import { isPrivateBrowserProfileId, useBrowserSettings } from "../lib/browserSettings";
 import { goBackInBrowserTab, goForwardInBrowserTab, useBrowserTabNavigation } from "../lib/browserTabNavigation";
 import {
   browserViewportCoordinator,
   type BrowserViewportHandle,
   type BrowserViewportOperation,
 } from "../lib/browserViewportCoordinator";
-import { useNativeTerminalVisibility } from "../lib/nativeTerminalVisibility";
+import { useNativeSurfaceUnobstructed } from "../lib/nativeTerminalVisibility";
 import { BrowserToolbar } from "./BrowserToolbar";
 import { BrowserBookmarkBar } from "./BrowserBookmarkBar";
 import { BrowserLibraryPanel, type BrowserLibraryOpenRequest, type BrowserLibraryView } from "./BrowserLibraryPanel";
@@ -49,13 +54,18 @@ import { BrowserSignInHandoffBar } from "./BrowserSignInHandoffBar";
 import { BrowserDownloadsShelf } from "./BrowserDownloadsShelf";
 import { BrowserEngineFallbackNotice } from "./BrowserEngineFallbackNotice";
 import { BrowserMediaCaptureIndicator, BrowserPermissionPrompts } from "./BrowserPermissionPrompt";
+import { BrowserChallengeBar } from "./BrowserChallengeBar";
 import { onBrowserFindResult } from "../lib/browserSystem";
 import { browserErrorText } from "../lib/browserErrorText";
 import { BrowserVaultBar } from "./BrowserVaultBar";
-import type { BrowserTab } from "../lib/types";
+import { recoverBrowserSession, useBrowserSessionFailure } from "../state/browserSessionFailures";
+import { browserStore } from "../state/browserStore";
+import type { BrowserLoadErrorCode, BrowserTab } from "../lib/types";
 
 interface BrowserPaneProps {
   tab: BrowserTab;
+  /** The workspace whose layout shows this pane; reopening its session registers it there. */
+  workspaceId?: string;
   visible?: boolean;
   onNavigate: (url: string) => void;
   onReload: (options?: BrowserReloadOptions) => void;
@@ -79,7 +89,23 @@ type BrowserStateChangedPayload = {
   canGoForward: boolean;
   zoomFactor: number;
   loadError?: string | null;
+  loadErrorCode?: BrowserLoadErrorCode | null;
+  /** The address the load failure is for; a page-started load can fail before `url` changes. */
+  failedUrl?: string | null;
+  privateProfileDegraded?: boolean;
   engine?: BrowserTab["engine"];
+};
+
+/** What the load-error panel says for each host code; an unknown code shows the host's message. */
+const LOAD_ERROR_TEXT: Record<string, { title: string; hint: string }> = {
+  dns: { title: "This site can't be found", hint: "The server's address didn't resolve. Check the spelling or your DNS." },
+  "connection-refused": { title: "The site refused to connect", hint: "Nothing is listening at this address. Is the server running?" },
+  timeout: { title: "The site took too long to respond", hint: "The server accepted the request but never answered." },
+  offline: { title: "You're offline", hint: "Check your network connection and try again." },
+  tls: { title: "The secure connection failed", hint: "The site's certificate is invalid or the TLS handshake failed." },
+  ats: { title: "Insecure connection blocked", hint: "macOS only allows this site over HTTPS." },
+  "not-found": { title: "The page doesn't exist", hint: "The file or address could not be found." },
+  network: { title: "A network error stopped the page", hint: "The connection dropped before the page loaded." },
 };
 
 /** The pane's download row exists only while a download needs the user: an offer to answer, or a
@@ -126,6 +152,7 @@ function nextSurfaceId(): string {
 
 export function BrowserPane({
   tab,
+  workspaceId,
   visible = true,
   onNavigate,
   onReload,
@@ -147,6 +174,17 @@ export function BrowserPane({
   surfacePriorityRef.current = surfacePriority;
   const findInputRef = useRef<HTMLInputElement>(null);
   const [liveTab, setLiveTab] = useState<BrowserTab>(tab);
+  // Host-only state the tab model does not carry: the typed load failure and the private-store
+  // fallback arrive on `browser_state_changed`, the crash on `browser_engine_crashed`.
+  const [loadErrorCode, setLoadErrorCode] = useState<BrowserLoadErrorCode | null>(null);
+  // The address Retry loads again; the panel names it instead of the page still on screen.
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const [privateProfileDegraded, setPrivateProfileDegraded] = useState(false);
+  const [engineCrash, setEngineCrash] = useState<{ willRetry: boolean } | null>(null);
+  // The host ended this session because it never came up or lost its engine; the pane keeps its
+  // place in the layout and offers to recreate the session instead of driving a dead surface.
+  const sessionFailure = useBrowserSessionFailure(tab.browserId);
+  const pageFailed = Boolean(liveTab.loadError || loadErrorCode || sessionFailure);
   // Mod+L reaches Ferryx while Ferryx has keyboard focus; a Chromium tab draws its own address
   // bar, so the engine focuses that one.
   const isChromiumRef = useRef(liveTab.engine === "chromium");
@@ -191,11 +229,25 @@ export function BrowserPane({
   // response for a superseded or cleared query must not overwrite the current result.
   const findRequestSeqRef = useRef(0);
   // Native child webviews live above the WKWebView on macOS, so DOM z-index cannot cover them.
-  // The browser surface must yield (hide) whenever a global modal/search surface is mounted, then
-  // be restored only if this owner is itself visible. Mirrors NativeTerminalPane's occlusion fix.
-  const surfaceVisible = useNativeTerminalVisibility();
+  // The browser surface must yield (hide) whenever a modal/search surface or a popover over this
+  // pane is mounted, then be restored only if this owner is itself visible. A popover elsewhere
+  // on screen leaves it alone.
+  const surfaceVisible = useNativeSurfaceUnobstructed(containerRef);
   const maskAwareVisible = visible && surfaceVisible && libraryView === null;
   const showBrandedChrome = chromeMode !== "maho-minimal";
+  const showBrandedChromeRef = useRef(showBrandedChrome);
+  showBrandedChromeRef.current = showBrandedChrome;
+  const toggleBookmarkRef = useRef(async () => undefined as void);
+  toggleBookmarkRef.current = async () => {
+    if (!/^(https?|file):/i.test(liveTab.url)) return;
+    const existing = findBookmarkByUrl(bookmarkTree, liveTab.url);
+    try {
+      if (existing) await deleteBookmark(existing.id);
+      else await addBookmark(liveTab.title?.trim() || liveTab.url, liveTab.url);
+    } catch (error) {
+      setPaneAlert({ action: "Bookmark", code: parseErrorCode(error) });
+    }
+  };
   // A Chromium tab draws its own toolbar, whose back/forward only knows the engine's history.
   // After a restart that history is empty, so the tab's saved stack is offered here and the
   // back/forward shortcuts (which the hidden Ferryx toolbar would handle) are served by the pane.
@@ -217,6 +269,10 @@ export function BrowserPane({
     if (previous === tab) return;
     if (previous.browserId !== tab.browserId) {
       setLiveTab(tab);
+      setLoadErrorCode(null);
+      setFailedUrl(null);
+      setPrivateProfileDegraded(false);
+      setEngineCrash(null);
       return;
     }
     const changed: Partial<BrowserTab> = {};
@@ -295,6 +351,11 @@ export function BrowserPane({
         engine: payload.engine ?? current.engine,
         loadError: payload.loadError ?? null,
       }));
+      setLoadErrorCode(payload.loadErrorCode ?? null);
+      setFailedUrl(payload.failedUrl || null);
+      setPrivateProfileDegraded(Boolean(payload.privateProfileDegraded));
+      // A restarted engine reports its reopened tab, which ends the crash notice.
+      setEngineCrash(null);
       // History is recorded host-side from the same state change (both engines), and never for
       // private-profile tabs; see src-tauri/src/browser/library/recorder.rs.
     };
@@ -317,6 +378,24 @@ export function BrowserPane({
   }, [tab.browserId]);
 
   useEffect(() => {
+    let disposed = false;
+    let unlisten: UnlistenFn | undefined;
+    void onBrowserEngineCrashed((payload) => {
+      if (!payload.tabs.some((crashed) => crashed.browserId === tab.browserId)) return;
+      setEngineCrash({ willRetry: payload.willRetry });
+    }).then((cleanup) => {
+      if (disposed) cleanup();
+      else unlisten = cleanup;
+    }).catch((error: unknown) => {
+      if (!disposed) setPaneAlert({ action: "Chromium crash updates", code: parseErrorCode(error) });
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [tab.browserId]);
+
+  useEffect(() => {
     const openFind = (action: BrowserShortcutAction) => {
       if ((action === "back" || action === "forward") && chromiumEngineRef.current) {
         runHistoryStepRef.current(action === "forward");
@@ -326,8 +405,18 @@ export function BrowserPane({
       setFindOpen(true);
       setFindError(null);
     };
+    // Without the Ferryx toolbar (Maho's minimal chrome, or a Chromium tab) nothing else answers
+    // the address and bookmark chords, so the pane routes them itself.
     const focusChromiumAddress = (action: BrowserShortcutAction) => {
-      if (action !== "focus-address" || !isChromiumRef.current) return;
+      if (action === "bookmark-page" && (!showBrandedChromeRef.current || isChromiumRef.current)) {
+        void toggleBookmarkRef.current();
+        return;
+      }
+      if (action !== "focus-address") return;
+      // Maho's minimal chrome: App routes Mod+L to the Command Bar in Browser mode, and the Mini
+      // card focuses its own Address field outside it.
+      if (!showBrandedChromeRef.current) return;
+      if (!isChromiumRef.current) return;
       void focusBrowser(tab.browserId, { address: true }).catch((error: unknown) => {
         setPaneAlert({ action: "Focus address bar", code: parseErrorCode(error) });
       });
@@ -411,7 +500,7 @@ export function BrowserPane({
   }, [tab.browserId]);
 
   // Open tabs for the omnibox "switch to tab" rows; private tabs are never offered elsewhere.
-  const isPrivatePane = tab.profileId === PRIVATE_BROWSER_PROFILE.id;
+  const isPrivatePane = isPrivateBrowserProfileId(tab.profileId);
   useEffect(() => {
     if (!visible) return;
     let disposed = false;
@@ -420,10 +509,10 @@ export function BrowserPane({
       .then((sessions) => {
         if (disposed || !Array.isArray(sessions)) return;
         setOpenTabs(sessions
-          .filter((session) => isPrivatePane || session.profileId !== PRIVATE_BROWSER_PROFILE.id)
+          .filter((session) => isPrivatePane || !isPrivateBrowserProfileId(session.profileId))
           .map((session) => ({ browserId: session.browserId, url: session.url, title: session.title ?? null })));
       })
-      .catch(() => undefined);
+      .catch((error: unknown) => console.warn("Listing open browser tabs failed", error));
     return () => {
       disposed = true;
     };
@@ -463,9 +552,9 @@ export function BrowserPane({
         if (!inside) return;
         const paths = event.payload.paths ?? [];
         if (paths.length === 0) return;
-        void invoke("cmd_browser_drop_paths", { paths, x, y }).catch(
-          () => false,
-        );
+        void invoke("cmd_browser_drop_paths", { paths, x, y }).catch((error: unknown) => {
+          if (!disposed) setPaneAlert({ action: "Drop files", code: parseErrorCode(error) });
+        });
       },
     )
       .then((off) => {
@@ -511,7 +600,7 @@ export function BrowserPane({
       });
     };
 
-    if (!maskAwareVisible || liveTab.loadError) {
+    if (!maskAwareVisible || pageFailed) {
       const hideCurrent = () => {
         const handle = viewportRef.current;
         if (handle) void handle.hide(reportFailure);
@@ -600,7 +689,22 @@ export function BrowserPane({
       // Hiding is the owner's release, not this effect's cleanup: an effect re-run must never
       // hide a surface another pane already claimed.
     };
-  }, [liveTab.loadError, tab.browserId, maskAwareVisible]);
+  }, [pageFailed, tab.browserId, maskAwareVisible]);
+
+  // `ensureBrowser`, not a plain create: the host refuses to create an id it still has, and a
+  // failure can outlive the session it described.
+  const reopenSession = () => {
+    void recoverBrowserSession(browserStore, tab.browserId, () => ensureBrowser({
+      browserId: tab.browserId,
+      url: liveTab.url || tab.url,
+      profile: tab.profileId,
+      ...(workspaceId ? { workspaceId } : {}),
+      worktreePath: tab.worktreePath,
+      visible: false,
+    }))
+      .then(() => setPaneAlert((current) => (current?.action === "Reopen tab" ? null : current)))
+      .catch((error: unknown) => setPaneAlert({ action: "Reopen tab", code: parseErrorCode(error) }));
+  };
 
   const retryBoundsAndVisibility = () => {
     setDisplayError(null);
@@ -778,6 +882,7 @@ export function BrowserPane({
           <BrowserMediaCaptureIndicator browserId={tab.browserId} />
         </div>
         <BrowserPermissionPrompts browserId={tab.browserId} />
+        <BrowserChallengeBar browserId={tab.browserId} />
         <BrowserSignInHandoffBar tab={liveTab} />
         {findOpen ? (
           <div className="flex items-center gap-1.5 border-b border-border bg-popover px-3 py-1.5" data-testid="browser-find-bar">
@@ -816,7 +921,7 @@ export function BrowserPane({
             <Download className="size-3.5 shrink-0" />
             <span className="min-w-0 flex-1 truncate">Download {suggestedDownloadName(downloadUrl)}</span>
             {downloadNeedsConfirmation ? (
-              <span className="text-amber-500" data-testid="browser-download-needs-confirmation">
+              <span className="text-status-warning" data-testid="browser-download-needs-confirmation">
                 Needs confirmation: the page started this without a click
               </span>
             ) : null}
@@ -845,9 +950,45 @@ export function BrowserPane({
           </div>
         ) : null}
         <BrowserEngineFallbackNotice browserId={tab.browserId} />
-        {showBrandedChrome ? (
-          <BrowserVaultBar browserId={liveTab.browserId} url={liveTab.url} loading={Boolean(liveTab.loading)} />
+        {engineCrash ? (
+          <div
+            role="alert"
+            data-testid="browser-engine-crashed"
+            className="flex items-center gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-xs text-destructive"
+          >
+            <CircleAlert className="size-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 truncate">
+              {engineCrash.willRetry ? "Chromium crashed. Restoring this tab…" : "Chromium crashed and this tab could not be restored."}
+            </span>
+            {engineCrash.willRetry ? null : (
+              <button
+                type="button"
+                onClick={() => {
+                  setEngineCrash(null);
+                  onReload();
+                }}
+                className="flex items-center gap-1 rounded border border-destructive/30 px-2 py-0.5 text-xs hover:bg-destructive/20"
+                data-testid="browser-engine-crashed-reload"
+              >
+                <RefreshCw className="size-3" /> Reload
+              </button>
+            )}
+          </div>
         ) : null}
+        {privateProfileDegraded ? (
+          <div
+            role="status"
+            data-testid="browser-private-degraded"
+            className="flex items-center gap-2 border-b border-border bg-muted px-3 py-1.5 text-xs text-status-warning"
+          >
+            <CircleAlert className="size-3.5 shrink-0" />
+            <span className="min-w-0 flex-1">
+              This private tab shares cookies and site data with your normal tabs, because the installed WebView2
+              runtime is too old for a separate private store. Update Microsoft Edge WebView2 to fix this.
+            </span>
+          </div>
+        ) : null}
+        <BrowserVaultBar browserId={liveTab.browserId} url={liveTab.url} loading={Boolean(liveTab.loading)} />
         {paneAlert ? (
           <div
             role="alert"
@@ -914,22 +1055,50 @@ export function BrowserPane({
             onClose={() => setLibraryView(null)}
           />
         ) : null}
-        {liveTab.loadError ? (
-          <div className="absolute inset-0 z-20 flex items-center justify-center bg-background p-8" data-testid="browser-load-error">
+        {sessionFailure ? (
+          <div
+            role="alert"
+            className="absolute inset-0 z-20 flex items-center justify-center bg-background p-8"
+            data-testid="browser-session-error"
+            data-error-code={sessionFailure}
+          >
+            <div className="flex max-w-lg flex-col items-center gap-3 text-center text-xs text-muted-foreground">
+              <span className="flex items-center gap-2">
+                <CircleAlert className="size-4 shrink-0 text-destructive" />
+                {browserErrorText(sessionFailure)}
+              </span>
+              <button
+                type="button"
+                onClick={reopenSession}
+                className="flex items-center gap-1.5 rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <RefreshCw className="size-3.5" /> Reopen tab
+              </button>
+            </div>
+          </div>
+        ) : pageFailed ? (
+          <div
+            className="absolute inset-0 z-20 flex items-center justify-center bg-background p-8"
+            data-testid="browser-load-error"
+            data-load-error-code={loadErrorCode ?? undefined}
+          >
             <div className="w-full max-w-lg rounded-lg border border-border bg-card p-5 text-card-foreground shadow-lg">
               <div className="flex items-center gap-2 text-sm font-semibold">
                 <CircleAlert className="size-4 shrink-0 text-destructive" />
-                This page could not be loaded
+                {(loadErrorCode && LOAD_ERROR_TEXT[loadErrorCode]?.title) || "This page could not be loaded"}
               </div>
-              <div className="mt-2 truncate font-mono text-[11px] text-muted-foreground" title={liveTab.url}>{liveTab.url}</div>
-              <div className="mt-2 break-words text-xs text-destructive">{liveTab.loadError}</div>
+              <div className="mt-2 truncate font-mono text-[11px] text-muted-foreground" title={failedUrl ?? liveTab.url}>{failedUrl ?? liveTab.url}</div>
+              {loadErrorCode && LOAD_ERROR_TEXT[loadErrorCode] ? (
+                <div className="mt-2 break-words text-xs text-muted-foreground">{LOAD_ERROR_TEXT[loadErrorCode].hint}</div>
+              ) : null}
+              {liveTab.loadError ? <div className="mt-2 break-words text-xs text-destructive">{liveTab.loadError}</div> : null}
               <div className="mt-4 flex flex-wrap items-center gap-2">
                 <button type="button" onClick={() => onReload()} className="flex items-center gap-1.5 rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
                   <RefreshCw className="size-3.5" /> Retry
                 </button>
                 <button
                   type="button"
-                  onClick={() => openDownloadExternally(liveTab.url)}
+                  onClick={() => openDownloadExternally(failedUrl ?? liveTab.url)}
                   data-testid="browser-load-error-open-external"
                   className="flex items-center gap-1.5 rounded border border-border px-3 py-1.5 text-xs text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >

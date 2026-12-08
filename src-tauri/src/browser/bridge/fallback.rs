@@ -18,3 +18,13 @@ pub(crate) async fn eval_in_world<R: tauri::Runtime>(
         "no isolated JS world is available for this browser tab".into(),
     ))
 }
+
+pub(crate) fn add_page_document_start_script<R: tauri::Runtime>(
+    _webview: &tauri::Webview<R>,
+    _script: String,
+    _done: super::DocumentStartDone,
+) -> Result<(), BrowserError> {
+    Err(BrowserError::PlatformUnsupported(
+        "this browser tab cannot run a script at document start".into(),
+    ))
+}

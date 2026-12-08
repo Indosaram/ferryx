@@ -14,11 +14,22 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { onBrowserShortcutRequested } from "../../../lib/browserTauri";
 import {
   browserStore,
   type BrowserStore,
   type BrowserStoreTab,
 } from "../../../state/browserStore";
+
+/**
+ * Page-focused fallback: with a browser guest owning OS focus the app webview never sees the
+ * Control keyup, so the native key sources send `control-released` instead (macOS FlagsChanged,
+ * WebView2 Control key-up, GTK key-release). Where that signal does not arrive, the switcher
+ * commits this long after the last step, but only while the app document still lacks focus when
+ * it fires; focus returning to the app cancels it. An app-focused hold waits for the real keyup
+ * however long the user looks.
+ */
+export const MAHO_SWITCHER_IDLE_COMMIT_MS = 1200;
 
 /** `forward` is Ctrl+Tab (next MRU), `backward` is Ctrl+Shift+Tab. */
 export type MahoTabSwitcherDirection = "forward" | "backward";
@@ -183,6 +194,42 @@ export function MahoTabSwitcher({
     };
   }, [applyHighlight, onClose, open]);
 
+  // The native Control release (a page owns OS focus) commits like the DOM keyup.
+  useEffect(() => {
+    if (!open) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void onBrowserShortcutRequested((payload) => {
+      if (payload.action === "control-released") handlers.current.commit(highlightRef.current);
+    }).then((cleanup) => {
+      if (disposed) cleanup();
+      else unlisten = cleanup;
+    }).catch((error: unknown) => {
+      // Without it a page-focused hold still commits through the idle fallback below.
+      console.warn("Tab switcher could not subscribe to the native Control release", error);
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [open]);
+
+  // Each opening and each step (a new `selectedIndex` from the caller) restarts the idle window.
+  // Focus returning to the app (the user clicks in while still holding Control) ends it: from
+  // then on the DOM Control keyup commits. The callback re-checks focus in case no focus event came.
+  useEffect(() => {
+    if (!open || document.hasFocus()) return;
+    const timer = window.setTimeout(() => {
+      if (!document.hasFocus()) handlers.current.commit(highlightRef.current);
+    }, MAHO_SWITCHER_IDLE_COMMIT_MS);
+    const suspend = () => window.clearTimeout(timer);
+    window.addEventListener("focus", suspend);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", suspend);
+    };
+  }, [open, selectedIndex]);
+
   if (!open) return null;
 
   const bounded = clampIndex(highlight, slotCount);
@@ -198,6 +245,8 @@ export function MahoTabSwitcher({
         aria-modal="true"
         aria-label="Tab switcher"
         data-maho-tab-switcher="true"
+        // A tab-chord surface: Ctrl+Tab keeps stepping it, so it never blocks the Maho tab routes.
+        data-maho-tab-chords=""
         data-direction={direction}
         className="maho-switcher-panel"
         onMouseDown={(event) => event.stopPropagation()}

@@ -84,6 +84,8 @@ export function BrowserAgentApprovalCard() {
       role="alertdialog"
       aria-labelledby="browser-agent-approval-title"
       data-testid="browser-agent-approval"
+      // A card above the tab bar, not a modal: the Browser-mode tab chords keep working.
+      data-maho-nonmodal=""
       className="fixed left-1/2 top-2 z-[60] w-[min(440px,calc(100vw-24px))] -translate-x-1/2 rounded-lg border border-border bg-popover p-3 text-popover-foreground shadow-lg"
     >
       <div className="flex items-start gap-2">
@@ -123,6 +125,18 @@ export function BrowserAgentApprovalCard() {
             >
               Deny
             </Button>
+            {current.kind === "nativeCapability" ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={busy}
+                onClick={() => resolve("approveForSession")}
+                className="h-7 px-3 text-[12px]"
+              >
+                Allow for this session
+              </Button>
+            ) : null}
             <Button
               type="button"
               size="sm"
@@ -162,7 +176,7 @@ function describeApproval(
     case "nativeCapability":
       return {
         title: `Let ${controllerName(controllers, approval.controller)} run ${approval.tool} once?`,
-        detail: "This is a one-time permission for the next call only.",
+        detail: "Approve covers the next call only; Allow for this session keeps it until Ferryx quits.",
       };
   }
 }

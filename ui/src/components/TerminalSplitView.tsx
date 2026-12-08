@@ -216,6 +216,8 @@ type TerminalSplitViewProps = {
   layout: LayoutState;
   sessions: Record<string, TerminalSession>;
   fileTabWorktreePath?: string | null;
+  /** The workspace these tabs belong to; a browser pane reopens its session in it. */
+  workspaceId?: string;
   /**
    * Platform of the host these tabs run on. Undefined means "unknown", which lets TabBar fall
    * back to this desktop's own platform.
@@ -318,6 +320,7 @@ export function TerminalSplitView({
   layout,
   sessions,
   fileTabWorktreePath = null,
+  workspaceId,
   targetHostPlatform = null,
   onActivateTab = NOOP,
   onCloseTab = NOOP,
@@ -600,6 +603,7 @@ export function TerminalSplitView({
     groups,
     sessions,
     fileTabWorktreePath,
+    workspaceId,
     targetHostPlatform,
     onActivateTab,
     onCloseTab,
@@ -827,6 +831,7 @@ type TabGroupViewProps = {
   groups: Record<string, TabGroup>;
   sessions: Record<string, TerminalSession>;
   fileTabWorktreePath?: string | null;
+  workspaceId?: string;
   targetHostPlatform?: string | null;
   leadingSpacer: number;
   onActivateTab: (tabId: string) => void;
@@ -909,6 +914,7 @@ function TabGroupView({
   groups,
   sessions,
   fileTabWorktreePath = null,
+  workspaceId,
   targetHostPlatform = null,
   leadingSpacer,
   onActivateTab,
@@ -1173,6 +1179,7 @@ function TabGroupView({
                     tabVisible={isTabActive}
                     expandedLeafId={tabLayout.expandedLeafId ?? null}
                     sessions={sessions}
+                    workspaceId={workspaceId}
                     activityBySessionId={activityBySessionId}
                     groupFocused={isFocused && isTabActive}
                     browserPanesVisible={browserPanesVisible && isTabActive}
@@ -1241,6 +1248,7 @@ type PaneRendererProps = {
    */
   expandedLeafId?: string | null;
   sessions: Record<string, TerminalSession>;
+  workspaceId?: string;
   activityBySessionId?: Record<string, TerminalActivity>;
   groupFocused: boolean;
   browserPanesVisible: boolean;
@@ -1399,6 +1407,7 @@ function arePaneRendererPropsEqual(prev: PaneRendererProps, next: PaneRendererPr
     prev.node !== next.node ||
     prev.tab !== next.tab ||
     prev.tabLayout !== next.tabLayout ||
+    prev.workspaceId !== next.workspaceId ||
     prev.groupFocused !== next.groupFocused ||
     prev.browserPanesVisible !== next.browserPanesVisible ||
     prev.dropFeedbackLeafId !== next.dropFeedbackLeafId ||
@@ -1457,6 +1466,7 @@ const PaneRenderer = React.memo(function PaneRenderer(props: PaneRendererProps) 
         content={content}
         session={session}
         sessions={props.sessions}
+        workspaceId={props.workspaceId}
         activity={props.activityBySessionId?.[sessionId]}
         isOnlyLeaf={tabLayout.root.type === "leaf"}
         isActive={props.groupFocused && tabLayout.activeLeafId === node.leafId}
@@ -1549,6 +1559,7 @@ type PaneLeafViewProps = {
   content: PaneContent;
   session: TerminalSession;
   sessions: Readonly<Record<string, TerminalSession>>;
+  workspaceId?: string;
   activity?: TerminalActivity;
   isOnlyLeaf: boolean;
   isActive: boolean;
@@ -1608,6 +1619,7 @@ function arePaneLeafPropsEqual(prev: PaneLeafViewProps, next: PaneLeafViewProps)
     prev.tab === next.tab &&
     paneContentEqual(prev.content, next.content) &&
     prev.session === next.session &&
+    prev.workspaceId === next.workspaceId &&
     prev.activity === next.activity &&
     prev.isOnlyLeaf === next.isOnlyLeaf &&
     prev.isActive === next.isActive &&
@@ -1642,6 +1654,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
   content,
   session,
   sessions,
+  workspaceId,
   activity,
   isOnlyLeaf,
   isActive,
@@ -2313,6 +2326,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
               return (
                 <BrowserPane
                   tab={browserTab}
+                  workspaceId={workspaceId}
                   visible={browserPanesVisible}
                   onNavigate={(url) => onNavigateBrowserTab(tab.id, url, browserTab.browserId)}
                   onReload={(options) => onReloadBrowserTab(tab.id, browserTab.browserId, options)}

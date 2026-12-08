@@ -229,6 +229,9 @@ pub enum ApprovalResolution {
     ApproveOnce,
     /// Requires the separate explicit persistence checkbox (off by default).
     ApprovePersistent,
+    /// A native capability (focus, tab activate) kept for the controller's current session:
+    /// it ends when the controller is revoked or pairs again. Refused for every other kind.
+    ApproveForSession,
     Deny,
     Expired,
 }

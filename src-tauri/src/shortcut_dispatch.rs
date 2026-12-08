@@ -51,6 +51,8 @@ mod tests {
                 "menu_select_tab",
                 "menu_next_tab",
                 "menu_prev_tab",
+                "menu_cycle_next_tab",
+                "menu_cycle_prev_tab",
                 "menu_new_terminal_tab",
                 "menu_close_tab",
                 "menu_split_right",

@@ -7,6 +7,7 @@
 //! GUI restart drops them.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,54 @@ use super::protocol::{
 
 /// A local tab lease lasts this long without a renewing action.
 pub const TAB_LEASE_TTL: Duration = Duration::from_secs(15);
+
+/// `<data>/agent-screenshots` for this environment (`FERRYX_DATA_DIR` keeps QA isolated).
+pub fn agent_screenshot_root() -> Option<PathBuf> {
+    crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
+        .map(|dir| dir.join("agent-screenshots"))
+}
+
+/// The directory one controller's path-free screenshots are written to; `local` for a
+/// token-only caller (pairing switched off), which has no controller id.
+pub fn agent_screenshot_dir(root: &Path, controller: Option<&ControllerId>) -> PathBuf {
+    root.join(controller.map_or_else(|| "local".to_string(), ToString::to_string))
+}
+
+/// Creates (owner-only) the calling controller's screenshot directory and names a fresh file
+/// in it. Runs in the CLI or adapter process, before the request is sent.
+pub fn new_agent_screenshot_path(controller: Option<&str>) -> Result<String, String> {
+    let root = agent_screenshot_root().ok_or("no Ferryx data directory for agent screenshots")?;
+    let controller = controller.map(ControllerId::parse).transpose().map_err(|error| error.to_string())?;
+    let dir = agent_screenshot_dir(&root, controller.as_ref());
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&dir)
+        .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    Ok(dir.join(format!("{}.png", uuid::Uuid::new_v4())).to_string_lossy().into_owned())
+}
+
+/// Whether `path` names a `.png` directly inside the controller's screenshot directory.
+/// Lexical on purpose (it runs under the authority lock, so no file system access): an
+/// absolute path whose part below the controller's directory is one plain file name cannot
+/// leave that directory.
+fn is_agent_screenshot_path(root: &Path, controller: &ControllerId, path: &str) -> bool {
+    let path = Path::new(path);
+    // Only what follows the agent directory is checked: the data directory itself may be
+    // spelled with `..` (a TMPDIR or FERRYX_DATA_DIR like `/build/../tmp`), which is no escape.
+    let mut rest = match path.strip_prefix(agent_screenshot_dir(root, Some(controller))) {
+        Ok(rest) => rest.components(),
+        Err(_) => return false,
+    };
+    path.is_absolute()
+        && matches!((rest.next(), rest.next()), (Some(Component::Normal(_)), None))
+        && path.extension().is_some_and(|extension| extension == "png")
+}
 
 /// An exact web origin: scheme, host and effective port. No wildcards, no suffix matching.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -156,6 +205,12 @@ pub struct AuthorityState {
     grants: HashMap<ControllerId, HashMap<Origin, OriginScopes>>,
     /// One-shot capabilities: the tool and, for file tools, the exact path it may use.
     one_shot: HashMap<ControllerId, HashSet<(ToolId, Option<String>)>>,
+    /// Native capabilities approved for one controller session: `(tool, session epoch)`. A new
+    /// pairing bumps the epoch, so a grant from an earlier session no longer matches.
+    session_native: HashMap<ControllerId, HashSet<(ToolId, u64)>>,
+    /// Where path-free agent screenshots go (`<data>/agent-screenshots`); `None` uses the
+    /// data directory of this environment.
+    screenshot_root: Option<PathBuf>,
     pending: HashMap<ApprovalId, Pending>,
     leases: HashMap<String, Lease>,
     /// Tabs the desktop user took back; an agent cannot lease them until the user resumes.
@@ -370,6 +425,14 @@ impl AuthorityState {
         if pending.resolution.is_some() || resolution == ApprovalResolution::Expired {
             return Err(not_open);
         }
+        if resolution == ApprovalResolution::ApproveForSession
+            && !matches!(pending.kind, ApprovalKind::NativeCapability { .. })
+        {
+            return Err(AuthorityError::Forbidden {
+                tool: None,
+                reason: "only a focus or tab-activate approval can be kept for the session",
+            });
+        }
         pending.resolution = Some(resolution);
         pending.settled_at = Some(now);
         let (kind, secret_digest) = (pending.kind.clone(), pending.digest);
@@ -407,7 +470,12 @@ impl AuthorityState {
                 self.one_shot.entry(*controller).or_default().insert((*tool, Some(path.clone())));
             }
             ApprovalKind::NativeCapability { controller, tool } => {
-                self.one_shot.entry(*controller).or_default().insert((*tool, None));
+                if resolution == ApprovalResolution::ApproveForSession {
+                    let epoch = self.controllers.get(controller).map_or(0, |record| record.epoch);
+                    self.session_native.entry(*controller).or_default().insert((*tool, epoch));
+                } else {
+                    self.one_shot.entry(*controller).or_default().insert((*tool, None));
+                }
             }
         }
         Ok(kind)
@@ -463,6 +531,7 @@ impl AuthorityState {
         record.epoch += 1;
         self.grants.remove(controller);
         self.one_shot.remove(controller);
+        self.session_native.remove(controller);
         self.leases.retain(|_, lease| lease.controller != *controller);
         for pending in self.pending.values_mut() {
             if pending.resolution.is_none() && approval_controller(&pending.kind) == controller {
@@ -652,6 +721,13 @@ impl AuthorityState {
                 }
                 Obligation::FileCapability { path } => {
                     let path = path.as_ref().ok_or_else(|| missing("this file tool needs a path"))?;
+                    // A screenshot into the controller's own agent directory needs no approval.
+                    let root = self.screenshot_root.clone().or_else(agent_screenshot_root);
+                    if tool == ToolId::Screenshot
+                        && root.is_some_and(|root| is_agent_screenshot_path(&root, id, path))
+                    {
+                        continue;
+                    }
                     let key = (tool, Some(path.clone()));
                     let granted = self.one_shot.get_mut(id).is_some_and(|tools| tools.remove(&key));
                     if !granted {
@@ -661,6 +737,13 @@ impl AuthorityState {
                     }
                 }
                 Obligation::NativeCapability => {
+                    if self
+                        .session_native
+                        .get(id)
+                        .is_some_and(|tools| tools.contains(&(tool, session_epoch.0)))
+                    {
+                        continue;
+                    }
                     let granted =
                         self.one_shot.get_mut(id).is_some_and(|tools| tools.remove(&(tool, None::<String>)));
                     if !granted {
@@ -683,6 +766,12 @@ impl AuthorityState {
         is_blank(url)
             || self.has_grant(controller, url, GrantScope::Read)
             || self.leases.get(browser_id).is_some_and(|lease| lease.controller == *controller)
+    }
+
+    /// Test seam: where path-free agent screenshots are admitted.
+    #[cfg(test)]
+    pub(crate) fn set_screenshot_root_for_test(&mut self, root: PathBuf) {
+        self.screenshot_root = Some(root);
     }
 
     /// Test seam: takes a tab lease the way an enforced agent act does.
@@ -937,6 +1026,82 @@ mod tests {
         };
         assert!(state.enforce(&principal, &pathless, tab, now).is_err());
         state.enforce(&principal, &approved, tab, now).unwrap();
+    }
+
+    #[test]
+    fn a_screenshot_into_the_controllers_agent_dir_needs_no_approval_and_others_do() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let root = std::env::temp_dir().join("ferryx-agent-shots-test");
+        state.set_screenshot_root_for_test(root.clone());
+        let (id, principal) = paired(&mut state, now);
+        let (other, _) = paired(&mut state, now);
+        grant(&mut state, id, &[GrantScope::Read], now);
+        let tab = Some(TabFacts { browser_id: "b1", url: ORIGIN });
+        let enforce = |state: &mut AuthorityState, path: &str| {
+            let request = BrowserCliRequest::Screenshot { browser_id: "b1".into(), out_path: path.into() };
+            let authorization = {
+                let ctx = PolicyContext { controllers: &*state, platform: Platform::MacOs };
+                authorize_cli(&Caller::Principal(principal.clone()), &request, &ctx).unwrap()
+            };
+            state.enforce(&principal, &authorization, tab, now)
+        };
+        let own = agent_screenshot_dir(&root, Some(&id));
+        let fresh = own.join("0b6f3d2e.png");
+        enforce(&mut state, fresh.to_str().unwrap()).expect("own agent dir is admitted");
+        enforce(&mut state, fresh.to_str().unwrap()).expect("and stays admitted (no one-shot consumed)");
+        let refused = [
+            own.join("..").join(other.to_string()).join("x.png"),
+            agent_screenshot_dir(&root, Some(&other)).join("x.png"),
+            own.join("nested").join("x.png"),
+            own.join("x.txt"),
+            std::env::temp_dir().join("x.png"),
+        ];
+        for path in refused {
+            let error = enforce(&mut state, path.to_str().unwrap()).expect_err("outside the agent dir");
+            assert_eq!(error.code(), BROWSER_FORBIDDEN, "{}", path.display());
+        }
+        assert!(!is_agent_screenshot_path(&root, &id, "relative/x.png"));
+        // A data directory spelled with `..` (Codemagic's TMPDIR is `<clone>/../ferryx-ci-tmp`)
+        // still admits its own files and still refuses an escape below it.
+        let dotted = std::env::temp_dir().join("a").join("..").join("ferryx-agent-shots-test");
+        let dotted_own = agent_screenshot_dir(&dotted, Some(&id));
+        assert!(is_agent_screenshot_path(&dotted, &id, dotted_own.join("y.png").to_str().unwrap()));
+        assert!(!is_agent_screenshot_path(
+            &dotted,
+            &id,
+            dotted_own.join("..").join(other.to_string()).join("y.png").to_str().unwrap()
+        ));
+    }
+
+    #[test]
+    fn a_session_native_approval_lasts_until_the_controller_session_ends() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let (id, principal) = paired(&mut state, now);
+        let focus = |state: &mut AuthorityState, principal: &Principal| {
+            let request = BrowserCliRequest::Focus { browser_id: "b1".into() };
+            let authorization = {
+                let ctx = PolicyContext { controllers: &*state, platform: Platform::MacOs };
+                authorize_cli(&Caller::Principal(principal.clone()), &request, &ctx)?
+            };
+            state.enforce(principal, &authorization, Some(TabFacts { browser_id: "b1", url: ORIGIN }), now)
+        };
+        assert!(focus(&mut state, &principal).is_err());
+        let approval = state.request_capability(id, ToolId::Focus, None, now).unwrap();
+        state.resolve(approval, ApprovalResolution::ApproveForSession, now).unwrap();
+        focus(&mut state, &principal).expect("first focus");
+        focus(&mut state, &principal).expect("kept for the session");
+        // A file capability cannot be kept for a session, and the request stays open.
+        let file = state.request_capability(id, ToolId::Screenshot, Some("/tmp/s.png"), now).unwrap();
+        assert!(state.resolve(file, ApprovalResolution::ApproveForSession, now).is_err());
+        state.resolve(file, ApprovalResolution::ApproveOnce, now).unwrap();
+        // Revoking ends the session; pairing the id again starts a new one without the grant.
+        assert!(state.revoke(&id, now));
+        let again = state.request_pairing(id, "qa-a", SECRET, now).unwrap();
+        state.resolve(again, ApprovalResolution::ApproveOnce, now).unwrap();
+        let renewed = state.authenticate(&id.to_string(), SECRET).unwrap();
+        assert_eq!(focus(&mut state, &renewed).unwrap_err().code(), BROWSER_FORBIDDEN);
     }
 
     #[test]

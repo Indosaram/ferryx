@@ -83,7 +83,12 @@ export type BrowserFolder = {
   order: number;
 };
 
-export type BrowserArchiveReason = "closed" | "cleared";
+/**
+ * Why a tab left for the archive: the person closed it, Clear Today swept it, or the host ended
+ * its session (an agent or the CLI closed it, its page called `window.close()`, or its engine
+ * went away) without the person asking.
+ */
+export type BrowserArchiveReason = "closed" | "cleared" | "host-closed";
 
 export type BrowserArchiveEntry = {
   tab: BrowserStoreTab;
@@ -170,8 +175,14 @@ export type BrowserStoreActions = {
   setSpaceIcon: (spaceId: string, icon?: string) => BrowserStoreResult<BrowserSpace>;
   setSuspended: (browserId: string, suspended: boolean) => BrowserStoreResult<BrowserStoreTab>;
   upsertTab: (input: UpsertBrowserTabInput) => BrowserStoreResult<BrowserStoreTab>;
-  /** Closes a tab; non-private tabs are archived and can be restored. */
-  closeTab: (browserId: string) => BrowserStoreResult<{ tab: BrowserStoreTab; archived: boolean }>;
+  /**
+   * Closes a tab; non-private tabs are archived under `reason` (default `"closed"`) and can be
+   * restored. A host-closed Mini Pane tab is not archived: it was never a tab the person kept.
+   */
+  closeTab: (
+    browserId: string,
+    options?: { reason?: Exclude<BrowserArchiveReason, "cleared"> },
+  ) => BrowserStoreResult<{ tab: BrowserStoreTab; archived: boolean }>;
   moveTab: (browserId: string, target: MoveTabTarget) => BrowserStoreResult<BrowserStoreTab>;
 
   createFolder: (input: CreateFolderInput) => BrowserStoreResult<BrowserFolder>;
@@ -211,7 +222,7 @@ export type BrowserStoreOptions = {
 };
 
 const SECTION_VALUES: readonly BrowserSection[] = ["favorite", "pinned", "today"];
-const ARCHIVE_REASON_VALUES: readonly BrowserArchiveReason[] = ["closed", "cleared"];
+const ARCHIVE_REASON_VALUES: readonly BrowserArchiveReason[] = ["closed", "cleared", "host-closed"];
 
 function failure(error: BrowserStoreErrorCode): BrowserStoreFailure {
   return { ok: false, error };
@@ -764,18 +775,19 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
       return success(tab);
     },
 
-    closeTab(browserId) {
+    closeTab(browserId, options) {
       const prev = getState();
       const tab = prev.tabs[browserId];
       if (!tab) return failure("unknown-tab");
+      const reason = options?.reason ?? "closed";
       const next = removeTab(tab);
-      const archived = !tab.private;
+      const archived = !tab.private && !(reason === "host-closed" && prev.miniBrowserId === browserId);
       commit({
         ...next,
         // An archived tab is not a live session: its runtime fields describe a webview that no
         // longer exists, so restoring it must not resurrect a stale loading or error state.
         archive: archived
-          ? [{ tab: withoutLiveState(tab), archivedAt: now(), reason: "closed" }, ...next.archive]
+          ? [{ tab: withoutLiveState(tab), archivedAt: now(), reason }, ...next.archive]
           : next.archive,
       });
       return success({ tab, archived });

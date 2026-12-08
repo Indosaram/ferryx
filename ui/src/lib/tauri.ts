@@ -1367,6 +1367,19 @@ export async function onPrevTabMenu(handler: () => void): Promise<UnlistenFn> {
   return listenShortcut<void>("menu_prev_tab", () => handler());
 }
 
+/** Cmd+Shift+] from the macOS monitor: step to the next tab directly. Ctrl+Tab stays
+ * `menu_next_tab`, which Browser mode answers with the tab switcher. */
+export async function onCycleNextTabMenu(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listenShortcut<void>("menu_cycle_next_tab", () => handler());
+}
+
+/** Cmd+Shift+[ from the macOS monitor: step to the previous tab directly. */
+export async function onCyclePrevTabMenu(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listenShortcut<void>("menu_cycle_prev_tab", () => handler());
+}
+
 export async function onSplitRightMenu(handler: () => void): Promise<UnlistenFn> {
   if (!isTauri()) return () => undefined;
   return listenShortcut<void>("menu_split_right", () => handler());

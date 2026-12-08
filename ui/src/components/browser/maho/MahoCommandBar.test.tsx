@@ -23,8 +23,7 @@ import {
   type MahoCommandBarInput,
 } from "./MahoCommandBar";
 import { DEFAULT_BROWSER_SETTINGS } from "../../../lib/browserSettings";
-import type { BrowserHistoryEntry } from "../../../lib/browserHistory";
-import type { Bookmark } from "../../../lib/browserLibrary";
+import type { Bookmark, HostHistoryEntry } from "../../../lib/browserLibrary";
 import { useNativeTerminalVisibility } from "../../../lib/nativeTerminalVisibility";
 import { browserStore, type BrowserSpace, type BrowserStoreTab } from "../../../state/browserStore";
 
@@ -46,8 +45,8 @@ function tab(overrides: Partial<BrowserStoreTab> & { browserId: string; url: str
   };
 }
 
-function visit(id: string, url: string, title: string | null, visitedAt: number): BrowserHistoryEntry {
-  return { id, browserId: "history-tab", url, title, visitedAt };
+function visit(url: string, title: string | null, lastVisitedAt: number): HostHistoryEntry {
+  return { url, title, visitCount: 1, lastVisitedAt, frecency: 1 };
 }
 
 function bookmark(id: string, url: string, title: string): Bookmark {
@@ -72,7 +71,7 @@ describe("buildMahoCommandBarResults", () => {
       query: "git",
       tabs: [tab({ browserId: "tab-github", url: "https://github.com/ferryx/ferryx", title: "GitHub", lastActiveAt: 5 })],
       bookmarks: [bookmark("bm-docs", "https://docs.rs/git2", "git2 docs")],
-      history: [visit("h1", "https://git-scm.com/", "Git", 9)],
+      history: [visit("https://git-scm.com/", "Git", 9)],
     }));
 
     expect(results[0]).toMatchObject({
@@ -169,10 +168,37 @@ describe("buildMahoCommandBarResults", () => {
         tab({ browserId: "old", url: "https://old.test", title: "Old", lastActiveAt: 1 }),
         tab({ browserId: "new", url: "https://new.test", title: "New", lastActiveAt: 2 }),
       ],
-      history: [visit("h1", "https://git-scm.com/", "Git", 9)],
+      history: [visit("https://git-scm.com/", "Git", 9)],
     }));
 
     expect(results.map((row) => row.browserId)).toEqual(["new", "old"]);
+  });
+
+  it("offers a private tab only to a bar shown over a private tab", () => {
+    const tabs = [
+      tab({ browserId: "normal", url: "https://site.test/public", title: "Public" }),
+      tab({ browserId: "secret", url: "https://site.test/secret", title: "Secret", private: true }),
+    ];
+
+    const fromNormal = buildMahoCommandBarResults(input({ query: "site.test", tabs }));
+    expect(fromNormal.map((row) => row.browserId).filter(Boolean)).toEqual(["normal"]);
+    expect(fromNormal.some((row) => row.url.includes("secret"))).toBe(false);
+
+    const fromPrivate = buildMahoCommandBarResults(input({ query: "site.test", tabs, privateContext: true }));
+    expect(fromPrivate.map((row) => row.browserId).filter(Boolean).sort()).toEqual(["normal", "secret"]);
+  });
+
+  it("lists private tabs in Show all tabs, like the Ctrl+Tab switcher it opens from", () => {
+    const tabs = [
+      tab({ browserId: "normal", url: "https://site.test/public", title: "Public" }),
+      tab({ browserId: "secret", url: "https://site.test/secret", title: "Secret", private: true }),
+    ];
+
+    const all = buildMahoCommandBarResults(input({ mode: "all-tabs", tabs }));
+    expect(all.map((row) => row.browserId).sort()).toEqual(["normal", "secret"]);
+    // The private row names its profile, so opening it in a new tab or the Mini Pane stays private.
+    expect(all.find((row) => row.browserId === "secret")?.profileId).toBe("private");
+    expect(all.find((row) => row.browserId === "normal")?.profileId).toBeUndefined();
   });
 });
 
@@ -203,7 +229,78 @@ describe("MahoCommandBar", () => {
     return { ...view, onClose, onNavigate, onSelectOpenTab };
   }
 
-  it("runs a filtered command without navigating", () => {
+  it("takes the keyboard back from the native page view when it opens", async () => {
+    // A page-focused Cmd+L opens the bar while the page view owns OS focus; without this call
+    // typed keys and Return stay in the page.
+    renderBar();
+    expect(ipc.invoke).toHaveBeenCalledWith("cmd_browser_focus_app");
+    const field = screen.getByRole("combobox");
+    await act(async () => {});
+    expect(document.activeElement).toBe(field);
+  });
+
+  it("focuses the field again once the native focus move lands", async () => {
+    let land: () => void = () => {};
+    ipc.invoke.mockImplementation((cmd: string) => (cmd === "cmd_browser_focus_app" ? new Promise<null>((resolve) => { land = () => resolve(null); }) : Promise.resolve(null)));
+    renderBar();
+    const field = screen.getByRole("combobox");
+    field.blur();
+    expect(document.activeElement).not.toBe(field);
+    await act(async () => { land(); });
+    expect(document.activeElement).toBe(field);
+  });
+
+  it("hands the keyboard back to the page when dismissed, and not after a navigation", async () => {
+    // The native page view holds the keyboard: the app document reports no focus.
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const view = render(<MahoCommandBar open activeBrowserId="tab-1" onClose={vi.fn()} onNavigate={vi.fn()} onSelectOpenTab={vi.fn()} />);
+    await act(async () => {});
+    view.rerender(<MahoCommandBar open={false} activeBrowserId="tab-1" onClose={vi.fn()} onNavigate={vi.fn()} onSelectOpenTab={vi.fn()} />);
+    expect(ipc.invoke).toHaveBeenCalledWith("cmd_browser_focus", { browserId: "tab-1", address: false });
+
+    ipc.invoke.mockClear();
+    const onNavigate = vi.fn();
+    view.rerender(<MahoCommandBar open activeBrowserId="tab-1" onClose={vi.fn()} onNavigate={onNavigate} onSelectOpenTab={vi.fn()} />);
+    await act(async () => {});
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "example.com" } });
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" });
+    expect(onNavigate).toHaveBeenCalled();
+    view.rerender(<MahoCommandBar open={false} activeBrowserId="tab-1" onClose={vi.fn()} onNavigate={onNavigate} onSelectOpenTab={vi.fn()} />);
+    expect(ipc.invoke).not.toHaveBeenCalledWith("cmd_browser_focus", expect.anything());
+    hasFocus.mockRestore();
+  });
+
+  it("hands the keyboard back after a command row, and not when the bar unmounts", async () => {
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const run = vi.fn();
+    const commands = [{ id: "reload", title: "Reload tab", run }];
+    const view = render(<MahoCommandBar open activeBrowserId="tab-1" commands={commands} initialQuery=">reload"
+      onClose={vi.fn()} onNavigate={vi.fn()} onSelectOpenTab={vi.fn()} />);
+    await act(async () => {});
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" });
+    expect(run).toHaveBeenCalled();
+    view.rerender(<MahoCommandBar open={false} activeBrowserId="tab-1" commands={commands}
+      onClose={vi.fn()} onNavigate={vi.fn()} onSelectOpenTab={vi.fn()} />);
+    expect(ipc.invoke).toHaveBeenCalledWith("cmd_browser_focus", { browserId: "tab-1", address: false });
+
+    ipc.invoke.mockClear();
+    view.rerender(<MahoCommandBar open activeBrowserId="tab-1" onClose={vi.fn()} onNavigate={vi.fn()} onSelectOpenTab={vi.fn()} />);
+    await act(async () => {});
+    view.unmount();
+    expect(ipc.invoke).not.toHaveBeenCalledWith("cmd_browser_focus", expect.anything());
+    hasFocus.mockRestore();
+  });
+
+  it("leaves focus in the app when the bar was opened from app chrome", async () => {
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const view = render(<MahoCommandBar open activeBrowserId="tab-1" onClose={vi.fn()} onNavigate={vi.fn()} onSelectOpenTab={vi.fn()} />);
+    await act(async () => {});
+    view.rerender(<MahoCommandBar open={false} activeBrowserId="tab-1" onClose={vi.fn()} onNavigate={vi.fn()} onSelectOpenTab={vi.fn()} />);
+    expect(ipc.invoke).not.toHaveBeenCalledWith("cmd_browser_focus", expect.anything());
+    hasFocus.mockRestore();
+  });
+
+    it("runs a filtered command without navigating", () => {
     const run = vi.fn();
     const onNavigate = vi.fn();
     const onClose = vi.fn();
@@ -284,6 +381,25 @@ describe("MahoCommandBar", () => {
     expect(onNavigate).toHaveBeenLastCalledWith("https://example.com", "new-tab");
   });
 
+  it("keeps OS spelling correction off the address field", () => {
+    renderBar();
+    const field = screen.getByTestId("maho-command-bar-input");
+    expect(field.getAttribute("spellcheck")).toBe("false");
+    expect(field.getAttribute("autocorrect")).toBe("off");
+    expect(field.getAttribute("autocapitalize")).toBe("off");
+  });
+
+  it("offers the host's history for the typed text", async () => {
+    ipc.invoke.mockImplementation(async (command: string, args?: { query?: string }) =>
+      command === "cmd_browser_history_list" && args?.query === "f3pub"
+        ? [visit("http://127.0.0.1:5000/target?f3pub", "f3", 1)]
+        : null);
+    renderBar();
+    fireEvent.change(screen.getByTestId("maho-command-bar-input"), { target: { value: "f3pub" } });
+
+    expect(await screen.findByRole("option", { name: /127\.0\.0\.1:5000\/target\?f3pub/ })).toBeTruthy();
+  });
+
   it("switches to an open tab instead of navigating to its address", () => {
     browserStore.upsertTab({ browserId: "tab-github", url: "https://github.com/ferryx/ferryx", title: "GitHub" });
     const { onNavigate, onSelectOpenTab, onClose } = renderBar();
@@ -346,6 +462,32 @@ describe("MahoCommandBar", () => {
     rerender(bar(false));
     expect(screen.queryByTestId("maho-command-bar-input")).toBeNull();
     expect(opener).toHaveFocus();
+  });
+
+  // Gate #6: the worktree terminal behind Browser mode can still hold DOM focus (the surface is
+  // only [hidden]). Returning focus there fired its focus-capture handler, which activated the
+  // hidden layout's tab.
+  it("does not return focus to an opener inside a hidden surface", () => {
+    const bar = (open: boolean) => (
+      <>
+        <main hidden>
+          <textarea aria-label="Hidden terminal input" />
+        </main>
+        <MahoCommandBar open={open} onClose={vi.fn()} onNavigate={vi.fn()} onSelectOpenTab={vi.fn()} />
+      </>
+    );
+    const { rerender } = render(bar(false));
+    const hiddenInput = screen.getByLabelText("Hidden terminal input");
+    const focusins: EventTarget[] = [];
+    hiddenInput.addEventListener("focus", (event) => focusins.push(event.target!));
+    hiddenInput.focus();
+    focusins.length = 0;
+
+    rerender(bar(true));
+    expect(screen.getByTestId("maho-command-bar-input")).toHaveFocus();
+    rerender(bar(false));
+    expect(focusins).toEqual([]);
+    expect(hiddenInput).not.toHaveFocus();
   });
 
   it("hides native surfaces while open and shows them again when closed", async () => {

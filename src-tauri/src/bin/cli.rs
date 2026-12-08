@@ -145,13 +145,21 @@ fn main() -> std::process::ExitCode {
         // A browser command on a host goes through the daemon, not the local browser socket.
         let mut browser_args = args.clone();
         if let Some(host) = ferryx_lib::cli::host_ref::take_host_flag(&mut browser_args) {
-            match parse_browser_cli(&browser_args)
-                .map_err(|message| ferryx_lib::cli::host_ref::HostRefusal {
-                    code: "BROWSER_CLI_INVALID",
-                    message,
-                })
-                .and_then(|command| ferryx_lib::cli::run_browser_cli_on_host(&host, command))
-            {
+            let outcome = match ferryx_lib::cli::parse_browser_driver_cli(&browser_args) {
+                Some(parsed) => parsed
+                    .map_err(|message| ferryx_lib::cli::host_ref::HostRefusal {
+                        code: "BROWSER_CLI_INVALID",
+                        message,
+                    })
+                    .and_then(|driver| ferryx_lib::cli::run_browser_driver_on_host(&host, driver)),
+                None => parse_browser_cli(&browser_args)
+                    .map_err(|message| ferryx_lib::cli::host_ref::HostRefusal {
+                        code: "BROWSER_CLI_INVALID",
+                        message,
+                    })
+                    .and_then(|command| ferryx_lib::cli::run_browser_cli_on_host(&host, command)),
+            };
+            match outcome {
                 Ok(()) => return std::process::ExitCode::SUCCESS,
                 Err(refusal) => {
                     ferryx_lib::cli::print_browser_cli_error(refusal.code, refusal.message);

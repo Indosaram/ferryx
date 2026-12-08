@@ -34,7 +34,7 @@ pub trait PasswordVault {
     /// Runs `f` on the open vault; `Err` when the vault cannot be opened.
     fn with_vault(
         &self,
-        f: &mut dyn FnMut(&mut VaultStore) -> Result<(), VaultError>,
+        f: &mut dyn FnMut(&VaultStore) -> Result<(), VaultError>,
     ) -> Result<(), VaultError>;
 }
 
@@ -217,7 +217,7 @@ fn ingest_passwords(text: &str, vault: &dyn PasswordVault) -> TypeIngest {
         return ingest;
     }
     let (mut stored, mut duplicates, mut conflicts, mut skipped) = (0, 0, 0, 0);
-    let saved = vault.with_vault(&mut |store: &mut VaultStore| {
+    let saved = vault.with_vault(&mut |store: &VaultStore| {
         let mut new_logins = Vec::new();
         for login in &logins {
             match store.classify(&login.origin, &login.username, &login.password)? {

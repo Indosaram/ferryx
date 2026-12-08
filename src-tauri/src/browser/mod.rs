@@ -5,6 +5,7 @@ pub mod auth_session;
 pub mod bridge;
 #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 pub mod cef_engine;
+pub mod certificate_overrides;
 pub mod cookies;
 pub mod data_paths;
 #[cfg(feature = "desktop")]
@@ -13,9 +14,13 @@ pub mod download;
 pub mod engine_install;
 pub mod extensions;
 pub mod find;
+pub mod gestures;
 pub mod guest;
 pub mod hard_reload;
 pub mod library;
+pub mod load_error;
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+pub mod macos_dialogs;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 pub mod linux;
 pub mod manager;

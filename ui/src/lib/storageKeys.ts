@@ -16,6 +16,8 @@ export const BROWSER_HISTORY_ENABLED_STORAGE_KEY = "ferryx.browser.history.enabl
 export const BROWSER_SCROLL_STORAGE_KEY = "ferryx.browser.scroll-positions";
 /** Per-tab back/forward stacks (browser id -> entries), restored with the tab; never private tabs. */
 export const BROWSER_TAB_NAVIGATION_STORAGE_KEY = "ferryx.browser.tab-navigation";
+/** Recently closed browser tabs and panes (newest last) for reopen-closed; never private tabs. */
+export const BROWSER_CLOSED_TABS_STORAGE_KEY = "ferryx.browser.closed-tabs:v1";
 /** Today auto-archive idle window in hours (default 12); invalid values fall back to the default. */
 export const BROWSER_AUTO_ARCHIVE_HOURS_STORAGE_KEY = "ferryx.browser.autoArchiveHours";
 /** Global browser store: Spaces, folders, favorites/pinned/today tabs, archive, MRU, split refs. */

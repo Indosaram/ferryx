@@ -22,6 +22,7 @@ import {
   reloadBrowser,
   revealDownloadedFile,
   setBrowserBounds,
+  setBrowserAppearance,
   setBrowserVisible,
 } from "./browserTauri";
 import type { BrowserAutomationRequest, BrowserAutomationSnapshot } from "./types";
@@ -46,6 +47,16 @@ describe("browser thumbnails", () => {
     const refusal = { code: "UNSUPPORTED", message: "Native capture unavailable" };
     vi.mocked(invoke).mockRejectedValueOnce(refusal);
     await expect(captureBrowserThumbnail("tab-b")).rejects.toBe(refusal);
+  });
+});
+
+describe("browser appearance", () => {
+  it("sends the appearance as one camelCase argument cmd_browser_set_appearance deserializes", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(undefined);
+    await setBrowserAppearance({ dark: false, system: true, background: "#fafafa" });
+    expect(invoke).toHaveBeenLastCalledWith("cmd_browser_set_appearance", {
+      appearance: { dark: false, system: true, background: "#fafafa" },
+    });
   });
 });
 
@@ -113,6 +124,12 @@ describe("browser native lifecycle queue", () => {
     expect(invoke).toHaveBeenNthCalledWith(3, "cmd_browser_close", {
       browserId: "browser-hmr",
     });
+  });
+
+  it("sends the session a close is for, so the host can keep a newer session of the id", async () => {
+    vi.mocked(invoke).mockResolvedValue(undefined);
+    await closeBrowser("browser-reborn", 4);
+    expect(invoke).toHaveBeenCalledWith("cmd_browser_close", { browserId: "browser-reborn", sessionSequence: 4 });
   });
 });
 

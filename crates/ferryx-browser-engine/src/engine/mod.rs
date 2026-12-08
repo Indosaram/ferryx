@@ -8,13 +8,14 @@
 //! A hidden `chrome://extensions` browser, never a tab, manages extensions (`extensions.rs`).
 
 use cef::*;
-use ferryx_browser_engine_protocol::{Command, Event, Rect as PaneRect};
+use ferryx_browser_engine_protocol::{ClosedReason, Command, Event, Rect as PaneRect};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Write};
 
 mod platform;
 mod permissions;
+mod challenges;
 mod system;
 mod extensions;
 mod import_cookies;
@@ -116,6 +117,10 @@ struct Pane {
     loading: Option<(bool, bool, bool)>,
     /// Keeps the tab's DevTools message observer registered (dropping it unregisters).
     devtools: Option<Registration>,
+    /// How the page asked for a popup to open (`popup_disposition`); None for tabs.
+    disposition: Option<String>,
+    /// The Ferryx tab whose page opened this popup; None for tabs and Chrome-UI windows.
+    opener: Option<String>,
 }
 
 impl Pane {
@@ -129,6 +134,8 @@ impl Pane {
             title: String::new(),
             loading: None,
             devtools: None,
+            disposition: None,
+            opener: None,
         }
     }
 }
@@ -147,6 +154,127 @@ thread_local! {
     static DEVTOOLS_CALLS: RefCell<HashMap<u32, String>> = RefCell::new(HashMap::new());
     /// Tabs whose `focus` command waits for their window to become active (see `focus_tab`).
     static PENDING_FOCUS: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+    /// Popups `on_before_popup` let through, in order, with how the page asked for them and
+    /// the tab that asked; the next popup view created takes the front one.
+    static PENDING_POPUPS: RefCell<VecDeque<PendingPopup>> = const { RefCell::new(VecDeque::new()) };
+    /// The last `appearance` command: the page background new browsers are created with.
+    static BACKGROUND: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// A popup `on_before_popup` let through: its id, disposition token and opener tab.
+type PendingPopup = (i32, Option<&'static str>, Option<String>);
+
+/// What happens to a popup a page asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PopupDecision {
+    /// Opened, and reported to Ferryx with how the page asked for it.
+    Allow(Option<&'static str>),
+    /// No user gesture: a page cannot open windows on its own.
+    Cancel,
+}
+
+/// A popup opens only from a user gesture; a gestured one is never cancelled, since sign-in
+/// popups need their `window.opener`.
+fn popup_decision(disposition: WindowOpenDisposition, user_gesture: bool) -> PopupDecision {
+    if user_gesture { PopupDecision::Allow(popup_disposition(disposition)) } else { PopupDecision::Cancel }
+}
+
+/// The protocol token of a window disposition (`Event::Popup.disposition`).
+fn popup_disposition(disposition: WindowOpenDisposition) -> Option<&'static str> {
+    Some(match disposition {
+        WindowOpenDisposition::NEW_FOREGROUND_TAB => "new_foreground_tab",
+        WindowOpenDisposition::NEW_BACKGROUND_TAB => "new_background_tab",
+        WindowOpenDisposition::NEW_POPUP => "new_popup",
+        WindowOpenDisposition::NEW_WINDOW => "new_window",
+        WindowOpenDisposition::CURRENT_TAB => "current_tab",
+        WindowOpenDisposition::SINGLETON_TAB => "singleton_tab",
+        WindowOpenDisposition::OFF_THE_RECORD => "off_the_record",
+        _ => return None,
+    })
+}
+
+/// An opaque ARGB color from a CSS `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(..)` or `rgba(..)`
+/// value; alpha is dropped, since a see-through page background shows nothing useful.
+fn parse_css_color(value: &str) -> Option<u32> {
+    let value = value.trim();
+    let rgb = if let Some(hex) = value.strip_prefix('#') {
+        if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        match hex.len() {
+            3 => {
+                let digit = |i: usize| u32::from_str_radix(&hex[i..=i], 16).ok().map(|d| d * 17);
+                (digit(0)? << 16) | (digit(1)? << 8) | digit(2)?
+            }
+            6 | 8 => u32::from_str_radix(&hex[..6], 16).ok()?,
+            _ => return None,
+        }
+    } else {
+        let inner = value
+            .strip_prefix("rgba(")
+            .or_else(|| value.strip_prefix("rgb("))?
+            .strip_suffix(')')?;
+        let channels: Vec<u32> = inner
+            .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
+            .filter(|part| !part.is_empty())
+            .take(3)
+            .map(|part| part.parse::<f32>().ok().filter(|v| (0.0..=255.0).contains(v)).map(|v| v.round() as u32))
+            .collect::<Option<_>>()?;
+        let [r, g, b] = channels[..] else { return None };
+        (r << 16) | (g << 8) | b
+    };
+    Some(0xFF00_0000 | rgb)
+}
+
+/// Browser settings for a new engine browser: the page background of the last `appearance`.
+fn browser_settings() -> BrowserSettings {
+    BrowserSettings { background_color: BACKGROUND.get().unwrap_or_default(), ..Default::default() }
+}
+
+/// Follows Ferryx's theme: Chrome's color mode (which pages see as `prefers-color-scheme`) for
+/// the shared request context, and the page background of every open and future browser.
+fn appearance(dark: bool, system: bool, background: Option<&str>) {
+    let color = background.and_then(|value| {
+        let color = parse_css_color(value);
+        if color.is_none() {
+            eprintln!("ferryx-engine: appearance: {value:?} is not a color this engine reads; the background stays");
+        }
+        color
+    });
+    match request_context_get_global_context() {
+        Some(context) => {
+            // "system" lets Chrome follow the OS scheme instead of pinning the current one.
+            let variant = if system {
+                ColorVariant::SYSTEM
+            } else if dark {
+                ColorVariant::DARK
+            } else {
+                ColorVariant::LIGHT
+            };
+            // 0 (transparent) keeps Chrome's default color in that mode.
+            context.set_chrome_color_scheme(variant, 0);
+        }
+        None => eprintln!("ferryx-engine: appearance: no request context to set the color mode on"),
+    }
+    let Some(color) = color else { return };
+    BACKGROUND.set(Some(color));
+    let views: Vec<BrowserView> = TABS
+        .with_borrow(|tabs| tabs.values().map(|pane| pane.view.clone()).collect::<Vec<_>>())
+        .into_iter()
+        .chain(POPUPS.with_borrow(|popups| popups.values().map(|pane| pane.view.clone()).collect::<Vec<_>>()))
+        .collect();
+    for view in views {
+        View::from(&view).set_background_color(color);
+    }
+}
+
+/// Opens the tab's DevTools (or brings its open DevTools forward); the window arrives through
+/// `on_popup_browser_view_created` as a DevTools view.
+fn show_devtools(tab: &str) {
+    match browser_of(tab).and_then(|browser| browser.host()) {
+        Some(host) => host.show_dev_tools(None, None, None, None),
+        None => eprintln!("ferryx-engine: showdevtools {tab}: the tab has no browser"),
+    }
 }
 
 fn emit(event: Event) {
@@ -182,11 +310,14 @@ fn key_of(browser: &mut Browser) -> Option<Key> {
 }
 
 /// Reports a window to Ferryx as one the browser opened on its own; Ferryx gives it a tab.
-fn hold_popup(view: BrowserView, url: &str) {
+/// `disposition` is how the page asked for it and `opener` the tab that asked, when a page did.
+fn hold_popup(view: BrowserView, url: &str, disposition: Option<&str>, opener: Option<String>) {
     let id = NEXT_POPUP.get();
     NEXT_POPUP.set(id + 1);
     let mut pane = Pane::new(view.clone(), PaneRect::default(), false);
     pane.url = url.to_string();
+    pane.disposition = disposition.map(str::to_string);
+    pane.opener = opener;
     POPUPS.with_borrow_mut(|popups| popups.insert(id, pane));
     let mut window_delegate = EngineWindowDelegate::new(RefCell::new(Some(view)), Key::Popup(id));
     window_create_top_level(Some(&mut window_delegate));
@@ -204,12 +335,12 @@ fn rehome(browser: &mut Browser, url: &str) {
     if let Some(view) = browser_view_create(
         Some(&mut client),
         Some(&CefString::from(url)),
-        Some(&BrowserSettings::default()),
+        Some(&browser_settings()),
         None,
         None,
         Some(&mut delegate),
     ) {
-        hold_popup(view, url);
+        hold_popup(view, url, None, None);
     }
 }
 
@@ -240,12 +371,12 @@ fn open(tab: String, rect: PaneRect, visible: bool, url: &str) {
     let Some(view) = browser_view_create(
         Some(&mut client),
         Some(&CefString::from(url)),
-        Some(&BrowserSettings::default()),
+        Some(&browser_settings()),
         None,
         None,
         Some(&mut delegate),
     ) else {
-        emit(Event::Closed { tab });
+        emit(Event::Closed { tab, reason: ClosedReason::CreateFailed });
         return;
     };
     TABS.with_borrow_mut(|tabs| tabs.insert(tab.clone(), Pane::new(view.clone(), rect, visible)));
@@ -255,10 +386,11 @@ fn open(tab: String, rect: PaneRect, visible: bool, url: &str) {
 
 fn adopt(tab: String, popup: u32) {
     let Some(pane) = POPUPS.with_borrow_mut(|popups| popups.remove(&popup)) else {
-        emit(Event::Closed { tab });
+        emit(Event::Closed { tab, reason: ClosedReason::CreateFailed });
         return;
     };
     let (url, title, loading) = (pane.url.clone(), pane.title.clone(), pane.loading);
+    let loading_url = (!url.is_empty()).then(|| url.clone());
     TABS.with_borrow_mut(|tabs| tabs.insert(tab.clone(), pane));
     // What the page reported before Ferryx had a tab for it.
     if !url.is_empty() {
@@ -268,13 +400,14 @@ fn adopt(tab: String, popup: u32) {
         emit(Event::Title { tab: tab.clone(), title });
     }
     if let Some((loading, can_go_back, can_go_forward)) = loading {
-        emit(Event::Loading { tab, loading, can_go_back, can_go_forward });
+        emit(Event::Loading { tab, loading, can_go_back, can_go_forward, url: loading_url });
     }
 }
 
 fn close(tab: &str) {
     // Ferryx closed the tab: requests it held are denied (dropped) and their prompts go.
     permissions::forget_tab(tab);
+    challenges::forget_tab(tab);
     PENDING_FOCUS.with_borrow_mut(|pending| pending.remove(tab));
     if let Some(pane) = TABS.with_borrow_mut(|tabs| tabs.remove(tab))
         && let Some(browser) = pane.view.browser()
@@ -450,6 +583,9 @@ fn execute(command: Command) {
             }
         }
         Command::Extensions { id, call } => extensions::call(id, call),
+        Command::Appearance { dark, system, background } => appearance(dark, system, background.as_deref()),
+        Command::ShowDevTools { tab } => show_devtools(&tab),
+        Command::AnswerChallenge { request, answer } => challenges::answer(request, answer),
     }
 }
 
@@ -546,7 +682,40 @@ fn omnibox_offset(width: i32) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{browser_switches, focus_step, omnibox_offset, FocusStep};
+    use super::{
+        browser_switches, focus_step, omnibox_offset, parse_css_color, popup_decision, FocusStep, PopupDecision,
+    };
+    use cef::WindowOpenDisposition;
+
+    #[test]
+    fn popup_decision_cancels_only_popups_without_a_gesture() {
+        let table = [
+            (WindowOpenDisposition::NEW_FOREGROUND_TAB, true, PopupDecision::Allow(Some("new_foreground_tab"))),
+            (WindowOpenDisposition::NEW_BACKGROUND_TAB, true, PopupDecision::Allow(Some("new_background_tab"))),
+            (WindowOpenDisposition::NEW_POPUP, true, PopupDecision::Allow(Some("new_popup"))),
+            (WindowOpenDisposition::NEW_WINDOW, true, PopupDecision::Allow(Some("new_window"))),
+            (WindowOpenDisposition::UNKNOWN, true, PopupDecision::Allow(None)),
+            (WindowOpenDisposition::NEW_FOREGROUND_TAB, false, PopupDecision::Cancel),
+            (WindowOpenDisposition::NEW_BACKGROUND_TAB, false, PopupDecision::Cancel),
+            (WindowOpenDisposition::NEW_POPUP, false, PopupDecision::Cancel),
+            (WindowOpenDisposition::UNKNOWN, false, PopupDecision::Cancel),
+        ];
+        for (disposition, gesture, expected) in table {
+            assert_eq!(popup_decision(disposition, gesture), expected, "{disposition:?} gesture={gesture}");
+        }
+    }
+
+    #[test]
+    fn css_colors_become_opaque_argb() {
+        assert_eq!(parse_css_color("#1e1e1e"), Some(0xFF1E_1E1E));
+        assert_eq!(parse_css_color(" #FFF "), Some(0xFFFF_FFFF));
+        assert_eq!(parse_css_color("#10203040"), Some(0xFF10_2030));
+        assert_eq!(parse_css_color("rgb(30, 30, 30)"), Some(0xFF1E_1E1E));
+        assert_eq!(parse_css_color("rgba(255 0 0 / 0.5)"), Some(0xFFFF_0000));
+        for value in ["", "#12", "#zzzzzz", "hsl(0 0% 100%)", "0 0% 100%", "rgb(300, 0, 0)", "rgb(1, 2)"] {
+            assert_eq!(parse_css_color(value), None, "{value:?}");
+        }
+    }
 
     #[test]
     fn focus_waits_for_the_keyboard_focus_an_active_window_lacks() {
@@ -768,6 +937,7 @@ wrap_window_delegate! {
                     let stored = with_pane(key, |pane| {
                         pane.window = Some(window.clone());
                         place(pane);
+                        (pane.disposition.clone(), pane.opener.clone())
                     });
                     match key {
                         Key::Tab(tab) if stored.is_some() => emit(Event::Created { tab: tab.clone(), handle }),
@@ -779,6 +949,8 @@ wrap_window_delegate! {
                                 .and_then(|browser| browser.main_frame())
                                 .map(|frame| CefString::from(&frame.url()).to_string())
                                 .unwrap_or_default(),
+                            disposition: stored.as_ref().and_then(|(disposition, _)| disposition.clone()),
+                            opener: stored.and_then(|(_, opener)| opener),
                         }),
                         _ => {}
                     }
@@ -847,7 +1019,11 @@ wrap_browser_view_delegate! {
                 let mut window_delegate = EngineWindowDelegate::new(RefCell::new(Some(view)), Key::Free);
                 window_create_top_level(Some(&mut window_delegate));
             } else {
-                hold_popup(view, "");
+                let (disposition, opener) = PENDING_POPUPS
+                    .with_borrow_mut(VecDeque::pop_front)
+                    .map(|(_, disposition, opener)| (disposition, opener))
+                    .unwrap_or_default();
+                hold_popup(view, "", disposition, opener);
             }
             1
         }
@@ -876,6 +1052,10 @@ wrap_client! {
 
         fn permission_handler(&self) -> Option<PermissionHandler> {
             Some(permissions::EnginePermissionHandler::new())
+        }
+
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(challenges::EngineRequestHandler::new())
         }
 
         fn download_handler(&self) -> Option<DownloadHandler> {
@@ -967,7 +1147,9 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _transition_type: TransitionType,
         ) {
-            system::on_load_start(browser, frame);
+            let (Some(browser), Some(frame)) = (browser, frame) else { return };
+            challenges::on_load_start(browser, frame);
+            system::on_load_start(Some(browser), Some(frame));
         }
 
         fn on_loading_state_change(
@@ -986,7 +1168,12 @@ wrap_load_handler! {
             }
             with_pane(&key, |pane| pane.loading = Some(state));
             if let Key::Tab(tab) = key {
-                emit(Event::Loading { tab, loading: state.0, can_go_back: state.1, can_go_forward: state.2 });
+                // The main frame's URL lets Ferryx tell which page this load state belongs to.
+                let url = browser
+                    .main_frame()
+                    .map(|frame| CefString::from(&frame.url()).to_string())
+                    .filter(|url| !url.is_empty());
+                emit(Event::Loading { tab, loading: state.0, can_go_back: state.1, can_go_forward: state.2, url });
             }
         }
     }
@@ -996,6 +1183,47 @@ wrap_life_span_handler! {
     struct EngineLifeSpanHandler;
 
     impl LifeSpanHandler {
+        fn on_before_popup(
+            &self,
+            browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            popup_id: ::std::os::raw::c_int,
+            target_url: Option<&CefString>,
+            _target_frame_name: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            user_gesture: ::std::os::raw::c_int,
+            _popup_features: Option<&PopupFeatures>,
+            _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            match popup_decision(target_disposition, user_gesture != 0) {
+                PopupDecision::Cancel => {
+                    let url = target_url.map(CefString::to_string).unwrap_or_default();
+                    eprintln!("ferryx-engine: blocked a popup without a user gesture: {url}");
+                    1
+                }
+                PopupDecision::Allow(disposition) => {
+                    if let (Some(settings), Some(color)) = (settings, BACKGROUND.get()) {
+                        settings.background_color = color;
+                    }
+                    // Ferryx caps popups per opener tab, so it needs to know which tab asked.
+                    let opener = match browser.and_then(key_of) {
+                        Some(Key::Tab(tab)) => Some(tab),
+                        _ => None,
+                    };
+                    PENDING_POPUPS.with_borrow_mut(|pending| pending.push_back((popup_id, disposition, opener)));
+                    0
+                }
+            }
+        }
+
+        fn on_before_popup_aborted(&self, _browser: Option<&mut Browser>, popup_id: ::std::os::raw::c_int) {
+            PENDING_POPUPS.with_borrow_mut(|pending| pending.retain(|(id, _, _)| *id != popup_id));
+        }
+
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             LIVE_BROWSERS.set(LIVE_BROWSERS.get() + 1);
             let Some(browser) = browser else { return };
@@ -1015,6 +1243,7 @@ wrap_life_span_handler! {
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             LIVE_BROWSERS.set(LIVE_BROWSERS.get().saturating_sub(1));
             if let Some(browser) = browser {
+                challenges::forget_browser(browser);
                 vault::detach(browser);
                 STRAYS.with_borrow_mut(|strays| strays.retain(|candidate| candidate.is_same(Some(browser)) == 0));
                 DEVTOOLS.with_borrow_mut(|views| views.retain(|view| !same(view, browser)));
@@ -1022,8 +1251,9 @@ wrap_life_span_handler! {
                     Some(Key::Tab(tab)) => {
                         TABS.with_borrow_mut(|tabs| tabs.remove(&tab));
                         permissions::forget_tab(&tab);
+                        challenges::forget_tab(&tab);
                         system::forget_tab(&tab);
-                        emit(Event::Closed { tab });
+                        emit(Event::Closed { tab, reason: ClosedReason::Page });
                     }
                     Some(Key::Popup(id)) => {
                         POPUPS.with_borrow_mut(|popups| popups.remove(&id));

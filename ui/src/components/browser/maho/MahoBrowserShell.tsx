@@ -42,6 +42,8 @@ import {
   type BrowserShortcutAction,
   closeBrowser,
   createBrowser,
+  focusAppWebview,
+  focusBrowser,
   navigateBrowser,
   reloadBrowser,
   type BrowserReloadOptions,
@@ -54,14 +56,18 @@ import {
   saveSidebarWidthForMode,
   SIDEBAR_RANGE_BY_MODE,
 } from "../../../lib/sidebarPersistence";
-import type { MahoBrowserShortcutAction } from "../../../lib/shortcuts";
 import type { BrowserState } from "../../../lib/types";
+import { getNativeWindowFocused } from "../../../lib/nativeWindowFocus";
 import { safeRandomUUID } from "../../../lib/uuid";
-import { closeBrowserSessionFromSplit } from "../../../lib/worktreeBrowserBridge";
 import {
   browserStore,
   selectActiveBrowserId,
+  selectFavoriteTabs,
+  selectFolders,
   selectMruTabs,
+  selectPinnedTabs,
+  selectTabsInSection,
+  selectTodayTabs,
   useBrowserStore,
   type BrowserStore,
 } from "../../../state/browserStore";
@@ -81,20 +87,16 @@ import { MahoMiniPane } from "./MahoMiniPane";
 import { MahoNowPlayingCard } from "./MahoNowPlayingCard";
 import { MahoPageAgentPanel } from "./MahoPageAgentPanel";
 import { MahoTabSwitcher, type MahoTabSwitcherDirection } from "./MahoTabSwitcher";
-import { activateMahoTab } from "./mahoBrowserTabActions";
+import { activateMahoTab, closeMahoTab, tabNeedsSession } from "./mahoBrowserTabActions";
+import { sharedClosedTabStack } from "../../../lib/closedTabStack";
 import { useBrowserAutoArchive } from "./mahoAutoArchive";
 import { useAppearanceSettings, useResolvedTheme } from "../../../lib/appearanceSettings";
 import { spacePaletteStyle, type MahoScheme } from "./mahoSpacePalette";
 import { tidyTodayTabs } from "./mahoTabTidy";
 
-/**
- * A Browser-mode chord that arrived as a DOM event instead of a keydown: the shell's keydown
- * router lives in `App.tsx` (it owns the mode) while the surfaces live here, so the action
- * travels as an event. The detail shape is the contract, not the event name alone.
- */
-export const BROWSER_MODE_SHORTCUT_EVENT = "ferryx:browser-mode-shortcut";
+import { BROWSER_MODE_SHORTCUT_EVENT, reportMahoActionFailure, type BrowserModeShortcutDetail } from "./browserModeShortcutEvent";
 
-export type BrowserModeShortcutDetail = { action: MahoBrowserShortcutAction };
+export { BROWSER_MODE_SHORTCUT_EVENT, type BrowserModeShortcutDetail };
 
 /** The drawer's resize step, matching the other drawers' keyboard affordance. */
 const KEYBOARD_STEP = 16;
@@ -108,18 +110,46 @@ function activeBrowserIdOf(state: {
   return state.activeBrowserIdBySpace[state.activeSpaceId] ?? null;
 }
 
+/**
+ * Watches, from now on, for the person moving the keyboard themselves: the window losing focus
+ * (Cmd/Alt+Tab, a click into another app) or a click or key press anywhere in the app. Returns a
+ * check that reports whether that happened, and stops watching once called.
+ *
+ * While a native page view holds the keyboard the app document has no focus to lose, so a switch
+ * to another app shows only in the Tauri window's focus state; it is unknown (null) outside Tauri.
+ * Only a change to unfocused counts: a page can hold the keyboard in a window that is not
+ * Ferryx's (the Chromium engine is its own app on macOS), so the window is often unfocused from
+ * the start.
+ */
+function watchKeyboardMove(): () => boolean {
+  const hadFocus = document.hasFocus();
+  const windowHadFocus = getNativeWindowFocused() !== false;
+  let moved = false;
+  // A captured blur also fires for any element losing focus (Chromium blurs a focused input the
+  // command bar removes), so only the window's own blur counts as the person moving away.
+  const onMove = (event: Event) => { if (event.type !== "blur" || !(event.target instanceof Node)) moved = true; };
+  const events = ["blur", "pointerdown", "keydown"] as const;
+  for (const event of events) window.addEventListener(event, onMove, true);
+  return () => {
+    for (const event of events) window.removeEventListener(event, onMove, true);
+    return moved || (hadFocus && !document.hasFocus()) || (windowHadFocus && getNativeWindowFocused() === false);
+  };
+}
+
 /** Registers a freshly created backend session as a store tab in the active Space. */
 function registerNewTab(
   store: BrowserStore,
   browserId: string,
   url: string,
   created: BrowserState | undefined,
+  profile?: string,
 ): boolean {
   const upserted = store.upsertTab({
     browserId,
     url: created?.url?.trim() || url,
     title: created?.title ?? "",
     spaceId: store.getState().activeSpaceId,
+    ...(profile ? { profileId: profile } : {}),
   });
   if (!upserted.ok) {
     void closeBrowser(browserId).catch(() => undefined);
@@ -131,18 +161,23 @@ function registerNewTab(
 /**
  * Opens `url` in the Transient Mini Pane: a fresh transient session in the store's single mini
  * slot. Replacing a previous mini is the pane's own job (it destroys the session it was holding
- * when the slot changes), so this only ever creates and assigns.
+ * when the slot changes), so this only ever creates and assigns. `profile` keeps a private page
+ * in the private profile.
  */
-export async function openMiniBrowserTab(url: string, store: BrowserStore = browserStore): Promise<string | null> {
+export async function openMiniBrowserTab(
+  url: string,
+  store: BrowserStore = browserStore,
+  profile?: string,
+): Promise<string | null> {
   const browserId = `mini:${safeRandomUUID()}`;
   let created: BrowserState | undefined;
   try {
-    created = await createBrowser({ browserId, url, visible: false });
+    created = await createBrowser({ browserId, url, visible: false, ...(profile ? { profile } : {}) });
   } catch {
     // The host refused the session; the link still falls back through `routeHttpLink`.
     return null;
   }
-  if (!registerNewTab(store, browserId, url, created)) return null;
+  if (!registerNewTab(store, browserId, url, created, profile)) return null;
   store.setMini(browserId);
   return browserId;
 }
@@ -155,19 +190,45 @@ export function destroyMiniBrowserSession(browserId: string): void {
 
 /**
  * Creates a Maho tab that belongs to the store only: Browser mode's `Cmd+T` and the Command
- * Bar's "new tab" never create a worktree layout tab.
+ * Bar's "new tab" never create a worktree layout tab. A host refusal rejects with the typed
+ * error so the caller can tell the user; `null` means the store would not take the tab.
  */
-export async function createMahoBrowserTab(url: string, store: BrowserStore = browserStore): Promise<string | null> {
+export async function createMahoBrowserTab(
+  url: string,
+  store: BrowserStore = browserStore,
+  profile?: string,
+): Promise<string | null> {
   const browserId = safeRandomUUID();
-  let created: BrowserState | undefined;
-  try {
-    created = await createBrowser({ browserId, url, visible: false });
-  } catch {
-    return null;
-  }
-  if (!registerNewTab(store, browserId, url, created)) return null;
+  const created = await createBrowser({ browserId, url, visible: false, ...(profile ? { profile } : {}) });
+  if (!registerNewTab(store, browserId, url, created, profile)) return null;
   store.touch(browserId);
   return browserId;
+}
+
+/**
+ * Browser mode's "reopen closed tab": the most recently closed browser tab or pane (from either
+ * surface) comes back as a Maho tab in the active Space. A file preview on top of the stack has
+ * no Browser-mode surface, so it stays on the stack for the worktree layout and `false` tells the
+ * caller nothing was reopened here. A failed reopen puts the entry back and rejects, so the tab
+ * is not lost and the caller can report why.
+ */
+export async function reopenClosedTabInBrowserMode(store: BrowserStore = browserStore): Promise<boolean> {
+  const stack = sharedClosedTabStack();
+  const entry = stack.pop();
+  if (!entry) return false;
+  if (entry.kind !== "browser") {
+    stack.push(entry);
+    return false;
+  }
+  let reopened: string | null;
+  try {
+    reopened = await createMahoBrowserTab(entry.url, store, entry.profileId);
+  } catch (error) {
+    stack.push(entry);
+    throw error;
+  }
+  if (reopened === null) stack.push(entry);
+  return reopened !== null;
 }
 
 /**
@@ -200,6 +261,8 @@ export type MahoBrowserShellOptions = {
   onOpenDrawer?: () => void;
   /** Puts a browser tab in a pane beside the focused terminal; omitted on hosts without panes. */
   onOpenBesideTerminal?: (browserId: string) => void;
+  /** A tab closed here ended its session; the host drops any pane that still shows it. */
+  onSessionClosed?: (browserId: string) => void;
   store?: BrowserStore;
 };
 
@@ -224,8 +287,11 @@ export function useMahoBrowserShell({
   onRevealBrowser,
   onOpenDrawer,
   onOpenBesideTerminal,
+  onSessionClosed,
   store = browserStore,
 }: MahoBrowserShellOptions): MahoBrowserShellElements {
+  const onSessionClosedRef = useRef(onSessionClosed);
+  onSessionClosedRef.current = onSessionClosed;
   const state = useBrowserStore((snapshot) => snapshot, store);
   const activeBrowserId = selectActiveBrowserId(state);
   const activeTab = activeBrowserId ? state.tabs[activeBrowserId] ?? null : null;
@@ -358,7 +424,9 @@ export function useMahoBrowserShell({
   /**
    * Landing on a tab is a use: it becomes the Space's active tab and the head of the MRU.
    * A suspended tab is recreated (invisible) on its own browserId before it is activated,
-   * because the native session behind an unloaded row no longer exists.
+   * because the native session behind an unloaded row no longer exists. An errored tab is
+   * selected as it is: the canvas shows its error with "Reopen tab", so a session that cannot
+   * come back never traps keyboard stepping on it.
    */
   const activateTab = useCallback(
     (browserId: string) => {
@@ -374,10 +442,18 @@ export function useMahoBrowserShell({
     [store],
   );
 
+  const retrySession = useCallback(
+    (browserId: string) => {
+      void activateMahoTab(store, browserId).catch(() => toast.error("Could not restore tab"));
+    },
+    [store],
+  );
+
   const revealTab = useCallback(
     (browserId: string) => {
       // A promoted/revealed tab must have a live session before the canvas is asked for it.
-      if (store.getState().tabs[browserId]?.suspended) {
+      const tab = store.getState().tabs[browserId];
+      if (tab && tabNeedsSession(tab)) {
         void activateMahoTab(store, browserId)
           .then(() => onRevealBrowser?.(browserId))
           .catch(() => toast.error("Could not restore tab"));
@@ -423,25 +499,26 @@ export function useMahoBrowserShell({
   }, [store]);
 
   const handleCommandBarNavigate = useCallback(
-    (url: string, target: MahoCommandBarTarget) => {
+    (url: string, target: MahoCommandBarTarget, profileId?: string) => {
       const current = store.getState();
       const currentId = activeBrowserIdOf(current);
+      // A private tab's row names its profile: its address opens there, never in the default one.
       if (target === "mini") {
-        void openMiniBrowserTab(url, store);
+        void openMiniBrowserTab(url, store, profileId);
         return;
       }
       if (target === "new-tab") {
-        void createMahoBrowserTab(url, store);
+        void createMahoBrowserTab(url, store, profileId).catch(reportMahoActionFailure("New tab"));
         return;
       }
       // "current" with no tab in the Space has nothing to replace: open one instead of
       // navigating a session that does not exist.
       if (!currentId || !current.tabs[currentId]) {
-        void createMahoBrowserTab(url, store);
+        void createMahoBrowserTab(url, store).catch(reportMahoActionFailure("New tab"));
         return;
       }
       store.upsertTab({ browserId: currentId, url, title: null });
-      void navigateBrowser(currentId, url).catch(() => undefined);
+      void navigateBrowser(currentId, url).catch(reportMahoActionFailure("Navigate"));
     },
     [store],
   );
@@ -449,23 +526,80 @@ export function useMahoBrowserShell({
   const handleCanvasNavigate = useCallback(
     (browserId: string, url: string) => {
       store.upsertTab({ browserId, url, title: null });
-      void navigateBrowser(browserId, url).catch(() => undefined);
+      void navigateBrowser(browserId, url).catch(reportMahoActionFailure("Navigate"));
     },
     [store],
   );
 
   const handleCanvasReload = useCallback((browserId: string, options?: BrowserReloadOptions) => {
-    void reloadBrowser(browserId, options).catch(() => undefined);
+    void reloadBrowser(browserId, options).catch(reportMahoActionFailure("Reload"));
   }, []);
 
   const closeActiveTab = useCallback(() => {
     const currentId = activeBrowserIdOf(store.getState());
     if (!currentId) return;
-    closeBrowserSessionFromSplit(currentId, (id) => {
-      browserTabNavigation.forget(id);
-      void closeBrowser(id).catch(() => undefined);
-    }, store);
+    // The closed page view held the keyboard. Once it is gone macOS leaves focus on the bare
+    // window, where no webview sees keys. As in Chrome, the page that takes the closed tab's
+    // place gets the keyboard; with no page to take it (no tab left, or the next tab is
+    // unloaded or errored) the app webview does, so the next chord (Mod+Shift+T) still works.
+    // A close can be slow: when the person moved on meanwhile, focus stays where they put it.
+    const keyboardMoved = watchKeyboardMove();
+    const closing = closeMahoTab(store, currentId, (id) => onSessionClosedRef.current?.(id));
+    if (!closing) {
+      keyboardMoved();
+      return;
+    }
+    void closing.then(() => {
+      if (keyboardMoved()) return;
+      const current = store.getState();
+      const nextId = activeBrowserIdOf(current);
+      const next = nextId ? current.tabs[nextId] : undefined;
+      // The tab did close: a focus step that fails is not a close failure.
+      void (next && !tabNeedsSession(next) ? focusBrowser(next.browserId) : focusAppWebview())
+        .catch((error: unknown) => console.warn("Giving the keyboard on after closing a tab failed", error));
+    }, (error: unknown) => {
+      keyboardMoved();
+      reportMahoActionFailure("Close tab")(error);
+    });
   }, [store]);
+
+  /** The active Space's tabs in drawer order: favorites, pinned, top-level folders, today. */
+  const drawerTabOrder = useCallback(() => {
+    const current = store.getState();
+    const spaceId = current.activeSpaceId;
+    return [
+      ...selectFavoriteTabs(current),
+      ...selectPinnedTabs(current, spaceId),
+      ...selectFolders(current, spaceId)
+        .filter((folder) => folder.parentId === undefined)
+        .flatMap((folder) => selectTabsInSection(current, spaceId, "pinned", folder.id)),
+      ...selectTodayTabs(current, spaceId),
+    ];
+  }, [store]);
+
+  /** tab.select1..9: activate the Nth tab in drawer order; no tab N does nothing. */
+  const selectTabAt = useCallback(
+    (index: number) => {
+      const target = drawerTabOrder()[index];
+      if (target && target.browserId !== activeBrowserIdOf(store.getState())) activateTab(target.browserId);
+    },
+    [activateTab, drawerTabOrder, store],
+  );
+
+  /** Mod+Shift+] / [: activate the adjacent tab in drawer order (wrapping), with no switcher. */
+  const stepToAdjacentTab = useCallback(
+    (step: 1 | -1) => {
+      const current = store.getState();
+      const order = drawerTabOrder();
+      if (order.length === 0) return;
+      const index = order.findIndex((tab) => tab.browserId === activeBrowserIdOf(current));
+      const next = index < 0
+        ? order[step === 1 ? 0 : order.length - 1]
+        : order[(index + step + order.length) % order.length];
+      if (next.browserId !== activeBrowserIdOf(current)) activateTab(next.browserId);
+    },
+    [activateTab, drawerTabOrder, store],
+  );
 
   const cycleSwitcher = useCallback(
     (direction: MahoTabSwitcherDirection) => {
@@ -510,14 +644,23 @@ export function useMahoBrowserShell({
         case "switcher-prev":
           cycleSwitcher("backward");
           return;
+        case "cycle-next":
+          stepToAdjacentTab(1);
+          return;
+        case "cycle-prev":
+          stepToAdjacentTab(-1);
+          return;
+        default:
+          selectTabAt(Number(action.slice("select-".length)) - 1);
+          return;
       }
     };
     window.addEventListener(BROWSER_MODE_SHORTCUT_EVENT, handle);
     return () => window.removeEventListener(BROWSER_MODE_SHORTCUT_EVENT, handle);
-  }, [closeActiveTab, cycleSwitcher, openCommandBar]);
+  }, [closeActiveTab, cycleSwitcher, openCommandBar, selectTabAt, stepToAdjacentTab]);
 
   const copyUrl = useCallback((url: string) => {
-    void copyTextToClipboard(url).catch(() => undefined);
+    void copyTextToClipboard(url).catch(reportMahoActionFailure("Copy link"));
   }, []);
 
   const dispatchBrowserAction = (action: BrowserShortcutAction) => {
@@ -547,16 +690,17 @@ export function useMahoBrowserShell({
           canGoBack={activeTab?.canGoBack === true}
           canGoForward={activeTab?.canGoForward === true}
           onBack={() => {
-            if (activeBrowserId) void goBackInBrowserTab(activeBrowserId).catch(() => undefined);
+            if (activeBrowserId) void goBackInBrowserTab(activeBrowserId).catch(reportMahoActionFailure("Back"));
           }}
           onForward={() => {
-            if (activeBrowserId) void goForwardInBrowserTab(activeBrowserId).catch(() => undefined);
+            if (activeBrowserId) void goForwardInBrowserTab(activeBrowserId).catch(reportMahoActionFailure("Forward"));
           }}
           onReload={() => {
-            if (activeBrowserId) void reloadBrowser(activeBrowserId).catch(() => undefined);
+            if (activeBrowserId) void reloadBrowser(activeBrowserId).catch(reportMahoActionFailure("Reload"));
           }}
           onActivateTab={activateTab}
           onOpenBesideTerminal={onOpenBesideTerminal}
+          onSessionClosed={(id) => onSessionClosedRef.current?.(id)}
           onOpenCommandBar={() => openCommandBar("navigate")}
           onNewTab={handleNewTab}
           onTidy={handleTidy}
@@ -582,7 +726,7 @@ export function useMahoBrowserShell({
             <MahoLibraryMode
               store={store}
               onOpenTab={activateTab}
-              onOpenUrl={(url) => void createMahoBrowserTab(url, store)}
+              onOpenUrl={(url) => void createMahoBrowserTab(url, store).catch(reportMahoActionFailure("Open"))}
               onClose={() => setLibraryOpen(false)}
             />
           }
@@ -628,6 +772,7 @@ export function useMahoBrowserShell({
           ) : miniBrowserId ? (
             <MahoMiniPane
               store={store}
+              scheme={scheme}
               visible
               onDestroyMiniSession={destroyMiniBrowserSession}
               onPromoted={(browserId) => revealTab(browserId)}
@@ -636,9 +781,10 @@ export function useMahoBrowserShell({
         }
         onNavigate={handleCanvasNavigate}
         onReload={handleCanvasReload}
+        onRetrySession={retrySession}
         onNewTab={handleNewTab}
-        onBack={(browserId) => void goBackInBrowserTab(browserId).catch(() => undefined)}
-        onForward={(browserId) => void goForwardInBrowserTab(browserId).catch(() => undefined)}
+        onBack={(browserId) => void goBackInBrowserTab(browserId).catch(reportMahoActionFailure("Back"))}
+        onForward={(browserId) => void goForwardInBrowserTab(browserId).catch(reportMahoActionFailure("Forward"))}
         onOpenAddress={(browserId) => {
           if (browserId) activateTab(browserId);
           openCommandBar(browserId ? "navigate" : "new-tab");
@@ -658,11 +804,21 @@ export function useMahoBrowserShell({
         store={store}
         commands={[
           { id: "new-tab", title: "New tab", run: handleNewTab },
-          { id: "ask-agent", title: "Ask agent on this page", run: () => setAgentPanelOpen(true) },
-          { id: "close-tab", title: "Close tab", run: closeActiveTab, disabled: !activeBrowserId },
+          { id: "ask-agent", title: "Ask agent on this page", run: () => setAgentPanelOpen(true), movesFocus: !agentPanelOpen },
+          { id: "close-tab", title: "Close tab", run: closeActiveTab, disabled: !activeBrowserId, movesFocus: true },
+          {
+            id: "reopen-closed-tab",
+            title: "Reopen closed tab",
+            run: () => {
+              void reopenClosedTabInBrowserMode(store).then(
+                (reopened) => { if (!reopened) toast.info("No closed tab to reopen"); },
+                reportMahoActionFailure("Reopen closed tab"),
+              );
+            },
+          },
           { id: "reload", title: "Reload tab", run: () => { if (activeBrowserId) handleCanvasReload(activeBrowserId); }, disabled: !activeBrowserId },
           { id: "copy-url", title: "Copy URL", run: () => { if (activeTab) copyUrl(activeTab.url); }, disabled: !activeTab },
-          { id: "library", title: "Open library", run: () => { setLibraryOpen(true); if (!drawerOpen) dispatchBrowserAction("sidebar-toggle"); } },
+          { id: "library", title: "Open library", run: () => { setLibraryOpen(true); if (!drawerOpen) dispatchBrowserAction("sidebar-toggle"); }, movesFocus: !(libraryOpen && drawerOpen) },
           { id: "tidy", title: "Tidy tabs", run: handleTidy },
           { id: "sidebar", title: "Toggle sidebar", run: () => dispatchBrowserAction("sidebar-toggle") },
           { id: "split-right", title: "Split right", run: () => dispatchBrowserAction("split-right") },
@@ -676,6 +832,7 @@ export function useMahoBrowserShell({
         onAskPage={handleAskPage}
         activePageTitle={activeTab?.title ?? null}
         activePageUrl={activeTab?.url ?? null}
+        activeBrowserId={activeBrowserId}
       />
       <MahoTabSwitcher
         open={switcher.open}
@@ -710,16 +867,20 @@ export type MahoBrowserMiniPaneProps = {
  */
 export function MahoBrowserMiniPane({ visible, store = browserStore }: MahoBrowserMiniPaneProps) {
   const miniBrowserId = useBrowserStore((snapshot) => snapshot.miniBrowserId, store);
+  const { settings: appearance } = useAppearanceSettings();
+  const scheme: MahoScheme = useResolvedTheme(appearance.theme) === "light" ? "light" : "dark";
   if (!visible || !miniBrowserId) return null;
   return (
     <div data-testid="maho-mini-slot" className="contents">
       <MahoMiniPane
         store={store}
+        scheme={scheme}
         visible
         onDestroyMiniSession={destroyMiniBrowserSession}
         onPromoted={(browserId) => {
           store.touch(browserId);
         }}
+        answersAddressShortcut
       />
     </div>
   );

@@ -64,8 +64,10 @@ workflows:
       - name: Isolate TMPDIR for fixture repositories
         script: |
           set -e
-          ISOLATED_TMPDIR="$CM_BUILD_DIR/../ferryx-ci-tmp"
-          mkdir -p "$ISOLATED_TMPDIR"
+          # A sibling of the clone, spelled without '..': path-jail checks (worktree roots, vault
+          # pins) reject a parent-traversal component in fixtures created under TMPDIR.
+          mkdir -p "$CM_BUILD_DIR/../ferryx-ci-tmp"
+          ISOLATED_TMPDIR="$(cd "$CM_BUILD_DIR/../ferryx-ci-tmp" && pwd -P)"
           echo "TMPDIR=$ISOLATED_TMPDIR" >> "$CM_ENV"
           echo "GIT_CEILING_DIRECTORIES=$ISOLATED_TMPDIR" >> "$CM_ENV"
           echo "TMPDIR=$ISOLATED_TMPDIR GIT_CEILING_DIRECTORIES=$ISOLATED_TMPDIR"
@@ -258,3 +260,56 @@ workflows:
       - dist-codemagic/ferryx-macos-arm64-unsigned.tar.gz
       - dist-codemagic/Ferryx-arm64.dSYM.tar.gz
       - dist-codemagic/build-meta.json
+
+  # A debug app bundle and the headless ferryx-cli for local running-app QA (F3): no signing,
+  # no keeper or dSYM staging, so it finishes well inside the limit on a cold cache.
+  macos-debug-app:
+    name: macOS arm64 debug App for QA
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      vars:
+        CARGO_TERM_COLOR: always
+        CARGO_PROFILE_DEV_DEBUG: "0"
+        ZIG_VERSION: "0.17.0"
+        TARGET_TRIPLE: aarch64-apple-darwin
+    cache:
+      cache_paths:
+        - $HOME/.cargo
+        - $HOME/.bun/install/cache
+    triggering:
+      events: []
+    scripts:
+      - name: Fetch git submodules
+        script: git submodule update --init --recursive --depth 1
+      - name: Install toolchain
+        script: |
+          set -euo pipefail
+          curl -fsSL https://bun.sh/install | bash
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --target "$TARGET_TRIPLE"
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz" | tar -xJ -C "$HOME"
+          echo "PATH=$HOME/zig-aarch64-macos-${ZIG_VERSION}:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH" >> "$CM_ENV"
+      - name: Install JS deps and FFmpeg SDK
+        script: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          bun install --cwd ui --frozen-lockfile
+          bun scripts/fetch-ffmpeg.mjs
+      - name: Build debug app and ferryx-cli
+        script: |
+          set -euo pipefail
+          ulimit -n 65536
+          export CMAKE_POLICY_VERSION_MINIMUM=3.5
+          cd src-tauri
+          bun --bun ../node_modules/.bin/tauri build --debug --bundles app --target "$TARGET_TRIPLE" \
+            -c '{"bundle":{"createUpdaterArtifacts":false,"macOS":{"signingIdentity":null}},"build":{"beforeBuildCommand":"bun run --cwd ui build"}}'
+          cargo build --no-default-features --bin ferryx-cli --target "$TARGET_TRIPLE"
+          mkdir -p "$CM_BUILD_DIR/dist-qa"
+          APP=$(ls -d target/$TARGET_TRIPLE/debug/bundle/macos/*.app | head -1)
+          cp -R "$APP" "$CM_BUILD_DIR/dist-qa/Ferryx.app"
+          cp target/$TARGET_TRIPLE/debug/ferryx-cli "$CM_BUILD_DIR/dist-qa/Ferryx.app/Contents/MacOS/ferryx-cli"
+          mkdir -p "$CM_BUILD_DIR/dist-qa/Ferryx.app/Contents/Frameworks"
+          cp resources/ffmpeg/sdk/lib/*.dylib "$CM_BUILD_DIR/dist-qa/Ferryx.app/Contents/Frameworks/"
+          cd "$CM_BUILD_DIR/dist-qa" && ditto -c -k --keepParent Ferryx.app ferryx-qa-debug-app.zip
+    artifacts:
+      - dist-qa/ferryx-qa-debug-app.zip

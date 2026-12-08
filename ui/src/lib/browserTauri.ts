@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { loadBrowserSettings, resolveSupportedBrowserProfileId, setChromiumEngineAvailable } from "./browserSettings";
+import { openClearingLayoutFailure } from "../state/browserSessionFailures";
 import type {
   BrowserActOutcome,
   BrowserAutomationRequest,
@@ -35,10 +36,15 @@ export type BrowserSessionCreatedPayload = {
     canGoForward: boolean;
     zoomFactor: number;
     loadError?: string | null;
+    loadErrorCode?: import("./types").BrowserLoadErrorCode | null;
+    privateProfileDegraded?: boolean;
     visible: boolean;
     engine?: import("./types").BrowserEngine;
+    sessionSequence?: number;
   };
   workspaceId?: string | null;
+  /** The page asked for a background tab (middle-click on CEF): add it without taking focus. */
+  background?: boolean;
 };
 
 export type BrowserOpenRequestedPayload = {
@@ -46,6 +52,8 @@ export type BrowserOpenRequestedPayload = {
   targetUrl: string;
   profileId: string;
   worktreePath?: string | null;
+  /** The id to create the tab with, when the host already bound it (a native new-window tab). */
+  newBrowserId?: string | null;
 };
 
 export type BrowserDownloadRequestedPayload = {
@@ -92,6 +100,8 @@ export type BrowserShortcutAction =
   | "zoom-reset"
   | "tab-next"
   | "tab-previous"
+  | "tab-cycle-next"
+  | "tab-cycle-previous"
   | "tab-select-1"
   | "tab-select-2"
   | "tab-select-3"
@@ -109,7 +119,9 @@ export type BrowserShortcutAction =
   | "split-right"
   | "split-down"
   | `workspace-select-${1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9}`
-  | `activity-mode-${1 | 2 | 3 | 4}`;
+  | `activity-mode-${1 | 2 | 3 | 4}`
+  // Native only: Control released while a guest owns focus (commits the Maho tab switcher).
+  | "control-released";
 
 export const BROWSER_TAB_SHORTCUT_EVENT = "ferryx:browser-tab-shortcut";
 
@@ -161,6 +173,10 @@ export type BrowserLinkClickedPayload = {
   browserId: string;
   targetUrl: string;
   modifier: boolean;
+  /** The anchor asked for a new browsing context (`target="_blank"`). */
+  blank?: boolean;
+  /** Open the new tab without taking focus. */
+  background?: boolean;
   profileId?: string;
   worktreePath?: string;
 };
@@ -232,6 +248,51 @@ function isBrowserNotFoundError(err: unknown): boolean {
   return false;
 }
 
+/** The newest host session sequence seen per browser id, and the creates still on their way. */
+const liveSessionSequences = new Map<string, number>();
+const pendingCreates = new Map<string, Promise<unknown>>();
+
+/** Records the session a host call or event reported, keeping the newest one per id. */
+export function noteBrowserSession(state: Pick<BrowserState, "browserId" | "sessionSequence">): void {
+  if (typeof state.sessionSequence !== "number") return;
+  const known = liveSessionSequences.get(state.browserId);
+  if (known === undefined || state.sessionSequence > known) liveSessionSequences.set(state.browserId, state.sessionSequence);
+}
+
+/**
+ * Runs a create, recording its session and, for a known id, its in-flight answer; a create that
+ * succeeds clears the id's layout failure (see `openClearingLayoutFailure`).
+ */
+function trackCreate(browserId: string | null | undefined, create: () => Promise<BrowserState>): Promise<BrowserState> {
+  const recorded = (browserId ? openClearingLayoutFailure(browserId, create) : create()).then((state) => {
+    noteBrowserSession(state);
+    return state;
+  });
+  if (!browserId) return recorded;
+  const settled = recorded.then(() => undefined, () => undefined);
+  pendingCreates.set(browserId, settled);
+  void settled.then(() => {
+    if (pendingCreates.get(browserId) === settled) pendingCreates.delete(browserId);
+  });
+  return recorded;
+}
+
+/** Settles once a create for `browserId` in flight now has answered, or undefined if none is. */
+export function pendingBrowserCreate(browserId: string): Promise<unknown> | undefined {
+  return pendingCreates.get(browserId);
+}
+
+/**
+ * A close the host sent for a session that has since been replaced under the same id (a
+ * suspended row reactivated, a split or restore re-created it). Ending the id now would end the
+ * new session. A payload without a sequence (an older host) is never treated as superseded.
+ */
+export function isSupersededBrowserClose(payload: BrowserCloseRequestedPayload): boolean {
+  if (typeof payload.sessionSequence !== "number") return false;
+  const known = liveSessionSequences.get(payload.browserId);
+  return known !== undefined && known > payload.sessionSequence;
+}
+
 export async function createBrowser(request: CreateBrowserRequest): Promise<BrowserState> {
   const settings = loadBrowserSettings();
   const { browserStore } = await import("../state/browserStore");
@@ -239,18 +300,22 @@ export async function createBrowser(request: CreateBrowserRequest): Promise<Brow
   const tab = request.browserId ? state.tabs[request.browserId] : undefined;
   const profile = resolveSupportedBrowserProfileId(request.profile ?? tab?.profileId ?? state.spaces[tab?.spaceId ?? state.activeSpaceId]?.profileId ?? settings.defaultProfileId, settings);
   const zoomFactor = request.zoomFactor ?? settings.defaultZoom / 100;
-  return invoke<BrowserState>("cmd_browser_create", {
+  return trackCreate(request.browserId, () => invoke<BrowserState>("cmd_browser_create", {
     request: { ...request, profile, zoomFactor },
-  });
+  }));
 }
 
 export async function ensureBrowser(request: CreateBrowserRequest & { browserId: string }): Promise<BrowserState> {
+  let existing: BrowserState;
   try {
-    return await getBrowserState(request.browserId);
+    // An adopted live session clears a stale layout failure just as a create does.
+    existing = await openClearingLayoutFailure(request.browserId, () => getBrowserState(request.browserId));
   } catch (error) {
     if (!isBrowserNotFoundError(error)) throw error;
+    return createBrowser(request);
   }
-  return createBrowser(request);
+  noteBrowserSession(existing);
+  return existing;
 }
 
 export async function navigateBrowser(browserId: string, url: string): Promise<void> {
@@ -461,6 +526,94 @@ export async function setBrowserZoom(browserId: string, zoomFactor: number): Pro
   return invoke<number>("cmd_browser_set_zoom", { browserId, zoomFactor });
 }
 
+/** The app theme web content follows. */
+export type BrowserAppearance = {
+  dark: boolean;
+  /** The app theme is "system": engines follow the OS scheme; `dark` is its value right now. */
+  system?: boolean;
+  /** `#rrggbb` painted behind a page before it draws. */
+  background?: string | null;
+};
+
+export async function setBrowserAppearance(appearance: BrowserAppearance): Promise<void> {
+  return invoke<void>("cmd_browser_set_appearance", { appearance });
+}
+
+export const BROWSER_CHALLENGE_EVENT = "browser_challenge";
+export const BROWSER_NEW_WINDOW_OFFER_EVENT = "browser_new_window_offer";
+export const BROWSER_ENGINE_CRASHED_EVENT = "browser_engine_crashed";
+
+export type BrowserChallengeKind = "certificate" | "credentials";
+
+/** A page needs the user's answer (untrusted certificate, HTTP auth) before its load goes on. */
+export type BrowserChallenge = {
+  browserId: string;
+  challengeId: string;
+  kind: BrowserChallengeKind;
+  host: string;
+  realm?: string | null;
+  detail?: string | null;
+};
+
+export type BrowserChallengeAnswer =
+  | { action: "proceed" }
+  | { action: "cancel" }
+  | { action: "credentials"; username: string; password: string };
+
+export async function answerBrowserChallenge(
+  browserId: string,
+  challengeId: string,
+  answer: BrowserChallengeAnswer,
+): Promise<void> {
+  return invoke<void>("cmd_browser_answer_challenge", { browserId, challengeId, answer });
+}
+
+export function onBrowserChallenge(listener: (challenge: BrowserChallenge) => void): Promise<UnlistenFn> {
+  return listen<BrowserChallenge>(BROWSER_CHALLENGE_EVENT, (event) => listener(event.payload));
+}
+
+export type BrowserSchemeKind = "web" | "external";
+
+/** A new window or external link the page asked for without a proven user gesture. */
+export type BrowserNewWindowOffer = {
+  browserId: string;
+  url: string;
+  schemeKind: BrowserSchemeKind;
+};
+
+/** Hands a confirmed external-scheme URL (mailto:, tel:, ...) to the OS handler. */
+export async function openExternalScheme(browserId: string, url: string): Promise<void> {
+  return invoke<void>("cmd_browser_open_external_scheme", { browserId, url });
+}
+
+/** The offer prompt for `url` was dismissed or expired, so the tab may offer another link. */
+export async function dismissNewWindowOffer(browserId: string, url: string): Promise<void> {
+  return invoke<void>("cmd_browser_dismiss_new_window_offer", { browserId, url });
+}
+
+/** The UI will not create native new-window tab `newBrowserId` for opener `browserId`, so the
+ * host drops the popup link and claim it made for that tab. */
+export async function declineNativePopup(browserId: string, newBrowserId: string): Promise<void> {
+  return invoke<void>("cmd_browser_decline_native_popup", { browserId, newBrowserId });
+}
+
+export function onBrowserNewWindowOffer(listener: (offer: BrowserNewWindowOffer) => void): Promise<UnlistenFn> {
+  return listen<BrowserNewWindowOffer>(BROWSER_NEW_WINDOW_OFFER_EVENT, (event) => listener(event.payload));
+}
+
+export type BrowserEngineCrashedPayload = {
+  profile: string;
+  tabs: Array<{ browserId: string; url: string }>;
+  /** False once the host stopped restarting the engine. */
+  willRetry: boolean;
+};
+
+export function onBrowserEngineCrashed(
+  listener: (payload: BrowserEngineCrashedPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<BrowserEngineCrashedPayload>(BROWSER_ENGINE_CRASHED_EVENT, (event) => listener(event.payload));
+}
+
 export async function focusBrowser(browserId: string, options: { address?: boolean } = {}): Promise<void> {
   return invoke<void>("cmd_browser_focus", { browserId, address: options.address ?? false });
 }
@@ -566,8 +719,13 @@ export async function getBrowserState(browserId: string): Promise<BrowserState> 
   return invoke<BrowserState>("cmd_browser_get_state", { browserId });
 }
 
-export function closeBrowser(browserId: string): Promise<void> {
-  return enqueueBrowserLifecycle(browserId, () => invoke<void>("cmd_browser_close", { browserId }));
+/**
+ * Ends `browserId`'s session. With `sessionSequence` (the session a host close event named),
+ * the host leaves a session created again under the id since then running.
+ */
+export function closeBrowser(browserId: string, sessionSequence?: number): Promise<void> {
+  const args = typeof sessionSequence === "number" ? { browserId, sessionSequence } : { browserId };
+  return enqueueBrowserLifecycle(browserId, () => invoke<void>("cmd_browser_close", args));
 }
 
 export async function listBrowsers(): Promise<BrowserSessionSummary[]> {
@@ -715,7 +873,10 @@ export function onBrowserOpenRequested(
 export function onBrowserSessionCreated(
   listener: (payload: BrowserSessionCreatedPayload) => void,
 ): Promise<UnlistenFn> {
-  return listen<BrowserSessionCreatedPayload>(BROWSER_SESSION_CREATED_EVENT, (event) => listener(event.payload));
+  return listen<BrowserSessionCreatedPayload>(BROWSER_SESSION_CREATED_EVENT, (event) => {
+    noteBrowserSession(event.payload.browser);
+    listener(event.payload);
+  });
 }
 
 export function onBrowserDownloadRequested(
@@ -764,8 +925,18 @@ export type BrowserPopupOpenRequestedPayload = BrowserOpenRequestedPayload & {
 
 export const BROWSER_CLOSE_REQUESTED_EVENT = "browser_close_requested";
 
+/**
+ * Why the host reports a session gone. `createFailed` and `engineExited` mean the tab never
+ * came up or lost its engine; the tab stays with its error, like a failed restore.
+ */
+export type BrowserCloseReason = "closed" | "createFailed" | "engineExited";
+
 export type BrowserCloseRequestedPayload = {
   browserId: string;
+  /** Absent from an older host: a plain close. */
+  reason?: BrowserCloseReason;
+  /** The closed session's host sequence; see `isSupersededBrowserClose`. */
+  sessionSequence?: number;
 };
 
 /**
@@ -790,10 +961,10 @@ export async function createPopupBrowser(
   const settings = loadBrowserSettings();
   const profile = resolveSupportedBrowserProfileId(request.profile ?? settings.defaultProfileId, settings);
   const zoomFactor = request.zoomFactor ?? settings.defaultZoom / 100;
-  return invoke<BrowserState>("cmd_browser_create", {
+  return trackCreate(request.browserId, () => invoke<BrowserState>("cmd_browser_create", {
     request: { ...request, profile, zoomFactor },
     opener,
-  });
+  }));
 }
 
 /** The id of the browser tab showing `browserId`, so a host close request can close it. */
@@ -819,7 +990,12 @@ export type BrowserStateChangedPayload = {
   url: string;
   title?: string | null;
   loading?: boolean;
+  loadError?: string | null;
+  loadErrorCode?: import("./types").BrowserLoadErrorCode | null;
+  privateProfileDegraded?: boolean;
   engine?: import("./types").BrowserEngine;
+  /** The engine loads this page past an untrusted certificate the user accepted. */
+  certificateOverridden?: boolean;
 };
 
 /** The host's view of a browser tab changed: url, title, loading or navigation state. */
@@ -960,3 +1136,15 @@ export const SIGN_IN_HANDOFF_EVENT = "ferryx:browser-sign-in-handoff";
  * host the sign-in started on.
  */
 export type SignInHandoffDetail = { url: string; profileId?: string; browserId?: string; idpHost?: string };
+
+export const BROWSER_CHALLENGE_CLOSED_EVENT = "browser_challenge_closed";
+
+/** A challenge is over (answered, timed out or cancelled by the engine). */
+export type BrowserChallengeClosed = {
+  browserId: string;
+  challengeId: string;
+};
+
+export function onBrowserChallengeClosed(listener: (closed: BrowserChallengeClosed) => void): Promise<UnlistenFn> {
+  return listen<BrowserChallengeClosed>(BROWSER_CHALLENGE_CLOSED_EVENT, (event) => listener(event.payload));
+}

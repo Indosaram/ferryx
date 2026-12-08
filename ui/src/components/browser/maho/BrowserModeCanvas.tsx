@@ -1,10 +1,10 @@
 // Browser mode canvas: the full main area for the Activity Bar's Browser mode.
 //
 // One Maho canvas draws the active tab of the active Space through the real
-// `BrowserPane` in `maho-minimal` chrome mode: the Ferryx toolbar, bookmark bar and
-// vault bar stay out of the way because the Maho sidebar owns navigation, while the
-// functional rows (find bar, downloads shelf, engine fallback notice, load-error
-// retry) remain reachable. A Chromium (`engine === "chromium"`) tab keeps its own
+// `BrowserPane` in `maho-minimal` chrome mode: the Ferryx toolbar and bookmark bar
+// stay out of the way because the Maho sidebar owns navigation, while the functional
+// rows (find bar, downloads shelf, password vault bar, engine fallback notice,
+// load-error retry) remain reachable. A Chromium (`engine === "chromium"`) tab keeps its own
 // engine toolbar and still gets no Ferryx toolbar on top of it.
 //
 // The canvas also carries a 2-way in-browser split. Both panes are `BrowserPane`s
@@ -28,7 +28,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
-import { ArrowLeftRight, Columns2, GripVertical, Search, X } from "lucide-react";
+import { ArrowLeftRight, CircleAlert, Columns2, GripVertical, RefreshCw, Search, X } from "lucide-react";
 
 import {
   browserStore,
@@ -37,6 +37,7 @@ import {
   type BrowserStoreState,
   type BrowserStoreTab,
 } from "../../../state/browserStore";
+import { browserErrorText } from "../../../lib/browserErrorText";
 import { BROWSER_SPLIT_RATIO_STORAGE_KEY } from "../../../lib/storageKeys";
 import type { BrowserReloadOptions } from "../../../lib/browserTauri";
 import type { BrowserTab } from "../../../lib/types";
@@ -137,6 +138,8 @@ export type BrowserModeCanvasProps = {
   rightOverlayPane?: ReactNode;
   onNavigate?: (browserId: string, url: string) => void;
   onReload?: (browserId: string, options?: BrowserReloadOptions) => void;
+  /** Recreates the session of a tab whose restore failed or whose engine went away. */
+  onRetrySession?: (browserId: string) => void;
   onNewTab?: () => void;
   onBack?: (browserId: string) => void;
   onForward?: (browserId: string) => void;
@@ -158,6 +161,7 @@ export function BrowserModeCanvas({
   rightOverlayPane,
   onNavigate,
   onReload,
+  onRetrySession,
   onNewTab,
   onBack,
   onForward,
@@ -410,14 +414,33 @@ export function BrowserModeCanvas({
                 }
               />
               <div className="maho-canvas__page">
-                <BrowserPane
-                  tab={toBrowserPaneTab(pane.tab)}
-                  visible
-                  chromeMode="maho-minimal"
-                  surfacePriority={pane.role === "primary" ? 1 : 0}
-                  onNavigate={(url) => onNavigate?.(pane.tab.browserId, url)}
-                  onReload={(options) => onReload?.(pane.tab.browserId, options)}
-                />
+                {pane.tab.hydrationError ? (
+                  // No live session backs this tab, so a mounted BrowserPane would claim a surface
+                  // nothing draws; offer the same recreate a click on its row performs instead.
+                  <div className="maho-canvas__empty" role="alert" data-testid="browser-canvas-session-error" data-error-code={pane.tab.hydrationError}>
+                    <div className="maho-canvas__session-error">
+                      <CircleAlert aria-hidden="true" />
+                      <span>{browserErrorText(pane.tab.hydrationError)}</span>
+                      <button
+                        type="button"
+                        className="maho-search-pill"
+                        onClick={() => onRetrySession?.(pane.tab.browserId)}
+                      >
+                        <RefreshCw aria-hidden="true" />
+                        <span>Reopen tab</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <BrowserPane
+                    tab={toBrowserPaneTab(pane.tab)}
+                    visible
+                    chromeMode="maho-minimal"
+                    surfacePriority={pane.role === "primary" ? 1 : 0}
+                    onNavigate={(url) => onNavigate?.(pane.tab.browserId, url)}
+                    onReload={(options) => onReload?.(pane.tab.browserId, options)}
+                  />
+                )}
               </div>
             </div>
           ))}

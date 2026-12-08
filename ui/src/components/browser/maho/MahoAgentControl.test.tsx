@@ -314,6 +314,24 @@ describe("pending approvals in the section", () => {
   });
 });
 
+describe("session approval for native capabilities", () => {
+  it("sends approveForSession from the section and offers it only for native capabilities", async () => {
+    const store = makeStore();
+    addTab(store, "docs", { title: "Docs", agentControlled: true });
+    host.overview = overview([
+      { id: "a1", kind: "nativeCapability", controller: controllerId, tool: "browser.focus", expiresInMs: 60_000 },
+      { id: "a2", kind: "originGrant", controller: controllerId, origin: "https://docs.example.com", scopes: ["read"], expiresInMs: 60_000 },
+    ]);
+    const view = await mountSurfaces(store, "docs");
+
+    const rows = await view.findAllByTestId("maho-agent-task-approval");
+    expect(rows).toHaveLength(2);
+    expect(within(rows[1]).queryByRole("button", { name: "Allow for this session" })).toBeNull();
+    fireEvent.click(within(rows[0]).getByRole("button", { name: "Allow for this session" }));
+    await vi.waitFor(() => expect(host.resolve).toHaveBeenCalledWith("a1", "approveForSession"));
+  });
+});
+
 describe("structured IPC failures", () => {
   it("surfaces { code } from a failed take over without reading the message", async () => {
     const store = makeStore();

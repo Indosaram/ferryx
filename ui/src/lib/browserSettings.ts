@@ -43,7 +43,7 @@ export const DEFAULT_BROWSER_SETTINGS: BrowserSettingsState = {
   rememberBrowsingHistory: true,
   openLinksInBuiltInBrowser: true,
   linkClickTarget: "builtin",
-  modifierClickTarget: "external",
+  modifierClickTarget: "builtin",
   shiftOpensSystemBrowser: true,
   showTerminalLinkActions: true,
   localhostWorktreeLabels: true,
@@ -373,13 +373,33 @@ export function normalizeBrowserAddress(
 
   if (/^(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(trimmed)) return `http://${trimmed}`;
   if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(:\d+)?(\/.*)?$/.test(trimmed)) return `http://${trimmed}`;
+  // Developer targets: a bracketed IPv6 literal (`[::1]:8080`) or a single-label host with a
+  // numeric port (`devbox:3000`). A bare single label stays a search; the URL parser rejects
+  // malformed literals and out-of-range ports, so those stay searches too.
+  if (
+    (/^\[[0-9a-fA-F:.]+\](:\d{1,5})?([/?#].*)?$/.test(trimmed)
+      || (/^[a-zA-Z0-9-]+:\d{1,5}([/?#].*)?$/.test(trimmed) && !/^(tel|sms|mailto|about|file|ftp):/i.test(trimmed)))
+    && parsesAsHttpUrl(trimmed)
+  ) {
+    return `http://${trimmed}`;
+  }
 
   const looksLikeHost =
     !trimmed.startsWith("/") &&
     !trimmed.startsWith("\\") &&
-    /^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(:\d+)?(\/.*)?$/.test(trimmed);
+    /^([a-zA-Z0-9-]+\.)+([a-zA-Z]{2,}|xn--[a-zA-Z0-9-]+)(:\d+)?([/?#].*)?$/.test(trimmed) &&
+    parsesAsHttpUrl(trimmed);
   if (looksLikeHost) return `https://${trimmed}`;
   return searchUrlFor(settings.searchEngine, trimmed);
+}
+
+function parsesAsHttpUrl(hostAndPath: string): boolean {
+  try {
+    new URL(`http://${hostAndPath}`);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function newBrowserTabUrl(settings: BrowserSettingsState = loadBrowserSettings()): string {

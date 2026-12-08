@@ -246,6 +246,12 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = ["st
 objc2 = { version = "0.6", features = ["exception"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
+    "block2",
+    "NSAlert",
+    "NSButton",
+    "NSCell",
+    "NSControl",
+    "NSTextField",
     "NSEvent",
     "NSScreen",
     "NSApplication",
@@ -263,6 +269,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSWorkspace",
     "NSPrintInfo",
     "NSPrintOperation",
+    "NSAppearance",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",
@@ -280,6 +287,9 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSProcessInfo",
     "NSNotification",
     "NSURLRequest",
+    "NSURLAuthenticationChallenge",
+    "NSURLCredential",
+    "NSURLProtectionSpace",
 ] }
 objc2-authentication-services = { version = "0.3.2", default-features = false, features = [
     "std",
@@ -304,6 +314,7 @@ objc2-web-kit = { version = "0.3", default-features = false, features = [
     "WKUIDelegate",
     "WKDownload",
     "WKDownloadDelegate",
+    "WKNavigationDelegate",
 ] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = [
     "std",

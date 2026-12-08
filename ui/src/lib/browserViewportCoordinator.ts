@@ -55,6 +55,13 @@ type BrowserState = {
   /** Monotonic per browser, shared by every claim and handoff of that browser. */
   seq: number;
   owner: OwnerState | null;
+  /**
+   * What the host last acknowledged for this surface, so a repeated reveal skips the calls that
+   * would change nothing. `null` means unknown: every claim, release, hide and failure resets it,
+   * because the host may have changed the surface on its own since (an engine crash hides it).
+   */
+  ackBounds: LogicalRect | null;
+  ackVisible: boolean;
 };
 
 // The bindings are read at call time (not captured), so a test that spies on
@@ -67,6 +74,15 @@ const defaultIpc: BrowserViewportIpc = {
 
 function copyBounds(bounds: LogicalRect): LogicalRect {
   return { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
+}
+
+function sameBounds(a: LogicalRect | null, b: LogicalRect): boolean {
+  return a !== null && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
+
+function forgetAck(state: BrowserState): void {
+  state.ackBounds = null;
+  state.ackVisible = false;
 }
 
 /**
@@ -85,7 +101,7 @@ export function createBrowserViewportCoordinator(ipc: BrowserViewportIpc = defau
   const stateFor = (browserId: string): BrowserState => {
     let state = states.get(browserId);
     if (!state) {
-      state = { seq: 0, owner: null };
+      state = { seq: 0, owner: null, ackBounds: null, ackVisible: false };
       states.set(browserId, state);
     }
     return state;
@@ -99,6 +115,7 @@ export function createBrowserViewportCoordinator(ipc: BrowserViewportIpc = defau
       // A new owner supersedes every in-flight request of the previous one: its bounds and its
       // pending reveal must not land on the surface this claim now drives.
       state.seq += 1;
+      forgetAck(state);
       let released = false;
       const ownsNow = () => !released && state.owner?.token === token;
 
@@ -112,25 +129,39 @@ export function createBrowserViewportCoordinator(ipc: BrowserViewportIpc = defau
           // the live owner's in-flight reveal.
           if (!ownsNow()) return false;
           const seq = ++state.seq;
-          try {
-            await ipc.setBounds(browserId, copyBounds(bounds));
-          } catch (error) {
-            if (ownsNow() && state.seq === seq) onError?.(error, "bounds");
-            return false;
+          const frame = copyBounds(bounds);
+          if (!sameBounds(state.ackBounds, frame)) {
+            try {
+              await ipc.setBounds(browserId, frame);
+            } catch (error) {
+              if (ownsNow() && state.seq === seq) {
+                forgetAck(state);
+                onError?.(error, "bounds");
+              }
+              return false;
+            }
+            // Only the reveal that belongs to the newest acknowledged frame is allowed to run.
+            if (!ownsNow() || state.seq !== seq) return false;
+            state.ackBounds = frame;
           }
-          // Only the reveal that belongs to the newest acknowledged frame is allowed to run.
-          if (!ownsNow() || state.seq !== seq) return false;
+          if (state.ackVisible) return true;
           try {
             await ipc.setVisible(browserId, true);
           } catch (error) {
-            if (ownsNow() && state.seq === seq) onError?.(error, "visibility");
+            if (ownsNow() && state.seq === seq) {
+              forgetAck(state);
+              onError?.(error, "visibility");
+            }
             return false;
           }
+          if (!ownsNow() || state.seq !== seq) return false;
+          state.ackVisible = true;
           return true;
         },
         async hide(onError) {
           if (!ownsNow()) return;
           ++state.seq;
+          forgetAck(state);
           try {
             await ipc.setVisible(browserId, false);
           } catch (error) {
@@ -145,6 +176,7 @@ export function createBrowserViewportCoordinator(ipc: BrowserViewportIpc = defau
           if (state.owner?.token !== token) return;
           state.owner = null;
           state.seq += 1;
+          forgetAck(state);
           // Nothing is left listening for a failure here (the pane is unmounting), so a rejected
           // hide is dropped instead of surfacing as an unhandled rejection in React's cleanup.
           void ipc.setVisible(browserId, false).catch(() => undefined);
