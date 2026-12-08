@@ -533,6 +533,11 @@ impl Harness {
     pub(crate) fn supervisor(&self) -> MhcSupervisor {
         MhcSupervisor::new(self.profile("/parent", config()), self.launcher.clone())
     }
+
+    /// Every engine launch fails while `fail` is set.
+    pub(crate) fn fail_launches(&self, fail: bool) {
+        self.launcher.fail.store(fail, Ordering::SeqCst);
+    }
 }
 
 async fn current_engine(supervisor: &MhcSupervisor) -> Arc<Engine> {

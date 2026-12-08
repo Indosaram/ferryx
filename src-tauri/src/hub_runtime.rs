@@ -5753,8 +5753,14 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
     // After the cutover (and on a fresh install) lane events run in the supervisor engine with
     // its work tools, whatever chat platform is configured; before it the Slack loop below runs
     // them. `system_work::lane_event_brain` picks exactly one per tick; with no engine (a hub
-    // without `FERRYX_HUB_MHC_SUPERVISOR`) it is always the Slack loop.
-    let lanes = ferryx_hub::supervisor::system_work::LaneDispatch::new(mhc_supervisor.is_some());
+    // without `FERRYX_HUB_MHC_SUPERVISOR`) it is always the Slack loop, and with no Slack loop
+    // it is always the engine.
+    #[cfg(feature = "hub-slack")]
+    let slack_lanes = ferryx_hub::chat::slack_turn::installed();
+    #[cfg(not(feature = "hub-slack"))]
+    let slack_lanes: Option<()> = None;
+    let lanes = ferryx_hub::supervisor::system_work::LaneDispatch::new(mhc_supervisor.is_some())
+        .with_legacy_loop(slack_lanes.is_some());
     if let Some(engine) = mhc_supervisor.clone() {
         let pool = launch.hub.pool.clone();
         let lanes = lanes.clone();
@@ -5765,7 +5771,7 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         }));
     }
     #[cfg(feature = "hub-slack")]
-    if let Some(config) = ferryx_hub::chat::slack_turn::installed() {
+    if let Some(config) = slack_lanes {
         let pool = launch.hub.pool.clone();
         let (owner, fallback) = (lead_owner, lead_fallback);
         tasks.push(tokio::spawn(async move {

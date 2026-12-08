@@ -14,7 +14,10 @@
 //! - A system-scope request never reaches the Slack handler: the system tools answer every
 //!   request of their scope themselves.
 //! - Exactly one loop dispatches lane events per tick ([`lane_event_brain`]): the legacy Slack
-//!   loop while the legacy intake is open, this one otherwise.
+//!   loop while the legacy intake is open and that loop runs, this one otherwise.
+//! - A batch is receipted when its turn is admitted, as in the legacy loop. When the engine turn
+//!   then fails, the batch's text goes to its session through the report gate as received
+//!   ([`report_unhandled`]), so an owner-urgent event is never lost to an engine fault.
 //!
 //! Nothing here depends on `hub-slack`.
 use std::sync::Arc;
@@ -102,10 +105,18 @@ pub enum LaneEventBrain {
 /// The one predicate both loops read, so exactly one of them dispatches per tick: the legacy
 /// loop while the legacy intake is open or no engine runs (`engine_available`, the hub spawned
 /// [`serve`]), the engine otherwise. A fresh install (`Idle`) has no legacy work, so its events
-/// go to the engine when there is one.
-pub async fn lane_event_brain(pool: &SqlitePool, engine_available: bool) -> Result<LaneEventBrain, sqlx::Error> {
+/// go to the engine when there is one. With no legacy loop (`legacy_available` false: a hub
+/// without Slack) the engine dispatches whatever the intake says, since nothing else would.
+pub async fn lane_event_brain(
+    pool: &SqlitePool,
+    engine_available: bool,
+    legacy_available: bool,
+) -> Result<LaneEventBrain, sqlx::Error> {
     if !engine_available {
         return Ok(LaneEventBrain::Legacy);
+    }
+    if !legacy_available {
+        return Ok(LaneEventBrain::Engine);
     }
     Ok(match installation_intake(pool).await?.legacy {
         LegacyIntake::Open => LaneEventBrain::Legacy,
@@ -119,15 +130,24 @@ pub async fn lane_event_brain(pool: &SqlitePool, engine_available: bool) -> Resu
 #[derive(Clone)]
 pub struct LaneDispatch {
     engine_available: bool,
+    legacy_available: bool,
     gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl LaneDispatch {
+    /// Assumes the legacy loop runs; see [`LaneDispatch::with_legacy_loop`].
     pub fn new(engine_available: bool) -> Self {
         Self {
             engine_available,
+            legacy_available: true,
             gate: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    /// Whether the hub runs the legacy loop (`chat::slack_turn::serve_lane_events`, Slack only).
+    pub fn with_legacy_loop(mut self, legacy_available: bool) -> Self {
+        self.legacy_available = legacy_available;
+        self
     }
 
     /// One tick of the loop `brain`: dispatches only when [`lane_event_brain`] picks it.
@@ -143,7 +163,7 @@ impl LaneDispatch {
         F: std::future::Future<Output = bool>,
     {
         let _held = self.gate.lock().await;
-        if lane_event_brain(pool, self.engine_available).await? != brain {
+        if lane_event_brain(pool, self.engine_available, self.legacy_available).await? != brain {
             return Ok(0);
         }
         crate::lanes::dispatch::dispatch_tick(pool, now, admit).await
@@ -208,7 +228,12 @@ impl SystemTurns {
                         tracing::warn!(%error, "the system turn's reply was not queued");
                     }
                 }
-                Err(fault) => tracing::warn!(%fault, "the system turn failed; its events were receipted"),
+                Err(fault) => {
+                    tracing::warn!(%fault, "the system turn failed; its events go to the owner as received");
+                    if let Err(error) = report_unhandled(&pool, &key, &text, urgent).await {
+                        tracing::warn!(%error, "the events of a failed system turn were not queued");
+                    }
+                }
             }
         });
         true
@@ -246,6 +271,42 @@ async fn report(
     );
     let (decision, _) = report_gate::queue(pool, &target, &report, false).await?;
     Ok(Some(decision))
+}
+
+/// Queues the `event` batch of a failed system turn to the session `key` it was addressed to,
+/// as received: an Action report for the owner DM lead (`urgent`), an FYI for the digest
+/// otherwise, the same salience a reply would have had. `dispatch_tick` receipted the batch
+/// when the turn was admitted, so it is never dispatched again: one failure is one report,
+/// whatever the engine's health. The event text is quoted, so the leak filter reads only the
+/// hub's own line.
+async fn report_unhandled(
+    pool: &SqlitePool,
+    key: &SessionKey,
+    event: &str,
+    urgent: bool,
+) -> crate::Result<Decision> {
+    let target = key.storage_key();
+    let salience = if urgent { Salience::Action } else { Salience::Fyi };
+    let event_hash = report_gate::state_hash(event);
+    let line = crate::locale::text(
+        "엔진이 허브 이벤트를 처리하지 못해 받은 그대로 전달합니다.",
+        "The supervisor engine could not handle these hub events; here they are as received.",
+    );
+    // Each failed batch is its own state: `dispatch_tick` already withholds a repeated fact, and
+    // the same text failing again later is news the owner has not been told.
+    let id = uuid::Uuid::new_v4().to_string();
+    let report = Report::new(
+        id.clone(),
+        SYSTEM_TURN_SOURCE,
+        format!("{SYSTEM_TURN_SOURCE}_unhandled:{target}:{}", &event_hash[..16]),
+        salience,
+        line,
+    )
+    .with_state(&id)
+    .with_quote(event);
+    let text = format!("{}\n{event}", report.body);
+    let (decision, _) = report_gate::queue_delivery(pool, &target, &report, false, &text, None).await?;
+    Ok(decision)
 }
 
 /// The engine's lane-event loop: every 5 s one [`SystemTurns::tick`].
@@ -393,6 +454,88 @@ pub(crate) mod tests {
         assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 0);
         assert!(harness.peer.of_type("prompt").is_empty());
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL").await, 1);
+    }
+
+    #[tokio::test]
+    async fn without_a_legacy_loop_the_engine_dispatches_with_the_legacy_intake_open() {
+        // An engine, the legacy intake open and no Slack: the legacy loop never runs, so the
+        // engine is the one loop that dispatches.
+        let pool = owner_pool(Some(("open", "closed"))).await;
+        queue_event(&pool, &dm(), "action_loop", "item").await;
+        let (harness, supervisor) = engine("system-no-slack", &pool);
+        let lanes = LaneDispatch::new(true).with_legacy_loop(false);
+        let turns = SystemTurns::new(pool.clone(), supervisor, dm(), lanes.clone());
+        assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
+        turns.settled().await;
+        assert_eq!(system_prompts(&harness).len(), 1);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL").await, 0);
+        // And the legacy side of the same predicate stands down.
+        queue_event(&pool, &home(), "action_loop", "next").await;
+        let mut legacy_admits = 0;
+        let legacy = lanes
+            .tick(&pool, chrono::Utc::now(), LaneEventBrain::Legacy, |_, _| {
+                legacy_admits += 1;
+                std::future::ready(true)
+            })
+            .await
+            .unwrap();
+        assert_eq!((legacy, legacy_admits), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_failed_engine_turn_hands_its_batch_to_the_owner_once_as_received() {
+        let pool = owner_pool(Some(("stopped", "open"))).await;
+        let urgent = "Ada가 보낸 메일: 오늘 마감 계약서 서명 대기";
+        let routine = "nightly 빌드 재시도 완료";
+        queue_event(&pool, &dm(), "inbox_urgent", urgent).await;
+        queue_event(&pool, &home(), "action_loop", routine).await;
+        let (harness, supervisor) = engine("system-failed", &pool);
+        harness.fail_launches(true);
+        let turns = SystemTurns::new(pool.clone(), supervisor, dm(), LaneDispatch::new(true));
+        // A failed launch ends a turn at once, so the second batch may run in the same tick.
+        let mut admitted = 0;
+        for _ in 0..2 {
+            admitted += turns.tick(chrono::Utc::now()).await.unwrap();
+            turns.settled().await;
+        }
+        assert_eq!(admitted, 2);
+        assert!(harness.peer.of_type("prompt").is_empty());
+        let decided: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT topic_key, salience, decision FROM report_suppressions WHERE source = 'system_turn' ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let of = |target: &str| {
+            decided
+                .iter()
+                .find(|(topic, _, _)| topic.starts_with(&format!("system_turn_unhandled:{target}:")))
+                .map(|(_, salience, decision)| (salience.clone(), decision.clone()))
+        };
+        // The owner-urgent batch reaches the owner DM now, its text as received.
+        assert_eq!(of(&dm()), Some(("action".into(), "sent".into())), "{decided:?}");
+        let outbox: Vec<(String, String)> = sqlx::query_as("SELECT session_key, text FROM chat_outbox")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(outbox.len(), 1, "{outbox:?}");
+        assert_eq!(outbox[0].0, dm());
+        assert!(outbox[0].1.contains(urgent) && outbox[0].1.contains("inbox_urgent"), "{outbox:?}");
+        // The routine batch goes to the digest, its text as received.
+        assert_eq!(of(&home()), Some(("fyi".into(), "digest".into())), "{decided:?}");
+        let digested: Vec<String> = sqlx::query_scalar(
+            "SELECT quote FROM report_digest_pending WHERE source = 'system_turn'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(digested.len(), 1, "{digested:?}");
+        assert!(digested[0].contains(routine), "{digested:?}");
+        // Both batches were receipted at admission and are never dispatched again.
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL").await, 0);
+        assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 0);
+        turns.settled().await;
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM report_suppressions").await, 2);
     }
 
     #[tokio::test]
