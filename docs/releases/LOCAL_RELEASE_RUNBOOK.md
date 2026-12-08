@@ -204,6 +204,23 @@ Omitting `--nsis-migration` creates a Store-only Windows plan: it requires MSIX 
 NSIS artifact nor a `windows-x86_64` updater entry. Such a manifest does **not** update legacy
 NSIS clients. Use Store-only only after a separately approved end to legacy updater support.
 
+### Supervisor runtime (mhc): installed on demand, bundled only offline
+
+Release packages do not bundle mhc or its bun. `ferryx hub setup` installs the pinned runtime
+(`src-tauri/resources/mhc/pin.json`) into `~/.ferryx/hub/runtime/mhc/<triple>/{mhc,bun}` with the
+same checks `scripts/fetch-mhc.mjs` makes (mhc sha256 + minisign signature with the pinned key
+and tag; bun sha256 + `SHASUMS256.txt`). A failed install shows as `MHC_INSTALL_FAILED` in
+`ferryx hub setup --status` and `ferryx hub status`.
+
+For an offline package that ships the runtime, build with the overlay config, which restores the
+`fetch-mhc.mjs` step in `beforeBuildCommand` and the `mhc` resource:
+
+```bash
+cargo tauri build --config src-tauri/tauri.offline-mhc.conf.json
+```
+
+The hub prefers a bundled mhc over the installed one, so an offline package never downloads.
+
 ### Remote desktop: the LGPL FFmpeg payload
 
 The remote desktop engine (`crates/ferryx-rd`, cargo feature `remote-desktop`, part of the

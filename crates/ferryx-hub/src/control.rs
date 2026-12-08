@@ -560,6 +560,9 @@ pub async fn status_report_with(
         if setup.auto_cutover && !setup.intake.unified_open {
             problems.push("supervisor automatic cutover is set but the unified intake is still closed".to_owned());
         }
+        if let Some(fault) = &setup.mhc_install {
+            problems.push(format!("{}: {}", fault.code, fault.message));
+        }
     }
     let judge_breakers = crate::judge::open_purpose_breakers(pool).await.unwrap_or_else(|error| {
         tracing::warn!(%error, "judge breakers unavailable for hub status");
@@ -596,6 +599,7 @@ pub async fn status_report_with(
             "engine_enabled": setup.engine_enabled,
             "engine_state": setup.engine_state,
             "engine_fault": setup.engine_fault.as_ref().map(|fault| fault.code.clone()),
+            "mhc_install": setup.mhc_install.as_ref().map(|fault| json!({"code": fault.code, "message": fault.message})),
             "identity": setup.owner.is_some(),
             "intake": if setup.intake.unified_open { "unified" } else { "legacy" },
             "auto_cutover": setup.auto_cutover,

@@ -360,8 +360,9 @@ impl MhcProfileConfig {
     /// (extra comma-separated names)
     /// refine it for the owning daemon (this process's environment first, then `shared`).
     /// Without `FERRYX_HUB_MHC_BIN` the engine is the mhc bundled next to the running
-    /// executable, else bare `mhc` on the hub child PATH
-    /// ([`crate::meta::supervisor::resolve_mhc_bin`]).
+    /// executable, else the one hub setup installed, else bare `mhc` on the hub child PATH
+    /// ([`crate::meta::supervisor::resolve_mhc_bin`]); a bare `mhc` is resolved again at every
+    /// launch ([`crate::meta::supervisor::current_mhc_bin`]).
     pub fn from_env_in(shared: &BTreeMap<String, String>, process: Option<&str>) -> Option<Self> {
         let process_off = process.is_some_and(is_off);
         if !Self::enabled_in(shared) {
@@ -382,6 +383,7 @@ impl MhcProfileConfig {
             binary: crate::meta::supervisor::resolve_mhc_bin(
                 env_text("FERRYX_HUB_MHC_BIN", shared),
                 std::env::current_exe().ok().as_deref(),
+                crate::meta::supervisor::installed_mhc_dir().as_deref(),
             ),
             ..Self::default()
         };

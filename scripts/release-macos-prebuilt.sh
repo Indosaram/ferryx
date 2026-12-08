@@ -39,7 +39,6 @@ rel="$CARGO_TARGET_DIR/$triple/release"
 bun scripts/sync-version.mjs --tag "$tag"
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' src-tauri/Cargo.toml | head -1)
 bun install --cwd ui --frozen-lockfile
-bun scripts/fetch-mhc.mjs --target "$triple" --prune
 ffmpeg_cache="${FERRYX_FFMPEG_CACHE:-$HOME/ferryx-releases/ffmpeg-cache}"
 overlay_json=$(bun -e '
 import { prepareMacosFfmpeg } from "./scripts/lib/release-platforms.mjs";

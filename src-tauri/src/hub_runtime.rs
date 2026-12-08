@@ -5496,6 +5496,9 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
     // each generation supervises it (launch, owned-exit watch, 5s..300s relaunch backoff).
     // Aborting the generation's tasks (hub stop, handover retirement) closes the engine's stdin
     // and kills it after a short grace; the next generation's supervise call re-enables it.
+    // Upgrade path: an installation on the unified intake that resolves no mhc installs the
+    // pinned runtime once in the background (never on a fresh install; that is setup's job).
+    tasks.push(tokio::spawn(setup::ensure_runtime_on_start(launch.hub.pool.clone())));
     // from_env reads the hub env file: off the async runtime threads.
     let mhc_config = match tokio::task::spawn_blocking(ferryx_hub::meta::mhc_profile::MhcProfileConfig::from_env).await {
         Ok(config) => config,

@@ -2193,7 +2193,11 @@ fn the_engine_binary_defaults_to_the_bundled_mhc_and_the_shared_file_overrides_i
         let config = MhcProfileConfig::from_env_in(&on, None).unwrap();
         assert_eq!(
             config.binary,
-            crate::meta::supervisor::resolve_mhc_bin(None, std::env::current_exe().ok().as_deref())
+            crate::meta::supervisor::resolve_mhc_bin(
+                None,
+                std::env::current_exe().ok().as_deref(),
+                crate::meta::supervisor::installed_mhc_dir().as_deref()
+            )
         );
         let named = BTreeMap::from([
             ("FERRYX_HUB_MHC_SUPERVISOR".to_owned(), "1".to_owned()),

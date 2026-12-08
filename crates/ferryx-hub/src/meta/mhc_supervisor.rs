@@ -175,9 +175,16 @@ impl ProcessLauncher {
     }
 
     pub fn spec(&self, profile: &MhcProfile) -> Result<LaunchSpec, SupervisorFault> {
+        // The live launcher resolves the binary at every launch, so an mhc installed by hub
+        // setup after the engine was built is used by the next (re)launch without a restart. A
+        // launcher with an explicit search path (tests) resolves the configured name only.
+        let binary = match self.search_path {
+            None => super::supervisor::current_mhc_bin(&profile.config.binary),
+            Some(_) => profile.config.binary.clone(),
+        };
         let program = self
-            .resolve(&profile.config.binary)
-            .ok_or_else(|| SupervisorFault::missing_executable(&profile.config.binary))?;
+            .resolve(&binary)
+            .ok_or_else(|| SupervisorFault::missing_executable(&binary))?;
         Ok(LaunchSpec {
             program,
             args: profile.launch_args(),

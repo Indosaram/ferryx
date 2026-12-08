@@ -180,6 +180,11 @@ sha2 = "0.10"
 # Unpacks the on-demand Chromium engine (browser/engine_install.rs). Same version the
 # updater plugin already builds.
 zip = { version = "4.6", default-features = false, features = ["deflate"] }
+# The on-demand supervisor runtime (mhc_install.rs): mhc ships as .tar.gz with a minisign
+# signature. All three versions are already in the lock file.
+flate2 = "1"
+tar = "0.4"
+minisign-verify = "0.2"
 hmac = "=0.12.1"
 snow = "0.9"
 x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }

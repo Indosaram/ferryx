@@ -922,8 +922,10 @@ impl Drop for GroupKill {
 
 async fn spawn_engine(config: &OmoClientConfig, request: &TurnRequest) -> Result<(Engine, Option<String>)> {
     let stored_id = request.thread_id.clone();
-    let binary = PathBuf::from(&config.binary);
-    let (child_path, guard, session_path) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let configured = config.binary.clone();
+    let (binary, child_path, guard, session_path) = tokio::task::spawn_blocking(move || -> Result<_> {
+        // Resolved per turn: an mhc hub setup installed after this config was built is used.
+        let binary = PathBuf::from(super::supervisor::current_mhc_bin(&configured));
         let path = crate::child_env::child_path().to_owned();
         // A private guard must never write into the running user's ~/.ferryx/hub.
         let dir = std::env::temp_dir().join(format!("ferryx-mhc-guard-{}", uuid::Uuid::new_v4()));
@@ -932,11 +934,11 @@ async fn spawn_engine(config: &OmoClientConfig, request: &TurnRequest) -> Result
         let bin = super::supervisor::install_launchctl_guard(&guard.0)?;
         let path = super::supervisor::mhc_child_path(&binary, vec![bin], &path)
             .map_err(|e| HubError::message(e.to_string()))?;
-        Ok((path, guard, resume_path(stored_id.as_deref())))
+        Ok((binary, path, guard, resume_path(stored_id.as_deref())))
     })
     .await
     .map_err(|e| HubError::message(format!("mhc launch preparation failed: {e}")))??;
-    let mut cmd = crate::child_env::command(&config.binary);
+    let mut cmd = crate::child_env::command(&binary);
     cmd.env("PATH", child_path);
     cmd.args(["--mode", "rpc", "--no-model-fallback"])
         .stdin(Stdio::piped())

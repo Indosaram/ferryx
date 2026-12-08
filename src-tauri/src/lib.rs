@@ -58,6 +58,7 @@ pub mod util;
 pub mod vault;
 #[cfg(feature = "desktop")]
 pub mod window_registry;
+pub mod mhc_install;
 pub mod worktree;
 pub use worktree::naming as worktree_naming;
 #[cfg(feature = "desktop")]
