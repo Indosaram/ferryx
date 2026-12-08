@@ -113,6 +113,46 @@ struct DaemonBridge {
     gateway: Option<Arc<crate::remote::RemoteGatewayState>>,
 }
 
+impl DaemonBridge {
+    /// The daemon workspace a pane in `cwd` launches into: the `FERRYX_HUB_WORKSPACE` override
+    /// when set, else a machine workspace registered for `cwd`'s own git top level, so a lane's
+    /// linked worktree is its own root and passes the daemon root jail.
+    async fn lane_workspace(&self, cwd: &str) -> Result<String, HubError> {
+        let configured = ferryx_hub::hub_env::var("FERRYX_HUB_WORKSPACE").ok();
+        self.lane_workspace_with(configured, cwd).await
+    }
+
+    async fn lane_workspace_with(
+        &self,
+        configured: Option<String>,
+        cwd: &str,
+    ) -> Result<String, HubError> {
+        if let Some(workspace) = configured.filter(|value| !value.trim().is_empty()) {
+            return Ok(workspace);
+        }
+        let Some(services) = self
+            .gateway
+            .as_ref()
+            .and_then(|gateway| gateway.machine_services.as_ref())
+        else {
+            return Err(HubError::config(
+                "FERRYX_HUB_WORKSPACE is unset and this hub runs outside the daemon, so it has no machine workspace to launch a pane in",
+            ));
+        };
+        let workspaces = Arc::clone(&services.workspaces);
+        let root = cwd.to_owned();
+        crate::ipc::run_blocking(move || {
+            workspaces
+                .register_machine(&root)
+                .map_err(crate::ipc::error::IpcError::internal)
+        })
+        .await
+        .map_err(|error| {
+            HubError::message(format!("could not register a workspace for lane {cwd}: {error}"))
+        })
+    }
+}
+
 fn hub_send_outcome(outcome: crate::agent_control::delivery::SendOutcome) -> ferryx_hub::goals::SendOutcome {
     use crate::agent_control::delivery::SendOutcome as Daemon;
     use ferryx_hub::goals::SendOutcome as Hub;
@@ -341,9 +381,7 @@ impl TaskLauncher for DaemonBridge {
         cwd: &str,
     ) -> Result<ferryx_hub::agent_control::LaunchedAgent, HubError> {
         use ferryx_hub::agent_control::AGENT_LAUNCH_UNAVAILABLE;
-        let workspace = ferryx_hub::hub_env::var("FERRYX_HUB_WORKSPACE").map_err(|_| {
-            HubError::config("FERRYX_HUB_WORKSPACE is required before the hub can launch a pane")
-        })?;
+        let workspace = self.lane_workspace(cwd).await?;
         let preferred = ferryx_hub::hub_env::var("FERRYX_HUB_LANE_AGENT").ok();
         let Some(agent) = lane_agent(preferred.as_deref(), |command| {
             crate::ipc::agents::resolve_binary(
@@ -512,9 +550,7 @@ impl TaskLauncher for DaemonBridge {
     }
 
     async fn launch_pane(&self, cwd: &str, command: &[String]) -> Result<String, HubError> {
-        let workspace = ferryx_hub::hub_env::var("FERRYX_HUB_WORKSPACE").map_err(|_| {
-            HubError::config("FERRYX_HUB_WORKSPACE is required before the hub can launch a pane")
-        })?;
+        let workspace = self.lane_workspace(cwd).await?;
         let shell = if command.is_empty() {
             None
         } else {
@@ -6345,6 +6381,104 @@ async fn open_mcp_pool(path: &std::path::Path) -> Result<ferryx_hub::goals::Sqli
 mod tests {
     use super::*;
 
+    /// A bridge whose gateway is a test daemon's state, with machine services over a catalog
+    /// in `root`.
+    async fn machine_bridge() -> (tempfile::TempDir, DaemonBridge) {
+        crate::ipc::run_blocking(|| {
+            let root = tempfile::tempdir().expect("temporary daemon root");
+            let server = crate::daemon::server::DaemonServer::new_with_paths(
+                Some(root.path().join("config")),
+                Some(root.path().join("auth")),
+            );
+            let gateway = Arc::clone(server.remote_state());
+            assert!(gateway.machine_services.is_some(), "the daemon state carries machine services");
+            Ok((root, DaemonBridge { client: DaemonClient::new(), gateway: Some(gateway) }))
+        })
+        .await
+        .expect("machine bridge")
+    }
+
+    fn machine_catalog(bridge: &DaemonBridge) -> crate::remote::workspace_catalog::Catalog {
+        let gateway = bridge.gateway.as_ref().expect("gateway");
+        gateway.machine_services.as_ref().expect("services").workspaces.catalog().expect("catalog")
+    }
+
+    /// A temp repo with one commit and a linked worktree `<repo>-lanes/lane` outside its root,
+    /// the layout the hub's lanes use.
+    fn repo_with_lane() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).expect("repo dir");
+        let git = |args: &[&str]| {
+            crate::worktree::git::run_git(&repo, args).expect("git command");
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Ferryx Test"]);
+        git(&["config", "user.email", "test@ferryx.dev"]);
+        std::fs::write(repo.join("README.md"), "# Test\n").expect("write README");
+        git(&["add", "README.md"]);
+        git(&["commit", "-m", "Initial commit"]);
+        let lane = dir.path().join("repo-lanes").join("lane");
+        let lane_arg = lane.to_str().expect("utf-8 lane path").to_owned();
+        git(&["worktree", "add", "-b", "lane", &lane_arg]);
+        (dir, lane)
+    }
+
+    #[tokio::test]
+    async fn a_configured_workspace_is_used_without_registering_one() {
+        let (_root, bridge) = machine_bridge().await;
+        let before = machine_catalog(&bridge);
+        let workspace = bridge
+            .lane_workspace_with(Some("ws-configured".into()), "/not/a/lane")
+            .await
+            .expect("override");
+        assert_eq!(workspace, "ws-configured");
+        let after = machine_catalog(&bridge);
+        assert_eq!(after.revision.0, before.revision.0, "the override registers nothing");
+        assert_eq!(after.workspaces.len(), before.workspaces.len());
+    }
+
+    #[tokio::test]
+    async fn an_unset_workspace_registers_the_lane_worktree_as_its_own_machine_root() {
+        let (_root, bridge) = machine_bridge().await;
+        let (_repo, lane) = crate::ipc::run_blocking(|| Ok(repo_with_lane())).await.expect("repo");
+        let canonical = std::fs::canonicalize(&lane).expect("canonical lane");
+        let cwd = lane.to_str().expect("utf-8 lane path").to_owned();
+
+        // A blank override counts as unset.
+        let first = bridge.lane_workspace_with(Some("  ".into()), &cwd).await.expect("registered");
+        let catalog = machine_catalog(&bridge);
+        let row = catalog.workspaces.get(&first).expect("catalog row");
+        assert_eq!(row.repo_root, canonical, "the lane worktree is the workspace root");
+        assert!(catalog.ownership.get(&first).is_some_and(|owner| owner.machine));
+
+        let second = bridge.lane_workspace_with(None, &cwd).await.expect("registered again");
+        assert_eq!(second, first, "the same lane reuses its workspace");
+        assert_eq!(machine_catalog(&bridge).workspaces.len(), catalog.workspaces.len());
+
+        let jail = crate::worktree::WorktreeManager::try_new(lane.clone()).expect("manager");
+        assert_eq!(jail.repo_root(), canonical, "a pane cwd of the lane passes the root jail");
+    }
+
+    #[tokio::test]
+    async fn an_unset_workspace_outside_the_daemon_is_a_config_error() {
+        let bridge = DaemonBridge { client: DaemonClient::new(), gateway: None };
+        let error = bridge.lane_workspace_with(None, "/tmp").await.expect_err("no gateway");
+        assert!(matches!(error, HubError::Config(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_lane_cwd_is_refused_without_a_catalog_row() {
+        let (root, bridge) = machine_bridge().await;
+        let before = machine_catalog(&bridge).workspaces.len();
+        let missing = root.path().join("missing-lane");
+        for cwd in ["relative/lane", missing.to_str().expect("utf-8 path")] {
+            let error = bridge.lane_workspace_with(None, cwd).await.expect_err(cwd);
+            assert!(matches!(error, HubError::Message(_)), "{cwd}: {error:?}");
+        }
+        assert_eq!(machine_catalog(&bridge).workspaces.len(), before);
+    }
+
     /// Which agents a fake host has installed.
     fn installed_on(host: &'static [&'static str]) -> impl Fn(&str) -> bool {
         move |command| host.contains(&command)
@@ -8224,8 +8358,12 @@ mod tests {
             "salience":"action", "body":"check the new posting", "state":"eligible"});
         let op = ferryx_hub::control::parse_control(&line.to_string()).unwrap();
 
+        // The English body must not depend on the owner language configured on this host.
+        let english = ferryx_hub::locale::OwnerLocale::english_utc();
         stand_by_for_test(Some(("mach-b", "Laptop B")));
-        let refused = report_control_reply(&launch, &op).await.unwrap();
+        let refused = ferryx_hub::locale::scope(english.clone(), report_control_reply(&launch, &op))
+            .await
+            .unwrap();
         stand_by_for_test(None);
 
         assert_eq!(refused["status"], "standby", "{refused}");
@@ -8234,7 +8372,9 @@ mod tests {
         assert_eq!(refused["holder"], "Laptop B");
         assert!(refused["outbox_id"].is_null(), "{refused}");
 
-        let served = report_control_reply(&launch, &op).await.unwrap();
+        let served = ferryx_hub::locale::scope(english, report_control_reply(&launch, &op))
+            .await
+            .unwrap();
         assert_eq!(served["status"], "ok", "{served}");
         assert_eq!(served["decision"], "sent", "the standby stored nothing to dedupe against: {served}");
         assert!(served["outbox_id"].as_i64().is_some(), "{served}");
