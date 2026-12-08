@@ -659,7 +659,7 @@ fn acceptance_claim() -> &'static Regex {
     static CLAIM: OnceLock<Regex> = OnceLock::new();
     CLAIM.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(registered|accepted|admitted|queued|submitted|created a goal|kicked (it )?off|started (on |the )?work(ing)?|started on it|working on (it|this|that)|i'?m on it|i'?ll get (it|this|that) done)\b|^\W*on it\b|접수|등록(했|됐|되었|완료|해\s*두)|시작(했|할게|하겠|합니다|됐|되었)|진행\s*(했|할게|하겠|합니다|중)",
+            r"(?i)\b(registered|accepted|admitted|queued|submitted|created a goal|kicked (it )?off|started (on |the )?work(ing)?|started on it|working on (it|this|that)|i'?m on it|i'?ll get (it|this|that) done)\b|^\W*on it\b|접수|등록(했|됐|되었|완료|해\s*두)|시작(했|할게|하겠|합니다|됐|되었)|진행\s*(했|할게|하겠|합니다|중(이|입|에))",
         )
         .expect("acceptance pattern compiles")
     })
@@ -1524,9 +1524,14 @@ mod tests {
         for answer in [
             "I'm working on that answer for you: 42.",
             "현재 진행중인 작업은 없어요.",
+            "진행 중단했어요.",
         ] {
             let shown = render_reply(answer, &nothing);
             assert!(shown.starts_with(answer), "{shown}");
+        }
+        // A status answer that only mentions progress is not an acceptance claim.
+        for answer in ["현재 진행중인 작업은 없어요.", "진행 중단했어요."] {
+            assert!(!claims_acceptance(answer), "{answer}");
         }
         assert_eq!(
             render_reply("I can edit, test and commit in your projects.", &nothing),

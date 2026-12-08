@@ -523,6 +523,21 @@ async fn project_of_names(
     owner_text: &str,
     title: &str,
 ) -> Result<Option<String>, AdmissionError> {
+    let matched = projects_named(pool, supervisor_id, owner_text, title).await?;
+    Ok(match matched.as_slice() {
+        [only] => Some(only.clone()),
+        _ => None,
+    })
+}
+
+/// Every registered project whose name or repository identity basename the owner message and
+/// the proposal title name as a whole word, case-insensitively.
+async fn projects_named(
+    pool: &SqlitePool,
+    supervisor_id: &str,
+    owner_text: &str,
+    title: &str,
+) -> Result<Vec<String>, AdmissionError> {
     let projects: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT project_id, name, repo_identity FROM supervisor_projects
           WHERE supervisor_id = ? ORDER BY project_id",
@@ -540,10 +555,7 @@ async fn project_of_names(
         .collect();
     matched.sort();
     matched.dedup();
-    Ok(match matched.as_slice() {
-        [only] => Some(only.clone()),
-        _ => None,
-    })
+    Ok(matched)
 }
 
 /// [`project_of_names`], else the single repository on this host's disk whose directory name
@@ -555,8 +567,11 @@ async fn project_of_names_or_disk(
     owner_text: &str,
     title: &str,
 ) -> Result<Option<String>, AdmissionError> {
-    if let Some(project_id) = project_of_names(pool, supervisor_id, owner_text, title).await? {
-        return Ok(Some(project_id));
+    // A name several registered projects carry is ambiguous: ask, never fall back to disk.
+    match projects_named(pool, supervisor_id, owner_text, title).await?.as_slice() {
+        [only] => return Ok(Some(only.clone())),
+        [] => {}
+        _ => return Ok(None),
     }
     let named = format!("{owner_text}\n{title}");
     let candidates = discovery::local_candidates(pool, supervisor_id).await?;
