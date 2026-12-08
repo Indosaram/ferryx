@@ -1505,7 +1505,7 @@ async fn a_blocked_worker_waits_for_the_owner_and_is_reported_once() {
 /// The measured agent screens (`src-tauri/src/agent_detect/fixtures/screens`): each ends in its
 /// agent's chrome (turn summary, composer, footer). With the anchor line their last reply ends
 /// on, and the prefixes of a new reply line and of its continuation rows.
-const AGENT_SCREENS: [(&str, &str, &str, &str, &str); 4] = [
+const AGENT_SCREENS: [(&str, &str, &str, &str, &str); 7] = [
     (
         "claude/done",
         include_str!("../../../../../src-tauri/src/agent_detect/fixtures/screens/claude/done.screen"),
@@ -1533,6 +1533,29 @@ const AGENT_SCREENS: [(&str, &str, &str, &str, &str); 4] = [
         "pi/done",
         include_str!("../../../../../src-tauri/src/agent_detect/fixtures/screens/pi/done.screen"),
         "now exists as an empty file",
+        " ",
+        " ",
+    ),
+    (
+        "claude/resumed",
+        include_str!("../../../../../src-tauri/src/agent_detect/fixtures/screens/claude/resumed.screen"),
+        "contains the current date",
+        "⏺ ",
+        "  ",
+    ),
+    (
+        "pi/resumed",
+        include_str!("../../../../../src-tauri/src/agent_detect/fixtures/screens/pi/resumed.screen"),
+        "now exists as an empty file",
+        " ",
+        " ",
+    ),
+    (
+        "omp/idle-after-turn",
+        include_str!(
+            "../../../../../src-tauri/src/agent_detect/fixtures/screens/omp/idle-after-turn.screen"
+        ),
+        "Done. The command ran.",
         " ",
         " ",
     ),
@@ -1595,8 +1618,9 @@ async fn a_blocked_reply_above_each_agents_screen_chrome_waits_for_the_owner() {
     }
 }
 
-/// On the same chrome, a mention (`NOT BLOCKED: fine`) and the echoed instruction wrapped so a
-/// row starts with `BLOCKED:` are ordinary output: the run is graded and completes.
+/// On the same chrome, a mention (`NOT BLOCKED: fine`), a template answer (`BLOCKED: none`, a bare
+/// `BLOCKED:`) and the echoed instruction wrapped so a row starts with `BLOCKED:` are ordinary
+/// output: the run is graded and completes.
 #[tokio::test]
 async fn a_mention_or_the_echoed_contract_on_agent_chrome_is_graded_normally() {
     let mut screens = Vec::new();
@@ -1605,6 +1629,14 @@ async fn a_mention_or_the_echoed_contract_on_agent_chrome_is_graded_normally() {
             format!("{name} + NOT BLOCKED"),
             insert_after(screen, anchor, &[String::new(), format!("{prefix}NOT BLOCKED: fine")]),
         ));
+    }
+    for (name, screen, anchor, prefix, _) in &AGENT_SCREENS[..2] {
+        for answer in ["BLOCKED: none", "BLOCKED: N/A.", "BLOCKED:"] {
+            screens.push((
+                format!("{name} + {answer}"),
+                insert_after(screen, anchor, &[String::new(), format!("{prefix}{answer}")]),
+            ));
+        }
     }
     let (_, claude_done, _, _, _) = AGENT_SCREENS[0];
     let echoed = insert_after(
