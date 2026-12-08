@@ -1603,8 +1603,29 @@ pub mod viewer {
         shared.session_handle.lock().take();
         let _ = session.disconnect();
         shared.audio.lock().stop();
+        // The GUI's stderr goes to /dev/null, so the shared private log is the only durable
+        // place a viewer-side end reason survives; without it an SSH reconnect loop leaves only
+        // the host's "unexpected EOF" and no word on which side gave up or why.
+        crate::daemon::logging::append_record(&viewer_event_record(
+            "rd_viewer_ended",
+            &runtime.host_name.lock(),
+            reason.as_deref(),
+        ));
         status(&frames, "ended", reason.as_deref());
         on_exit();
+    }
+
+    /// One `daemon.log` line for a viewer session event, with its reason when it had one.
+    fn viewer_event_record(event: &str, host: &str, reason: Option<&str>) -> String {
+        let clip = |text: &str| text.chars().take(512).collect::<String>().replace('\n', " ");
+        let unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis());
+        format!(
+            "{event} unix_ms={unix_ms} host={:?} reason={:?}\n",
+            clip(host),
+            clip(reason.unwrap_or("none")),
+        )
     }
 
     fn apply_remote_clipboard(session: &ClientSession, shared: &ViewerShared, text: &str) {
@@ -1779,6 +1800,15 @@ pub mod viewer {
             );
             if now_reconnecting != reconnecting {
                 reconnecting = now_reconnecting;
+                if reconnecting {
+                    // A recovered reconnect never reaches the end record, so a loop of them
+                    // would otherwise leave no viewer-side trace at all.
+                    crate::daemon::logging::append_record(&viewer_event_record(
+                        "rd_viewer_reconnecting",
+                        &runtime.host_name.lock(),
+                        None,
+                    ));
+                }
                 status(
                     frames,
                     if reconnecting {
@@ -2095,6 +2125,16 @@ pub mod viewer {
     mod tests {
         use super::*;
         use std::sync::mpsc;
+
+        #[test]
+        fn viewer_event_record_is_one_parseable_line() {
+            let record = viewer_event_record("rd_viewer_ended", "Pro", Some("lost:\nEOF"));
+            assert!(record.starts_with("rd_viewer_ended unix_ms="));
+            assert!(record.ends_with("host=\"Pro\" reason=\"lost: EOF\"\n"));
+            assert_eq!(record.matches('\n').count(), 1);
+            let none = viewer_event_record("rd_viewer_reconnecting", "Pro", None);
+            assert!(none.ends_with("reason=\"none\"\n"));
+        }
 
         fn frame(id: u32, key: bool) -> QueuedFrame {
             (
