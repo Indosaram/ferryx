@@ -3891,6 +3891,7 @@ pub mod pr_lane;
 pub mod push_policy;
 pub mod cutover;
 pub mod delivery;
+pub mod discovery;
 pub mod dispatcher;
 pub mod fence_gate;
 pub mod handover;

@@ -170,7 +170,7 @@ impl EscalationSource for EscalationRegistry {
 }
 
 /// A git remote URL in a form two checkouts of one repository share.
-fn normalize_remote(url: &str) -> String {
+pub(crate) fn normalize_remote(url: &str) -> String {
     let url = url.trim().trim_end_matches('/');
     url.strip_suffix(".git").unwrap_or(url).to_ascii_lowercase()
 }
