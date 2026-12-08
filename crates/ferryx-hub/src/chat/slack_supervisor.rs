@@ -470,14 +470,17 @@ impl WorkToolHandler for SlackWorkTools {
                             .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
                             .ok_or_else(|| WorkToolRejection::new("SUPERVISOR_IDENTITY_MISSING", "no supervisor identity for this owner"))?;
                         let options = if missing == "project" {
-                            sqlx::query_as::<_, (String, String)>("SELECT project_id, name FROM supervisor_projects WHERE supervisor_id = ? ORDER BY name")
-                                .bind(&identity.supervisor_id).fetch_all(&self.pool).await
+                            crate::supervisor::app_work::project_options(
+                                &self.pool,
+                                &identity.supervisor_id,
+                                &actor.source_body,
+                                &crate::supervisor::app_work::proposal_text(&work),
+                            )
+                            .await
                         } else {
-                            sqlx::query_as::<_, (String, String)>("SELECT host_id, host_id FROM supervisor_project_hosts WHERE project_id = ? ORDER BY host_id")
-                                .bind(work.project_id.as_deref().unwrap_or_default()).fetch_all(&self.pool).await
-                        }.map_err(|error| WorkToolRejection::new("SUPERVISOR_STORE", &error.to_string()))?;
-                        let options: Vec<crate::supervisor::questions::QuestionOption> = options.into_iter()
-                            .map(|(id, name)| crate::supervisor::questions::QuestionOption { id, name }).collect();
+                            crate::supervisor::app_work::host_options(&self.pool, work.project_id.as_deref().unwrap_or_default()).await
+                        }
+                        .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
                         let channel_id = request.scope.channel_key.split(':').nth(3).unwrap_or_default();
                         let thread_id = request.scope.channel_key.split(':').nth(4).unwrap_or_default();
                         let (question_id, question) = crate::supervisor::questions::ask(

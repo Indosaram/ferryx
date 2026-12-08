@@ -570,6 +570,91 @@ async fn project_of_names_or_disk(
     })
 }
 
+/// Most options one project question lists.
+const MAX_PROJECT_OPTIONS: usize = 10;
+
+/// The options of a project question: the registered projects and the repositories on this
+/// host's disk ([`discovery::local_candidates`]) whose name the owner's message or the proposal
+/// title names as a whole word, else every registered project and repository on disk. A
+/// repository already mapped on this host is listed as its project. Each option carries its
+/// checkout path (this host's first), and at most [`MAX_PROJECT_OPTIONS`] are listed.
+pub(crate) async fn project_options(
+    pool: &SqlitePool,
+    supervisor_id: &str,
+    owner_text: &str,
+    title: &str,
+) -> Result<Vec<super::questions::QuestionOption>, AdmissionError> {
+    let registered: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT p.project_id, p.name, p.repo_identity,
+                (SELECT h.git_common_dir FROM supervisor_project_hosts h
+                  WHERE h.project_id = p.project_id
+                  ORDER BY h.host_id <> ?, h.host_id LIMIT 1)
+           FROM supervisor_projects p WHERE p.supervisor_id = ? ORDER BY p.name, p.project_id",
+    )
+    .bind(crate::agent_control::LOCAL_HOST_ID)
+    .bind(supervisor_id)
+    .fetch_all(pool)
+    .await?;
+    let mapped: Vec<String> = sqlx::query_scalar(
+        "SELECT h.git_common_dir FROM supervisor_project_hosts h
+           JOIN supervisor_projects p ON p.project_id = h.project_id
+          WHERE p.supervisor_id = ? AND h.host_id = ?",
+    )
+    .bind(supervisor_id)
+    .bind(crate::agent_control::LOCAL_HOST_ID)
+    .fetch_all(pool)
+    .await?;
+    let discovered: Vec<discovery::Candidate> = discovery::local_candidates(pool, supervisor_id)
+        .await?
+        .into_iter()
+        .filter(|candidate| !mapped.contains(&candidate.git_common_dir))
+        .collect();
+    let named = format!("{owner_text}\n{title}");
+    let registered_named = |name: &str, repo_identity: &str| {
+        names_word(name, &named) || names_word(repo_basename(repo_identity), &named)
+    };
+    let any_named = registered
+        .iter()
+        .any(|(_, name, repo_identity, _)| registered_named(name, repo_identity))
+        || discovered
+            .iter()
+            .any(|candidate| names_word(&candidate.name, &named));
+    let registered = registered
+        .iter()
+        .filter(|(_, name, repo_identity, _)| !any_named || registered_named(name, repo_identity))
+        .map(|(project_id, name, _, git_common_dir)| super::questions::QuestionOption {
+            id: project_id.clone(),
+            name: name.clone(),
+            path: git_common_dir.as_deref().map(admission::checkout_root),
+        });
+    let discovered = discovered
+        .iter()
+        .filter(|candidate| !any_named || names_word(&candidate.name, &named))
+        .map(discovery::question_option);
+    Ok(registered.chain(discovered).take(MAX_PROJECT_OPTIONS).collect())
+}
+
+/// The options of a host question: every host the project is mapped on.
+pub(crate) async fn host_options(
+    pool: &SqlitePool,
+    project_id: &str,
+) -> Result<Vec<super::questions::QuestionOption>, AdmissionError> {
+    let hosts: Vec<String> = sqlx::query_scalar(
+        "SELECT host_id FROM supervisor_project_hosts WHERE project_id = ? ORDER BY host_id",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(hosts
+        .into_iter()
+        .map(|host_id| super::questions::QuestionOption {
+            id: host_id.clone(),
+            name: host_id,
+            path: None,
+        })
+        .collect())
+}
+
 /// The host of a project when it has exactly one; `None` for none or several.
 pub(crate) async fn single_host(
     pool: &SqlitePool,
@@ -851,6 +936,17 @@ pub(crate) async fn validate_cwd_hint(
     None
 }
 
+/// The proposal's own words that may name a project: its title and requirement texts.
+pub(crate) fn proposal_text(work: &SubmitWork) -> String {
+    let requirements = work
+        .requirements
+        .iter()
+        .map(|requirement| requirement.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{}\n{requirements}", work.title)
+}
+
 /// The submit with the project and host the owner's turn resolves to, unless the proposal or the
 /// owner's choices already named them. A turn whose owner has no supervisor identity resolves
 /// nothing and leaves the scope to admission.
@@ -904,18 +1000,11 @@ async fn resolve_for_turn(
                     .unwrap_or_default(),
             };
             let asked = project_question(pool, owner).await?.is_some();
-            let req_text = work
-                .requirements
-                .iter()
-                .map(|r| r.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            let search_text = format!("{}\n{}", work.title, req_text);
             let Some(resolved) = resolve_project(
                 pool,
                 &identity.supervisor_id,
                 &actor.source_body,
-                &search_text,
+                &proposal_text(&work),
                 &mentions,
                 sessions,
                 asked,
@@ -1123,26 +1212,17 @@ impl WorkToolHandler for AppWorkTools {
                                 "no supervisor identity for this owner",
                             ))?;
                         let options = if missing == "project" {
-                            sqlx::query_as::<_, (String, String)>(
-                                "SELECT project_id, name FROM supervisor_projects WHERE supervisor_id = ? ORDER BY name",
+                            project_options(
+                                &self.pool,
+                                &identity.supervisor_id,
+                                &actor.source_body,
+                                &proposal_text(&work),
                             )
-                            .bind(&identity.supervisor_id)
-                            .fetch_all(&self.pool)
                             .await
-                            .map_err(|error| WorkToolRejection::new("SUPERVISOR_STORE", &error.to_string()))?
                         } else {
-                            sqlx::query_as::<_, (String, String)>(
-                                "SELECT host_id, host_id FROM supervisor_project_hosts WHERE project_id = ? ORDER BY host_id",
-                            )
-                            .bind(work.project_id.as_deref().unwrap_or_default())
-                            .fetch_all(&self.pool)
-                            .await
-                            .map_err(|error| WorkToolRejection::new("SUPERVISOR_STORE", &error.to_string()))?
-                        };
-                        let options: Vec<super::questions::QuestionOption> = options
-                            .into_iter()
-                            .map(|(id, name)| super::questions::QuestionOption { id, name })
-                            .collect();
+                            host_options(&self.pool, work.project_id.as_deref().unwrap_or_default()).await
+                        }
+                        .map_err(|error| refused(&error))?;
                         sqlx::query("UPDATE supervisor_questions SET status = 'superseded' WHERE owner_principal = ? AND adapter = 'desktop' AND conversation_id = ? AND status = 'open'")
                             .bind(&owner)
                             .bind(&actor.source_message_id)
