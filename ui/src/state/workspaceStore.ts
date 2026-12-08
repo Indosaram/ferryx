@@ -807,6 +807,20 @@ export type TabSplitEdge = "left" | "right" | "top" | "bottom";
 /** A backend session spawned by the caller before opening its tab. The daemon epoch and
  *  incarnation are required for the pane's durable attach tuple, so callers must pass the
  *  identity reported by the detailed spawn rather than a bare session id. */
+/** The setup step of a just-created worktree: the command, and the startup that runs it. */
+export type WorktreeSetupSpawn = {
+  command: string;
+  /** `null` when the daemon refused the startup kind and the command is typed instead. */
+  startup: SpawnTerminalRequest["startup"];
+};
+
+export type NewWorktreeTab = {
+  tabId: string | null;
+  /** Backend session of the tab spawned for this call; null when an existing tab was reused. */
+  createdBackendSessionId: string | null;
+  typeSetupCommand: boolean;
+};
+
 export type PreSpawnedBackend = {
   sessionId: string;
   agentType?: string;
@@ -1589,7 +1603,7 @@ export function useWorkspaceStore({
   }, [dispatch, dispatchToOwner]);
 
   const createSpawnedTab = useCallback(
-    async (worktree: Worktree, label?: string, backendOverride?: PreSpawnedBackend, shell?: string) => {
+    async (worktree: Worktree, label?: string, backendOverride?: PreSpawnedBackend, shell?: string, setup?: WorktreeSetupSpawn) => {
       await services.ensureTerminalEvents();
       // The detailed spawn is the only one that reports the session's incarnation and the daemon
       // epoch, and a pane without an incarnation can never form the durable seven-field attach
@@ -1610,6 +1624,7 @@ export function useWorkspaceStore({
             worktree: worktreeIdentity(worktree),
             cwd: worktree.path,
             shell,
+            ...(setup?.startup ? { startup: setup.startup } : {}),
             ...initialGridFields(grid),
           });
           backendSessionId = detailed.sessionId;
@@ -1621,6 +1636,7 @@ export function useWorkspaceStore({
             worktree: worktreeIdentity(worktree),
             cwd: worktree.path,
             shell,
+            ...(setup?.startup ? { startup: setup.startup } : {}),
             ...initialGridFields(grid),
           });
         }
@@ -1635,6 +1651,7 @@ export function useWorkspaceStore({
         worktree: worktreeIdentity(worktree),
         backendSessionId,
         ...(backendOverride?.agentType ? { agentType: backendOverride.agentType } : {}),
+        ...(setup ? { setupCommand: setup.command } : {}),
         ...(daemonEpoch !== null ? { daemonEpoch } : {}),
         ...(incarnation !== null ? { incarnation } : {}),
         ...(backendOverride?.attemptGeneration !== undefined
@@ -1668,8 +1685,15 @@ export function useWorkspaceStore({
     [services, workspaceId],
   );
 
-  const openTab = useCallback(
-    async (worktree: Worktree, label?: string, backendOverride?: PreSpawnedBackend, shell?: string, view?: PaneView) => {
+  const openTabBinding = useCallback(
+    async (
+      worktree: Worktree,
+      label?: string,
+      backendOverride?: PreSpawnedBackend,
+      shell?: string,
+      view?: PaneView,
+      setup?: WorktreeSetupSpawn,
+    ): Promise<{ tabId: string; backendSessionId: string | null } | null> => {
       const capturedWorktreePath = worktree.path;
       switchDebug("terminal.open.start", {
         workspaceId,
@@ -1678,7 +1702,7 @@ export function useWorkspaceStore({
         sessionCount: Object.keys(stateRef.current.sessions).length,
         backendOverride: backendOverride?.sessionId ?? null,
       });
-      const binding = await createSpawnedTab(worktree, label, backendOverride, shell);
+      const binding = await createSpawnedTab(worktree, label, backendOverride, shell, setup);
       // The active project can change while the spawn is in flight; landing this
       // tab now would inject one project's worktree into another's state, and
       // dropping it silently would orphan the backend PTY we just created.
@@ -1691,7 +1715,7 @@ export function useWorkspaceStore({
             }
             dispatchToOwner({ type: "ADD_TAB_WITH_SESSION", ...binding, targetWorktreePath: capturedWorktreePath, view }, workspaceId);
             dispatchToOwner({ type: "SELECT_WORKTREE", path: capturedWorktreePath }, workspaceId);
-            return binding.tab.id;
+            return { tabId: binding.tab.id, backendSessionId: binding.session.backendSessionId };
           }
         }
         switchDebug("terminal.open.discarded", {
@@ -1718,9 +1742,15 @@ export function useWorkspaceStore({
         backendSessionId: binding.session.backendSessionId,
         tabCount: stateRef.current.layout.tabs.length,
       });
-      return binding.tab.id;
+      return { tabId: binding.tab.id, backendSessionId: binding.session.backendSessionId };
     },
     [createSpawnedTab, dispatch, dispatchToOwner, services, workspaceId],
+  );
+
+  const openTab = useCallback(
+    async (worktree: Worktree, label?: string, backendOverride?: PreSpawnedBackend, shell?: string, view?: PaneView) =>
+      (await openTabBinding(worktree, label, backendOverride, shell, view))?.tabId ?? null,
+    [openTabBinding],
   );
 
   /**
@@ -2048,7 +2078,8 @@ export function useWorkspaceStore({
   );
 
   const ensureTabForWorktreeOnce = useCallback(
-    async (worktree: Worktree, options?: { allowCreate?: boolean }) => {
+    async (worktree: Worktree, options?: { allowCreate?: boolean; openNew?: (worktree: Worktree) => Promise<string | null> }) => {
+      const openNew = options?.openNew ?? ((target: Worktree) => openTab(target));
       const allowCreate = options?.allowCreate ?? true;
       const restoreStatus = getWorkspaceRestoreStatus(workspaceId);
       const isRestoring = restoreStatus === "loading";
@@ -2145,7 +2176,7 @@ export function useWorkspaceStore({
         });
         const adoptedActive = await tryAdoptRunningSession();
         if (adoptedActive !== null) return adoptedActive;
-        return openTab(worktree);
+        return openNew(worktree);
       }
 
       const selectWorktreeImmediately = () => {
@@ -2217,7 +2248,7 @@ export function useWorkspaceStore({
       });
       const adoptedNew = await tryAdoptRunningSession();
       if (adoptedNew !== null) return adoptedNew;
-      return openTab(worktree);
+      return openNew(worktree);
     },
     [adoptBackendSession, dispatch, openTab, services, workspaceId],
   );
@@ -2240,6 +2271,46 @@ export function useWorkspaceStore({
       return pending;
     },
     [ensureTabForWorktreeOnce, workspaceId],
+  );
+
+  /**
+   * Like `ensureTabForWorktree`, for a worktree that was just created: only when a new tab is
+   * spawned does that shell get the setup step, and the new tab's backend session id is returned.
+   * An adopted, parked or existing tab gets nothing and reports `createdBackendSessionId: null`.
+   * `typeSetupCommand` is true when the daemon refused the startup and the shell is plain.
+   */
+  const ensureTabForNewWorktree = useCallback(
+    async (worktree: Worktree, setup: WorktreeSetupSpawn): Promise<NewWorktreeTab> => {
+      let createdBackendSessionId: string | null = null;
+      let typeSetupCommand = false;
+      const key = `${workspaceId}\u0000${worktree.path}\u0000true`;
+      const inFlight = ensureInFlightRef.current;
+      const existing = inFlight.get(key);
+      if (existing) return { tabId: await existing, createdBackendSessionId, typeSetupCommand };
+      const pending = ensureTabForWorktreeOnce(worktree, {
+        openNew: async (target) => {
+          let opened;
+          try {
+            opened = await openTabBinding(target, undefined, undefined, undefined, undefined, setup);
+          } catch (error) {
+            // An older daemon refuses the startup kind: spawn a plain shell and let the caller
+            // type the command, as an agent launch does.
+            if (!setup.startup || toIpcError(error).code !== "UNSUPPORTED") throw error;
+            typeSetupCommand = true;
+            opened = await openTabBinding(target, undefined, undefined, undefined, undefined, { ...setup, startup: null });
+          }
+          createdBackendSessionId = opened?.backendSessionId ?? null;
+          return opened?.tabId ?? null;
+        },
+      });
+      inFlight.set(key, pending);
+      const release = () => {
+        if (inFlight.get(key) === pending) inFlight.delete(key);
+      };
+      void pending.then(release, release);
+      return { tabId: await pending, createdBackendSessionId, typeSetupCommand };
+    },
+    [ensureTabForWorktreeOnce, openTabBinding, workspaceId],
   );
 
   const splitPane = useCallback(
@@ -3545,6 +3616,7 @@ export function useWorkspaceStore({
     navigateBrowserTab: navigateBrowserTabAction,
     reloadBrowserTab: reloadBrowserTabAction,
     ensureTabForWorktree,
+    ensureTabForNewWorktree,
     openWorkspacePortInBrowser,
     ensureSessionBackends,
     dispatchWorkspaceAction: dispatch,

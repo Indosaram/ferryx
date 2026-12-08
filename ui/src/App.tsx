@@ -284,6 +284,7 @@ import { registerWindowCloseGuard, startUpdatePolling } from "./lib/updater";
 import { maybeShowWindowsStoreMigrationNotice } from "./lib/windowsStoreMigration";
 import { collectLeafIds, type PaneDirection, type PaneView } from "./state/paneTree";
 import { usePendingWorktree } from "./state/pendingWorktree";
+import { openCreatedWorktree, type WorktreeSetupIo } from "./lib/worktreeSetup";
 import { findDirectionalLeafId, type PaneFocusDirection } from "./state/paneGeometry";
 import { ensureBrowserSessionOnShow, useBrowserSessionHydration } from "./state/browserSessionHydration";
 import { preloadWorkspaceSnapshots, useWorkspaceRestore } from "./state/workspaceRestore";
@@ -1034,6 +1035,11 @@ function publishableBackendSessionId(id: string | null | undefined): string | un
   return id;
 }
 
+const worktreeSetupIo: WorktreeSetupIo = {
+  getWorktreeSettings: (workspaceId) => tauriApi.getWorktreeSettings(workspaceId),
+  writeTerminal: (request) => tauriApi.writeTerminal(request),
+};
+
 /** Live backend id, or the retained real id of an exited agent pane. Never a standby id. */
 function publishedPaneSessionId(session: TerminalSession | undefined, exited: boolean): string | undefined {
   if (!session) return undefined;
@@ -1310,6 +1316,7 @@ function WorkspaceApp({
     navigateBrowserTab,
     reloadBrowserTab,
     ensureTabForWorktree,
+    ensureTabForNewWorktree,
     closeTab,
     closeOtherTabs,
     closeTabsToRight,
@@ -3577,15 +3584,26 @@ function WorkspaceApp({
     setPendingWorktree(null);
     const pendingAgent = pendingWorktreeAgentRef.current;
     pendingWorktreeAgentRef.current = null;
-    const agentId = pendingAgent?.path === target.path ? pendingAgent.agentId : null;
+    const created = pendingAgent?.path === target.path ? pendingAgent : null;
     runTabOperation(async () => {
-      await ensureTabForWorktree(target);
-      if (agentId) await launchAgentByIdInWorktreeRef.current(target, agentId);
+      if (!created) {
+        await ensureTabForWorktree(target);
+        return;
+      }
+      const agentId = created.agentId;
+      await openCreatedWorktree({
+        owner: created.owner,
+        worktree: target,
+        ensureTab: ensureTabForWorktree,
+        ensureNewTab: ensureTabForNewWorktree,
+        launchAgent: agentId ? () => launchAgentByIdInWorktreeRef.current(target, agentId) : undefined,
+      }, worktreeSetupIo);
     });
   }, [
     activeProject.workspaceId,
     activeProject.target,
     ensureTabForWorktree,
+    ensureTabForNewWorktree,
     inactiveProjectWorktrees,
     pendingWorktree,
     registeredProjectId,
@@ -4209,17 +4227,25 @@ function WorkspaceApp({
       if (activeRemoteHostRef.current) return;
       revealWorktreeProject(owner);
       if (owner.workspaceId !== activeProjectRef.current.workspaceId) {
-        // The project switch clears any pending worktree and its agent, so record the agent after it.
+        // The project switch clears any pending worktree and its agent, so record them after it.
         handleSelectProject(owner);
-        pendingWorktreeAgentRef.current = launch ? { path: worktree.path, agentId: launch.agentId } : null;
+        pendingWorktreeAgentRef.current = { path: worktree.path, agentId: launch?.agentId ?? null, owner };
         setPendingWorktree(worktree);
         return;
       }
       await refreshWorktrees();
-      await ensureTabForWorktree(worktree).catch(reportRuntimeError);
-      if (launch) await launchAgentByIdInWorktree(worktree, launch.agentId);
+      await openCreatedWorktree({
+        owner,
+        worktree,
+        ensureTab: (target) => ensureTabForWorktree(target).catch(reportRuntimeError),
+        ensureNewTab: (target, setup) => ensureTabForNewWorktree(target, setup).catch((error: unknown) => {
+          reportRuntimeError(error);
+          return { tabId: null, createdBackendSessionId: null, typeSetupCommand: false };
+        }),
+        launchAgent: launch ? () => launchAgentByIdInWorktree(worktree, launch.agentId) : undefined,
+      }, worktreeSetupIo);
     },
-    [ensureTabForWorktree, handleSelectProject, launchAgentByIdInWorktree, refreshWorktrees, reportRuntimeError, revealWorktreeProject],
+    [ensureTabForNewWorktree, ensureTabForWorktree, handleSelectProject, launchAgentByIdInWorktree, refreshWorktrees, reportRuntimeError, revealWorktreeProject],
   );
 
   useEffect(() => {

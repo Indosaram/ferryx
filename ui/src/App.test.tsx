@@ -79,6 +79,8 @@ const {
 
 const native = {
   createWorktree: vi.fn(),
+  getWorktreeSettings: vi.fn(),
+  setWorktreeSettings: vi.fn(),
   getWorktreeStatus: vi.fn(),
   getInitialProject: vi.fn().mockResolvedValue({ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" }),
   listProjectRefs: vi.fn(),
@@ -171,6 +173,7 @@ const workspace = {
   setPaneRatio: vi.fn(),
   swapPanes: vi.fn(),
   ensureTabForWorktree: vi.fn().mockResolvedValue(undefined),
+  ensureTabForNewWorktree: vi.fn().mockResolvedValue({ tabId: "tab-setup", createdBackendSessionId: "setup-backend", typeSetupCommand: false }),
   ensureSessionBackends: vi.fn().mockResolvedValue(undefined),
   openTab: vi.fn(),
   refreshWorktrees: vi.fn(),
@@ -239,6 +242,8 @@ vi.mock("./lib/tauri", () => ({
   // cc88ddc2 adds account enrollment to the lazily loaded welcome wizard.
   enrollThisMachine: vi.fn(async () => ({ enrolled: true, accountOrigin: "https://account.test", enrolledAt: 1 })),
   createWorktree: native.createWorktree,
+  getWorktreeSettings: native.getWorktreeSettings,
+  setWorktreeSettings: native.setWorktreeSettings,
   getWorktreeStatus: native.getWorktreeStatus,
   previewWorktreeDelete: vi.fn(),
   deleteWorktree: vi.fn(),
@@ -583,6 +588,7 @@ describe("App project workspace flow", () => {
       setPaneRatio: workspace.setPaneRatio,
       swapPanes: workspace.swapPanes,
       ensureTabForWorktree: workspace.ensureTabForWorktree,
+      ensureTabForNewWorktree: workspace.ensureTabForNewWorktree,
       ensureSessionBackends: workspace.ensureSessionBackends,
       openTab: workspace.openTab,
       syncWorktrees: workspace.syncWorktrees,
@@ -595,6 +601,9 @@ describe("App project workspace flow", () => {
     })) as any);
     localStorage.clear();
     native.createWorktree.mockReset();
+    native.getWorktreeSettings.mockReset();
+    native.getWorktreeSettings.mockResolvedValue({ workspaceId: "", branchPrefix: "ferryx", worktreeDir: ".ferryx-worktrees", configuredPrefix: null, setupCommand: null });
+    native.setWorktreeSettings.mockReset();
     native.getWorktreeStatus.mockReset();
     native.getInitialProject.mockReset();
     native.getInitialProject.mockResolvedValue({ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" });
@@ -2026,6 +2035,56 @@ describe("App project workspace flow", () => {
     });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Welcome to Ferryx" })).toBeNull());
   }, 15000);
+
+  it("starts a new worktree's shell with the repository setup command, then the chosen agent", async () => {
+    const projects = [{ workspaceId: "alpha", repoRoot: "/repos/alpha", gitRoot: "/repos/alpha" }];
+    const created = {
+      workspaceId: "alpha",
+      path: "/repos/alpha/.ferryx-worktrees/alpha/setup-wt",
+      head: "abc1234",
+      branch: "refs/heads/ferryx/alpha/setup-wt",
+      bare: false,
+      detached: false,
+      locked: null,
+      prunable: null,
+    };
+    localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify(projects));
+    localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "alpha");
+    native.isTauriRuntime.mockReturnValue(true);
+    native.registerProject.mockImplementation(async ({ workspaceId }: { workspaceId: string }) => ({
+      workspaceId,
+      repoRoot: `/repos/${workspaceId}`,
+      gitRoot: `/repos/${workspaceId}`,
+    }));
+    native.detectAgents.mockResolvedValue([{ name: "claude", available: true }]);
+    native.listProjectRefs.mockResolvedValue({ branches: [{ name: "main", isCurrent: true }], tags: [] });
+    native.getWorktreeSettings.mockResolvedValue({ workspaceId: "alpha", branchPrefix: "ferryx", worktreeDir: ".ferryx-worktrees", configuredPrefix: null, setupCommand: "bun install" });
+    native.createWorktree.mockResolvedValue(created);
+    native.spawnTerminalDetailed.mockImplementation(async (req) => ({
+      sessionId: "spawn-setup-agent",
+      daemonEpoch: "epoch-setup",
+      session: { cwd: req.cwd, incarnation: "inc-setup" },
+    }));
+    workspace.ensureTabForNewWorktree.mockClear();
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Launch claude" })).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Add worktree to alpha" }));
+    await screen.findByRole("heading", { name: "Add Worktree · alpha" });
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Base ref" })).toHaveValue("main"));
+    expect(await screen.findByRole("textbox", { name: "Setup command" })).toHaveValue("bun install");
+    fireEvent.change(screen.getByRole("textbox", { name: "Worktree slug" }), { target: { value: "setup-wt" } });
+    fireEvent.change(screen.getByRole("combobox", { name: "Agent" }), { target: { value: "claude" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create Worktree" }));
+
+    await waitFor(() => expect(workspace.openTab).toHaveBeenCalledWith(created, "Claude", expect.anything()));
+    expect(workspace.ensureTabForNewWorktree).toHaveBeenCalledExactlyOnceWith(created, {
+      command: "bun install",
+      startup: expect.objectContaining({ kind: "agentLaunch" }),
+    });
+    expect(workspace.ensureTabForNewWorktree.mock.invocationCallOrder[0]).toBeLessThan(workspace.openTab.mock.invocationCallOrder[0]);
+    expect(native.writeTerminal).not.toHaveBeenCalled();
+  });
 
   it("starts the agent chosen in Add Worktree in the new worktree, not the active one", async () => {
     const projects = [{ workspaceId: "alpha", repoRoot: "/repos/alpha" }];
@@ -3678,6 +3737,7 @@ describe("App project workspace flow", () => {
         setPaneRatio: workspace.setPaneRatio,
         swapPanes: workspace.swapPanes,
         ensureTabForWorktree: workspace.ensureTabForWorktree,
+        ensureTabForNewWorktree: workspace.ensureTabForNewWorktree,
         ensureSessionBackends: workspace.ensureSessionBackends,
         openTab: workspace.openTab,
         syncWorktrees: workspace.syncWorktrees,
@@ -3947,6 +4007,7 @@ describe("App project workspace flow", () => {
       setPaneRatio: workspace.setPaneRatio,
       swapPanes: workspace.swapPanes,
       ensureTabForWorktree: workspace.ensureTabForWorktree,
+      ensureTabForNewWorktree: workspace.ensureTabForNewWorktree,
       openTab: workspace.openTab,
       syncWorktrees: workspace.syncWorktrees,
       restoreWorkspace: workspace.restoreWorkspace,
@@ -4027,6 +4088,7 @@ describe("App project workspace flow", () => {
       setPaneRatio: workspace.setPaneRatio,
       swapPanes: workspace.swapPanes,
       ensureTabForWorktree: workspace.ensureTabForWorktree,
+      ensureTabForNewWorktree: workspace.ensureTabForNewWorktree,
       openTab: workspace.openTab,
       syncWorktrees: workspace.syncWorktrees,
       restoreWorkspace: workspace.restoreWorkspace,
@@ -4666,6 +4728,7 @@ describe("App project workspace flow", () => {
         setPaneRatio: workspace.setPaneRatio,
         swapPanes: workspace.swapPanes,
         ensureTabForWorktree: workspace.ensureTabForWorktree,
+        ensureTabForNewWorktree: workspace.ensureTabForNewWorktree,
         openTab: workspace.openTab,
         syncWorktrees: workspace.syncWorktrees,
         restoreWorkspace: workspace.restoreWorkspace,
@@ -4773,6 +4836,7 @@ describe("App project workspace flow", () => {
         setPaneRatio: workspace.setPaneRatio,
         swapPanes: workspace.swapPanes,
         ensureTabForWorktree: workspace.ensureTabForWorktree,
+        ensureTabForNewWorktree: workspace.ensureTabForNewWorktree,
         ensureSessionBackends: workspace.ensureSessionBackends,
         openTab: workspace.openTab,
         syncWorktrees: workspace.syncWorktrees,
@@ -4852,6 +4916,7 @@ describe("App project workspace flow", () => {
         setPaneRatio: workspace.setPaneRatio,
         swapPanes: workspace.swapPanes,
         ensureTabForWorktree: workspace.ensureTabForWorktree,
+        ensureTabForNewWorktree: workspace.ensureTabForNewWorktree,
         ensureSessionBackends: workspace.ensureSessionBackends,
         openTab: workspace.openTab,
         syncWorktrees: workspace.syncWorktrees,
@@ -5152,6 +5217,7 @@ describe("App project workspace flow", () => {
         dispatch: vi.fn(),
         openTab: workspace.openTab,
         ensureTabForWorktree: workspace.ensureTabForWorktree,
+        ensureTabForNewWorktree: workspace.ensureTabForNewWorktree,
         activateTab: workspace.activateTab,
         closeTab: workspace.closeTab,
         splitPane: workspace.splitPane,
@@ -5186,6 +5252,7 @@ describe("App project workspace flow", () => {
         dispatch: vi.fn(),
         openTab: workspace.openTab,
         ensureTabForWorktree: workspace.ensureTabForWorktree,
+        ensureTabForNewWorktree: workspace.ensureTabForNewWorktree,
         activateTab: workspace.activateTab,
         closeTab: workspace.closeTab,
         splitPane: workspace.splitPane,

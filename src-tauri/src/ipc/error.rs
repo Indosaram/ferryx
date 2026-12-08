@@ -21,6 +21,7 @@ pub enum IpcErrorCode {
     PathOutsideWorkspace,
     InvalidPath,
     InvalidNamespace,
+    WorktreeSetupCommandInvalid,
     InvalidRepoRoot,
     GitError,
     GitNothingToCommit,
@@ -205,6 +206,7 @@ impl IpcErrorCode {
             "WORKSPACE_ID_MISMATCH" => Self::WorkspaceIdMismatch,
             "GITHUB_ISSUE_REPOSITORY_MISMATCH" => Self::GitHubIssueRepositoryMismatch,
             "WORKTREE_NOT_FOUND" => Self::WorktreeNotFound,
+            "WORKTREE_SETUP_COMMAND_INVALID" => Self::WorktreeSetupCommandInvalid,
             "WORKTREE_BUSY" => Self::WorktreeBusy,
             "WORKTREE_EXISTS" | "WORKTREE_ALREADY_EXISTS" => Self::WorktreeAlreadyExists,
             "WORKTREE_LOCKED" => Self::WorktreeLocked,
@@ -451,6 +453,10 @@ impl From<WorktreeError> for IpcError {
             }
             WorktreeError::InvalidNamespace { reason } => {
                 Self::new(IpcErrorCode::InvalidNamespace, message)
+                    .with_details(json!({ "reason": reason }))
+            }
+            WorktreeError::InvalidSetupCommand { reason } => {
+                Self::new(IpcErrorCode::WorktreeSetupCommandInvalid, message)
                     .with_details(json!({ "reason": reason }))
             }
             WorktreeError::InvalidRepoRoot { path } => {

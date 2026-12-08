@@ -8,6 +8,8 @@ const native = vi.hoisted(() => ({
   listProjectRefs: vi.fn(),
   createWorktree: vi.fn(),
   previewGitHubIssue: vi.fn(),
+  getWorktreeSettings: vi.fn(),
+  setWorktreeSettings: vi.fn(),
 }));
 
 const dialog = vi.hoisted(() => ({
@@ -113,6 +115,15 @@ beforeEach(() => {
   native.listProjectRefs.mockReset();
   native.createWorktree.mockReset();
   native.previewGitHubIssue.mockReset();
+  native.getWorktreeSettings.mockReset();
+  native.getWorktreeSettings.mockResolvedValue({
+    workspaceId: "orca-lite",
+    branchPrefix: "ferryx",
+    worktreeDir: ".ferryx-worktrees",
+    configuredPrefix: null,
+    setupCommand: null,
+  });
+  native.setWorktreeSettings.mockReset();
   dialog.open.mockReset();
   appWindow.setFocus.mockReset();
   appWindow.setFocus.mockResolvedValue(undefined);
@@ -1410,6 +1421,75 @@ describe("AddWorktreeDialog agent and typed ref", () => {
     expect(screen.getByText("Unknown ref does-not-exist")).toBeInTheDocument();
     expect(onCreated).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("saves a changed setup command with the configured prefix kept, before creating the worktree", async () => {
+    const order: string[] = [];
+    native.getWorktreeSettings.mockResolvedValue({
+      workspaceId: "orca-lite",
+      branchPrefix: "team",
+      worktreeDir: ".ferryx-worktrees",
+      configuredPrefix: "team",
+      setupCommand: "make setup",
+    });
+    native.setWorktreeSettings.mockImplementation(async (request: { setupCommand: string | null }) => {
+      order.push("save");
+      return { workspaceId: "orca-lite", branchPrefix: "team", worktreeDir: ".ferryx-worktrees", configuredPrefix: "team", setupCommand: request.setupCommand };
+    });
+    native.createWorktree.mockImplementation(async () => {
+      order.push("create");
+      return created;
+    });
+    await act(async () => {
+      render(<AddWorktreeDialog project={project} onClose={vi.fn()} onCreated={vi.fn()} agents={agents} />);
+    });
+
+    const field = screen.getByRole("textbox", { name: "Setup command" });
+    expect(field).toHaveValue("make setup");
+    expect(screen.getByText("Runs in a terminal in every new worktree of this repository")).toBeInTheDocument();
+    fireEvent.change(field, { target: { value: "  bun install  " } });
+    fireEvent.change(screen.getByLabelText("Worktree slug"), { target: { value: "release-fix" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Create Worktree" }));
+    });
+
+    expect(native.setWorktreeSettings).toHaveBeenCalledExactlyOnceWith({
+      workspaceId: "orca-lite",
+      branchPrefix: "team",
+      setupCommand: "bun install",
+    });
+    expect(order).toEqual(["save", "create"]);
+  });
+
+  it("does not save an unchanged setup command, and a refused one creates nothing", async () => {
+    await act(async () => {
+      render(<AddWorktreeDialog project={project} onClose={vi.fn()} onCreated={vi.fn()} agents={agents} />);
+    });
+    fireEvent.change(screen.getByLabelText("Worktree slug"), { target: { value: "release-fix" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Create Worktree" }));
+    });
+    expect(native.setWorktreeSettings).not.toHaveBeenCalled();
+    expect(native.createWorktree).toHaveBeenCalledOnce();
+
+    cleanup();
+    native.createWorktree.mockClear();
+    native.setWorktreeSettings.mockRejectedValue({
+      code: "WORKTREE_SETUP_COMMAND_INVALID",
+      message: "Invalid worktree setup command: Setup command must be a single line",
+    });
+    const onCreated = vi.fn();
+    await act(async () => {
+      render(<AddWorktreeDialog project={project} onClose={vi.fn()} onCreated={onCreated} agents={agents} />);
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "Setup command" }), { target: { value: "bun install\nbun run build" } });
+    fireEvent.change(screen.getByLabelText("Worktree slug"), { target: { value: "release-fix" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Create Worktree" }));
+    });
+    expect(screen.getByText("Invalid worktree setup command: Setup command must be a single line")).toBeInTheDocument();
+    expect(native.createWorktree).not.toHaveBeenCalled();
+    expect(onCreated).not.toHaveBeenCalled();
   });
 });
 

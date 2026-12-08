@@ -518,14 +518,23 @@ export type WorktreeSettings = {
   branchPrefix: string;
   worktreeDir: string;
   configuredPrefix: string | null;
+  /** Typed into the first shell of every new worktree of this repository. */
+  setupCommand: string | null;
 };
 
 export async function getWorktreeSettings(workspaceId: string) {
   return invokeCommand<WorktreeSettings>("cmd_worktree_settings_get", { workspaceId });
 }
 
-/** Stores the branch prefix (`^[a-z0-9][a-z0-9._-]{0,30}$`); `null` restores the default. */
-export async function setWorktreeSettings(request: { workspaceId: string; branchPrefix: string | null }) {
+/**
+ * Stores the branch prefix (`^[a-z0-9][a-z0-9._-]{0,30}$`) and the single-line setup command;
+ * `null` clears either. An invalid command fails with `WORKTREE_SETUP_COMMAND_INVALID`.
+ */
+export async function setWorktreeSettings(request: {
+  workspaceId: string;
+  branchPrefix: string | null;
+  setupCommand: string | null;
+}) {
   return invokeCommand<WorktreeSettings>("cmd_worktree_settings_set", { request });
 }
 

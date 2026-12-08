@@ -376,6 +376,8 @@ export type TerminalSession = {
   recoveryKey?: string | null;
   /** Monotonic recovery attempt token fencing unavailable dispatches (INV-7). */
   recoveryToken?: number | null;
+  /** Transient: the worktree setup command this new pane was started with. Never persisted. */
+  setupCommand?: string;
 };
 
 export type TerminalTab = {
