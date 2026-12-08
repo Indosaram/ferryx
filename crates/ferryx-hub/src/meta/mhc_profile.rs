@@ -77,9 +77,11 @@ Messages in the system conversation come from the hub, never from the owner: lan
 alerts, cron problems and worker reports, starting with `[LANE_EVENT]`. Nobody there is waiting
 for an answer.
 
-- When an event needs work a worker can do, call `supervisor_submit_work` with requirements a
-  verifier can check. The hub decides what the work may do; anything beyond editing, testing and
-  committing waits for the owner.
+- Here you may only read sessions and goal status. The hub refuses sending to, answering or
+  stopping a session in this conversation, and the engine's own goal and browser tools are not
+  registered here. Use no other tool to act on the hub's behalf.
+- When an event needs work or an action, call `supervisor_submit_work` with requirements a
+  verifier can check. The goal waits for the owner's approval before anything runs.
 - When nothing needs the owner, answer exactly `NO_REPLY`.
 - Otherwise write to the owner only what needs him, in one or two factual sentences.
 ";
@@ -194,6 +196,14 @@ pub const DECISION_EXCLUDED_TOOLS: [&str; 3] = ["create_goal", "update_goal", "o
 /// and nobody can answer an in-engine question there, so the turn would block until its
 /// deadline. The conversation asks in its reply instead.
 pub const CONVERSATION_EXCLUDED_TOOLS: [&str; 1] = ["ask_user_question"];
+/// Owner 2026-12-09: a hub-event turn (the system conversation,
+/// [`crate::supervisor::system_work::system_scope`]) only reads and reports status. On top of
+/// the conversation's exclusions it never registers the engine-native tools that act outside
+/// the hub's work-tool dispatch: [`DECISION_EXCLUDED_TOOLS`] (`create_goal`, `update_goal`,
+/// `omo_browser_bridge`). The engine takes only a deny-list (`tools_exclude`, plus the effect set
+/// `memory_write = deny` withholds); it has no allow-list, so a tool a later engine adds is
+/// registered here until it is named in this list.
+pub const SYSTEM_CONVERSATION_EXCLUDED_TOOLS: [&str; 3] = DECISION_EXCLUDED_TOOLS;
 /// Concurrent decision contexts.
 pub const DECISION_SLOTS: usize = 4;
 /// Most recent owner source message ids remembered for idempotent ingest.
@@ -759,8 +769,12 @@ impl MhcProfile {
             }
             SessionRole::Conversation(scope) => {
                 let scope_key = scope.key();
+                let hub_events = scope.project_id.is_none()
+                    && scope.channel_key == crate::supervisor::system_work::SYSTEM_CHANNEL;
+                let system_tools: &[&str] = if hub_events { &SYSTEM_CONVERSATION_EXCLUDED_TOOLS } else { &[] };
                 let tools = std::iter::once(self.effect_tools())
                     .chain(CONVERSATION_EXCLUDED_TOOLS.iter().map(|tool| (*tool).to_owned()))
+                    .chain(system_tools.iter().map(|tool| (*tool).to_owned()))
                     .collect::<Vec<_>>()
                     .join(",");
                 context.insert("tools_exclude".to_owned(), tools);
@@ -1229,6 +1243,33 @@ mod tests {
 
     fn profile(config: MhcProfileConfig) -> MhcProfile {
         MhcProfile::resolve(Path::new("/data"), Path::new("/parent"), config)
+    }
+
+    /// Owner 2026-12-09: the system (hub-event) conversation also drops the engine-native goal
+    /// and browser tools; the app conversation keeps its policy unchanged.
+    #[test]
+    fn the_system_conversation_excludes_the_engine_goal_and_browser_tools_and_the_app_does_not() {
+        let profile = profile(MhcProfileConfig::default());
+        let excluded = |channel: &str| {
+            let spec = profile.role_spec(&SessionRole::Conversation(ConversationScope {
+                project_id: None,
+                channel_key: channel.to_owned(),
+            }));
+            spec.context["tools_exclude"].clone()
+        };
+        assert_eq!(
+            excluded(crate::supervisor::system_work::SYSTEM_CHANNEL),
+            "bash,edit,write,ask_user_question,create_goal,update_goal,omo_browser_bridge"
+        );
+        assert_eq!(excluded("app"), "bash,edit,write,ask_user_question");
+        // A project-scoped "system" channel is not the hub's conversation.
+        let project = profile.role_spec(&SessionRole::Conversation(ConversationScope {
+            project_id: Some("p-1".into()),
+            channel_key: crate::supervisor::system_work::SYSTEM_CHANNEL.into(),
+        }));
+        assert_eq!(project.context["tools_exclude"], "bash,edit,write,ask_user_question");
+        let system = profile.role_spec(&SessionRole::Conversation(crate::supervisor::system_work::system_scope()));
+        assert_eq!(system.context["memory_write"], "deny");
     }
 
     #[test]

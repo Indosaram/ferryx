@@ -3,12 +3,14 @@
 //! Lane events (the action loop, inbox alerts, cron problems, worker reports) used to run as
 //! legacy Slack system turns whose tools could read and edit files but could not submit work.
 //! After the cutover they run here instead: one engine conversation in the system scope
-//! ([`system_scope`]) with the same typed work tools as the app ([`SystemWorkTools`]).
+//! ([`system_scope`]) on the app's typed work-tool path ([`SystemWorkTools`]).
 //!
+//! - Owner 2026-12-09: a system turn only reads and reports status. Send, answer and stop are
+//!   refused where the hub dispatches them (`app_work::hub_event_tool`), and a submit is admitted
+//!   held in `awaiting_owner` whatever its scope (`app_work::HUB_EVENT_NEEDS_OWNER`).
 //! - The actor of a system turn is the installation's owner ([`admission::installation_owner`]),
 //!   with adapter [`ChannelProvider::System`], source id `system:<turn request id>` and the event
-//!   text as its body. Admission stays the authority: an operation beyond the baseline holds the
-//!   goal in `awaiting_owner`.
+//!   text as its body.
 //! - The event text is the hub's, not the owner's, so it never hands over, pauses or resumes a
 //!   session and never answers or asks a project question.
 //! - A system-scope request never reaches the Slack handler: the system tools answer every
@@ -43,7 +45,7 @@ pub const SYSTEM_CHANNEL: &str = "system";
 /// Report source of a system turn's reply.
 pub const SYSTEM_TURN_SOURCE: &str = "system_turn";
 
-const SYSTEM_TURNS: OwnerChannel = OwnerChannel {
+pub(crate) const SYSTEM_TURNS: OwnerChannel = OwnerChannel {
     channel_key: SYSTEM_CHANNEL,
     adapter: ChannelProvider::System,
     owner_authored: false,

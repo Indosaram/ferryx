@@ -395,6 +395,27 @@ pub async fn submit_work(
     actor: &ActorContext,
     work: &SubmitWork,
 ) -> Result<SubmitOutcome, AdmissionError> {
+    submit_scoped(pool, actor, work, None).await
+}
+
+/// Like [`submit_work`], but a goal it admits is held in `awaiting_owner` with `reason` whatever
+/// its scope: the work was proposed by a turn the owner did not write (a hub event), so it waits
+/// for his approval.
+pub async fn submit_work_held(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    work: &SubmitWork,
+    reason: &str,
+) -> Result<SubmitOutcome, AdmissionError> {
+    submit_scoped(pool, actor, work, Some(reason.to_owned())).await
+}
+
+async fn submit_scoped(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    work: &SubmitWork,
+    owner_hold: Option<String>,
+) -> Result<SubmitOutcome, AdmissionError> {
     // No new work before the generation has reconciled the lanes it inherited.
     crate::lanes::reconcile::await_startup().await;
     let identity = authenticate(pool, actor).await?;
@@ -408,7 +429,7 @@ pub async fn submit_work(
         message_id: actor.source_message_id.clone(),
         body: &actor.source_body,
     };
-    admit_scoped(pool, &identity, actor, &source, work, None, None).await
+    admit_scoped(pool, &identity, actor, &source, work, owner_hold, None).await
 }
 
 /// Explicitly adopts one legacy lane as a new supervisor goal. The legacy lane itself is left
