@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { clearNotes, formatDiffNotes, getNotes } from "../lib/diffNotes";
 import { ChangesPanel, groupChanges } from "./ChangesPanel";
 
 const core = vi.hoisted(() => ({
@@ -280,5 +281,147 @@ describe("ChangesPanel", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.getAttribute("data-error-code")).toBe("GIT_NO_REMOTE");
     expect(renderSpies.diffViewRender).not.toHaveBeenCalled();
+  });
+});
+
+const APP_PATCH = [
+  "diff --git a/src/app.ts b/src/app.ts",
+  "index 3333333..4444444 100644",
+  "--- a/src/app.ts",
+  "+++ b/src/app.ts",
+  "@@ -10,3 +10,4 @@",
+  " const a = 1;",
+  "+const b = 2;",
+  "+const c = 3;",
+  " export { a };",
+  "",
+].join("\n");
+
+describe("ChangesPanel line notes", () => {
+  const WT_PATH = "/repo/wt/feature";
+
+  beforeEach(() => {
+    core.invoke.mockReset();
+    clearNotes(WT_PATH);
+    core.invoke.mockImplementation(async (command: string, args?: { request?: Record<string, unknown> }) => {
+      switch (command) {
+        case "cmd_worktree_changes_status":
+          return { isDirty: true, files: [{ statusCode: " M", path: "README.md" }, { statusCode: " M", path: "src/app.ts" }] };
+        case "cmd_worktree_diff":
+          return args?.request?.file === "README.md" ? README_PATCH : APP_PATCH;
+        default:
+          throw new Error(`unexpected command ${command}`);
+      }
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    clearNotes(WT_PATH);
+  });
+
+  const selectFile = async (path: string, marker: string) => {
+    fireEvent.click(screen.getByTitle(path));
+    await waitFor(() => expect(screen.getByTestId("changes-diff").textContent).toContain(marker));
+  };
+
+  const writeNote = (body: string) => {
+    fireEvent.change(screen.getByRole("textbox", { name: "Note" }), { target: { value: body } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  };
+
+  it("adds a single-row note and a shift-click range note, then formats both", async () => {
+    renderPanel();
+    await screen.findByRole("button", { name: "Add note on old line 2" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Add note on old line 2" }));
+    writeNote("why drop this?");
+    expect(screen.getByRole("region", { name: "Notes" })).toHaveTextContent("Notes (1)");
+    expect(screen.getAllByTestId("diff-row").find((row) => row.getAttribute("data-kind") === "del")?.getAttribute("data-noted")).toBe("true");
+
+    await selectFile("src/app.ts", "+const c = 3;");
+    fireEvent.click(screen.getByRole("button", { name: "Add note on new line 11" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add note on new line 12" }), { shiftKey: true });
+    writeNote('use "const" here\nand there');
+
+    expect(screen.getByRole("region", { name: "Notes" })).toHaveTextContent("Notes (2)");
+    expect(formatDiffNotes(getNotes(WT_PATH))).toBe(
+      [
+        "File: README.md",
+        "Line: 2",
+        "Side: old",
+        "Excerpt:",
+        "> -old line",
+        'User comment: "why drop this?"',
+        "",
+        "File: src/app.ts",
+        "Lines: 11-12",
+        "Side: new",
+        "Excerpt:",
+        "> +const b = 2;",
+        "> +const c = 3;",
+        'User comment: "use \\"const\\" here\\nand there"',
+      ].join("\n"),
+    );
+  });
+
+  it("refuses a whitespace-only note", async () => {
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Add note on new line 2" }));
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeDisabled();
+    fireEvent.change(screen.getByRole("textbox", { name: "Note" }), { target: { value: "   \n " } });
+    expect(save).toBeDisabled();
+    expect(getNotes(WT_PATH)).toEqual([]);
+  });
+
+  it("refuses a range across two files with an inline message", async () => {
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Add note on new line 2" }));
+    await selectFile("src/app.ts", "+const c = 3;");
+    fireEvent.click(screen.getByRole("button", { name: "Add note on new line 12" }), { shiftKey: true });
+
+    expect(screen.getByTestId("diff-note-error")).toHaveTextContent("within one file");
+    expect(screen.queryByRole("textbox", { name: "Note" })).toBeNull();
+  });
+
+  it("edits and deletes a note from the Notes bar", async () => {
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Add note on new line 2" }));
+    writeNote("first");
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit note on README.md:2 (new)" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Note" }), { target: { value: "edited" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(screen.getByRole("region", { name: "Notes" })).toHaveTextContent("edited");
+    expect(getNotes(WT_PATH).map((n) => n.body)).toEqual(["edited"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete note on README.md:2 (new)" }));
+    expect(screen.queryByRole("region", { name: "Notes" })).toBeNull();
+    expect(getNotes(WT_PATH)).toEqual([]);
+  });
+
+  it("keeps notes across file switches and a remount", async () => {
+    const { unmount } = renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Add note on new line 2" }));
+    writeNote("keep me");
+
+    await selectFile("src/app.ts", "+const c = 3;");
+    expect(screen.getByRole("region", { name: "Notes" })).toHaveTextContent("keep me");
+    await selectFile("README.md", "+new line");
+    expect(screen.getAllByTestId("diff-row").find((row) => row.getAttribute("data-kind") === "add")?.getAttribute("data-noted")).toBe("true");
+
+    unmount();
+    renderPanel();
+    expect(await screen.findByRole("region", { name: "Notes" })).toHaveTextContent("keep me");
+  });
+
+  it("opens a note from a split-view cell", async () => {
+    renderPanel();
+    await screen.findByRole("button", { name: "Add note on new line 2" });
+    fireEvent.click(screen.getByRole("tab", { name: "Split" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add note on old line 2" }));
+    writeNote("split note");
+    expect(getNotes(WT_PATH)).toMatchObject([{ filePath: "README.md", side: "old", startLine: 2, endLine: 2, lineText: "-old line" }]);
   });
 });
