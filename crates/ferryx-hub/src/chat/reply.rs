@@ -682,11 +682,13 @@ mod tests {
             let key = SessionKey::new("slack", None::<String>, "C1", None::<String>, "U1").storage_key();
             let alert = PendingAlert { item_id: "first".into(), source: source.into(),
                 author: Some("Service <notify@example.com>".into()), title: Some("Your code 483920 for sign-in".into()),
-                snippet: "Your code 483920 for sign-in".into(), link: None };
+                snippet: "Your code 483920 for sign-in".into(), link: None,
+                room_type: Some("DirectChat".into()), ..Default::default() };
+            let prefilter = crate::inbox_prefilter::PrefilterRules::default();
             // One brief for every source: only mail reads it, and a mail brief that names an
             // action keeps this conversation a live alert rather than a digest line.
             let brief = crate::mail_brief::Brief { summary: "a sign-in code".into(), action: Some("use the code".into()) };
-            let report = alert_report(&alert, Some(&brief));
+            let report = alert_report(&alert, Some(&brief), &prefilter);
             let (decision, id) = queue(&pool, &key, &report, false).await.unwrap();
             assert_eq!(decision, Decision::Sent);
             let (base, slack, _arrivals) = held_slack().await;
@@ -700,12 +702,12 @@ mod tests {
             crate::report_feedback::handle_owner_message(&pool, &crate::judge::Judge::forced("mute_kind"), "slack",
                 &posted.channel, posted.ts.as_deref(), "이거 그만 보내").await.unwrap().unwrap();
             let next = PendingAlert { item_id: "second".into(), title: Some("Your code 791362 for sign-in".into()), ..alert.clone() };
-            assert_eq!(queue(&pool, &key, &alert_report(&next, Some(&brief)), false).await.unwrap().0, Decision::Muted);
+            assert_eq!(queue(&pool, &key, &alert_report(&next, Some(&brief), &prefilter), false).await.unwrap().0, Decision::Muted);
             let unrelated = PendingAlert { item_id: "payment".into(), title: Some("Payment approval required".into()), ..alert };
-            assert_eq!(queue(&pool, &key, &alert_report(&unrelated, Some(&brief)), false).await.unwrap().0, Decision::Sent);
+            assert_eq!(queue(&pool, &key, &alert_report(&unrelated, Some(&brief), &prefilter), false).await.unwrap().0, Decision::Sent);
             crate::report_feedback::handle_owner_message(&pool, &crate::judge::Judge::forced("send_kind"), "slack",
                 &posted.channel, posted.ts.as_deref(), "이건 다시 보내").await.unwrap().unwrap();
-            assert_eq!(queue(&pool, &key, &alert_report(&next, Some(&brief)), false).await.unwrap().0, Decision::Sent);
+            assert_eq!(queue(&pool, &key, &alert_report(&next, Some(&brief), &prefilter), false).await.unwrap().0, Decision::Sent);
         }
     }
 
