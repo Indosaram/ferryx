@@ -560,8 +560,8 @@ async fn edit_posted(_session: &str, _channel: Option<&str>, _ts: Option<&str>, 
 }
 
 /// omo's `OwnerAlerter::send_owner_alert`: one line to the owner's DM through the report
-/// gate. The text is the topic, so the same line is said once. Returns true when it was sent
-/// and a transport took it.
+/// gate. The text is the topic, so the same line is said once. A line has no item behind it, so
+/// it opts in to the identical-text check. Returns true when it was sent and a transport took it.
 pub async fn notify_owner(pool: &SqlitePool, owner_session: &str, text: &str) -> Result<bool> {
     let report = crate::report_gate::Report::new(
         uuid::Uuid::new_v4().to_string(),
@@ -569,7 +569,8 @@ pub async fn notify_owner(pool: &SqlitePool, owner_session: &str, text: &str) ->
         format!("hub:{}", crate::report_gate::state_hash(text)),
         crate::report_gate::Salience::Action,
         text,
-    );
+    )
+    .repeat_by_text();
     notify_report(pool, owner_session, &report).await
 }
 
