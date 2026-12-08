@@ -999,6 +999,7 @@ mod tests {
             source_adapter: ChannelProvider::Slack,
             source_message_id: "D1/1.1".into(),
             source_body: "Create result.txt containing READY.".into(),
+            original_body: None,
             channel_binding_id: None,
             choices: OwnerChoices::default(),
         };
@@ -1206,6 +1207,7 @@ mod tests {
                     source_adapter: ChannelProvider::Slack,
                     source_message_id: message.into(),
                     source_body: "Create result.txt containing READY.".into(),
+                    original_body: None,
                     channel_binding_id: None,
                     choices: OwnerChoices::default(),
                 };

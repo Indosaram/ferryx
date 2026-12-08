@@ -4639,6 +4639,7 @@ async fn apply_dispatch_action(
                 source_adapter: sv::ChannelProvider::Cli,
                 source_message_id: message_id,
                 source_body: body,
+                original_body: None,
                 channel_binding_id: None,
                 choices: admission::OwnerChoices { host_id, session_id, ..Default::default() },
             };

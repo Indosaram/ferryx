@@ -706,6 +706,7 @@ async fn admit(
         source_adapter: adapter,
         source_message_id: envelope.request_id.clone(),
         source_body,
+        original_body: None,
         channel_binding_id: context.channel_binding_id.clone(),
         choices: OwnerChoices::default(),
     };

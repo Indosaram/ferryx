@@ -123,6 +123,9 @@ pub struct ActorContext {
     pub source_message_id: String,
     /// The original message exactly as authored.
     pub source_body: String,
+    /// The owner-authored root of the thread this message replies in, when it is not this
+    /// message. Context for the worker only: the dedupe id and body hash stay `source_body`'s.
+    pub original_body: Option<String>,
     pub channel_binding_id: Option<String>,
     pub choices: OwnerChoices,
 }
@@ -752,7 +755,8 @@ async fn admit_scoped(
     } else {
         GoalMode::Supervised
     };
-    let mut instruction = worker_instruction(work, source.body, &scope);
+    let mut instruction =
+        worker_instruction(work, source.body, actor.original_body.as_deref(), &scope);
     let mut injected_lessons = Vec::new();
     match super::lessons::injection_block_with_ids(
         pool,
@@ -1140,11 +1144,18 @@ pub(super) fn within(root: &str, path: &str) -> bool {
 }
 
 /// The first worker instruction: the proposal, the owner's verbatim request, the grant and the
-/// contract. The grant line lists only what the request declared and was granted and names
+/// contract. When the message replies in a thread the owner started, the thread's root is the
+/// verbatim request and the message is its follow-up. The grant line lists only what the
+/// request declared and was granted and names
 /// what needs the owner, so a worker never reads permission into the model's wording. The
 /// dispatcher starts the worker in a task-owned worktree when the scope path is the
 /// repository root, so the scope line names the checkout, not the exact directory.
-fn worker_instruction(work: &SubmitWork, source_body: &str, scope: &Scope) -> String {
+fn worker_instruction(
+    work: &SubmitWork,
+    source_body: &str,
+    original_body: Option<&str>,
+    scope: &Scope,
+) -> String {
     let allowed: Vec<&str> = scope.grant.iter().map(|operation| operation.as_str()).collect();
     let withheld: Vec<&str> = OperationClass::ALL
         .iter()
@@ -1156,10 +1167,17 @@ fn worker_instruction(work: &SubmitWork, source_body: &str, scope: &Scope) -> St
     } else {
         allowed.join(", ")
     };
+    let source_body = source_body.trim();
+    let request = match original_body.map(str::trim) {
+        Some(original) if original != source_body => {
+            format!("{original}\n\nOwner follow-up:\n{source_body}")
+        }
+        _ => source_body.to_owned(),
+    };
     let mut text = format!(
         "{}\n\nOwner request (verbatim):\n{}\n\nScope: {} on host {}. You start in a task-owned worktree of it when that path is the repository root, otherwise in that path; work only inside your starting directory. Allowed operations: {}.",
         work.instruction.trim(),
-        source_body.trim(),
+        request,
         scope.cwd,
         scope.host_id,
         allowed,

@@ -65,18 +65,26 @@ pub fn requirement_spec(index: usize, text: &str) -> RequirementSpec {
 
 /// The model's `submit` call as an untrusted [`SubmitWork`] proposal. It declares only the
 /// baseline operations a natural-language execution request carries; anything wider needs the
-/// owner's explicit choice.
+/// owner's explicit choice. A reply in a thread the owner started keeps that root as the request
+/// and the reply as its follow-up.
 pub fn submit_from_call(
     title: &str,
     requirements: &[String],
     worker: WorkerPreference,
-    source_body: &str,
+    actor: &ActorContext,
 ) -> SubmitWork {
     let requirements: Vec<RequirementSpec> = requirements
         .iter()
         .enumerate()
         .map(|(index, text)| requirement_spec(index, text))
         .collect();
+    let source = actor.source_body.trim();
+    let instruction = match actor.original_body.as_deref().map(str::trim) {
+        Some(original) if original != source => {
+            format!("{}\n\n{original}\n\nOwner follow-up:\n{source}", title.trim())
+        }
+        _ => format!("{}\n\n{source}", title.trim()),
+    };
     SubmitWork {
         project_id: None,
         host_id: None,
@@ -86,7 +94,7 @@ pub fn submit_from_call(
             WorkerPreference::Any => None,
         },
         title: title.trim().to_owned(),
-        instruction: format!("{}\n\n{}", title.trim(), source_body.trim()),
+        instruction,
         requirements,
         cwd: None,
         operations: OperationClass::BASELINE.to_vec(),
@@ -958,12 +966,13 @@ impl WorkToolHandler for AppWorkTools {
                             source_adapter: ChannelProvider::Desktop,
                             source_message_id: format!("app:{}", live.request_id),
                             source_body: live.text.clone(),
+                            original_body: None,
                             channel_binding_id: None,
                             choices: OwnerChoices::default(),
                         })
                     })
                     .ok_or_else(no_turn)?;
-                let mut work = submit_from_call(&title, &requirements, worker, &actor.source_body);
+                let mut work = submit_from_call(&title, &requirements, worker, &actor);
                 if let Some(identity) = identity_of(&self.pool, &owner).await.map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))? {
                     if let Some(hinted) = project_of_hints(
                         &self.pool,
@@ -1215,6 +1224,30 @@ mod tests {
 
     const OWNER: &str = "desktop:owner";
     const WORK: &str = "Create result.txt containing READY. Run the verifier.";
+
+    #[test]
+    fn a_submit_keeps_the_original_request_and_adds_the_follow_up() {
+        let mut actor = ActorContext {
+            principal: OWNER.into(),
+            source_adapter: ChannelProvider::Slack,
+            source_message_id: "C1/2".into(),
+            source_body: "project 폴더 밑에 있어".into(),
+            original_body: Some("yakugaku에서 과거문 수집해줘".into()),
+            channel_binding_id: None,
+            choices: OwnerChoices::default(),
+        };
+        let work = submit_from_call("Collect", &[], WorkerPreference::Any, &actor);
+        assert_eq!(
+            work.instruction,
+            "Collect\n\nyakugaku에서 과거문 수집해줘\n\nOwner follow-up:\nproject 폴더 밑에 있어"
+        );
+        actor.original_body = Some(actor.source_body.clone());
+        let same = submit_from_call("Collect", &[], WorkerPreference::Any, &actor);
+        assert_eq!(same.instruction, "Collect\n\nproject 폴더 밑에 있어");
+        actor.original_body = None;
+        let plain = submit_from_call("Collect", &[], WorkerPreference::Any, &actor);
+        assert_eq!(plain.instruction, "Collect\n\nproject 폴더 밑에 있어");
+    }
 
     /// A test gate that allows exactly the intended answer (option 0 of the fixture prompt).
     struct AllowFirstOption;
@@ -2254,13 +2287,14 @@ mod tests {
             source_adapter: ChannelProvider::Desktop,
             source_message_id: format!("app:{}", turn.token()),
             source_body: WORK.into(),
+            original_body: None,
             channel_binding_id: None,
             choices: OwnerChoices {
                 project_id: Some(pane_id.clone()),
                 ..OwnerChoices::default()
             },
         };
-        let mut work = submit_from_call("Work on ferryx", &["done".into()], WorkerPreference::Any, WORK);
+        let mut work = submit_from_call("Work on ferryx", &["done".into()], WorkerPreference::Any, &actor);
         work.project_id = Some(project_id_of(&projects, "ferryx").to_owned());
 
         let resolved = resolve_for_turn(

@@ -206,6 +206,7 @@ fn actor(message_id: &str, body: &str) -> ActorContext {
         source_adapter: ChannelProvider::Slack,
         source_message_id: message_id.into(),
         source_body: body.into(),
+        original_body: None,
         channel_binding_id: None,
         choices: OwnerChoices::default(),
     }

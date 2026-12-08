@@ -465,6 +465,7 @@ async fn a_supervisor_owned_lane_is_refused_before_the_transition_is_judged() {
         source_adapter: crate::supervisor::ChannelProvider::Cli,
         source_message_id: "m-1".into(),
         source_body: "Create result.txt containing READY. Run the verifier.".into(),
+        original_body: None,
         channel_binding_id: None,
         choices: OwnerChoices::default(),
     };

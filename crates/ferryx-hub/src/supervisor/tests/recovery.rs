@@ -78,6 +78,7 @@ async fn admit_source(pool: &SqlitePool) -> Box<AdmittedWork> {
         source_adapter: ChannelProvider::Slack,
         source_message_id: "m-1".into(),
         source_body: BODY.into(),
+        original_body: None,
         channel_binding_id: None,
         choices: OwnerChoices::default(),
     };

@@ -333,13 +333,19 @@ pub struct Enrich<'a> {
     pub root_known: bool,
 }
 
-pub async fn enrich(input: &Enrich<'_>, content: &mut String, files: &mut Vec<SlackFile>) {
+/// Returns the thread root it fetched for a reply, so a caller needs no second fetch.
+pub async fn enrich(
+    input: &Enrich<'_>,
+    content: &mut String,
+    files: &mut Vec<SlackFile>,
+) -> Option<Value> {
     let thread_ts = super::slack_turn::reply_thread_ts(input.event);
-    if let (Some(thread_ts), false) = (thread_ts, input.root_known) {
-        add_reply_context(input.channel, thread_ts, content, files).await;
-    }
+    let root = match (thread_ts, input.root_known) {
+        (Some(thread_ts), false) => add_reply_context(input.channel, thread_ts, content, files).await,
+        _ => None,
+    };
     if input.dm {
-        return;
+        return root;
     }
     if flag("CHANNEL_TOPIC_CONTEXT", true) {
         match super::slack_web::post_form("conversations.info", &[("channel", input.channel)]).await
@@ -408,6 +414,7 @@ pub async fn enrich(input: &Enrich<'_>, content: &mut String, files: &mut Vec<Sl
             }
         }
     }
+    root
 }
 
 async fn add_reply_context(
@@ -415,7 +422,7 @@ async fn add_reply_context(
     thread_ts: &str,
     content: &mut String,
     files: &mut Vec<SlackFile>,
-) {
+) -> Option<Value> {
     let root = match super::slack_web::thread_root(channel, thread_ts).await {
         Ok(root) => root.filter(|m| str_field(m, "ts") == Some(thread_ts)),
         Err(error) => {
@@ -423,9 +430,7 @@ async fn add_reply_context(
             None
         }
     };
-    let Some(root) = root else {
-        return;
-    };
+    let root = root?;
     let parent_files = files_of(&root);
     let mut quoted = str_field(&root, "text")
         .unwrap_or_default()
@@ -451,6 +456,7 @@ async fn add_reply_context(
             files.push(file);
         }
     }
+    Some(root)
 }
 
 /// omo's `attachment_dir`: `<workspace root>/attachments/slack` (`OMON_WORKSPACE_ROOT`, default
