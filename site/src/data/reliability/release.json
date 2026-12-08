@@ -12,6 +12,8 @@
     "file": "throughput.json",
     "version": "2026.1208.1",
     "commit": "unknown",
-    "date": "2026-12-08T14:43:42.464Z"
+    "date": "2026-12-08T14:43:42.464Z",
+    "dateKind": "measured",
+    "tag": null
   }
 }

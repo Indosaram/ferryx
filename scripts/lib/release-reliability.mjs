@@ -52,24 +52,42 @@ export function versionAt(commit, release) {
   return commit === release.commit ? release.version : `unreleased build at commit ${String(commit).slice(0, 12)}`;
 }
 
+const isDate = (v) => typeof v === "string" && v.length > 0 && !Number.isNaN(Date.parse(v));
+
+/** finishedAt (else startedAt) of a daemon-lifetime summary, or null when it records neither. */
+function summaryDate(path) {
+  try {
+    const summary = JSON.parse(readFileSync(path, "utf8"));
+    return [summary?.finishedAt, summary?.startedAt].find(isDate) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Exports `<releaseDir>/survival/*` for `release` ({ version, tag, commit, date }) into `outDir`.
- * Returns the manifest written to release.json.
+ * `waiver` is the owner waiver the release was published with (`--survival-waiver`); it is passed
+ * to the gate so the page shows it. Returns the manifest written to release.json.
+ *
+ * Each result's `date` is when it was measured, with `dateKind: "measured"`. Only when the survival
+ * summaries record no time is the release date used, with `dateKind: "published"`.
  */
-export function exportReliabilityData({ releaseDir, release, outDir }) {
+export function exportReliabilityData({ releaseDir, release, outDir, waiver = null }) {
   requireRelease(release);
   const survivalDir = join(releaseDir, "survival");
   const manifest = { schema: RELIABILITY_SITE_SCHEMA, release: { ...release }, survival: null, footprint: null, throughput: null };
   const writes = [];
 
-  const gate = evaluateSurvivalGate({ releaseDir, commitSha: release.commit });
+  const gate = evaluateSurvivalGate({ releaseDir, commitSha: release.commit, waiver });
   if (Object.values(gate.platforms).some((p) => p.state === "present")) {
     const platforms = Object.fromEntries(
       SURVIVAL_PLATFORMS.map((p) => {
         const info = gate.platforms[p];
-        return [p, { state: info.state, host: info.host ?? null, runId: info.runId ?? null, commit: info.commit ?? null }];
+        const finishedAt = info.state === "present" ? summaryDate(info.path) : null;
+        return [p, { state: info.state, host: info.host ?? null, runId: info.runId ?? null, commit: info.commit ?? null, finishedAt }];
       }),
     );
+    const measured = Object.values(platforms).map((p) => p.finishedAt).filter(Boolean).sort();
     const survival = {
       scenarios: SURVIVAL_SCENARIOS,
       platforms,
@@ -78,7 +96,9 @@ export function exportReliabilityData({ releaseDir, release, outDir }) {
       problems: gate.problems.map(({ code, detail }) => ({ code, detail })),
     };
     writes.push(["survival.json", `${JSON.stringify(survival, null, 2)}\n`]);
-    manifest.survival = { file: "survival.json", version: release.version, commit: release.commit, date: release.date };
+    manifest.survival = measured.length
+      ? { file: "survival.json", version: release.version, commit: release.commit, date: measured.at(-1), dateKind: "measured" }
+      : { file: "survival.json", version: release.version, commit: release.commit, date: release.date, dateKind: "published" };
     const reportPath = join(survivalDir, SURVIVAL_REPORT_NAME);
     if (existsSync(reportPath)) {
       writes.push([SURVIVAL_REPORT_NAME, readFileSync(reportPath, "utf8")]);
@@ -96,7 +116,7 @@ export function exportReliabilityData({ releaseDir, release, outDir }) {
       throw new ReliabilityExportError("RELIABILITY_FOOTPRINT_INVALID", `${footprintPath}: ${error.message}`);
     }
     writes.push(["footprint.json", `${JSON.stringify(doc, null, 2)}\n`]);
-    manifest.footprint = { file: "footprint.json", version: versionAt(doc.commit, release), commit: doc.commit, date: doc.timestamp };
+    manifest.footprint = { file: "footprint.json", version: versionAt(doc.commit, release), commit: doc.commit, date: doc.timestamp, dateKind: "measured" };
   }
 
   const throughputPath = join(survivalDir, "throughput.json");
@@ -109,8 +129,16 @@ export function exportReliabilityData({ releaseDir, release, outDir }) {
       throw new ReliabilityExportError("RELIABILITY_THROUGHPUT_INVALID", `${throughputPath}: ${error.message}`);
     }
     writes.push(["throughput.json", `${JSON.stringify(doc, null, 2)}\n`]);
-    // throughput.json records its own version and build labels; they are shown as measured.
-    manifest.throughput = { file: "throughput.json", version: doc.version, commit: doc.commit, date: doc.date };
+    // throughput.json records its own version and build labels; they are shown as measured. Its
+    // version carries the release's tag only when it is that release; any other build has none.
+    manifest.throughput = {
+      file: "throughput.json",
+      version: doc.version,
+      commit: doc.commit,
+      date: doc.date,
+      dateKind: "measured",
+      tag: doc.version === release.version ? release.tag : null,
+    };
   }
 
   mkdirSync(outDir, { recursive: true });

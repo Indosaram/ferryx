@@ -18,6 +18,7 @@ export class ReliabilityDataError extends Error {
   }
 }
 
+const DATE_KINDS = ['measured', 'published'];
 const nonEmpty = (v) => typeof v === 'string' && v.length > 0;
 const isDate = (v) => nonEmpty(v) && !Number.isNaN(Date.parse(v));
 
@@ -36,6 +37,13 @@ function entry(manifest, key) {
   if (e === null) return null;
   if (typeof e !== 'object' || !nonEmpty(e.file) || !nonEmpty(e.version) || !nonEmpty(e.commit) || !isDate(e.date)) {
     throw new ReliabilityDataError('RELIABILITY_DATA_INVALID', `release.json ${key} must be null or { file, version, commit, date }`);
+  }
+  // dateKind says whether `date` is when the result was measured or only when it was published.
+  if (e.dateKind !== undefined && !DATE_KINDS.includes(e.dateKind)) {
+    throw new ReliabilityDataError('RELIABILITY_DATA_INVALID', `release.json ${key}.dateKind must be one of ${DATE_KINDS.join(', ')}`);
+  }
+  if (e.tag !== undefined && e.tag !== null && !nonEmpty(e.tag)) {
+    throw new ReliabilityDataError('RELIABILITY_DATA_INVALID', `release.json ${key}.tag must be null or a tag name`);
   }
   return e;
 }
@@ -110,6 +118,11 @@ export function mib(bytes) {
 
 export function fixed(v, digits = 1) {
   return Number.isFinite(v) ? v.toFixed(digits) : '-';
+}
+
+/** "measured 2026-12-08" or "published 2026-12-03": an entry without dateKind was measured. */
+export function dateStamp(entry) {
+  return `${entry.dateKind === 'published' ? 'published' : 'measured'} ${day(entry.date)}`;
 }
 
 /** "2026-12-08" from an ISO timestamp. */

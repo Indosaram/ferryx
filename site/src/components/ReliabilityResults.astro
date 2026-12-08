@@ -3,7 +3,7 @@
 // Every result is shown with its own version, commit and date, and the build label the
 // benchmark recorded; a result the release did not publish says so instead of disappearing.
 import data from 'virtual:ferryx-reliability';
-import { day, fixed, mib, shortCommit, survivalCell } from '../lib/reliability.mjs';
+import { dateStamp, day, fixed, mib, shortCommit, survivalCell } from '../lib/reliability.mjs';
 
 interface Props {
   section: 'release' | 'survival' | 'footprint' | 'throughput';
@@ -11,17 +11,30 @@ interface Props {
 const { section } = Astro.props;
 const { release, survival, footprint, throughput } = data;
 
-const stamp = (e: { version: string; commit: string; date: string }) =>
-  `Version ${e.version}, commit ${shortCommit(e.commit)}, measured ${day(e.date)}.`;
-const notPublished = `No result was published with release ${release.version} (${day(release.date)}).`;
+// Each result shows its own date: when it was measured, or "published" when only the release date
+// is known. The release date is never shown as a measurement date.
+const stamp = (e: { version: string; commit: string; date: string; dateKind?: string }) =>
+  `Version ${e.version}, commit ${shortCommit(e.commit)}, ${dateStamp(e)}.`;
+const notPublished = `No result was published with release ${release.version} on ${day(release.date)}.`;
+const throughputFromOtherBuild = throughput !== null && throughput.version !== release.version;
 const footprintSamples = footprint ? [...footprint.data.samples].sort((a: any, b: any) => a.sessions - b.sessions) : [];
 ---
 
 {section === 'release' && (
-  <p data-reliability="release">
-    Results published with release <strong>{release.version}</strong> (tag <code>{release.tag}</code>, commit{' '}
-    <code>{shortCommit(release.commit)}</code>) on <strong>{day(release.date)}</strong>.
-  </p>
+  <div data-reliability="release">
+    <p>
+      Release <strong>{release.version}</strong> (tag <code>{release.tag}</code>, commit{' '}
+      <code>{shortCommit(release.commit)}</code>) was published on <strong>{day(release.date)}</strong>. The
+      survival and footprint sections belong to this release.
+    </p>
+    {throughputFromOtherBuild && (
+      <p data-reliability="throughput-origin">
+        The throughput results were added later and do not come from release {release.version}. They come from
+        build <strong>{throughput.version}</strong>, {dateStamp(throughput)},{' '}
+        {throughput.tag ? <>tagged <code>{throughput.tag}</code></> : <>an unreleased local build with no tag</>}.
+      </p>
+    )}
+  </div>
 )}
 
 {section === 'survival' && (
@@ -39,10 +52,10 @@ const footprintSamples = footprint ? [...footprint.data.samples].sort((a: any, b
         </tbody>
       </table>
       <table>
-        <thead><tr><th>Platform</th><th>Host</th><th>Run</th><th>Summary commit</th></tr></thead>
+        <thead><tr><th>Platform</th><th>Host</th><th>Run</th><th>Summary commit</th><th>Finished</th></tr></thead>
         <tbody>
           {Object.entries(survival.data.platforms).map(([p, info]: [string, any]) => (
-            <tr><td>{p}</td><td>{info.host ?? '-'}</td><td>{info.runId ?? info.state}</td><td>{info.commit ? shortCommit(info.commit) : '-'}</td></tr>
+            <tr><td>{p}</td><td>{info.host ?? '-'}</td><td>{info.runId ?? info.state}</td><td>{info.commit ? shortCommit(info.commit) : '-'}</td><td>{info.finishedAt ? day(info.finishedAt) : '-'}</td></tr>
           ))}
         </tbody>
       </table>
@@ -105,12 +118,11 @@ const footprintSamples = footprint ? [...footprint.data.samples].sort((a: any, b
           </tr>
         </tbody>
       </table>
-      {throughput.version !== release.version && (
-        <p>
-          These numbers come from build {throughput.version}, not from release {release.version}; the build column
-          says which binary each row measured.
-        </p>
-      )}
+      <p data-reliability="build-profile">
+        The build column says which binary each row measured. In it, <em>release</em> or <em>debug</em> is the build
+        profile the binary was compiled with (optimized or not), not a published Ferryx release.
+        {throughputFromOtherBuild && <> These numbers come from build {throughput.version}, not from release {release.version}.</>}
+      </p>
     </div>
   ) : <p data-reliability="throughput-missing">{notPublished}</p>
 )}

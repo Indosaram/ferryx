@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { writeSurvivalFixture } from "./fixtures/survival-fixture.mjs";
 import { ReliabilityExportError, exportReliabilityData, versionAt } from "./lib/release-reliability.mjs";
 import { assertSurvivalGate, evaluateSurvivalGate, renderThroughputTable } from "./lib/release-survival.mjs";
-import { ReliabilityDataError, loadReliabilityData } from "../site/src/lib/reliability.mjs";
+import { ReliabilityDataError, dateStamp, loadReliabilityData } from "../site/src/lib/reliability.mjs";
 
 const COMMIT = "5d5499806a1b207849778f488b4e3e7b821a751b";
 const RELEASE = { version: "2026.1209.1", tag: "v2026.1209.1", commit: COMMIT, date: "2026-12-09T10:00:00.000Z" };
@@ -35,8 +35,10 @@ function withTmp(fn) {
 }
 
 /** A release run with all-PASS summaries, a real footprint.json and the sample throughput.json. */
+const FINISHED = { mac: "2026-12-09T08:10:00.000Z", linux: "2026-12-09T08:40:00.000Z", windows: "2026-12-09T08:25:00.000Z" };
+
 function fullRun(runDir) {
-  const dir = writeSurvivalFixture(runDir, COMMIT);
+  const dir = writeSurvivalFixture(runDir, COMMIT, { mutate: (summary, platform) => { summary.finishedAt = FINISHED[platform]; } });
   writeFileSync(join(dir, "footprint.json"), JSON.stringify(FOOTPRINT));
   writeFileSync(join(dir, "throughput.json"), JSON.stringify(THROUGHPUT));
   assertSurvivalGate({ releaseDir: runDir, commitSha: COMMIT });
@@ -49,10 +51,12 @@ test("export writes every result with its version and date, and the site loader 
   fullRun(runDir);
   const manifest = exportReliabilityData({ releaseDir: runDir, release: RELEASE, outDir: out });
   assert.deepEqual(manifest.release, RELEASE);
-  assert.deepEqual(manifest.survival, { file: "survival.json", version: RELEASE.version, commit: COMMIT, date: RELEASE.date, report: "survival-report.md" });
-  assert.deepEqual(manifest.footprint, { file: "footprint.json", version: RELEASE.version, commit: COMMIT, date: FOOTPRINT.timestamp });
-  // throughput.json keeps the version, commit and date it recorded itself, not the release's.
-  assert.deepEqual(manifest.throughput, { file: "throughput.json", version: THROUGHPUT.version, commit: THROUGHPUT.commit, date: THROUGHPUT.date });
+  // Survival is dated by the last summary to finish, never by the publication date.
+  assert.deepEqual(manifest.survival, { file: "survival.json", version: RELEASE.version, commit: COMMIT, date: FINISHED.linux, dateKind: "measured", report: "survival-report.md" });
+  assert.deepEqual(manifest.footprint, { file: "footprint.json", version: RELEASE.version, commit: COMMIT, date: FOOTPRINT.timestamp, dateKind: "measured" });
+  // throughput.json keeps the version, commit and date it recorded itself, not the release's, and
+  // a build other than the release has no tag.
+  assert.deepEqual(manifest.throughput, { file: "throughput.json", version: THROUGHPUT.version, commit: THROUGHPUT.commit, date: THROUGHPUT.date, dateKind: "measured", tag: null });
   assert.match(readFileSync(join(out, "survival-report.md"), "utf8"), /^## Session survival/);
 
   const site = loadReliabilityData(out);
@@ -61,6 +65,51 @@ test("export writes every result with its version and date, and the site loader 
   assert.equal(site.footprint.data.samples.length, 2);
   assert.equal(site.throughput.data.pty.build, THROUGHPUT.executables.daemon.label);
   assert.equal(site.throughput.data.coldStart.build, THROUGHPUT.executables.gui.label);
+  assert.equal(site.survival.data.platforms.mac.finishedAt, FINISHED.mac);
+  assert.equal(dateStamp(site.survival), "measured 2026-12-09");
+  assert.equal(site.survival.data.waiver, null);
+}));
+
+test("survival summaries without a time are stamped as published, not measured", () => withTmp((tmp) => {
+  const runDir = join(tmp, "run");
+  const out = join(tmp, "site-data");
+  writeSurvivalFixture(runDir, COMMIT, { footprint: false, mutate: (summary) => { summary.startedAt = null; summary.finishedAt = null; } });
+  const manifest = exportReliabilityData({ releaseDir: runDir, release: RELEASE, outDir: out });
+  assert.equal(manifest.survival.date, RELEASE.date);
+  assert.equal(manifest.survival.dateKind, "published");
+  assert.equal(dateStamp(loadReliabilityData(out).survival), "published 2026-12-09");
+  // A throughput.json from the release itself carries the release's tag.
+  writeFileSync(join(runDir, "survival", "throughput.json"), JSON.stringify(THROUGHPUT));
+  const same = { ...RELEASE, version: THROUGHPUT.version, tag: `v${THROUGHPUT.version}` };
+  assert.equal(exportReliabilityData({ releaseDir: runDir, release: same, outDir: out }).throughput.tag, same.tag);
+}));
+
+test("the owner waiver given at publish time is exported for the page", () => withTmp((tmp) => {
+  const runDir = join(tmp, "run");
+  const out = join(tmp, "site-data");
+  // Windows unreachable: the gate passes only with the waiver, and the page must say so.
+  writeSurvivalFixture(runDir, COMMIT, { platforms: ["mac", "linux"] });
+  writeFileSync(join(runDir, "survival", "footprint.json"), JSON.stringify(FOOTPRINT));
+  const waiver = "windows host unreachable during the release window";
+  assert.equal(assertSurvivalGate({ releaseDir: runDir, commitSha: COMMIT, waiver }).result.waiver, waiver);
+  exportReliabilityData({ releaseDir: runDir, release: RELEASE, outDir: out, waiver });
+  const site = loadReliabilityData(out);
+  assert.equal(site.survival.data.waiver, waiver);
+  assert.equal(site.survival.data.platforms.windows.state, "missing");
+  // Without the waiver the export records none.
+  exportReliabilityData({ releaseDir: runDir, release: RELEASE, outDir: out });
+  assert.equal(loadReliabilityData(out).survival.data.waiver, null);
+}));
+
+test("the site loader refuses an unknown dateKind or a non-string tag", () => withTmp((tmp) => {
+  const runDir = join(tmp, "run");
+  const out = join(tmp, "site-data");
+  fullRun(runDir);
+  const manifest = exportReliabilityData({ releaseDir: runDir, release: RELEASE, outDir: out });
+  writeFileSync(join(out, "release.json"), JSON.stringify({ ...manifest, survival: { ...manifest.survival, dateKind: "guessed" } }));
+  assert.throws(() => loadReliabilityData(out), (e) => e.code === "RELIABILITY_DATA_INVALID" && /dateKind/.test(e.message));
+  writeFileSync(join(out, "release.json"), JSON.stringify({ ...manifest, throughput: { ...manifest.throughput, tag: 7 } }));
+  assert.throws(() => loadReliabilityData(out), (e) => e.code === "RELIABILITY_DATA_INVALID" && /tag/.test(e.message));
 }));
 
 test("a footprint measured at another commit is not labelled with the release version", () => {

@@ -1266,14 +1266,15 @@ export function survivalGateRelease({ runDir, survivalWaiver = null }) {
 /**
  * Copies the run's survival table, footprint.json and throughput.json into the site's data dir,
  * stamped with the plan's version, tag and commit and the publication date. Run at release time
- * (the `publish` subcommand does it after the release is public); commit the changed files.
+ * (the `publish` subcommand does it after the release is public, with its survival waiver); pass
+ * the same `survivalWaiver` on a manual rerun so the page still shows it. Commit the changed files.
  */
-export function reliabilityDataRelease({ runDir, outDir = RELIABILITY_SITE_DATA_DIR, date = new Date().toISOString() }) {
+export function reliabilityDataRelease({ runDir, outDir = RELIABILITY_SITE_DATA_DIR, date = new Date().toISOString(), survivalWaiver = null }) {
   if (!runDir) throw new Error("Missing required argument: --run");
   const resolvedRunDir = resolve(runDir);
   const plan = validateAssemblyState(resolvedRunDir);
   const release = { version: plan.appVersion, tag: plan.tag, commit: plan.commitSha, date };
-  const manifest = exportReliabilityData({ releaseDir: resolvedRunDir, release, outDir: resolve(outDir) });
+  const manifest = exportReliabilityData({ releaseDir: resolvedRunDir, release, outDir: resolve(outDir), waiver: survivalWaiver });
   return { manifest, outDir: resolve(outDir) };
 }
 
@@ -1735,7 +1736,7 @@ Subcommands:
   verify --run <dir> [--pubkey <fixture-key>]
   survival-gate --run <dir> [--survival-waiver "<reason>"]
   symbolication-gate --run <dir>
-  reliability-data --run <dir> [--out <site data dir>]
+  reliability-data --run <dir> [--out <site data dir>] [--survival-waiver "<reason>"]
   publish --run <dir> --approve-publish [--survival-waiver "<reason>"]
   reconcile [--repo <owner/name>]
   verify-remote --run <dir>
@@ -1834,7 +1835,8 @@ Subcommands:
         // The release is public; publishing its results on the site cannot un-publish it, so a
         // failure here is reported for a manual `reliability-data` rerun instead of thrown.
         try {
-          const site = reliabilityDataRelease({ runDir });
+          // The waiver the gate accepted at publish time goes onto the page with the results.
+          const site = reliabilityDataRelease({ runDir, survivalWaiver: result.survivalWaiver });
           console.log(`Reliability results for ${site.manifest.release.version} written to ${site.outDir}; review and commit them`);
         } catch (error) {
           console.error(`Reliability results were not written: ${error.message}. Rerun \`release-local.mjs reliability-data --run ${runDir}\`.`);
@@ -1844,7 +1846,8 @@ Subcommands:
       case "reliability-data": {
         const runDir = options.get("run");
         const outDir = options.get("out") || RELIABILITY_SITE_DATA_DIR;
-        const { manifest, outDir: written } = reliabilityDataRelease({ runDir, outDir });
+        const survivalWaiver = options.get("survival-waiver") || null;
+        const { manifest, outDir: written } = reliabilityDataRelease({ runDir, outDir, survivalWaiver });
         console.log(`Reliability results for ${manifest.release.version} written to ${written}`);
         console.log(JSON.stringify(manifest, null, 2));
         break;

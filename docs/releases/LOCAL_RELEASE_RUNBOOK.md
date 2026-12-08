@@ -520,6 +520,15 @@ This verifies public `latest.json` version and availability of `SHA256SUMS.txt`.
 must also establish exact remote inventory/byte checking if not already guaranteed by the
 published implementation.
 
+Reliability page: once the release is public, `publish` copies the survival table,
+`$RUN/survival/footprint.json` and the optional `$RUN/survival/throughput.json`
+(`bench/throughput/run.mjs`) into `site/src/data/reliability/`, with the waiver it was given.
+Review and commit those files; the site build fails without them. If that step failed, or a result
+arrives later, rerun it with
+`bun scripts/release-local.mjs reliability-data --run "$RUN" [--survival-waiver "<reason>"]`, passing
+the same waiver `publish` used. A result the run did not produce (for example no `throughput.json`)
+is shown as not published, never as an older release's numbers.
+
 Homebrew: the release carries the rendered `ferryx.rb` (cask) and `ferryx-cli.rb` (formula);
 the templates live in `packaging/homebrew/`. No tap is published yet. Once the
 `Indosaram/homebrew-ferryx` tap exists, copy the two files from the public release into its
