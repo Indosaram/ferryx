@@ -764,28 +764,50 @@ async fn notify_ack_failure_for(
         }
     }
     let reply_key = SessionKey::new("slack", None::<String>, channel, turn.reply_thread.clone(), "owner").storage_key();
-    let queued = sqlx::query("INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?, 'slack', ?, ?)")
-        .bind(&reply_key).bind(undeliverable_notice()).bind(&now)
-        .execute(pool).await
-        .map(|done| done.last_insert_rowid());
-    let (state, outbox_id, notice) = match queued {
-        Ok(id) => ("queued", Some(id), AckNotice::Queued(id)),
+    let notice = undeliverable_notice();
+    // Several owner turns failing together would each claim a notice: the same text already
+    // queued to this conversation within the window is recorded as a duplicate, not posted again.
+    // The check, the outbox row and the receipt commit in one write transaction, so two
+    // concurrent failures cannot both see no prior notice and both queue one.
+    let queued: Result<Option<i64>> = async {
+        use crate::storage::WriteTx;
+        let mut tx = pool.begin_write().await?;
+        let id = if crate::report_gate::recent_identical_in(&mut tx, &reply_key, &notice, crate::report_gate::IDENTICAL_WINDOW).await? {
+            None
+        } else {
+            Some(sqlx::query("INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?, 'slack', ?, ?)")
+                .bind(&reply_key).bind(&notice).bind(&now)
+                .execute(&mut *tx).await?
+                .last_insert_rowid())
+        };
+        sqlx::query(
+            "UPDATE turn_failure_notices SET state=?, outbox_id=?
+             WHERE session_key=? AND turn_seq=? AND kind='ack_timeout'",
+        )
+        .bind(if id.is_some() { "queued" } else { "duplicate" }).bind(id).bind(&session_key).bind(turn_seq)
+        .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+    .await;
+    match queued {
+        Ok(Some(id)) => Some(AckNotice::Queued(id)),
+        Ok(None) => Some(AckNotice::Duplicate),
         Err(error) => {
             tracing::error!(%error, session = %session_key, "ack failure notice was not queued; owner notice uncertain");
-            ("uncertain", None, AckNotice::Uncertain)
+            if let Err(error) = sqlx::query(
+                "UPDATE turn_failure_notices SET state='uncertain'
+                 WHERE session_key=? AND turn_seq=? AND kind='ack_timeout'",
+            )
+            .bind(&session_key).bind(turn_seq)
+            .execute(pool).await
+            {
+                // The row stays 'claimed' with no outbox id: still visibly unconfirmed.
+                tracing::error!(%error, session = %session_key, "ack failure notice uncertainty not recorded");
+            }
+            Some(AckNotice::Uncertain)
         }
-    };
-    if let Err(error) = sqlx::query(
-        "UPDATE turn_failure_notices SET state=?, outbox_id=?
-         WHERE session_key=? AND turn_seq=? AND kind='ack_timeout'",
-    )
-    .bind(state).bind(outbox_id).bind(&session_key).bind(turn_seq)
-    .execute(pool).await
-    {
-        // The row stays 'claimed' with no outbox id: still visibly unconfirmed.
-        tracing::error!(%error, session = %session_key, ?outbox_id, "ack failure notice receipt not recorded");
     }
-    Some(notice)
 }
 
 async fn emit_result(pool: &SqlitePool, turn: &SessionTurn, text: &str, commitments: Commitments, final_answer: bool) -> bool {
@@ -3012,8 +3034,42 @@ mod tests {
         assert!(matches!(notify_ack_failure(&pool, &turn, &ack_timeout()).await, Some(AckNotice::Queued(_))));
         assert_eq!(notify_ack_failure(&pool, &turn, &ack_timeout()).await, Some(AckNotice::Duplicate));
         assert_eq!(outbox_count(&pool).await, 1);
-        assert!(matches!(notify_ack_failure(&pool, &ack_turn("2.0"), &ack_timeout()).await, Some(AckNotice::Queued(_))));
+        // Another owner turn in another conversation gets its own notice.
+        let elsewhere = SessionTurn { reply_channel: Some("D2".into()), ..ack_turn("2.0") };
+        assert!(matches!(notify_ack_failure(&pool, &elsewhere, &ack_timeout()).await, Some(AckNotice::Queued(_))));
         assert_eq!(outbox_count(&pool).await, 2);
+    }
+
+    #[tokio::test]
+    async fn three_identical_notices_within_a_minute_queue_one_outbox_row() {
+        let pool = crate::storage::memory().await.unwrap();
+        // Three owner turns in one conversation fail to reach the engine together.
+        assert!(matches!(notify_ack_failure(&pool, &ack_turn("1.0"), &ack_timeout()).await, Some(AckNotice::Queued(_))));
+        assert_eq!(notify_ack_failure(&pool, &ack_turn("2.0"), &ack_timeout()).await, Some(AckNotice::Duplicate));
+        assert_eq!(notify_ack_failure(&pool, &ack_turn("3.0"), &ack_timeout()).await, Some(AckNotice::Duplicate));
+        assert_eq!(outbox_count(&pool).await, 1);
+        let states: Vec<String> = ack_notices(&pool).await.into_iter().map(|(state, _)| state).collect();
+        assert_eq!(states.iter().filter(|state| *state == "queued").count(), 1, "{states:?}");
+        assert_eq!(states.iter().filter(|state| *state == "duplicate").count(), 2, "{states:?}");
+    }
+
+    #[tokio::test]
+    async fn concurrent_ack_failures_in_one_conversation_queue_one_notice() {
+        // A file store has several connections, so the two failures really race for the lock.
+        let path = std::env::temp_dir().join(format!("ferryx-ack-race-{}.db", uuid::Uuid::new_v4()));
+        let pool = crate::storage::connect(&path).await.unwrap();
+        let (first, second) = (ack_turn("1.0"), ack_turn("2.0"));
+        let (timeout_a, timeout_b) = (ack_timeout(), ack_timeout());
+        let (a, b) = tokio::join!(
+            notify_ack_failure(&pool, &first, &timeout_a),
+            notify_ack_failure(&pool, &second, &timeout_b),
+        );
+        let outcomes = [a, b];
+        assert_eq!(outcomes.iter().filter(|o| matches!(o, Some(AckNotice::Queued(_)))).count(), 1, "{outcomes:?}");
+        assert_eq!(outcomes.iter().filter(|o| **o == Some(AckNotice::Duplicate)).count(), 1, "{outcomes:?}");
+        assert_eq!(outbox_count(&pool).await, 1);
+        crate::storage::close_fully(&pool).await;
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

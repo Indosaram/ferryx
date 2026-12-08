@@ -5787,11 +5787,8 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         ferryx_hub::lane_pr_sync::SYNC_EVERY,
         publish_panel_lanes,
     )));
-    // omo's judge breaker alert reaches the owner through the owner alert sweep.
-    ferryx_hub::judge::install_alerts(
-        launch.hub.pool.clone(),
-        launch.hub.owner_session().storage_key(),
-    );
+    // The judge records its calls and breakers in the hub store; breakers never message the owner.
+    ferryx_hub::judge::install_pool(launch.hub.pool.clone());
     // omo's Full Disk Access owner DM, once per hub binary.
     {
         let pool = launch.hub.pool.clone();

@@ -561,6 +561,10 @@ pub async fn status_report_with(
             problems.push("supervisor automatic cutover is set but the unified intake is still closed".to_owned());
         }
     }
+    let judge_breakers = crate::judge::open_purpose_breakers(pool).await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "judge breakers unavailable for hub status");
+        Vec::new()
+    });
     json!({
         "status": "ok",
         "op": "status",
@@ -602,6 +606,8 @@ pub async fn status_report_with(
             .collect::<Vec<_>>(),
         "supervisor_lease": live.lease,
         "supervisor_measurements": measurements,
+        // Open judge purpose breakers: logged, never sent to the owner chat, so listed here.
+        "judgeBreakers": judge_breakers,
         "status_hint": status_hint,
     })
 }
