@@ -240,6 +240,7 @@ async fn origin_of(pool: &SqlitePool, goal_id: &str) -> Result<Origin, Superviso
                 | ChannelProvider::Cli
                 | ChannelProvider::Mcp
                 | ChannelProvider::Import
+                | ChannelProvider::System
         )
     });
     let Some((provider_text, channel_id, thread_id)) = chat_origin else {

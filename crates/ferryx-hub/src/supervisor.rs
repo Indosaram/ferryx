@@ -393,7 +393,9 @@ impl RunState {
 supervisor_enum!(
     /// Channel provider of a binding, and the source adapter of an admitted request. `import`
     /// is only an owner-memory provenance adapter (owner turns imported from earlier agent
-    /// sessions, migration 0045); no binding or request carries it.
+    /// sessions, migration 0045); no binding or request carries it. `system` is the adapter of
+    /// work the hub admits itself (migration 0074); a request or memory source may carry it,
+    /// a binding or clarification never does.
     ChannelProvider, "channel provider", {
         Slack => "slack",
         Discord => "discord",
@@ -402,6 +404,8 @@ supervisor_enum!(
         Cli => "cli",
         Mcp => "mcp",
         Import => "import",
+        Telegram => "telegram",
+        System => "system",
     }
 );
 
