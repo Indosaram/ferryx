@@ -12,7 +12,10 @@
 //!   or the requirement set) makes it stale ([`STALE_SETTLE`]): that instruction goes out, or a
 //!   fresh run against the current requirements is started within the turn budget.
 //! - Before grading, the bound pane is re-read: a pane that is not idle (a quiet-timer idle
-//!   that settled a run early) is not graded and the settle waits.
+//!   that settled a run early) is not graded and the settle waits. A run whose last non-empty
+//!   screen line starts with [`BLOCKED_LINE`] (the worker contract's way to ask) is not graded
+//!   either: the goal is held `awaiting_owner` with [`WORKER_BLOCKED`] and the question, and the
+//!   settle report carries it to the goal's origin once per revision.
 //! - Evidence is collected fresh from the bound worker session on its host, never from the
 //!   lane's legacy pane, and the existing gap assessment grades it. `complete` is checked by the
 //!   blind convergence evaluation, which gets the contract and attested evidence only (a fresh
@@ -88,6 +91,12 @@ pub const GRANT_EXCEEDED: &str = "GRANT_EXCEEDED";
 /// Hold code: the run is on another host, where Ferryx cannot run the requirement checks from
 /// this hub (its checkout at the same path is not that host's), so only the owner can accept it.
 pub const REMOTE_CHECK_UNAVAILABLE: &str = "REMOTE_CHECK_UNAVAILABLE";
+/// Hold code: the worker ended its run with a question for the owner ([`BLOCKED_LINE`]).
+pub const WORKER_BLOCKED: &str = "WORKER_BLOCKED";
+/// How a worker asks the owner: a last screen line starting with this, then the question.
+pub const BLOCKED_LINE: &str = "BLOCKED:";
+/// Longest question a [`WORKER_BLOCKED`] hold carries, in characters.
+const BLOCKED_QUESTION_MAX: usize = 500;
 /// First judge retry delay after a failure; doubled per consecutive failure up to
 /// [`JUDGE_RETRY_MAX`].
 pub const JUDGE_RETRY: Duration = Duration::from_secs(30);
@@ -278,6 +287,21 @@ impl CompletionDriver {
         let Some(run) = current else {
             return self.stale(&goal, &contract).await;
         };
+        let host = (binding.host_id != self.local_host_id).then_some(binding.host_id.as_str());
+        // The bound pane, read once before any hold or grading. A worker that ended with a
+        // question is the owner's to answer: its run is never graded and no other hold hides it.
+        let pane = match run.provider_session_id.as_deref() {
+            Some(session_id) => Some(self.read_pane(host, session_id).await),
+            None => None,
+        };
+        if let Some(question) = pane
+            .as_ref()
+            .and_then(|read| read.as_ref())
+            .and_then(blocked_question)
+        {
+            let detail = format!("{WORKER_BLOCKED}: {question}");
+            return self.hold(&goal, RunState::AwaitingOwner, detail).await;
+        }
         // Every requirement that is not waived needs a check Ferryx itself can run.
         let unrunnable: Vec<&str> = contract
             .requirements
@@ -293,7 +317,6 @@ impl CompletionDriver {
             );
             return self.hold(&goal, RunState::AwaitingOwner, detail).await;
         }
-        let host = (binding.host_id != self.local_host_id).then_some(binding.host_id.as_str());
         let checked: Vec<&str> = contract
             .requirements
             .iter()
@@ -322,8 +345,8 @@ impl CompletionDriver {
             }
         }
         // An early settle (a quiet-timer idle) is not graded: the pane must read idle now.
-        if let Some(session_id) = run.provider_session_id.as_deref() {
-            if !self.pane_idle(host, session_id).await {
+        if let Some(read) = &pane {
+            if !pane_idle(read.as_ref()) {
                 return Ok(skipped(PANE_NOT_IDLE));
             }
         }
@@ -418,9 +441,8 @@ impl CompletionDriver {
         .await?)
     }
 
-    /// The bound pane reads idle now with no pending prompt (`session.pending`). An unreadable
-    /// pane counts as not idle.
-    async fn pane_idle(&self, host: Option<&str>, session_id: &str) -> bool {
+    /// The bound pane's agent-control read, or `None` when it could not be read.
+    async fn read_pane(&self, host: Option<&str>, session_id: &str) -> Option<serde_json::Value> {
         let read = self
             .control
             .execute(
@@ -431,18 +453,10 @@ impl CompletionDriver {
             )
             .await;
         match read {
-            Ok(value) => {
-                let state = value
-                    .pointer("/session/state")
-                    .and_then(|state| state.as_str());
-                let prompt = value
-                    .pointer("/session/pending")
-                    .is_some_and(|pending| !pending.is_null() && pending != &serde_json::json!([]));
-                matches!(state, Some("idle" | "done")) && !prompt
-            }
+            Ok(value) => Some(value),
             Err(error) => {
                 tracing::debug!(%error, session_id, "the settled pane was not read; grading waits");
-                false
+                None
             }
         }
     }
@@ -923,6 +937,41 @@ impl CompletionDriver {
         self.clear_retry(&goal.goal_id);
         Ok(Verification::Completed(Box::new(record)))
     }
+}
+
+/// The pane reads idle with no pending prompt (`session.pending`). An unreadable pane counts as
+/// not idle.
+fn pane_idle(read: Option<&serde_json::Value>) -> bool {
+    let Some(value) = read else {
+        return false;
+    };
+    let state = value
+        .pointer("/session/state")
+        .and_then(|state| state.as_str());
+    let prompt = value
+        .pointer("/session/pending")
+        .is_some_and(|pending| !pending.is_null() && pending != &serde_json::json!([]));
+    matches!(state, Some("idle" | "done")) && !prompt
+}
+
+/// The owner question of a pane whose last non-empty screen line starts with [`BLOCKED_LINE`].
+/// Leading whitespace and list or bullet marks an agent TUI puts before its reply (`⏺`, `•`,
+/// `-`, `>`, `*`, backticks) are ignored; any word before the marker (`NOT BLOCKED: fine`) is
+/// not a question. A question longer than [`BLOCKED_QUESTION_MAX`] is cut there.
+pub fn blocked_question(read: &serde_json::Value) -> Option<String> {
+    let screen = read.pointer("/session/screen/text")?.as_str()?;
+    let last = screen.lines().map(str::trim).rfind(|line| !line.is_empty())?;
+    let line = last.trim_start_matches(|ch: char| {
+        ch.is_whitespace() || matches!(ch, '⏺' | '●' | '•' | '-' | '>' | '*' | '`' | '│' | '|')
+    });
+    let question = line.strip_prefix(BLOCKED_LINE)?;
+    let question = question.trim().trim_end_matches(['`', '*']).trim();
+    let question = if question.is_empty() {
+        "the worker asked for the owner without a question".to_owned()
+    } else {
+        question.chars().take(BLOCKED_QUESTION_MAX).collect()
+    };
+    Some(question)
 }
 
 /// A transition the goal's movement refused is a skip, not an error.

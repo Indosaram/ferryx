@@ -36,7 +36,7 @@ use crate::supervisor::answers::{
 use crate::supervisor::completion::{
     CompletionDriver, CompletionHandler, Verification, GRANT_EXCEEDED, JUDGE_UNAVAILABLE,
     PANE_NOT_IDLE, REMOTE_CHECK_UNAVAILABLE, RETRY_NOT_DUE, REVISION_CONFLICT, SETTLE_REFUSED,
-    VERIFIED, VERIFIER_FAILED, VERIFIER_NOT_RUNNABLE,
+    VERIFIED, VERIFIER_FAILED, VERIFIER_NOT_RUNNABLE, WORKER_BLOCKED,
 };
 use crate::supervisor::delivery::check_before_typing;
 use crate::supervisor::dispatcher::{DispatchResult, Dispatcher, LANE_PAUSED, TURN_LIMIT};
@@ -1424,6 +1424,110 @@ async fn an_early_settle_on_a_busy_pane_is_not_graded() {
     );
     assert!(model.prompts().is_empty());
     assert_eq!(goal_state(&pool, &goal).await.0, RunState::Verifying);
+}
+
+/// Sets the bound pane's screen to `text`, idle and with no pending prompt.
+fn show_screen(control: &RecordingControl, text: &str) {
+    *control.result.lock().unwrap() = json!({
+        "session": {
+            "state": "idle",
+            "stateSource": "provider",
+            "tier": "provider",
+            "pending": null,
+            "screen": {"revision": "r2", "text": text}
+        }
+    });
+}
+
+/// A worker that ends its run with a `BLOCKED:` line asked the owner a question: the run is not
+/// graded (the judge is never asked), the goal waits for the owner with the question, and the
+/// question reaches the goal's origin in one report. A retried wake and a repeated settle hook
+/// for the same revision post nothing more.
+#[tokio::test]
+async fn a_blocked_worker_waits_for_the_owner_and_is_reported_once() {
+    let pool = owner_pool().await;
+    let (goal, lane) = admit(&pool, "m-1", None).await;
+    let control = idle_control();
+    dispatcher(&pool, control.clone(), PANE).drain().await;
+    let _repo = use_clean_repo(&pool, &lane, "READY").await;
+    show_screen(
+        &control,
+        "$ sh verify.sh\nverify.sh: needs a staging token\n\n⏺ BLOCKED: Which staging token should the verifier use?\n\n",
+    );
+    settle(&pool, PANE, 1_000).await;
+
+    let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
+    let scheduler = completion_scheduler(&pool, model.clone(), control.clone());
+    scheduler.tick(epoch()).await.unwrap();
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert_eq!(state, RunState::AwaitingOwner, "{detail}");
+    assert_eq!(
+        detail,
+        format!("{WORKER_BLOCKED}: Which staging token should the verifier use?")
+    );
+    assert!(model.prompts().is_empty(), "a blocked run is never graded");
+    assert_eq!(
+        requirement_status(&pool, &lane).await.0,
+        RequirementStatus::Pending
+    );
+    assert_eq!(turns_used(&pool, &lane).await, 0, "no corrective run");
+    assert!(ready_dispatches(&pool, 10).await.unwrap().is_empty());
+
+    let reports = reports_of(&pool, &goal).await;
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(reports[0].starts_with("needs owner: Write result.txt\n"), "{reports:?}");
+    assert!(
+        reports[0].contains("Which staging token should the verifier use?"),
+        "{reports:?}"
+    );
+
+    // A retried wake, a second verification pass and the settle hook again: nothing new.
+    let later = epoch() + chrono::Duration::minutes(5);
+    scheduler.tick(later).await.unwrap();
+    let driver = CompletionDriver::new(pool.clone(), judge(&pool, model.clone()), control, HOST);
+    assert!(matches!(
+        driver.verify(&goal).await.unwrap(),
+        Verification::Skipped { .. }
+    ));
+    crate::supervisor::after_settle(&pool, &goal, RunState::AwaitingOwner).await;
+    assert_eq!(reports_of(&pool, &goal).await, reports, "asked once per revision");
+    let transcript_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM supervisor_app_transcript WHERE request_id LIKE 'goal-report:%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(transcript_rows, 1);
+    assert!(model.prompts().is_empty());
+    assert_eq!(goal_state(&pool, &goal).await.0, RunState::AwaitingOwner);
+}
+
+/// Only a line that starts with the marker asks the owner: `NOT BLOCKED: fine` is ordinary
+/// output and the run is graded normally, and so is a `BLOCKED:` line that is not the last.
+#[tokio::test]
+async fn a_screen_that_only_mentions_blocked_is_graded_normally() {
+    for screen in [
+        "$ sh verify.sh\nall checks passed, READY\nNOT BLOCKED: fine\n",
+        "BLOCKED: should I continue?\nanswered in the config, continuing\n$ sh verify.sh\nREADY",
+    ] {
+        let pool = owner_pool().await;
+        let (goal, lane) = admit(&pool, "m-1", None).await;
+        let control = idle_control();
+        dispatcher(&pool, control.clone(), PANE).drain().await;
+        let _repo = use_clean_repo(&pool, &lane, "READY").await;
+        show_screen(&control, screen);
+        settle(&pool, PANE, 1_000).await;
+
+        let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
+        completion_scheduler(&pool, model.clone(), control)
+            .tick(epoch())
+            .await
+            .unwrap();
+        let (state, detail) = goal_state(&pool, &goal).await;
+        assert_eq!(state, RunState::Completed, "{screen}: {detail}");
+        assert!(detail.starts_with(VERIFIED), "{detail}");
+        assert_eq!(model.prompts().len(), 2, "{screen}: graded");
+    }
 }
 
 /// A judge failure keeps the goal verifying with a visible reason and backs off: the next

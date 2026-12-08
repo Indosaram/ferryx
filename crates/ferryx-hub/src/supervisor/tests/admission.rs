@@ -28,7 +28,7 @@ use crate::lanes::state::{set_pane, transition, LaneStatus};
 use crate::supervisor::admission::{
     adopt_work, handle_message, is_ordinary_question, submit_work, ActorContext, AdmittedWork,
     AdoptWork, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork, LEGACY_GOAL_OFF,
-    LEGACY_LANE_LIVE, LEGACY_TERMS_CHANGED, SCOPE_NEEDS_OWNER,
+    LEGACY_LANE_LIVE, LEGACY_TERMS_CHANGED, SCOPE_NEEDS_OWNER, WORKER_CONTRACT,
 };
 use crate::supervisor::dispatcher::{
     DispatchResult, Dispatcher, DISPATCH_FAILED, GRANT_REVOKED, OWNER_APPROVAL_REQUIRED,
@@ -669,6 +669,37 @@ async fn a_read_only_request_is_granted_no_write_operation() {
             .await
             .unwrap();
     assert_eq!(allowed_operations(&instruction), "test", "{instruction}");
+}
+
+/// Every first instruction ends with the worker contract (how to finish, how to ask, stay idle),
+/// once, after the `Done when:` list.
+#[tokio::test]
+async fn the_first_instruction_carries_the_worker_contract_once() {
+    let pool = owner_pool().await;
+    let admitted = admitted(submit_work(&pool, &actor("m-contract", BODY), &work()).await.unwrap());
+    let instruction: String =
+        sqlx::query_scalar("SELECT instruction FROM supervisor_dispatches WHERE request_id = ?")
+            .bind(&admitted.receipt.dispatch_request_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(instruction.matches(WORKER_CONTRACT).count(), 1, "{instruction}");
+    assert_eq!(instruction.matches("BLOCKED:").count(), 1, "{instruction}");
+    let done_when = instruction.find("Done when:").expect("a Done when list");
+    let contract = instruction.find(WORKER_CONTRACT).unwrap();
+    assert!(done_when < contract, "{instruction}");
+    assert!(
+        instruction[done_when..contract].contains("r1: result.txt contains READY"),
+        "{instruction}"
+    );
+    for part in [
+        "at most three sentences",
+        "exact commands you ran with their results",
+        "one line starting with `BLOCKED:` followed by the question, then stop",
+        "stay idle: do not poll or start other work",
+    ] {
+        assert!(WORKER_CONTRACT.contains(part), "{part}");
+    }
 }
 
 #[tokio::test]

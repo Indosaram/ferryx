@@ -1226,5 +1226,12 @@ fn worker_instruction(
             requirement.verifier.trim()
         ));
     }
+    text.push_str("\n\n");
+    text.push_str(WORKER_CONTRACT);
     text
 }
+
+/// How a worker finishes and how it asks, appended to every first instruction after the
+/// `Done when:` list. A last screen line starting with
+/// [`super::completion::BLOCKED_LINE`] holds the goal for the owner instead of grading the run.
+pub const WORKER_CONTRACT: &str = "When you finish, end with a summary of at most three sentences naming what changed and the exact commands you ran with their results. If you need the owner, write one line starting with `BLOCKED:` followed by the question, then stop. After you finish, stay idle: do not poll or start other work.";
