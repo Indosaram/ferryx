@@ -1185,6 +1185,7 @@ mod tests {
             source_message_id: "m-1".into(),
             source_body: "Create result.txt containing READY. Run the verifier.".into(),
             channel_binding_id: None,
+            original_body: None,
             choices: OwnerChoices::default(),
         };
         let work = SubmitWork {

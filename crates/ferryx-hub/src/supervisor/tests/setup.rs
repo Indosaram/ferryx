@@ -524,6 +524,7 @@ mod status {
             source_message_id: message_id.into(),
             source_body: "Create result.txt containing READY. Run the verifier.".into(),
             channel_binding_id: None,
+            original_body: None,
             choices: OwnerChoices::default(),
         };
         let work = SubmitWork {
