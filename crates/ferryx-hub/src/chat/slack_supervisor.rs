@@ -408,7 +408,7 @@ impl WorkToolHandler for SlackWorkTools {
                 project,
                 cwd,
             } => {
-                let mut work = submit_from_call(&title, &requirements, worker, &actor.source_body);
+                let mut work = submit_from_call(&title, &requirements, worker, &actor);
                 if let Some(identity) = crate::supervisor::identity_of(&self.pool, &actor.principal)
                     .await
                     .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
@@ -1018,6 +1018,19 @@ fn thread_hold_command(text: &str) -> Option<bool> {
     }
 }
 
+/// The owner's own words in `root`, the thread root a reply was enriched with, when the owner
+/// wrote it and it is not the message itself. A root by the bot or anyone else is not the
+/// owner's request.
+fn owner_thread_root(root: &Value, admitted: &Admitted, principal: &str) -> Option<String> {
+    let owner = principal.rsplit(':').next()?;
+    let root_ts = root.get("ts").and_then(Value::as_str)?;
+    let user = root.get("user").and_then(Value::as_str)?;
+    if root_ts == admitted.message_ts || user != owner {
+        return None;
+    }
+    Some(owner_authored_text(root, &admitted.bot_user)).filter(|text| !text.is_empty())
+}
+
 /// Runs one owner Slack message through the supervisor. Returns the posted reply, or `None`
 /// when the message is not the supervisor's (the caller then keeps the legacy path). The
 /// caller has already deduplicated live and backfilled deliveries.
@@ -1026,6 +1039,7 @@ pub async fn try_handle(
     pool: &SqlitePool,
     admitted: &Admitted,
     prepared: &str,
+    thread_root: Option<&Value>,
     conversation: &dyn SupervisorConversation,
 ) -> Option<String> {
     let routed = route(pool, admitted).await?;
@@ -1114,6 +1128,7 @@ pub async fn try_handle(
         source_adapter: ChannelProvider::Slack,
         source_message_id: routed.source_message_id.clone(),
         source_body: owner_text.clone(),
+        original_body: thread_root.and_then(|root| owner_thread_root(root, admitted, &routed.principal)),
         channel_binding_id: routed.channel_binding_id.clone(),
         choices: OwnerChoices {
             project_id: routed.project_id.clone(),
@@ -1490,7 +1505,7 @@ mod tests {
         let reply = with_test_api(base.clone(), "xoxb-test".into(), async {
             TEST_CONVERSATION
                 .scope(conversation.clone(), async {
-                    try_handle(&config, &pool, &top_dm, "멈춰", fake.as_ref()).await
+                    try_handle(&config, &pool, &top_dm, "멈춰", None, fake.as_ref()).await
                 })
                 .await
         })
@@ -1504,7 +1519,7 @@ mod tests {
         let reply = with_test_api(base.clone(), "xoxb-test".into(), async {
             TEST_CONVERSATION
                 .scope(conversation.clone(), async {
-                    try_handle(&config, &pool, &unbound, "기다려", fake.as_ref()).await
+                    try_handle(&config, &pool, &unbound, "기다려", None, fake.as_ref()).await
                 })
                 .await
         })
@@ -1528,7 +1543,7 @@ mod tests {
         let reply = with_test_api(base, "xoxb-test".into(), async {
             TEST_CONVERSATION
                 .scope(conversation, async {
-                    try_handle(&config, &pool, &prose, "빌드가 왜 멈춰 있어?", fake.as_ref()).await
+                    try_handle(&config, &pool, &prose, "빌드가 왜 멈춰 있어?", None, fake.as_ref()).await
                 })
                 .await
         })
@@ -1578,6 +1593,7 @@ mod tests {
             source_adapter: ChannelProvider::Slack,
             source_message_id: "D10/1.1".into(),
             source_body: WORK.into(),
+            original_body: None,
             channel_binding_id: None,
             choices: OwnerChoices::default(),
         };
@@ -1677,7 +1693,7 @@ mod tests {
         let fake = FakeConversation::new(&pool, false, "Hello.");
         let (base, _calls) = serve_scripted("UBOT", Vec::new()).await;
         with_test_api(base, "xoxb-test".into(), async {
-            try_handle(&config, &pool, &admitted, WORK, fake.as_ref()).await
+            try_handle(&config, &pool, &admitted, WORK, None, fake.as_ref()).await
         })
         .await
         .expect("supervised");
@@ -1993,7 +2009,7 @@ mod tests {
         let fake = FakeConversation::new(&pool, true, CLAIM);
         let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
         let handled = with_test_api(base, "xoxb-test".into(), async {
-            try_handle(&config, &pool, &admitted, WORK, fake.as_ref()).await
+            try_handle(&config, &pool, &admitted, WORK, None, fake.as_ref()).await
         })
         .await;
         assert_eq!(handled, None, "the stranger keeps the legacy path");
@@ -2032,6 +2048,108 @@ mod tests {
         assert_eq!(goals(&pool).await, 0);
     }
 
+    const THREAD_ROOT: &str = "yakugaku에서 과거문 수집해줘";
+    const THREAD_REPLY: &str = "project 폴더 밑에 있어";
+
+    /// The owner's reply in a thread the owner started: the worker gets the root as the
+    /// request and the reply as its follow-up, from the one root fetch enrichment makes.
+    #[tokio::test]
+    async fn an_owner_reply_keeps_the_owner_thread_root_as_the_request() {
+        let (pool, _, _) = owner_pool().await;
+        let config = slack_config(false);
+        let fake = FakeConversation::new(&pool, true, "On it.");
+        let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+        // No bot mention, so channel context fetches nothing; the topic fetch is
+        // conversations.info, never conversations.replies.
+        let reply = thread_message("UOWNER", "CROOT", "7801.000002", "7801.000001", THREAD_REPLY);
+        let admitted = crate::chat::slack_turn::admit_for_hub(&pool, &config, &reply)
+            .await
+            .expect("the owner's thread reply is admitted");
+        let root = json!({"ok": true, "messages": [
+            {"ts": "7801.000001", "user": "UOWNER", "text": THREAD_ROOT}]});
+        let (base, calls) = serve_scripted("UBOT", vec![("conversations.replies", vec![root])]).await;
+        let handled = with_test_api(base, "xoxb-test".into(), async {
+            TEST_CONVERSATION
+                .scope(conversation, handle(&config, &pool, admitted))
+                .await
+        })
+        .await;
+        assert!(handled);
+        assert_eq!(goals(&pool).await, 1);
+        let replies_calls = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| method == "conversations.replies")
+            .count();
+        assert_eq!(replies_calls, 1, "{:?}", calls.lock().unwrap());
+        let instruction: String = sqlx::query_scalar("SELECT instruction FROM supervisor_dispatches")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(
+            instruction.contains(&format!(
+                "Owner request (verbatim):\n{THREAD_ROOT}\n\nOwner follow-up:\n{THREAD_REPLY}\n\nScope:"
+            )),
+            "{instruction}"
+        );
+        // The request row, its hash and its dedupe id stay the reply.
+        let (body, source): (String, String) =
+            sqlx::query_as("SELECT body, source_message_id FROM supervisor_requests")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(body, THREAD_REPLY);
+        assert_eq!(source, "CROOT/7801.000002");
+    }
+
+    #[test]
+    fn only_an_owner_authored_other_root_is_the_original_request() {
+        let config = slack_config(false);
+        let admitted = admit(
+            &config,
+            &thread_message("UOWNER", "CROOT2", "7802.000002", "7802.000001", THREAD_REPLY),
+            "UBOT",
+            true,
+        )
+        .unwrap();
+        let root = |user: &str, ts: &str, text: &str| json!({"ts": ts, "user": user, "text": text});
+        assert_eq!(
+            owner_thread_root(&root("UOWNER", "7802.000001", THREAD_ROOT), &admitted, OWNER).as_deref(),
+            Some(THREAD_ROOT)
+        );
+        assert_eq!(
+            owner_thread_root(&root("UBOT", "7802.000001", THREAD_ROOT), &admitted, OWNER),
+            None,
+            "a bot-authored root is not the owner's request"
+        );
+        assert_eq!(
+            owner_thread_root(&root("UOTHER", "7802.000001", THREAD_ROOT), &admitted, OWNER),
+            None,
+            "another user's root is not the owner's request"
+        );
+        assert_eq!(
+            owner_thread_root(&root("UOWNER", "7802.000002", THREAD_ROOT), &admitted, OWNER),
+            None,
+            "the message itself is not its own original"
+        );
+        assert_eq!(
+            owner_thread_root(
+                &root("UOWNER", "7802.000001", &format!("<@UBOT> {THREAD_ROOT}\n> quoted line\n&gt; escaped quote")),
+                &admitted,
+                OWNER
+            )
+            .as_deref(),
+            Some(THREAD_ROOT),
+            "the mention and quoted lines are stripped"
+        );
+        assert_eq!(
+            owner_thread_root(&root("UOWNER", "7802.000001", "> only a quote"), &admitted, OWNER),
+            None,
+            "a root with no owner-authored text gives no original"
+        );
+    }
+
     #[tokio::test]
     async fn a_claimed_acceptance_without_a_persisted_goal_is_not_shown_as_accepted() {
         let (pool, _, _) = owner_pool().await;
@@ -2046,7 +2164,7 @@ mod tests {
         let fake = FakeConversation::new(&pool, false, CLAIM);
         let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
         let shown = with_test_api(base, "xoxb-test".into(), async {
-            try_handle(&config, &pool, &admitted, WORK, fake.as_ref()).await
+            try_handle(&config, &pool, &admitted, WORK, None, fake.as_ref()).await
         })
         .await;
         let shown = shown.expect("supervised");
@@ -2075,9 +2193,9 @@ mod tests {
         let hold = admit(&config, &thread_message("UOWNER", "CHOLD", "9001.000002", "9001.000001", "멈춰"), "UBOT", true).unwrap();
         let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
         let (hold_reply, continue_reply) = with_test_api(base, "xoxb-test".into(), async {
-            let hold_reply = try_handle(&config, &pool, &hold, "멈춰", conversation.as_ref()).await.unwrap();
+            let hold_reply = try_handle(&config, &pool, &hold, "멈춰", None, conversation.as_ref()).await.unwrap();
             let cont = admit(&config, &thread_message("UOWNER", "CHOLD", "9001.000003", "9001.000001", "계속해"), "UBOT", true).unwrap();
-            let continue_reply = try_handle(&config, &pool, &cont, "계속해", conversation.as_ref()).await.unwrap();
+            let continue_reply = try_handle(&config, &pool, &cont, "계속해", None, conversation.as_ref()).await.unwrap();
             (hold_reply, continue_reply)
         }).await;
         assert!(hold_reply.contains("lane-one") && hold_reply.contains("lane-two"), "{hold_reply}");
@@ -2109,7 +2227,7 @@ mod tests {
         let hold = admit(&config, &thread_message("UOWNER", "CHOLD_FAIL", "9002.000002", "9002.000001", "멈춰"), "UBOT", true).unwrap();
         let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
         let reply = with_test_api(base, "xoxb-test".into(), async {
-            try_handle(&config, &pool, &hold, "멈춰", conversation.as_ref()).await.unwrap()
+            try_handle(&config, &pool, &hold, "멈춰", None, conversation.as_ref()).await.unwrap()
         }).await;
         assert!(reply.starts_with("not held"), "{reply}");
         let replies = posted(&calls);
@@ -2194,7 +2312,7 @@ mod tests {
         let fake = FakeConversation::new(&pool, true, "On it.");
         let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
         let shown = with_test_api(base, "xoxb-test".into(), async {
-            try_handle(&config, &pool, &owner_bound, WORK, fake.as_ref()).await
+            try_handle(&config, &pool, &owner_bound, WORK, None, fake.as_ref()).await
         })
         .await
         .expect("supervised");
@@ -2511,7 +2629,7 @@ mod tests {
         with_test_api(base, "xoxb-test".into(), async {
             TEST_CONVERSATION
                 .scope(conversation, async {
-                    try_handle(&config, &pool, &admitted, WORK, fake.as_ref()).await
+                    try_handle(&config, &pool, &admitted, WORK, None, fake.as_ref()).await
                 })
                 .await
         })
@@ -2560,7 +2678,7 @@ mod tests {
         with_test_api(base, "xoxb-test".into(), async {
             TEST_CONVERSATION
                 .scope(conversation, async {
-                    try_handle(&config, &pool, &admitted, WORK, fake.as_ref()).await
+                    try_handle(&config, &pool, &admitted, WORK, None, fake.as_ref()).await
                 })
                 .await
         })
@@ -2591,7 +2709,7 @@ mod tests {
         let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
         let (shown, stopped) = with_test_api(base, "xoxb-test".into(), async {
             tokio::join!(
-                try_handle(&config, &pool, &admitted, WORK, fake.as_ref()),
+                try_handle(&config, &pool, &admitted, WORK, None, fake.as_ref()),
                 async {
                     started.notified().await;
                     crate::chat::turns::stop(&storage_key)
@@ -2793,7 +2911,7 @@ mod tests {
         let fake = FakeConversation::new(&pool, true, "Which project?");
         let (base, _calls) = serve_scripted("UBOT", Vec::new()).await;
         let reply = with_test_api(base, "xoxb-test".into(), async {
-            try_handle(&config, &pool, &admitted, "오타 고쳐줘", fake.as_ref()).await
+            try_handle(&config, &pool, &admitted, "오타 고쳐줘", None, fake.as_ref()).await
         })
         .await
         .expect("supervised");
@@ -2832,7 +2950,7 @@ mod tests {
         let fake1 = FakeConversation::new(&pool, true, "Pick one");
         let (base, _calls) = serve_scripted("UBOT", Vec::new()).await;
         with_test_api(base.clone(), "xoxb-test".into(), async {
-            try_handle(&config, &pool, &admitted, "오타 고쳐줘", fake1.as_ref()).await
+            try_handle(&config, &pool, &admitted, "오타 고쳐줘", None, fake1.as_ref()).await
         })
         .await;
 
@@ -2849,7 +2967,7 @@ mod tests {
         let admitted_reply = admit(&config, &reply_event, "UBOT", true).unwrap();
         let fake2 = FakeConversation::new(&pool, true, "Got it, starting.");
         with_test_api(base, "xoxb-test".into(), async {
-            try_handle(&config, &pool, &admitted_reply, "1", fake2.as_ref()).await
+            try_handle(&config, &pool, &admitted_reply, "1", None, fake2.as_ref()).await
         })
         .await
         .expect("supervised");
@@ -2882,7 +3000,7 @@ mod tests {
         let fake1 = FakeConversation::new(&pool, true, "Pick one");
         let (base, _) = serve_scripted("UBOT", Vec::new()).await;
         with_test_api(base.clone(), "xoxb-test".into(), async {
-            try_handle(&config, &pool, &admitted, "오타 고쳐줘", fake1.as_ref()).await
+            try_handle(&config, &pool, &admitted, "오타 고쳐줘", None, fake1.as_ref()).await
         })
         .await;
 
@@ -2891,7 +3009,7 @@ mod tests {
         let admitted_unref = admit(&config, &unref_event, "UBOT", false).unwrap();
         let fake2 = FakeConversation::new(&pool, false, "Just a message");
         with_test_api(base, "xoxb-test".into(), async {
-            try_handle(&config, &pool, &admitted_unref, "1", fake2.as_ref()).await
+            try_handle(&config, &pool, &admitted_unref, "1", None, fake2.as_ref()).await
         })
         .await;
 
@@ -2922,7 +3040,7 @@ mod tests {
         let fake1 = FakeConversation::new(&pool, true, "Pick one");
         let (base, _) = serve_scripted("UBOT", Vec::new()).await;
         with_test_api(base.clone(), "xoxb-test".into(), async {
-            try_handle(&config, &pool, &admitted, "오타 고쳐줘", fake1.as_ref()).await
+            try_handle(&config, &pool, &admitted, "오타 고쳐줘", None, fake1.as_ref()).await
         })
         .await;
 
@@ -2939,7 +3057,7 @@ mod tests {
         let admitted_invalid = admit(&config, &invalid_reply, "UBOT", true).unwrap();
         let fake2 = FakeConversation::new(&pool, true, "Answered");
         let reply = with_test_api(base.clone(), "xoxb-test".into(), async {
-            try_handle(&config, &pool, &admitted_invalid, "99", fake2.as_ref()).await
+            try_handle(&config, &pool, &admitted_invalid, "99", None, fake2.as_ref()).await
         })
         .await
         .unwrap();
@@ -2951,7 +3069,7 @@ mod tests {
         let admitted_valid = admit(&config, &valid_reply, "UBOT", true).unwrap();
         let fake3 = FakeConversation::new(&pool, true, "OK");
         with_test_api(base.clone(), "xoxb-test".into(), async {
-            try_handle(&config, &pool, &admitted_valid, "1", fake3.as_ref()).await
+            try_handle(&config, &pool, &admitted_valid, "1", None, fake3.as_ref()).await
         })
         .await;
         assert_eq!(goals(&pool).await, 1);
@@ -2961,7 +3079,7 @@ mod tests {
         let admitted_stale = admit(&config, &stale_reply, "UBOT", true).unwrap();
         let fake4 = FakeConversation::new(&pool, true, "Again");
         let reply_stale = with_test_api(base, "xoxb-test".into(), async {
-            try_handle(&config, &pool, &admitted_stale, "1", fake4.as_ref()).await
+            try_handle(&config, &pool, &admitted_stale, "1", None, fake4.as_ref()).await
         })
         .await
         .unwrap();
@@ -2974,8 +3092,17 @@ mod tests {
     async fn slack_two_open_questions_select_nothing() {
         let (pool, supervisor_id, _, _) = multi_project_pool().await;
         let scope = ConversationScope { project_id: None, channel_key: "slack:T1:UBOT:D8:".into() };
+        let actor = ActorContext {
+            principal: OWNER.into(),
+            source_adapter: ChannelProvider::Slack,
+            source_message_id: "slack:D8/7".into(),
+            source_body: "1".into(),
+            original_body: None,
+            channel_binding_id: None,
+            choices: OwnerChoices::default(),
+        };
         let draft = crate::supervisor::questions::QuestionDraft {
-            work: crate::supervisor::app_work::submit_from_call("t", &[], WorkerPreference::Any, "b"),
+            work: crate::supervisor::app_work::submit_from_call("t", &[], WorkerPreference::Any, &actor),
             supervisor_id,
             owner_principal: OWNER.into(),
             adapter: ChannelProvider::Slack,
@@ -2989,14 +3116,6 @@ mod tests {
         sqlx::query("UPDATE supervisor_questions SET question_message_ts = 'match.ts' WHERE question_id IN (?, ?)")
             .bind(&q1).bind(&q2).execute(&pool).await.unwrap();
 
-        let actor = ActorContext {
-            principal: OWNER.into(),
-            source_adapter: ChannelProvider::Slack,
-            source_message_id: "slack:D8/7".into(),
-            source_body: "1".into(),
-            channel_binding_id: None,
-            choices: OwnerChoices::default(),
-        };
         let matched = referenced_question(&pool, &actor, &scope, "match.ts").await.unwrap();
         assert_eq!(matched, None, "when two open questions could match, nothing is selected");
     }
@@ -3046,7 +3165,7 @@ mod tests {
 
         let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
         with_test_api(base, "xoxb-test".into(), async {
-            let handled = try_handle(&config, &pool, &admitted, "restart service", fake.as_ref()).await;
+            let handled = try_handle(&config, &pool, &admitted, "restart service", None, fake.as_ref()).await;
             assert!(handled.is_some());
         })
         .await;

@@ -51,6 +51,7 @@ async fn admit_on(pool: &SqlitePool, message_id: &str, pane: &str) -> (String, S
         source_adapter: ChannelProvider::Cli,
         source_message_id: message_id.into(),
         source_body: BODY.into(),
+        original_body: None,
         channel_binding_id: None,
         choices: OwnerChoices {
             host_id: Some(PAIRED.into()),

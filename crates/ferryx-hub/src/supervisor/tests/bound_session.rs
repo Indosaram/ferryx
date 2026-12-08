@@ -36,6 +36,7 @@ fn actor(principal: &str, message_id: &str, choices: OwnerChoices) -> ActorConte
         source_adapter: ChannelProvider::Cli,
         source_message_id: message_id.into(),
         source_body: BODY.into(),
+        original_body: None,
         channel_binding_id: None,
         choices,
     }

@@ -640,6 +640,7 @@ mod import {
             source_adapter: ChannelProvider::Desktop,
             source_message_id: "m-bound".into(),
             source_body: "Create result.txt containing READY.".into(),
+            original_body: None,
             channel_binding_id: None,
             choices: OwnerChoices {
                 host_id: Some("local".into()),
