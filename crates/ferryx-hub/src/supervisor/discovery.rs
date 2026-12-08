@@ -16,12 +16,16 @@ use std::time::{Duration, Instant};
 use sqlx::SqlitePool;
 
 use super::admission::checkout_root;
+use super::questions::QuestionOption;
 use super::autonomy::normalize_remote;
 use super::{bind_project_host, create_project, SupervisorError};
 use crate::agent_control::LOCAL_HOST_ID;
 
 /// The hub env key naming the roots to scan, in the platform's path-list syntax.
 pub const PROJECT_ROOTS_KEY: &str = "FERRYX_HUB_PROJECT_ROOTS";
+
+/// The id prefix of a project question option that is a repository on disk, not yet a project.
+const DISK_OPTION_PREFIX: &str = "disk:";
 
 /// How long one scan of a root set is reused.
 const CACHE_TTL: Duration = Duration::from_secs(10 * 60);
@@ -127,6 +131,48 @@ pub async fn register(
         "a repository on disk became a project"
     );
     Ok(project.project_id)
+}
+
+/// The project question option of `candidate`: its name and checkout path, and an id that
+/// [`project_of_option`] registers.
+pub(crate) fn question_option(candidate: &Candidate) -> QuestionOption {
+    QuestionOption {
+        id: format!("{DISK_OPTION_PREFIX}{}", candidate.git_common_dir),
+        name: candidate.name.clone(),
+        path: Some(checkout_root(&candidate.git_common_dir)),
+    }
+}
+
+/// The project of a project question option: a project id as it is, and a repository on disk
+/// ([`question_option`]) registered as in [`register`]. A repository that is no longer a main
+/// checkout at its path is not found.
+pub(crate) async fn project_of_option(
+    pool: &SqlitePool,
+    supervisor_id: &str,
+    option_id: &str,
+) -> Result<String, SupervisorError> {
+    let Some(git_common_dir) = option_id.strip_prefix(DISK_OPTION_PREFIX) else {
+        return Ok(option_id.to_owned());
+    };
+    let wanted = git_common_dir.to_owned();
+    let found = tokio::task::spawn_blocking(move || {
+        let root = PathBuf::from(checkout_root(&wanted));
+        let name = root.file_name()?.to_str()?.to_owned();
+        if !root.join(".git").is_dir() {
+            return None;
+        }
+        candidate(&root, name).filter(|candidate| candidate.git_common_dir == wanted)
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(candidate) = found else {
+        return Err(SupervisorError::NotFound {
+            kind: "repository",
+            id: git_common_dir.to_owned(),
+        });
+    };
+    register(pool, supervisor_id, &candidate).await
 }
 
 /// The roots this supervisor's scan covers.
@@ -398,6 +444,139 @@ mod tests {
         assert!(hinted.is_some(), "a project hint resolves on disk too");
         let other = projects(&pool).await.into_iter().find(|row| row.0 == "other").unwrap();
         assert_eq!(other.1, format!("local:{}", common_dir(&base.join("other"))));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// One app submit of `text` for the installation owner, answering `question_id` when given.
+    async fn app_submit(
+        pool: &SqlitePool,
+        request_id: &str,
+        text: &str,
+        question_id: Option<&str>,
+    ) -> serde_json::Value {
+        use crate::meta::mhc_supervisor::{WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference};
+        use crate::supervisor::app_work::{app_scope, AppTurnGuard, AppWorkTools};
+        let turn = match question_id {
+            Some(question_id) => AppTurnGuard::begin_for_question(request_id, text, question_id),
+            None => AppTurnGuard::begin(request_id, text),
+        };
+        let request = WorkToolRequest {
+            request_id: request_id.into(),
+            scope: app_scope(),
+            turn: Some(turn.token()),
+            call: WorkToolCall::Submit {
+                title: "Write result.txt".into(),
+                requirements: vec!["result.txt contains READY".into()],
+                worker: WorkerPreference::Any,
+                project: None,
+                cwd: None,
+            },
+        };
+        AppWorkTools::new(pool.clone()).handle(request).await.unwrap()
+    }
+
+    async fn open_question(pool: &SqlitePool) -> (String, Vec<QuestionOption>) {
+        let (question_id, options): (String, String) = sqlx::query_as(
+            "SELECT question_id, options_json FROM supervisor_questions
+              WHERE missing = 'project' AND status = 'open'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        (question_id, serde_json::from_str(&options).unwrap())
+    }
+
+    #[tokio::test]
+    async fn two_repositories_with_one_name_are_asked_with_their_paths_and_the_answer_registers() {
+        let base = scratch("kotoba-question");
+        let first = base.join("a").join("kotoba");
+        let second = base.join("b").join("kotoba");
+        repo(&first, None);
+        repo(&second, None);
+        repo(&base.join("other"), None);
+        let (pool, supervisor_id) = supervisor(vec![base.clone()]).await;
+        for name in ["ferryx", "pane"] {
+            let registered = create_project(&pool, &supervisor_id, name, &format!("github.com/example/{name}"))
+                .await
+                .unwrap();
+            bind_project_host(&pool, &registered.project_id, "host-a", &format!("/home/owner/code/{name}/.git"))
+                .await
+                .unwrap();
+        }
+
+        let asked = app_submit(&pool, "req-kotoba-1", "kotoba에서 README 고쳐줘", None).await;
+        assert_eq!(asked["missing"], "project", "{asked}");
+        let (question_id, options) = open_question(&pool).await;
+        let listed: Vec<(&str, Option<&str>)> = options
+            .iter()
+            .map(|option| (option.name.as_str(), option.path.as_deref()))
+            .collect();
+        let (first_path, second_path) = (first.to_string_lossy(), second.to_string_lossy());
+        assert_eq!(
+            listed,
+            [("kotoba", Some(first_path.as_ref())), ("kotoba", Some(second_path.as_ref()))]
+        );
+        let detail = asked["detail"].as_str().unwrap();
+        assert!(detail.contains(first_path.as_ref()) && detail.contains(second_path.as_ref()), "{detail}");
+        assert_eq!(projects(&pool).await.len(), 2, "asking registers nothing");
+
+        let answered = app_submit(&pool, "req-kotoba-2", "2", Some(&question_id)).await;
+        assert_eq!(answered["outcome"], "admitted", "{answered}");
+        let kotoba = projects(&pool).await.into_iter().find(|row| row.0 == "kotoba").unwrap();
+        assert_eq!((kotoba.2.as_str(), kotoba.3.clone()), (LOCAL_HOST_ID, common_dir(&second)));
+        let (goal_project, goal_host): (String, String) = sqlx::query_as(
+            "SELECT g.project_id, b.host_id FROM supervisor_goals g
+               JOIN supervisor_execution_bindings b ON b.goal_id = g.goal_id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let kotoba_id: String = sqlx::query_scalar("SELECT project_id FROM supervisor_projects WHERE name = 'kotoba'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!((goal_project, goal_host.as_str()), (kotoba_id, LOCAL_HOST_ID));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn a_request_naming_nothing_lists_registered_and_discovered_names_up_to_ten() {
+        let base = scratch("no-match-question");
+        for index in 0..11 {
+            repo(&base.join(format!("repo{index:02}")), None);
+        }
+        let (pool, supervisor_id) = supervisor(vec![base.clone()]).await;
+        let registered = create_project(&pool, &supervisor_id, "ferryx", "github.com/example/ferryx")
+            .await
+            .unwrap();
+        bind_project_host(&pool, &registered.project_id, "host-a", "/home/owner/code/ferryx/.git")
+            .await
+            .unwrap();
+        // A repository on disk that is already this host's project is listed once, as the project.
+        let mapped = create_project(&pool, &supervisor_id, "repo00", "github.com/example/repo00")
+            .await
+            .unwrap();
+        bind_project_host(&pool, &mapped.project_id, LOCAL_HOST_ID, &common_dir(&base.join("repo00")))
+            .await
+            .unwrap();
+
+        let asked = app_submit(&pool, "req-none-1", "README 오타 고쳐줘", None).await;
+        assert_eq!(asked["missing"], "project", "{asked}");
+        let (question_id, options) = open_question(&pool).await;
+        let names: Vec<&str> = options.iter().map(|option| option.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["ferryx", "repo00", "repo01", "repo02", "repo03", "repo04", "repo05", "repo06", "repo07", "repo08"]
+        );
+        assert_eq!(options[0].id, registered.project_id);
+        assert_eq!(options[0].path.as_deref(), Some("/home/owner/code/ferryx"));
+        assert_eq!(options[1].id, mapped.project_id);
+        let repo01 = base.join("repo01").to_string_lossy().into_owned();
+        assert_eq!(options[2].path.as_deref(), Some(repo01.as_str()));
+
+        let answered = app_submit(&pool, "req-none-2", "repo01", Some(&question_id)).await;
+        assert_eq!(answered["outcome"], "admitted", "{answered}");
+        assert!(projects(&pool).await.iter().any(|row| row.0 == "repo01" && row.3 == common_dir(&base.join("repo01"))));
         let _ = std::fs::remove_dir_all(&base);
     }
 

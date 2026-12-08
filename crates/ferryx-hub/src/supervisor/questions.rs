@@ -9,6 +9,9 @@ use super::{ChannelProvider, SupervisorError};
 pub struct QuestionOption {
     pub id: String,
     pub name: String,
+    /// Where the option lives, shown after its name: a checkout path for a project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -63,11 +66,14 @@ pub async fn ask(
             .iter()
             .enumerate()
             .map(|(index, option)| {
-                if index == 0 {
-                    format!("{}. {} (recommended)", index + 1, option.name)
-                } else {
-                    format!("{}. {}", index + 1, option.name)
+                let mut line = format!("{}. {}", index + 1, option.name);
+                if let Some(path) = &option.path {
+                    line.push_str(&format!(" ({path})"));
                 }
+                if index == 0 {
+                    line.push_str(" (recommended)");
+                }
+                line
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -117,7 +123,12 @@ pub async fn answer_question(
     let Some(selected) = selected else {
         return Ok(None);
     };
-    let selected_id = selected.id.clone();
+    // A repository found on disk becomes a project when the owner picks it.
+    let selected_id = if draft.missing == "project" {
+        super::discovery::project_of_option(pool, &draft.supervisor_id, &selected.id).await?
+    } else {
+        selected.id.clone()
+    };
     let mut tx = pool.begin().await?;
     let changed = sqlx::query(
         "UPDATE supervisor_questions SET status = 'answered', answered_at = ?

@@ -523,6 +523,7 @@ mod status {
             source_adapter: ChannelProvider::Cli,
             source_message_id: message_id.into(),
             source_body: "Create result.txt containing READY. Run the verifier.".into(),
+            original_body: None,
             channel_binding_id: None,
             original_body: None,
             choices: OwnerChoices::default(),
