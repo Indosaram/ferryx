@@ -437,30 +437,58 @@ pub fn install_engine_media_poller<R: tauri::Runtime>(
     manager: std::sync::Arc<crate::browser::manager::BrowserManager>,
 ) {
     #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    tauri::async_runtime::spawn(async move {
-        let mut ticker = tokio::time::interval(ENGINE_POLL_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            crate::browser::cef_engine::wait_for_tabs().await;
-            ticker.tick().await;
-            for browser_id in crate::browser::cef_engine::tab_ids() {
-                // A tab the manager already dropped needs no snapshot.
-                if manager.get_state(&browser_id).is_err() {
-                    continue;
-                }
-                let snapshot = match engine_media_snapshot(&browser_id).await {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => {
-                        tracing::trace!(browser_id = %browser_id, %error, "media snapshot unavailable");
-                        continue;
-                    }
-                };
-                publish(&app, snapshot);
-            }
-        }
-    });
+    tauri::async_runtime::spawn(run_engine_poll(
+        ENGINE_POLL_INTERVAL,
+        crate::browser::cef_engine::wait_for_tabs,
+        move || {
+            let app = app.clone();
+            let manager = std::sync::Arc::clone(&manager);
+            async move { poll_engine_tabs(&app, &manager).await }
+        },
+    ));
     #[cfg(not(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux"))))]
     let _ = (app, manager);
+}
+
+/// The poll loop: parks in `wait_for_tabs` whenever no engine tab is open (before every round,
+/// so it parks again once the last tab closes), else runs `poll_open_tabs` once per `interval`.
+#[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+async fn run_engine_poll<W, WaitFut, P, PollFut>(interval: Duration, mut wait_for_tabs: W, mut poll_open_tabs: P)
+where
+    W: FnMut() -> WaitFut,
+    WaitFut: std::future::Future<Output = ()>,
+    P: FnMut() -> PollFut,
+    PollFut: std::future::Future<Output = ()>,
+{
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        wait_for_tabs().await;
+        ticker.tick().await;
+        poll_open_tabs().await;
+    }
+}
+
+/// One poll round: a snapshot of every open engine tab, published through the throttle.
+#[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+async fn poll_engine_tabs<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    manager: &crate::browser::manager::BrowserManager,
+) {
+    for browser_id in crate::browser::cef_engine::tab_ids() {
+        // A tab the manager already dropped needs no snapshot.
+        if manager.get_state(&browser_id).is_err() {
+            continue;
+        }
+        let snapshot = match engine_media_snapshot(&browser_id).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::trace!(browser_id = %browser_id, %error, "media snapshot unavailable");
+                continue;
+            }
+        };
+        publish(app, snapshot);
+    }
 }
 
 /// One Chromium engine tab's media snapshot. Deliberately NOT the agent's `Runtime.evaluate`
@@ -786,19 +814,78 @@ mod tests {
         assert!(!next.contains("seekto"));
     }
 
+    /// A local tab set, so these tests never see the process-wide engine tabs of other tests.
     #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    #[tokio::test]
-    async fn engine_poll_parks_until_the_first_engine_tab_opens() {
-        use crate::browser::cef_engine::{fake, wait_for_tabs};
-        let poller = tokio::spawn(wait_for_tabs());
-        // Lets the poller reach its park when no other test has an engine tab open.
-        tokio::task::yield_now().await;
-        fake::orphan_tab("media-poll-profile", "media-poll-tab");
-        tokio::time::timeout(std::time::Duration::from_secs(5), poller)
-            .await
-            .expect("the first engine tab wakes the poll")
-            .unwrap();
-        fake::remove("media-poll-profile");
+    type TestTabs = std::sync::Arc<(parking_lot::Mutex<std::collections::HashMap<String, ()>>, tokio::sync::Notify)>;
+
+    #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    #[test]
+    fn tab_wait_is_pending_while_empty_and_parks_again_after_the_last_tab_closes() {
+        use crate::browser::cef_engine::{insert_and_wake, wait_until_any};
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        let tabs: TestTabs = Default::default();
+        let (set, opened) = &*tabs;
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let mut first = Box::pin(wait_until_any(set, opened));
+        assert!(first.as_mut().poll(&mut cx).is_pending(), "no tab: the wait parks");
+        insert_and_wake(set, opened, "tab-a", ());
+        assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(()), "the first tab wakes it");
+        drop(first);
+
+        // A second insert with no waiter leaves a stored permit behind.
+        insert_and_wake(set, opened, "tab-b", ());
+        assert_eq!(Box::pin(wait_until_any(set, opened)).as_mut().poll(&mut cx), Poll::Ready(()));
+        set.lock().clear();
+        let mut again = Box::pin(wait_until_any(set, opened));
+        assert!(
+            again.as_mut().poll(&mut cx).is_pending(),
+            "the last tab closed: the wait parks again, stored permit or not"
+        );
+        insert_and_wake(set, opened, "tab-c", ());
+        assert_eq!(again.as_mut().poll(&mut cx), Poll::Ready(()));
+    }
+
+    #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    #[tokio::test(start_paused = true)]
+    async fn engine_poll_runs_only_while_an_engine_tab_is_open() {
+        use crate::browser::cef_engine::{insert_and_wake, wait_until_any};
+        let tabs: TestTabs = Default::default();
+        let (polled_tx, mut polled) = tokio::sync::mpsc::unbounded_channel();
+        let waiter = std::sync::Arc::clone(&tabs);
+        let poller = tokio::spawn(run_engine_poll(
+            ENGINE_POLL_INTERVAL,
+            move || {
+                let tabs = std::sync::Arc::clone(&waiter);
+                async move { wait_until_any(&tabs.0, &tabs.1).await }
+            },
+            move || {
+                let _ = polled_tx.send(());
+                async {}
+            },
+        ));
+        // Paused clock: time only jumps once every task is idle, so an elapsed timeout means
+        // the loop was parked for that whole virtual minute.
+        let idle = Duration::from_secs(60);
+        assert!(tokio::time::timeout(idle, polled.recv()).await.is_err(), "no tab: no poll");
+
+        insert_and_wake(&tabs.0, &tabs.1, "tab", ());
+        for _ in 0..3 {
+            tokio::time::timeout(ENGINE_POLL_INTERVAL * 2, polled.recv())
+                .await
+                .expect("an open tab is polled every interval")
+                .unwrap();
+        }
+
+        tabs.0.lock().clear();
+        // At most the round already past its tab check finishes.
+        let _ = tokio::time::timeout(ENGINE_POLL_INTERVAL * 2, polled.recv()).await;
+        assert!(
+            tokio::time::timeout(idle, polled.recv()).await.is_err(),
+            "the last tab closed: the poll parks again"
+        );
+        poller.abort();
     }
 
     #[test]

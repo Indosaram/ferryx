@@ -373,15 +373,31 @@ pub fn tab_ids() -> Vec<String> {
 
 /// Returns once at least one engine tab is open; parks while there is none.
 pub async fn wait_for_tabs() {
-    while TABS.lock().is_empty() {
-        TAB_OPENED.notified().await;
+    wait_until_any(&TABS, &TAB_OPENED).await;
+}
+
+/// Parks until `tabs` holds an entry, woken by [`insert_and_wake`]. A permit stored by an
+/// insert nobody was waiting for only costs one re-check: an empty set parks again.
+pub(crate) async fn wait_until_any<T>(tabs: &Mutex<HashMap<String, T>>, opened: &tokio::sync::Notify) {
+    while tabs.lock().is_empty() {
+        opened.notified().await;
     }
 }
 
-fn insert_tab(browser_id: &str, profile: &str) {
-    TABS.lock().insert(browser_id.to_string(), Tab { profile: profile.to_string(), handle: None });
+/// Inserts `tab` and wakes [`wait_until_any`] on the same set.
+pub(crate) fn insert_and_wake<T>(
+    tabs: &Mutex<HashMap<String, T>>,
+    opened: &tokio::sync::Notify,
+    id: &str,
+    tab: T,
+) {
+    tabs.lock().insert(id.to_string(), tab);
     // A stored permit: a waiter that checked just before this insert still wakes.
-    TAB_OPENED.notify_one();
+    opened.notify_one();
+}
+
+fn insert_tab(browser_id: &str, profile: &str) {
+    insert_and_wake(&TABS, &TAB_OPENED, browser_id, Tab { profile: profile.to_string(), handle: None });
 }
 
 pub fn to_physical(bounds: &LogicalRect, scale: f64) -> PhysicalRect {

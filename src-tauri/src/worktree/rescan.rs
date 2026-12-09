@@ -50,6 +50,13 @@ const WORKTREE_POLL_FALLBACK_INTERVAL: Duration = Duration::from_secs(30);
 /// into one sweep.
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(200);
 
+#[cfg(any(feature = "desktop", test))]
+/// Minimum spacing between sweeps woken only by moved refs or HEADs (each
+/// commit or checkout in any worktree): the old polling cadence, so busy
+/// agents cost no more `git` subprocesses than the 30s sweep did. Checkout
+/// additions and removals are never held back by it.
+const WORKTREE_REF_SWEEP_SPACING: Duration = Duration::from_secs(30);
+
 /// Spacing of the initial reconcile offsets of successive git workspaces.
 const RECONCILE_STAGGER_STEP: Duration = Duration::from_secs(30);
 
@@ -758,26 +765,80 @@ struct AdminWatch {
     /// (git drops an empty `worktrees/`) lost its native watch even when it
     /// is recreated under the same name, so `sync` re-arms these.
     removed: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Set by an event that may have added, removed or moved a checkout.
+    /// Such a change skips the ref-change spacing (see `run_rescan_loop`).
+    worktree_set_changed: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// Whether an admin-store event can move the fingerprint. Reads change
-/// nothing, and index refreshes (`git status` in any checkout, the main
-/// one's `index` or a linked one's `worktrees/<name>/index`) and fetch/merge
-/// bookkeeping are not part of it, so they never wake a sweep. Names under
-/// `refs/` are branch names and always count.
+/// What an admin-store event can have changed.
 #[cfg(any(feature = "desktop", test))]
-fn admin_event_wakes(event: &notify::Event) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AdminChange {
+    /// Nothing the fingerprint covers: reads, index refreshes (`git status`
+    /// in any checkout), fetch/merge bookkeeping and reflogs.
+    Nothing,
+    /// A branch tip or a checkout's HEAD: what every commit or checkout in
+    /// any worktree writes.
+    Refs,
+    /// The set of checkouts: `worktrees/` itself, an entry in it, or an
+    /// entry's `gitdir`/`locked` (add, remove, move, prune, lock).
+    WorktreeSet,
+}
+
+#[cfg(any(feature = "desktop", test))]
+fn classify_admin_event(event: &notify::Event) -> AdminChange {
     if matches!(event.kind, notify::EventKind::Access(_)) {
-        return false;
+        return AdminChange::Nothing;
     }
-    let is_bookkeeping = |path: &PathBuf| {
-        let name = path.file_name().and_then(|name| name.to_str());
-        matches!(
-            name,
-            Some("index" | "index.lock" | "FETCH_HEAD" | "ORIG_HEAD" | "COMMIT_EDITMSG" | "AUTO_MERGE")
-        ) && !path.components().any(|part| part.as_os_str() == "refs")
+    event
+        .paths
+        .iter()
+        .map(|path| classify_admin_path(path))
+        .max()
+        // An event without paths (a rescan request from the backend) may hide anything.
+        .unwrap_or(AdminChange::WorktreeSet)
+}
+
+/// Classifies one path under a watched admin store by its last components,
+/// so the directories above the repository never matter.
+#[cfg(any(feature = "desktop", test))]
+fn classify_admin_path(path: &Path) -> AdminChange {
+    let names: Vec<&std::ffi::OsStr> = path.components().map(|part| part.as_os_str()).collect();
+    let from_end = |back: usize| {
+        names
+            .len()
+            .checked_sub(back + 1)
+            .and_then(|index| names[index].to_str())
     };
-    event.paths.is_empty() || !event.paths.iter().all(is_bookkeeping)
+    let worktrees_at = |back: usize| from_end(back) == Some("worktrees");
+    if worktrees_at(0)
+        || worktrees_at(1)
+        || (worktrees_at(2) && matches!(from_end(0), Some("gitdir" | "locked")))
+    {
+        return AdminChange::WorktreeSet;
+    }
+    // Names under `refs/` are branch names (a branch may be called `index`).
+    let in_refs = names.iter().any(|part| *part == "refs");
+    if !in_refs
+        && matches!(
+            from_end(0),
+            Some("index" | "index.lock" | "FETCH_HEAD" | "ORIG_HEAD" | "COMMIT_EDITMSG" | "AUTO_MERGE")
+        )
+    {
+        return AdminChange::Nothing;
+    }
+    // Reflogs: `<common>/logs/HEAD`, `<common>/logs/refs/...` and
+    // `worktrees/<name>/logs/HEAD` (a checkout named `logs` is not one).
+    if let Some(logs) = names.iter().rposition(|part| *part == "logs") {
+        let tail = &names[logs + 1..];
+        let is_reflog = (tail.len() == 1 && tail[0] == "HEAD")
+            || tail.first().is_some_and(|first| *first == "refs");
+        let names_a_checkout = logs > 0 && names[logs - 1] == "worktrees";
+        if is_reflog && !names_a_checkout {
+            return AdminChange::Nothing;
+        }
+    }
+    AdminChange::Refs
 }
 
 #[cfg(any(feature = "desktop", test))]
@@ -785,19 +846,30 @@ impl AdminWatch {
     fn new(wake: tokio::sync::mpsc::Sender<()>) -> notify::Result<Self> {
         let removed: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
         let reported = Arc::clone(&removed);
+        let worktree_set_changed: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+        let set_changed = Arc::clone(&worktree_set_changed);
         let watcher = notify::recommended_watcher(
             move |event: notify::Result<notify::Event>| {
-                match event {
+                let change = match event {
                     Ok(event) => {
                         if matches!(event.kind, notify::EventKind::Remove(_)) {
                             reported.lock().extend(event.paths.iter().cloned());
                         }
-                        if !admin_event_wakes(&event) {
-                            return;
-                        }
+                        classify_admin_event(&event)
                     }
                     // A dropped or overflowed watch may have hidden a change.
-                    Err(error) => tracing::debug!(%error, "worktree admin watch error"),
+                    Err(error) => {
+                        tracing::debug!(%error, "worktree admin watch error");
+                        AdminChange::WorktreeSet
+                    }
+                };
+                match change {
+                    AdminChange::Nothing => return,
+                    AdminChange::Refs => {}
+                    // Stored before the wake, so the loop sees it once woken.
+                    AdminChange::WorktreeSet => {
+                        set_changed.store(true, std::sync::atomic::Ordering::Release)
+                    }
                 }
                 // Full means a sweep is already pending; closed means shutdown.
                 let _ = wake.try_send(());
@@ -807,6 +879,7 @@ impl AdminWatch {
             watcher,
             watched: HashMap::new(),
             removed,
+            worktree_set_changed,
         })
     }
 
@@ -848,13 +921,20 @@ impl AdminWatch {
 
 /// The rescan loop: sweep every registered workspace, then sleep until an
 /// admin store changes, the workspace set changes, or the safety sweep is due.
+/// A change to the set of checkouts sweeps after `WATCH_DEBOUNCE`; a change
+/// that only moved refs or HEADs (every commit an agent makes) sweeps no
+/// sooner than `ref_change_spacing` after the previous sweep, so a burst of
+/// commits costs one `git` subprocess per spacing, not one per commit.
 /// Each workspace is scanned in its own bounded `run_blocking` job and its
 /// result is handed to `on_scanned` immediately (an empty list included), so
 /// a hung scan for one workspace delays (bounded by the timeout) but never
 /// blocks the others. The first sweep establishes the baseline silently.
 #[cfg(any(feature = "desktop", test))]
-async fn run_rescan_loop<F>(registry: WorkspaceRegistry, mut on_scanned: F)
-where
+async fn run_rescan_loop<F>(
+    registry: WorkspaceRegistry,
+    ref_change_spacing: Duration,
+    mut on_scanned: F,
+) where
     F: FnMut(Vec<DetectedWorktreeChange>),
 {
     let cache = Arc::new(WorktreeRescanCache::default());
@@ -866,6 +946,10 @@ where
             None
         }
     };
+    let worktree_set_changed = watch
+        .as_ref()
+        .map(|watch| Arc::clone(&watch.worktree_set_changed))
+        .unwrap_or_default();
     let sweep_interval = if watch.is_some() {
         WORKTREE_SAFETY_SWEEP_INTERVAL
     } else {
@@ -973,13 +1057,29 @@ where
             }
         }
 
-        tokio::select! {
-            _ = ticker.tick() => {}
-            _ = membership.notified() => {}
-            Some(()) = woken.recv() => {
-                // Let the rest of the burst land, then sweep once for all of it.
-                tokio::time::sleep(WATCH_DEBOUNCE).await;
-                while woken.try_recv().is_ok() {}
+        let swept_at = tokio::time::Instant::now();
+        // When ref-only changes are due a sweep; `None` while there are none.
+        let mut refs_due: Option<tokio::time::Instant> = None;
+        loop {
+            let refs_deadline = async move {
+                match refs_due {
+                    Some(due) => tokio::time::sleep_until(due).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                _ = ticker.tick() => break,
+                _ = membership.notified() => break,
+                _ = refs_deadline => break,
+                Some(()) = woken.recv() => {
+                    // Let the rest of the burst land, then sweep once for all of it.
+                    tokio::time::sleep(WATCH_DEBOUNCE).await;
+                    while woken.try_recv().is_ok() {}
+                    if worktree_set_changed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                        break;
+                    }
+                    refs_due.get_or_insert(swept_at + ref_change_spacing);
+                }
             }
         }
     }
@@ -992,22 +1092,29 @@ pub fn spawn_worktree_rescan_task<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     registry: WorkspaceRegistry,
 ) {
-    tauri::async_runtime::spawn(run_rescan_loop(registry, move |changes| {
-        for change in changes {
-            tracing::debug!(
-                workspace_id = %change.workspace_id,
-                ws_id = %change.identity.ws_id,
-                slug = %change.identity.slug,
-                kind = ?change.kind,
-                "worktree rescan detected an external change"
-            );
-            if let Err(error) =
-                emit_worktree_changed(&app, change.workspace_id, change.identity, change.kind)
-            {
-                tracing::warn!(error = %error, "failed to emit worktree rescan change");
-            }
-        }
+    tauri::async_runtime::spawn(run_rescan_loop(registry, WORKTREE_REF_SWEEP_SPACING, move |changes| {
+        emit_detected_changes(&app, changes)
     }));
+}
+
+#[cfg(feature = "desktop")]
+/// Hands one sweep's detected changes to the frontend as `worktree_changed`.
+fn emit_detected_changes<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    changes: Vec<DetectedWorktreeChange>,
+) {
+    for change in changes {
+        tracing::debug!(
+            workspace_id = %change.workspace_id,
+            ws_id = %change.identity.ws_id,
+            slug = %change.identity.slug,
+            kind = ?change.kind,
+            "worktree rescan detected an external change"
+        );
+        if let Err(error) = emit_worktree_changed(app, change.workspace_id, change.identity, change.kind) {
+            tracing::warn!(error = %error, "failed to emit worktree rescan change");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1780,31 +1887,97 @@ mod tests {
     }
 
     #[test]
-    fn index_refreshes_and_fetch_bookkeeping_never_wake_a_sweep() {
-        use notify::event::{AccessKind, CreateKind, ModifyKind};
+    fn admin_events_are_classified_by_what_they_can_change() {
+        use notify::event::{AccessKind, CreateKind, ModifyKind, RemoveKind};
         let event = |kind: notify::EventKind, paths: &[&str]| {
             paths
                 .iter()
                 .fold(notify::Event::new(kind), |event, path| event.add_path(PathBuf::from(path)))
         };
         let write = || notify::EventKind::Modify(ModifyKind::Any);
-        assert!(!admin_event_wakes(&event(write(), &["/r/.git/index"])));
-        assert!(!admin_event_wakes(&event(write(), &["/r/.git/worktrees/a/index.lock"])));
-        assert!(!admin_event_wakes(&event(write(), &["/r/.git/FETCH_HEAD"])));
-        assert!(!admin_event_wakes(&event(
-            notify::EventKind::Access(AccessKind::Any),
-            &["/r/.git/HEAD"]
-        )));
-        assert!(admin_event_wakes(&event(write(), &["/r/.git/HEAD"])));
-        assert!(admin_event_wakes(&event(
-            notify::EventKind::Create(CreateKind::Folder),
-            &["/r/.git/worktrees"]
-        )));
-        // A branch may be called `index`.
-        assert!(admin_event_wakes(&event(write(), &["/r/.git/refs/heads/index"])));
-        assert!(admin_event_wakes(&event(write(), &["/r/.git/index", "/r/.git/packed-refs"])));
-        // An event without paths (a rescan request from the backend) may hide anything.
-        assert!(admin_event_wakes(&event(write(), &[])));
+        let classify = |paths: &[&str]| classify_admin_event(&event(write(), paths));
+        use AdminChange::{Nothing, Refs, WorktreeSet};
+
+        // Index refreshes, fetch/merge bookkeeping and reflogs.
+        assert_eq!(classify(&["/r/.git/index"]), Nothing);
+        assert_eq!(classify(&["/r/.git/worktrees/a/index.lock"]), Nothing);
+        assert_eq!(classify(&["/r/.git/FETCH_HEAD"]), Nothing);
+        assert_eq!(classify(&["/r/.git/logs/HEAD"]), Nothing);
+        assert_eq!(classify(&["/r/.git/logs/refs/heads/main"]), Nothing);
+        assert_eq!(classify(&["/r/.git/worktrees/a/logs/HEAD"]), Nothing);
+        assert_eq!(
+            classify_admin_event(&event(notify::EventKind::Access(AccessKind::Any), &["/r/.git/HEAD"])),
+            Nothing
+        );
+        // What a commit or checkout writes.
+        assert_eq!(classify(&["/r/.git/HEAD"]), Refs);
+        assert_eq!(classify(&["/r/.git/refs/heads/main.lock"]), Refs);
+        assert_eq!(classify(&["/r/.git/worktrees/a/HEAD"]), Refs);
+        assert_eq!(classify(&["/r/.git/packed-refs"]), Refs);
+        // A branch may be called `index`; a repository may live under a `logs` folder.
+        assert_eq!(classify(&["/r/.git/refs/heads/index"]), Refs);
+        assert_eq!(classify(&["/home/logs/r/.git/HEAD"]), Refs);
+        // The set of checkouts.
+        assert_eq!(
+            classify_admin_event(&event(notify::EventKind::Create(CreateKind::Folder), &["/r/.git/worktrees"])),
+            WorktreeSet
+        );
+        assert_eq!(
+            classify_admin_event(&event(notify::EventKind::Remove(RemoveKind::Folder), &["/r/.git/worktrees/a"])),
+            WorktreeSet
+        );
+        assert_eq!(classify(&["/r/.git/worktrees/a/gitdir"]), WorktreeSet);
+        assert_eq!(classify(&["/r/.git/worktrees/a/locked"]), WorktreeSet);
+        // A checkout named `logs` or `index` is still one.
+        assert_eq!(classify(&["/r/.git/worktrees/logs"]), WorktreeSet);
+        assert_eq!(classify(&["/r/.git/worktrees/index"]), WorktreeSet);
+        // The strongest path of an event wins; an event without paths may hide anything.
+        assert_eq!(classify(&["/r/.git/index", "/r/.git/refs/heads/x"]), Refs);
+        assert_eq!(classify(&["/r/.git/HEAD", "/r/.git/worktrees/b"]), WorktreeSet);
+        assert_eq!(classify(&[]), WorktreeSet);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repeated_commits_wait_out_the_ref_change_spacing_and_share_one_sweep() {
+        let (_temp, manager, registry) = register_git_workspace();
+        let root = manager.repo_root().to_path_buf();
+        let spacing = Duration::from_millis(1500);
+        let (scanned_tx, mut scanned) = tokio::sync::mpsc::unbounded_channel();
+        let rescan = tokio::spawn(run_rescan_loop(registry.clone(), spacing, move |changes| {
+            // Stamped inside the loop, before it records when the sweep ended.
+            let _ = scanned_tx.send((Instant::now(), changes));
+        }));
+        let (baseline_at, baseline) = tokio::time::timeout(Duration::from_secs(30), scanned.recv())
+            .await
+            .expect("baseline sweep")
+            .expect("rescan loop running");
+        assert!(baseline.is_empty(), "baseline must be silent: {baseline:?}");
+
+        // An agent committing in a loop: every commit moves the branch tip.
+        for n in 0..5 {
+            std::fs::write(root.join("README.md"), format!("edit {n}\n")).unwrap();
+            git::run_git(&root, &["commit", "-qam", &format!("edit {n}")]).unwrap();
+        }
+
+        let (swept_at, changes) = tokio::time::timeout(spacing + Duration::from_secs(10), scanned.recv())
+            .await
+            .expect("moved refs still reach a sweep")
+            .expect("rescan loop running");
+        assert!(
+            swept_at.duration_since(baseline_at) >= spacing,
+            "a ref-only change swept {:?} after the previous sweep, inside the {spacing:?} spacing",
+            swept_at.duration_since(baseline_at)
+        );
+        // The first sweep after the commits is the one that reports them.
+        assert!(!changes.is_empty(), "the commits are reported by the first sweep after them");
+        assert!(
+            changes
+                .iter()
+                .all(|change| change.workspace_id == "ws-a" && change.kind == WorktreeChangeKind::Updated),
+            "{changes:?}"
+        );
+
+        rescan.abort();
     }
 
     /// Waits until a sweep reports `kind` for `slug`, at most until `deadline`.
@@ -1839,7 +2012,7 @@ mod tests {
         let (_temp, manager, registry) = register_git_workspace();
         let root = manager.repo_root().to_path_buf();
         let (scanned_tx, mut scanned) = tokio::sync::mpsc::unbounded_channel();
-        let rescan = tokio::spawn(run_rescan_loop(registry.clone(), move |changes| {
+        let rescan = tokio::spawn(run_rescan_loop(registry.clone(), WORKTREE_REF_SWEEP_SPACING, move |changes| {
             let _ = scanned_tx.send(changes);
         }));
 
@@ -1932,7 +2105,7 @@ mod tests {
     async fn a_workspace_registered_later_is_watched_without_waiting_for_the_safety_sweep() {
         let registry = WorkspaceRegistry::new();
         let (scanned_tx, mut scanned) = tokio::sync::mpsc::unbounded_channel();
-        let rescan = tokio::spawn(run_rescan_loop(registry.clone(), move |changes| {
+        let rescan = tokio::spawn(run_rescan_loop(registry.clone(), WORKTREE_REF_SWEEP_SPACING, move |changes| {
             let _ = scanned_tx.send(changes);
         }));
 
@@ -1956,6 +2129,77 @@ mod tests {
                 .await;
         assert_eq!(change.workspace_id, "ws-late");
 
+        rescan.abort();
+    }
+
+    /// Task-8 QA: the frontend's `worktree_changed` listener of a running app
+    /// hears about a checkout added by a plain `git worktree add` within 2s,
+    /// and the worktree list IPC the sidebar refreshes with then contains it.
+    /// Prints the measured latency for the evidence file.
+    #[cfg(feature = "desktop")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn qa_running_app_lists_an_external_worktree_within_two_seconds() {
+        use crate::ipc::worktree::{cmd_worktree_list, WORKTREE_CHANGED_EVENT};
+        use tauri::{Listener as _, Manager as _};
+        let (_temp, manager, registry) = register_git_workspace();
+        let root = manager.repo_root().to_path_buf();
+        let app = tauri::test::mock_builder()
+            .manage(registry.clone())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let (heard_tx, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        app.listen(WORKTREE_CHANGED_EVENT, move |event: tauri::Event| {
+            let _ = heard_tx.send((Instant::now(), event.payload().to_string()));
+        });
+        let (swept_tx, mut swept) = tokio::sync::mpsc::unbounded_channel();
+        let handle = app.handle().clone();
+        // The production loop and emitter; the sweep signal only tells the
+        // test when the silent baseline is in place.
+        let rescan = tokio::spawn(run_rescan_loop(registry.clone(), WORKTREE_REF_SWEEP_SPACING, move |changes| {
+            emit_detected_changes(&handle, changes);
+            let _ = swept_tx.send(());
+        }));
+        tokio::time::timeout(Duration::from_secs(30), swept.recv())
+            .await
+            .expect("baseline sweep")
+            .unwrap();
+
+        for slug in ["qa-external-1", "qa-external-2", "qa-external-3"] {
+            let checkout = root.join(slug);
+            let added = Instant::now();
+            git::run_git(&root, &["worktree", "add", "-b", slug, checkout.to_str().unwrap()]).unwrap();
+            let git_done = added.elapsed();
+            let heard_at = loop {
+                let (at, payload) = tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(added) + Duration::from_secs(2),
+                    heard.recv(),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("no worktree_changed for {slug} within 2s of git worktree add"))
+                .unwrap();
+                let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                if payload["worktree"]["slug"] == slug && payload["kind"] == "created" {
+                    assert_eq!(payload["workspaceId"], "ws-a", "{payload}");
+                    break at;
+                }
+            };
+            let listed = cmd_worktree_list(app.handle().clone(), app.state(), "ws-a".into())
+                .await
+                .unwrap();
+            let listed_at = added.elapsed();
+            assert!(
+                listed.iter().any(|worktree| worktree.path.ends_with(slug)),
+                "{slug} missing from the worktree list: {listed:?}"
+            );
+            assert!(listed_at < Duration::from_secs(2), "{slug} listed after {listed_at:?}");
+            println!(
+                "QA-RESCAN slug={slug} git_worktree_add_ms={} event_ms={} listed_ms={} listed_count={}",
+                git_done.as_millis(),
+                heard_at.duration_since(added).as_millis(),
+                listed_at.as_millis(),
+                listed.len()
+            );
+        }
         rescan.abort();
     }
 
