@@ -712,6 +712,41 @@ impl AuthorityState {
             .map(|lease| (lease.controller, lease.epoch))
     }
 
+    /// Pairs a controller the desktop user created themselves ("Attach agent to this tab"). The
+    /// click in app chrome is the approval a CLI pairing waits for, so no card is shown; the
+    /// controller still holds no origin grant until the user approves one.
+    pub fn pair_from_desktop(
+        &mut self,
+        controller: ControllerId,
+        label: &str,
+        secret: &str,
+    ) -> Result<(), AuthorityError> {
+        if secret.len() < MIN_SECRET_LEN {
+            return Err(AuthorityError::Forbidden { tool: None, reason: "controller secret is too short" });
+        }
+        if self.controllers.contains_key(&controller) {
+            return Err(AuthorityError::Forbidden { tool: None, reason: "this controller id is already paired" });
+        }
+        let label: String = label.chars().filter(|c| !c.is_control()).take(64).collect();
+        let label = if label.trim().is_empty() { "attached agent".to_string() } else { label };
+        self.controllers.insert(controller, ControllerRecord { label, digest: digest(secret), epoch: 1, revoked: false });
+        Ok(())
+    }
+
+    /// The desktop user hands a tab to one controller: a reclaim mark the user set is lifted
+    /// and the controller takes the tab's lease, replacing whichever controller held it.
+    pub fn hand_lease(&mut self, controller: ControllerId, browser_id: &str, now: Instant) -> Result<(), AuthorityError> {
+        match self.standing(&controller) {
+            ControllerStanding::Active { .. } => {}
+            ControllerStanding::Revoked => return Err(AuthorityError::Revoked { controller }),
+            ControllerStanding::Unpaired => return Err(AuthorityError::PairingRequired),
+        }
+        self.expire(now);
+        self.reclaimed.remove(browser_id);
+        self.leases.remove(browser_id);
+        self.take_lease(controller, browser_id, now)
+    }
+
     /// Enforces the obligations of an allowed request for a local controller. Desktop and
     /// remote principals are enforced by their own paths (implicit reclaim, driver broker).
     pub fn enforce(
@@ -1476,5 +1511,42 @@ mod tests {
         assert!(restored.has_grant(&id, "https://keep.test/", GrantScope::Read));
         assert!(restored.has_grant(&id, "https://old.test/", GrantScope::Interact), "older files without the kept-scope fields");
         assert!(!restored.has_grant(&id, "https://example.com/", GrantScope::Read));
+    }
+
+    #[test]
+    fn a_desktop_attach_pairs_without_a_card_but_grants_nothing_until_approved() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let id = ControllerId::generate();
+        assert!(state.pair_from_desktop(id, "Claude Code", "short").is_err());
+        state.pair_from_desktop(id, "Claude Code", SECRET).unwrap();
+        assert!(state.pair_from_desktop(id, "again", SECRET).is_err(), "an id pairs once");
+        assert!(state.pending_approvals(now).is_empty(), "the click is the approval: no card");
+        let principal = state.authenticate(&id.to_string(), SECRET).unwrap();
+        // Paired, yet an act on the tab's origin is still refused until a grant is approved.
+        assert!(act(&mut state, &principal, ORIGIN, now).is_err());
+        grant(&mut state, id, &[GrantScope::Interact], now);
+        act(&mut state, &principal, ORIGIN, now).unwrap();
+    }
+
+    #[test]
+    fn handing_a_lease_lifts_a_reclaim_and_replaces_the_holder() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let (other, _) = paired(&mut state, now);
+        state.lease_for_test(other, "b1", now).unwrap();
+        state.reclaim("b1");
+        let id = ControllerId::generate();
+        state.pair_from_desktop(id, "Codex", SECRET).unwrap();
+        state.hand_lease(id, "b1", now).unwrap();
+        assert_eq!(state.lease_holder("b1", now).map(|(holder, _)| holder), Some(id));
+        // A revoked controller (detach) loses the lease and cannot be handed one again.
+        assert!(state.revoke(&id, now));
+        assert_eq!(state.lease_holder("b1", now), None);
+        assert!(matches!(state.hand_lease(id, "b1", now), Err(AuthorityError::Revoked { .. })));
+        assert!(matches!(
+            state.hand_lease(ControllerId::generate(), "b1", now),
+            Err(AuthorityError::PairingRequired)
+        ));
     }
 }

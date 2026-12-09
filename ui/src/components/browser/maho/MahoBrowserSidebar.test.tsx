@@ -42,6 +42,7 @@ const toastMocks = vi.hoisted(() => ({
   info: vi.fn(),
 }));
 
+import { browserAgentAttachments, onBrowserAgentAction } from "../../../lib/browserAgentAttach";
 vi.mock("sonner", () => ({ toast: toastMocks, Toaster: () => null }));
 const lifecycleMock = vi.hoisted(() => ({ close: vi.fn(), create: vi.fn(), ensure: vi.fn() }));
 vi.mock("../../../lib/browserTauri", async (importOriginal) => ({
@@ -240,6 +241,35 @@ describe("Favorites grid", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Open GitHub" }));
     expect(onActivateTab).toHaveBeenCalledWith("github");
+  });
+
+  it("shows the attached agent on the row and routes the agent menu items to the shell", () => {
+    const store = makeStore();
+    addTab(store, "github", { title: "GitHub" });
+    const requests: unknown[] = [];
+    const stop = onBrowserAgentAction((detail) => requests.push(detail));
+    sidebar(store);
+    expect(screen.queryByTestId("maho-agent-attached-github")).toBeNull();
+
+    tabMenu("Today: GitHub", "agent-attach");
+    tabMenu("Today: GitHub", "agent-ask-selection");
+    const items = menuMock.open.mock.calls[menuMock.open.mock.calls.length - 1]![1] as { id?: string }[];
+    expect(items.map((item) => item.id)).toContain("agent-attach");
+
+    act(() => browserAgentAttachments.set({
+      browserId: "github", controllerId: "c1", agent: "codex", label: "Codex", backendSessionId: "b1", attachedAt: 1,
+    }));
+    expect(screen.getByTestId("maho-agent-attached-github")).toHaveTextContent("Codex attached");
+    tabMenu("Today: GitHub", "agent-detach");
+    const detachItems = menuMock.open.mock.calls[menuMock.open.mock.calls.length - 1]![1] as { id?: string; label?: string }[];
+    expect(detachItems.find((item) => item.id === "agent-detach")?.label).toBe("Detach Codex");
+    expect(requests).toEqual([
+      { browserId: "github", action: "attach" },
+      { browserId: "github", action: "ask-selection" },
+      { browserId: "github", action: "detach" },
+    ]);
+    stop();
+    act(() => browserAgentAttachments.reset());
   });
 
   it("moves a Today tab into Favorites from the row action", () => {

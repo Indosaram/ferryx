@@ -85,6 +85,13 @@ import { MahoLibraryMode } from "./MahoLibraryMode";
 import { MahoMiniPane } from "./MahoMiniPane";
 import { MahoNowPlayingCard } from "./MahoNowPlayingCard";
 import { MahoPageAgentPanel } from "./MahoPageAgentPanel";
+import {
+  browserAgentAttachments,
+  detachAgentFromBrowserTab,
+  onBrowserAgentAction,
+  readTabSelection,
+  selectionPrefill,
+} from "../../../lib/browserAgentAttach";
 import { MahoTabSwitcher, type MahoTabSwitcherDirection } from "./MahoTabSwitcher";
 import { activateMahoTab, closeMahoTab, tabNeedsSession } from "./mahoBrowserTabActions";
 import { sharedClosedTabStack } from "../../../lib/closedTabStack";
@@ -295,6 +302,11 @@ export function useMahoBrowserShell({
   const activeBrowserId = selectActiveBrowserId(state);
   const activeTab = activeBrowserId ? state.tabs[activeBrowserId] ?? null : null;
   const mruTabs = useMemo(() => selectMruTabs(state), [state]);
+  // The `@` picker's tabs: every open tab but the transient mini.
+  const openTabs = useMemo(
+    () => Object.values(state.tabs).filter((tab) => tab.browserId !== state.miniBrowserId),
+    [state.miniBrowserId, state.tabs],
+  );
   const miniBrowserId = state.miniBrowserId;
   const { settings: appearance } = useAppearanceSettings();
   const scheme: MahoScheme = useResolvedTheme(appearance.theme) === "light" ? "light" : "dark";
@@ -307,14 +319,28 @@ export function useMahoBrowserShell({
 
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [agentPanelOpen, setAgentPanelOpen] = useState(false);
-  const [pendingAgentPrompt, setPendingAgentPrompt] = useState<{ id: number; text: string } | null>(null);
+  const [pendingAgentPrompt, setPendingAgentPrompt] = useState<{ id: number; text: string; mentions?: string[] } | null>(null);
+  const [agentPrefill, setAgentPrefill] = useState<{ id: number; text: string } | null>(null);
   const agentPromptSeqRef = useRef(0);
-  const handleAskPage = useCallback((prompt: string) => {
+  const handleAskPage = useCallback((prompt: string, mentions?: string[]) => {
     const trimmed = prompt.trim();
     if (!trimmed) return;
     agentPromptSeqRef.current += 1;
     setAgentPanelOpen(true);
-    setPendingAgentPrompt({ id: agentPromptSeqRef.current, text: trimmed });
+    setPendingAgentPrompt({ id: agentPromptSeqRef.current, text: trimmed, ...(mentions?.length ? { mentions } : {}) });
+  }, []);
+  // "Ask agent about selection": the selection is read host-side on this explicit ask and put
+  // in the composer, so the user adds the question before anything is sent.
+  const askAboutSelection = useCallback(async (browserId: string | null) => {
+    if (!browserId) return;
+    const selection = await readTabSelection(browserId);
+    if (!selection) {
+      toast.info("Select some text on the page first");
+      return;
+    }
+    agentPromptSeqRef.current += 1;
+    setAgentPanelOpen(true);
+    setAgentPrefill({ id: agentPromptSeqRef.current, text: selectionPrefill(selection) });
   }, []);
   const [thumbnails, setThumbnails] = useState<Readonly<Record<string, string>>>({});
 
@@ -463,6 +489,35 @@ export function useMahoBrowserShell({
     },
     [activateTab, onRevealBrowser, store],
   );
+
+  // Tab rows and menus ask for an agent action on one tab.
+  useEffect(() => onBrowserAgentAction(({ browserId, action }) => {
+    if (action === "detach") {
+      void detachAgentFromBrowserTab(browserId).then((result) => {
+        if (!result.ok) toast.error(`${result.code}: ${result.message}`);
+      });
+      return;
+    }
+    activateTab(browserId);
+    if (action === "attach") setAgentPanelOpen(true);
+    else void askAboutSelection(browserId);
+  }), [activateTab, askAboutSelection]);
+
+  // An attachment whose controller was revoked elsewhere (Settings) no longer drives its tab.
+  useEffect(() => {
+    const revoked = new Set(activity.controllers.filter((controller) => controller.revoked).map((controller) => controller.id));
+    if (revoked.size > 0) browserAgentAttachments.dropControllers(revoked);
+  }, [activity.controllers]);
+
+  // A closed tab ends its attachment: the controller paired for it is revoked, the agent keeps running.
+  useEffect(() => {
+    for (const browserId of Object.keys(browserAgentAttachments.get())) {
+      if (state.tabs[browserId]) continue;
+      void detachAgentFromBrowserTab(browserId).then((result) => {
+        if (!result.ok) toast.error(`${result.code}: ${result.message}`);
+      });
+    }
+  }, [state.tabs]);
 
   const openCommandBar = useCallback((mode: MahoCommandBarMode) => {
     const current = store.getState();
@@ -763,8 +818,11 @@ export function useMahoBrowserShell({
             <MahoPageAgentPanel
               tab={activeTab}
               activity={activity}
+              tabs={openTabs}
               pendingPrompt={pendingAgentPrompt}
               onPendingPromptHandled={() => setPendingAgentPrompt(null)}
+              prefill={agentPrefill}
+              onPrefillHandled={() => setAgentPrefill(null)}
               onClose={() => setAgentPanelOpen(false)}
             />
           ) : miniBrowserId ? (
@@ -803,6 +861,8 @@ export function useMahoBrowserShell({
         commands={[
           { id: "new-tab", title: "New tab", run: handleNewTab },
           { id: "ask-agent", title: "Ask agent on this page", run: () => setAgentPanelOpen(true), movesFocus: !agentPanelOpen },
+          { id: "attach-agent", title: "Attach agent to this tab", run: () => setAgentPanelOpen(true), disabled: !activeBrowserId, movesFocus: !agentPanelOpen },
+          { id: "ask-selection", title: "Ask agent about selection", run: () => void askAboutSelection(activeBrowserId), disabled: !activeBrowserId, movesFocus: true },
           { id: "close-tab", title: "Close tab", run: closeActiveTab, disabled: !activeBrowserId, movesFocus: true },
           {
             id: "reopen-closed-tab",

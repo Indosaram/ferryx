@@ -30,6 +30,7 @@ import {
 } from "react";
 
 import { fuzzyMatchScore } from "../../../lib/browserHistory";
+import { activeMentionQuery, applyMention, filterMentionCandidates, resolveMentions } from "../../../lib/browserAgentAttach";
 import { focusAppWebview, focusBrowser } from "../../../lib/browserTauri";
 import {
   listHostHistory,
@@ -156,8 +157,11 @@ export type MahoCommandBarProps = {
    * so the address never opens outside that profile.
    */
   onNavigate: (url: string, target: MahoCommandBarTarget, profileId?: string) => void;
-  /** Dispatches an Ask Agent prompt attached to the active browser page. */
-  onAskPage?: (prompt: string) => void;
+  /**
+   * Dispatches an Ask Agent prompt attached to the active browser page, with the browser ids of
+   * the tabs `@`-mentioned in it.
+   */
+  onAskPage?: (prompt: string, mentions?: string[]) => void;
   activePageTitle?: string | null;
   activePageUrl?: string | null;
   /** The tab shown behind the bar: a close that navigates nowhere gives its page the keyboard back. */
@@ -359,6 +363,7 @@ export function MahoCommandBar({
   const [siteSearch, setSiteSearch] = useState<MahoSiteSearch | null>(null);
   const [askSubmode, setAskSubmode] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [askMentions, setAskMentions] = useState<BrowserStoreTab[]>([]);
   const askMode = Boolean(onAskPage) && (mode === "ask" || askSubmode || query.startsWith("?"));
   const commandsMode = !askMode && (mode === "commands" || query.startsWith(">"));
   const matchedSite = askMode || siteSearch || mode === "all-tabs" ? null : matchMahoSiteSearch(query, siteSearches);
@@ -389,7 +394,25 @@ export function MahoCommandBar({
         const prompt = query.replace(/^\?\s*/, "").trim();
         if (!prompt) return [];
         const pageLabel = activePageTitle?.trim() || (activePageUrl ? compactUrl(activePageUrl) : "Active page");
-        return [{
+        // `@` opens a picker of open tabs; choosing one mentions it instead of sending.
+        const mentionQuery = activeMentionQuery(query);
+        const mentionRows: MahoCommandBarResult[] = mentionQuery === null
+          ? []
+          : filterMentionCandidates(Object.values(tabs).filter((tab) => tab.browserId !== store.getState().miniBrowserId), mentionQuery, activeBrowserId ?? null, MAX_RESULTS)
+            .map((tab) => ({
+              id: `mention:${tab.browserId}`,
+              source: "tab" as const,
+              title: tab.title.trim() || compactUrl(tab.url),
+              subtitle: `Mention ${compactUrl(tab.url)}`,
+              url: tab.url,
+              browserId: tab.browserId,
+              favorite: false,
+              faviconUrl: tab.faviconUrl,
+              isSearch: false,
+              score: 0,
+              recency: 0,
+            }));
+        return [...mentionRows, {
           id: "action:ask-agent",
           source: "action",
           title: prompt,
@@ -420,7 +443,7 @@ export function MahoCommandBar({
         privateContext,
       });
     },
-    [activePageTitle, activePageUrl, activeSite, askMode, commands, commandsMode, history, matchedSite?.query, mode, privateContext, query, settings, siteSearch, siteUrl, spaces, tabs, tree.bookmarks],
+    [activeBrowserId, activePageTitle, activePageUrl, activeSite, askMode, commands, commandsMode, history, matchedSite?.query, mode, privateContext, query, settings, siteSearch, siteUrl, spaces, store, tabs, tree.bookmarks],
   );
 
   // Opening remembers who had focus and takes it. Kept on `open` alone so a second face
@@ -471,6 +494,7 @@ export function MahoCommandBar({
     setQuery(initialQuery ?? "");
     setSiteSearch(null);
     setAskSubmode(mode === "ask");
+    setAskMentions([]);
     setPickerOpen(false);
     setSelectedIndex(0);
   }, [initialQuery, mode, open]);
@@ -532,12 +556,23 @@ export function MahoCommandBar({
 
   const commit = useCallback((row: MahoCommandBarResult | undefined, target: MahoCommandBarTarget) => {
     if (!row) return;
+    if (row.id.startsWith("mention:") && row.browserId) {
+      const tab = tabs[row.browserId];
+      if (!tab) return;
+      setQuery((current) => applyMention(current, tab));
+      setAskMentions((current) => [...current, tab]);
+      setSelectedIndex(0);
+      inputRef.current?.focus();
+      return;
+    }
     if (row.id === "action:ask-agent") {
       const prompt = row.title.trim();
       if (!prompt || !onAskPage) return;
       navigatedRef.current = true;
+      const mentions = resolveMentions(prompt, askMentions).map((tab) => tab.browserId);
       onClose();
-      onAskPage(prompt);
+      if (mentions.length > 0) onAskPage(prompt, mentions);
+      else onAskPage(prompt);
       return;
     }
     if (row.commandId) {
@@ -567,7 +602,7 @@ export function MahoCommandBar({
     if (profileId) onNavigate(row.url, resolved, profileId);
     else onNavigate(row.url, resolved);
     onClose();
-  }, [commands, mode, onAskPage, onClose, onNavigate, onSelectOpenTab, privateContext, typedAddressKey]);
+  }, [askMentions, commands, mode, onAskPage, onClose, onNavigate, onSelectOpenTab, privateContext, tabs, typedAddressKey]);
 
   const handleKeyDown = useCallback((event: ReactKeyboardEvent<HTMLInputElement>) => {
     if (event.nativeEvent.isComposing) return;

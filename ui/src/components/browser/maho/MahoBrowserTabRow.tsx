@@ -7,10 +7,11 @@
 
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { CircleAlert, Globe, GripVertical, Minus, PanelRight, X } from "lucide-react";
+import { Bot, CircleAlert, Globe, GripVertical, Minus, PanelRight, X } from "lucide-react";
 import { useEffect, useId, useRef } from "react";
 import { toast } from "sonner";
 import { openNativePopupMenu } from "../../../lib/nativeMenu";
+import { requestBrowserAgentAction, useBrowserAgentAttachment } from "../../../lib/browserAgentAttach";
 
 import { browserStore, type BrowserStore, type BrowserStoreTab } from "../../../state/browserStore";
 import { activateMahoTab, addTabToFavorites, displayUrl, mahoDragId, moveTabToPinned, moveTabToToday, suspendMahoTab, tabErrorText, worktreeTagLabel } from "./mahoBrowserTabActions";
@@ -46,6 +47,7 @@ export function MahoBrowserTabRow({
   const worktree = tab.worktreeTag ? worktreeTagLabel(tab.worktreeTag) : null;
   const errorText = tabErrorText(tab);
   const errorTextId = useId();
+  const attachment = useBrowserAgentAttachment(tab.browserId);
 
   return (
     <div
@@ -72,12 +74,20 @@ export function MahoBrowserTabRow({
           { kind: "item", id: "pin", label: tab.section === "pinned" ? "Unpin to Today" : "Pin tab" },
           { kind: "item", id: "favorite", label: "Add to Favorites" },
           { kind: "separator" },
+          attachment
+            ? { kind: "item", id: "agent-detach", label: `Detach ${attachment.label}` }
+            : { kind: "item", id: "agent-attach", label: "Attach agent to this tab…" },
+          { kind: "item", id: "agent-ask-selection", label: "Ask agent about selection" },
+          { kind: "separator" },
           { kind: "item", id: "close", label: "Close tab" },
         ], { x: event.clientX, y: event.clientY }, (id) => {
           if (id === "pin") {
             if (tab.section === "pinned") moveTabToToday(store, tab.browserId);
             else moveTabToPinned(store, tab.browserId);
           } else if (id === "favorite") addTabToFavorites(store, tab.browserId);
+          else if (id === "agent-attach") requestBrowserAgentAction({ browserId: tab.browserId, action: "attach" });
+          else if (id === "agent-detach") requestBrowserAgentAction({ browserId: tab.browserId, action: "detach" });
+          else if (id === "agent-ask-selection") requestBrowserAgentAction({ browserId: tab.browserId, action: "ask-selection" });
           else if (id === "close") onClose?.(tab.browserId);
         }, controller.signal).catch(() => toast.error("Could not open tab menu"));
       }}
@@ -117,6 +127,16 @@ export function MahoBrowserTabRow({
           </span>
         ) : null}
         {tab.agentControlled ? <span className="maho-agent-badge" title="Agent controlled" aria-hidden="true" /> : null}
+        {attachment ? (
+          <span
+            className="maho-agent-attached"
+            title={`${attachment.label} is attached to this tab`}
+            data-testid={`maho-agent-attached-${tab.browserId}`}
+          >
+            <Bot aria-hidden="true" />
+            <span className="sr-only">{`${attachment.label} attached`}</span>
+          </span>
+        ) : null}
         {errorText ? (
           <span className="maho-tab-row__error" title={errorText} data-testid={`maho-tab-error-${tab.browserId}`} aria-hidden="true">
             <CircleAlert />
