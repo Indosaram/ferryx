@@ -1,0 +1,330 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test from "node:test";
+
+import { ProcessExecutionError, ProcessTimeoutError, runHostScript } from "./lib/release-hosts.mjs";
+import {
+  downloadRelayFile,
+  FILE_READ_CHUNK_BYTES,
+  FILE_WRITE_CHUNK_BYTES,
+  runRelayScript,
+  uploadRelayFile,
+} from "./lib/release-relay.mjs";
+
+const HOST = { ssh: "bb0c-test", platform: "linux", transport: "relay" };
+
+/**
+ * A local stand-in for the Ferryx daemon socket. Paired-host file operations act on this
+ * machine's filesystem and `agentControl send` runs the typed line with `sh -c`, so the
+ * client's run directory, wrapper and exit file go through real processes.
+ */
+async function startFakeDaemon(t, { online = true, authStatus = "paired", projects = [] } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "ferryx-relay-test-"));
+  const state = {
+    dir,
+    socketPath: join(dir, "d.sock"),
+    runDirBase: join(dir, "run"),
+    remoteDir: join(dir, "remote"),
+    projects: [...projects],
+    revision: 1,
+    sessions: new Set(),
+    kinds: [],
+    corruptWrite: false,
+    corruptRead: false,
+  };
+  mkdirSync(state.runDirBase);
+  mkdirSync(state.remoteDir);
+  const host = { hostId: "host-1", generation: 4, displayLabel: "bb0c-test", machineId: "machine-1", authStatus, online };
+
+  const ok = (data) => ({ type: "pairedHostOperationOk", response: { result: { data } } });
+  const refuse = (code, message = code) => ({
+    type: "pairedHostOperationError",
+    error: { code: "HOST_ERROR", message, machineError: { code, message } },
+  });
+  const run = (line) =>
+    new Promise((resolveRun) => {
+      const child = spawn("sh", ["-c", line], { stdio: "ignore" });
+      child.on("close", resolveRun);
+    });
+
+  async function operate(operation) {
+    state.kinds.push(operation.kind);
+    switch (operation.kind) {
+      case "projects":
+        return ok({ projects: state.projects, revision: String(state.revision) });
+      case "registerProject": {
+        const project = { repoRoot: operation.request.repoPath, remoteWorkspaceId: "ws-tmp" };
+        state.projects.push(project);
+        state.revision += 1;
+        return ok(project);
+      }
+      case "unregisterProject":
+        assert.equal(operation.request.expectedRevision, String(state.revision));
+        state.projects = state.projects.filter((p) => p.remoteWorkspaceId !== operation.workspaceId);
+        state.revision += 1;
+        return ok({});
+      case "createSession": {
+        const sessionId = `session-${state.sessions.size + 1}`;
+        state.sessions.add(sessionId);
+        return ok({ target: { sessionId, daemonEpoch: "epoch-1" } });
+      }
+      case "closeSession":
+        state.sessions.delete(operation.sessionId);
+        return ok({});
+      case "agentControl":
+        if (operation.op.op === "send") await run(operation.op.text);
+        return ok({});
+      case "fileWrite": {
+        const { path, uploadId, offset, totalBytes, data } = operation.request;
+        const bytes = Buffer.from(data, "base64");
+        if (bytes.length > FILE_WRITE_CHUNK_BYTES) return refuse("TOO_LARGE");
+        if (!existsSync(dirname(path))) return refuse("NOT_FOUND");
+        if (state.corruptWrite && offset > 0) {
+          state.corruptWrite = false;
+          bytes[0] ^= 0xff;
+        }
+        const partial = join(dirname(path), `.${uploadId}.partial`);
+        const fd = openSync(partial, offset === 0 ? "w" : "r+");
+        writeSync(fd, bytes, 0, bytes.length, offset);
+        closeSync(fd);
+        const complete = offset + bytes.length === totalBytes;
+        if (complete) renameSync(partial, path);
+        return ok({ path, offset, complete });
+      }
+      case "fileRead": {
+        const { path, offset, length } = operation.request;
+        if (!existsSync(path)) return refuse("NOT_FOUND");
+        const all = readFileSync(path);
+        const page = Buffer.from(all.subarray(offset, offset + Math.min(length, FILE_READ_CHUNK_BYTES)));
+        if (state.corruptRead && offset > 0 && page.length > 0) {
+          state.corruptRead = false;
+          page[0] ^= 0xff;
+        }
+        const { mtimeMs } = statSync(path);
+        return ok({
+          resolvedPath: path,
+          totalBytes: all.length,
+          offset,
+          data: page.toString("base64"),
+          eof: offset + page.length >= all.length,
+          version: `${all.length}-${mtimeMs}`,
+        });
+      }
+      default:
+        return refuse("UNSUPPORTED");
+    }
+  }
+
+  async function reply(message) {
+    switch (message.type) {
+      case "handshake":
+        return { type: "handshakeOk" };
+      case "pairedHostList":
+        return { type: "pairedHostListOk", hosts: [host] };
+      case "pairedHostOperation":
+        assert.equal(message.request.hostId, host.hostId);
+        assert.equal(message.request.generation, host.generation);
+        return operate(message.request.operation);
+      default:
+        return { type: "error", message: `unexpected ${message.type}` };
+    }
+  }
+
+  const server = net.createServer((socket) => {
+    let buffer = "";
+    let queue = Promise.resolve();
+    socket.setEncoding("utf8");
+    socket.on("error", () => {});
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      let newline;
+      while ((newline = buffer.indexOf("\n")) >= 0) {
+        const message = JSON.parse(buffer.slice(0, newline));
+        buffer = buffer.slice(newline + 1);
+        queue = queue.then(async () => {
+          const response = await reply(message);
+          if (!socket.destroyed) socket.write(`${JSON.stringify(response)}\n`);
+        });
+      }
+    });
+  });
+  await new Promise((resolveListen) => server.listen(state.socketPath, resolveListen));
+  t.after(async () => {
+    await new Promise((resolveClose) => server.close(resolveClose));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return state;
+}
+
+const relayOptions = (daemon, extra = {}) => ({
+  socketPath: daemon.socketPath,
+  runDirBase: daemon.runDirBase,
+  pollIntervalMs: 5,
+  ...extra,
+});
+
+function assertCleanedUp(daemon) {
+  assert.deepEqual(readdirSync(daemon.runDirBase), [], "run directory left behind");
+  assert.equal(daemon.sessions.size, 0, "session left open");
+}
+
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+test("runRelayScript: returns output and propagates the remote exit code", async (t) => {
+  const daemon = await startFakeDaemon(t);
+  const logFile = join(daemon.dir, "logs", "run.log");
+
+  const success = await runRelayScript(HOST, "echo out\necho err >&2\n", relayOptions(daemon));
+  assert.deepEqual(success, { stdout: "out\n", stderr: "err\n", exitCode: 0 });
+
+  await assert.rejects(
+    runRelayScript(HOST, "echo partial\necho broke >&2\nexit 7\n", relayOptions(daemon, { logFile })),
+    (error) => {
+      assert.ok(error instanceof ProcessExecutionError);
+      assert.equal(error.exitCode, 7);
+      assert.equal(error.stdout, "partial\n");
+      assert.equal(error.stderr, "broke\n");
+      assert.match(error.message, /exit code 7: relay bb0c-test bash/);
+      return true;
+    },
+  );
+  assert.match(readFileSync(logFile, "utf8"), /broke/);
+
+  // The host had no /tmp project, so each run registered one and removed it again.
+  assert.deepEqual(daemon.projects, []);
+  assert.equal(daemon.kinds.filter((kind) => kind === "registerProject").length, 2);
+  assert.equal(daemon.kinds.filter((kind) => kind === "unregisterProject").length, 2);
+  assertCleanedUp(daemon);
+});
+
+test("runRelayScript: reuses an existing /tmp project without unregistering it", async (t) => {
+  const project = { repoRoot: "/tmp", remoteWorkspaceId: "ws-existing" };
+  const daemon = await startFakeDaemon(t, { projects: [project] });
+
+  await runRelayScript(HOST, "true\n", relayOptions(daemon));
+
+  assert.deepEqual(daemon.projects, [project]);
+  assert.equal(daemon.kinds.includes("registerProject"), false);
+  assert.equal(daemon.kinds.includes("unregisterProject"), false);
+  assertCleanedUp(daemon);
+});
+
+test("runRelayScript: a timeout stops the remote run and reports ProcessTimeoutError", async (t) => {
+  const daemon = await startFakeDaemon(t);
+
+  await assert.rejects(
+    runRelayScript(HOST, "echo started\nsleep 30\n", relayOptions(daemon, { timeoutMs: 300 })),
+    (error) => {
+      assert.ok(error instanceof ProcessTimeoutError);
+      assert.equal(error.timeoutMs, 300);
+      return true;
+    },
+  );
+  assertCleanedUp(daemon);
+});
+
+test("runHostScript: a linux host with relay transport runs through the relay", async (t) => {
+  const daemon = await startFakeDaemon(t);
+
+  await assert.rejects(
+    runHostScript(HOST, { posix: "exit 3\n" }, { timeoutMs: 30000, relay: relayOptions(daemon) }),
+    (error) => error instanceof ProcessExecutionError && error.exitCode === 3,
+  );
+  assertCleanedUp(daemon);
+});
+
+test("uploadRelayFile/downloadRelayFile: chunked round trip keeps every byte", async (t) => {
+  const daemon = await startFakeDaemon(t);
+  const content = randomBytes(FILE_READ_CHUNK_BYTES * 3 + FILE_WRITE_CHUNK_BYTES * 2 + 123);
+  const local = join(daemon.dir, "bundle.bin");
+  writeFileSync(local, content);
+  const remote = join(daemon.remoteDir, "bundle.bin");
+
+  const uploaded = await uploadRelayFile(HOST, local, remote, relayOptions(daemon, { parallel: 3 }));
+  assert.deepEqual(uploaded, { bytes: content.length, sha256: sha256(content) });
+  assert.ok(readFileSync(remote).equals(content));
+
+  const back = join(daemon.dir, "back.bin");
+  const downloaded = await downloadRelayFile(HOST, remote, back, relayOptions(daemon, { parallel: 3 }));
+  assert.deepEqual(downloaded, { bytes: content.length, sha256: sha256(content) });
+  assert.ok(readFileSync(back).equals(content));
+
+  const empty = join(daemon.dir, "empty.bin");
+  writeFileSync(empty, "");
+  await uploadRelayFile(HOST, empty, join(daemon.remoteDir, "empty.bin"), relayOptions(daemon));
+  assert.equal(readFileSync(join(daemon.remoteDir, "empty.bin")).length, 0);
+  assertCleanedUp(daemon);
+});
+
+test("uploadRelayFile/downloadRelayFile: a sha256 mismatch fails and publishes nothing locally", async (t) => {
+  const daemon = await startFakeDaemon(t);
+  const content = randomBytes(FILE_READ_CHUNK_BYTES * 2 + 77);
+  const local = join(daemon.dir, "artifact.bin");
+  writeFileSync(local, content);
+
+  daemon.corruptWrite = true;
+  await assert.rejects(
+    uploadRelayFile(HOST, local, join(daemon.remoteDir, "artifact.bin"), relayOptions(daemon)),
+    /Relay upload to 'bb0c-test' is corrupt/,
+  );
+
+  const remote = join(daemon.remoteDir, "good.bin");
+  writeFileSync(remote, content);
+  const outDir = join(daemon.dir, "out");
+  mkdirSync(outDir);
+  daemon.corruptRead = true;
+  await assert.rejects(
+    downloadRelayFile(HOST, remote, join(outDir, "good.bin"), relayOptions(daemon)),
+    /Relay download from 'bb0c-test' is corrupt/,
+  );
+  assert.deepEqual(readdirSync(outDir), [], "a corrupt download must leave no file or partial behind");
+  assertCleanedUp(daemon);
+});
+
+test("relay transport: an offline or unknown host is an error naming it", async (t) => {
+  const offline = await startFakeDaemon(t, { online: false });
+  await assert.rejects(
+    runRelayScript(HOST, "true\n", relayOptions(offline)),
+    (error) => error instanceof ProcessExecutionError && /Relay host 'bb0c-test' is offline/.test(error.message),
+  );
+  const local = join(offline.dir, "x.bin");
+  writeFileSync(local, "x");
+  await assert.rejects(
+    uploadRelayFile(HOST, local, join(offline.remoteDir, "x.bin"), relayOptions(offline)),
+    /Relay host 'bb0c-test' is offline/,
+  );
+  await assert.rejects(
+    runRelayScript({ ...HOST, ssh: "someone-else" }, "true\n", relayOptions(offline)),
+    /Relay host 'someone-else' is not paired with the local Ferryx daemon/,
+  );
+  assert.equal(offline.kinds.length, 0, "no operation may reach a host that is not usable");
+
+  const unpaired = await startFakeDaemon(t, { authStatus: "revoked" });
+  await assert.rejects(
+    runRelayScript(HOST, "true\n", relayOptions(unpaired)),
+    /Relay host 'bb0c-test' is not paired \(authStatus revoked\)/,
+  );
+
+  await assert.rejects(
+    runRelayScript(HOST, "true\n", relayOptions(offline, { socketPath: join(offline.dir, "missing.sock") })),
+    /Cannot reach the local Ferryx daemon/,
+  );
+});

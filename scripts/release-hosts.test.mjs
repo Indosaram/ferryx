@@ -315,6 +315,47 @@ test("validateHostConfig: validates expectedTools schema", () => {
   );
 });
 
+test("validateHostConfig: accepts relay transport on the linux host only", () => {
+  const defaults = validateHostConfig(makeValidConfig());
+  assert.equal(defaults.hosts.omaki.transport, "ssh");
+  assert.equal("transport" in defaults.hosts["maho-win"], false);
+  assert.equal("transport" in defaults.hosts.macbook, false);
+
+  const relay = makeValidConfig();
+  relay.hosts.omaki.ssh = "bb0cbcf0d1d3";
+  relay.hosts.omaki.transport = "relay";
+  const normalized = validateHostConfig(relay);
+  assert.equal(normalized.hosts.omaki.transport, "relay");
+  assert.equal(normalized.hosts.omaki.ssh, "bb0cbcf0d1d3");
+  assert.ok(Object.isFrozen(normalized.hosts.omaki));
+
+  const byMachineId = makeValidConfig();
+  byMachineId.hosts.omaki.ssh = "954f96e7-ba15-45a5-97b0-39ab300c379c";
+  byMachineId.hosts.omaki.transport = "relay";
+  assert.equal(validateHostConfig(byMachineId).hosts.omaki.ssh, "954f96e7-ba15-45a5-97b0-39ab300c379c");
+
+  const explicitSsh = makeValidConfig();
+  explicitSsh.hosts.omaki.transport = "ssh";
+  assert.equal(validateHostConfig(explicitSsh).hosts.omaki.transport, "ssh");
+
+  const badValue = makeValidConfig();
+  badValue.hosts.omaki.transport = "tailscale";
+  assert.throws(() => validateHostConfig(badValue), /Host 'omaki' transport must be one of ssh, relay, got 'tailscale'/);
+
+  const onWindows = makeValidConfig();
+  onWindows.hosts["maho-win"].transport = "relay";
+  assert.throws(() => validateHostConfig(onWindows), /transport is only permitted on the linux host, got on 'maho-win'/);
+
+  const onMac = makeValidConfig();
+  onMac.hosts.macbook.transport = "ssh";
+  assert.throws(() => validateHostConfig(onMac), /transport is only permitted on the linux host, got on 'macbook'/);
+
+  const badLabel = makeValidConfig();
+  badLabel.hosts.omaki.ssh = "paired host with spaces";
+  badLabel.hosts.omaki.transport = "relay";
+  assert.throws(() => validateHostConfig(badLabel), /Invalid SSH destination for host 'omaki'/);
+});
+
 // ---------------------------------------------------------------------------
 // 2. Shell Quoting Tests
 // ---------------------------------------------------------------------------

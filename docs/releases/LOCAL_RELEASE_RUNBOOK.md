@@ -137,6 +137,33 @@ with a stderr warning rather than aborting `prepare`. Never put credentials, tok
 private keys, or credential-file paths in the config, plan, receipts, command arguments, or logs;
 the config parser rejects credential-like fields and values.
 
+### Linux host over the Ferryx relay
+
+A Linux build host that has no SSH but is paired with this Mac's Ferryx daemon can be used by
+adding `"transport": "relay"` to the `omaki` entry (the only host that accepts `transport`;
+the default is `"ssh"`). `ssh` then names the paired host's `displayLabel` or `machineId` as
+shown by `ferryx-cli remote hosts --json`:
+
+```json
+"omaki": {
+  "ssh": "bb0cbcf0d1d3",
+  "transport": "relay",
+  "platform": "linux",
+  "root": "/home/user/ferryx-releases",
+  "minFreeBytes": 21474836480,
+  "path": "/opt/cargo/bin:/opt/bun/bin:/opt/zig-x86_64-linux-0.17.0"
+}
+```
+
+`scripts/lib/release-relay.mjs` talks to the local daemon socket (`/tmp/ferryx-$UID/daemon.sock`
+or `$FERRYX_RUNTIME_DIR`) and uses only the paired file and terminal operations, so hosts that do
+not advertise `execV1` work too. Each probe or build script is uploaded into a private `0700`
+directory under the host's `/tmp`, started in a terminal session, and its exit status, stdout and
+stderr are read back; the session, the directory and any `/tmp` project registration it made are
+removed afterwards. Bundles and artifacts move in 32 KiB write / 256 KiB read chunks over parallel
+connections and are checked by size and sha256 against `sha256sum` on the host. Expect roughly
+1-2 MiB/s up and 3 MiB/s down. A host that is offline or not paired fails preflight by name.
+
 Preserve continuity with the updater public key already committed at
 `src-tauri/tauri.conf.json` and with the established macOS Developer ID identity. Moving releases
 off CI is not a reason to rotate either identity. Key rotation is a separate migration project.

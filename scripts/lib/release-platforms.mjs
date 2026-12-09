@@ -25,6 +25,7 @@ import {
   quoteSh,
   quotePowerShell,
 } from "./release-hosts.mjs";
+import { downloadRelayFile, uploadRelayFile } from "./release-relay.mjs";
 import { verifyMinisign } from "./minisign-verify.mjs";
 import {
   assertDsymGate,
@@ -2344,9 +2345,18 @@ export async function buildHost({
           powershell: `$ErrorActionPreference = 'Stop'\nif (-not (Test-Path ${quotePowerShell(hostConfig.root)})) { New-Item -ItemType Directory -Path ${quotePowerShell(hostConfig.root)} -Force | Out-Null }\nNew-Item -ItemType Directory -Path ${quotePowerShell(workspaceDir)} | Out-Null`,
         }, { timeoutMs: 10000 });
       }
-      await runProcess(scpCommand, [...sshArgs, sourceBundlePath, ghosttyBundlePath, bundleTarget], {
-        timeoutMs: transferTimeoutMs,
-      });
+      const relay = hostConfig.platform === "linux" && hostConfig.transport === "relay";
+      if (relay) {
+        for (const bundlePath of [sourceBundlePath, ghosttyBundlePath]) {
+          await uploadRelayFile(hostConfig, bundlePath, `${workspaceDir}/${basename(bundlePath)}`, {
+            timeoutMs: transferTimeoutMs,
+          });
+        }
+      } else {
+        await runProcess(scpCommand, [...sshArgs, sourceBundlePath, ghosttyBundlePath, bundleTarget], {
+          timeoutMs: transferTimeoutMs,
+        });
+      }
 
       if (hostConfig.platform === "linux") {
         const script = createLinuxBuildScript({ workspaceDir, plan, hostConfig });
@@ -2357,6 +2367,12 @@ export async function buildHost({
         );
         toolchains = parseBuildResult(result.stdout);
         for (const name of ["Ferryx_amd64.AppImage", "Ferryx_amd64.deb", "ferryx-cli-linux-amd64", "ferryx-cli-linux-amd64.tar.gz", "ferryx-rd-client-linux-amd64"]) {
+          if (relay) {
+            await downloadRelayFile(hostConfig, `${workspaceDir}/out/${name}`, join(artifactsOutDir, name), {
+              timeoutMs: transferTimeoutMs,
+            });
+            continue;
+          }
           await runProcess(scpCommand, [...sshArgs, `${hostConfig.ssh}:${workspaceDir}/out/${name}`, artifactsOutDir], {
             timeoutMs: transferTimeoutMs,
           });
