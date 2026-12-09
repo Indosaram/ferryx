@@ -2770,3 +2770,88 @@ fn helper_worktree_create_uses_the_shared_layout_and_accepts_old_requests() {
     // Anything else resolves exactly as requested.
     assert_eq!(resolve_managed_worktree_rel(repo, "src"), repo.join("src"));
 }
+
+/// Remote panes are rendered by the same libghostty-vt engine as local ones, so their
+/// shells must advertise the image/color capabilities local panes get; a client-sent value
+/// still wins.
+#[test]
+fn remote_pane_env_advertises_terminal_capabilities() {
+    let mut cmd = CommandBuilder::new("/bin/sh");
+    cmd.env_remove("TERM_PROGRAM");
+    cmd.env_remove("PI_IMAGE_PROTOCOL");
+    apply_terminal_capability_env(&mut cmd);
+    assert_eq!(cmd.get_env("TERM_PROGRAM").and_then(|v| v.to_str()), Some("ghostty"));
+    assert_eq!(cmd.get_env("PI_IMAGE_PROTOCOL").and_then(|v| v.to_str()), Some("kitty"));
+    assert_eq!(cmd.get_env("COLORTERM").and_then(|v| v.to_str()), Some("truecolor"));
+
+    let mut cmd = CommandBuilder::new("/bin/sh");
+    cmd.env("TERM_PROGRAM", "my-terminal");
+    cmd.env("PI_IMAGE_PROTOCOL", "none");
+    apply_terminal_capability_env(&mut cmd);
+    assert_eq!(cmd.get_env("TERM_PROGRAM").and_then(|v| v.to_str()), Some("my-terminal"));
+    assert_eq!(cmd.get_env("PI_IMAGE_PROTOCOL").and_then(|v| v.to_str()), Some("none"));
+}
+
+/// End to end through `pty.spawn`: the shell of a remote pane sees the image/color
+/// capabilities, and a value the client sends in `env` is kept.
+#[test]
+fn ssh_pane_shell_sees_terminal_capabilities() {
+    let runtime_dir = tempfile::tempdir().unwrap();
+    let project_dir = tempfile::tempdir().unwrap();
+    let runtime = make_runtime(&runtime_dir, "tok-caps");
+    register_project(&runtime, "tok-caps", "p-caps", project_dir.path()).unwrap();
+
+    for (client_env, want_program) in [
+        (json!({}), None),
+        (json!({ "TERM_PROGRAM": "my-terminal" }), Some("my-terminal")),
+    ] {
+        let (prog, args) = shell_program_and_args();
+        let spawn = runtime
+            .handle(Request {
+                protocol: 1,
+                token: "tok-caps".to_string(),
+                op: "pty.spawn".to_string(),
+                params: json!({
+                    "projectId": "p-caps",
+                    "program": prog,
+                    "args": args,
+                    "env": client_env,
+                }),
+            })
+            .unwrap();
+        let target = spawn["target"].clone();
+        let mut cursor = "0".to_string();
+        initialize_terminal(&runtime, "tok-caps", &target, &mut cursor);
+
+        let probe = if cfg!(windows) {
+            "echo CAPS:%PI_IMAGE_PROTOCOL%:%COLORTERM%:%TERM_PROGRAM%:END\r\n"
+        } else {
+            "echo \"CAPS:$PI_IMAGE_PROTOCOL:$COLORTERM:$TERM_PROGRAM:END\"\n"
+        };
+        runtime
+            .handle(Request {
+                protocol: 1,
+                token: "tok-caps".to_string(),
+                op: "pty.write".to_string(),
+                params: json!({ "target": target, "text": probe }),
+            })
+            .unwrap();
+        // The typed command echoes back with `$`/`%` names; only the shell's own output
+        // line carries the expanded values.
+        let program = want_program.map(str::to_owned).unwrap_or_else(|| {
+            std::env::var("TERM_PROGRAM").unwrap_or_else(|_| "ghostty".to_owned())
+        });
+        let needle = format!("CAPS:kitty:truecolor:{program}:END");
+        read_until(&runtime, "tok-caps", &target, &mut cursor, &needle, Duration::from_secs(5))
+            .unwrap();
+
+        runtime
+            .handle(Request {
+                protocol: 1,
+                token: "tok-caps".to_string(),
+                op: "pty.stop".to_string(),
+                params: json!({ "target": target }),
+            })
+            .unwrap();
+    }
+}
