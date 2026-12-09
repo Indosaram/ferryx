@@ -914,9 +914,9 @@ mod tests {
 
     #[test]
     fn a_manifest_signed_with_the_release_key_verifies_with_the_shipped_key() {
-        // Written by `release-engine.mjs manifest` over CI-built engine zips and signed with the
-        // release private key (which stays off the repository); checked against the compiled-in
-        // public key only.
+        // The published browser-engine-156.2.0-ferryx.2 manifest, signed by `release-engine.mjs
+        // manifest` with the release private key (which stays off the repository); checked
+        // against the compiled-in public key only.
         let manifest = include_bytes!("fixtures/engine-release/manifest.json");
         let signature = include_str!("fixtures/engine-release/manifest.json.sig");
         let shipped: Vec<VerifyingKey> = TRUSTED_MANIFEST_KEYS.iter().filter_map(|key| parse_public_key(key)).collect();

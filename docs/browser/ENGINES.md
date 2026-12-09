@@ -32,11 +32,13 @@ Once the engine is installed, new tabs use it. Tabs that are already open keep t
 
 ### Measured sizes
 
+Published `156.2.0-ferryx.2` archives; on disk is the unpacked size of the zip entries.
+
 | OS | Download | On disk |
 | --- | --- | --- |
-| macOS | about 150 MB zip | about 332 MB |
-| Windows | not recorded | about 459 MB, 240 files |
-| Linux | not recorded | not recorded |
+| macOS | 149.6 MB zip | 345.7 MB, 517 files |
+| Windows | 189.7 MB zip | 437.3 MB, 240 files |
+| Linux x86_64 | 375.5 MB zip | 1.59 GB, 233 files; `libcef.so` alone is 1.48 GB |
 
 ### Update model
 
@@ -54,7 +56,7 @@ The Store package can't take the engine the way the direct download does without
 
 | Path | How | Status |
 | --- | --- | --- |
-| Runtime download (chosen) | The same Settings > Browser > Chromium Engine download as the direct build: the user asks for it, the manifest is ed25519-signed, the archive is sha256-checked, and the engine lands in the app's data dir, never in the package's install dir. The Store listing names the optional Chromium engine and the download, so the function doesn't change behind the user's back | Same code as the direct build. Needs a release key in `TRUSTED_MANIFEST_KEYS` and the published manifest, the same as the direct build |
+| Runtime download (chosen) | The same Settings > Browser > Chromium Engine download as the direct build: the user asks for it, the manifest is ed25519-signed, the archive is sha256-checked, and the engine lands in the app's data dir, never in the package's install dir. The Store listing names the optional Chromium engine and the download, so the function doesn't change behind the user's back | Same code as the direct build. The release key is in `TRUSTED_MANIFEST_KEYS` and the manifest is published (see Published releases) |
 | MSIX optional package | Ship the engine as an optional package in a related set with the main package, so the Store installs and updates it | Not built. An optional package that runs code must be in a related set, and submitting optional packages or related sets to the Store needs Microsoft's approval. Revisit if certification rejects the runtime download |
 
 Store policy 10.2.1 requires a browsing product to use Chromium or Gecko no more than 2 major versions behind upstream. The system webview (WebView2) is Chromium-based and updated by Windows. The pinned engine (CEF 156) has to be re-pinned in step with Chromium releases, which happens through the update model above.
@@ -99,7 +101,7 @@ Limits of the re-fetch: it is a second request, so a one-time URL or a POST-only
 | User agent | Safari UA, no Chrome token | Engine default, not spoofed | Chrome UA with the installed WebView2 major version | Engine default, not spoofed | WebKitGTK Safari UA, no Chrome token | Engine default, not spoofed |
 | Local `file://` types | html, htm, xhtml, pdf, png, jpg, jpeg, gif, webp, txt, md and json (no svg), on every engine (`LOCAL_FILE_EXTENSIONS` in `src-tauri/src/browser/security.rs`) | Same | Same | Same | Same | Same |
 | Named profiles | No, macOS WebKit rejects them | Yes, `browser-cef/<profile>` | Yes | Yes, `browser-cef/<profile>` | Yes | Yes, `browser-cef/<profile>` |
-| Sandbox | Not verified | Not verified, engine is ad-hoc signed and needs a separately signed app | Not verified | Yes, after the AppContainer read grant | Not verified | Namespace sandbox where user namespaces are allowed, otherwise off (see Linux) |
+| Sandbox | Not verified | Not verified; the engine is now Developer ID signed and notarized, but the sandbox has not been checked | Not verified | Yes, after the AppContainer read grant | Not verified | Namespace sandbox where user namespaces are allowed, otherwise off (see Linux) |
 
 ### Linux
 
@@ -115,7 +117,20 @@ The `.deb` declares `libxtst6`, which the engine needs for input.
 
 ### macOS signing
 
-The macOS engine is ad-hoc signed today. A Developer ID signed engine app, with the JIT entitlement, is still to be packaged.
+The published macOS engines (`156.2.0-ferryx.1` and `156.2.0-ferryx.2`, built 2026-12-09) are signed with `Developer ID Application: Indo Yoon (5DUM8WPB4C)` under the hardened runtime, notarized, and stapled. `spctl --assess --type execute` on the app unpacked from the published zip reports `accepted, source=Notarized Developer ID`. The outer app carries `scripts/browser-engine/entitlements/engine.plist` (allow-jit, allow-unsigned-executable-memory, audio-input, camera) and each helper app carries `helper.plist` (allow-jit, allow-unsigned-executable-memory).
+
+### Windows and Linux signing
+
+The published Windows engines are not Authenticode-signed: the build host has no code-signing certificate, and `engine-windows-x86_64.json` records `"codeSigned": false`. Linux engines are never code-signed. On both, integrity comes from the ed25519-signed manifest's sha256 and size, which the app checks before it unpacks anything.
+
+### Published releases
+
+| Release | For apps with `ENGINE_VERSION` | Platforms |
+| --- | --- | --- |
+| [`browser-engine-156.2.0-ferryx.1`](https://github.com/Indosaram/ferryx/releases/tag/browser-engine-156.2.0-ferryx.1) | `156.2.0-ferryx.1` (v2026.1203.1 and earlier); engine built from the `v2026.1203.1` source | macos-aarch64, windows-x86_64, linux-x86_64 |
+| [`browser-engine-156.2.0-ferryx.2`](https://github.com/Indosaram/ferryx/releases/tag/browser-engine-156.2.0-ferryx.2) | `156.2.0-ferryx.2` (main after v2026.1203.1) | macos-aarch64, windows-x86_64, linux-x86_64 |
+
+Both manifests are signed with the release key created on 2026-11-02, the one already in `TRUSTED_MANIFEST_KEYS` (`E4hDSjwJ9pydchacNAataX+j2/nWHaZ3csiXV7VrTKs=`), so shipped apps accept them without a key change. No `linux-aarch64` engine is published (there is no aarch64 Linux build host). On that platform Settings still offers the download, and the install stops with `Unsupported { platform: "linux-aarch64" }` because the manifest has no entry for it; tabs keep using WebKitGTK.
 
 ## Extensions
 
@@ -176,8 +191,9 @@ engine is their in-app path. Cancelling any handoff leaves the original tab as i
 
 - Linux on native Wayland: no in-pane Chromium (see Linux).
 - Chromium tabs: no typed load-error codes. Certificate and HTTP/proxy auth challenges need engine `156.2.0-ferryx.2`; a tab on an installed `ferryx.1` gets Chromium's defaults.
-- Developer ID signing of the downloaded macOS engine.
-- The release manifest asset: `MANIFEST_URL` points at the `browser-engine-156.2.0-ferryx.2` GitHub release, which isn't published yet.
+- The Windows engine is not Authenticode-signed (no certificate on the build host).
+- No `linux-aarch64` engine is published.
+- The Linux engine is large: `libcef.so` is 1.48 GB unpacked and the zip is 375 MB.
 
 ## Source
 
