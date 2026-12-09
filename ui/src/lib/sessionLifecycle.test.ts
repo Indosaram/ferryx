@@ -40,7 +40,6 @@ describe("sessionLifecycle", () => {
   it("EOF listener mutation cannot notify removed or newly registered owners", async () => {
     const terminalEvents = new TerminalEventBus();
     let deliver: ((payload: TerminalLifecyclePayload) => void) | undefined;
-    vi.spyOn(tauri, "onTerminalOutput").mockResolvedValue(() => {});
     vi.spyOn(tauri, "onTerminalLifecycle").mockImplementation(async (listener) => {
       deliver = listener;
       return () => {};

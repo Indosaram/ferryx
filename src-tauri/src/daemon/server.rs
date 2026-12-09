@@ -2684,6 +2684,7 @@ pub struct DaemonServer {
     pub session_router: Arc<crate::daemon::proxy::SessionRouter>,
     pub handover_manager: Arc<crate::daemon::handover::HandoverManager>,
     resource_sampler: Arc<crate::daemon::resource_usage::ResourceSampler>,
+    stream_attachments: StreamAttachmentRegistry,
     terminal_service: Arc<TerminalService>,
     workspace_registry: WorkspaceRegistry,
     remote_state: Arc<RemoteGatewayState>,
@@ -4340,6 +4341,63 @@ pub(crate) struct SequencedStream {
     pub(crate) hub: Arc<TerminalOutputHub>,
 }
 
+/// What `pump_sequenced_stream_inner` streams besides the session output itself.
+struct StreamOptions {
+    /// Carried by the exit frame; captured before streaming because the PTY leaves the registry
+    /// as soon as it exits.
+    incarnation: Option<String>,
+    exit_status: Option<crate::terminal::output_hub::ExitStatusSlot>,
+    status_source: Option<StreamStatusSource>,
+    /// Stream every non-output frame (status, agent state, gaps, exit) and drop output chunks and
+    /// lag replays, so a subscriber that renders the bytes elsewhere costs no output encoding.
+    control_only: bool,
+}
+
+/// Live local attach streams per session, split by whether they carry output. `DescribeSession`
+/// reports it so a client can prove how many output-carrying streams a session really has.
+#[derive(Default)]
+struct StreamAttachmentRegistry(Mutex<HashMap<String, crate::daemon::protocol::StreamAttachmentCounts>>);
+
+impl StreamAttachmentRegistry {
+    fn track(&self, session_id: &str, control_only: bool) -> StreamAttachmentGuard<'_> {
+        let mut counts = self.0.lock();
+        let entry = counts.entry(session_id.to_owned()).or_default();
+        if control_only {
+            entry.control += 1;
+        } else {
+            entry.output += 1;
+        }
+        StreamAttachmentGuard { registry: self, session_id: session_id.to_owned(), control_only }
+    }
+
+    fn counts(&self, session_id: &str) -> crate::daemon::protocol::StreamAttachmentCounts {
+        self.0.lock().get(session_id).copied().unwrap_or_default()
+    }
+}
+
+/// Counts one attach stream for as long as its pump runs.
+struct StreamAttachmentGuard<'a> {
+    registry: &'a StreamAttachmentRegistry,
+    session_id: String,
+    control_only: bool,
+}
+
+impl Drop for StreamAttachmentGuard<'_> {
+    fn drop(&mut self) {
+        let mut counts = self.registry.0.lock();
+        if let Some(entry) = counts.get_mut(&self.session_id) {
+            if self.control_only {
+                entry.control = entry.control.saturating_sub(1);
+            } else {
+                entry.output = entry.output.saturating_sub(1);
+            }
+            if entry.output == 0 && entry.control == 0 {
+                counts.remove(&self.session_id);
+            }
+        }
+    }
+}
+
 /// Optional status watch stream interleaved directly inside `pump_sequenced_stream_inner`,
 /// avoiding an intermediate `tokio::io::duplex` + `BufReader::lines()` wrapper per subscriber.
 enum StreamStatusSource {
@@ -4888,6 +4946,7 @@ impl DaemonServer {
             session_router,
             handover_manager,
             resource_sampler: Arc::new(crate::daemon::resource_usage::ResourceSampler::new()),
+            stream_attachments: StreamAttachmentRegistry::default(),
             terminal_service,
             workspace_registry,
             remote_state,
@@ -5096,6 +5155,7 @@ impl DaemonServer {
                     if let Some(ref mut auth) = session.recovery_authority {
                         auth.daemon_epoch = Some(self.epoch.to_string());
                     }
+                    session.stream_attachments = Some(self.stream_attachments.counts(session_id));
                     DaemonResponse::DescribeSessionOk {
                         session,
                         daemon_epoch: Some(self.epoch.to_string()),
@@ -8858,6 +8918,7 @@ impl DaemonServer {
                 Ok(DaemonRequest::Attach {
                     session_id,
                     after_sequence,
+                    control_only,
                 }) => {
                     // Correct a retained identity the pane's process contradicts before the
                     // subscriber's snapshot is taken, so a reloaded `mhc` pane is labelled correctly
@@ -8947,6 +9008,9 @@ impl DaemonServer {
                                     history_segments,
                                     remote_generation,
                                 };
+                                // Counted before the answer is written, so a client that has its attach
+                                // answer already sees this stream in `DescribeSession`.
+                                let _attachment_guard = self.stream_attachments.track(&session_id, control_only);
                                 let mut resp_json = serde_json::to_string(&resp).unwrap();
                                 resp_json.push('\n');
                                 let _ = write_half.write_all(resp_json.as_bytes()).await;
@@ -8970,6 +9034,7 @@ impl DaemonServer {
                                     Some(agent_subscription),
                                     Some(&mut reader),
                                     exit_status,
+                                    control_only,
                                 )
                                 .await;
                                 return;
@@ -9470,6 +9535,7 @@ impl DaemonServer {
                     capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY.into());
                     capabilities.push(crate::daemon::protocol::AGENT_MEMORY_BLOCK_CAPABILITY.into());
                     capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY.into());
+                    capabilities.push(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY.into());
                     capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1.into());
                     capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1.into());
                     #[cfg(feature = "remote-desktop")]
@@ -11528,6 +11594,7 @@ impl DaemonServer {
         agent_rx: Option<AgentStateSubscription>,
         client_reader: Option<R>,
         exit_status: Option<crate::terminal::output_hub::ExitStatusSlot>,
+        control_only: bool,
     ) where
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
         R: tokio::io::AsyncRead + Unpin + Send,
@@ -11563,9 +11630,7 @@ impl DaemonServer {
             writer,
             agent_rx,
             client_reader,
-            incarnation,
-            exit_status,
-            status_source,
+            StreamOptions { incarnation, exit_status, status_source, control_only },
         )
         .await;
     }
@@ -11586,9 +11651,7 @@ impl DaemonServer {
             writer,
             agent_state_rx,
             client_reader,
-            incarnation,
-            exit_status,
-            None,
+            StreamOptions { incarnation, exit_status, status_source: None, control_only: false },
         )
         .await
     }
@@ -11598,13 +11661,12 @@ impl DaemonServer {
         writer: W,
         mut agent_state_rx: Option<AgentStateSubscription>,
         mut client_reader: Option<R>,
-        incarnation: Option<String>,
-        exit_status: Option<crate::terminal::output_hub::ExitStatusSlot>,
-        mut status_source: Option<StreamStatusSource>,
+        options: StreamOptions,
     ) where
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
         R: tokio::io::AsyncRead + Unpin + Send,
     {
+        let StreamOptions { incarnation, exit_status, mut status_source, control_only } = options;
         let SequencedStream { session_id, mut rx, hub } = stream;
         let mut writer = BufWriter::new(writer);
         // Reused serialization buffer: one allocation serves the whole stream instead of a
@@ -11801,6 +11863,9 @@ impl DaemonServer {
                         continue;
                     }
                     last_seen_sequence = Some(chunk.sequence);
+                    if control_only {
+                        continue;
+                    }
                     {
                         let msg = DaemonStreamMessage::Output {
                             session_id: Cow::Borrowed(&session_id),
@@ -11872,6 +11937,10 @@ impl DaemonServer {
                         break;
                     }
                     reset_frame_buf(&mut frame_buf);
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) if control_only => {
+                    // The receiver already skipped past the lost chunks; a control stream has no
+                    // output to resynchronize, and its gaps and exit still arrive in order.
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     // Re-subscribe with sequence after last_seen_sequence to recover replay gap
@@ -13465,7 +13534,7 @@ mod tests {
             let mut line = String::new();
             for request in [
                 DaemonRequest::Handshake { version: DAEMON_PROTOCOL_VERSION, token: None },
-                DaemonRequest::Attach { session_id: session_id.clone(), after_sequence: None },
+                DaemonRequest::Attach { session_id: session_id.clone(), after_sequence: None, control_only: false },
             ] {
                 let attaching = matches!(request, DaemonRequest::Attach { .. });
                 let json = serde_json::to_string(&request).unwrap() + "\n";
@@ -15397,6 +15466,7 @@ mod tests {
                 DaemonRequest::Attach {
                     session_id: session_id.clone(),
                     after_sequence: None,
+                    control_only: false,
                 },
             ] {
                 let mut frame = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
@@ -16457,6 +16527,7 @@ mod tests {
         let attach = DaemonRequest::Attach {
             session_id: session_id.clone(),
             after_sequence: None,
+            control_only: false,
         };
         let mut attach_json = serde_json::to_string(&attach).unwrap();
         attach_json.push('\n');
@@ -16526,6 +16597,7 @@ mod tests {
             let mut attach_json = serde_json::to_string(&DaemonRequest::Attach {
                 session_id: session_id.clone(),
                 after_sequence: None,
+                control_only: false,
             })
             .unwrap();
             attach_json.push('\n');
@@ -17625,6 +17697,7 @@ mod instance_lock_deadline_tests {
                     None,
                     None,
                     None,
+                    false,
                 )
                 .await;
         });

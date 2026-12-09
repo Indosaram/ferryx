@@ -41,7 +41,6 @@ export type {
   SplitOperationRequest,
   SplitOperationResponse,
   TerminalLifecyclePayload,
-  TerminalOutputPayload,
   TerminalReplayGap,
   TerminalSessionSummary,
   TerminalSignal,
@@ -73,7 +72,6 @@ import type {
   SplitOperationResponse,
   StructuredIpcError,
   TerminalLifecyclePayload,
-  TerminalOutputPayload,
   TerminalReplayGap,
   TerminalSessionSummary,
   TerminalSignal,
@@ -1128,9 +1126,13 @@ export async function onTerminalRemoteStatus(handler: (status: import("./types")
   return listenToThisWindow<import("./types").TerminalRemoteStatus>("terminal_remote_status", event => handler(event.payload));
 }
 
-export async function onTerminalOutput(handler: (payload: TerminalOutputPayload) => void): Promise<UnlistenFn> {
-  if (!isTauri()) return () => undefined;
-  return listen<TerminalOutputPayload>("terminal_output", (event) => handler(event.payload));
+/**
+ * Tells the backend whether a JS listener consumes this session's output bytes. Only listened
+ * sessions get a byte-carrying managed pump; the rest stream exit, status and gap events only.
+ */
+export async function setTerminalOutputListening(sessionId: string, listening: boolean): Promise<void> {
+  if (!isTauri()) return;
+  await invokeCommand<void>("cmd_terminal_output_listen", { sessionId, listening });
 }
 
 export async function onTerminalLifecycle(handler: (payload: TerminalLifecyclePayload) => void): Promise<UnlistenFn> {

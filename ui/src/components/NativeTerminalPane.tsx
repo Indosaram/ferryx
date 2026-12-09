@@ -54,6 +54,7 @@ import {
 } from "../lib/tauri";
 import { currentWindowLabel } from "../lib/windowIdentity";
 import { decodeBase64 } from "../lib/terminalOutput";
+import { terminalEventBus } from "../lib/terminalEvents";
 import { useExternalInputOwner, useNativeTerminalVisibilityState } from "../lib/nativeTerminalVisibility";
 import { classifyNativeTerminalAttachError } from "../lib/nativeTerminalAttachPolicy";
 import { isPairedWorkspaceId, isRemoteWorkspaceId, pasteClipboardImageLocally, pasteClipboardImageToRemote, uploadDroppedFilesToRemote, cancelRemoteDropUpload, quoteRemotePath } from "../lib/remoteProject";
@@ -760,6 +761,20 @@ export function NativeTerminalPane({
       ? (session.backendSessionId ?? null)
       : (sessionId ?? null);
   const paneIdentity = session?.id ?? sessionId;
+  // Native QA receipts observe this pane's live output in JS. Only a session with an output
+  // listener gets a byte-carrying daemon pump, so a QA run keeps one on the pane's session.
+  useEffect(() => {
+    if (!targetSessionId) return;
+    let release: (() => void) | null = null;
+    let cancelled = false;
+    void nativeQaEnabled().then((enabled) => {
+      if (enabled && !cancelled) release = terminalEventBus.subscribeOutput(targetSessionId, () => undefined, false);
+    }, () => undefined);
+    return () => {
+      cancelled = true;
+      release?.();
+    };
+  }, [targetSessionId]);
   const copyModeGridRef = useRef<CopyModeGridSize>({ cols: 80, rows: 24 });
   const copyMode = useTerminalCopyMode(targetSessionId, copyModeGridRef);
   const copyModeActiveRef = copyMode.activeRef;

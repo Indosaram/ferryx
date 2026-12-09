@@ -2123,6 +2123,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         crate::ipc::updater::cmd_updater_install,
         cmd_switch_debug_log,
         cmd_terminal_output_channel,
+        cmd_terminal_output_listen,
         cmd_terminal_spawn,
         cmd_terminal_spawn_operation,
         cmd_terminal_spawn_batch,
