@@ -318,6 +318,7 @@ fn catalog_tools() -> Vec<CatalogTool> {
             ),
         ),
         (ToolId::ViewportReset, "viewport_reset", "End a Chromium tab's device emulation", tab_schema()),
+        (
             ToolId::Identify,
             "identify",
             "Identify the tab this agent runs beside (the pane's linked tab), when this controller may see it",
