@@ -33,6 +33,14 @@ pub(crate) struct PresentedFrame {
     pub receipt: NativeTerminalSurfaceReceipt,
 }
 
+struct FrameBuilder(Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for FrameBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FrameBuilder")
+    }
+}
+
 #[derive(Debug)]
 pub struct SnapshotSlot {
     ready: Mutex<Option<Arc<PublishedFrame>>>,
@@ -43,10 +51,13 @@ pub struct SnapshotSlot {
     /// Whether the last completed frame found the surface occluded. Kitty animations are not
     /// ticked and arm no pump deadline while this holds.
     render_suspended: AtomicBool,
-    /// Set when output advanced the grid while the surface was occluded and no frame was built for
-    /// it. The ready frame is then older than the grid: it must not be acknowledged as presented,
-    /// and the pump publishes a current frame as soon as the surface is visible again.
+    /// Set when output advanced the grid and no frame was built for it yet: the pump only marks
+    /// the slot and schedules a render, and the render builds the frame when it actually runs, so
+    /// a burst of output batches between two renders costs one snapshot. While set, the ready
+    /// frame is older than the grid and must not be acknowledged as presented.
     stale: AtomicBool,
+    /// Builds the current frame from the session for a render that finds the slot stale.
+    frame_builder: Mutex<Option<FrameBuilder>>,
     /// Wakes the session pump to re-read its Kitty animation deadline after a frame prepared
     /// outside the pump armed one, or after the surface became visible again.
     animation_wake: tokio::sync::Notify,
@@ -71,6 +82,7 @@ impl SnapshotSlot {
             attachment_epoch: AtomicU64::new(1),
             render_suspended: AtomicBool::new(false),
             stale: AtomicBool::new(false),
+            frame_builder: Mutex::new(None),
             animation_wake: tokio::sync::Notify::new(),
             history_read: tokio::sync::Notify::new(),
         }
@@ -84,7 +96,6 @@ impl SnapshotSlot {
         self.attached.store(attached, Ordering::SeqCst);
         // A new attachment owns a new surface; its visibility is unknown until it renders.
         self.render_suspended.store(false, Ordering::Release);
-        self.stale.store(false, Ordering::Release);
         if !attached {
             *ready = None;
         }
@@ -131,11 +142,31 @@ impl SnapshotSlot {
         generation
     }
 
-    /// Records that the grid moved past the ready frame without a new frame being built, because
-    /// the surface is occluded. Cleared by the next [`Self::publish`].
+    /// Records that the grid moved past the ready frame without a new frame being built. Cleared
+    /// by the next [`Self::publish`]. Callers hold the session lock, which serializes this with the
+    /// frame build in [`Self::build_stale_frame`].
     pub(crate) fn mark_stale(&self) {
         let _ready = self.ready.lock();
         self.stale.store(true, Ordering::Release);
+    }
+
+    /// Installs the closure that builds and publishes the session's current frame.
+    pub(crate) fn set_frame_builder(&self, builder: Arc<dyn Fn() + Send + Sync>) {
+        *self.frame_builder.lock() = Some(FrameBuilder(builder));
+    }
+
+    /// Builds the current frame when the ready one is stale. Called by a render that has begun,
+    /// so output arriving after the build schedules a follow-up render instead of being lost.
+    /// An occluded surface gets no frame: the render is only its visibility probe, and the pump
+    /// publishes the current grid once the surface is visible again.
+    pub(crate) fn build_stale_frame(&self) {
+        if !self.is_stale() || self.render_suspended() {
+            return;
+        }
+        let builder = self.frame_builder.lock().as_ref().map(|builder| Arc::clone(&builder.0));
+        if let Some(builder) = builder {
+            builder();
+        }
     }
 
     /// Whether the ready frame is older than the grid (see [`Self::mark_stale`]).

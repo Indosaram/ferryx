@@ -2042,6 +2042,10 @@ fn dispatch_owned_render_inner<R: Runtime>(
             }
             *ownership
         };
+        // Output only marks the slot stale; the frame is built here, once the render has begun,
+        // so output arriving after this build schedules a follow-up instead of being dropped.
+        // Lock order: hosts, then the session (as in `detach_session_locked`).
+        slot.build_stale_frame();
         let Some(frame) = slot.consume() else {
             coordinator.abandon_render(owner);
             return;
@@ -3742,11 +3746,15 @@ mod pane_liveness_native_binding_tests {
             move || handle.lock().last_sequence >= Some(sequence)
         };
 
-        // Visible: output publishes a frame with the new content.
+        // Visible: output only marks the slot stale; the render builds the frame.
         let visible_generation = slot.generation();
         send(2, b"visible-update\r\n").await;
         wait_until(&mut updates, applied(2)).await;
-        assert!(slot.generation() > visible_generation, "a visible pane publishes its output");
+        assert_eq!(slot.generation(), visible_generation, "output alone must not build a frame");
+        assert!(slot.is_stale());
+        slot.build_stale_frame();
+        assert_eq!(slot.generation(), visible_generation + 1, "the render builds exactly one frame");
+        assert!(!slot.is_stale());
         assert!(frame_text(&slot.consume().unwrap()).contains("visible-update"));
 
         // Occluded: output builds no frame, and the stale ready frame cannot be acknowledged.
@@ -3756,6 +3764,8 @@ mod pane_liveness_native_binding_tests {
         wait_until(&mut updates, applied(3)).await;
         assert_eq!(slot.generation(), hidden_generation, "an occluded pane must not build a frame per output batch");
         assert!(slot.is_stale());
+        slot.build_stale_frame();
+        assert_eq!(slot.generation(), hidden_generation, "a render of an occluded pane is only a probe and builds no frame");
         let stale = slot.consume().unwrap();
         assert!(!frame_text(&stale).contains("hidden-update"));
         let receipt = super::NativeTerminalSurfaceReceipt {
@@ -5149,6 +5159,20 @@ impl NativeTerminalSurfaceHostState {
         let app_handle = app.clone();
         let gpu_worker = Arc::clone(&self.gpu_worker);
         let attachment_slot = Arc::clone(&slot);
+        {
+            // Weak references: the slot lives inside the session, so a strong one would cycle.
+            let sessions = Arc::downgrade(&sessions);
+            let owner_slot = Arc::downgrade(&slot);
+            let session_id = session_id_owned.clone();
+            slot.set_frame_builder(Arc::new(move || {
+                let (Some(sessions), Some(slot)) = (sessions.upgrade(), owner_slot.upgrade()) else {
+                    return;
+                };
+                with_session_owned_by(&sessions, &session_id, (pump_generation, &slot), |session| {
+                    session.publish_frame();
+                });
+            }));
+        }
         let pump_task = tokio::spawn(async move {
             let schedule_render = || {
                 if render_coordinator.schedule_render() {
@@ -5394,24 +5418,13 @@ impl NativeTerminalSurfaceHostState {
                                 return (false, Vec::new());
                             }
                             resized_at = sess.pty_resized_at.take();
-                            // An occluded surface presents nothing, so a frame built for it now
-                            // would be replaced before anyone sees it. Mark the ready frame stale
-                            // instead; the pump publishes a current one once the surface is
-                            // visible again. Detached panes have no layout and build nothing.
-                            let published = if sess.snapshot_slot.render_suspended() {
-                                sess.snapshot_slot.mark_stale();
-                                None
-                            } else {
-                                sess.publish_frame_returning_snapshot()
-                            };
+                            // No frame is built per output batch: the render scheduled below
+                            // builds one from the grid when it actually runs, so a burst between
+                            // two renders costs one snapshot (see `SnapshotSlot::build_stale_frame`).
+                            sess.snapshot_slot.mark_stale();
                             (
                                 true,
-                                take_native_terminal_events(
-                                    sess,
-                                    &session_id_owned,
-                                    false,
-                                    published.as_deref(),
-                                ),
+                                take_native_terminal_events(sess, &session_id_owned, false, None),
                             )
                         })
                         .unwrap_or((false, Vec::new()));
@@ -6585,6 +6598,7 @@ impl NativeTerminalSurfaceHostState {
             && observed.is_some_and(|frame| {
                 frame.receipt == *receipt
                     && session.snapshot_slot.is_attached_with_epoch(frame.attachment_epoch)
+                    && !session.snapshot_slot.is_stale()
                     && session.snapshot_slot.consume().is_some_and(|current| {
                         current.generation == frame.generation && current.attach_tuple == tuple
                     })
@@ -13256,6 +13270,80 @@ mod tests {
             RENDER_SNAPSHOT_CALL_COUNT.load(Ordering::SeqCst) > 0,
             "render path must build snapshots"
         );
+    }
+
+    #[tokio::test]
+    async fn output_batches_between_two_renders_build_one_frame_with_the_latest_content() {
+        let mut harness = DirectRenderHarness::new(vec![SimulatedAcquisition::Frame]);
+        // The pump dispatches from this test's runtime thread; there is no retry to police here.
+        harness
+            .window
+            .state::<RenderDispatch>()
+            .require_deferred
+            .store(false, Ordering::SeqCst);
+        let session_id = harness.request.session_id.clone();
+        let slot = harness.state.session_snapshot_slot(&session_id).unwrap();
+        let handle = harness.state.test_session(&session_id);
+        let mut updates = {
+            let mut session = handle.lock();
+            // Not a post-resize redraw: every batch must take the normal render path.
+            session.pty_resized_at = None;
+            session.update_sender.subscribe()
+        };
+        updates.borrow_and_update();
+        let mut presentations = slot.subscribe_presentations();
+        presentations.borrow_and_update();
+        let generation_before = slot.generation();
+
+        for sequence in 2..=6u64 {
+            harness
+                ._output
+                .send(DaemonStreamMessage::Output {
+                    session_id: session_id.clone().into(),
+                    sequence,
+                    data: format!("batch-{sequence}\r\n").into_bytes().into(),
+                    metrics_read_unix_micros: None,
+                })
+                .await
+                .expect("pump alive");
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while handle.lock().last_sequence < Some(sequence) {
+                    updates.changed().await.expect("session alive");
+                }
+            })
+            .await
+            .expect("pump applied the batch");
+        }
+        assert_eq!(
+            slot.generation(),
+            generation_before,
+            "output batches must not build frames before the render runs"
+        );
+        assert!(slot.is_stale());
+
+        // The first batch scheduled the one render; the later batches coalesced into it.
+        let render = harness.dispatched.try_recv().expect("output scheduled a render");
+        assert!(harness.dispatched.try_recv().is_err(), "later batches coalesce into the scheduled render");
+        render();
+
+        assert_eq!(
+            slot.generation(),
+            generation_before + 1,
+            "five output batches between two renders must build exactly one frame"
+        );
+        assert!(!slot.is_stale());
+        let frame = slot.consume().expect("rendered frame");
+        let rows: Vec<String> = (0..frame.input.snapshot.rows as usize)
+            .map(|row| frame.input.snapshot.row_text(row))
+            .collect();
+        assert!(
+            rows.iter().any(|row| row.contains("batch-6")),
+            "the rendered frame must hold the latest output: {rows:?}"
+        );
+        let presented = (*presentations.borrow_and_update()).expect("the render presented");
+        assert!(presented.receipt.presented);
+        assert_eq!(presented.generation, frame.generation, "the presented frame is the one just built");
+        assert!(!harness.state.is_session_render_pending(&session_id), "no follow-up without new output");
     }
 
     #[tokio::test]
