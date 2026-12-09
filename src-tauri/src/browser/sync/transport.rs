@@ -111,7 +111,7 @@ impl HttpSyncServer {
         }
     }
 
-    fn call<T: DeserializeOwned>(
+    fn call<T: DeserializeOwned + Send>(
         &self,
         method: reqwest::Method,
         path: &str,
@@ -149,7 +149,7 @@ impl HttpSyncServer {
         })
     }
 
-    fn expect<T: DeserializeOwned>(
+    fn expect<T: DeserializeOwned + Send>(
         &self,
         method: reqwest::Method,
         path: &str,
