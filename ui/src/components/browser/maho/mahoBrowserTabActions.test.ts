@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createBrowserStore, type BrowserStore } from "../../../state/browserStore";
 import { markBrowserSessionFailure } from "../../../state/browserSessionFailures";
 import { sharedClosedTabStack } from "../../../lib/closedTabStack";
+import { browserTabNavigation } from "../../../lib/browserTabNavigation";
 import { activateMahoTab, closeMahoTab, closeMahoTabFromRow, rememberClosedMahoTab, suspendMahoTab } from "./mahoBrowserTabActions";
 
 const ipc = vi.hoisted(() => ({ close: vi.fn(), create: vi.fn(), ensure: vi.fn() }));
@@ -15,7 +16,7 @@ describe("closed Maho tabs", () => {
     while (sharedClosedTabStack().pop()) { /* drain the process-wide stack */ }
   });
 
-  it("records a row-closed tab with its profile and worktree for reopen-closed", () => {
+  it("records a closed tab with its profile and worktree for reopen-closed", async () => {
     const store = createBrowserStore({ storage: null });
     store.upsertTab({
       browserId: "docs",
@@ -25,7 +26,7 @@ describe("closed Maho tabs", () => {
       worktreeTag: { workspaceId: "ws-1", worktreePath: "/repo/wt", label: "wt" },
     });
 
-    closeMahoTabFromRow(store, "docs");
+    await closeMahoTab(store, "docs");
 
     expect(store.getState().tabs.docs).toBeUndefined();
     expect(sharedClosedTabStack().pop()).toEqual({
@@ -76,6 +77,44 @@ describe("closed Maho tabs", () => {
     expect(ipc.close).toHaveBeenCalledTimes(2);
     expect(store.getState().tabs.docs).toBeUndefined();
     expect(sharedClosedTabStack().size()).toBe(1);
+  });
+
+  it("does not let a tab be reopened while its close is still in flight", async () => {
+    const store = createBrowserStore({ storage: null });
+    store.upsertTab({ browserId: "docs", url: "https://docs.test/a", title: "Docs" });
+    let finishClose!: () => void;
+    ipc.close.mockImplementationOnce(() => new Promise<void>((resolve) => { finishClose = resolve; }));
+
+    const closing = closeMahoTab(store, "docs")!;
+
+    // The session still exists, so reopening it now would duplicate it.
+    expect(sharedClosedTabStack().size()).toBe(1);
+    expect(sharedClosedTabStack().pop()).toBeNull();
+    finishClose();
+    await closing;
+    expect(sharedClosedTabStack().pop()).toEqual({ kind: "browser", url: "https://docs.test/a" });
+  });
+
+  it("keeps a tab's back/forward stack when the host refuses to close it", async () => {
+    const store = createBrowserStore({ storage: null });
+    store.upsertTab({ browserId: "hist", url: "https://hist.test/b", title: "B" });
+    browserTabNavigation.record("hist", "https://hist.test/a", "A", undefined);
+    browserTabNavigation.record("hist", "https://hist.test/b", "B", undefined);
+    ipc.close.mockRejectedValueOnce({ code: "BROWSER_CLOSE_FAILED", message: "busy" });
+
+    await expect(closeMahoTab(store, "hist")).rejects.toEqual({ code: "BROWSER_CLOSE_FAILED", message: "busy" });
+
+    // The session was never destroyed: the same row comes back with its history, nothing is recreated.
+    expect(store.getState().tabs.hist).toMatchObject({ url: "https://hist.test/b" });
+    expect(browserTabNavigation.snapshot("hist")).toEqual({
+      entries: [{ url: "https://hist.test/a", title: "A" }, { url: "https://hist.test/b", title: "B" }],
+      index: 1,
+    });
+    expect(ipc.create).not.toHaveBeenCalled();
+    expect(ipc.ensure).not.toHaveBeenCalled();
+
+    await closeMahoTab(store, "hist");
+    expect(browserTabNavigation.snapshot("hist")).toBeNull();
   });
 
   it("skips the transient mini session and keeps private tabs off disk", () => {

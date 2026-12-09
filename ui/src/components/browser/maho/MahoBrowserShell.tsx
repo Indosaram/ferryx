@@ -209,7 +209,7 @@ export async function createMahoBrowserTab(
  * Browser mode's "reopen closed tab": the most recently closed browser tab or pane (from either
  * surface) comes back as a Maho tab in the active Space. A file preview on top of the stack has
  * no Browser-mode surface, so it stays on the stack for the worktree layout and `false` tells the
- * caller nothing was reopened here. A failed reopen puts the entry back and rejects, so the tab
+ * caller nothing was reopened here; so does a tab whose close has not settled (it still exists). A failed reopen puts the entry back and rejects, so the tab
  * is not lost and the caller can report why.
  */
 export async function reopenClosedTabInBrowserMode(store: BrowserStore = browserStore): Promise<boolean> {

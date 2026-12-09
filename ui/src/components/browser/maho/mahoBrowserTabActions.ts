@@ -47,16 +47,20 @@ export function suspendMahoTab(store: BrowserStore, browserId: string): Promise<
  * Returns the recorded entry, or null when nothing was recorded.
  */
 export function rememberClosedMahoTab(store: BrowserStore, browserId: string): ClosedBrowserTab | null {
+  const entry = closedMahoTabEntry(store, browserId);
+  if (entry) sharedClosedTabStack().push(entry);
+  return entry;
+}
+
+function closedMahoTabEntry(store: BrowserStore, browserId: string): ClosedBrowserTab | null {
   const tab = store.getState().tabs[browserId];
   if (!tab || !tab.url || browserId === store.getState().miniBrowserId) return null;
-  const entry: ClosedBrowserTab = {
+  return {
     kind: "browser",
     url: tab.url,
     profileId: tab.private ? "private" : tab.profileId,
     worktreePath: tab.worktreeTag?.worktreePath,
   };
-  sharedClosedTabStack().push(entry);
-  return entry;
 }
 
 /**
@@ -85,7 +89,9 @@ function restoreUnclosedMahoTab(store: BrowserStore, tab: BrowserStoreTab, wasAc
  * The person closes a Maho tab (its row's x, Mod+W): it is recorded for "reopen closed tab",
  * leaves the store and any worktree split, and its session ends. `onSessionClosed` tells the host
  * so no worktree layout keeps (and persists) a pane for it. Returns the session close, or null
- * when the store had no such tab. A rejected close restores the row and withdraws the record.
+ * when the store had no such tab. The record cannot be reopened until the close settles, so a
+ * reopen meanwhile cannot duplicate the tab. A rejected close restores the row (its session was
+ * never destroyed, so it keeps its back/forward stack) and withdraws the record.
  */
 export function closeMahoTab(
   store: BrowserStore,
@@ -95,16 +101,19 @@ export function closeMahoTab(
   const before = store.getState();
   const tab = before.tabs[browserId];
   const wasActive = Boolean(tab && before.activeBrowserIdBySpace[tab.spaceId] === browserId);
-  const remembered = rememberClosedMahoTab(store, browserId);
+  const entry = closedMahoTabEntry(store, browserId);
   let closing: Promise<void> | null = null;
   closeBrowserSessionFromSplit(browserId, (id) => {
-    browserTabNavigation.forget(id);
     onSessionClosed?.(id);
-    closing = closeBrowser(id).catch((error: unknown) => {
+    const task = closeBrowser(id).then(() => {
+      browserTabNavigation.forget(id);
+    }, (error: unknown) => {
       if (tab) restoreUnclosedMahoTab(store, tab, wasActive);
-      if (remembered) sharedClosedTabStack().remove(remembered);
+      if (entry) sharedClosedTabStack().remove(entry);
       throw error;
     });
+    if (entry) sharedClosedTabStack().push(entry, task);
+    closing = task;
   }, store);
   return closing;
 }
