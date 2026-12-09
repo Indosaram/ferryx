@@ -174,6 +174,30 @@ export RUN="$HOME/ferryx-release-runs/$TAG"
 
 Do not export secret values into shell tracing, command transcripts, or shared terminal logs.
 
+### 0. Move the bundled mhc to the latest release
+
+Every desktop package bundles the supervisor runtime mhc at the version pinned in
+`src-tauri/resources/mhc/pin.json`. `prepare` refuses a commit whose pin is behind the latest
+[Indosaram/mhc](https://github.com/Indosaram/mhc) release, so bump the pin before choosing
+`$COMMIT`:
+
+```bash
+bun scripts/bump-mhc.mjs --check   # exit 0 = pin is the latest release
+bun scripts/bump-mhc.mjs           # verify the latest release with the pinned minisign key, re-pin
+git add src-tauri/resources/mhc/pin.json && git commit -m "chore(mhc): pin <tag>"
+```
+
+The bump verifies every asset's signature against the pinned public key (a release signed with
+another key fails; rotating the key is a separate, reviewed edit of `pin.json`) and records the
+new sha256 values. Triples the new release no longer publishes are dropped from the pin with a
+warning; a release missing `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` or
+`x86_64-pc-windows-msvc` fails the bump. Run the hub tests on the bump commit like any change.
+
+To ship the pinned mhc anyway (a hotfix, or the latest mhc is known bad), pass
+`--allow-stale-mhc "<reason>"` to `prepare`; the reason is recorded under `mhc` in
+`source-inputs.json`. `prepare` also refuses when it cannot look the latest release up (`gh
+release view`), unless that flag is given.
+
 ### 1. Prepare an immutable release identity
 
 During the current legacy-client transition, explicitly select the NSIS migration channel:

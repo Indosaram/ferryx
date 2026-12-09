@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 import { inflateRawSync } from "node:zlib";
 
 import { assembleRelease } from "./build-latest-json.mjs";
+import { ghLatestReleaseTag } from "./bump-mhc.mjs";
 import { appendSurvivalReport, generateChangelog } from "./lib/release-changelog.mjs";
 import { parsePlan, parseReceipt } from "./lib/release-contract.mjs";
 import { loadHostConfig, redactProcessOutput } from "./lib/release-hosts.mjs";
@@ -295,6 +296,45 @@ function parseCliArgs(argv) {
 }
 
 /**
+ * The bundled supervisor runtime must follow upstream: a release commit whose
+ * src-tauri/resources/mhc/pin.json is behind the latest Indosaram/mhc release is refused, so the
+ * operator runs `bun scripts/bump-mhc.mjs`, commits the pin, and prepares that commit. A lookup
+ * failure is refused the same way. `allowStaleMhc` (a reason) ships the pinned mhc anyway and is
+ * recorded in source-inputs.json.
+ */
+export function checkMhcPin({ repoDir, commitSha, latestMhcTag = ghLatestReleaseTag, allowStaleMhc = null }) {
+  const pin = JSON.parse(
+    execFileSync("git", ["show", `${commitSha}:src-tauri/resources/mhc/pin.json`], {
+      cwd: repoDir,
+      encoding: "utf8",
+    }),
+  );
+  const pinnedTag = pin.mhc?.tag;
+  const repo = pin.mhc?.repo;
+  if (!pinnedTag || !repo) throw new Error("src-tauri/resources/mhc/pin.json at the release commit names no mhc repo/tag");
+  const waiver = typeof allowStaleMhc === "string" && allowStaleMhc.trim() ? allowStaleMhc.trim() : null;
+  let latestTag;
+  try {
+    latestTag = latestMhcTag(repo);
+  } catch (error) {
+    if (!waiver) {
+      throw new Error(
+        `Could not look up the latest ${repo} release (${error.message}). Retry, or pass --allow-stale-mhc "<reason>" to ship the pinned ${pinnedTag}.`,
+      );
+    }
+    return { repo, tag: pinnedTag, latestTag: null, staleWaiver: waiver };
+  }
+  if (latestTag !== pinnedTag && !waiver) {
+    throw new Error(
+      `The release commit pins mhc ${pinnedTag}, but ${repo} latest is ${latestTag}. ` +
+        "Run `bun scripts/bump-mhc.mjs`, commit src-tauri/resources/mhc/pin.json, and prepare that commit " +
+        '(or pass --allow-stale-mhc "<reason>").',
+    );
+  }
+  return { repo, tag: pinnedTag, latestTag, staleWaiver: latestTag === pinnedTag ? null : waiver };
+}
+
+/**
  * Prepares an isolated release run directory and immutable release plan.
  */
 export function prepareRelease({
@@ -303,6 +343,8 @@ export function prepareRelease({
   commit = "HEAD",
   outDir,
   nsisMigration = false,
+  allowStaleMhc = null,
+  latestMhcTag = ghLatestReleaseTag,
   changelog = generateChangelog,
 }) {
   assertNotInCI("prepare");
@@ -387,6 +429,8 @@ export function prepareRelease({
     throw new Error("plugins.updater.pubkey missing from committed src-tauri/tauri.conf.json");
   }
 
+  const mhc = checkMhcPin({ repoDir, commitSha, latestMhcTag, allowStaleMhc });
+
   const runId = `rel-${tag.replace(/^v/, "")}-${commitSha.slice(0, 8)}`;
   const channels = {
     store: true,
@@ -446,6 +490,7 @@ export function prepareRelease({
     sourceDateEpoch,
     ghosttyPin,
     ghosttyHead,
+    mhc,
   };
 
   writeFileSync(join(resolvedOutDir, "plan.json"), planContent);
@@ -1729,7 +1774,7 @@ async function main() {
 Usage: release-local <subcommand> [options]
 
 Subcommands:
-  prepare --config <json> --tag <date> --commit <sha-or-ref> --out <new-run-dir> [--nsis-migration]
+  prepare --config <json> --tag <date> --commit <sha-or-ref> --out <new-run-dir> [--nsis-migration] [--allow-stale-mhc "<reason>"]
   preflight --config <json> [--plan <path>]
   build --config <json> --run <dir> --host macbook|omaki|maho-win [--approve-notarization]
   assemble --run <dir> [--pubkey <fixture-key>]
@@ -1754,7 +1799,9 @@ Subcommands:
         const commit = options.get("commit") || "HEAD";
         const outDir = options.get("out");
         const nsisMigration = flags.has("nsis-migration");
-        const result = prepareRelease({ configPath, tag, commit, outDir, nsisMigration });
+        const allowStaleMhc = options.get("allow-stale-mhc") ?? null;
+        if (flags.has("allow-stale-mhc")) throw new Error('--allow-stale-mhc needs a reason: --allow-stale-mhc "<reason>"');
+        const result = prepareRelease({ configPath, tag, commit, outDir, nsisMigration, allowStaleMhc });
         console.log(`Release run prepared successfully at ${result.outDir}`);
         console.log(JSON.stringify(result.plan, null, 2));
         break;

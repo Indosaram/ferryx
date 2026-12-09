@@ -74,13 +74,17 @@ function writeCheckoutHostConfig(tmp) {
   mkdirSync(join(repo, "src-tauri", "native_terminal"), { recursive: true });
   writeFileSync(join(repo, "src-tauri", "native_terminal", "build_ghostty.rs"), `const EXPECTED_GHOSTTY_SHA: &str = "${pin}";\n`);
   writeFileSync(join(repo, "src-tauri", "tauri.conf.json"), readFileSync("src-tauri/tauri.conf.json"));
+  mkdirSync(join(repo, "src-tauri", "resources", "mhc"), { recursive: true });
+  writeFileSync(join(repo, "src-tauri", "resources", "mhc", "pin.json"), readFileSync("src-tauri/resources/mhc/pin.json"));
   git(repo, ["add", "."]);
   git(repo, ["commit", "-qm", "fixture"]);
   config.repository = repo;
   config.ghosttyRepository = ghostty;
   const bin = join(tmp, "bin");
   mkdirSync(bin);
-  writeFileSync(join(bin, "gh"), "#!/bin/sh\nexit 1\n");
+  // The prepare mhc gate asks gh for the latest mhc release: answer with the fixture's own pin.
+  const mhcTag = JSON.parse(readFileSync("src-tauri/resources/mhc/pin.json", "utf8")).mhc.tag;
+  writeFileSync(join(bin, "gh"), `#!/bin/sh\nif [ "$1 $2" = "release view" ]; then echo ${mhcTag}; exit 0; fi\nexit 1\n`);
   chmodSync(join(bin, "gh"), 0o755);
   config.hosts.macbook.root = join(tmp, "host-root");
   const configPath = join(tmp, "hosts.json");
@@ -293,6 +297,7 @@ test("build: accepts an untouched prepared plan digest", async () => {
       tag: "v2026.0908.1",
       commit: "HEAD",
       outDir,
+      latestMhcTag: () => PINNED_MHC_TAG,
       changelog: () => "fixture release notes",
     }));
     await assert.rejects(
@@ -304,6 +309,79 @@ test("build: accepts an untouched prepared plan digest", async () => {
       })),
       /runner returned no result/i,
     );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+const PINNED_MHC_TAG = JSON.parse(readFileSync("src-tauri/resources/mhc/pin.json", "utf8")).mhc.tag;
+
+test("prepare: refuses a commit whose mhc pin is behind the latest mhc release", async () => {
+  const { prepareRelease } = await import("./release-local.mjs");
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-prepare-mhc-stale-"));
+  try {
+    const outDir = join(tmp, "run");
+    const configPath = writeCheckoutHostConfig(tmp);
+    await assert.rejects(
+      () => withoutCIMarkers(async () => prepareRelease({
+        configPath,
+        tag: "v2026.0908.1",
+        commit: "HEAD",
+        outDir,
+        latestMhcTag: () => "v2099.01.01",
+        changelog: () => "fixture release notes",
+      })),
+      /pins mhc .* latest is v2099\.01\.01.*bump-mhc\.mjs/s,
+    );
+    assert.ok(!existsSync(outDir), "a refused prepare writes no run directory");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("prepare: refuses when the latest mhc release cannot be looked up", async () => {
+  const { prepareRelease } = await import("./release-local.mjs");
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-prepare-mhc-lookup-"));
+  try {
+    const configPath = writeCheckoutHostConfig(tmp);
+    await assert.rejects(
+      () => withoutCIMarkers(async () => prepareRelease({
+        configPath,
+        tag: "v2026.0908.1",
+        commit: "HEAD",
+        outDir: join(tmp, "run"),
+        latestMhcTag: () => { throw new Error("offline"); },
+        changelog: () => "fixture release notes",
+      })),
+      /Could not look up the latest .*offline.*--allow-stale-mhc/s,
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("prepare: --allow-stale-mhc ships the pinned mhc and records the waiver", async () => {
+  const { prepareRelease } = await import("./release-local.mjs");
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-prepare-mhc-waiver-"));
+  try {
+    const outDir = join(tmp, "run");
+    const configPath = writeCheckoutHostConfig(tmp);
+    await withoutCIMarkers(async () => prepareRelease({
+      configPath,
+      tag: "v2026.0908.1",
+      commit: "HEAD",
+      outDir,
+      allowStaleMhc: "  hotfix; mhc bump reviewed separately  ",
+      latestMhcTag: () => "v2099.01.01",
+      changelog: () => "fixture release notes",
+    }));
+    const inputs = JSON.parse(readFileSync(join(outDir, "source-inputs.json"), "utf8"));
+    assert.deepEqual(inputs.mhc, {
+      repo: "Indosaram/mhc",
+      tag: PINNED_MHC_TAG,
+      latestTag: "v2099.01.01",
+      staleWaiver: "hotfix; mhc bump reviewed separately",
+    });
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

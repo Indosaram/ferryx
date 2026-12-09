@@ -286,6 +286,11 @@ The command is idempotent: it skips a download that is already present and verif
 `beforeBuildCommand`. A dev build works without it. The hub then uses `FERRYX_HUB_MHC_BIN`
 when set, else an mhc bundled next to the running executable, else `mhc` from your PATH.
 
+`bun scripts/bump-mhc.mjs` moves the pin to the latest mhc release after verifying it with the
+pinned minisign key (`--check` reports whether the pin is behind). A release `prepare` refuses a
+commit whose pin is behind the latest mhc release; see the
+[local release runbook](docs/releases/LOCAL_RELEASE_RUNBOOK.md).
+
 ### Fetch FFmpeg (remote desktop)
 
 Remote desktop is part of every desktop build and links FFmpeg 9. You do not install FFmpeg
