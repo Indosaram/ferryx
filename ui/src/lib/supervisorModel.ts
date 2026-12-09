@@ -177,6 +177,21 @@ export type SupervisorHubState = {
   unreachableHosts?: string[];
   /** Account machines whose daemon does not speak the supervisor lease (each would run its own supervisor). */
   machinesWithoutLease?: string[];
+  /** The Telegram connector. Absent: no bot token is set, or an older daemon. */
+  telegram?: TelegramConnectorState;
+};
+
+/** `hub.telegram` of the snapshot: present only when a Telegram bot token is set. Never carries the token. */
+export type TelegramConnectorState = {
+  /** The owner's numeric Telegram user id is set; without it the connector stays off. */
+  owner: boolean;
+  running: boolean;
+  polling: boolean;
+  /** The HTTP 409 hint (another poller or a webhook holds the bot) while it lasts. */
+  conflict: string | null;
+  lastError: string | null;
+  /** Telegram messages whose post was never confirmed: held, never resent. */
+  uncertainOutbox: number;
 };
 
 const LEASE_ROLES: ReadonlySet<string> = new Set(["holder", "provisional", "standby", "unleased"]);
@@ -188,7 +203,17 @@ export function isStandbyRole(role: SupervisorLeaseRole | null | undefined): boo
 }
 
 /** A lease warning a surface shows next to the machine that reported it. */
-export type LeaseNotice = { kind: "unreachable-hosts" | "observe-dropped" | "promotion-blocked" | "machines-without-lease"; text: string };
+export type LeaseNotice = {
+  kind:
+    | "unreachable-hosts"
+    | "observe-dropped"
+    | "promotion-blocked"
+    | "machines-without-lease"
+    | "telegram-no-owner"
+    | "telegram-conflict"
+    | "telegram-held";
+  text: string;
+};
 
 /**
  * Warnings from the lease status of one machine (`here` names it: "This computer" or its
@@ -215,7 +240,40 @@ export function leaseNotices(hub: SupervisorHubState, here: string): LeaseNotice
   if (withoutLease.length > 0) {
     notices.push({ kind: "machines-without-lease", text: `Machines without lease support: ${withoutLease.join(", ")}. Update them so only one supervisor runs.` });
   }
+  return [...notices, ...telegramNotices(hub.telegram)];
+}
+
+/** The Telegram connector's warnings: no owner id, a 409 conflict, held messages. */
+export function telegramNotices(telegram: TelegramConnectorState | undefined): LeaseNotice[] {
+  if (!telegram) return [];
+  const notices: LeaseNotice[] = [];
+  if (!telegram.owner) {
+    notices.push({ kind: "telegram-no-owner", text: "Telegram has a bot token but no owner. Run `ferryx hub telegram set-owner <your numeric user id>`; until then Telegram stays off." });
+  }
+  if (telegram.conflict) {
+    notices.push({ kind: "telegram-conflict", text: `Telegram is not receiving messages: ${telegram.conflict}.` });
+  }
+  if (telegram.uncertainOutbox > 0) {
+    const count = telegram.uncertainOutbox;
+    notices.push({
+      kind: "telegram-held",
+      text: `${count} Telegram message${count === 1 ? "" : "s"} may not have arrived. Telegram did not confirm ${count === 1 ? "it" : "them"}, so ${count === 1 ? "it is" : "they are"} held and not sent again.`,
+    });
+  }
   return notices;
+}
+
+function normalizeTelegram(value: unknown): TelegramConnectorState | undefined {
+  const raw = value && typeof value === "object" ? (value as Record<string, unknown>) : null;
+  if (!raw || raw.configured !== true) return undefined;
+  return {
+    owner: raw.owner === true,
+    running: raw.running === true,
+    polling: raw.polling === true,
+    conflict: optionalText(raw.conflict),
+    lastError: optionalText(raw.lastError),
+    uncertainOutbox: optionalCount(raw.uncertainOutbox) ?? 0,
+  };
 }
 
 function optionalText(value: unknown): string | null {
@@ -284,6 +342,11 @@ function leaseStatus(raw: Record<string, unknown>): Partial<SupervisorHubState> 
   return status;
 }
 
+function telegramField(value: unknown): Pick<SupervisorHubState, "telegram"> {
+  const telegram = normalizeTelegram(value);
+  return telegram ? { telegram } : {};
+}
+
 function normalizeHub(value: unknown): SupervisorHubState {
   const raw = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
   const role = typeof raw.role === "string" && LEASE_ROLES.has(raw.role) ? (raw.role as SupervisorLeaseRole) : null;
@@ -306,6 +369,7 @@ function normalizeHub(value: unknown): SupervisorHubState {
     unmappedHosts: Array.isArray(raw.unmappedHosts) ? raw.unmappedHosts.filter((host): host is string => typeof host === "string" && host !== "") : [],
     adoptable,
     ...leaseStatus(raw),
+    ...telegramField(raw.telegram),
   };
 }
 

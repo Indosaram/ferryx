@@ -265,7 +265,7 @@ pub fn normalize_channel_home(raw: &str) -> Option<String> {
 /// gateway files. A `*_FILE` value wins so a secret file is not ignored in favor of an
 /// empty env var. The value itself is never logged.
 pub fn secret_from_env(name: &str) -> Option<String> {
-    let home = crate::hub_env::var_os("HOME").map(PathBuf::from);
+    let home = secret_home();
     secret_from_lookup(
         name,
         |key| crate::hub_env::var(key).ok(),
@@ -338,6 +338,84 @@ fn allowed_users_with(allowed_users: Option<&str>, owner: &str) -> Vec<String> {
         users.push(owner.to_owned());
     }
     users
+}
+
+/// The home the hub secret files live under: `HOME` (the daemon environment, then the hub env
+/// file), else the platform home ([`crate::hub_env::home_dir`], `USERPROFILE` on Windows).
+pub fn secret_home() -> Option<PathBuf> {
+    crate::hub_env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(crate::hub_env::home_dir)
+}
+
+/// `<home>/.ferryx/hub/secrets/<file>`: the file [`secret_from_env`] reads for the secret
+/// `name`. `None` for a name without a secret file.
+pub fn secret_file_path(name: &str, home: &Path) -> Option<PathBuf> {
+    let file = omon_secret_name(name)?;
+    Some(home.join(".ferryx").join("hub").join("secrets").join(file))
+}
+
+/// Stores `value` as the hub secret `name` in its secret file ([`secret_file_path`]): the
+/// directory is created with mode 0700, the file is written with mode 0600 through a temporary
+/// file and a rename. The value is never logged or returned. Returns the file's path.
+pub fn store_secret_at(name: &str, value: &str, home: &Path) -> Result<PathBuf> {
+    let path = secret_file_path(name, home)
+        .ok_or_else(|| HubError::message(format!("{name} has no hub secret file")))?;
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(HubError::message(format!("{name}: an empty secret is not stored")));
+    }
+    let dir = path.parent().expect("a secret file has a directory");
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .map_err(|error| HubError::message(format!("{}: {error}", dir.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| HubError::message(format!("{}: {error}", dir.display())))?;
+    }
+    let staged = path.with_extension(format!("tmp-{}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&staged)
+            .map_err(|error| HubError::message(format!("{}: {error}", staged.display())))?;
+        file.write_all(format!("{value}\n").as_bytes())
+            .and_then(|_| file.sync_all())
+            .map_err(|error| HubError::message(format!("{}: {error}", staged.display())))?;
+    }
+    std::fs::rename(&staged, &path).map_err(|error| {
+        let _ = std::fs::remove_file(&staged);
+        HubError::message(format!("{}: {error}", path.display()))
+    })?;
+    Ok(path)
+}
+
+/// Removes the hub secret file of `name`. `Ok(false)` when there was none.
+pub fn remove_secret_at(name: &str, home: &Path) -> Result<bool> {
+    let path = secret_file_path(name, home)
+        .ok_or_else(|| HubError::message(format!("{name} has no hub secret file")))?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(HubError::message(format!("{}: {error}", path.display()))),
+    }
 }
 
 fn omon_secret_name(name: &str) -> Option<&'static str> {
@@ -530,6 +608,33 @@ mod tests {
             serde_json::from_str(r#"{"ownerTelegramId":"42","homePlatform":"telegram"}"#).unwrap();
         assert_eq!(parsed.owner_telegram_id.as_deref(), Some("42"));
         assert_eq!(home_platform_from(None, parsed.home_platform.as_deref()), "telegram");
+    }
+
+    #[test]
+    fn a_stored_telegram_token_is_read_back_from_a_private_file() {
+        let dir = std::env::temp_dir().join(format!("ferryx-hub-telegram-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(store_secret_at("FERRYX_HUB_TELEGRAM_TOKEN", "  ", &dir).is_err());
+        assert!(store_secret_at("NOT_A_SECRET", "x", &dir).is_err());
+        let path = store_secret_at("FERRYX_HUB_TELEGRAM_TOKEN", " 123:stored \n", &dir).unwrap();
+        assert_eq!(path, dir.join(".ferryx/hub/secrets/telegram-bot-token"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let dir_mode = std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
+        let read = |path: &Path| std::fs::read_to_string(path).ok();
+        assert_eq!(
+            secret_from_lookup("FERRYX_HUB_TELEGRAM_TOKEN", |_| None, read, Some(&dir)).as_deref(),
+            Some("123:stored")
+        );
+        assert!(remove_secret_at("FERRYX_HUB_TELEGRAM_TOKEN", &dir).unwrap());
+        assert!(!remove_secret_at("FERRYX_HUB_TELEGRAM_TOKEN", &dir).unwrap());
+        assert_eq!(secret_from_lookup("FERRYX_HUB_TELEGRAM_TOKEN", |_| None, read, Some(&dir)), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

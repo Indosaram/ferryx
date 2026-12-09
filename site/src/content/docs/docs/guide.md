@@ -93,3 +93,51 @@ you when one needs input. See the [agent support matrix](/blog/agent-support-mat
 [running coding agents in parallel](/use-cases/parallel-ai-agents/). If an agent seems frozen,
 start with [when an agent looks stuck](/blog/agent-appears-stuck/), and for anything else use
 the [troubleshooting index](/docs/troubleshooting/).
+
+## Telegram
+
+The supervisor can take your requests in a private Telegram chat, as it does in Slack or Discord.
+Telegram stays off until you give the hub a bot token and your Telegram user id. The hub
+long-polls the Telegram Bot API, so no public URL, webhook, or open port is needed. The commands
+below are the same as `ferryx-cli hub ...` on a headless machine.
+
+1. **Create a bot.** In Telegram, message [@BotFather](https://t.me/BotFather), send `/newbot`,
+   and copy the token it gives you. Treat it like a password: anyone holding it controls the bot.
+2. **Store the token.** Run `ferryx hub telegram set-token` in a terminal outside Ferryx panes
+   and paste the token, or pipe it in (`ferryx hub telegram set-token < token-file`). It is read
+   from standard input so it never appears in your shell history, and it is stored in
+   `~/.ferryx/hub/secrets/telegram-bot-token` with owner-only permissions. It is never written
+   to the hub database or to logs. `ferryx hub telegram clear-token` removes it. The
+   `FERRYX_HUB_TELEGRAM_TOKEN` (or `FERRYX_HUB_TELEGRAM_TOKEN_FILE`) environment variable works
+   too.
+3. **Name the owner.** Find your numeric Telegram user id (for example with
+   [@userinfobot](https://t.me/userinfobot)) and run `ferryx hub telegram set-owner <id>`. Only
+   that user's messages in a private chat with the bot are handled; messages in groups, in
+   channels, or from anyone else are ignored and get no answer.
+4. **Choose the home platform (optional).** `ferryx hub telegram set-owner <id> --home` also sets
+   `OMON_HOME_PLATFORM=telegram`, so owner notices, approval requests, and supervisor reports go
+   to Telegram instead of Slack. Without it Telegram is an extra chat beside your home platform.
+5. **Apply and check.** Run `ferryx hub stop` and then `ferryx hub start`; your terminals keep
+   running. A home platform change applies when the Ferryx daemon next starts (after an app
+   update or a reboot). Send your bot any message (Telegram does not let a bot write to you
+   first) and run `ferryx hub status`. Its `telegram` block shows whether a token is set
+   (`configured`), whether an owner id is set (`owner`), and whether the connector is `running`
+   and `polling`.
+
+What works in the Telegram chat:
+
+- Each message you send is a turn of the supervisor conversation: ask for work, ask about running
+  goals, or answer its questions. Goals you start there report back in the same chat.
+- With Telegram as the home platform, approval requests arrive with buttons; pressing one
+  answers the prompt. A button from an older screen of the same prompt is refused.
+- Replying to a notice sends your reply to that notice's pane.
+- A message you forward from someone else is treated as quoted text: the supervisor can read it
+  and report status, but it never starts work or types into a pane because of it.
+- Long replies are split at Telegram's 4096-character limit.
+
+If `ferryx hub status` (and the supervisor panel) say another poller or a webhook holds the
+bot's updates, Telegram answered with HTTP 409: another program is reading the same bot. Stop
+it, or if a webhook is set on the bot, remove it with the Bot API's `deleteWebhook` method;
+Ferryx uses long polling only. If status counts held Telegram messages, their send timed out
+without a confirmation from Telegram; they are not sent again, so a message never arrives twice,
+and you may need to check the chat for them.

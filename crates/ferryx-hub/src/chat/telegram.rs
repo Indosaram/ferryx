@@ -66,10 +66,12 @@ pub const TOKEN_KEY: &str = "FERRYX_HUB_TELEGRAM_TOKEN";
 pub const OFFSET_KEY: &str = "telegram_update_offset";
 /// `hub_meta` key of when the offset was last stored.
 pub const OFFSET_AT_KEY: &str = "telegram_update_offset_at";
-/// An offset stored longer ago than this is not sent: Telegram keeps updates for 24 hours and
-/// may restart `update_id` from a random value after a week without updates, so an old offset
-/// could confirm away every new update.
-pub const OFFSET_FRESH_HOURS: i64 = 24;
+/// An offset stored longer ago than this is not sent: Telegram may restart `update_id` from a
+/// random value after a week without updates, so an older offset could confirm away every new
+/// update. Within six days the numbering cannot have restarted, so a hub that was off for a
+/// few days still resumes after the last update it handled instead of taking whatever
+/// Telegram kept (it keeps updates for 24 hours).
+pub const OFFSET_FRESH_HOURS: i64 = 6 * 24;
 /// `sendMessage` text limit, counted in UTF-16 code units as Telegram counts it.
 pub const MESSAGE_LIMIT: usize = 4096;
 /// `callback_data` limit in bytes.
@@ -92,6 +94,132 @@ const CARD_RETENTION_DAYS: i64 = 7;
 const DRAIN_SETTLE_SECONDS: i64 = 3;
 /// How often [`drain_outbox`] runs while the connector is up.
 const DRAIN_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+/// The hint `hub status` shows while Telegram answers `getUpdates` with HTTP 409.
+pub const CONFLICT_HINT: &str = "another Telegram poller or a webhook holds this bot's updates: stop the other poller, or if a webhook is set remove it with the Bot API's deleteWebhook method (Ferryx uses long polling only)";
+
+/// What `hub status` and the app show about the connector. No token, no message text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ConnectorStatus {
+    /// The connector task (poller and outbox drain) is alive.
+    pub running: bool,
+    /// The last `getUpdates` answered.
+    pub polling: bool,
+    /// [`CONFLICT_HINT`] while the last poll was refused with HTTP 409.
+    pub conflict: Option<String>,
+    /// Why the last poll failed, when it did (never carries the request URL or the token).
+    pub last_error: Option<String>,
+}
+
+/// The process's connector state, written by [`Telegram::poll_forever`] and [`Telegram::serve`].
+pub struct ConnectorState {
+    running: std::sync::atomic::AtomicBool,
+    detail: std::sync::Mutex<ConnectorStatus>,
+}
+
+impl ConnectorState {
+    pub const fn new() -> Self {
+        Self {
+            running: std::sync::atomic::AtomicBool::new(false),
+            detail: std::sync::Mutex::new(ConnectorStatus {
+                running: false,
+                polling: false,
+                conflict: None,
+                last_error: None,
+            }),
+        }
+    }
+
+    pub fn snapshot(&self) -> ConnectorStatus {
+        let mut status = self
+            .detail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        status.running = self.running.load(std::sync::atomic::Ordering::SeqCst);
+        status
+    }
+
+    fn update(&self, change: impl FnOnce(&mut ConnectorStatus)) {
+        change(&mut self.detail.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    }
+
+    /// A poll answered: no conflict and no error any more.
+    pub fn polled(&self) {
+        self.update(|status| {
+            status.polling = true;
+            status.conflict = None;
+            status.last_error = None;
+        });
+    }
+
+    /// Telegram refused the poll with HTTP 409.
+    pub fn conflicted(&self) {
+        self.update(|status| {
+            status.polling = false;
+            status.conflict = Some(CONFLICT_HINT.to_owned());
+            status.last_error = None;
+        });
+    }
+
+    /// The poll failed for another reason (or no token resolves any more).
+    pub fn failed(&self, error: &str) {
+        self.update(|status| {
+            status.polling = false;
+            status.conflict = None;
+            status.last_error = Some(error.chars().take(300).collect());
+        });
+    }
+
+    /// Marks the connector running until the returned guard drops (the task ends or is
+    /// aborted with its hub generation).
+    pub fn enter(&'static self) -> RunningGuard {
+        self.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.update(|status| *status = ConnectorStatus::default());
+        RunningGuard(self)
+    }
+}
+
+impl Default for ConnectorState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Clears [`ConnectorState`]'s running flag on drop.
+pub struct RunningGuard(&'static ConnectorState);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.running.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.0.update(|status| status.polling = false);
+    }
+}
+
+static CONNECTOR: ConnectorState = ConnectorState::new();
+
+/// The connector's state in this process.
+pub fn connector_status() -> ConnectorStatus {
+    CONNECTOR.snapshot()
+}
+
+/// Telegram outbox rows whose post may have reached Telegram but was never confirmed
+/// (`send_uncertain_at`): they are held and never resent, so a message is not posted twice.
+/// `hub status` shows the count.
+pub async fn uncertain_rows(pool: &SqlitePool) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chat_outbox
+          WHERE platform = 'telegram' AND delivered_at IS NULL AND cancelled_at IS NULL
+            AND send_uncertain_at IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Whether a held-row count seen now deserves a warning: only when it grew since the last look,
+/// so the drain loop does not repeat the same warning every few seconds.
+pub fn uncertain_grew(seen: i64, now: i64) -> bool {
+    now > seen
+}
 
 /// The bot token when one is configured. Tests point it at a stub ([`with_test_api`]).
 pub fn bot_token() -> Option<String> {
@@ -100,6 +228,21 @@ pub fn bot_token() -> Option<String> {
         return Some(token);
     }
     crate::config::secret_from_env(TOKEN_KEY)
+}
+
+/// Whether `token` has a bot token's shape, `<bot id>:<secret>` (as @BotFather issues it), so
+/// a pasted chat id, user id or URL is refused before it is stored. The value is not checked
+/// with Telegram.
+pub fn plausible_token(token: &str) -> bool {
+    let Some((id, secret)) = token.trim().split_once(':') else {
+        return false;
+    };
+    (1..=20).contains(&id.len())
+        && id.bytes().all(|byte| byte.is_ascii_digit())
+        && (20..=100).contains(&secret.len())
+        && secret
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 // Visible only to the test task that entered `TELEGRAM_API_TEST.scope` (and the tasks it
@@ -1006,12 +1149,26 @@ pub async fn drain_forever(pool: SqlitePool) {
     let mut ticks = tokio::time::interval(DRAIN_EVERY);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pruned_at = std::time::Instant::now();
+    let mut uncertain_seen = 0;
     loop {
         ticks.tick().await;
         match drain_outbox(&pool).await {
             Ok(0) => {}
             Ok(count) => tracing::info!(count, "telegram outbox rows posted"),
             Err(error) => tracing::warn!(%error, "telegram outbox drain failed"),
+        }
+        match uncertain_rows(&pool).await {
+            Ok(held) => {
+                if uncertain_grew(uncertain_seen, held) {
+                    tracing::warn!(
+                        held,
+                        "telegram outbox rows are held: their post may have reached Telegram but \
+                         was not confirmed, so they are never resent; `ferryx hub status` counts them"
+                    );
+                }
+                uncertain_seen = held;
+            }
+            Err(error) => tracing::debug!(%error, "held telegram outbox rows were not counted"),
         }
         if pruned_at.elapsed() >= std::time::Duration::from_secs(3600) {
             pruned_at = std::time::Instant::now();
@@ -1348,7 +1505,7 @@ impl Telegram {
             "timeout": POLL_TIMEOUT_SECONDS,
             "allowed_updates": ALLOWED_UPDATES,
         });
-        // An offset older than a day is not sent: Telegram may have restarted its numbering.
+        // An offset older than six days is not sent: Telegram may have restarted its numbering.
         let fresh = fresh_offset(&self.pool, chrono::Utc::now()).await?;
         if let Some(offset) = fresh {
             body["offset"] = json!(offset);
@@ -1388,12 +1545,14 @@ impl Telegram {
         let mut failures = 0u32;
         loop {
             let Some(api) = Api::current() else {
+                CONNECTOR.failed("no bot token resolves");
                 tracing::warn!("telegram has no bot token; polling waits for one");
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 continue;
             };
             let wait = match self.poll_once(&api).await {
                 Ok(_) => {
+                    CONNECTOR.polled();
                     failures = 0;
                     continue;
                 }
@@ -1402,6 +1561,7 @@ impl Telegram {
                     description,
                     ..
                 })) => {
+                    CONNECTOR.conflicted();
                     tracing::warn!(
                         %description,
                         "another Telegram poller or a webhook holds this bot's updates; backing off. \
@@ -1414,10 +1574,12 @@ impl Telegram {
                     retry_after: Some(seconds),
                     ..
                 })) => {
+                    CONNECTOR.failed(&format!("telegram asked the poller to wait {seconds}s"));
                     tracing::warn!(seconds, "telegram asked the poller to wait");
                     std::time::Duration::from_secs(seconds.min(300))
                 }
                 Err(error) => {
+                    CONNECTOR.failed(&error.to_string());
                     tracing::warn!(%error, attempt = failures, "telegram poll failed; backing off");
                     backoff(failures)
                 }
@@ -1429,6 +1591,7 @@ impl Telegram {
 
     /// The connector for the life of the hub: the poller and the outbox drain.
     pub async fn serve(self) {
+        let _running = CONNECTOR.enter();
         let pool = self.pool.clone();
         tokio::join!(self.poll_forever(reconnect_backoff), drain_forever(pool));
     }
@@ -1569,7 +1732,12 @@ mod tests {
         store_offset(&pool, 4, false).await.unwrap();
         assert_eq!(stored_offset(&pool).await.unwrap(), Some(10));
         assert_eq!(fresh_offset(&pool, now).await.unwrap(), Some(10));
-        // A day later the offset is not sent; a reset then takes Telegram's new numbering.
+        // Past the freshness window the offset is not sent; a reset then takes Telegram's new
+        // numbering. Inside it (a hub off for a few days) the offset is still sent.
+        assert_eq!(
+            fresh_offset(&pool, now + chrono::Duration::hours(5 * 24)).await.unwrap(),
+            Some(10)
+        );
         let later = now + chrono::Duration::hours(OFFSET_FRESH_HOURS + 1);
         assert_eq!(fresh_offset(&pool, later).await.unwrap(), None);
         store_offset(&pool, 3, true).await.unwrap();
@@ -1584,6 +1752,79 @@ mod tests {
         assert_eq!(prune_cards(&pool, chrono::Utc::now()).await.unwrap(), 1);
         assert_eq!(card_for(&pool, "fresh").await.unwrap(), Some(("pane-1".into(), "rev-1".into())));
         assert_eq!(card_for(&pool, "old").await.unwrap(), None);
+    }
+
+    #[test]
+    fn only_a_bot_token_shape_is_accepted_for_storage() {
+        assert!(plausible_token("123456:ABCdef_ghi-JKLmnoPQRstuVWXyz0123"));
+        assert!(plausible_token(" 1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \n"));
+        for raw in [
+            "",
+            "123456",
+            "4242",
+            ":aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "12a:aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "123:short",
+            "123:has space in the secret part!!",
+            "https://api.telegram.org/bot123:aaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert!(!plausible_token(raw), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn the_connector_state_shows_a_409_hint_until_a_poll_answers() {
+        static STATE: ConnectorState = ConnectorState::new();
+        assert_eq!(STATE.snapshot(), ConnectorStatus::default());
+        let guard = STATE.enter();
+        assert!(STATE.snapshot().running);
+        STATE.conflicted();
+        let conflicted = STATE.snapshot();
+        assert_eq!(conflicted.conflict.as_deref(), Some(CONFLICT_HINT));
+        assert!(!conflicted.polling);
+        STATE.polled();
+        assert_eq!(
+            STATE.snapshot(),
+            ConnectorStatus { running: true, polling: true, conflict: None, last_error: None }
+        );
+        STATE.failed("telegram was not reached: connection refused");
+        assert_eq!(
+            STATE.snapshot().last_error.as_deref(),
+            Some("telegram was not reached: connection refused")
+        );
+        drop(guard);
+        let stopped = STATE.snapshot();
+        assert!(!stopped.running && !stopped.polling);
+    }
+
+    #[tokio::test]
+    async fn held_uncertain_rows_are_counted_and_warned_about_once_per_increase() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        for (platform, uncertain, delivered) in [
+            ("telegram", true, false),
+            ("telegram", true, false),
+            ("telegram", false, false),
+            ("telegram", true, true),
+            ("slack", true, false),
+        ] {
+            sqlx::query(
+                "INSERT INTO chat_outbox(session_key, platform, text, created_at, send_uncertain_at, delivered_at)
+                 VALUES('k', ?, 'held', ?, ?, ?)",
+            )
+            .bind(platform)
+            .bind(&now)
+            .bind(uncertain.then(|| now.clone()))
+            .bind(delivered.then(|| now.clone()))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        assert_eq!(uncertain_rows(&pool).await.unwrap(), 2);
+        assert!(uncertain_grew(0, 2));
+        assert!(!uncertain_grew(2, 2));
+        assert!(!uncertain_grew(2, 1));
+        assert!(uncertain_grew(1, 2));
     }
 
     #[test]
@@ -1998,6 +2239,11 @@ mod stub_tests {
         let outcome = tokio::time::timeout(std::time::Duration::from_millis(500), polling).await;
         assert!(outcome.is_err(), "the poller keeps running");
         assert!(calls_of(&calls, "getUpdates").len() >= 3);
+        // `hub status` shows the deleteWebhook hint while the conflict lasts.
+        let status = connector_status();
+        assert_eq!(status.conflict.as_deref(), Some(CONFLICT_HINT));
+        assert!(CONFLICT_HINT.contains("deleteWebhook"));
+        assert!(!format!("{status:?}").contains(TOKEN));
         assert_eq!(stored_offset(&pool).await.unwrap(), None);
         assert_eq!(reconnect_backoff(0), std::time::Duration::from_secs(2));
         assert_eq!(reconnect_backoff(9), std::time::Duration::from_secs(60));
@@ -2142,7 +2388,7 @@ mod stub_tests {
     }
 
     #[tokio::test]
-    async fn an_offset_older_than_a_day_is_not_sent_and_the_new_numbering_is_taken() {
+    async fn an_offset_past_the_freshness_window_is_not_sent_and_the_new_numbering_is_taken() {
         let pool = owner_pool(None).await;
         store_offset(&pool, 900, false).await.unwrap();
         let old = (chrono::Utc::now() - chrono::Duration::hours(OFFSET_FRESH_HOURS + 1)).to_rfc3339();

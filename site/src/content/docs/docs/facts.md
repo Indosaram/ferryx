@@ -111,6 +111,12 @@ remains alive. Stopping the daemon or rebooting its host can end live PTYs.
 A terminal exposed over a network is a shell on your machine. Keep remote access off unless you need
 it, and prefer a trusted network path.
 
+## Supervisor chat
+
+| Fact | Value | Source |
+| :--- | :--- | :--- |
+| Telegram | Optional owner chat for the supervisor over the Telegram Bot API with long polling (no webhook or public endpoint). Off until a bot token (`ferryx hub telegram set-token`, stored in `~/.ferryx/hub/secrets/`, never in the hub database) and the owner's numeric user id are set; only that user's private chat is handled. Can be the home platform for owner notices and approvals ([setup](/docs/guide/#telegram)) | `crates/ferryx-hub/src/chat/telegram.rs`, `src-tauri/src/hub_runtime.rs` |
+
 ## Rendering and architecture
 
 | Layer | Implementation | Source |

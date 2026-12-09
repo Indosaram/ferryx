@@ -329,6 +329,12 @@ pub struct LiveHub {
     pub slack_configured: bool,
     pub slack: Option<crate::chat::slack::SocketModeStatus>,
     pub discord_configured: bool,
+    /// The daemon was built with Telegram and a bot token resolves.
+    pub telegram_configured: bool,
+    /// The owner's numeric Telegram user id is set (without it the connector stays off).
+    pub telegram_owner: bool,
+    /// The connector as this process sees it; `None` from a build without Telegram.
+    pub telegram: Option<crate::chat::telegram::ConnectorStatus>,
     pub version: String,
     /// The supervisor lease as this daemon sees it; `None` from a caller without one.
     pub lease: Option<LiveLease>,
@@ -514,6 +520,25 @@ pub async fn status_report_with(
     if live.running && live.slack_configured && !slack_connected {
         problems.push("slack socket mode is not connected".to_owned());
     }
+    let telegram = live.telegram.clone().unwrap_or_default();
+    if live.running && live.telegram_configured && !live.telegram_owner {
+        problems.push(
+            "telegram has a bot token but no owner: set FERRYX_HUB_TELEGRAM_OWNER (ferryx hub telegram set-owner <id>)"
+                .to_owned(),
+        );
+    }
+    if live.running && live.telegram_configured {
+        if let Some(hint) = &telegram.conflict {
+            problems.push(format!("telegram: {hint}"));
+        }
+    }
+    // Held rows are counted whatever the build: they stay in the database across a rebuild.
+    let telegram_uncertain = crate::chat::telegram::uncertain_rows(pool).await.unwrap_or(0);
+    if telegram_uncertain > 0 {
+        warnings.push(format!(
+            "{telegram_uncertain} Telegram message(s) may not have been delivered: Telegram did not confirm them, so they are held and never resent"
+        ));
+    }
     let (jobs, enabled): (i64, i64) = sqlx::query_as(
         "SELECT COUNT(*), COALESCE(SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END), 0) FROM scheduled_jobs",
     )
@@ -589,6 +614,15 @@ pub async fn status_report_with(
             "last_error": live.slack.as_ref().and_then(|slack| slack.last_error.clone()),
         },
         "discord": {"configured": live.discord_configured},
+        "telegram": {
+            "configured": live.telegram_configured,
+            "owner": live.telegram_owner,
+            "running": telegram.running,
+            "polling": telegram.polling,
+            "conflict": telegram.conflict,
+            "last_error": telegram.last_error,
+            "uncertain_outbox": telegram_uncertain,
+        },
         "cron": {"jobs": jobs, "enabled": enabled},
         "notify_mode": notify,
         "supervisor_intake": crate::supervisor::cutover::installation_intake(pool)
@@ -990,6 +1024,9 @@ mod tests {
             slack_configured: true,
             slack: Some(live_slack(true)),
             discord_configured: false,
+            telegram_configured: false,
+            telegram_owner: false,
+            telegram: None,
             version: "test".into(),
             lease: None,
         };
@@ -1026,6 +1063,62 @@ mod tests {
             !watcher.to_string().contains("secret stderr"),
             "watcher stderr is not part of status"
         );
+    }
+
+    #[tokio::test]
+    async fn status_shows_telegram_its_409_hint_and_held_rows() {
+        let pool = crate::storage::memory().await.unwrap();
+        clear_stopped(&pool).await.unwrap();
+        let mut live = LiveHub {
+            running: true,
+            http_addr: "127.0.0.1:9119".into(),
+            http_bound: true,
+            version: "test".into(),
+            ..LiveHub::default()
+        };
+        let off = status_report(&pool, &live).await;
+        assert_eq!(off["healthy"], true, "{off}");
+        assert_eq!(off["telegram"]["configured"], false);
+        assert_eq!(off["telegram"]["running"], false);
+        assert_eq!(off["telegram"]["uncertain_outbox"], 0);
+        assert!(off["telegram"]["conflict"].is_null());
+
+        live.telegram_configured = true;
+        let no_owner = status_report(&pool, &live).await;
+        assert_eq!(no_owner["healthy"], false);
+        assert!(no_owner["problems"].to_string().contains("FERRYX_HUB_TELEGRAM_OWNER"), "{no_owner}");
+
+        live.telegram_owner = true;
+        live.telegram = Some(crate::chat::telegram::ConnectorStatus {
+            running: true,
+            polling: false,
+            conflict: Some(crate::chat::telegram::CONFLICT_HINT.to_owned()),
+            last_error: None,
+        });
+        let conflict = status_report(&pool, &live).await;
+        assert_eq!(conflict["healthy"], false);
+        assert_eq!(conflict["telegram"]["conflict"], crate::chat::telegram::CONFLICT_HINT);
+        assert!(conflict["problems"].to_string().contains("deleteWebhook"), "{conflict}");
+
+        live.telegram = Some(crate::chat::telegram::ConnectorStatus {
+            running: true,
+            polling: true,
+            conflict: None,
+            last_error: None,
+        });
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query("INSERT INTO chat_outbox(session_key, platform, text, created_at, send_uncertain_at) VALUES('telegram:42', 'telegram', 'secret text', ?, ?)")
+            .bind(&now)
+            .bind(&now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let held = status_report(&pool, &live).await;
+        assert_eq!(held["healthy"], true, "a held row is a warning, not a problem: {held}");
+        assert_eq!(held["telegram"]["uncertain_outbox"], 1);
+        assert_eq!(held["telegram"]["polling"], true);
+        assert!(held["warnings"].to_string().contains("held and never resent"), "{held}");
+        assert!(!held.to_string().contains("secret text"), "message text is not part of status");
     }
 
     #[tokio::test]
