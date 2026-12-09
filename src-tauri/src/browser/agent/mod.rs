@@ -16,6 +16,7 @@ pub mod cdp_automation;
 #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 pub mod cdp;
 pub mod client;
+pub mod grants;
 #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 pub mod cef_backend;
 #[cfg(all(test, feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -23,6 +24,7 @@ mod fake_cdp;
 pub mod limits;
 pub(crate) mod platform;
 pub mod mcp;
+pub mod mcp_registration;
 pub mod pipe;
 mod policy;
 #[cfg(feature = "desktop")]

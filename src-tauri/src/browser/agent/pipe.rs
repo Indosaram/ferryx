@@ -27,7 +27,7 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Ops the pipe understands, named in its protocol errors.
 pub const PIPE_OPS: &str =
-    "list, open, observe, act, navigate, back, forward, reload, close, wait, eval, upload, native, request_help, get_state, console, cookies, storage, dialog_list, dialog_respond, download_list, focus, tab_activate, screenshot, network, network_body, viewport_set, viewport_reset, grant, request_capability, await";
+    "list, open, observe, act, navigate, back, forward, reload, close, wait, eval, upload, native, request_help, get_state, console, cookies, storage, dialog_list, dialog_respond, download_list, focus, tab_activate, screenshot, network, network_body, viewport_set, viewport_reset, grant, request_capability, await, identify, tab_new, cookies_write, storage_write, dialog_policy, download_start, download_cancel, highlight, wait_function, state_export, state_import, extensions";
 
 /// A frame that could not be read as a request.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -230,6 +230,24 @@ fn optional_u32(args: &Map<String, Value>, key: &str) -> Result<Option<u32>, Cal
     }
 }
 
+/// Exactly one of `tab_id` or `index` (the tab's position in `list` order).
+fn tab_or_index(args: &Map<String, Value>) -> Result<(Option<String>, Option<usize>), CallError> {
+    let index = match args.get("index") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok())
+                .ok_or_else(|| invalid("`index` must be an unsigned integer"))?,
+        ),
+    };
+    match (optional_string(args, "tab_id")?, index) {
+        (Some(_), Some(_)) | (None, None) => Err(invalid("pass exactly one of `tab_id` or `index`")),
+        (tab_id, None) => Ok((tab_id, None)),
+        (None, index) => Ok((None, index)),
+    }
+}
+
 fn tab_id(args: &Map<String, Value>) -> Result<String, CallError> {
     match optional_string(args, "tab_id")? {
         Some(id) => Ok(id),
@@ -317,7 +335,11 @@ pub(crate) fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, Cal
         "back" => R::Back { browser_id: tab_id(args)? },
         "forward" => R::Forward { browser_id: tab_id(args)? },
         "reload" => R::Reload { browser_id: tab_id(args)? },
-        "close" => R::Close { browser_id: tab_id(args)? },
+        // A tab index (position in browser_list order) selects the tab the way `browser tab close` does.
+        "close" => match tab_or_index(args)? {
+            (Some(browser_id), None) => R::Close { browser_id },
+            (browser_id, index) => R::TabClose { browser_id, index },
+        },
         "wait" => {
             let condition = args.get("condition").ok_or_else(|| invalid("missing `condition`"))?;
             R::Wait { browser_id: tab_id(args)?, condition: wait_condition(condition, "condition")? }
@@ -422,7 +444,10 @@ pub(crate) fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, Cal
         }
         "download_list" => R::Download { browser_id: None, url: None, path: None, id: None, action: "list".into() },
         "focus" => R::Focus { browser_id: tab_id(args)? },
-        "tab_activate" => R::TabSwitch { browser_id: Some(tab_id(args)?), index: None },
+        "tab_activate" => {
+            let (browser_id, index) = tab_or_index(args)?;
+            R::TabSwitch { browser_id, index }
+        }
         "screenshot" => {
             return Ok(Call::Screenshot { browser_id: tab_id(args)?, out_path: optional_string(args, "path")? })
         }
@@ -465,6 +490,115 @@ pub(crate) fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, Cal
                 path: optional_string(args, "path")?,
             }));
         }
+        "identify" => R::Identify,
+        "tab_new" => R::TabNew {
+            url: optional_string(args, "url")?,
+            workspace_id: optional_string(args, "workspace_id")?,
+            worktree_path: optional_string(args, "worktree_path")?,
+        },
+        "cookies_write" => {
+            let browser_id = tab_id(args)?;
+            let name = required_string(args, "name")?;
+            match required_string(args, "action")?.as_str() {
+                "set" => R::Cookies {
+                    browser_id,
+                    action: "set".into(),
+                    name: Some(name),
+                    value: Some(required_string(args, "value")?),
+                    domain: optional_string(args, "domain")?,
+                    path: optional_string(args, "path")?,
+                },
+                "clear" | "delete" => R::Cookies {
+                    browser_id,
+                    action: "clear".into(),
+                    name: Some(name),
+                    value: None,
+                    domain: None,
+                    path: None,
+                },
+                _ => return Err(invalid("`action` must be `set` or `clear`")),
+            }
+        }
+        "storage_write" => {
+            let kind = optional_string(args, "kind")?.unwrap_or_else(|| "local".into());
+            if kind != "local" && kind != "session" {
+                return Err(invalid("`kind` must be `local` or `session`"));
+            }
+            let browser_id = tab_id(args)?;
+            match required_string(args, "action")?.as_str() {
+                "set" => R::Storage {
+                    browser_id,
+                    kind,
+                    action: "set".into(),
+                    key: Some(required_string(args, "key")?),
+                    value: Some(required_string(args, "value")?),
+                    clear_all: None,
+                    url: None,
+                    domain: None,
+                },
+                "clear" => {
+                    let key = optional_string(args, "key")?;
+                    let all = optional_bool(args, "all")?.unwrap_or(false);
+                    if all == key.is_some() {
+                        return Err(invalid("storage clear takes either `key` or `all: true`"));
+                    }
+                    R::Storage {
+                        browser_id,
+                        kind,
+                        action: "clear".into(),
+                        key,
+                        value: None,
+                        clear_all: all.then_some(true),
+                        url: optional_string(args, "url")?,
+                        domain: optional_string(args, "domain")?,
+                    }
+                }
+                _ => return Err(invalid("`action` must be `set` or `clear`")),
+            }
+        }
+        "dialog_policy" => {
+            let policy = required_string(args, "policy")?;
+            if policy != "auto-accept" && policy != "auto-dismiss" {
+                return Err(invalid("`policy` must be `auto-accept` or `auto-dismiss`"));
+            }
+            R::Dialog { browser_id: tab_id(args)?, action: "policy".into(), prompt_text: None, policy: Some(policy) }
+        }
+        "download_start" => R::Download {
+            browser_id: Some(tab_id(args)?),
+            url: Some(required_string(args, "url")?),
+            path: Some(required_string(args, "path")?),
+            id: None,
+            action: "start".into(),
+        },
+        "download_cancel" => R::Download {
+            browser_id: None,
+            url: None,
+            path: None,
+            id: Some(required_string(args, "id")?),
+            action: "cancel".into(),
+        },
+        "highlight" => R::Highlight {
+            browser_id: tab_id(args)?,
+            selector: required_string(args, "selector")?,
+            duration_ms: match args.get("duration_ms") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(value.as_u64().ok_or_else(|| invalid("`duration_ms` must be an unsigned integer"))?),
+            },
+        },
+        "wait_function" => {
+            let script = BrowserWaitCondition::Function { script: required_string(args, "script")? };
+            let condition = match args.get("timeout_ms") {
+                None | Some(Value::Null) => script,
+                Some(value) => BrowserWaitCondition::WithTimeout {
+                    inner: Box::new(script),
+                    timeout_ms: value.as_u64().ok_or_else(|| invalid("`timeout_ms` must be an unsigned integer"))?,
+                },
+            };
+            R::Wait { browser_id: tab_id(args)?, condition }
+        }
+        "state_export" => R::StateSave { browser_id: tab_id(args)?, out_path: required_string(args, "path")? },
+        "state_import" => R::StateLoad { browser_id: tab_id(args)?, in_path: required_string(args, "path")? },
+        "extensions" => R::Extensions { action: "list".into(), extension_id: None, profile: optional_string(args, "profile")? },
         other => {
             return Err(CallError::new(
                 "PIPE_UNKNOWN_OP",

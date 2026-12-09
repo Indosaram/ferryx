@@ -107,7 +107,7 @@ pub enum ControllersCommand {
     Revoke,
 }
 
-pub const CONTROLLERS_USAGE: &str = "expected `ferryx browser controllers <pair --name <label>|list|grant (--origin <url> --scopes read,interact[,eval] | --tool <browser.tool> [--path <file>])|revoke> [--controller <uuid>]`";
+pub const CONTROLLERS_USAGE: &str = "expected `ferryx browser controllers <pair --name <label>|list|grant (--origin <url|*.domain|*> --scopes read,interact[,eval] | --tool <browser.tool> [--path <file>])|revoke> [--controller <uuid>]`";
 
 fn option(args: &[String], name: &str) -> Result<Option<String>, String> {
     let Some(index) = args.iter().position(|arg| arg == name) else { return Ok(None) };

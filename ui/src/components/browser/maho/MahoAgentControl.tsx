@@ -40,7 +40,9 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { extractBrowserErrorCode } from "../../../lib/browserTauri";
 import {
   controllerName,
+  describeGrantTarget,
   getBrowserAgentOverview,
+  grantRisk,
   onBrowserAgentApprovals,
   onBrowserAgentHelpRequest,
   reclaimBrowserAgent,
@@ -852,15 +854,22 @@ export function MahoAgentTasksSection({
                     Allow for this session
                   </Button>
                 ) : null}
-                <Button
-                  type="button"
-                  size="sm"
-                  className="h-5 px-1.5 text-[10px]"
-                  disabled={activity.busy}
-                  onClick={() => void activity.resolveApproval(approval.id, "approveOnce")}
-                >
-                  Approve
-                </Button>
+                {approval.kind === "originGrant" && grantRisk(approval.breadth, approval.scopes) === "evalAll" ? (
+                  // Scripts on every website: approved only on the full card, after its warning.
+                  <span className="text-[10px] text-destructive" data-testid="maho-agent-eval-all-on-card">
+                    Review on the approval card
+                  </span>
+                ) : (
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-5 px-1.5 text-[10px]"
+                    disabled={activity.busy}
+                    onClick={() => void activity.resolveApproval(approval.id, "approveOnce")}
+                  >
+                    Approve
+                  </Button>
+                )}
               </span>
             </div>
           ))}
@@ -879,7 +888,7 @@ function describePending(approval: BrowserAgentApproval, controllers: BrowserAge
     case "pairController":
       return `Allow "${approval.label}" to control the browser`;
     case "originGrant":
-      return `Let ${controllerName(controllers, approval.controller)} use ${approval.origin}`;
+      return `Let ${controllerName(controllers, approval.controller)} use ${describeGrantTarget(approval.origin, approval.breadth)}`;
     case "fileCapability":
       return `Let ${controllerName(controllers, approval.controller)} run ${approval.tool}`;
     case "nativeCapability":

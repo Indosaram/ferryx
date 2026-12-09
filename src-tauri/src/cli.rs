@@ -4993,11 +4993,13 @@ pub fn run_browser_controllers_cli(
 /// `ferryx browser pipe|mcp` is parsed by [`parse_browser_adapter_cli`].
 const BROWSER_ADAPTER_ROUTE: &str = "`browser pipe` and `browser mcp` are handled by parse_browser_adapter_cli";
 
-/// Stdio adapter selected by `ferryx browser pipe|mcp`.
+/// Stdio adapter selected by `ferryx browser pipe|mcp`, or the MCP registration commands
+/// (`ferryx browser mcp status|register|unregister`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserAdapter {
     Pipe,
     Mcp,
+    McpAdmin(crate::browser::agent::mcp_registration::McpAdminCommand),
 }
 
 /// Parses `ferryx browser pipe|mcp [--controller <uuid>]`; `None` for any other command line.
@@ -5015,6 +5017,11 @@ where
         Some("mcp") => (BrowserAdapter::Mcp, "mcp"),
         _ => return None,
     };
+    if adapter == BrowserAdapter::Mcp {
+        if let Some(admin) = crate::browser::agent::mcp_registration::parse_admin(&args[3..]) {
+            return Some(admin.map(|command| (BrowserAdapter::McpAdmin(command), None)));
+        }
+    }
     Some(crate::browser::agent::client::take_controller_option(&mut args).and_then(|controller| {
         if args.len() > 3 {
             return Err(format!("`ferryx browser {name}` takes no arguments besides --controller <uuid>"));
@@ -5032,6 +5039,12 @@ pub fn run_browser_adapter_cli((adapter, controller): (BrowserAdapter, Option<St
     match adapter {
         BrowserAdapter::Pipe => runtime.block_on(crate::browser::agent::pipe::run_stdio(controller)),
         BrowserAdapter::Mcp => runtime.block_on(crate::browser::agent::mcp::run_stdio(controller)),
+        BrowserAdapter::McpAdmin(command) => crate::browser::agent::mcp_registration::run_admin(
+            command,
+            None,
+            &crate::vault::mcp_register::SystemCliRunner::default(),
+            &mut std::io::stdout(),
+        ),
     }
 }
 
@@ -6087,6 +6100,23 @@ mod tests {
             parse_browser_adapter_cli(adapter_args(&["mcp", "--controller", id])),
             Some(Ok((BrowserAdapter::Mcp, Some(id.to_string()))))
         );
+    }
+
+    #[test]
+    fn browser_mcp_admin_words_select_the_registration_commands() {
+        use crate::browser::agent::mcp_registration::McpAdminCommand;
+        use crate::vault::mcp_register::McpAgent;
+        assert_eq!(
+            parse_browser_adapter_cli(adapter_args(&["mcp", "register", "codex"])),
+            Some(Ok((BrowserAdapter::McpAdmin(McpAdminCommand::Register { agent: Some(McpAgent::Codex), json: false }), None)))
+        );
+        assert_eq!(
+            parse_browser_adapter_cli(adapter_args(&["mcp", "status", "--json"])),
+            Some(Ok((BrowserAdapter::McpAdmin(McpAdminCommand::Status { json: true }), None)))
+        );
+        assert!(matches!(parse_browser_adapter_cli(adapter_args(&["mcp", "register"])), Some(Err(_))));
+        // `pipe` has no admin words.
+        assert!(matches!(parse_browser_adapter_cli(adapter_args(&["pipe", "register", "codex"])), Some(Err(_))));
     }
 
     #[test]

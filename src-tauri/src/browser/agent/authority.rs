@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::catalog::{GrantScope, ToolId};
+use super::grants::{broad_grants_cover, GrantBreadth, GrantTarget};
 use super::policy::{Authorization, Obligation};
 use super::protocol::{
     ApprovalId, ApprovalKind, ApprovalResolution, AuthorityError, ControllerDirectory,
@@ -73,7 +74,8 @@ fn is_agent_screenshot_path(root: &Path, controller: &ControllerId, path: &str) 
         && path.extension().is_some_and(|extension| extension == "png")
 }
 
-/// An exact web origin: scheme, host and effective port. No wildcards, no suffix matching.
+/// An exact web origin: scheme, host and effective port. Domain and all-sites grants are a
+/// separate [`GrantTarget`] matched against this value; an `Origin` itself never has a wildcard.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Origin(String);
 
@@ -96,6 +98,11 @@ impl Origin {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// This origin as a URL (it was built from a parsed one, so it parses again).
+    pub(crate) fn url(&self) -> Option<url::Url> {
+        url::Url::parse(&self.0).ok()
     }
 }
 
@@ -124,11 +131,14 @@ struct ControllerRecord {
     revoked: bool,
 }
 
-/// What a controller may do on one origin.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What a controller may do on one origin, domain or on every site.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OriginGrantEntry {
-    pub origin: Origin,
+    /// The canonical grant target: an exact origin, `https://*.<domain>:<port>` or `*`.
+    pub origin: GrantTarget,
+    /// How wide `origin` is, so the app can call out domain and all-sites grants.
+    pub breadth: GrantBreadth,
     /// Every scope the controller holds on the origin (this session's and the kept ones).
     pub scopes: Vec<GrantScope>,
     /// Whether any scope on the origin survives a restart.
@@ -184,12 +194,26 @@ pub struct ControllerSummary {
     pub grants: Vec<OriginGrantEntry>,
 }
 
+/// A kept grant as written to disk. The target stays a string here so one entry that no
+/// longer parses (say, a domain that has since become a public suffix) is dropped on load
+/// instead of making the whole registry unreadable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedGrant {
+    origin: String,
+    scopes: Vec<GrantScope>,
+    #[serde(default)]
+    persistent: bool,
+    #[serde(default)]
+    persistent_scopes: Vec<GrantScope>,
+}
+
 /// What persists across GUI restarts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedRegistry {
     controllers: Vec<(String, ControllerRecord)>,
-    grants: Vec<(String, OriginGrantEntry)>,
+    grants: Vec<(String, PersistedGrant)>,
 }
 
 /// Facts about the target tab the obligations are checked against.
@@ -202,7 +226,7 @@ pub struct TabFacts<'a> {
 #[derive(Debug, Default)]
 pub struct AuthorityState {
     controllers: HashMap<ControllerId, ControllerRecord>,
-    grants: HashMap<ControllerId, HashMap<Origin, OriginScopes>>,
+    grants: HashMap<ControllerId, HashMap<GrantTarget, OriginScopes>>,
     /// One-shot capabilities: the tool and, for file tools, the exact path it may use.
     one_shot: HashMap<ControllerId, HashSet<(ToolId, Option<String>)>>,
     /// Native capabilities approved for one controller session: `(tool, session epoch)`. A new
@@ -238,14 +262,14 @@ impl AuthorityState {
         }
         for (id, entry) in persisted.grants {
             let Ok(id) = ControllerId::parse(&id) else { continue };
-            state
-                .grants
-                .entry(id)
-                .or_default()
-                .entry(entry.origin)
-                .or_default()
-                .persistent
-                .extend(entry.scopes);
+            let target = match GrantTarget::parse(&entry.origin) {
+                Ok(target) => target,
+                Err(error) => {
+                    tracing::warn!(origin = %entry.origin, %error, "dropping a kept browser agent grant that no longer parses");
+                    continue;
+                }
+            };
+            state.grants.entry(id).or_default().entry(target).or_default().persistent.extend(entry.scopes);
         }
         state
     }
@@ -264,8 +288,8 @@ impl AuthorityState {
                     let kept = sorted(&scopes.persistent);
                     (
                         id.to_string(),
-                        OriginGrantEntry {
-                            origin: origin.clone(),
+                        PersistedGrant {
+                            origin: origin.canonical(),
                             scopes: kept.clone(),
                             persistent: true,
                             persistent_scopes: kept,
@@ -361,7 +385,8 @@ impl AuthorityState {
         self.open_approval(ApprovalKind::PairController { controller, label }, Some(digest(secret)), now)
     }
 
-    /// Opens an origin grant request for a paired controller.
+    /// Opens a grant request for a paired controller: an exact origin, a `*.<domain>` pattern
+    /// or `*` for every site (see [`super::grants`]).
     pub fn request_origin_grant(
         &mut self,
         controller: ControllerId,
@@ -369,7 +394,7 @@ impl AuthorityState {
         scopes: &[GrantScope],
         now: Instant,
     ) -> Result<ApprovalId, AuthorityError> {
-        let origin = Origin::parse(origin)?;
+        let target = GrantTarget::parse(origin)?;
         let mut scopes: Vec<GrantScope> = scopes.to_vec();
         scopes.sort_by_key(|scope| *scope as u8);
         scopes.dedup();
@@ -377,7 +402,7 @@ impl AuthorityState {
             return Err(AuthorityError::Forbidden { tool: None, reason: "a grant needs at least one scope" });
         }
         self.open_approval(
-            ApprovalKind::OriginGrant { controller, origin: origin.0, scopes },
+            ApprovalKind::OriginGrant { controller, origin: target.canonical(), breadth: target.breadth(), scopes },
             None,
             now,
         )
@@ -453,13 +478,10 @@ impl AuthorityState {
                     },
                 );
             }
-            ApprovalKind::OriginGrant { controller, origin, scopes } => {
-                let entry = self
-                    .grants
-                    .entry(*controller)
-                    .or_default()
-                    .entry(Origin(origin.clone()))
-                    .or_default();
+            ApprovalKind::OriginGrant { controller, origin, scopes, .. } => {
+                // Opened from a parsed target, so its canonical form parses again.
+                let target = GrantTarget::parse(origin).map_err(|_| not_open.clone())?;
+                let entry = self.grants.entry(*controller).or_default().entry(target).or_default();
                 if persistent {
                     entry.persistent.extend(scopes.iter().copied());
                 } else {
@@ -542,23 +564,40 @@ impl AuthorityState {
         true
     }
 
-    /// Withdraws one origin grant from a controller.
+    /// Withdraws one grant from a controller: an exact origin, a domain pattern or `*`, in any
+    /// spelling [`GrantTarget::parse`] accepts.
     pub fn revoke_grant(&mut self, controller: &ControllerId, origin: &str) -> bool {
-        let Ok(origin) = Origin::parse(origin) else { return false };
-        self.grants.get_mut(controller).is_some_and(|origins| origins.remove(&origin).is_some())
+        let Ok(target) = GrantTarget::parse(origin) else { return false };
+        self.grants.get_mut(controller).is_some_and(|targets| targets.remove(&target).is_some())
     }
 
+    /// Whether any grant the controller holds (exact, domain or all-sites) gives `scope` on the
+    /// URL's origin.
     pub fn has_grant(&self, controller: &ControllerId, url: &str, scope: GrantScope) -> bool {
+        self.grant_matches(controller, url, scope, true)
+    }
+
+    /// Whether an exact-origin grant gives `scope` on the URL's origin; domain and all-sites
+    /// grants do not count.
+    pub fn has_exact_grant(&self, controller: &ControllerId, url: &str, scope: GrantScope) -> bool {
+        self.grant_matches(controller, url, scope, false)
+    }
+
+    fn grant_matches(&self, controller: &ControllerId, url: &str, scope: GrantScope, broad: bool) -> bool {
         let Ok(origin) = Origin::parse(url) else { return false };
-        self.grants
-            .get(controller)
-            .and_then(|origins| origins.get(&origin))
-            .is_some_and(|scopes| scopes.session.contains(&scope) || scopes.persistent.contains(&scope))
+        self.grants.get(controller).is_some_and(|targets| {
+            targets.iter().any(|(target, scopes)| {
+                (broad || !target.is_broad())
+                    && target.covers(&origin)
+                    && (scopes.session.contains(&scope) || scopes.persistent.contains(&scope))
+            })
+        })
     }
 
     /// F6: eval reads page-world values, so a controller holding eval on this origin could read
     /// back whatever a fill wrote. Vault use and eval are mutually exclusive per origin; the
-    /// controller must revoke the eval grant before it may touch credentials here.
+    /// controller must revoke the eval grant before it may touch credentials here. A domain or
+    /// all-sites eval grant that covers the origin blocks the vault the same way.
     pub fn eval_blocks_vault(&self, controller: &ControllerId, url: &str) -> bool {
         self.has_grant(controller, url, GrantScope::Eval)
     }
@@ -568,10 +607,11 @@ impl AuthorityState {
     /// vault fills, because eval can read back page-world values after a fill.
     pub fn any_eval_grant_on_origin(&self, origin: &str) -> bool {
         let Ok(origin) = Origin::parse(origin) else { return true };
-        self.grants.values().any(|origins| {
-            origins
-                .get(&origin)
-                .is_some_and(|scopes| scopes.session.contains(&GrantScope::Eval) || scopes.persistent.contains(&GrantScope::Eval))
+        self.grants.values().any(|targets| {
+            targets.iter().any(|(target, scopes)| {
+                target.covers(&origin)
+                    && (scopes.session.contains(&GrantScope::Eval) || scopes.persistent.contains(&GrantScope::Eval))
+            })
         })
     }
 
@@ -591,6 +631,7 @@ impl AuthorityState {
                             .iter()
                             .map(|(origin, scopes)| OriginGrantEntry {
                                 origin: origin.clone(),
+                                breadth: origin.breadth(),
                                 scopes: sorted(&scopes.session.union(&scopes.persistent).copied().collect::<HashSet<_>>()),
                                 persistent: !scopes.persistent.is_empty(),
                                 persistent_scopes: sorted(&scopes.persistent),
@@ -706,8 +747,14 @@ impl AuthorityState {
                     if is_blank(tab.url) && *scope != GrantScope::Eval {
                         continue;
                     }
-                    if !self.has_grant(id, tab.url, *scope) {
-                        return Err(missing("no grant for this tab's origin and scope; request one and have the desktop user approve it"));
+                    if broad_grants_cover(tool) {
+                        if !self.has_grant(id, tab.url, *scope) {
+                            return Err(missing("no grant for this tab's origin and scope; request one and have the desktop user approve it"));
+                        }
+                    } else if !self.has_exact_grant(id, tab.url, *scope) {
+                        return Err(missing(
+                            "this tool needs a grant for this tab's exact origin; domain and all-sites grants do not cover vault, cookies, storage or state",
+                        ));
                     }
                 }
                 Obligation::DestinationOriginGrant { url } => {
@@ -1230,5 +1277,204 @@ mod tests {
         assert!(restored.has_grant(&id, "https://keep.test/a", GrantScope::Interact));
         assert!(!restored.has_grant(&id, ORIGIN, GrantScope::Read));
         assert_eq!(restored.lease_epoch("b1"), None);
+    }
+
+    fn grant_target(state: &mut AuthorityState, id: ControllerId, target: &str, scopes: &[GrantScope], keep: bool, now: Instant) {
+        let approval = state.request_origin_grant(id, target, scopes, now).unwrap();
+        let resolution = if keep { ApprovalResolution::ApprovePersistent } else { ApprovalResolution::ApproveOnce };
+        state.resolve(approval, resolution, now).unwrap();
+    }
+
+    fn enforce_cli(
+        state: &mut AuthorityState,
+        principal: &Principal,
+        request: &BrowserCliRequest,
+        url: &str,
+        now: Instant,
+    ) -> Result<(), AuthorityError> {
+        let authorization = {
+            let ctx = PolicyContext { controllers: &*state, platform: Platform::MacOs };
+            authorize_cli(&Caller::Principal(principal.clone()), request, &ctx)?
+        };
+        state.enforce(principal, &authorization, Some(TabFacts { browser_id: "b1", url }), now)
+    }
+
+    #[test]
+    fn grant_requests_carry_the_canonical_target_and_its_breadth() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let (id, _) = paired(&mut state, now);
+        state.request_origin_grant(id, "*.Example.com", &[GrantScope::Read], now).unwrap();
+        state.request_origin_grant(id, "*", &[GrantScope::Eval], now).unwrap();
+        let kinds: Vec<_> = state.pending_approvals(now).into_iter().map(|pending| pending.kind).collect();
+        assert!(kinds.contains(&ApprovalKind::OriginGrant {
+            controller: id,
+            origin: "https://*.example.com:443".into(),
+            breadth: GrantBreadth::Domain,
+            scopes: vec![GrantScope::Read],
+        }));
+        assert!(kinds.contains(&ApprovalKind::OriginGrant {
+            controller: id,
+            origin: "*".into(),
+            breadth: GrantBreadth::AllSites,
+            scopes: vec![GrantScope::Eval],
+        }));
+        let json = serde_json::to_value(state.pending_approvals(now)).unwrap();
+        assert!(json.as_array().unwrap().iter().any(|item| item["breadth"] == "allSites" && item["origin"] == "*"));
+        for refused in ["*.com", "*.co.uk", "*.127.0.0.1", "ftp://*.a.test"] {
+            assert_eq!(
+                state.request_origin_grant(id, refused, &[GrantScope::Read], now).unwrap_err().code(),
+                BROWSER_FORBIDDEN,
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_domain_grant_admits_act_on_the_domain_and_its_subdomains_only() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let (id, principal) = paired(&mut state, now);
+        grant_target(&mut state, id, "*.example.com", &[GrantScope::Interact], false, now);
+        act(&mut state, &principal, "https://example.com/", now).unwrap();
+        let later = now + TAB_LEASE_TTL + Duration::from_millis(1);
+        act(&mut state, &principal, "https://docs.example.com/a", later).unwrap();
+        for refused in [
+            "https://evilexample.com/",
+            "https://example.com.evil.test/",
+            "http://docs.example.com/",
+            "https://docs.example.com:8443/",
+            "https://docs.example.com./",
+        ] {
+            assert_eq!(act(&mut state, &principal, refused, later).unwrap_err().code(), BROWSER_FORBIDDEN, "{refused}");
+        }
+        assert!(state.may_list(&id, "b2", "https://x.example.com/") == false, "interact alone does not list");
+        grant_target(&mut state, id, "*.example.com", &[GrantScope::Read], false, now);
+        assert!(state.may_list(&id, "b2", "https://x.example.com/"));
+        assert!(!state.may_list(&id, "b2", "https://x.example.org/"));
+        assert!(state.revoke_grant(&id, "https://*.example.com:443"));
+        assert!(act(&mut state, &principal, "https://docs.example.com/a", later).is_err());
+    }
+
+    #[test]
+    fn an_all_sites_grant_covers_every_web_origin_but_not_opaque_ones() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let (id, principal) = paired(&mut state, now);
+        grant_target(&mut state, id, "*", &[GrantScope::Interact], false, now);
+        let mut at = now;
+        for page in ["https://a.test/", "http://localhost:3000/", "http://10.0.0.1/", "https://b.example.co.uk/"] {
+            at += TAB_LEASE_TTL + Duration::from_millis(1);
+            act(&mut state, &principal, page, at).unwrap_or_else(|error| panic!("{page}: {error}"));
+        }
+        assert!(!state.has_grant(&id, "file:///etc/passwd", GrantScope::Interact));
+        assert!(!state.has_grant(&id, "data:text/html,x", GrantScope::Interact));
+        assert!(!state.has_grant(&id, "https://a.test/", GrantScope::Eval), "scopes stay separate");
+    }
+
+    #[test]
+    fn broad_grants_never_admit_vault_cookies_storage_or_state() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let (id, principal) = paired(&mut state, now);
+        grant_target(&mut state, id, "*", &[GrantScope::Read, GrantScope::Interact, GrantScope::Eval], false, now);
+        grant_target(&mut state, id, "*.example.com", &[GrantScope::Read, GrantScope::Interact, GrantScope::Eval], false, now);
+        let page = "https://shop.example.com/login";
+        let cookies = BrowserCliRequest::Cookies {
+            browser_id: "b1".into(),
+            action: "list".into(),
+            name: None,
+            value: None,
+            domain: None,
+            path: None,
+        };
+        let storage = BrowserCliRequest::Storage {
+            browser_id: "b1".into(),
+            kind: "local".into(),
+            action: "set".into(),
+            key: Some("k".into()),
+            value: Some("v".into()),
+            clear_all: None,
+            url: None,
+            domain: None,
+        };
+        let vault = BrowserCliRequest::Vault {
+            browser_id: "b1".into(),
+            action: crate::ipc::browser_cli::BrowserVaultCliAction::ListForPage,
+        };
+        for request in [&cookies, &storage, &vault] {
+            let error = enforce_cli(&mut state, &principal, request, page, now).unwrap_err();
+            assert_eq!(error.code(), BROWSER_FORBIDDEN, "{request:?}");
+        }
+        // Eval itself is covered by the all-sites eval grant.
+        let eval = BrowserCliRequest::Eval { browser_id: "b1".into(), script: "1".into() };
+        enforce_cli(&mut state, &principal, &eval, page, now).unwrap();
+        // An exact eval grant admits cookies on that origin only.
+        grant_target(&mut state, id, "https://shop.example.com", &[GrantScope::Eval], false, now);
+        enforce_cli(&mut state, &principal, &cookies, page, now).unwrap();
+        assert!(enforce_cli(&mut state, &principal, &cookies, "https://www.example.com/", now).is_err());
+    }
+
+    // F6 with broad grants: an eval grant that covers an origin, however it was granted, blocks
+    // vault use there, for this controller and for broker fills.
+    #[test]
+    fn broad_eval_grants_block_the_vault_on_every_origin_they_cover() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let (id, _) = paired(&mut state, now);
+        grant_target(&mut state, id, "*.example.com", &[GrantScope::Eval], false, now);
+        assert!(state.eval_blocks_vault(&id, "https://login.example.com/"));
+        assert!(state.any_eval_grant_on_origin("https://login.example.com"));
+        assert!(!state.eval_blocks_vault(&id, "https://login.example.org/"));
+        assert!(!state.any_eval_grant_on_origin("https://login.example.org"));
+        grant_target(&mut state, id, "*", &[GrantScope::Eval], false, now);
+        assert!(state.eval_blocks_vault(&id, "https://login.example.org/"));
+        assert!(state.any_eval_grant_on_origin("https://login.example.org"));
+        assert!(state.revoke_grant(&id, "*"));
+        assert!(state.revoke_grant(&id, "*.example.com"));
+        assert!(!state.any_eval_grant_on_origin("https://login.example.com"));
+    }
+
+    #[test]
+    fn kept_broad_grants_round_trip_and_session_ones_do_not() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let (id, _) = paired(&mut state, now);
+        grant_target(&mut state, id, "*.example.com", &[GrantScope::Read], true, now);
+        grant_target(&mut state, id, "*", &[GrantScope::Interact], true, now);
+        grant_target(&mut state, id, "*", &[GrantScope::Eval], false, now);
+        let summary = &state.controllers()[0].grants;
+        assert_eq!(summary[0].origin, GrantTarget::AllSites);
+        assert_eq!(summary[0].breadth, GrantBreadth::AllSites);
+        assert_eq!(summary[0].scopes, vec![GrantScope::Interact, GrantScope::Eval]);
+        assert_eq!(summary[0].persistent_scopes, vec![GrantScope::Interact]);
+        let summary_json = serde_json::to_value(&state.controllers()[0]).unwrap();
+        assert_eq!(summary_json["grants"][0]["origin"], "*");
+        assert_eq!(summary_json["grants"][1]["origin"], "https://*.example.com:443");
+        assert_eq!(summary_json["grants"][1]["breadth"], "domain");
+
+        let json = serde_json::to_string(&state.to_persisted()).unwrap();
+        let restored = AuthorityState::from_persisted(serde_json::from_str(&json).unwrap());
+        assert!(restored.has_grant(&id, "https://a.example.com/", GrantScope::Read));
+        assert!(restored.has_grant(&id, "https://any.test/", GrantScope::Interact));
+        assert!(!restored.has_grant(&id, "https://any.test/", GrantScope::Eval), "approve-once eval-all is not kept");
+        assert_eq!(restored.to_persisted(), state.to_persisted());
+    }
+
+    #[test]
+    fn a_kept_grant_that_no_longer_parses_is_dropped_alone() {
+        let id = ControllerId::generate();
+        let json = serde_json::json!({
+            "controllers": [],
+            "grants": [
+                [id.to_string(), { "origin": "https://*.com:443", "scopes": ["read"], "persistent": true, "persistentScopes": ["read"] }],
+                [id.to_string(), { "origin": "https://keep.test:443", "scopes": ["read"], "persistent": true, "persistentScopes": ["read"] }],
+                [id.to_string(), { "origin": "https://old.test:443", "scopes": ["interact"] }]
+            ]
+        });
+        let restored = AuthorityState::from_persisted(serde_json::from_value(json).unwrap());
+        assert!(restored.has_grant(&id, "https://keep.test/", GrantScope::Read));
+        assert!(restored.has_grant(&id, "https://old.test/", GrantScope::Interact), "older files without the kept-scope fields");
+        assert!(!restored.has_grant(&id, "https://example.com/", GrantScope::Read));
     }
 }
