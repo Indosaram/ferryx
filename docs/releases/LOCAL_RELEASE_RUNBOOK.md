@@ -137,6 +137,66 @@ with a stderr warning rather than aborting `prepare`. Never put credentials, tok
 private keys, or credential-file paths in the config, plan, receipts, command arguments, or logs;
 the config parser rejects credential-like fields and values.
 
+### Linux host over the Ferryx relay
+
+A Linux build host that has no SSH but is paired with this Mac's Ferryx daemon can be used by
+adding `"transport": "relay"` to the `omaki` entry (the only host that accepts `transport`;
+the default is `"ssh"`). `ssh` then names the paired host's `displayLabel` or `machineId` as
+shown by `ferryx-cli remote hosts --json`:
+
+```json
+"omaki": {
+  "ssh": "bb0cbcf0d1d3",
+  "transport": "relay",
+  "platform": "linux",
+  "root": "/home/user/ferryx-releases",
+  "minFreeBytes": 21474836480,
+  "path": "/opt/cargo/bin:/opt/bun/bin:/opt/zig-x86_64-linux-0.17.0"
+}
+```
+
+`scripts/lib/release-relay.mjs` talks to the local daemon socket (`/tmp/ferryx-$UID/daemon.sock`
+or `$FERRYX_RUNTIME_DIR`) and uses only the paired file and terminal operations, so hosts that do
+not advertise `execV1` work too. Each probe or build script is uploaded into a private `0700`
+directory under the host's `/tmp`, started in a terminal session, and its exit status, stdout and
+stderr are read back; the session, the directory and any `/tmp` project registration it made are
+removed afterwards. Bundles and artifacts move in 32 KiB write / 256 KiB read chunks over parallel
+connections and are checked by size and sha256 against `sha256sum` on the host. Expect roughly
+1-2 MiB/s up and 3 MiB/s down. A host that is offline or not paired fails preflight by name.
+
+### macOS compile on a remote Darwin build host
+
+The macOS compile can run on another arm64 Mac so nothing is compiled on the release Mac. Add
+`buildSsh` (an SSH destination) and `buildRoot` (an absolute path on that host) to the
+`macbook` entry, which keeps `"ssh": null`; with `buildSsh` set, `path` names PATH entries on the
+build host:
+
+```json
+"macbook": {
+  "ssh": null,
+  "platform": "darwin",
+  "root": "/Volumes/T9-Mac/ferryx-release-builds",
+  "minFreeBytes": 32212254720,
+  "notaryProfile": "FerryxNotary",
+  "signingIdentity": "Developer ID Application: Indo Yoon (5DUM8WPB4C)",
+  "buildSsh": "i552267@100.65.239.35",
+  "buildRoot": "/Users/I552267/ferryx-releases",
+  "path": "/Users/I552267/.local/zig-0.17.0:/Users/I552267/.cargo/bin:/Users/I552267/.local/bin:/opt/homebrew/bin"
+}
+```
+
+`build --host macbook` then uploads the source and ghostty bundles to `<buildRoot>/<runId>`,
+checks out the plan's commit and ghostty pin there, and runs `scripts/release-macos-prebuilt.sh`
+(unsigned: it unsets every signing variable) with `CARGO_TARGET_DIR=<buildRoot>/cargo-target`.
+The output comes back as one archive, checked against the sha256 the build host printed, and is
+imported exactly like `FERRYX_MACOS_PREBUILT`: keeper install, dSYM gate, Developer ID signing,
+notarization, stapling, DMG and updater archive all run on this Mac, and the identity, notary
+profile and updater key never reach the build host. The remote workspace is removed afterwards;
+the shared cargo target and FFmpeg cache stay for the next release. Preflight checks the build host
+over SSH (arm64 Darwin, free space under `buildRoot` against `minFreeBytes`, bun, zig, rustc and
+cargo on `path`) and on this Mac only bun and the signing setup. `FERRYX_MACOS_PREBUILT`, when
+set, still wins. Without `buildSsh` the macbook stage compiles locally as before.
+
 Preserve continuity with the updater public key already committed at
 `src-tauri/tauri.conf.json` and with the established macOS Developer ID identity. Moving releases
 off CI is not a reason to rotate either identity. Key rotation is a separate migration project.
@@ -174,10 +234,11 @@ export RUN="$HOME/ferryx-release-runs/$TAG"
 
 Do not export secret values into shell tracing, command transcripts, or shared terminal logs.
 
-### 0. Move the bundled mhc to the latest release
+### 0. Move the pinned mhc to the latest release
 
-Every desktop package bundles the supervisor runtime mhc at the version pinned in
-`src-tauri/resources/mhc/pin.json`. `prepare` refuses a commit whose pin is behind the latest
+Every desktop build runs the supervisor runtime mhc at the version pinned in
+`src-tauri/resources/mhc/pin.json`: Windows packages bundle it, and macOS and Linux installs
+download that release at hub setup. `prepare` refuses a commit whose pin is behind the latest
 [Indosaram/mhc](https://github.com/Indosaram/mhc) release, so bump the pin before choosing
 `$COMMIT`:
 
@@ -228,16 +289,19 @@ Omitting `--nsis-migration` creates a Store-only Windows plan: it requires MSIX 
 NSIS artifact nor a `windows-x86_64` updater entry. Such a manifest does **not** update legacy
 NSIS clients. Use Store-only only after a separately approved end to legacy updater support.
 
-### Supervisor runtime (mhc): installed on demand, bundled only offline
+### Supervisor runtime (mhc): installed on demand, bundled on Windows
 
-Release packages do not bundle mhc or its bun. `ferryx hub setup` installs the pinned runtime
+macOS and Linux release packages do not bundle mhc or its bun. `ferryx hub setup` installs the pinned runtime
 (`src-tauri/resources/mhc/pin.json`) into `~/.ferryx/hub/runtime/mhc/<triple>/{mhc,bun}` with the
 same checks `scripts/fetch-mhc.mjs` makes (mhc sha256 + minisign signature with the pinned key
 and tag; bun sha256 + `SHASUMS256.txt`). A failed install shows as `MHC_INSTALL_FAILED` in
 `ferryx hub setup --status` and `ferryx hub status`.
 
-The default release pipeline (`scripts/lib/release-platforms.mjs`), the local notarized build
-(`scripts/build-notarized-local.mjs`) and `scripts/build-msix.ps1` download and package no mhc.
+Windows release packages bundle it, because the Microsoft Store forbids an app from downloading
+executables: the Windows build in `scripts/lib/release-platforms.mjs` runs
+`fetch-mhc.mjs --target x86_64-pc-windows-msvc`, adds the `mhc` resource to the NSIS overlay and
+packages the MSIX with `-BundleMhc`. The macOS and Linux release builds and the local notarized
+build (`scripts/build-notarized-local.mjs`) download and package no mhc.
 
 For an offline package that ships the runtime, build with the overlay config, which restores the
 `fetch-mhc.mjs` step in `beforeBuildCommand` and the `mhc` resource. The `--config` path is

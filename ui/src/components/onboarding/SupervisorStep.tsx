@@ -9,6 +9,8 @@ import {
   getSetupStatus,
   readiness,
   runSetup,
+  RUNTIME_DOWNLOAD_NOTICE,
+  setupErrorText,
   setupFinished,
   type SetupProject,
   type SetupStatus,
@@ -71,14 +73,15 @@ export function SupervisorStep({ projects, onReady }: SupervisorStepProps): JSX.
 
   const turnOn = async () => {
     setRunning(true);
-    setNotice(null);
+    setNotice({ tone: "info", text: RUNTIME_DOWNLOAD_NOTICE });
     const result = await runSetup({ importMemory, projects: projects.filter((project) => selected.has(project.path)) });
     setRunning(false);
     if (result.kind === "ok") {
+      setNotice(null);
       setFetched(result.status);
       setStarted(true);
     } else {
-      setNotice({ tone: "error", text: `${result.code}: ${result.message}` });
+      setNotice({ tone: "error", text: setupErrorText(result) });
     }
   };
 
@@ -87,7 +90,7 @@ export function SupervisorStep({ projects, onReady }: SupervisorStepProps): JSX.
     setNotice(null);
     const result = await adoptAll();
     setAdopting(false);
-    setNotice(result.kind === "ok" ? { tone: "info", text: adoptSummary(result) } : { tone: "error", text: `${result.code}: ${result.message}` });
+    setNotice(result.kind === "ok" ? { tone: "info", text: adoptSummary(result) } : { tone: "error", text: setupErrorText(result) });
   };
 
   if (!status) {
