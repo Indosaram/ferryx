@@ -33,7 +33,7 @@ pub(crate) struct PresentedFrame {
     pub receipt: NativeTerminalSurfaceReceipt,
 }
 
-struct FrameBuilder(Arc<dyn Fn() + Send + Sync>);
+struct FrameBuilder(Arc<dyn Fn() -> bool + Send + Sync>);
 
 impl std::fmt::Debug for FrameBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -151,22 +151,23 @@ impl SnapshotSlot {
     }
 
     /// Installs the closure that builds and publishes the session's current frame.
-    pub(crate) fn set_frame_builder(&self, builder: Arc<dyn Fn() + Send + Sync>) {
+    pub(crate) fn set_frame_builder(&self, builder: Arc<dyn Fn() -> bool + Send + Sync>) {
         *self.frame_builder.lock() = Some(FrameBuilder(builder));
     }
 
     /// Builds the current frame when the ready one is stale. Called by a render that has begun,
     /// so output arriving after the build schedules a follow-up render instead of being lost.
-    /// An occluded surface gets no frame: the render is only its visibility probe, and the pump
-    /// publishes the current grid once the surface is visible again.
-    pub(crate) fn build_stale_frame(&self) {
-        if !self.is_stale() || self.render_suspended() {
-            return;
+    /// A render of an occluded surface builds too: it may be the frame that finds the surface
+    /// visible again, and that frame must show the current grid.
+    ///
+    /// Never blocks: returns `false` when the session is busy, leaving the slot stale so the
+    /// caller can render what is ready and schedule a follow-up.
+    pub(crate) fn build_stale_frame(&self) -> bool {
+        if !self.is_stale() {
+            return true;
         }
         let builder = self.frame_builder.lock().as_ref().map(|builder| Arc::clone(&builder.0));
-        if let Some(builder) = builder {
-            builder();
-        }
+        builder.is_none_or(|builder| builder())
     }
 
     /// Whether the ready frame is older than the grid (see [`Self::mark_stale`]).

@@ -2044,8 +2044,11 @@ fn dispatch_owned_render_inner<R: Runtime>(
         };
         // Output only marks the slot stale; the frame is built here, once the render has begun,
         // so output arriving after this build schedules a follow-up instead of being dropped.
-        // Lock order: hosts, then the session (as in `detach_session_locked`).
-        slot.build_stale_frame();
+        // The build never waits on the session: when it is busy, this render paints the ready
+        // frame and a follow-up (scheduled now, while the frame is active) builds the current one.
+        if !slot.build_stale_frame() {
+            coordinator.schedule_render();
+        }
         let Some(frame) = slot.consume() else {
             coordinator.abandon_render(owner);
             return;
@@ -2436,6 +2439,8 @@ fn dispatch_owned_render_inner<R: Runtime>(
                 let retry = gpu_completion_requires_retry(&receipt);
                 match receipt {
                     Ok(receipt) => {
+                        // Mirrors the native GPU completion.
+                        slot.set_render_suspended(receipt.render_suspended);
                         if receipt.presented
                             && slot.publish_presentation(frame_generation, frame_epoch, frame_attach_tuple.as_ref(), receipt)
                         {
@@ -2688,6 +2693,9 @@ fn dispatch_viewer_frame<R: Runtime>(
     if let Err(err) = dispatch_render_on_main_thread(&window, move || {
         let label = surface_window.label().to_string();
         let mut hosts_guard = hosts.lock();
+        // A busy session leaves the frame stale; the coordinating leg's follow-up rebuilds it and
+        // this viewer's completion re-dispatches for the newer generation.
+        slot.build_stale_frame();
         let Some(frame) = slot.consume() else {
             return;
         };
@@ -3256,6 +3264,27 @@ fn lock_replay_to_bottom(sessions: &SessionMap, session_id: &str, owner: (u64, &
     });
 }
 
+/// The per-batch render receipt, built only when high-frequency debug events are enabled.
+fn vt_consumed_debug_entry<S: serde::Serialize>(
+    enabled: bool,
+    session_id: &str,
+    consumed_sequence: S,
+) -> Option<serde_json::Value> {
+    enabled.then(|| {
+        serde_json::json!({
+            "event": "terminal.render.vt_consumed",
+            "details": {
+                "sessionId": session_id,
+                "consumedSequence": consumed_sequence,
+                "renderedAt": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_secs_f64() * 1000.0),
+            }
+        })
+    })
+}
+
 type OutputChunk = (u64, std::borrow::Cow<'static, [u8]>);
 
 /// Takes the output already queued behind `first` so one feed and one published frame cover it.
@@ -3690,106 +3719,6 @@ mod pane_liveness_native_binding_tests {
         assert_eq!(rows[0], "fresh output");
         assert!(rows.iter().all(|row| !row.contains("stale output")));
         assert_eq!(state.test_session(&new.backend_session_id).lock().last_sequence, Some(3));
-        state.teardown();
-    }
-
-    #[tokio::test]
-    async fn occluded_pane_builds_no_frame_and_shows_current_output_when_uncovered() {
-        let state = super::NativeTerminalSurfaceHostState::default();
-        let active = tuple();
-        let id = &active.backend_session_id;
-        state.attach_test_session_for_liveness(id, 7, None).unwrap();
-        let token = state.begin_replay_request_with_tuple(id, Some(active.clone())).unwrap();
-        let (offer, output) = resident_offer(id, 7, 1, 1, b"before\r\n");
-        state.attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
-            id, offer, None, None, Some(token),
-        ).unwrap();
-        let bounds = super::LogicalBounds { x: 0.0, y: 0.0, width: 800.0, height: 480.0, scale_factor: 1.0 };
-        let layout = state.prepare_session_layout(super::NativeTerminalBoundsRequest {
-            session_id: id.clone(), bounds,
-        }, super::font_manager::derived_cell_metrics()).unwrap();
-        let slot = state.session_snapshot_slot(id).unwrap();
-        let mut updates = state.test_session(id).lock().update_sender.subscribe();
-        updates.borrow_and_update();
-        let frame_text = |frame: &crate::native_terminal::snapshot_slot::PublishedFrame| -> String {
-            (0..frame.input.snapshot.rows as usize)
-                .map(|row| frame.input.snapshot.row_text(row))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let send = |sequence: u64, data: &'static [u8]| {
-            let output = output.clone();
-            let session_id = id.clone();
-            async move {
-                output.send(crate::daemon::DaemonStreamMessage::Output {
-                    session_id: session_id.into(),
-                    sequence,
-                    data: data.to_vec().into(),
-                    metrics_read_unix_micros: None,
-                }).await.expect("pump alive");
-            }
-        };
-        async fn wait_until(
-            updates: &mut tokio::sync::watch::Receiver<()>,
-            done: impl Fn() -> bool,
-        ) {
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while !done() {
-                    updates.changed().await.expect("session alive");
-                }
-            })
-            .await
-            .expect("pump reached the expected state");
-        }
-        let applied = |sequence: u64| {
-            let handle = state.test_session(id);
-            move || handle.lock().last_sequence >= Some(sequence)
-        };
-
-        // Visible: output only marks the slot stale; the render builds the frame.
-        let visible_generation = slot.generation();
-        send(2, b"visible-update\r\n").await;
-        wait_until(&mut updates, applied(2)).await;
-        assert_eq!(slot.generation(), visible_generation, "output alone must not build a frame");
-        assert!(slot.is_stale());
-        slot.build_stale_frame();
-        assert_eq!(slot.generation(), visible_generation + 1, "the render builds exactly one frame");
-        assert!(!slot.is_stale());
-        assert!(frame_text(&slot.consume().unwrap()).contains("visible-update"));
-
-        // Occluded: output builds no frame, and the stale ready frame cannot be acknowledged.
-        slot.set_render_suspended(true);
-        let hidden_generation = slot.generation();
-        send(3, b"hidden-update\r\n").await;
-        wait_until(&mut updates, applied(3)).await;
-        assert_eq!(slot.generation(), hidden_generation, "an occluded pane must not build a frame per output batch");
-        assert!(slot.is_stale());
-        slot.build_stale_frame();
-        assert_eq!(slot.generation(), hidden_generation, "a render of an occluded pane is only a probe and builds no frame");
-        let stale = slot.consume().unwrap();
-        assert!(!frame_text(&stale).contains("hidden-update"));
-        let receipt = super::NativeTerminalSurfaceReceipt {
-            presented: true,
-            ..super::NativeTerminalSurfaceReceipt::from_snapshot(layout, &stale.input.snapshot, 0, 0,
-                super::font_manager::derived_cell_metrics(), Some(bounds))
-        };
-        assert!(
-            !slot.publish_presentation(stale.generation, stale.attachment_epoch, Some(&active), receipt),
-            "a frame older than the grid must not be reported as presented"
-        );
-
-        // Uncovered: the pump publishes the current grid without waiting for more output.
-        slot.set_render_suspended(false);
-        wait_until(&mut updates, || !slot.is_stale()).await;
-        let current = slot.consume().unwrap();
-        assert!(current.generation > hidden_generation);
-        assert!(frame_text(&current).contains("hidden-update"), "the uncovered pane shows the output it missed");
-        let receipt = super::NativeTerminalSurfaceReceipt {
-            presented: true,
-            ..super::NativeTerminalSurfaceReceipt::from_snapshot(layout, &current.input.snapshot, 0, 0,
-                super::font_manager::derived_cell_metrics(), Some(bounds))
-        };
-        assert!(slot.publish_presentation(current.generation, current.attachment_epoch, Some(&active), receipt));
         state.teardown();
     }
 
@@ -5164,13 +5093,31 @@ impl NativeTerminalSurfaceHostState {
             let sessions = Arc::downgrade(&sessions);
             let owner_slot = Arc::downgrade(&slot);
             let session_id = session_id_owned.clone();
+            // Runs on the main thread under the hosts lock, so it never waits: a busy session map
+            // or session reports `false` and the render schedules a follow-up instead.
             slot.set_frame_builder(Arc::new(move || {
                 let (Some(sessions), Some(slot)) = (sessions.upgrade(), owner_slot.upgrade()) else {
-                    return;
+                    return true;
                 };
-                with_session_owned_by(&sessions, &session_id, (pump_generation, &slot), |session| {
-                    session.publish_frame();
-                });
+                let Some(handle) = sessions.try_lock().map(|map| map.get(&session_id).cloned()) else {
+                    return false;
+                };
+                let Some(handle) = handle else {
+                    return true;
+                };
+                let Some(session) = handle.try_lock() else {
+                    return false;
+                };
+                if session.pump_generation != pump_generation || !Arc::ptr_eq(&session.snapshot_slot, &slot) {
+                    return true;
+                }
+                match sessions.try_lock() {
+                    Some(map) if map.get(&session_id).is_some_and(|current| Arc::ptr_eq(current, &handle)) => {}
+                    Some(_) => return true,
+                    None => return false,
+                }
+                session.publish_frame();
+                true
             }));
         }
         let pump_task = tokio::spawn(async move {
@@ -5435,18 +5382,17 @@ impl NativeTerminalSurfaceHostState {
                         }
                         // The per-batch render receipt fires at output cadence; a build without
                         // the debug opt-in must not even assemble its JSON tree.
-                        if session_exists && crate::ipc::debug::high_frequency_switch_debug_enabled() {
-                            crate::ipc::debug::log_native_switch_debug(serde_json::json!({
-                                "event": "terminal.render.vt_consumed",
-                                "details": {
-                                    "sessionId": session_id_owned,
-                                    "consumedSequence": consumed_sequence,
-                                    "renderedAt": std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .ok()
-                                        .map(|d| d.as_secs_f64() * 1000.0),
-                                }
-                            }));
+                        if let Some(entry) = session_exists
+                            .then(|| {
+                                vt_consumed_debug_entry(
+                                    crate::ipc::debug::high_frequency_switch_debug_enabled(),
+                                    &session_id_owned,
+                                    consumed_sequence,
+                                )
+                            })
+                            .flatten()
+                        {
+                            crate::ipc::debug::log_native_switch_debug(entry);
                         }
                         for event in events {
                             emit_native_terminal_event(app_handle.as_ref(), &event_sink, event);
@@ -13344,6 +13290,120 @@ mod tests {
         assert!(presented.receipt.presented);
         assert_eq!(presented.generation, frame.generation, "the presented frame is the one just built");
         assert!(!harness.state.is_session_render_pending(&session_id), "no follow-up without new output");
+    }
+
+    /// Sends one output batch through the real pump and waits until it is applied.
+    async fn send_applied_batch(harness: &DirectRenderHarness, sequence: u64, text: &str) {
+        let handle = harness.state.test_session(&harness.request.session_id);
+        let mut updates = handle.lock().update_sender.subscribe();
+        harness
+            ._output
+            .send(DaemonStreamMessage::Output {
+                session_id: harness.request.session_id.clone().into(),
+                sequence,
+                data: format!("{text}\r\n").into_bytes().into(),
+                metrics_read_unix_micros: None,
+            })
+            .await
+            .expect("pump alive");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while handle.lock().last_sequence < Some(sequence) {
+                updates.changed().await.expect("session alive");
+            }
+        })
+        .await
+        .expect("pump applied the batch");
+    }
+
+    fn pump_driven_harness(acquisitions: Vec<SimulatedAcquisition>) -> DirectRenderHarness {
+        let harness = DirectRenderHarness::new(acquisitions);
+        // The pump dispatches from this test's runtime thread; there is no retry to police here.
+        harness.window.state::<RenderDispatch>().require_deferred.store(false, Ordering::SeqCst);
+        // Not a post-resize redraw: every batch takes the normal render path.
+        harness.state.test_session(&harness.request.session_id).lock().pty_resized_at = None;
+        harness
+    }
+
+    fn frame_contains(frame: &crate::native_terminal::snapshot_slot::PublishedFrame, text: &str) -> bool {
+        (0..frame.input.snapshot.rows as usize).any(|row| frame.input.snapshot.row_text(row).contains(text))
+    }
+
+    #[tokio::test]
+    async fn a_render_never_waits_for_a_busy_session_and_its_follow_up_shows_the_output() {
+        let mut harness =
+            pump_driven_harness(vec![SimulatedAcquisition::Frame, SimulatedAcquisition::Frame]);
+        let session_id = harness.request.session_id.clone();
+        let slot = harness.state.session_snapshot_slot(&session_id).unwrap();
+        let handle = harness.state.test_session(&session_id);
+        {
+            // The harness target asserts the session is free while it paints; here another thread
+            // holds it on purpose.
+            let mut hosts = harness.state.hosts.lock();
+            match &mut viewer_host_mut(&mut hosts, &session_id, "main").unwrap().frame_target {
+                HostFrameTarget::Injected(target) => target.assert_host_locked = Box::new(|| {}),
+                HostFrameTarget::Native(_) => unreachable!("harness installs an injected frame target"),
+            }
+        }
+        let generation_before = slot.generation();
+        send_applied_batch(&harness, 2, "busy-output").await;
+        let render = harness.dispatched.try_recv().expect("output scheduled a render");
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder_handle = Arc::clone(&handle);
+        let holder = std::thread::spawn(move || {
+            let _guard = holder_handle.lock();
+            locked_tx.send(()).unwrap();
+            // A render that waited for this guard could only return after this times out.
+            release_rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok()
+        });
+        locked_rx.recv().unwrap();
+        render();
+        release_tx.send(()).unwrap();
+        assert!(holder.join().unwrap(), "the render must not wait while another thread holds the session");
+        assert_eq!(slot.generation(), generation_before, "a busy session is skipped, not waited for");
+        assert!(slot.is_stale());
+
+        // The skipped build scheduled a follow-up render, which now builds the current frame.
+        harness.execute_dispatched().await;
+        assert_eq!(slot.generation(), generation_before + 1);
+        assert!(!slot.is_stale());
+        assert!(frame_contains(&slot.consume().unwrap(), "busy-output"));
+    }
+
+    #[tokio::test]
+    async fn the_first_frame_after_an_occluded_surface_turns_visible_shows_current_output() {
+        let mut harness =
+            pump_driven_harness(vec![SimulatedAcquisition::Occluded, SimulatedAcquisition::Frame]);
+        let session_id = harness.request.session_id.clone();
+        let slot = harness.state.session_snapshot_slot(&session_id).unwrap();
+
+        send_applied_batch(&harness, 2, "before-hide").await;
+        harness.dispatched.try_recv().expect("output scheduled a render")();
+        assert!(slot.render_suspended(), "the surface reported occlusion through the completion path");
+        assert!(harness.dispatched.try_recv().is_err(), "an occluded surface arms no retry");
+
+        let mut presentations = slot.subscribe_presentations();
+        presentations.borrow_and_update();
+        send_applied_batch(&harness, 3, "while-hidden").await;
+        // This render is the one that finds the surface visible again.
+        harness.dispatched.try_recv().expect("output scheduled a render")();
+        let frame = slot.consume().expect("rendered frame");
+        assert!(frame_contains(&frame, "while-hidden"), "the first visible frame must show current output");
+        let presented = (*presentations.borrow_and_update()).expect("the frame presented");
+        assert_eq!(presented.generation, frame.generation, "the presented frame is the current one");
+        assert!(!slot.render_suspended());
+    }
+
+    #[test]
+    fn vt_consumed_debug_payload_is_built_only_when_enabled() {
+        assert!(
+            vt_consumed_debug_entry(false, "s", Some(3u64)).is_none(),
+            "without the debug opt-in the per-batch payload must not be built"
+        );
+        let entry = vt_consumed_debug_entry(true, "s", Some(3u64)).expect("enabled builds the payload");
+        assert_eq!(entry["event"], "terminal.render.vt_consumed");
+        assert_eq!(entry["details"]["consumedSequence"], 3);
     }
 
     #[tokio::test]
