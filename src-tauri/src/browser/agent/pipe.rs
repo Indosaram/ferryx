@@ -219,6 +219,24 @@ fn optional_bool(args: &Map<String, Value>, key: &str) -> Result<Option<bool>, C
     }
 }
 
+/// Exactly one of `tab_id` or `index` (the tab's position in `list` order).
+fn tab_or_index(args: &Map<String, Value>) -> Result<(Option<String>, Option<usize>), CallError> {
+    let index = match args.get("index") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok())
+                .ok_or_else(|| invalid("`index` must be an unsigned integer"))?,
+        ),
+    };
+    match (optional_string(args, "tab_id")?, index) {
+        (Some(_), Some(_)) | (None, None) => Err(invalid("pass exactly one of `tab_id` or `index`")),
+        (tab_id, None) => Ok((tab_id, None)),
+        (None, index) => Ok((None, index)),
+    }
+}
+
 fn tab_id(args: &Map<String, Value>) -> Result<String, CallError> {
     match optional_string(args, "tab_id")? {
         Some(id) => Ok(id),
@@ -306,7 +324,11 @@ pub(crate) fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, Cal
         "back" => R::Back { browser_id: tab_id(args)? },
         "forward" => R::Forward { browser_id: tab_id(args)? },
         "reload" => R::Reload { browser_id: tab_id(args)? },
-        "close" => R::Close { browser_id: tab_id(args)? },
+        // A tab index (position in browser_list order) selects the tab the way `browser tab close` does.
+        "close" => match tab_or_index(args)? {
+            (Some(browser_id), None) => R::Close { browser_id },
+            (browser_id, index) => R::TabClose { browser_id, index },
+        },
         "wait" => {
             let condition = args.get("condition").ok_or_else(|| invalid("missing `condition`"))?;
             R::Wait { browser_id: tab_id(args)?, condition: wait_condition(condition, "condition")? }
@@ -411,7 +433,10 @@ pub(crate) fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, Cal
         }
         "download_list" => R::Download { browser_id: None, url: None, path: None, id: None, action: "list".into() },
         "focus" => R::Focus { browser_id: tab_id(args)? },
-        "tab_activate" => R::TabSwitch { browser_id: Some(tab_id(args)?), index: None },
+        "tab_activate" => {
+            let (browser_id, index) = tab_or_index(args)?;
+            R::TabSwitch { browser_id, index }
+        }
         "screenshot" => {
             return Ok(Call::Screenshot { browser_id: tab_id(args)?, out_path: optional_string(args, "path")? })
         }

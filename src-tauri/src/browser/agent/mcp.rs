@@ -40,6 +40,17 @@ fn tab_schema() -> Value {
     object_schema(json!({ "tab_id": { "type": "string", "description": "Browser tab id from browser_list" } }), &["tab_id"])
 }
 
+/// A tab chosen by id or by its position in browser_list order (exactly one).
+fn tab_or_index_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "tab_id": { "type": "string", "description": "Browser tab id from browser_list" },
+            "index": { "type": "integer", "minimum": 0, "description": "Position in browser_list order, instead of tab_id" },
+        },
+    })
+}
+
 fn wait_condition_schema() -> Value {
     json!({
         "type": "object",
@@ -118,7 +129,7 @@ fn catalog_tools() -> Vec<CatalogTool> {
         (ToolId::Back, "back", "Go back in a tab's history", tab_schema()),
         (ToolId::Forward, "forward", "Go forward in a tab's history", tab_schema()),
         (ToolId::Reload, "reload", "Reload a tab", tab_schema()),
-        (ToolId::Close, "close", "Close a tab", tab_schema()),
+        (ToolId::Close, "close", "Close a tab, by tab_id or by index", tab_or_index_schema()),
         (
             ToolId::Wait,
             "wait",
@@ -240,8 +251,8 @@ fn catalog_tools() -> Vec<CatalogTool> {
         (
             ToolId::TabActivate,
             "tab_activate",
-            "Make a tab the active tab (needs a native capability; a session approval covers later calls)",
-            tab_schema(),
+            "Make a tab the active tab, by tab_id or by index (needs a native capability; a session approval covers later calls)",
+            tab_or_index_schema(),
         ),
         (
             ToolId::Screenshot,
@@ -829,6 +840,15 @@ mod tests {
             }))
         );
         assert_eq!(
+            translate("tab_activate", json!({ "index": 2 })),
+            Ok(Call::Browser(R::TabSwitch { browser_id: None, index: Some(2) }))
+        );
+        assert_eq!(
+            translate("close", json!({ "index": 0 })),
+            Ok(Call::Browser(R::TabClose { browser_id: None, index: Some(0) }))
+        );
+        assert_eq!(translate("close", json!({ "tab_id": "t1" })), Ok(Call::Browser(R::Close { browser_id: "t1".into() })));
+        assert_eq!(
             translate("tab_new", json!({})),
             Ok(Call::Browser(R::TabNew { url: None, workspace_id: None, worktree_path: None }))
         );
@@ -843,6 +863,9 @@ mod tests {
             ("download_cancel", json!({})),
             ("wait_function", json!({ "tab_id": "t1", "script": "x", "timeout_ms": -1 })),
             ("state_import", json!({ "tab_id": "t1" })),
+            ("close", json!({})),
+            ("close", json!({ "tab_id": "t1", "index": 1 })),
+            ("tab_activate", json!({ "index": -1 })),
         ] {
             let error = translate(op, args.clone()).expect_err("refused");
             assert_eq!(error.code, "BROWSER_CLI_REQUEST_INVALID", "{op} {args}");
