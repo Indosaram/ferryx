@@ -251,9 +251,9 @@ pub fn plausible_token(token: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
-// Visible only to the test task that entered `TELEGRAM_API_TEST.scope` (and the tasks it
-// spawns through `spawn_carrying_test_api`); no other test is redirected. Outside this crate's
-// tests it exists only with the `telegram-stub-api` feature, which only the app's tests enable.
+// Visible only to the test task that entered `TELEGRAM_API_TEST.scope`; no other test is
+// redirected. Outside this crate's tests it exists only with the `telegram-stub-api` feature,
+// which only the app's tests enable.
 #[cfg(any(test, feature = "telegram-stub-api"))]
 tokio::task_local! {
     static TELEGRAM_API_TEST: (String, String);
@@ -272,19 +272,6 @@ pub async fn with_test_api<F: std::future::Future>(
     future: F,
 ) -> F::Output {
     TELEGRAM_API_TEST.scope((base, token), future).await
-}
-
-/// Spawns `future`, keeping a test's Bot API stand-in visible inside the new task.
-#[cfg(feature = "hub-telegram")]
-fn spawn_carrying_test_api<F>(future: F) -> tokio::task::JoinHandle<()>
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    #[cfg(any(test, feature = "telegram-stub-api"))]
-    if let Some(pair) = test_api() {
-        return tokio::spawn(TELEGRAM_API_TEST.scope(pair, future));
-    }
-    tokio::spawn(future)
 }
 
 /// The owner conversation of one private chat: scope `telegram:<chat id>`, adapter `telegram`,
@@ -1564,14 +1551,10 @@ pub async fn reply(chat: &str, message_id: &str, text: &str) -> Result<bool> {
 
 #[cfg(feature = "hub-telegram")]
 impl Telegram {
-    /// One `getUpdates` round: stores the next offset before acting on any update, answers
-    /// button clicks at once, and starts each owner message's turn on its own task (turns run
-    /// one at a time) so a long turn never stops the next click from being read. Returns the
-    /// turn tasks.
-    pub async fn poll_once(
-        &self,
-        api: &Api,
-    ) -> std::result::Result<Vec<tokio::task::JoinHandle<()>>, PollError> {
+    /// One `getUpdates` round: stores the next offset before acting on any update and answers
+    /// button clicks at once. Returns the owner messages, in `update_id` order, for the caller
+    /// to take as turns one at a time, so a long turn never stops the next click from being read.
+    pub async fn poll_once(&self, api: &Api) -> std::result::Result<Vec<Update>, PollError> {
         let mut body = json!({
             "timeout": POLL_TIMEOUT_SECONDS,
             "allowed_updates": ALLOWED_UPDATES,
@@ -1586,22 +1569,18 @@ impl Telegram {
             .call("getUpdates", &body, wait)
             .await
             .map_err(PollError::Api)?;
-        let updates: Vec<Update> = result
+        let mut updates: Vec<Update> = result
             .as_array()
             .map(|updates| updates.iter().filter_map(parse_update).collect())
             .unwrap_or_default();
+        updates.sort_by_key(Update::update_id);
         if let Some(next) = updates.iter().map(Update::update_id).max() {
             store_offset(&self.pool, next + 1, fresh.is_none()).await?;
         }
         let mut turns = Vec::new();
         for update in updates {
             if matches!(update, Update::Message { .. }) {
-                let connector = self.clone();
-                turns.push(spawn_carrying_test_api(async move {
-                    if let Err(error) = connector.handle_update(update).await {
-                        tracing::warn!(%error, "telegram owner message was not handled");
-                    }
-                }));
+                turns.push(update);
             } else if let Err(error) = self.handle_update(update).await {
                 tracing::warn!(%error, "telegram update was not handled");
             }
@@ -1612,7 +1591,27 @@ impl Telegram {
     /// Polls for the life of the hub. A failed or refused poll waits `backoff(attempt)` (or
     /// Telegram's `retry_after`) and tries again; HTTP 409 means another poller or a webhook
     /// holds this bot's updates, which is a warning, never a crash.
+    ///
+    /// The owner's messages queue in arrival order and are taken one at a time inside this
+    /// future, never on a task of their own: a hub stop or handover that drops it cancels the
+    /// turn in flight too.
     pub async fn poll_forever(self, backoff: fn(u32) -> std::time::Duration) {
+        let (queue, mut messages) = tokio::sync::mpsc::unbounded_channel();
+        let turns = async {
+            while let Some(update) = messages.recv().await {
+                if let Err(error) = self.handle_update(update).await {
+                    tracing::warn!(%error, "telegram owner message was not handled");
+                }
+            }
+        };
+        tokio::join!(self.poll_into(queue, backoff), turns);
+    }
+
+    async fn poll_into(
+        &self,
+        queue: tokio::sync::mpsc::UnboundedSender<Update>,
+        backoff: fn(u32) -> std::time::Duration,
+    ) {
         let mut failures = 0u32;
         loop {
             let Some(api) = Api::current() else {
@@ -1622,7 +1621,11 @@ impl Telegram {
                 continue;
             };
             let wait = match self.poll_once(&api).await {
-                Ok(_) => {
+                Ok(turns) => {
+                    for update in turns {
+                        // The receiver lives as long as this loop's caller.
+                        let _ = queue.send(update);
+                    }
                     CONNECTOR.polled();
                     failures = 0;
                     continue;
@@ -2064,8 +2067,8 @@ pub(crate) mod stub_tests {
         let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
         with_test_api(base, TOKEN.into(), async {
             let api = Api::current().unwrap();
-            for turn in telegram.poll_once(&api).await.unwrap() {
-                turn.await.unwrap();
+            for message in telegram.poll_once(&api).await.unwrap() {
+                telegram.handle_update(message).await.unwrap();
             }
             // A restarted connector reads the stored offset: update 8 is never fetched again.
             let (restarted, _) = connector(&pool, Engine::Fixed(conversation.clone()));
@@ -2320,6 +2323,167 @@ pub(crate) mod stub_tests {
         assert_eq!(reconnect_backoff(9), std::time::Duration::from_secs(60));
     }
 
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn conflict() -> (u16, Value) {
+        (409, json!({"ok": false, "error_code": 409, "description": "Conflict"}))
+    }
+
+    /// An engine whose turn never ends; it signals when the turn starts and when its future is
+    /// dropped.
+    struct Hung {
+        entered: tokio::sync::Notify,
+        dropped: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    struct SignalOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+
+    impl Drop for SignalOnDrop {
+        fn drop(&mut self) {
+            if let Some(dropped) = self.0.take() {
+                let _ = dropped.send(());
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Conversation for Hung {
+        async fn converse(
+            &self,
+            _scope: &ConversationScope,
+            _turn: u64,
+            _message: &str,
+        ) -> std::result::Result<String, String> {
+            let _dropped = SignalOnDrop(self.dropped.lock().unwrap().take());
+            self.entered.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_in_flight_is_cancelled_with_the_poller() {
+        let pool = owner_pool(None).await;
+        let (base, calls) = serve_stub(vec![(
+            "getUpdates",
+            vec![(200, json!({"ok": true, "result": [private(1, OWNER_ID, 1, "do it")]})), conflict()],
+        )])
+        .await;
+        let (dropped, turn_dropped) = tokio::sync::oneshot::channel();
+        let hung = Arc::new(Hung {
+            entered: tokio::sync::Notify::new(),
+            dropped: Mutex::new(Some(dropped)),
+        });
+        let (telegram, _) = connector(&pool, Engine::Fixed(hung.clone()));
+        let poller = tokio::spawn(with_test_api(
+            base,
+            TOKEN.into(),
+            telegram.poll_forever(|_| std::time::Duration::from_secs(3600)),
+        ));
+        tokio::time::timeout(WAIT, hung.entered.notified()).await.expect("the turn started");
+        // A hub stop or handover aborts the connector's task.
+        poller.abort();
+        assert!(poller.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(WAIT, turn_dropped)
+            .await
+            .expect("the turn in flight ended with the poller")
+            .unwrap();
+        assert!(calls_of(&calls, "sendMessage").is_empty());
+    }
+
+    /// A pane control whose first call waits for `release`, then fails; it logs into `order`.
+    struct HeldControl {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        order: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl AgentControl for HeldControl {
+        async fn execute(&self, _host_id: Option<&str>, _op: AgentOp) -> Result<Value> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.order.lock().unwrap().push("notice reply".into());
+            Err(HubError::message("the pane is gone"))
+        }
+    }
+
+    /// An engine that logs each message into `order` and signals it.
+    struct Ordered {
+        entered: tokio::sync::Notify,
+        order: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Conversation for Ordered {
+        async fn converse(
+            &self,
+            _scope: &ConversationScope,
+            _turn: u64,
+            message: &str,
+        ) -> std::result::Result<String, String> {
+            self.order.lock().unwrap().push(message.to_owned());
+            self.entered.notify_one();
+            Ok("ok".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_later_message_never_overtakes_an_earlier_slow_one() {
+        static POLLED_AGAIN: std::sync::LazyLock<tokio::sync::Notify> =
+            std::sync::LazyLock::new(tokio::sync::Notify::new);
+        let pool = owner_pool(None).await;
+        // The first message answers a notice: its pane delivery, before any turn, is slow.
+        sqlx::query(
+            "INSERT INTO watch_notice_bindings(alert_ref, platform, channel, message_id, target,
+                 machine, session_id, kind, created_at)
+             VALUES('notice-1', 'telegram', ?, '3', 't', 'local', 'pane-1', 'approval', ?)",
+        )
+        .bind(OWNER_ID.to_string())
+        .bind(crate::storage::now_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let first = json!({"update_id": 1, "message": {"message_id": 10, "text": "yes",
+            "chat": {"id": OWNER_ID, "type": "private"}, "from": {"id": OWNER_ID, "is_bot": false},
+            "reply_to_message": {"message_id": 3}}});
+        let (base, _) = serve_stub(vec![(
+            "getUpdates",
+            vec![(200, json!({"ok": true, "result": [first, private(2, OWNER_ID, 11, "then this")]})), conflict()],
+        )])
+        .await;
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let control = Arc::new(HeldControl {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            order: order.clone(),
+        });
+        let engine = Arc::new(Ordered {
+            entered: tokio::sync::Notify::new(),
+            order: order.clone(),
+        });
+        let telegram = Telegram::new(
+            pool.clone(),
+            control.clone(),
+            &OWNER_ID.to_string(),
+            Engine::Fixed(engine.clone()),
+        );
+        let poller = tokio::spawn(with_test_api(
+            base,
+            TOKEN.into(),
+            telegram.poll_forever(|_| {
+                POLLED_AGAIN.notify_one();
+                std::time::Duration::from_secs(3600)
+            }),
+        ));
+        tokio::time::timeout(WAIT, control.entered.notified()).await.expect("the first message reached its pane");
+        // Both messages were read and the poller went on to the next round.
+        tokio::time::timeout(WAIT, POLLED_AGAIN.notified()).await.expect("the poller polled again");
+        control.release.notify_one();
+        tokio::time::timeout(WAIT, engine.entered.notified()).await.expect("the second message's turn ran");
+        assert_eq!(*order.lock().unwrap(), ["notice reply", "then this"]);
+        poller.abort();
+    }
+
     #[tokio::test]
     async fn a_transport_error_never_names_the_token() {
         // Nothing listens on this port.
@@ -2541,8 +2705,8 @@ pub(crate) mod stub_tests {
         let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
         with_test_api(base, TOKEN.into(), async {
             let api = Api::current().unwrap();
-            for turn in telegram.poll_once(&api).await.unwrap() {
-                turn.await.unwrap();
+            for message in telegram.poll_once(&api).await.unwrap() {
+                telegram.handle_update(message).await.unwrap();
             }
             assert!(telegram.poll_once(&api).await.unwrap().is_empty());
         })
