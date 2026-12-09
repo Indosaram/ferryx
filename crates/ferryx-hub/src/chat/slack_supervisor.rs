@@ -2709,16 +2709,22 @@ mod tests {
         assert_eq!(first.channel_binding_id, second.channel_binding_id);
         assert_eq!(first.scope, second.scope, "one conversation per thread");
         assert_eq!(fake.turns(), 2, "both owner messages reached the supervisor");
-        assert_eq!(goals(&pool).await, 2, "each owner message admitted its goal");
+        // Plan todo 15: the thread's goal still runs, so the follow-up's submit is refused
+        // SUPERVISOR_GOAL_LIVE (the engine corrects that goal instead); no second goal.
+        assert_eq!(goals(&pool).await, 1, "a follow-up in a live thread admits no second goal");
         let sources: Vec<String> = sqlx::query_scalar(
             "SELECT source_message_id FROM supervisor_requests ORDER BY source_message_id",
         )
         .fetch_all(&pool)
         .await
         .unwrap();
-        assert_eq!(sources, ["CLED/7901.000001", "CLED/7901.000002"]);
+        assert_eq!(sources, ["CLED/7901.000001"]);
         let replies = posted(&calls);
         assert_eq!(replies.len(), 2, "{replies:?}");
+        assert!(
+            replies[1]["text"].as_str().unwrap_or("").contains("SUPERVISOR_GOAL_LIVE"),
+            "{replies:?}"
+        );
         assert!(replies
             .iter()
             .all(|reply| reply["channel"] == "CLED" && reply["thread_ts"] == "7901.000001"));
