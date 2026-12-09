@@ -50,6 +50,7 @@ import { BrowserExtensionsGroup } from "./BrowserExtensionsGroup";
 import { BrowserAgentAccessGroup } from "./BrowserAgentAccessGroup";
 import { DefaultBrowserGroup } from "./DefaultBrowserGroup";
 import { BrowserPasswordsGroup } from "./BrowserPasswordsGroup";
+import { BrowserSyncGroup } from "./BrowserSyncGroup";
 import { SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
 import { ImportBrowserDataDialog } from "./ImportBrowserDataDialog";
 
@@ -382,6 +383,7 @@ export function BrowserSection() {
 
       <BrowserAgentAccessGroup />
       <BrowserPasswordsGroup />
+      <BrowserSyncGroup />
 
       <SettingsGroup title="Link Routing">
         <div className="border-b border-border">

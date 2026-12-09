@@ -2229,7 +2229,8 @@ pub fn router(state: Arc<AccountState>) -> Router {
         .route(
             "/api/account/v1/machines/{machine_id}/peer-record",
             get(get_peer_record),
-        );
+        )
+        .merge(super::browser_sync::routes());
 
     // Self-hosted deployments never expose billing, lease or team routes: nothing is registered,
     // so every billing path answers the router default 404.

@@ -1,0 +1,129 @@
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { BrowserSyncGroup } from "./BrowserSyncGroup";
+
+const sync = vi.hoisted(() => ({
+  getBrowserSyncStatus: vi.fn(),
+  getBrowserSyncDevices: vi.fn(),
+  getSyncedDeviceTabs: vi.fn(),
+  enableBrowserSync: vi.fn(),
+  disableBrowserSync: vi.fn(),
+  recoverBrowserSync: vi.fn(),
+  resetBrowserSyncKey: vi.fn(),
+  getBrowserSyncRecoverySecret: vi.fn(),
+  syncBrowserNow: vi.fn(),
+  removeBrowserSyncDevice: vi.fn(),
+  onBrowserSyncChanged: vi.fn(),
+}));
+
+vi.mock("../../lib/browserSync", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/browserSync")>()),
+  ...sync,
+}));
+
+const openUrl = vi.hoisted(() => vi.fn());
+vi.mock("../../lib/browserExtensions", () => ({ openBrowserUrlInNewTab: openUrl }));
+vi.mock("../../lib/clipboard", () => ({ copyTextToClipboard: vi.fn().mockResolvedValue(true) }));
+
+const signedOut = {
+  signedIn: false,
+  enabled: false,
+  hasKey: false,
+  accountId: "",
+  deviceId: "",
+  deviceName: "",
+  lastSyncAt: null,
+  lastError: null,
+};
+const enabled = { ...signedOut, signedIn: true, enabled: true, hasKey: true, accountId: "u", deviceId: "dev-a", deviceName: "Laptop", lastSyncAt: 1 };
+const meta = {
+  accountId: "u",
+  keyId: "k",
+  cursor: 3,
+  usedBytes: 2048,
+  recordCount: 3,
+  quotaBytes: 64 * 1024 * 1024,
+  quotaRecords: 100000,
+  devices: [
+    { deviceId: "dev-a", name: "Laptop", createdAt: 1, lastSeenAt: 1 },
+    { deviceId: "dev-b", name: "Desktop", createdAt: 1, lastSeenAt: 1 },
+  ],
+};
+
+describe("BrowserSyncGroup", () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    sync.onBrowserSyncChanged.mockResolvedValue(() => {});
+    sync.getBrowserSyncDevices.mockResolvedValue(meta);
+    sync.getSyncedDeviceTabs.mockResolvedValue([]);
+  });
+  afterEach(cleanup);
+
+  it("asks a signed-out user to sign in first", async () => {
+    sync.getBrowserSyncStatus.mockResolvedValue(signedOut);
+    render(<BrowserSyncGroup />);
+    expect(await screen.findByTestId("sync-signed-out")).toBeInTheDocument();
+    expect(screen.queryByTestId("sync-enable")).toBeNull();
+  });
+
+  it("turns sync on with the device name and shows the recovery secret once", async () => {
+    sync.getBrowserSyncStatus.mockResolvedValueOnce({ ...signedOut, signedIn: true }).mockResolvedValue(enabled);
+    sync.enableBrowserSync.mockResolvedValue({ outcome: "created", recoverySecret: "FXS1-ABCDE" });
+    render(<BrowserSyncGroup />);
+    fireEvent.change(await screen.findByTestId("sync-device-name"), { target: { value: "Laptop" } });
+    fireEvent.click(screen.getByTestId("sync-enable"));
+    expect(await screen.findByTestId("sync-recovery-secret")).toHaveTextContent("FXS1-ABCDE");
+    expect(sync.enableBrowserSync).toHaveBeenCalledWith("Laptop");
+    fireEvent.click(screen.getByTestId("sync-secret-done"));
+    expect(screen.queryByTestId("sync-recovery-secret")).toBeNull();
+  });
+
+  it("lists devices with their open tabs, opens a tab and removes another device", async () => {
+    sync.getBrowserSyncStatus.mockResolvedValue(enabled);
+    sync.getSyncedDeviceTabs.mockResolvedValue([
+      {
+        deviceId: "dev-b",
+        deviceName: "Desktop",
+        updatedAt: 1,
+        spaces: [{ id: "s", name: "Work", color: "#fff", tabs: [{ url: "https://tab.example/", title: "Tab", section: "today" }] }],
+      },
+    ]);
+    sync.removeBrowserSyncDevice.mockResolvedValue(undefined);
+    render(<BrowserSyncGroup />);
+    expect(await screen.findAllByTestId("sync-device")).toHaveLength(2);
+    expect(screen.getAllByTestId("sync-device-remove")).toHaveLength(1);
+    fireEvent.click(screen.getByTestId("sync-remote-tab"));
+    expect(openUrl).toHaveBeenCalledWith("https://tab.example/");
+    fireEvent.click(screen.getByTestId("sync-device-remove"));
+    await vi.waitFor(() => expect(sync.removeBrowserSyncDevice).toHaveBeenCalledWith("dev-b"));
+  });
+
+  it("offers the recovery secret when this device has no key and explains a bad secret", async () => {
+    sync.getBrowserSyncStatus.mockResolvedValue({ ...enabled, hasKey: false });
+    sync.recoverBrowserSync.mockRejectedValue({ code: "SYNC_RECOVERY_MISMATCH", message: "mismatch" });
+    render(<BrowserSyncGroup />);
+    fireEvent.change(await screen.findByTestId("sync-secret-input"), { target: { value: "FXS1-OLD" } });
+    fireEvent.click(screen.getByTestId("sync-recover"));
+    expect(await screen.findByTestId("sync-error")).toHaveTextContent(/older or different sync key/);
+    expect(sync.recoverBrowserSync).toHaveBeenCalledWith("FXS1-OLD");
+    expect(screen.getByTestId("sync-now")).toBeDisabled();
+  });
+
+  it("turns sync off only after confirming, optionally deleting server data", async () => {
+    sync.getBrowserSyncStatus.mockResolvedValue(enabled);
+    sync.disableBrowserSync.mockResolvedValue(undefined);
+    render(<BrowserSyncGroup />);
+    fireEvent.click(await screen.findByTestId("sync-disable"));
+    expect(sync.disableBrowserSync).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("sync-delete-server-data"));
+    fireEvent.click(screen.getByTestId("sync-confirm-yes"));
+    await vi.waitFor(() => expect(sync.disableBrowserSync).toHaveBeenCalledWith(true));
+  });
+
+  it("shows the last sync error in plain words", async () => {
+    sync.getBrowserSyncStatus.mockResolvedValue({ ...enabled, lastError: { code: "SYNC_QUOTA_EXCEEDED", message: "full", at: 1 } });
+    render(<BrowserSyncGroup />);
+    expect(await screen.findByText(/storage for this account is full/)).toBeInTheDocument();
+  });
+});

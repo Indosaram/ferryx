@@ -1,5 +1,5 @@
 use super::bookmarks::{BookmarkStore, ImportedBookmark, LoadOutcome, BAR_ROOT, OTHER_ROOT};
-use super::history::{frecency, HistoryStore, ImportedVisit};
+use super::history::{frecency, history_guid, HistoryStore, ImportedVisit};
 use super::recorder::{HistoryRecorder, RecordAction};
 use super::suggest::{parse_open_search, suggest_url};
 use crate::browser::{BrowserManager, BrowserProfileId, CreateBrowserRequest};
@@ -263,4 +263,98 @@ fn suggest_urls_and_open_search_parsing() {
         Some(vec!["rust".to_string(), "rust lang".to_string()])
     );
     assert_eq!(parse_open_search(b"<html>", 5), None);
+}
+
+#[test]
+fn a_version_1_bookmark_file_migrates_without_losing_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = BookmarkStore::default_path(dir.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        r#"{"version":1,
+            "folders":[{"id":"f1","name":"Work","parentId":"bar","position":0,"createdAt":100}],
+            "bookmarks":[{"id":"b1","title":"Docs","url":"https://docs.example/","parentId":"f1","position":0,"createdAt":200}]}"#,
+    )
+    .unwrap();
+    let (mut store, outcome) = BookmarkStore::open(&path);
+    assert_eq!(outcome, LoadOutcome::Loaded);
+    let tree = store.tree().clone();
+    assert_eq!((tree.folders[0].id.as_str(), tree.folders[0].updated_at), ("f1", 100));
+    assert_eq!((tree.bookmarks[0].id.as_str(), tree.bookmarks[0].updated_at), ("b1", 200));
+    assert!(tree.bookmarks[0].device_id.is_empty(), "an old record belongs to this device");
+    assert!(tree.tombstones.is_empty());
+    store.save().unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["version"], 2);
+    assert_eq!(saved["bookmarks"][0]["updatedAt"], 200);
+    let (reopened, _) = BookmarkStore::open(&path);
+    assert_eq!(reopened.tree().bookmarks, tree.bookmarks);
+}
+
+#[test]
+fn bookmark_edits_stamp_updated_at_and_deletes_leave_tombstones() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, _) = store_in(&dir);
+    let folder = store.create_folder("Work", BAR_ROOT).unwrap();
+    let mark = store.add_bookmark("A", "https://a.example/", &folder.id).unwrap();
+    assert_eq!(mark.updated_at, mark.created_at);
+    store.update(&mark.id, Some("A"), None).unwrap();
+    let unchanged = store.tree().bookmarks[0].updated_at;
+    assert_eq!(unchanged, mark.updated_at, "a no-op edit is not a change to sync");
+    store.delete(&folder.id).unwrap();
+    let mut buried: Vec<&str> = store.tree().tombstones.iter().map(|t| t.id.as_str()).collect();
+    buried.sort_unstable();
+    let mut expected = vec![folder.id.as_str(), mark.id.as_str()];
+    expected.sort_unstable();
+    assert_eq!(buried, expected);
+}
+
+#[test]
+fn a_version_0_history_database_migrates_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = HistoryStore::default_path(dir.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, title TEXT,
+                 visit_count INTEGER NOT NULL DEFAULT 0, last_visited_at INTEGER NOT NULL);
+             CREATE TABLE visits (id INTEGER PRIMARY KEY,
+                 url_id INTEGER NOT NULL REFERENCES urls(id) ON DELETE CASCADE, visited_at INTEGER NOT NULL);
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO urls VALUES (1, 'https://old.example/', 'Old', 2, 5000);
+             INSERT INTO visits (url_id, visited_at) VALUES (1, 4000), (1, 5000);",
+        )
+        .unwrap();
+    }
+    let store = HistoryStore::open(&path).unwrap();
+    let exported = store.sync_export(0, 10).unwrap();
+    assert_eq!(exported.len(), 1);
+    let url = &exported[0];
+    assert_eq!(url.guid, history_guid("https://old.example/"));
+    assert_eq!((url.title.as_deref(), url.visit_count, url.updated_at), (Some("Old"), 2, 5000));
+    assert_eq!(url.visits, vec![5000, 4000]);
+    drop(store);
+    // Opening again is a no-op: the version is recorded.
+    let store = HistoryStore::open(&path).unwrap();
+    assert_eq!(store.sync_export(0, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn history_deletes_and_clears_leave_sync_markers() {
+    let mut store = HistoryStore::open_in_memory().unwrap();
+    store.record_visit("https://a.example/", None, 1_000, false).unwrap();
+    store.record_visit("https://b.example/", None, 2_000, false).unwrap();
+    store.delete_url("https://a.example/").unwrap();
+    let tombstone = store.sync_get(&history_guid("https://a.example/")).unwrap().unwrap();
+    assert!(tombstone.deleted_at.is_some() && tombstone.visits.is_empty());
+    store.clear_range(1_500, 2_500).unwrap();
+    let ranges = store.cleared_ranges(0).unwrap();
+    assert_eq!(ranges.len(), 1);
+    assert_eq!((ranges[0].from, ranges[0].to), (1_500, 2_500));
+    assert!(store.sync_get(&history_guid("https://b.example/")).unwrap().is_none());
+    store.prune_sync_markers(i64::MAX).unwrap();
+    assert!(store.cleared_ranges(0).unwrap().is_empty());
+    assert!(store.sync_get(&history_guid("https://a.example/")).unwrap().is_none());
 }

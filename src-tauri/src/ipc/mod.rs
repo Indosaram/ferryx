@@ -13,6 +13,8 @@ pub mod browser;
 #[cfg(feature = "desktop")]
 pub mod browser_library;
 #[cfg(feature = "desktop")]
+pub mod browser_sync;
+#[cfg(feature = "desktop")]
 pub mod browser_system;
 #[cfg(feature = "desktop")]
 pub mod browser_extensions;

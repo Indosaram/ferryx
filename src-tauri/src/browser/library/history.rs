@@ -3,6 +3,12 @@
 //! recorded: [`HistoryStore::record_visit`] refuses the private profile. All functions do blocking
 //! I/O: call them through `crate::ipc::run_blocking`.
 //!
+//! Sync: schema version 1 gives each URL a GUID derived from the URL itself ([`history_guid`],
+//! so every device names one URL alike), an `updated_at` and the writing `device_id` (empty =
+//! this device). Deleting a URL leaves a tombstone, and clearing a time range (or everything)
+//! leaves a [`ClearedRange`], so `browser::sync` can union visits across devices without
+//! bringing deleted ones back. A version-0 database migrates in place without losing rows.
+//!
 //! Import lane contract: [`HistoryStore::import`] takes plain [`ImportedVisit`] values (url,
 //! title, visit time in ms since the Unix epoch, visit count).
 
@@ -13,7 +19,9 @@ use serde::{Deserialize, Serialize};
 
 const FILE_NAME: &str = "history.sqlite";
 /// Per-URL visit rows kept for range deletes; older rows are trimmed per URL beyond this.
-const VISITS_PER_URL: i64 = 50;
+pub const VISITS_PER_URL: i64 = 50;
+/// Current schema version (`PRAGMA user_version`).
+const SCHEMA_VERSION: i64 = 1;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,6 +48,43 @@ pub struct ImportedVisit {
 
 fn one() -> u32 {
     1
+}
+
+/// One URL as sync sees it: live (with visits) or a tombstone (`deleted_at` set, no visits newer
+/// than it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryUrlState {
+    pub guid: String,
+    pub url: String,
+    pub title: Option<String>,
+    pub visit_count: u32,
+    /// Visit times in ms, newest first, at most [`VISITS_PER_URL`].
+    pub visits: Vec<i64>,
+    pub updated_at: i64,
+    pub device_id: String,
+    /// Visits at or before this time are deleted everywhere.
+    pub deleted_at: Option<i64>,
+}
+
+/// "Clear history from `from` to `to`" (ms, half-open), kept so the clear reaches other devices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearedRange {
+    pub id: String,
+    pub from: i64,
+    pub to: i64,
+    pub created_at: i64,
+    pub device_id: String,
+}
+
+/// The sync GUID of a URL: the same URL gets the same GUID on every device.
+pub fn history_guid(url: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::new().chain_update(b"ferryx-history-guid-v1\0").chain_update(url.trim().as_bytes()).finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_bytes(bytes).into_uuid().to_string()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -92,12 +137,15 @@ fn escape_like(term: &str) -> String {
 fn insert_row(conn: &Connection, url: &str, title: Option<&str>, visited_at: i64, count: u32) -> Result<(), HistoryError> {
     let title = title.map(str::trim).filter(|title| !title.is_empty());
     conn.execute(
-        "INSERT INTO urls (url, title, visit_count, last_visited_at) VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO urls (url, title, visit_count, last_visited_at, guid, updated_at, device_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?4, '')
          ON CONFLICT(url) DO UPDATE SET
              title = COALESCE(excluded.title, urls.title),
              visit_count = urls.visit_count + excluded.visit_count,
-             last_visited_at = MAX(urls.last_visited_at, excluded.last_visited_at)",
-        params![url, title, count.max(1), visited_at],
+             last_visited_at = MAX(urls.last_visited_at, excluded.last_visited_at),
+             updated_at = MAX(urls.updated_at, excluded.updated_at),
+             device_id = ''",
+        params![url, title, count.max(1), visited_at, history_guid(url)],
     )?;
     let url_id: i64 = conn.query_row("SELECT id FROM urls WHERE url = ?1", [url], |row| row.get(0))?;
     conn.execute("INSERT INTO visits (url_id, visited_at) VALUES (?1, ?2)", params![url_id, visited_at])?;
@@ -148,7 +196,52 @@ impl HistoryStore {
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
-        Ok(Self { conn })
+        let mut store = Self { conn };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    /// Version 0 -> 1: sync columns on `urls` (backfilled from each row), the tombstone and
+    /// cleared-range tables. Additive and in one transaction, so a failure leaves version 0.
+    fn migrate(&mut self) -> Result<(), HistoryError> {
+        let version: i64 = self.conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version >= SCHEMA_VERSION {
+            return Ok(());
+        }
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "ALTER TABLE urls ADD COLUMN guid TEXT;
+             ALTER TABLE urls ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE urls ADD COLUMN device_id TEXT NOT NULL DEFAULT '';
+             UPDATE urls SET updated_at = last_visited_at;
+             CREATE TABLE IF NOT EXISTS tombstones (
+                 url TEXT PRIMARY KEY,
+                 guid TEXT NOT NULL,
+                 deleted_at INTEGER NOT NULL,
+                 device_id TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE IF NOT EXISTS cleared_ranges (
+                 id TEXT PRIMARY KEY,
+                 from_ms INTEGER NOT NULL,
+                 to_ms INTEGER NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 device_id TEXT NOT NULL DEFAULT ''
+             );",
+        )?;
+        {
+            let urls: Vec<(i64, String)> = tx
+                .prepare("SELECT id, url FROM urls")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            let mut update = tx.prepare("UPDATE urls SET guid = ?2 WHERE id = ?1")?;
+            for (id, url) in urls {
+                update.execute(params![id, history_guid(&url)])?;
+            }
+        }
+        tx.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS urls_by_guid ON urls(guid);")?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Records one visit. Returns false (and stores nothing) for a private tab or a URL that is
@@ -180,7 +273,11 @@ impl HistoryStore {
         if title.is_empty() {
             return Ok(());
         }
-        self.conn.execute("UPDATE urls SET title = ?2 WHERE url = ?1", params![url.trim(), title])?;
+        self.conn.execute(
+            "UPDATE urls SET title = ?2, updated_at = MAX(updated_at, ?3), device_id = ''
+             WHERE url = ?1 AND COALESCE(title, '') != ?2",
+            params![url.trim(), title, now_ms()],
+        )?;
         Ok(())
     }
 
@@ -225,8 +322,27 @@ impl HistoryStore {
         Ok(entries)
     }
 
+    /// Deletes a URL and leaves a tombstone so the delete syncs.
     pub fn delete_url(&mut self, url: &str) -> Result<bool, HistoryError> {
-        Ok(self.conn.execute("DELETE FROM urls WHERE url = ?1", [url])? > 0)
+        let tx = self.conn.transaction()?;
+        let removed = tx.execute("DELETE FROM urls WHERE url = ?1", [url])? > 0;
+        if removed {
+            tx.execute(
+                "INSERT INTO tombstones (url, guid, deleted_at, device_id) VALUES (?1, ?2, ?3, '')
+                 ON CONFLICT(url) DO UPDATE SET deleted_at = excluded.deleted_at, device_id = ''",
+                params![url, history_guid(url), now_ms()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    fn record_cleared_range(conn: &Connection, from: i64, to: i64) -> Result<(), HistoryError> {
+        conn.execute(
+            "INSERT INTO cleared_ranges (id, from_ms, to_ms, created_at, device_id) VALUES (?1, ?2, ?3, ?4, '')",
+            params![format!("range-{}", uuid::Uuid::new_v4()), from, to, now_ms()],
+        )?;
+        Ok(())
     }
 
     /// Removes every visit in `[from, to)` (ms); URLs left with no visit disappear, the rest get
@@ -247,12 +363,211 @@ impl HistoryStore {
              WHERE last_visited_at >= ?1 AND last_visited_at < ?2",
             params![from, to],
         )?;
+        Self::record_cleared_range(&tx, from, to)?;
         tx.commit()?;
         Ok(removed)
     }
 
     pub fn clear_all(&mut self) -> Result<(), HistoryError> {
-        self.conn.execute_batch("DELETE FROM visits; DELETE FROM urls;")?;
+        let tx = self.conn.transaction()?;
+        tx.execute_batch("DELETE FROM visits; DELETE FROM urls; DELETE FROM tombstones;")?;
+        Self::record_cleared_range(&tx, 0, now_ms().saturating_add(1))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Live URLs visited at or after `since` (newest first, at most `limit`) plus every
+    /// tombstone newer than `since`: what this device offers to sync.
+    pub fn sync_export(&self, since: i64, limit: usize) -> Result<Vec<HistoryUrlState>, HistoryError> {
+        let mut out = Vec::new();
+        {
+            let mut urls = self.conn.prepare(
+                "SELECT urls.id, urls.guid, urls.url, urls.title, urls.visit_count, urls.updated_at,
+                        urls.device_id, tombstones.deleted_at
+                 FROM urls LEFT JOIN tombstones ON tombstones.url = urls.url
+                 WHERE urls.last_visited_at >= ?1 ORDER BY urls.last_visited_at DESC LIMIT ?2",
+            )?;
+            let mut visits = self.conn.prepare(
+                "SELECT visited_at FROM visits WHERE url_id = ?1 ORDER BY visited_at DESC LIMIT ?2",
+            )?;
+            type Row = (i64, Option<String>, String, Option<String>, u32, i64, String, Option<i64>);
+            let rows: Vec<Row> = urls
+                .query_map(params![since, i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            for (id, guid, url, title, visit_count, updated_at, device_id, deleted_at) in rows {
+                let mut times: Vec<i64> = visits
+                    .query_map(params![id, VISITS_PER_URL], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?;
+                times.dedup();
+                out.push(HistoryUrlState {
+                    guid: guid.unwrap_or_else(|| history_guid(&url)),
+                    url,
+                    title,
+                    visit_count,
+                    visits: times,
+                    updated_at,
+                    device_id,
+                    deleted_at,
+                });
+            }
+        }
+        let mut tombstones = self.conn.prepare(
+            "SELECT guid, url, deleted_at, device_id FROM tombstones
+             WHERE deleted_at >= ?1 AND NOT EXISTS (SELECT 1 FROM urls WHERE urls.url = tombstones.url)",
+        )?;
+        let dead = tombstones.query_map([since], |row| {
+            let deleted_at: i64 = row.get(2)?;
+            Ok(HistoryUrlState {
+                guid: row.get(0)?,
+                url: row.get(1)?,
+                title: None,
+                visit_count: 0,
+                visits: Vec::new(),
+                updated_at: deleted_at,
+                device_id: row.get(3)?,
+                deleted_at: Some(deleted_at),
+            })
+        })?;
+        for state in dead {
+            out.push(state?);
+        }
+        Ok(out)
+    }
+
+    /// The live state of one URL by GUID, or its tombstone.
+    pub fn sync_get(&self, guid: &str) -> Result<Option<HistoryUrlState>, HistoryError> {
+        let row: Option<(i64, String, Option<String>, u32, i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, url, title, visit_count, updated_at, device_id FROM urls WHERE guid = ?1",
+                [guid],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            )
+            .optional()?;
+        let tombstone: Option<(String, i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT url, deleted_at, device_id FROM tombstones WHERE guid = ?1",
+                [guid],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((id, url, title, visit_count, updated_at, device_id)) = row else {
+            return Ok(tombstone.map(|(url, deleted_at, device_id)| HistoryUrlState {
+                guid: guid.to_string(),
+                url,
+                title: None,
+                visit_count: 0,
+                visits: Vec::new(),
+                updated_at: deleted_at,
+                device_id,
+                deleted_at: Some(deleted_at),
+            }));
+        };
+        let visits: Vec<i64> = self
+            .conn
+            .prepare("SELECT visited_at FROM visits WHERE url_id = ?1 ORDER BY visited_at DESC LIMIT ?2")?
+            .query_map(params![id, VISITS_PER_URL], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(Some(HistoryUrlState {
+            guid: guid.to_string(),
+            url,
+            title,
+            visit_count,
+            visits,
+            updated_at,
+            device_id,
+            deleted_at: tombstone.map(|(_, deleted_at, _)| deleted_at),
+        }))
+    }
+
+    /// Every cleared range created at or after `since`.
+    pub fn cleared_ranges(&self, since: i64) -> Result<Vec<ClearedRange>, HistoryError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, from_ms, to_ms, created_at, device_id FROM cleared_ranges WHERE created_at >= ?1 ORDER BY id",
+        )?;
+        let rows = statement.query_map([since], |row| {
+            Ok(ClearedRange {
+                id: row.get(0)?,
+                from: row.get(1)?,
+                to: row.get(2)?,
+                created_at: row.get(3)?,
+                device_id: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Writes merged sync state in one transaction: each URL's visits, title, count and
+    /// tombstone become exactly `states`' values, and remote cleared ranges are recorded and
+    /// applied. A URL left with no visit is removed (its tombstone, if any, stays).
+    pub fn sync_apply(&mut self, states: &[HistoryUrlState], ranges: &[ClearedRange]) -> Result<(), HistoryError> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for range in ranges {
+            let inserted = tx.execute(
+                "INSERT INTO cleared_ranges (id, from_ms, to_ms, created_at, device_id) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO NOTHING",
+                params![range.id, range.from, range.to, range.created_at, range.device_id],
+            )?;
+            if inserted > 0 {
+                tx.execute("DELETE FROM visits WHERE visited_at >= ?1 AND visited_at < ?2", params![range.from, range.to])?;
+                tx.execute(
+                    "DELETE FROM urls WHERE NOT EXISTS (SELECT 1 FROM visits WHERE visits.url_id = urls.id)",
+                    [],
+                )?;
+                tx.execute(
+                    "UPDATE urls SET last_visited_at = (SELECT MAX(visited_at) FROM visits WHERE visits.url_id = urls.id)",
+                    [],
+                )?;
+            }
+        }
+        for state in states {
+            let url = state.url.trim();
+            if !is_recordable_url(url) {
+                continue;
+            }
+            match state.deleted_at {
+                Some(deleted_at) => {
+                    tx.execute(
+                        "INSERT INTO tombstones (url, guid, deleted_at, device_id) VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(url) DO UPDATE SET deleted_at = excluded.deleted_at, device_id = excluded.device_id",
+                        params![url, state.guid, deleted_at, state.device_id],
+                    )?;
+                }
+                None => {
+                    tx.execute("DELETE FROM tombstones WHERE url = ?1", [url])?;
+                }
+            }
+            if state.visits.is_empty() {
+                tx.execute("DELETE FROM urls WHERE url = ?1", [url])?;
+                continue;
+            }
+            let last = state.visits.iter().copied().max().unwrap_or(0);
+            let title = state.title.as_deref().map(str::trim).filter(|title| !title.is_empty());
+            tx.execute(
+                "INSERT INTO urls (url, title, visit_count, last_visited_at, guid, updated_at, device_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(url) DO UPDATE SET title = excluded.title, visit_count = excluded.visit_count,
+                     last_visited_at = excluded.last_visited_at, guid = excluded.guid,
+                     updated_at = excluded.updated_at, device_id = excluded.device_id",
+                params![url, title, state.visit_count.max(1), last, state.guid, state.updated_at, state.device_id],
+            )?;
+            let url_id: i64 = tx.query_row("SELECT id FROM urls WHERE url = ?1", [url], |row| row.get(0))?;
+            tx.execute("DELETE FROM visits WHERE url_id = ?1", [url_id])?;
+            for visited_at in state.visits.iter().take(usize::try_from(VISITS_PER_URL).unwrap_or(50)) {
+                tx.execute("INSERT INTO visits (url_id, visited_at) VALUES (?1, ?2)", params![url_id, visited_at])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Drops tombstones and cleared ranges older than `before` (ms).
+    pub fn prune_sync_markers(&mut self, before: i64) -> Result<(), HistoryError> {
+        self.conn.execute("DELETE FROM tombstones WHERE deleted_at < ?1", [before])?;
+        self.conn.execute("DELETE FROM cleared_ranges WHERE created_at < ?1", [before])?;
         Ok(())
     }
 

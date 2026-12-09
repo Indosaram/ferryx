@@ -334,6 +334,8 @@ vi.mock("./lib/updater", async (importOriginal) => {
 });
 
 const parkedRemoteRecovery = vi.hoisted(() => ({ start: vi.fn((_options: unknown) => vi.fn()) }));
+vi.mock("./lib/browserSync", () => ({ startBrowserSyncBridge: vi.fn(() => () => {}) }));
+
 vi.mock("./lib/parkedRemoteRecovery", () => ({
   startParkedRemoteRecovery: (options: unknown) => parkedRemoteRecovery.start(options),
 }));
