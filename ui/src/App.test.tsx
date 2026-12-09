@@ -3579,6 +3579,13 @@ describe("App project workspace flow", () => {
     const lastSaved = native.saveSession.mock.lastCall?.[0];
     expect(lastSaved?.workspaces).toHaveProperty("alpha");
     expect(lastSaved?.workspaces).toHaveProperty("beta");
+
+    // Nothing changed since that save, so a second close guard writes nothing.
+    const saves = native.saveSession.mock.calls.length;
+    await act(async () => {
+      await flushCloseGuards();
+    });
+    expect(native.saveSession).toHaveBeenCalledTimes(saves);
   });
 
   it("conditionally mounts SettingsDialog and CommandPalette only when open", () => {

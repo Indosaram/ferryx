@@ -103,7 +103,7 @@ import {
 } from "./lib/notificationLeader";
 import { planOrphanAdoption } from "./state/orphanAdoption";
 import { movedEverySession, planTabMove } from "./state/windowMove";
-import { serializeWorkspaceState, sessionPersistenceKey } from "./lib/sessionPersistence";
+import { persistedSessionFingerprint, serializeWorkspaceState, sessionPersistenceKey } from "./lib/sessionPersistence";
 import { setLocalSplitPersistence } from "./lib/localSplitLifecycle";
 import { isMacShortcutPlatform, resolvedShortcuts, routeBrowserModeShortcut, shortcutLabel, useShortcuts } from "./lib/shortcuts";
 import { useShortcutOverrides, useShortcutPreset } from "./lib/shortcutOverrides";
@@ -2059,6 +2059,8 @@ function WorkspaceApp({
 
   const saveChainRef = useRef<Promise<void>>(Promise.resolve());
   const cachedLoadedSessionRef = useRef<PersistedWorkspaceSession | null>(null);
+  // Fingerprint of the last document that reached disk; an identical save is skipped.
+  const lastSavedSessionFingerprintRef = useRef<string | null>(null);
   const persistSessionStrict = useCallback((workspaceId: string, repoRoot: string, currentState: WorkspaceState, current?: () => boolean) => {
     return enqueueStrictPersistence(saveChainRef, async () => {
         if (current && !current()) throw new Error("Recovery admission cancelled");
@@ -2075,7 +2077,10 @@ function WorkspaceApp({
         );
         if (current && !current()) throw new Error("Recovery admission cancelled");
         cachedLoadedSessionRef.current = session;
+        const fingerprint = persistedSessionFingerprint(session);
+        if (fingerprint === lastSavedSessionFingerprintRef.current) return;
         await saveSession(session);
+        lastSavedSessionFingerprintRef.current = fingerprint;
         // Layout sync: workspaces this window is not showing still have to reach the daemon, or
         // a paired client could never sync them (it never publishes over revision 0).
         if (isNativeRuntime && isPrimary) {
