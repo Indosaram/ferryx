@@ -7,9 +7,11 @@ import { GuardError } from '../lib/perf-fixture.mjs';
 import {
   defaultBin,
   guiRestoreProven,
+  main,
   guiSessionState,
   parseGateArgs,
   runCommand,
+  windowsSurvivors,
   windowsCounterScript,
   windowsSamplerScript,
 } from './perf-gate.mjs';
@@ -29,7 +31,7 @@ describe('parseGateArgs', () => {
 
   test('defaults per scenario and sibling binaries of --daemon-bin', () => {
     const idle = parseGateArgs(['idle', '--daemon-bin', daemon, '--out', '/tmp/o'], {}, 'linux');
-    expect(idle).toMatchObject({ scenario: 'idle', sessions: 20, minutes: 10, bytesPerTick: 0, keeper: 'off', maxRegress: 5, gates: null });
+    expect(idle).toMatchObject({ scenario: 'idle', sessions: 20, minutes: 10, bytesPerTick: 0, keeper: 'off', maxRegress: 5, gates: 'none', settleS: 10 });
     expect(idle.keeperBin).toBe(path.join(dir, 'ferryx-ptykeeper'));
     expect(idle.helperBin).toBe(path.join(dir, 'ferryx-remote-helper'));
     expect(idle.guiBin).toBe(daemon);
@@ -39,6 +41,16 @@ describe('parseGateArgs', () => {
     expect(helper).toMatchObject({ ptys: 4, dagSubs: 2 });
     const gated = parseGateArgs(['idle', '--daemon-bin', daemon, '--out', '/tmp/o', '--gates', 'is', '--compare', 'b.json', '--max-regress', '10'], {}, 'linux');
     expect(gated).toMatchObject({ gates: 'is', compare: 'b.json', maxRegress: 10 });
+  });
+
+  test('--compare evaluates the Success-criteria gates unless --gates none opts out', () => {
+    const base = ['idle', '--daemon-bin', daemon, '--out', '/tmp/o'];
+    expect(parseGateArgs([...base, '--compare', 'b.json'], {}, 'linux').gates).toBe('is');
+    expect(parseGateArgs([...base, '--compare', 'b.json', '--gates', 'none'], {}, 'linux').gates).toBe('none');
+    expect(parseGateArgs([...base, '--gates', 'is'], {}, 'linux').gates).toBe('is');
+    expect(parseGateArgs(base, {}, 'linux').gates).toBe('none');
+    expect(parseGateArgs([...base, '--settle-s', '0'], {}, 'linux').settleS).toBe(0);
+    expect(() => parseGateArgs([...base, '--settle-s', '-1'], {}, 'linux')).toThrow(GuardError);
   });
 
   test('refuses what cannot be measured honestly', () => {
@@ -56,6 +68,17 @@ describe('parseGateArgs', () => {
 
   test('without --daemon-bin the cargo debug dir is used, never PATH', () => {
     expect(defaultBin('ferryx', { env: { CARGO_TARGET_DIR: '/x/target' } })).toBe(path.join('/x/target', 'debug', `ferryx${process.platform === 'win32' ? '.exe' : ''}`));
+  });
+
+  test('an incomparable --compare baseline is refused before anything is spawned, exit 2 from the CLI', async () => {
+    const baselineFile = path.join(dir, 'baseline.json');
+    writeFileSync(baselineFile, JSON.stringify({ scenario: 'idle', platform: 'plan9-mips', params: { sessions: 20, minutes: 10, bytesPerTick: 0, keeper: 'off' } }));
+    const argv = ['idle', '--daemon-bin', daemon, '--out', path.join(dir, 'out'), '--compare', baselineFile];
+    await expect(main(argv)).rejects.toThrow(/not comparable.*platform plan9-mips/);
+    const cli = Bun.spawn([process.execPath, path.join(import.meta.dir, 'perf-gate.mjs'), ...argv], { stdout: 'pipe', stderr: 'pipe' });
+    const [stderr, code] = await Promise.all([new Response(cli.stderr).text(), cli.exited]);
+    expect(code).toBe(2);
+    expect(stderr).toContain('GUARD --compare baseline is not comparable');
   });
 
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -91,6 +114,15 @@ describe('windows sampler scripts', () => {
   test('the counter process name is sanitised', () => {
     const script = windowsCounterScript("ferryx'; rm");
     expect(script).toContain('\\Thread(ferryxrm*)\\Context Switches/sec');
+  });
+});
+
+describe('windows teardown sweep', () => {
+  test('a snapshot row survives only while the same process (pid and creation time) is still there', () => {
+    const snapshot = [{ pid: 11, comm: 'conhost.exe', created: '1' }, { pid: 12, comm: 'pwsh.exe', created: '2' }, { pid: 13, comm: 'git.exe', created: '3' }];
+    const table = [{ pid: 11, comm: 'conhost.exe', created: '1' }, { pid: 12, comm: 'notepad.exe', created: '9' }];
+    expect(windowsSurvivors(snapshot, table).map((row) => row.pid)).toEqual([11]);
+    expect(windowsSurvivors(snapshot, [])).toEqual([]);
   });
 });
 

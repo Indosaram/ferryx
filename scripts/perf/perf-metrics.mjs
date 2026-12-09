@@ -18,6 +18,22 @@ export const METRICS = Object.freeze([
   'childForks',
 ]);
 export const DEFAULT_MAX_REGRESS_PCT = 5;
+/**
+ * Absolute slack per metric for `--compare`: a metric regresses only when it is worse by more than
+ * --max-regress percent AND by more than this amount. Counts and event rates are small integers on
+ * an idle run, where a single extra event is +100% (or +inf% over a zero baseline) and the gate
+ * would flap on noise; one or two events is within that noise, a timer firing every few seconds is
+ * not. Metrics not listed have no slack.
+ */
+export const REGRESS_FLOORS = Object.freeze({
+  childForks: 2,
+  tunnelSidecarWrites: 2,
+  threadsMax: 2,
+  wakeupsPerSec: 2,
+  cpuPctAvg: 0.02,
+});
+/** Exit codes shared by perf-gate.mjs and its tests. */
+export const EXIT = Object.freeze({ pass: 0, regressed: 1, guard: 2, processExited: 3, unverified: 4 });
 
 // ---------------------------------------------------------------------------------------------
 // unix: ps
@@ -119,6 +135,37 @@ export function parseProcStatus(text) {
   };
 }
 
+/**
+ * Cumulative context switches of a process across samples, from its per-thread
+ * `/proc/<pid>/task/<tid>/status` counters. Summing only the threads alive at each sample loses
+ * every switch of a thread that exited, so the delta under-reports; here each tid keeps its last
+ * seen count after it exits. Threads alive at the first sample start from their count then, threads
+ * born later from 0 (all their switches happened inside the window). A tid whose counter went
+ * backwards was reused by a new thread: the old thread's delta is kept and the new one starts at 0.
+ * `tasks` is an iterable of [tid, voluntary + nonvoluntary]. Returns the total since the first call.
+ */
+export function createSwitchTracker() {
+  return { started: false, base: new Map(), last: new Map(), retired: 0 };
+}
+
+export function trackTaskSwitches(tracker, tasks) {
+  for (const [tid, count] of tasks) {
+    if (!Number.isFinite(count)) continue;
+    const previous = tracker.last.get(tid);
+    if (previous !== undefined && count < previous) {
+      tracker.retired += previous - tracker.base.get(tid);
+      tracker.base.set(tid, 0);
+    } else if (!tracker.base.has(tid)) {
+      tracker.base.set(tid, tracker.started ? 0 : count);
+    }
+    tracker.last.set(tid, count);
+  }
+  tracker.started = true;
+  let total = tracker.retired;
+  for (const [tid, last] of tracker.last) total += last - tracker.base.get(tid);
+  return total;
+}
+
 /** `/proc/<pid>/smaps_rollup` Pss in bytes (the kernel prints kB). */
 export function parseSmapsRollupPss(text) {
   const match = /^Pss:\s+(\d+)\s+kB/m.exec(String(text ?? ''));
@@ -161,6 +208,49 @@ export function parsePowershellLine(line) {
     return { kind: 'children', parent: value.p, children: list(value.kids).filter(Number.isInteger) };
   }
   return null;
+}
+
+/**
+ * `Get-CimInstance Win32_Process | Select ProcessId,ParentProcessId,Name | ConvertTo-Json` as rows
+ * `{ pid, ppid, comm, created }` (`Created` is the creation FILETIME as a string, so a reused pid is a
+ * different process). A one-process table is a bare object; anything unparsable is no rows.
+ */
+export function parseWindowsProcessTable(text) {
+  let value;
+  try {
+    value = JSON.parse(String(text ?? '').trim());
+  } catch {
+    return [];
+  }
+  const list = Array.isArray(value) ? value : value ? [value] : [];
+  return list
+    .filter((entry) => entry && Number.isInteger(entry.ProcessId) && Number.isInteger(entry.ParentProcessId))
+    .map((entry) => ({ pid: entry.ProcessId, ppid: entry.ParentProcessId, comm: String(entry.Name ?? ''), created: entry.Created ?? null }));
+}
+
+/**
+ * Every descendant of `roots` in a process table (`[{ pid, ppid }]`), roots excluded. Windows never
+ * reparents an orphan, so the tree has to be read while the roots are still alive. A pid that is
+ * its own parent (the System Idle Process) cannot loop the walk.
+ */
+export function descendantsOf(rows, roots) {
+  const children = new Map();
+  for (const row of rows) {
+    if (row.pid === row.ppid) continue;
+    if (!children.has(row.ppid)) children.set(row.ppid, []);
+    children.get(row.ppid).push(row);
+  }
+  const rootSet = new Set(roots);
+  const found = new Map();
+  const queue = [...rootSet];
+  while (queue.length > 0) {
+    for (const child of children.get(queue.shift()) ?? []) {
+      if (rootSet.has(child.pid) || found.has(child.pid)) continue;
+      found.set(child.pid, child);
+      queue.push(child.pid);
+    }
+  }
+  return [...found.values()];
 }
 
 /**
@@ -293,24 +383,26 @@ export function validateResult(result) {
 
 /**
  * Relative regression check. Every metric is "lower is better", so a metric regresses when the
- * current value exceeds the baseline by more than `maxRegressPct` percent. A zero baseline
- * regresses on any positive value (there is no percentage of zero). A role or metric the baseline
- * has but the current run lost is a regression too: a gate must not pass by measuring less.
+ * current value exceeds the baseline by more than `maxRegressPct` percent and by more than its
+ * REGRESS_FLOORS slack. Without slack a zero baseline regresses on any positive value. A role or
+ * metric the baseline has but the current run lost is a regression too: a gate must not pass by
+ * measuring less.
  */
 export function compareResults(current, baseline, maxRegressPct = DEFAULT_MAX_REGRESS_PCT) {
   const regressions = [];
   const checked = [];
   const limit = 1 + maxRegressPct / 100;
-  const judge = (name, before, after) => {
+  const judge = (name, metric, before, after) => {
     if (before === null || before === undefined) return;
     if (after === null || after === undefined) {
       regressions.push({ name, baseline: before, current: after ?? null, pct: null, reason: 'missing-in-current' });
       return;
     }
     const pct = before === 0 ? (after === 0 ? 0 : Infinity) : ((after - before) / before) * 100;
-    checked.push({ name, baseline: before, current: after, pct });
-    const regressed = before === 0 ? after > 0 : after > before * limit;
-    if (regressed) regressions.push({ name, baseline: before, current: after, pct, reason: 'regressed' });
+    const floor = REGRESS_FLOORS[metric] ?? 0;
+    checked.push({ name, baseline: before, current: after, pct, floor });
+    const regressed = (before === 0 ? after > 0 : after > before * limit) && after - before > floor;
+    if (regressed) regressions.push({ name, baseline: before, current: after, pct, floor, reason: 'regressed' });
   };
   for (const [role, metrics] of Object.entries(baseline.processes ?? {})) {
     const now = current.processes?.[role];
@@ -318,16 +410,37 @@ export function compareResults(current, baseline, maxRegressPct = DEFAULT_MAX_RE
       regressions.push({ name: `${role}`, baseline: 'present', current: null, pct: null, reason: 'role-missing-in-current' });
       continue;
     }
-    for (const metric of METRICS) judge(`${role}.${metric}`, metrics?.[metric], now[metric]);
+    for (const metric of METRICS) judge(`${role}.${metric}`, metric, metrics?.[metric], now[metric]);
   }
-  judge('tunnelSidecarWrites', baseline.tunnelSidecarWrites, current.tunnelSidecarWrites);
+  judge('tunnelSidecarWrites', 'tunnelSidecarWrites', baseline.tunnelSidecarWrites, current.tunnelSidecarWrites);
   return { ok: regressions.length === 0, regressions, checked, maxRegressPct };
+}
+
+/**
+ * Why `baseline` cannot be compared with a run of `current` ({ platform, scenario, params }); empty
+ * when it can. Numbers from another platform, scenario or workload size say nothing about this
+ * change, so perf-gate refuses the comparison (exit 2) instead of reporting a fake pass or fail.
+ */
+export function baselineMismatches(baseline, current) {
+  const problems = [];
+  if (baseline?.platform !== current.platform) problems.push(`platform ${baseline?.platform} != ${current.platform}`);
+  if (baseline?.scenario !== current.scenario) problems.push(`scenario ${baseline?.scenario} != ${current.scenario}`);
+  const keys = current.scenario === 'helper'
+    ? ['minutes', 'bytesPerTick', 'ptys', 'dagSubs']
+    : ['sessions', 'minutes', 'bytesPerTick', 'keeper'];
+  for (const key of keys) {
+    const before = baseline?.params?.[key];
+    const now = current.params?.[key];
+    if (before !== now) problems.push(`params.${key} ${JSON.stringify(before)} != ${JSON.stringify(now)}`);
+  }
+  return problems;
 }
 
 export function formatRegression(entry, maxRegressPct) {
   if (entry.reason !== 'regressed') return `REGRESS ${entry.name}: ${entry.reason} (baseline ${entry.baseline})`;
   const pct = Number.isFinite(entry.pct) ? `+${entry.pct.toFixed(1)}%` : '+inf%';
-  return `REGRESS ${entry.name} ${entry.baseline} -> ${entry.current} (${pct} > ${maxRegressPct}%)`;
+  const floor = entry.floor ? ` and > +${entry.floor}` : '';
+  return `REGRESS ${entry.name} ${entry.baseline} -> ${entry.current} (${pct} > ${maxRegressPct}%${floor})`;
 }
 
 const sumRoles = (result, roles, metric) => {
@@ -346,16 +459,41 @@ const sumRoles = (result, roles, metric) => {
 /**
  * The machine-checkable rows of the plan's `## Success criteria` table for one result:
  *   IS-1 idle:  daemon wakeupsPerSec <= 2, daemon childForks == 0, keeper cpuPctAvg <= 0.02,
- *               tunnelSidecarWrites == 0
- *   IS-1/IS-7 helper: helper cpuPctAvg <= 0.05; helper threadsMax <= 12 on unix
- *   IS-2 busy:  daemon+keeper+gui cpuSecPerMiBOut <= 60% of baseline        (needs --compare)
- *   IS-3 busy:  daemon+keeper footprintMiBMax <= 70% of baseline            (needs --compare)
+ *               tunnelSidecarWrites == 0                       (row run: --sessions 20 --minutes 10)
+ *   IS-1/IS-7 helper: helper cpuPctAvg <= 0.05 (idle only); helper threadsMax <= 12 on unix
+ *               (row run: 40 PTYs, 4 DAG subscriptions, 10 minutes)
+ *   IS-2 busy:  daemon+keeper+gui cpuSecPerMiBOut <= 60% of baseline      (--sessions 50, baseline)
+ *   IS-3 busy:  daemon+keeper footprintMiBMax <= 70% of baseline          (--sessions 50 --minutes 10)
  *   IS-8 gui:   per-pane footprint delta needs two pane counts; never evaluable from one run
- * A gate that needs data this run does not have is `skipped` with its reason, never `pass`.
+ * Status: `pass`/`fail`; `skipped` when the row does not apply to this run (no keeper, no
+ * baseline, not idle); `unverified` when the run is smaller than the row's own run, because a
+ * 4-session 1-minute pass says nothing about 20 sessions over 10 minutes. Never a pass by default.
  */
+export const GATE_ROWS = Object.freeze({
+  idle: { sessions: 20, minutes: 10 },
+  helper: { ptys: 40, dagSubs: 4, minutes: 10 },
+  busy: { sessions: 50, minutes: 10 },
+});
+
+/** The row parameters `params` falls short of, as `key >= need (got n)` strings. */
+function shortfall(params, need) {
+  const missing = [];
+  for (const [key, value] of Object.entries(need)) {
+    const got = params?.[key];
+    if (!(Number(got) >= value)) missing.push(`${key} >= ${value} (got ${got})`);
+  }
+  return missing;
+}
+
 export function evaluateIsGates(result, baseline = null, platform = result.platform ?? '') {
   const gates = [];
-  const add = (gate, ok, detail) => gates.push({ gate, status: ok ? 'pass' : 'fail', detail });
+  const params = result.params ?? {};
+  const rows = GATE_ROWS[result.scenario] ?? {};
+  const add = (gate, ok, detail, need = rows) => {
+    const missing = shortfall(params, need);
+    if (missing.length > 0) gates.push({ gate, status: 'unverified', detail: `${detail}; run smaller than the row: ${missing.join(', ')}` });
+    else gates.push({ gate, status: ok ? 'pass' : 'fail', detail });
+  };
   const skip = (gate, detail) => gates.push({ gate, status: 'skipped', detail });
   const metric = (role, name) => result.processes?.[role]?.[name] ?? null;
   const unix = !String(platform).startsWith('win32');
@@ -373,7 +511,8 @@ export function evaluateIsGates(result, baseline = null, platform = result.platf
     add('IS-1/IS-5 tunnelSidecarWrites == 0', result.tunnelSidecarWrites === 0, `${result.tunnelSidecarWrites}`);
   } else if (result.scenario === 'helper') {
     const cpu = metric('helper', 'cpuPctAvg');
-    add('IS-1/IS-7 helper.cpuPctAvg <= 0.05', cpu !== null && cpu <= 0.05, `${cpu}`);
+    if ((params.bytesPerTick ?? 0) > 0) skip('IS-1/IS-7 helper.cpuPctAvg <= 0.05', 'not idle (--bytes-per-tick > 0)');
+    else add('IS-1/IS-7 helper.cpuPctAvg <= 0.05', cpu !== null && cpu <= 0.05, `${cpu}`);
     if (unix) {
       const threads = metric('helper', 'threadsMax');
       add('IS-7 helper.threadsMax <= 12 (unix)', threads !== null && threads <= 12, `${threads}`);
@@ -389,7 +528,7 @@ export function evaluateIsGates(result, baseline = null, platform = result.platf
       const now = sumRoles(result, cpuRoles, 'cpuSecPerMiBOut');
       const before = sumRoles(baseline, cpuRoles, 'cpuSecPerMiBOut');
       add('IS-2 daemon+keeper+gui cpuSecPerMiBOut <= 60% of baseline',
-        now !== null && before !== null && now <= before * 0.6, `${now} vs baseline ${before}`);
+        now !== null && before !== null && now <= before * 0.6, `${now} vs baseline ${before}`, { sessions: rows.sessions });
       const memRoles = ['daemon', 'keeper'];
       const mem = sumRoles(result, memRoles, 'footprintMiBMax');
       const memBefore = sumRoles(baseline, memRoles, 'footprintMiBMax');
@@ -400,6 +539,20 @@ export function evaluateIsGates(result, baseline = null, platform = result.platf
     skip('IS-8 per-pane footprint delta <= baseline - 6 MiB', 'needs two gui runs with different pane counts');
   }
   return gates;
+}
+
+/**
+ * Exit code and verdict of a run that completed its sampling window. A null required metric is
+ * unverified (4) before anything else; a regression or a failed gate is 1; a gate the run was too
+ * small to evaluate is unverified (4); otherwise pass (0).
+ */
+export function decideVerdict({ problems = [], comparison = null, gates = null }) {
+  if (problems.length > 0) return { exitCode: EXIT.unverified, verdict: 'unverified' };
+  if ((comparison && !comparison.ok) || (gates ?? []).some((gate) => gate.status === 'fail')) {
+    return { exitCode: EXIT.regressed, verdict: 'regressed' };
+  }
+  if ((gates ?? []).some((gate) => gate.status === 'unverified')) return { exitCode: EXIT.unverified, verdict: 'unverified' };
+  return { exitCode: EXIT.pass, verdict: 'pass' };
 }
 
 /** summary.md: the table a human reads next to result.json. */

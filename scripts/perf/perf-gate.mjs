@@ -18,7 +18,9 @@
 //   --keeper on|off (off; on is macOS-only: the keeper module is gated to macOS), --ptys P
 //   (= --sessions), --dag-subs S (0), --gui-serve-dist <dir>, --daemon-bin, --keeper-bin, --helper-bin, --gui-bin (default:
 //   siblings of --daemon-bin, else $CARGO_TARGET_DIR/debug or src-tauri/target/debug), --out <dir>
-//   (required), --compare <baseline.json>, --max-regress <pct> (5), --gates is, --sample-ms (1000).
+//   (required), --compare <baseline.json>, --max-regress <pct> (5), --gates is|none (is with
+//   --compare, else none), --settle-s (10: startup settle before the child baseline and first
+//   sample), --sample-ms (1000).
 //
 // Per-process samplers, every --sample-ms:
 //   cpu        macOS `ps -o time=`; Linux /proc/<pid>/stat utime+stime; Windows
@@ -28,12 +30,20 @@
 //   wakeups    macOS `top -l 0 -s 1 -pid <pid> -stats pid,idlew,csw` idle-wakeup delta over top's own
 //              timestamps (idlew counts package idle exits, so a fully loaded host under-reports it;
 //              csw is recorded next to it as ctxSwitchesPerSec); Linux voluntary+nonvoluntary
-//              context switches summed over /proc/<pid>/task/*/status; Windows mean of
+//              context switches of /proc/<pid>/task/*/status, tracked per thread so a thread that
+//              exits keeps its count (trackTaskSwitches); Windows mean of
 //              `\Thread(<name>*)\Context Switches/sec` from `Get-Counter -Continuous`, summed over
 //              the instances whose `ID Process` is the pid (daemon and GUI share a process name).
-//   childForks new direct children of the pid, polled at 4 Hz (unix `ps -A -o pid=,ppid=,comm=`,
-//              Windows Win32_Process ParentProcessId in the same PowerShell loop). Children alive
-//              when sampling starts (the session shells) are the baseline, not forks.
+//   childForks new direct children of the pid that also exited inside the window, polled at 4 Hz
+//              (unix `ps -A -o pid=,ppid=,comm=`, Windows Win32_Process ParentProcessId in the same
+//              PowerShell loop). Children alive when sampling starts (the session shells) are the
+//              baseline; children born in the window and still alive at its end (a helper started
+//              once, e.g. Xvfb) are listed in notes, not counted.
+//   output     busy/gui with --bytes-per-tick: bytes of the `output` frames one daemon subscriber
+//              (attached to every session) receives, or of the chunks per-PTY `pty.read` long-polls
+//              return from the helper - never write acks. Fewer than 90% of the requested bytes is
+//              unverified (exit 4). Windows panes are PowerShell, so the workload is
+//              `[Console]::Out.Write('x' * B)` there and `head -c B /dev/zero | tr` elsewhere.
 //   tunnelSidecarWrites  changes of <data>/ssh_tunnel_runtimes.json (mtime, inode or size) per tick.
 // Every sampler subprocess has a deadline (--sampler-timeout-ms, 3000): a hung `ps`/`footprint`
 // yields a null observation and is counted in `samplerTimeouts`, it never stalls the run.
@@ -42,15 +52,18 @@
 //   cpuSecPerMiBOut, threadsMax, footprintMiBP50, footprintMiBMax, wakeupsPerSec, childForks}},
 //   tunnelSidecarWrites}` (plus verdict/exitCode/errors/notes/coverage) and <out>/summary.md.
 //
-// --compare: exit 1 when any metric of any role in the baseline is worse than the baseline by more
-//   than --max-regress percent (all metrics are lower-is-better; a zero baseline regresses on any
-//   positive value; a role or metric the run lost counts as a regression). Each one prints a
-//   `REGRESS <role>.<metric> ...` line. --gates is additionally enforces the absolute rows of the
-//   plan's `## Success criteria` (see evaluateIsGates); a gate this run cannot evaluate is printed
-//   as SKIPPED, never as a pass.
+// --compare: refused (exit 2) unless the baseline has this run's platform, scenario and workload
+//   params. Exit 1 when any metric of any role in the baseline is worse than the baseline by more
+//   than --max-regress percent and by more than its REGRESS_FLOORS slack (all metrics are
+//   lower-is-better; a role or metric the run lost counts as a regression). Each one prints a
+//   `REGRESS <role>.<metric> ...` line. --compare also enforces the plan's `## Success criteria`
+//   rows (evaluateIsGates; `--gates none` opts out for intermediate per-wave checks): a failing
+//   gate exits 1, a gate whose row needs a bigger run (e.g. idle 20 sessions x 10 min) is
+//   UNVERIFIED (exit 4), one that does not apply is SKIPPED; never a pass by default.
 //
-// Exit codes: 0 pass; 1 regression or failed gate; 2 usage/guard; 3 a measured process exited
-//   mid-run; 4 unverified (a required metric is null, setup or pane restore could not be proven).
+// Exit codes: 0 pass; 1 regression or failed gate; 2 usage/guard/incomparable baseline; 3 a
+//   measured process exited mid-run; 4 unverified (a required metric is null, the output was not
+//   observed, a gate's row was not met, setup, pane restore or teardown could not be proven).
 //   On SIGINT/SIGTERM/SIGHUP every process this run spawned is stopped, the temp root is removed
 //   and the exit is 128+signal.
 //
@@ -90,6 +103,8 @@ import {
   UnverifiedError,
   assertIsolated,
   connectDaemon,
+  connectJsonLines,
+  handshakeWith,
   connectKeeper,
   daemonArgv,
   ensureLayout,
@@ -110,9 +125,14 @@ import {
 } from '../lib/perf-fixture.mjs';
 import {
   DEFAULT_MAX_REGRESS_PCT,
+  EXIT,
   RESULT_SCHEMA_VERSION,
   SCENARIOS,
+  baselineMismatches,
   compareResults,
+  createSwitchTracker,
+  decideVerdict,
+  descendantsOf,
   evaluateIsGates,
   formatRegression,
   parsePowershellLine,
@@ -123,10 +143,12 @@ import {
   parsePsThreadCount,
   parseSmapsRollupPss,
   parseTopStream,
+  parseWindowsProcessTable,
   renderSummary,
   requiredMetrics,
   summarizeRole,
   sumThreadContextSwitches,
+  trackTaskSwitches,
   validateResult,
 } from './perf-metrics.mjs';
 
@@ -165,6 +187,7 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
     compare: null,
     maxRegress: DEFAULT_MAX_REGRESS_PCT,
     gates: null,
+    settleS: 10,
     sampleMs: 1000,
     samplerTimeoutMs: 3000,
     guiRestoreTimeoutS: 120,
@@ -200,6 +223,7 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
       case '--compare': options.compare = take(++i, flag); break;
       case '--max-regress': options.maxRegress = number(take(++i, flag), flag); break;
       case '--gates': options.gates = take(++i, flag); break;
+      case '--settle-s': options.settleS = number(take(++i, flag), flag); break;
       case '--sample-ms': options.sampleMs = number(take(++i, flag), flag, { integer: true, min: 250 }); break;
       case '--sampler-timeout-ms': options.samplerTimeoutMs = number(take(++i, flag), flag, { integer: true, min: 100 }); break;
       case '--gui-serve-dist': options.guiServeDist = path.resolve(take(++i, flag)); break;
@@ -221,7 +245,13 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
   if (options.keeper === 'on' && options.scenario === 'helper') {
     throw new GuardError('--keeper does not apply to the helper scenario');
   }
-  if (options.gates !== null && options.gates !== 'is') throw new GuardError('--gates only accepts "is"');
+  // --compare evaluates the Success-criteria gates too (the todo's contract); `--gates none` is the
+  // explicit opt-out for intermediate per-wave regression checks, `--gates is` without a baseline
+  // evaluates the absolute rows only.
+  if (options.gates !== null && options.gates !== 'is' && options.gates !== 'none') {
+    throw new GuardError('--gates accepts "is" or "none"');
+  }
+  if (options.gates === null) options.gates = options.compare ? 'is' : 'none';
   if (!options.out) throw new GuardError('--out <dir> is required');
   if (!(options.minutes > 0)) throw new GuardError('--minutes must be > 0');
   if (options.bytesPerTick === null) options.bytesPerTick = options.scenario === 'busy' ? 12288 : 0;
@@ -321,6 +351,23 @@ export function windowsSamplerScript(pids) {
   ].join('\n');
 }
 
+/** Every process as `{ pid, ppid, comm, created }` (Win32_Process, creation time as FILETIME). */
+export const WINDOWS_PROCESS_TABLE_SCRIPT = [
+  "$ErrorActionPreference='SilentlyContinue'",
+  "@(Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ProcessId=[int]$_.ProcessId;ParentProcessId=[int]$_.ParentProcessId;Name=[string]$_.Name;Created=[string]$_.CreationDate.ToFileTimeUtc()} }) | ConvertTo-Json -Compress",
+].join('\n');
+
+async function windowsProcessTable() {
+  const result = await runCommand(['powershell', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROCESS_TABLE_SCRIPT], { timeoutMs: 30_000 });
+  return parseWindowsProcessTable(result.stdout);
+}
+
+/** Rows of `snapshot` still present in `table` as the same process (same pid and creation time). */
+export function windowsSurvivors(snapshot, table) {
+  const now = new Map(table.map((row) => [row.pid, row]));
+  return snapshot.filter((row) => now.has(row.pid) && now.get(row.pid).created === row.created);
+}
+
 /** `Get-Counter -Continuous` for one process name; each sample is one JSON line of CounterSamples. */
 export function windowsCounterScript(processName) {
   const name = String(processName).replace(/[^A-Za-z0-9_.-]/g, '');
@@ -359,6 +406,8 @@ class Sampler {
         topText: '',
         childBaseline: null,
         childSeen: new Set(),
+        lastKids: new Set(),
+        switches: createSwitchTracker(),
         children: new Map(),
         forks: 0,
         childPolls: 0,
@@ -447,6 +496,24 @@ class Sampler {
       }
     }
     for (const kid of kids) state.children.set(kid.pid, kid.comm);
+    state.lastKids = new Set(kids.map((kid) => kid.pid));
+  }
+
+  /**
+   * Children born during the window, split by whether they were still alive at the last poll.
+   * `childForks` counts only the ones that came and went: a fork per timer tick (a `ps`, a `git`)
+   * exits, while a long-lived helper the process starts once (the Linux daemon's remote-desktop
+   * probe launches Xvfb/openbox at a moment that varies run to run) is reported as `persistent`
+   * next to the metric, so its timing cannot make the gate flap and it is still visible.
+   */
+  childSummary(state) {
+    const persistent = [];
+    let forks = 0;
+    for (const pid of state.childSeen) {
+      if (state.lastKids.has(pid)) persistent.push(`${state.children.get(pid) || 'pid'}(${pid})`);
+      else forks += 1;
+    }
+    return { forks, persistent };
   }
 
   async pollChildren() {
@@ -501,16 +568,15 @@ class Sampler {
       sample.footprintBytes = rollup === null ? null : parseSmapsRollupPss(rollup);
       const tasks = await readdir(`${base}/task`).catch(() => null);
       if (tasks) {
-        const statuses = await Promise.all(tasks.map((task) => read(`${base}/task/${task}/status`)));
-        let count = 0;
-        let complete = true;
-        for (const text of statuses) {
+        const statuses = await Promise.all(tasks.map(async (task) => [task, await read(`${base}/task/${task}/status`)]));
+        const counts = [];
+        for (const [task, text] of statuses) {
           if (text === null) continue; // a thread that exited between readdir and read
           const status = parseProcStatus(text);
-          if (status.voluntary === null || status.nonvoluntary === null) complete = false;
-          else count += status.voluntary + status.nonvoluntary;
+          if (status.voluntary !== null && status.nonvoluntary !== null) counts.push([task, status.voluntary + status.nonvoluntary]);
         }
-        if (complete) state.wake.points.push({ at, count });
+        // Per-thread counters, so a thread that exits mid-window keeps the switches it made.
+        if (counts.length > 0) state.wake.points.push({ at, count: trackTaskSwitches(state.switches, counts) });
       }
     } else {
       const latest = this.windowsLatest.get(state.pid);
@@ -687,12 +753,25 @@ async function main(argv = process.argv.slice(2)) {
     console.log(text.slice(1, text.findIndex((line) => line.startsWith('import'))).map((line) => line.replace(/^\/\/ ?/, '')).join('\n'));
     return 0;
   }
-  const baseline = options.compare ? JSON.parse(readFileSync(path.resolve(options.compare), 'utf8')) : null;
-  if (baseline && baseline.scenario !== options.scenario) {
-    throw new GuardError(`--compare baseline is scenario ${baseline.scenario}, this run is ${options.scenario}`);
-  }
-
   const platform = process.platform;
+  const baseline = options.compare ? JSON.parse(readFileSync(path.resolve(options.compare), 'utf8')) : null;
+  if (baseline) {
+    const mismatches = baselineMismatches(baseline, {
+      platform: `${platform}-${process.arch}`,
+      scenario: options.scenario,
+      params: {
+        sessions: options.sessions,
+        minutes: options.minutes,
+        bytesPerTick: options.bytesPerTick,
+        keeper: options.keeper,
+        ptys: options.scenario === 'helper' ? options.ptys : undefined,
+        dagSubs: options.scenario === 'helper' ? options.dagSubs : undefined,
+      },
+    });
+    if (mismatches.length > 0) {
+      throw new GuardError(`--compare baseline is not comparable with this run: ${mismatches.join('; ')}`);
+    }
+  }
   const runId = `pg-${Date.now().toString(36)}-${process.pid}`;
   // Short root: unix socket paths are capped at 103 bytes and macOS os.tmpdir() is long.
   // Elsewhere os.tmpdir() stays, so a host that points TMPDIR away from /tmp is honoured.
@@ -775,6 +854,15 @@ async function main(argv = process.argv.slice(2)) {
         result.notes.push(`keeper shutdown: ${JSON.stringify(await requestKeeperShutdown(keeperConnection, { proof: keeperProof, layout }))}`);
         keeperConnection.close();
       }
+      // Windows never reparents an orphan, so a root's descendants (ConPTY hosts, session shells,
+      // their children) are read while the roots are alive, the trees are killed with
+      // `taskkill /T /F`, and the snapshot is checked afterwards (pid + creation time).
+      let windowsTree = [];
+      if (platform === 'win32') {
+        const roots = spawned.filter((entry) => !entry.exited).map((entry) => entry.child.pid);
+        windowsTree = descendantsOf(await windowsProcessTable(), roots);
+        for (const pid of roots) await runCommand(['taskkill', '/PID', String(pid), '/T', '/F'], { timeoutMs: 15_000 });
+      }
       const order = ['gui', 'helper', 'daemon', 'keeper'];
       const entries = [...spawned].sort((a, b) => order.indexOf(a.role) - order.indexOf(b.role));
       for (const entry of entries) {
@@ -789,6 +877,20 @@ async function main(argv = process.argv.slice(2)) {
         }
       }
       for (const entry of spawned) { entry.stdout.end(); entry.stderr.end(); }
+      if (platform === 'win32' && windowsTree.length > 0) {
+        for (let pass = 0; pass < 3; pass += 1) {
+          const alive = windowsSurvivors(windowsTree, await windowsProcessTable());
+          if (alive.length === 0) break;
+          if (pass === 2) {
+            result.errors.push(`teardown: processes survived taskkill: ${alive.map((row) => `${row.comm}(${row.pid})`).join(', ')}`);
+            break;
+          }
+          for (const row of alive) await runCommand(['taskkill', '/PID', String(row.pid), '/T', '/F'], { timeoutMs: 15_000 });
+          result.notes.push(`teardown pass ${pass}: killed leftover ${alive.map((row) => `${row.comm}(${row.pid})`).join(', ')}`);
+          await sleep(500);
+        }
+        result.notes.push(`teardown: swept ${windowsTree.length} descendant process(es) of the spawned roots`);
+      }
       // Direct children the samplers saw (session shells, helper PTYs) and anything whose command
       // line names this run's unique root. Both are ours: the root path is random and private.
       if (platform !== 'win32') {
@@ -869,6 +971,10 @@ async function main(argv = process.argv.slice(2)) {
   let sessionIds = [];
   let data = null;
   let helper = null;
+  // Output the workload really produced, counted where a GUI would see it: bytes of every
+  // `output` frame a daemon subscriber receives, or of every chunk the helper's `pty.read`
+  // returns. Write acknowledgements prove only that a command was typed.
+  const observed = { bytes: 0, gaps: 0, readerErrors: 0 };
   try {
     // ---- processes -------------------------------------------------------------------------
     if (options.scenario === 'helper') {
@@ -913,6 +1019,28 @@ async function main(argv = process.argv.slice(2)) {
             try { await helperCall(connection, endpoint.token, 'dag.next', { subscriptionId, waitMs: 10_000 }, 20_000); } catch { return; }
           }
         })();
+      }
+      if (options.bytesPerTick > 0) {
+        // One long-polling reader per PTY on its own connection, as the GUI bridge reads.
+        for (const target of targets) {
+          const reader = await connectFramed(endpoint.address);
+          connections.push(reader);
+          (async () => {
+            let cursor = '0';
+            while (!stopping) {
+              let page;
+              try {
+                page = await helperCall(reader, endpoint.token, 'pty.read', { target, cursor, waitMs: 1000 }, 15_000);
+              } catch {
+                if (!stopping) observed.readerErrors += 1;
+                return;
+              }
+              for (const chunk of page?.chunks ?? []) observed.bytes += Buffer.from(chunk.data ?? '', 'base64').length;
+              if (page?.gap) observed.gaps += 1;
+              cursor = String(page?.cursor ?? cursor);
+            }
+          })();
+        }
       }
       helper = { control, token: endpoint.token, targets };
       result.params.helperPtys = targets.length;
@@ -972,6 +1100,21 @@ async function main(argv = process.argv.slice(2)) {
         }
       }
       roles.set('daemon', { pid: daemonEntry.child.pid, name: path.basename(daemonBin, EXE), entry: daemonEntry });
+      if (options.bytesPerTick > 0) {
+        const ours = new Set(sessionIds);
+        const subscriber = await connectJsonLines(layout.daemonSocket, 15_000, 30_000, (frame) => {
+          if (frame.type === 'output' && ours.has(frame.sessionId)) observed.bytes += Buffer.from(frame.data ?? '', 'base64').length;
+          else if ((frame.type === 'replayGap' || frame.type === 'gap') && ours.has(frame.sessionId)) observed.gaps += 1;
+        });
+        connections.push(subscriber);
+        await handshakeWith(subscriber, daemonEntry.child.pid);
+        for (const sessionId of sessionIds) {
+          const attached = await subscriber.call({ type: 'attach', sessionId, afterSequence: 0 });
+          if (attached?.type !== 'attachOk') {
+            throw new UnverifiedError('OUTPUT_SUBSCRIBE_FAILED', `attach ${sessionId}: ${JSON.stringify(attached).slice(0, 300)}`);
+          }
+        }
+      }
 
       if (options.scenario === 'gui') {
         result.params.bins.gui = options.guiBin;
@@ -1006,6 +1149,18 @@ async function main(argv = process.argv.slice(2)) {
       }
     }
 
+    // ---- settle ------------------------------------------------------------------------------
+    // Startup work (shell init, the daemon's one-off probes and helpers) is not idle cost; the
+    // child baseline and the first sample are taken once it is over.
+    const settleUntil = Date.now() + options.settleS * 1000;
+    while (Date.now() < settleUntil) {
+      await sleep(Math.min(250, settleUntil - Date.now()));
+      for (const state of roles.values()) {
+        if (state.entry.exited) throw new ProcessGoneError(`${state.entry.role} exited while settling (${state.entry.exitCode})`);
+      }
+    }
+    result.params.settleS = options.settleS;
+
     // ---- sampling window ---------------------------------------------------------------------
     sampler = new Sampler({ platform, roles, timeoutMs: options.samplerTimeoutMs, env: process.env });
     await sampler.start();
@@ -1015,6 +1170,9 @@ async function main(argv = process.argv.slice(2)) {
     const ticks = Math.max(1, Math.round((options.minutes * 60_000) / options.sampleMs));
     const startedAt = Date.now();
     let writeFailures = 0;
+    let writesOk = 0;
+    const windowStart = { ...observed };
+    let windowEnd = null;
     for (let tick = 0; tick <= ticks; tick += 1) {
       const due = startedAt + tick * options.sampleMs;
       while (Date.now() < due) {
@@ -1024,6 +1182,7 @@ async function main(argv = process.argv.slice(2)) {
         }
       }
       await sampler.sampleAll();
+      if (tick === ticks) windowEnd = { ...observed };
       if (options.scenario !== 'helper') {
         const key = tunnelSidecarKey(sidecar);
         if (key !== sidecarKey) sidecarWrites += 1;
@@ -1032,16 +1191,16 @@ async function main(argv = process.argv.slice(2)) {
       // Output is produced between samples, so the last sample closes the measured window.
       if (tick < ticks && options.bytesPerTick > 0) {
         if (helper) {
-          const encoded = Buffer.from(`${outputCommand(options.bytesPerTick)}\r`, 'utf8').toString('base64');
+          const encoded = Buffer.from(`${outputCommand(options.bytesPerTick, platform)}\r`, 'utf8').toString('base64');
           for (const target of helper.targets) {
             try {
               await helperCall(helper.control, helper.token, 'pty.write', { target, data: encoded });
-              result.outBytes += options.bytesPerTick;
+              writesOk += 1;
             } catch { writeFailures += 1; }
           }
         } else {
           for (const sessionId of sessionIds) {
-            if (await writeOutputCommand(data, sessionId, options.bytesPerTick)) result.outBytes += options.bytesPerTick;
+            if (await writeOutputCommand(data, sessionId, options.bytesPerTick)) writesOk += 1;
             else writeFailures += 1;
           }
         }
@@ -1053,10 +1212,22 @@ async function main(argv = process.argv.slice(2)) {
     await sampler.stop();
     result.tunnelSidecarWrites = options.scenario === 'helper' ? null : sidecarWrites;
     if (writeFailures > 0) result.errors.push(`${writeFailures} workload writes failed`);
+    const requestedBytes = writesOk * options.bytesPerTick;
+    result.outBytes = options.bytesPerTick > 0 ? windowEnd.bytes - windowStart.bytes : 0;
+    result.output = {
+      requestedBytes,
+      observedBytes: result.outBytes,
+      gaps: windowEnd.gaps - windowStart.gaps,
+      readerErrors: observed.readerErrors,
+    };
     for (const [role, state] of roles) {
+      const children = sampler.childSummary(state);
       result.processes[role] = summarizeRole({
-        samples: state.samples, wakeups: state.wake, childForks: state.childPolls > 1 ? state.forks : null, outBytes: result.outBytes,
+        samples: state.samples, wakeups: state.wake, childForks: state.childPolls > 1 ? children.forks : null, outBytes: result.outBytes,
       });
+      if (children.persistent.length > 0) {
+        result.notes.push(`${role} started long-lived children during the window (not counted in childForks): ${children.persistent.join(', ')}`);
+      }
       if (state.cswPoints?.length >= 2) {
         const first = state.cswPoints[0];
         const last = state.cswPoints[state.cswPoints.length - 1];
@@ -1073,13 +1244,24 @@ async function main(argv = process.argv.slice(2)) {
         samplerTimeouts: state.samplerTimeouts,
       };
     }
+    if (result.output.gaps > 0) {
+      result.notes.push(`the output subscriber saw ${result.output.gaps} replay gap(s); observedBytes under-counts and cpuSecPerMiBOut over-states`);
+    }
+    // A command the shell did not run (wrong shell, broken pipe) still gets a write ack; only the
+    // bytes that arrived make cpuSecPerMiBOut mean anything.
+    if (options.bytesPerTick > 0 && !(result.outBytes >= requestedBytes * 0.9)) {
+      throw new UnverifiedError(
+        'OUTPUT_NOT_OBSERVED',
+        `observed ${result.outBytes} output bytes, requested ${requestedBytes} (${writesOk} writes x ${options.bytesPerTick})`,
+      );
+    }
     if (platform === 'darwin') result.notes.push('macOS wakeupsPerSec is top idlew (package idle exits); it reads low on a fully loaded host, see ctxSwitchesPerSec');
   } catch (error) {
     if (stopping) return finishing ?? 0; // an interrupt already owns teardown and the exit code
     result.errors.push(String(error?.message ?? error));
-    const code = error instanceof ProcessGoneError ? 3 : 4;
-    const exit = await finish(code, code === 3 ? 'process-exited' : 'unverified');
-    console.log(`${code === 3 ? 'PROCESS-EXITED' : 'UNVERIFIED'}: ${error?.message ?? error}`);
+    const code = error instanceof ProcessGoneError ? EXIT.processExited : EXIT.unverified;
+    const exit = await finish(code, code === EXIT.processExited ? 'process-exited' : 'unverified');
+    console.log(`${code === EXIT.processExited ? 'PROCESS-EXITED' : 'UNVERIFIED'}: ${error?.message ?? error}`);
     console.log(`RESULT ${path.join(outDir, 'result.json')}`);
     return exit;
   }
@@ -1088,16 +1270,8 @@ async function main(argv = process.argv.slice(2)) {
   const problems = validateResult(result).filter((problem) => / is null$| missing$|not an integer|no processes/.test(problem));
   const comparison = baseline ? compareResults(result, baseline, options.maxRegress) : null;
   const gates = options.gates === 'is' ? evaluateIsGates(result, baseline, result.platform) : null;
-  let exitCode = 0;
-  let verdict = 'pass';
-  if (problems.length > 0) {
-    result.errors.push(...problems.map((problem) => `required metric unavailable: ${problem}`));
-    exitCode = 4;
-    verdict = 'unverified';
-  } else if ((comparison && !comparison.ok) || (gates && gates.some((gate) => gate.status === 'fail'))) {
-    exitCode = 1;
-    verdict = 'regressed';
-  }
+  let { exitCode, verdict } = decideVerdict({ problems, comparison, gates });
+  if (problems.length > 0) result.errors.push(...problems.map((problem) => `required metric unavailable: ${problem}`));
   result.comparison = comparison;
   result.gates = gates;
   await finish(exitCode, verdict);
@@ -1110,6 +1284,9 @@ async function main(argv = process.argv.slice(2)) {
     console.log(`${role}: ${requiredMetrics(result.outBytes).map((metric) => `${metric}=${metrics[metric]}`).join(' ')}`);
   }
   console.log(`tunnelSidecarWrites=${result.tunnelSidecarWrites}`);
+  if (result.output?.requestedBytes > 0) {
+    console.log(`output observed=${result.output.observedBytes} requested=${result.output.requestedBytes} gaps=${result.output.gaps}`);
+  }
   console.log(`${verdict.toUpperCase()} exit ${exitCode}`);
   console.log(`RESULT ${path.join(outDir, 'result.json')}`);
   return exitCode;

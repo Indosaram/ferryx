@@ -1,11 +1,22 @@
 import { describe, expect, test } from 'bun:test';
 
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+
 import {
+  EXIT,
+  GATE_ROWS,
   METRICS,
+  REGRESS_FLOORS,
+  baselineMismatches,
   compareResults,
+  createSwitchTracker,
+  decideVerdict,
+  descendantsOf,
   evaluateIsGates,
   formatRegression,
   parsePowershellLine,
+  parseWindowsProcessTable,
   parseProcStat,
   parseProcStatus,
   parsePsCpuTime,
@@ -17,6 +28,7 @@ import {
   requiredMetrics,
   summarizeRole,
   sumThreadContextSwitches,
+  trackTaskSwitches,
   validateResult,
 } from './perf-metrics.mjs';
 import { parseMacFootprint } from '../lib/perf-fixture.mjs';
@@ -199,7 +211,8 @@ function result(overrides = {}) {
     scenario: 'idle',
     platform: 'darwin-arm64',
     gitSha: 'abc',
-    params: {},
+    // Big enough for every Success-criteria row, so the gate tests below test the thresholds.
+    params: { sessions: 50, minutes: 10, ptys: 40, dagSubs: 4, bytesPerTick: 0, keeper: 'off' },
     outBytes: 0,
     processes: { daemon: { ...role } },
     tunnelSidecarWrites: 0,
@@ -237,7 +250,7 @@ describe('--compare', () => {
 
     const worse = result();
     worse.processes.daemon.cpuPctAvg = 2;
-    worse.processes.daemon.threadsMax = 32;
+    worse.processes.daemon.threadsMax = 33;
     const comparison = compareResults(worse, baseline, 5);
     expect(comparison.ok).toBe(false);
     expect(comparison.regressions.map((entry) => entry.name)).toEqual(['daemon.cpuPctAvg', 'daemon.threadsMax']);
@@ -299,5 +312,148 @@ describe('--gates is', () => {
     baseline.processes.daemon.footprintMiBMax = 80;
     expect(evaluateIsGates(busy, baseline).map((gate) => gate.status)).toEqual(['pass', 'fail']);
     expect(statuses(evaluateIsGates(result({ scenario: 'gui' })))).toEqual({ 'IS-8 per-pane': 'skipped' });
+  });
+});
+
+describe('--compare slack for counts and event rates', () => {
+  test('one or two extra events over a zero or small baseline are noise, a periodic timer is not', () => {
+    const baseline = result();
+    const noisy = result({ tunnelSidecarWrites: 2 });
+    noisy.processes.daemon.childForks = 2;
+    noisy.processes.daemon.threadsMax = 32;
+    noisy.processes.daemon.wakeupsPerSec = 10;
+    noisy.processes.daemon.cpuPctAvg = 1.015;
+    expect(compareResults(noisy, baseline, 1).regressions).toEqual([]);
+    const timer = result({ tunnelSidecarWrites: 12 });
+    timer.processes.daemon.childForks = 7;
+    timer.processes.daemon.wakeupsPerSec = 10.5;
+    const names = compareResults(timer, baseline, 5).regressions.map((entry) => entry.name);
+    expect(names).toEqual(['daemon.wakeupsPerSec', 'daemon.childForks', 'tunnelSidecarWrites']);
+    expect(formatRegression(compareResults(timer, baseline, 5).regressions[1], 5)).toBe('REGRESS daemon.childForks 0 -> 7 (+inf% > 5% and > +2)');
+  });
+
+  test('metrics without slack still regress on any rise over a zero baseline', () => {
+    expect(REGRESS_FLOORS.footprintMiBMax).toBeUndefined();
+    const baseline = result();
+    baseline.processes.daemon.footprintMiBMax = 0;
+    expect(compareResults(result(), baseline).regressions.map((entry) => entry.name)).toEqual(['daemon.footprintMiBMax']);
+  });
+});
+
+describe('baseline compatibility', () => {
+  const shape = (overrides = {}) => ({ platform: 'linux-x64', scenario: 'idle', params: { sessions: 20, minutes: 10, bytesPerTick: 0, keeper: 'off' }, ...overrides });
+
+  test('a baseline from the same platform, scenario and workload is comparable', () => {
+    expect(baselineMismatches(shape(), shape())).toEqual([]);
+  });
+
+  test('another platform, scenario or workload size is refused, every difference named', () => {
+    const other = shape({ platform: 'darwin-arm64', params: { sessions: 50, minutes: 10, bytesPerTick: 0, keeper: 'on' } });
+    expect(baselineMismatches(other, shape())).toEqual([
+      'platform darwin-arm64 != linux-x64',
+      'params.sessions 50 != 20',
+      'params.keeper "on" != "off"',
+    ]);
+    expect(baselineMismatches(shape({ scenario: 'busy' }), shape())).toEqual(['scenario busy != idle']);
+    expect(baselineMismatches(null, shape()).length).toBeGreaterThan(0);
+  });
+
+  test('helper runs compare PTYs and DAG subscriptions, not daemon sessions', () => {
+    const helper = (ptys) => ({ platform: 'linux-x64', scenario: 'helper', params: { sessions: 20, minutes: 10, bytesPerTick: 0, ptys, dagSubs: 4 } });
+    expect(baselineMismatches({ ...helper(40), params: { ...helper(40).params, sessions: 3 } }, helper(40))).toEqual([]);
+    expect(baselineMismatches(helper(4), helper(40))).toEqual(['params.ptys 4 != 40']);
+  });
+});
+
+describe('Success-criteria gate preconditions', () => {
+  test('a run smaller than the row is unverified, never pass or fail', () => {
+    const small = result({ params: { sessions: 4, minutes: 1, bytesPerTick: 0, keeper: 'off' } });
+    small.processes.daemon.wakeupsPerSec = 0;
+    const gates = evaluateIsGates(small);
+    expect(gates.filter((gate) => gate.status !== 'skipped').every((gate) => gate.status === 'unverified')).toBe(true);
+    expect(gates[0].detail).toContain('sessions >= 20 (got 4)');
+    expect(gates[0].detail).toContain('minutes >= 10 (got 1)');
+  });
+
+  test('rows: idle 20 x 10 min, busy 50 sessions (IS-3 also 10 min), helper 40 PTYs 4 DAG subs 10 min', () => {
+    expect(GATE_ROWS).toEqual({
+      idle: { sessions: 20, minutes: 10 },
+      helper: { ptys: 40, dagSubs: 4, minutes: 10 },
+      busy: { sessions: 50, minutes: 10 },
+    });
+    const busy = result({ scenario: 'busy', outBytes: MIB, params: { sessions: 50, minutes: 2, bytesPerTick: 12288, keeper: 'off' } });
+    busy.processes.daemon.cpuSecPerMiBOut = 0.5;
+    const baseline = result({ scenario: 'busy' });
+    baseline.processes.daemon.cpuSecPerMiBOut = 1;
+    expect(evaluateIsGates(busy, baseline).map((gate) => gate.status)).toEqual(['pass', 'unverified']);
+    const helper = result({ scenario: 'helper', params: { ptys: 40, dagSubs: 4, minutes: 10, bytesPerTick: 4096 }, processes: { helper: { ...result().processes.daemon, threadsMax: 12 } } });
+    expect(evaluateIsGates(helper).map((gate) => gate.status)).toEqual(['skipped', 'pass']);
+  });
+});
+
+describe('verdict and exit codes', () => {
+  const fail = { gate: 'g', status: 'fail' };
+  const pass = { gate: 'g', status: 'pass' };
+  const unverified = { gate: 'g', status: 'unverified' };
+  const skipped = { gate: 'g', status: 'skipped' };
+
+  test('codes are stable', () => {
+    expect(EXIT).toEqual({ pass: 0, regressed: 1, guard: 2, processExited: 3, unverified: 4 });
+  });
+
+  test('a passing compare with a failing gate exits 1', () => {
+    expect(decideVerdict({ comparison: { ok: true }, gates: [pass, fail] })).toEqual({ exitCode: 1, verdict: 'regressed' });
+  });
+
+  test('regression beats an unverified gate; a null metric beats everything', () => {
+    expect(decideVerdict({ comparison: { ok: false }, gates: [unverified] }).exitCode).toBe(1);
+    expect(decideVerdict({ comparison: { ok: true }, gates: [unverified, skipped] })).toEqual({ exitCode: 4, verdict: 'unverified' });
+    expect(decideVerdict({ problems: ['x is null'], comparison: { ok: false }, gates: [fail] }).exitCode).toBe(4);
+  });
+
+  test('no compare, no gates or only skipped gates pass', () => {
+    expect(decideVerdict({}).exitCode).toBe(0);
+    expect(decideVerdict({ comparison: { ok: true }, gates: [pass, skipped] }).exitCode).toBe(0);
+  });
+});
+
+describe('linux per-thread context switches', () => {
+  test('a thread that exits keeps its switches; a thread born later counts from zero', () => {
+    const tracker = createSwitchTracker();
+    expect(trackTaskSwitches(tracker, [['100', 1000], ['101', 500]])).toBe(0);
+    expect(trackTaskSwitches(tracker, [['100', 1010], ['101', 520], ['102', 7]])).toBe(37);
+    // 101 exited: summing the live threads would drop its 20 and go backwards
+    expect(trackTaskSwitches(tracker, [['100', 1015], ['102', 9]])).toBe(44);
+  });
+
+  test('a reused tid is a new thread, the old one keeps its delta', () => {
+    const tracker = createSwitchTracker();
+    trackTaskSwitches(tracker, [['5', 100]]);
+    trackTaskSwitches(tracker, [['5', 130]]);
+    expect(trackTaskSwitches(tracker, [['5', 4]])).toBe(34);
+  });
+});
+
+describe('windows process tree', () => {
+  const rows = [
+    { pid: 0, ppid: 0, comm: 'System Idle Process' },
+    { pid: 10, ppid: 1, comm: 'ferryx.exe' },
+    { pid: 11, ppid: 10, comm: 'conhost.exe' },
+    { pid: 12, ppid: 10, comm: 'pwsh.exe' },
+    { pid: 13, ppid: 12, comm: 'git.exe' },
+    { pid: 20, ppid: 1, comm: 'explorer.exe' },
+  ];
+
+  test('every descendant of the roots, roots and strangers excluded, self-parents cannot loop', () => {
+    expect(descendantsOf(rows, [10]).map((row) => row.pid).sort()).toEqual([11, 12, 13]);
+    expect(descendantsOf(rows, [0])).toEqual([]);
+    expect(descendantsOf(rows, [99])).toEqual([]);
+  });
+
+  test('Get-CimInstance JSON: arrays, a bare object and garbage', () => {
+    const text = JSON.stringify([{ ProcessId: 12, ParentProcessId: 10, Name: 'pwsh.exe', Created: '1339' }, { ProcessId: 'x' }]);
+    expect(parseWindowsProcessTable(text)).toEqual([{ pid: 12, ppid: 10, comm: 'pwsh.exe', created: '1339' }]);
+    expect(parseWindowsProcessTable(JSON.stringify({ ProcessId: 4, ParentProcessId: 0, Name: 'System' }))).toHaveLength(1);
+    expect(parseWindowsProcessTable('not json')).toEqual([]);
   });
 });

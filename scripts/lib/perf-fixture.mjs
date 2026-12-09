@@ -334,7 +334,14 @@ export function identityMatches(recorded, current) {
 // daemon wire: JSON lines on a unix socket (data protocol and the frozen control-v1 channel)
 // ---------------------------------------------------------------------------------------------
 
-export function connectJsonLines(socketPath, timeoutMs = 15_000, callTimeoutMs = 30_000) {
+/** Frames the daemon pushes to an attached connection; they never answer a call. */
+const PUSH_TYPES = new Set(['output', 'replayChunk', 'replayGap', 'gap', 'agentState', 'event', 'exit']);
+
+/**
+ * A JSON-lines client for the daemon data/control sockets. Pushed frames (PUSH_TYPES) go to
+ * `onPush` (when given) and never resolve a call; every other frame answers the oldest call.
+ */
+export function connectJsonLines(socketPath, timeoutMs = 15_000, callTimeoutMs = 30_000, onPush = null) {
   return new Promise((resolve, reject) => {
     const socket = net.connect({ path: socketPath });
     let buffer = '';
@@ -366,9 +373,12 @@ export function connectJsonLines(socketPath, timeoutMs = 15_000, callTimeoutMs =
         } catch {
           continue; // a partial or non-frame line is never a reply
         }
-        // Streamed pane output is pushed, not answered; nothing here ever attaches, so these can
-        // only be ignored. Every other frame is a reply and resolves the oldest outstanding call.
-        if (value && (value.type === 'output' || value.type === 'replayChunk')) continue;
+        // Streamed pane output is pushed, not answered. Every other frame is a reply and resolves
+        // the oldest outstanding call.
+        if (value && PUSH_TYPES.has(value.type)) {
+          if (onPush) onPush(value);
+          continue;
+        }
         const waiter = pending.shift();
         if (waiter) {
           clearTimeout(waiter.watchdog);
@@ -743,12 +753,16 @@ export async function stopRecorded(
  * the checkpoint hold, so the footprint being measured is the product's.
  *
  * `tr` maps NUL to `x` and emits no newline, so ONLCR cannot turn one byte into two and the produced
- * count is exactly the number asked for; `head -c` is both BSD and GNU. Returns null for a zero
- * budget, where the caller writes nothing at all.
+ * count is exactly the number asked for; `head -c` is both BSD and GNU. Windows panes run PowerShell
+ * (terminal/shell.rs and the remote helper both default to pwsh/powershell), where the same volume
+ * comes from `[Console]::Out.Write`. Returns null for a zero budget, where the caller writes nothing.
+ * The harness never trusts this to have worked: perf-gate counts the bytes a subscriber receives.
  */
-export function outputCommand(bytes) {
+export function outputCommand(bytes, platform = process.platform) {
   if (!(bytes > 0)) return null;
-  return `head -c ${bytes} /dev/zero | tr '\\000' x`;
+  const count = Math.floor(Number(bytes));
+  if (platform === 'win32') return `[Console]::Out.Write('x' * ${count})`;
+  return `head -c ${count} /dev/zero | tr '\\000' x`;
 }
 
 // ---------------------------------------------------------------------------------------------
