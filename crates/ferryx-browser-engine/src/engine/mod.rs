@@ -1338,7 +1338,7 @@ wrap_life_span_handler! {
                 }
                 PopupDecision::Allow(disposition) => {
                     let mut settings = settings;
-                    if let (Some(settings), Some(color)) = (settings.as_deref_mut(), BACKGROUND.get()) {
+                    if let (Some(settings), Some(color)) = (&mut settings, BACKGROUND.get()) {
                         settings.background_color = color;
                     }
                     // A windowless tab's popups paint off screen too.
