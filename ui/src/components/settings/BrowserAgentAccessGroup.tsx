@@ -2,8 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 
 import { extractBrowserErrorCode } from "../../lib/browserTauri";
 import {
+  describeGrantTarget,
   describeScopes,
   getBrowserAgentOverview,
+  grantRisk,
   onBrowserAgentApprovals,
   revokeBrowserAgent,
   setBrowserAgentSettings,
@@ -12,6 +14,7 @@ import {
 import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
 import { SettingRow, SettingsGroup } from "./primitives";
+import { BrowserMcpRegistrationSection } from "./BrowserMcpRegistrationSection";
 
 /** Settings > Browser > Agent access: paired controllers, their site grants, and revocation. */
 export function BrowserAgentAccessGroup() {
@@ -80,29 +83,51 @@ export function BrowserAgentAccessGroup() {
               <p className="mt-1 text-[11px] text-muted-foreground">No sites allowed.</p>
             ) : (
               <ul className="mt-1 space-y-1">
-                {controller.grants.map((grant) => (
-                  <li key={grant.origin} className="flex items-center justify-between gap-2 text-[12px]">
-                    <span className="min-w-0 truncate">
-                      {grant.origin}
-                      <span className="text-muted-foreground">
-                        {" "}
-                        ({describeScopes(grant.scopes)}
-                        {grant.persistent ? ", kept" : ", this session"})
-                      </span>
-                    </span>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() => run(() => revokeBrowserAgent(controller.id, grant.origin))}
-                      className="h-6 px-2 text-[11px]"
-                      aria-label={`Revoke ${grant.origin} for ${controller.label}`}
+                {controller.grants.map((grant) => {
+                  const risk = grantRisk(grant.breadth, grant.scopes);
+                  const target = describeGrantTarget(grant.origin, grant.breadth);
+                  return (
+                    <li
+                      key={grant.origin}
+                      data-testid="browser-agent-grant"
+                      data-risk={risk}
+                      className={`flex items-center justify-between gap-2 text-[12px] ${
+                        risk === "evalAll" ? "rounded border border-destructive bg-destructive/10 px-1.5 py-1" : ""
+                      }`}
                     >
-                      Revoke access
-                    </Button>
-                  </li>
-                ))}
+                      <span className="min-w-0 break-words" title={grant.origin}>
+                        {grant.breadth === "allSites" ? (
+                          <span className="mr-1 rounded bg-amber-500/20 px-1 text-[10px] font-semibold uppercase">All sites</span>
+                        ) : grant.breadth === "domain" ? (
+                          <span className="mr-1 rounded bg-amber-500/20 px-1 text-[10px] font-semibold uppercase">Domain</span>
+                        ) : null}
+                        {target}
+                        <span className="text-muted-foreground">
+                          {" "}
+                          ({describeScopes(grant.scopes)}
+                          {grant.persistent ? ", kept" : ", this session"})
+                        </span>
+                        {risk === "evalAll" ? (
+                          <span role="note" className="block text-[11px] font-medium text-destructive">
+                            Can run scripts on every website you open. Saved passwords are blocked everywhere while this
+                            stays.
+                          </span>
+                        ) : null}
+                      </span>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => run(() => revokeBrowserAgent(controller.id, grant.origin))}
+                        className="h-6 px-2 text-[11px]"
+                        aria-label={`Revoke ${target} for ${controller.label}`}
+                      >
+                        Revoke access
+                      </Button>
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>
@@ -113,6 +138,7 @@ export function BrowserAgentAccessGroup() {
           {error}
         </p>
       ) : null}
+      <BrowserMcpRegistrationSection />
     </SettingsGroup>
   );
 }

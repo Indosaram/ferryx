@@ -156,6 +156,67 @@ describe("BrowserAgentApprovalCard", () => {
     await vi.waitFor(() => expect(screen.getByTestId("native-surface-probe")).toHaveTextContent("false"));
   });
 
+  it("names a domain grant with its subdomains and cautions that it is broad", async () => {
+    backend([
+      {
+        id: "d1",
+        kind: "originGrant",
+        controller: controllerId,
+        origin: "https://*.example.com:443",
+        breadth: "domain",
+        scopes: ["read"],
+        expiresInMs: 60_000,
+      },
+    ]);
+    render(<BrowserAgentApprovalCard />);
+    expect(await screen.findByText("Let qa-a use example.com and all its subdomains?")).toBeInTheDocument();
+    expect(screen.getByTestId("browser-agent-approval")).toHaveAttribute("data-risk", "broad");
+    expect(screen.getByTestId("browser-agent-approval-broad")).toHaveTextContent(/whole domain/);
+    expect(screen.queryByTestId("browser-agent-approval-eval-all")).toBeNull();
+    fireEvent.click(screen.getByTestId("browser-agent-approval-remember"));
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    await vi.waitFor(() => expect(agent.resolveBrowserAgentApproval).toHaveBeenCalledWith("d1", "approvePersistent"));
+  });
+
+  it("cautions about an all-sites grant without scripts", async () => {
+    backend([
+      { id: "s1", kind: "originGrant", controller: controllerId, origin: "*", breadth: "allSites", scopes: ["read", "interact"], expiresInMs: 60_000 },
+    ]);
+    render(<BrowserAgentApprovalCard />);
+    expect(await screen.findByText("Let qa-a use every website?")).toBeInTheDocument();
+    expect(screen.getByText(/click and type on every website/)).toBeInTheDocument();
+    expect(screen.getByTestId("browser-agent-approval-broad")).toHaveTextContent(/every website you open/);
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+  });
+
+  it("holds Approve for scripts on every website until the warning is acknowledged", async () => {
+    backend([
+      { id: "e1", kind: "originGrant", controller: controllerId, origin: "*", breadth: "allSites", scopes: ["eval"], expiresInMs: 60_000 },
+    ]);
+    render(<BrowserAgentApprovalCard />);
+    const warning = await screen.findByTestId("browser-agent-approval-eval-all");
+    expect(warning).toHaveTextContent(/Scripts on every website/);
+    expect(warning).toHaveTextContent(/Saved passwords stay blocked/);
+    expect(screen.getByTestId("browser-agent-approval")).toHaveAttribute("data-risk", "evalAll");
+    const approve = screen.getByRole("button", { name: "Approve" });
+    expect(approve).toBeDisabled();
+    fireEvent.click(approve);
+    expect(agent.resolveBrowserAgentApproval).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("browser-agent-approval-eval-all-ack"));
+    expect(approve).toBeEnabled();
+    fireEvent.click(approve);
+    await vi.waitFor(() => expect(agent.resolveBrowserAgentApproval).toHaveBeenCalledWith("e1", "approveOnce"));
+  });
+
+  it("lets the user deny scripts on every website without acknowledging", async () => {
+    backend([
+      { id: "e2", kind: "originGrant", controller: controllerId, origin: "*", breadth: "allSites", scopes: ["eval"], expiresInMs: 60_000 },
+    ]);
+    render(<BrowserAgentApprovalCard />);
+    fireEvent.click(await screen.findByRole("button", { name: "Deny" }));
+    await vi.waitFor(() => expect(agent.resolveBrowserAgentApproval).toHaveBeenCalledWith("e2", "deny"));
+  });
+
   // F_theme r10: the card is not a modal, so the Browser-mode tab chords stay live while it shows.
   it("does not block the Browser-mode tab chords while pending", async () => {
     backend([grant]);

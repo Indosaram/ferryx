@@ -21,16 +21,33 @@ export type HandoffRequestPayload = {
 
 export type GrantScope = "read" | "interact" | "eval";
 
+/**
+ * How wide a grant is: one exact origin, a domain with every subdomain (`https://*.example.com:443`),
+ * or every website (`*`). Backend `GrantBreadth`; older backends omit it, which means exact.
+ */
+export type GrantBreadth = "exact" | "domain" | "allSites";
+
 /** One pending consent request (backend `PendingApproval`, kind flattened in). */
 export type BrowserAgentApproval =
   | { id: string; kind: "pairController"; controller: string; label: string; expiresInMs: number }
-  | { id: string; kind: "originGrant"; controller: string; origin: string; scopes: GrantScope[]; expiresInMs: number }
+  | {
+      id: string;
+      kind: "originGrant";
+      controller: string;
+      /** Canonical target: an exact origin, `https://*.<domain>:<port>` or `*`. */
+      origin: string;
+      breadth?: GrantBreadth;
+      scopes: GrantScope[];
+      expiresInMs: number;
+    }
   | { id: string; kind: "fileCapability"; controller: string; tool: string; path: string; expiresInMs: number }
   | { id: string; kind: "nativeCapability"; controller: string; tool: string; expiresInMs: number };
 
 /** `scopes` holds every scope on the origin; `persistentScopes` the ones kept across restarts. */
 export type BrowserAgentGrant = {
+  /** Canonical target; pass it back unchanged to revoke the grant. */
   origin: string;
+  breadth?: GrantBreadth;
   scopes: GrantScope[];
   persistent: boolean;
   persistentScopes?: GrantScope[];
@@ -101,4 +118,59 @@ const SCOPE_TEXT: Record<GrantScope, string> = {
 
 export function describeScopes(scopes: GrantScope[]): string {
   return scopes.map((scope) => SCOPE_TEXT[scope]).join(", ");
+}
+
+/** Drops the scheme default port, which the canonical spelling always carries. */
+function withoutDefaultPort(target: string): string {
+  return target.replace(/^(https:\/\/[^/]+):443$/, "$1").replace(/^(http:\/\/[^/]+):80$/, "$1");
+}
+
+/** What a grant target covers, in words: `every website`, `example.com and all its subdomains`, or the origin. */
+export function describeGrantTarget(origin: string, breadth: GrantBreadth | undefined): string {
+  switch (breadth ?? "exact") {
+    case "allSites":
+      return "every website";
+    case "domain": {
+      const shown = withoutDefaultPort(origin);
+      const insecure = shown.startsWith("http://");
+      const domain = shown.replace(/^https?:\/\/\*\./, "");
+      return `${domain} and all its subdomains${insecure ? " (http)" : ""}`;
+    }
+    case "exact":
+      return withoutDefaultPort(origin);
+  }
+}
+
+/**
+ * Risk tier of a grant: `evalAll` (scripts on every website) gets the strongest warning,
+ * `broad` (any domain or all-sites grant) a caution, `normal` none.
+ */
+export function grantRisk(breadth: GrantBreadth | undefined, scopes: GrantScope[]): "evalAll" | "broad" | "normal" {
+  if (breadth === "allSites" && scopes.includes("eval")) return "evalAll";
+  if (breadth === "allSites" || breadth === "domain") return "broad";
+  return "normal";
+}
+
+/** One agent's `ferryx-browser` MCP registration (backend `AgentRegistrationStatus`). */
+export type BrowserMcpRegistration = {
+  agent: string;
+  enabled: boolean;
+  supported: boolean;
+  state: "enabled" | "disabled" | "user-modified";
+  configPath?: string;
+  errorCode?: string;
+  errorMessage?: string;
+};
+
+/** Registration state of the browser MCP server for every agent Ferryx knows. */
+export function getBrowserMcpRegistrations(): Promise<BrowserMcpRegistration[]> {
+  return invoke<BrowserMcpRegistration[]>("cmd_browser_mcp_list");
+}
+
+/** Registers (or removes) `ferryx-cli browser mcp` in one agent's MCP config. Pairing stays separate. */
+export function setBrowserMcpRegistration(
+  agent: string,
+  enabled: boolean,
+): Promise<{ agent: string; enabled: boolean; state: BrowserMcpRegistration["state"]; configPath: string }> {
+  return invoke("cmd_browser_mcp_set", { agent, enabled });
 }
