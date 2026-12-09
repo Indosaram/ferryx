@@ -2725,7 +2725,7 @@ mod tests {
     async fn an_owner_mention_in_a_channel_binds_its_thread_and_follow_ups_reuse_it() {
         let (pool, _, _) = owner_pool().await;
         let fake = FakeConversation::new(&pool, true, "On it.");
-        let (first, second, calls) = mention_then_follow_up(&pool, fake.clone()).await;
+        let (first, second, calls) = mention_then_follow_up(&pool, fake.clone(), "CLED", "7901").await;
         assert_eq!(
             bindings(&pool).await,
             vec![("CLED".to_owned(), "7901.000001".to_owned())],
@@ -2755,10 +2755,10 @@ mod tests {
     async fn an_engine_that_corrects_gets_a_live_thread_follow_up_refused() {
         let (pool, _, _) = owner_pool().await;
         let fake = FakeConversation::correcting(&pool, "On it.");
-        let (_, _, calls) = mention_then_follow_up(&pool, fake.clone()).await;
+        let (_, _, calls) = mention_then_follow_up(&pool, fake.clone(), "CLEC", "7902").await;
         assert_eq!(fake.turns(), 2);
         assert_eq!(goals(&pool).await, 1, "a follow-up in a live thread admits no second goal");
-        assert_eq!(thread_sources(&pool).await, ["CLED/7901.000001"]);
+        assert_eq!(thread_sources(&pool).await, ["CLEC/7902.000001"]);
         let replies = posted(&calls);
         assert_eq!(replies.len(), 2, "{replies:?}");
         assert!(
@@ -2767,19 +2767,23 @@ mod tests {
         );
     }
 
-    /// The owner's mention in CLED, then a follow-up in its thread, both through `fake`.
+    /// The owner's mention in `channel` at `<ts>.000001`, then a follow-up in its thread, both
+    /// through `fake`. Each test takes its own channel: turns are registered per scope.
     async fn mention_then_follow_up(
         pool: &SqlitePool,
         fake: Arc<FakeConversation>,
+        channel: &str,
+        ts: &str,
     ) -> (Routed, Routed, Calls) {
         let config = slack_config(false);
         let conversation: Arc<dyn SupervisorConversation> = fake;
-        let root = mention("UOWNER", "CLED", "7901.000001", WORK);
+        let root_ts = format!("{ts}.000001");
+        let root = mention("UOWNER", channel, &root_ts, WORK);
         let follow = thread_message(
             "UOWNER",
-            "CLED",
-            "7901.000002",
-            "7901.000001",
+            channel,
+            &format!("{ts}.000002"),
+            &root_ts,
             "and the tests too",
         );
         let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
