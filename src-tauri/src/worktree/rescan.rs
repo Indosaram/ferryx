@@ -2035,10 +2035,9 @@ mod tests {
 
         let add = |slug: &str| {
             // Plain `git worktree add`, as an agent in a terminal would run it.
-            let checkout = root.join(slug);
             git::run_git(
                 &root,
-                &["worktree", "add", "-b", slug, checkout.to_str().unwrap()],
+                &["worktree", "add", "-b", slug, slug],
             )
             .unwrap();
         };
@@ -2079,7 +2078,7 @@ mod tests {
         for slug in ["external-add", "external-second"] {
             git::run_git(
                 &root,
-                &["worktree", "remove", "--force", root.join(slug).to_str().unwrap()],
+                &["worktree", "remove", "--force", slug],
             )
             .unwrap();
         }
@@ -2128,10 +2127,9 @@ mod tests {
             .expect("rescan loop running");
         assert!(baseline.is_empty(), "baseline must be silent: {baseline:?}");
 
-        let checkout = root.join("late-add");
         git::run_git(
             &root,
-            &["worktree", "add", "-b", "late-add", checkout.to_str().unwrap()],
+            &["worktree", "add", "-b", "late-add", "late-add"],
         )
         .unwrap();
         let change =
@@ -2175,9 +2173,8 @@ mod tests {
             .unwrap();
 
         for slug in ["qa-external-1", "qa-external-2", "qa-external-3"] {
-            let checkout = root.join(slug);
             let added = Instant::now();
-            git::run_git(&root, &["worktree", "add", "-b", slug, checkout.to_str().unwrap()]).unwrap();
+            git::run_git(&root, &["worktree", "add", "-b", slug, slug]).unwrap();
             let git_done = added.elapsed();
             let heard_at = loop {
                 let (at, payload) = tokio::time::timeout_at(
