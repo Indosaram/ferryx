@@ -381,6 +381,34 @@ describe("MahoCommandBar", () => {
     expect(onNavigate).toHaveBeenLastCalledWith("https://example.com", "new-tab");
   });
 
+  it("keeps a typed address, a search and a history row in the private profile over a private tab", async () => {
+    browserStore.upsertTab({ browserId: "secret", url: "https://secret.test/", title: "Secret", private: true });
+    ipc.invoke.mockImplementation(async (command: string, args?: { query?: string }) =>
+      command === "cmd_browser_history_list" && args?.query === "f3pub"
+        ? [visit("http://127.0.0.1:5000/target?f3pub", "f3", 1)]
+        : null);
+    const onNavigate = vi.fn();
+    render(<MahoCommandBar open activeBrowserId="secret" onClose={vi.fn()} onNavigate={onNavigate} onSelectOpenTab={vi.fn()} />);
+    const field = screen.getByTestId("maho-command-bar-input");
+
+    fireEvent.change(field, { target: { value: "example.com" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onNavigate).toHaveBeenLastCalledWith("https://example.com", "current", "private");
+    fireEvent.keyDown(field, { key: "Enter", metaKey: true });
+    expect(onNavigate).toHaveBeenLastCalledWith("https://example.com", "new-tab", "private");
+    fireEvent.keyDown(field, { key: "Enter", shiftKey: true });
+    expect(onNavigate).toHaveBeenLastCalledWith("https://example.com", "mini", "private");
+
+    fireEvent.change(field, { target: { value: "cats and dogs" } });
+    fireEvent.keyDown(field, { key: "Enter", metaKey: true });
+    expect(onNavigate).toHaveBeenLastCalledWith(expect.stringContaining("cats"), "new-tab", "private");
+
+    fireEvent.change(field, { target: { value: "f3pub" } });
+    await screen.findByRole("option", { name: /127\.0\.0\.1:5000\/target\?f3pub/ });
+    fireEvent.keyDown(field, { key: "Enter", metaKey: true });
+    expect(onNavigate).toHaveBeenLastCalledWith("http://127.0.0.1:5000/target?f3pub", "new-tab", "private");
+  });
+
   it("keeps OS spelling correction off the address field", () => {
     renderBar();
     const field = screen.getByTestId("maho-command-bar-input");

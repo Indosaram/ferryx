@@ -481,6 +481,36 @@ describe("Maho browser shell parity wiring", () => {
     });
   });
 
+  it("keeps an address typed over a private tab in the private profile in every new tab it opens", async () => {
+    const store = seed(1);
+    store.upsertTab({ browserId: "secret", title: "Secret", url: "https://secret.test/", private: true });
+    store.touch("secret");
+    host.invoke.mockImplementation(async (command, args) => command === "cmd_browser_create"
+      ? { ...(args as { request: { browserId: string } }).request, title: "Typed" }
+      : null);
+    render(<Shell store={store} />);
+    await act(async () => {});
+
+    // Cmd+T then Enter, Cmd+L then Mod+Enter, Cmd+L then Shift+Enter (Mini Pane).
+    for (const [action, keys] of [["new-tab", {}], ["command-bar", { metaKey: true }], ["command-bar", { shiftKey: true }]] as const) {
+      host.invoke.mockClear();
+      shortcut(action);
+      const input = screen.getByRole("combobox");
+      fireEvent.change(input, { target: { value: "example.com" } });
+      await act(async () => {
+        fireEvent.keyDown(input, { key: "Enter", ...keys });
+      });
+      await vi.waitFor(() => expect(host.invoke).toHaveBeenCalledWith("cmd_browser_create", expect.objectContaining({
+        request: expect.objectContaining({ url: "https://example.com", profile: "private" }),
+      })));
+    }
+    await vi.waitFor(() => {
+      const opened = Object.values(store.getState().tabs).filter((tab) => tab.url === "https://example.com");
+      expect(opened).toHaveLength(3);
+      expect(opened.every((tab) => tab.private)).toBe(true);
+    });
+  });
+
   it("does not report a failed focus step as a failed close", async () => {
     vi.mocked(toast.error).mockClear();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
