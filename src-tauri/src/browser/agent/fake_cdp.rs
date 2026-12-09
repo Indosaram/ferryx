@@ -141,6 +141,8 @@ pub fn world(method: &str, context: i64) -> Option<Reply> {
     match method {
         "Page.getFrameTree" => Some(Reply::Ok(json!({ "frameTree": { "frame": { "id": "main-frame" } } }))),
         "Page.createIsolatedWorld" => Some(Reply::Ok(json!({ "executionContextId": context }))),
+        // The frame pass of an observe; a page with no out-of-process frames attaches nothing.
+        "Target.setAutoAttach" => Some(Reply::Ok(json!({}))),
         _ => None,
     }
 }

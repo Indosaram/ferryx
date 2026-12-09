@@ -10838,7 +10838,15 @@ mod engine_reload_tests {
                     return Some(Vec::new());
                 };
                 let params: serde_json::Value = serde_json::from_str(&params).expect("CDP params are JSON");
-                recorded.lock().unwrap().push((method, params));
+                // Tab creation also arms the media probe (`codec_fallback::arm_engine_tab`) from
+                // a task of its own; it is no dialog capture, so it is left out here.
+                let probe = crate::browser::codec_fallback::MEDIA_PROBE_SCRIPT;
+                let media_probe = params["name"] == crate::browser::codec_fallback::MEDIA_FALLBACK_BINDING
+                    || params["source"] == probe
+                    || params["expression"] == probe;
+                if !media_probe {
+                    recorded.lock().unwrap().push((method, params));
+                }
                 let result = serde_json::json!({ "identifier": "1", "result": { "type": "undefined" } }).to_string();
                 Some(vec![EngineEvent::Devtools { tab, id, ok: true, result }.to_line()])
             }),
