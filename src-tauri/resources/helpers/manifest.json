@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "helperVersion": "2026.1207.1",
   "protocolVersion": 1,
-  "sourceFingerprint": "ed1e08f5b82c110ec68ad9fc16953865b7096d33be2c471792155e46cf9d015d",
+  "sourceFingerprint": "07025b06fda2bac4e9df7bcd29db3f0e93f44d47019a0a964fdf0e70250a89b5",
   "requiredCapabilities": [
     "sshHelperV1",
     "dagSubscribeV1",
@@ -12,8 +12,8 @@
     {
       "target": "x86_64-unknown-linux-gnu",
       "filename": "ferryx-remote-helper",
-      "sha256": "b9db54c802800856062cf479510bc7b92513279cc9829603a476f9e01ccce731",
-      "byteLength": 1698344,
+      "sha256": "26e9beb1ba950d375b1531e35282b46b2eb9bfc4b2113eac72d6488873753d0f",
+      "byteLength": 1632272,
       "capabilities": [
         "sshHelperV1",
         "dagStreamingV1",
@@ -26,8 +26,8 @@
     {
       "target": "aarch64-unknown-linux-gnu",
       "filename": "ferryx-remote-helper",
-      "sha256": "1903488a406bdb47b4df810cedf9e177758132d80b08678719d114bdb9ad3df7",
-      "byteLength": 1512448,
+      "sha256": "3dca1fbb493cd4218be47f557fba955ea2d9dc3a5d77a06c42526b46bfff0640",
+      "byteLength": 1471232,
       "capabilities": [
         "sshHelperV1",
         "dagStreamingV1",
@@ -40,8 +40,8 @@
     {
       "target": "aarch64-apple-darwin",
       "filename": "ferryx-remote-helper",
-      "sha256": "848086d91040c079ae327326ddeb4052c4a72f068d448ed3302710fe606cef29",
-      "byteLength": 1733344,
+      "sha256": "c5e0547ac3a323fb1707418bee44c199ada4f907814f81de611f3449c96a181c",
+      "byteLength": 1750032,
       "capabilities": [
         "sshHelperV1",
         "dagStreamingV1",
@@ -54,8 +54,8 @@
     {
       "target": "x86_64-apple-darwin",
       "filename": "ferryx-remote-helper",
-      "sha256": "43abebd20732e6959d1425b811121c582607e5e9fc58165a44ee073c7b068a86",
-      "byteLength": 1806032,
+      "sha256": "ffe20237c7f667c2ec3a3b54e49db96e0aa5d9815674cd0439a5a38e1b525725",
+      "byteLength": 1810064,
       "capabilities": [
         "sshHelperV1",
         "dagStreamingV1",
@@ -68,8 +68,8 @@
     {
       "target": "x86_64-pc-windows-msvc",
       "filename": "ferryx-remote-helper.exe",
-      "sha256": "015779561d9b22d8218079c460d2eef662d7a38ad4547344812621d716b0885f",
-      "byteLength": 1533440,
+      "sha256": "a6b1d04c338b1f3877cbb534c25756b3da44f40e8aff3fce8bd5c9195ba391ce",
+      "byteLength": 1535488,
       "capabilities": [
         "sshHelperV1",
         "dagStreamingV1",
