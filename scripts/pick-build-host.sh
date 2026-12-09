@@ -6,12 +6,15 @@
 #                                                 # prints <epoch> on stderr when it claims
 #   FERRYX_BUILD_OWNER_PID=<pid> scripts/pick-build-host.sh --release <host>   # end a pid claim
 # A claim is ignored once its lease expired or its owner pid exited.
+# A roster line with `slots=<n>` takes up to n claims at once; stdout is still the host
+# name alone, stderr names the slot, and --release finds the caller's own slot.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib/build-host-claims.sh" || { echo "picker: claim library missing: $HERE/lib/build-host-claims.sh" >&2; exit 2; }
 MIN_FREE_GB=${MIN_FREE_GB:-8}
 MIN_DISK_GB=${MIN_DISK_GB:-15}
 MAX_LOAD_PER_CORE=${MAX_LOAD_PER_CORE:-0.5}
+MAX_LOAD_PER_CORE_SHARED=${MAX_LOAD_PER_CORE_SHARED:-0.85}
 tmo() { local t=$1; shift; perl -e 'alarm shift; exec @ARGV' "$t" "$@"; }
 LOCKDIR=$(fx_lockdir); mkdir -p "$LOCKDIR" || { echo "picker: cannot create lock dir $LOCKDIR" >&2; exit 2; }
 HOSTS_FILE=${FERRYX_BUILD_HOSTS_FILE:-$HOME/.config/ferryx/build-hosts}
@@ -24,10 +27,11 @@ if [ "${1:-}" = "--release" ]; then
     case "${4:-}" in ''|*[!0-9]*) echo "usage: $0 --release <host> --lease <epoch>" >&2; exit 2 ;; esac
     owner=; lease=$4
   fi
-  rc=0; fx_claim_release "$2" "$owner" "$lease" || rc=$?
+  rc=0; fx_claim_release_host "$2" "$owner" "$lease" || rc=$?
   case "$rc" in
     0) exit 0 ;;
-    5) echo "picker: refusing to release $2: the claim is live and not this caller's (claim: $(cat "$LOCKDIR/$2" 2>/dev/null)); a lease is released with --lease <epoch> as printed when it was taken, a pid claim with its FERRYX_BUILD_OWNER_PID" >&2; exit 5 ;;
+    5) slots=$(fx_claim_names "$2" | grep -vxF "$2" | tr '\n' ' ')
+       echo "picker: refusing to release $2: the claim is live and not this caller's (claim: $(cat "$LOCKDIR/$2" 2>/dev/null))${slots:+ (slot claims: ${slots% })}; a lease is released with --lease <epoch> as printed when it was taken, a pid claim with its FERRYX_BUILD_OWNER_PID" >&2; exit 5 ;;
     *) echo "picker: cannot release '$2': the claim could not be removed" >&2; exit 1 ;;
   esac
 fi
@@ -36,10 +40,6 @@ case "$OWNER" in ''|*[!0-9]*) OWNER="" ;; esac
 [ "${OWNER:-0}" -gt 0 ] 2>/dev/null || OWNER=""
 CLAIM_TTL=${FERRYX_BUILD_CLAIM_TTL:-7200}
 case "$CLAIM_TTL" in ''|*[!0-9]*) CLAIM_TTL=7200 ;; esac
-claimed() {
-  case $(fx_claim_state "$1") in live|malformed) return 0 ;; esac
-  return 1
-}
 
 PROBE_UNIX='c=$(nproc 2>/dev/null || sysctl -n hw.ncpu); l=$(uptime | sed "s/.*load average[s]*: *//; s/[ ,].*//"); 
 if [ "$(uname)" = Darwin ]; then m=$(vm_stat | awk "/page size/{p=\$8} /Pages free|Pages inactive/{s+=\$NF} END{printf \"%d\", s*p/1073741824}"); else m=$(awk "/MemAvailable/{printf \"%d\", \$2/1048576}" /proc/meminfo); fi;
@@ -126,7 +126,7 @@ PY
   esac
 }
 
-best=""; best_score=999999; best_prio=-1
+best=""; best_score=999999; best_prio=-1; best_slots=1
 if [ ! -f "$HOSTS_FILE" ]; then
   echo "no build-host config at $HOSTS_FILE" >&2
   echo "create it with one host per line: <name> <transport> <target>" >&2
@@ -150,9 +150,24 @@ while read -r h transport target f4 f5 _rest; do
   # would shift every floor past the fourth, and a roster line may repeat them
   # for clarity. `_rest` is never re-split by read, so it stays one field.
   fx_roster_fields ${f4:-} ${f5:-} ${_rest:-}
-  md=$MD; mr=$MR; prio=$PRIO
+  md=$MD; mr=$MR; prio=$PRIO; nslots=$SLOTS
 
-  lock="$LOCKDIR/$h"; if claimed "$lock"; then echo "$h: claimed ($(cat "$lock"))" >&2; continue; fi
+  # A live or unreadable claim holds its slot; the host is a candidate while any
+  # slot is free. `shared` records a live claim on a sibling slot: its build is what
+  # the probe will see running, so it must not make the host look busy.
+  lock="$LOCKDIR/$h"; held=0; shared=0; free=0; k=1
+  while [ "$k" -le "$nslots" ]; do
+    case $(fx_claim_state "$LOCKDIR/$(fx_claim_slot_name "$h" "$k")") in
+      live) held=$((held+1)); shared=1 ;;
+      malformed) held=$((held+1)) ;;
+      *) [ "$free" = 0 ] && free=$k ;;
+    esac
+    k=$((k+1))
+  done
+  if [ "$free" = 0 ]; then
+    if [ "$nslots" = 1 ]; then echo "$h: claimed ($(cat "$lock"))" >&2; else echo "$h: claimed (all $nslots slots)" >&2; fi
+    continue
+  fi
   read -r cores load ram disk busy extra < <(probe "$transport" "$target") || true
   if [ -z "${cores:-}" ]; then echo "$h: unreachable" >&2; continue; fi
   if [ "${extra:-}" = headroom ]; then
@@ -160,14 +175,19 @@ while read -r h transport target f4 f5 _rest; do
     unset cores load ram disk busy extra
     continue
   fi
-  ok=$(awk -v c="$cores" -v l="$load" -v r="$ram" -v d="$disk" -v b="$busy" -v mr="$mr" -v md="$md" -v ml="$MAX_LOAD_PER_CORE" 'BEGIN{print (c>0 && l/c<ml && r>=mr && d>=md && b==0)?1:0}')
-  echo "$h: cores=$cores load=$load freeRAM=${ram}G/min=${mr}G freeDisk=${disk}G/min=${md}G builds=$busy prio=$prio idle=$ok" >&2
+  # With a sibling slot live, the running cargo/rustc/zig are its build and the load
+  # limit is the looser shared one; the RAM and disk floors apply either way.
+  ml=$MAX_LOAD_PER_CORE; sh=0; slotinfo=""
+  [ "$shared" = 1 ] && { ml=$MAX_LOAD_PER_CORE_SHARED; sh=1; }
+  [ "$nslots" -gt 1 ] && slotinfo=" slots=$held/$nslots"
+  ok=$(awk -v c="$cores" -v l="$load" -v r="$ram" -v d="$disk" -v b="$busy" -v mr="$mr" -v md="$md" -v ml="$ml" -v sh="$sh" 'BEGIN{print (c>0 && l/c<ml && r>=mr && d>=md && (sh==1 || b==0))?1:0}')
+  echo "$h: cores=$cores load=$load freeRAM=${ram}G/min=${mr}G freeDisk=${disk}G/min=${md}G builds=$busy prio=$prio$slotinfo idle=$ok" >&2
   if [ "$ok" = 1 ]; then
     s=$(awk -v c="$cores" -v l="$load" 'BEGIN{printf "%d", l/c*1000}')
 
     [ "$transport" = instabox ] && s=$((s+10000))
     if fx_roster_better "$prio" "$s" "$best_prio" "$best_score"; then
-      best=$h; best_score=$s; best_prio=$prio
+      best=$h; best_score=$s; best_prio=$prio; best_slots=$nslots
     fi
   fi
   unset cores load ram disk busy extra
@@ -188,14 +208,21 @@ Ask the user before spending on either.
 MSG
   exit 3
 fi
-lease_until=""
-if [ -n "$OWNER" ]; then payload="pid $OWNER"; else lease_until=$(( $(date +%s) + CLAIM_TTL )); payload="until $lease_until"; fi
-fx_claim_acquire "$best" "$payload"; arc=$?
-case "$arc" in
-  0) ;;
-  2) echo "$best: claim taken by another session; retry" >&2; exit 3 ;;
-  *) echo "$best: cannot write a claim in $LOCKDIR" >&2; exit 2 ;;
-esac
+# Slots are tried lowest first, so slot 1 - the name an older picker reads - is filled
+# before any other; each attempt is the same hard-link acquire as a single-slot host.
+lease_base=$(( $(date +%s) + CLAIM_TTL )); lease_until=""; slot=0; k=1
+while [ "$k" -le "$best_slots" ]; do
+  if [ -n "$OWNER" ]; then payload="pid $OWNER"; else lease_until=$(fx_slot_lease_epoch "$lease_base" "$k" "$best_slots"); payload="until $lease_until"; fi
+  arc=0; fx_claim_acquire "$(fx_claim_slot_name "$best" "$k")" "$payload" || arc=$?
+  case "$arc" in
+    0) slot=$k; break ;;
+    2) ;;
+    *) echo "$best: cannot write a claim in $LOCKDIR" >&2; exit 2 ;;
+  esac
+  k=$((k+1))
+done
+[ "$slot" != 0 ] || { echo "$best: claim taken by another session; retry" >&2; exit 3; }
+[ "$best_slots" -gt 1 ] && echo "$best: claimed slot $slot of $best_slots ($LOCKDIR/$(fx_claim_slot_name "$best" "$slot"))" >&2
 # A lease names no process, so its epoch is the only proof of who took it: print the exact
 # release command, or the caller can only wait the lease out.
 [ -n "$lease_until" ] && echo "$best: leased until $lease_until; release with: $0 --release $best --lease $lease_until" >&2
