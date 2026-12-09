@@ -6284,6 +6284,14 @@ impl DaemonServer {
                                             .copied()
                                             .unwrap_or(0)
                                             .max(released.unwrap_or(0));
+                                        // The agent the listing proved, for a sighting edge.
+                                        let sighted = match observation {
+                                            Some(crate::terminal::foreground::Foreground::Agent {
+                                                agent,
+                                                ..
+                                            }) => Some(agent),
+                                            _ => None,
+                                        };
                                         match edge {
                                         Some(crate::terminal::foreground::AgentProcessEdge::Released) => {
                                             server.agent_states.release_foreground(&id);
@@ -6294,7 +6302,19 @@ impl DaemonServer {
                                             server.program_exited(&id, through);
                                         }
                                         Some(crate::terminal::foreground::AgentProcessEdge::Observed) => {
-                                            server.agent_states.observe_foreground_agent(&id);
+                                            server.agent_states.observe_foreground_agent(&id, sighted, false);
+                                        }
+                                        // A different agent took the pane with no prompt in
+                                        // between: end the previous agent exactly as a release
+                                        // would, then record the new one as the pane's identity.
+                                        Some(crate::terminal::foreground::AgentProcessEdge::Replaced) => {
+                                            server.agent_states.release_foreground(&id);
+                                            if server.session_service.agent_control_failed(&id) {
+                                                publish_failed_session(&server, &id);
+                                            }
+                                            server.session_service.release_provider_claim(&id);
+                                            server.program_exited(&id, through);
+                                            server.agent_states.observe_foreground_agent(&id, sighted, true);
                                         }
                                         None if released.is_some() => {
                                             server.program_exited(&id, through)

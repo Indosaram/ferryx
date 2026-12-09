@@ -874,6 +874,11 @@ export type NativeTerminalAgentStatePayload = {
   stateSource?: AgentStateSource | null;
   outcome?: AgentOutcome | null;
   kind?: AgentBlockedKind | null;
+  /**
+   * `agent` is the program the daemon's process walk proved runs in the pane now. Only such a
+   * report may replace an identity the pane already latched (a pane can run claude, then codex).
+   */
+  authoritativeIdentity?: boolean;
 };
 
 export type NativeTerminalBellPayload = {

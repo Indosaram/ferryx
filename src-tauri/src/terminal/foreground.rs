@@ -17,14 +17,57 @@ pub(crate) enum Foreground {
 pub(crate) enum AgentProcessEdge {
     /// An agent process was observed where none was before: screen inference is meaningful again.
     Observed,
-    /// The shell owns the foreground again after an agent ran: the agent's work is over.
+    /// The agent no longer owns the pane: the shell owns the foreground again, or a program that
+    /// is no agent has held it for consecutive listings. The agent's work is over.
     Released,
+    /// A different agent took the pane without the shell prompting in between (`claude` quit and
+    /// `codex` ran from the same command line, an agent `exec`ed another, a suspended agent was
+    /// resumed over a running one). The previous agent's work is over AND a new agent is running,
+    /// so a consumer applies a release followed by a sighting.
+    Replaced,
 }
+
+/// How many consecutive listings must show a non-agent, non-shell foreground before the agent
+/// that held the pane counts as gone. One listing is not enough: `omo && ls` runs `ls` for a
+/// moment between the agent's exit and the prompt, and a listing taken while the agent hands the
+/// terminal to a short-lived child must not end it. Two listings are at least one marker change
+/// or one idle refresh apart, so a program that keeps the terminal (`npm run dev`, `vim`, a second
+/// REPL) is released within a couple of seconds instead of never.
+const OTHER_RELEASE_LISTINGS: u8 = 2;
 
 #[derive(Default)]
 pub(crate) struct ProcessTransition {
-    /// Set while an agent has been observed and no shell prompt has been seen since.
-    agent_observed: bool,
+    /// The canonical agent observed since the last release, `None` once no agent owns the pane.
+    agent: Option<&'static str>,
+    /// Consecutive listings that showed a non-agent, non-shell foreground while an agent was held.
+    other_streak: u8,
+}
+
+/// Whether two process-derived agent names are the same program for tracking purposes.
+///
+/// `omo` and `maho` are the same `mhc` family across the binary split (a reloaded pane is
+/// relabelled between them by the server's own reconciliation), and every launcher alias resolves
+/// to its registry id (`cursor-agent` and `agent` are both `cursor`).
+pub(crate) fn same_agent_family(left: &str, right: &str) -> bool {
+    let canonical = |name: &str| -> String {
+        let name = name.trim();
+        let id = crate::agent_detect::registry::resolve(name)
+            .map(|spec| spec.id)
+            .unwrap_or(name);
+        match id.to_ascii_lowercase().as_str() {
+            "maho" | "omo" => "mhc-family".to_string(),
+            other => other.to_string(),
+        }
+    };
+    canonical(left) == canonical(right)
+}
+
+/// The id an agent name is published under: the registry's canonical id for a known launcher name.
+pub(crate) fn published_agent_id(name: &str) -> String {
+    let name = name.trim();
+    crate::agent_detect::registry::resolve(name)
+        .map(|spec| spec.id.to_string())
+        .unwrap_or_else(|| name.to_ascii_lowercase())
 }
 
 impl ProcessTransition {
@@ -32,20 +75,44 @@ impl ProcessTransition {
         // Unknown ownership is not evidence in either direction.
         let current = current?;
         match current {
-            Foreground::Agent { .. } if !self.agent_observed => {
-                self.agent_observed = true;
-                Some(AgentProcessEdge::Observed)
+            Foreground::Agent { agent, .. } => {
+                self.other_streak = 0;
+                match self.agent.replace(agent) {
+                    None => Some(AgentProcessEdge::Observed),
+                    // The same program family still owns the pane (a restarted `claude` from the
+                    // same command line is still `claude`; its new conversation is discovery's
+                    // business, not an identity change).
+                    Some(previous) if same_agent_family(previous, agent) => {
+                        self.agent = Some(previous);
+                        None
+                    }
+                    Some(_) => Some(AgentProcessEdge::Replaced),
+                }
             }
-            Foreground::Agent { .. } => None,
             // An agent rarely hands the terminal straight back to the prompt: it exits, the shell
             // runs whatever came next in the command line, and only then prompts. Releasing only
             // on an immediate agent -> shell edge therefore misses real exits and pins the pane
             // to its last activity forever. The shell owning the foreground is the evidence.
-            Foreground::Shell if self.agent_observed => {
-                self.agent_observed = false;
+            Foreground::Shell if self.agent.is_some() => {
+                self.agent = None;
+                self.other_streak = 0;
                 Some(AgentProcessEdge::Released)
             }
-            // A non-agent, non-shell foreground says nothing about whether the agent came back.
+            // A non-agent, non-shell foreground while no agent is a child of the shell nor in the
+            // foreground group (classification would have returned the agent otherwise, suspended
+            // or not) means the agent is gone and another program took the pane. It is held for
+            // consecutive listings first, because the gap between an agent's exit and the next
+            // command of the same line is exactly one such listing.
+            Foreground::Other if self.agent.is_some() => {
+                self.other_streak = self.other_streak.saturating_add(1);
+                if self.other_streak >= OTHER_RELEASE_LISTINGS {
+                    self.agent = None;
+                    self.other_streak = 0;
+                    Some(AgentProcessEdge::Released)
+                } else {
+                    None
+                }
+            }
             Foreground::Shell | Foreground::Other => None,
         }
     }
@@ -562,6 +629,51 @@ fn is_shell(command: &str) -> bool {
     )
 }
 
+/// Which of a pane's agent processes names the pane.
+///
+/// `agents` holds `(pid, parent, in_foreground_group, name)` in listing order, and `parent_of`
+/// answers the parent of any listed pid. An agent that descends from another candidate (through
+/// any number of intermediate processes: `omo` -> `sh` -> `codex`) is that agent's helper or
+/// hosted child and never names the pane while its ancestor lives; picking by listing order let
+/// the name flap between an engine and the agent it hosts. Among the outermost agents, the one
+/// holding the terminal wins over one suspended in the background (`claude` stopped with Ctrl-Z
+/// while `codex` runs), then listing order decides.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn pick_agent(
+    agents: &[(Option<u32>, Option<u32>, bool, &'static str)],
+    parent_of: impl Fn(u32) -> Option<u32>,
+) -> Option<(Option<u32>, &'static str)> {
+    let candidates: std::collections::HashSet<u32> =
+        agents.iter().filter_map(|agent| agent.0).collect();
+    let descends_from_candidate = |agent: &(Option<u32>, Option<u32>, bool, &'static str)| {
+        let mut next = agent.1;
+        // Bounded: a listing taken mid-fork can briefly show a cycle.
+        for _ in 0..64 {
+            let Some(pid) = next.filter(|pid| *pid > 1) else {
+                return false;
+            };
+            if candidates.contains(&pid) && Some(pid) != agent.0 {
+                return true;
+            }
+            next = parent_of(pid);
+        }
+        false
+    };
+    let outermost: Vec<_> = agents
+        .iter()
+        .filter(|agent| !descends_from_candidate(agent))
+        .collect();
+    let pool = if outermost.is_empty() {
+        agents.iter().collect()
+    } else {
+        outermost
+    };
+    pool.iter()
+        .find(|agent| agent.2)
+        .or_else(|| pool.first())
+        .map(|agent| (agent.0, agent.3))
+}
+
 /// One process listing shared by every session a tick observes.
 ///
 /// A Windows observation is decided from the whole `Win32_Process` table, and taking that
@@ -699,7 +811,8 @@ mod platform {
         // pid did not parse counts too: unreadable is not absent. A pane whose terminal is
         // unknown can never prove its shell alone.
         let mut accompanied = tty.is_none();
-        let mut agent = None;
+        // Every agent process the pane holds: (pid, parent, in the foreground group, name).
+        let mut agents = Vec::new();
         for process in processes {
             let (pid, parent, pgid, command) =
                 (process.pid, process.parent, process.pgid, process.command.as_str());
@@ -710,15 +823,18 @@ mod platform {
             // A suspended/background agent is still alive: do not call shell ownership exit.
             if pgid == Some(group) || parent == Some(shell) {
                 if let Some(name) = agent_identity(command) {
-                    agent = Some((pid, name));
-                    break;
+                    agents.push((pid, parent, pgid == Some(group), name));
                 }
             }
             if pid == Some(shell) && pgid == Some(group) && is_shell(command) {
                 shell_foreground = true;
             }
         }
-        if let Some((pid, name)) = agent {
+        let parents: HashMap<u32, u32> = processes
+            .iter()
+            .filter_map(|process| Some((process.pid?, process.parent?)))
+            .collect();
+        if let Some((pid, name)) = pick_agent(&agents, |pid| parents.get(&pid).copied()) {
             return pid.map(|pid| Observation {
                 foreground: Foreground::Agent { pid, agent: name },
                 shell_alone: false,
@@ -1938,6 +2054,95 @@ mod tests {
         assert_eq!(
             observer.observe(Some(Foreground::Agent { pid: 9, agent: "omo" })),
             Some(AgentProcessEdge::Observed)
+        );
+    }
+
+    #[test]
+    fn a_different_agent_taking_the_pane_is_a_replacement() {
+        let mut observer = ProcessTransition::default();
+        assert_eq!(
+            observer.observe(Some(Foreground::Agent { pid: 7, agent: "claude" })),
+            Some(AgentProcessEdge::Observed)
+        );
+        // `claude; codex` ran faster than a listing could see the prompt.
+        assert_eq!(
+            observer.observe(Some(Foreground::Agent { pid: 9, agent: "codex" })),
+            Some(AgentProcessEdge::Replaced)
+        );
+        assert_eq!(
+            observer.observe(Some(Foreground::Agent { pid: 9, agent: "codex" })),
+            None
+        );
+        // A restarted agent of the same family is not a new identity.
+        assert_eq!(
+            observer.observe(Some(Foreground::Agent { pid: 11, agent: "codex" })),
+            None
+        );
+        // Launcher aliases and the omo/maho split are one family.
+        let mut cursor = ProcessTransition::default();
+        cursor.observe(Some(Foreground::Agent { pid: 1, agent: "cursor-agent" }));
+        assert_eq!(
+            cursor.observe(Some(Foreground::Agent { pid: 1, agent: "cursor" })),
+            None
+        );
+        let mut mhc = ProcessTransition::default();
+        mhc.observe(Some(Foreground::Agent { pid: 1, agent: "omo" }));
+        assert_eq!(mhc.observe(Some(Foreground::Agent { pid: 1, agent: "maho" })), None);
+    }
+
+    #[test]
+    fn a_program_that_keeps_the_terminal_after_an_agent_releases_it() {
+        // `claude` quit and `npm run dev` took the pane: no prompt ever shows, so waiting for the
+        // shell pinned the pane to the exited agent forever.
+        let mut observer = ProcessTransition::default();
+        observer.observe(Some(Foreground::Agent { pid: 7, agent: "claude" }));
+        assert_eq!(observer.observe(Some(Foreground::Other)), None, "one listing is a gap");
+        assert_eq!(
+            observer.observe(Some(Foreground::Other)),
+            Some(AgentProcessEdge::Released)
+        );
+        assert_eq!(observer.observe(Some(Foreground::Other)), None);
+        assert_eq!(observer.observe(Some(Foreground::Shell)), None);
+        // An agent between two Other listings resets the streak.
+        observer.observe(Some(Foreground::Agent { pid: 8, agent: "claude" }));
+        observer.observe(Some(Foreground::Other));
+        observer.observe(Some(Foreground::Agent { pid: 8, agent: "claude" }));
+        assert_eq!(observer.observe(Some(Foreground::Other)), None);
+    }
+
+    #[test]
+    fn the_foreground_agent_names_the_pane_over_a_suspended_one() {
+        // (pid, parent, in foreground group, name); 5 is the shell.
+        let no_parents = |_pid: u32| None;
+        let suspended_then_running = [
+            (Some(10), Some(5), false, "claude"),
+            (Some(20), Some(5), true, "codex"),
+        ];
+        assert_eq!(pick_agent(&suspended_then_running, no_parents), Some((Some(20), "codex")));
+        // A hosted child listed before its host still names the host.
+        let child_first = [
+            (Some(31), Some(30), true, "codex"),
+            (Some(30), Some(5), true, "omo"),
+        ];
+        assert_eq!(pick_agent(&child_first, no_parents), Some((Some(30), "omo")));
+        // Through an intermediate shell, and even when the hosted agent holds the terminal in a
+        // group of its own while the engine does not.
+        let hosted_via_shell = [
+            (Some(41), Some(40), true, "codex"),
+            (Some(30), Some(5), false, "omo"),
+        ];
+        let table = |pid: u32| match pid {
+            40 => Some(30),
+            30 => Some(5),
+            5 => Some(1),
+            _ => None,
+        };
+        assert_eq!(pick_agent(&hosted_via_shell, table), Some((Some(30), "omo")));
+        assert_eq!(pick_agent(&[], no_parents), None);
+        // Only background agents: the suspended one still holds the pane.
+        assert_eq!(
+            pick_agent(&[(Some(10), Some(5), false, "claude")], no_parents),
+            Some((Some(10), "claude"))
         );
     }
 

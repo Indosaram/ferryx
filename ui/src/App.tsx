@@ -1999,10 +1999,14 @@ function WorkspaceApp({
       let hasResumableAgents = false;
       for (const session of deadSessions) {
         const isAgent = Boolean(session.agentType || session.providerSession || session.agentSessionId);
+        // `idle` is what every restored session carries (`deserializeWorkspaceState` writes it
+        // unconditionally), so counting it as recovery history made this always true and the
+        // eager and activeOnly policies never respawned a shell after a reboot: the panes stayed
+        // exited with no process and no sleeping flag for the lazy path to wake.
         const hasRetainedRecoveryProvenance = Boolean(
           session.recoveryKey ||
           session.remoteConnectionState === "reconnecting" ||
-          session.reconnectLifecycle != null ||
+          (session.reconnectLifecycle != null && session.reconnectLifecycle !== "idle") ||
           session.recoveryToken != null ||
           session.backendUnavailableReason != null
         );

@@ -167,6 +167,25 @@ describe("sessionPersistence v3 serialization and migration", () => {
     expect(restored?.layout.layoutsByTabId["tab-1"].sessionIdsByLeafId).toEqual(state.layout.layoutsByTabId["tab-1"].sessionIdsByLeafId);
   });
 
+  it("restores a local pane saved asleep as process-absent, not as a reconnecting session", () => {
+    // The standby id is frontend-only: read back as a real id, recovery confirmed it absent and
+    // the shell pane stayed exited for good on the restore after a crash.
+    const state = workspaceState();
+    state.sessions["sess-1"] = { ...state.sessions["sess-1"],
+      backendSessionId: "standby:sess-1", lifecycle: "exited", processState: "standby", daemonEpoch: null };
+    const saved = serializeWorkspaceState("default", "/workspace/main", state);
+    const restored = deserializeWorkspaceState("default", saved, []);
+    expect(saved.workspaces.default.terminalSessions["sess-1"].backendSessionId).toBeNull();
+    expect(restored?.sessions["sess-1"]).toMatchObject({ backendSessionId: null, lifecycle: "exited" });
+    expect(restored?.sessions["sess-1"].remoteConnectionState).toBeUndefined();
+    // A file an older build already wrote with the placeholder restores the same way.
+    const legacy = structuredClone(saved);
+    legacy.workspaces.default.terminalSessions["sess-1"].backendSessionId = "standby:sess-1";
+    const fromLegacy = deserializeWorkspaceState("default", legacy, []);
+    expect(fromLegacy?.sessions["sess-1"]).toMatchObject({ backendSessionId: null, lifecycle: "exited" });
+    expect(fromLegacy?.sessions["sess-1"].remoteConnectionState).toBeUndefined();
+  });
+
   it("round trips all seven durable native binding fields", () => {
     const state = workspaceState();
     const attachTuple = {

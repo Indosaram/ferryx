@@ -32,7 +32,7 @@ import { hasValidProjectTarget } from "../lib/projectIdentity";
 import { getCachedSshHosts } from "../lib/sshHosts";
 import { getMigratedItem, PROJECTS_STORAGE_KEY } from "../lib/storageKeys";
 import { startSshRecovery } from "../lib/sshRecovery";
-import { canCaptureAuthoritativeProviderSession, continuationOutcomeUnknown, continuationUnknownHeld, holdContinuationUnknown, isIdentityCorrection } from "../lib/agentResume";
+import { canCaptureAuthoritativeProviderSession, continuationOutcomeUnknown, continuationUnknownHeld, holdContinuationUnknown, isAgentReplacement, isEngineAgentType, isIdentityCorrection } from "../lib/agentResume";
 import { getAgentReconnectAffordance } from "../lib/agentResumeAffordance";
 import { getNativeWindowFocused } from "../lib/nativeWindowFocus";
 import { isWindowForegroundFocused } from "../lib/notificationCoordinator";
@@ -992,6 +992,9 @@ export type WorkspaceAction =
       outcome?: AgentOutcome | null;
       kind?: AgentBlockedKind | null;
       observed?: boolean;
+      /// `agentType` is the daemon's settled identity for the pane; only such a report may replace
+      /// an identity the pane already holds.
+      authoritativeIdentity?: boolean;
     }
   | { type: "RESET_AGENT_STATE"; sessionId: string }
   | { type: "MARK_TAB_UNREAD"; tabId: string; observed?: boolean; bell?: boolean }
@@ -1478,6 +1481,7 @@ export function useWorkspaceStore({
           isSnapshot: payload.isSnapshot,
           outcome: payload.outcome,
           kind: payload.kind,
+          authoritativeIdentity: payload.authoritativeIdentity,
         }));
         return;
       }
@@ -1495,6 +1499,7 @@ export function useWorkspaceStore({
         isSnapshot: payload.isSnapshot,
         outcome: payload.outcome,
         kind: payload.kind,
+        authoritativeIdentity: payload.authoritativeIdentity,
       });
       if (
         !stateRef.current.sessions[resolved.sessionId]?.workspaceId.startsWith("daemon:")
@@ -5300,6 +5305,19 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     case "APPLY_PROVIDER_SESSION": {
       const session = state.sessions[action.sessionId];
       if (!session) return state;
+      // The renderer's own probe is keyed off a screen guess. It may fill in a conversation for
+      // the pane's agent, but never one that belongs to a different agent: that would bind the
+      // pane to a conversation its agent cannot resume. An engine-hosted pane (`omo` running
+      // codex) is the one case where the probed agent legitimately differs from the pane's.
+      if (
+        session.agentType
+        && action.agentType
+        && !isEngineAgentType(session.agentType)
+        && isAgentReplacement(session.agentType, action.agentType)
+        && !isIdentityCorrection(session.agentType, action.agentType, action.providerSession)
+      ) {
+        return state;
+      }
       // The freshest answer wins. Keeping the id already on the session is what pinned a pane to
       // the first conversation it ever ran: `/new` rotates the agent's session id in place, and a
       // pane restored from disk always arrives with the previous id already set.
@@ -5400,6 +5418,31 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       const identityBefore = state.sessions[action.sessionId];
       let nextState = state;
       if (
+        identityBefore
+        && action.authoritativeIdentity === true
+        && isAgentReplacement(identityBefore.agentType ?? null, action.agentType ?? null)
+      ) {
+        // The daemon settled a different agent for this pane (claude quit, codex started; or the
+        // first guess came from the screen and the process proved otherwise). The pane follows the
+        // daemon: the old identity and its conversation belong to another program, and keeping
+        // them showed the old agent forever and resumed the wrong one on restore. Its activity
+        // goes with it.
+        const activityBySessionId = { ...state.activityBySessionId };
+        delete activityBySessionId[action.sessionId];
+        nextState = {
+          ...state,
+          activityBySessionId,
+          sessions: {
+            ...state.sessions,
+            [action.sessionId]: {
+              ...identityBefore,
+              agentType: action.agentType as string,
+              agentSessionId: null,
+              providerSession: action.providerSession ?? null,
+            },
+          },
+        };
+      } else if (
         identityBefore
         && isIdentityCorrection(
           identityBefore.agentType ?? null,

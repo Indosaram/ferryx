@@ -159,6 +159,42 @@ pub struct NativeTerminalAgentStatePayload {
     /// What a `blocked` session needs from the user, when the producer said so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<crate::daemon::protocol::AgentBlockedKind>,
+    /// `agent` is the daemon's settled identity for the pane (see
+    /// [`agent_identity_is_authoritative`]). The pane identity follows it: a pane is not bound to
+    /// the first agent it ran (`claude`, then `codex`), and a frontend that kept its first guess
+    /// showed and resumed the wrong agent. Screen guesses never carry this flag.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub authoritative_identity: bool,
+}
+
+/// Whether a daemon frame's `agent` is the pane's settled identity rather than a carried-over or
+/// partial name.
+///
+/// The daemon's process walk is proof of which program runs in the pane (a sighting, a release
+/// that keeps the agent that just exited, a provider session read from the agent's own process).
+/// An agent's own report is proof too. An engine name (`omo`, `pi`) says nothing about the agent
+/// running on top of it, so it settles the identity only from a fresh sighting of that process. An OSC 7501 report's `app` is whatever
+/// string the program chose, so it never settles the identity.
+pub(crate) fn agent_identity_is_authoritative(
+    origin: crate::daemon::protocol::AgentStateOrigin,
+    agent: Option<&str>,
+) -> bool {
+    use crate::daemon::protocol::AgentStateOrigin;
+    let Some(agent) = agent.map(str::trim).filter(|agent| !agent.is_empty()) else {
+        return false;
+    };
+    // An engine name is the hosted agent's container; only a fresh sighting of the engine
+    // process itself (a different program took the pane) may put it in place of another name.
+    if crate::agent_detect::is_engine_owned_identity(agent) {
+        return origin == AgentStateOrigin::ProcessObserved;
+    }
+    match origin {
+        AgentStateOrigin::ProcessObserved
+        | AgentStateOrigin::ProcessReleased
+        | AgentStateOrigin::ProcessDiscovered
+        | AgentStateOrigin::Agent => true,
+        AgentStateOrigin::Protocol | AgentStateOrigin::ManualReset => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3022,6 +3058,7 @@ fn take_native_terminal_events(
                             state_source: None,
                             outcome: None,
                             kind: None,
+                            authoritative_identity: false,
                         },
                     ));
                 }
@@ -3957,6 +3994,7 @@ impl NativeTerminalSurfaceHostState {
                 state_source: None,
                 outcome: None,
                 kind: None,
+                authoritative_identity: false,
             };
             emit_native_terminal_event(
                 app,
@@ -5680,6 +5718,10 @@ impl NativeTerminalSurfaceHostState {
                                             state_source: origin.wire_source(),
                                             outcome,
                                             kind,
+                                            authoritative_identity: agent_identity_is_authoritative(
+                                                origin,
+                                                agent.as_deref(),
+                                            ),
                                         },
                                     ),
                                 );
@@ -7853,6 +7895,24 @@ impl NativeTerminalSurfaceHostState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_settled_daemon_identities_are_authoritative() {
+        use crate::daemon::protocol::AgentStateOrigin as O;
+        assert!(agent_identity_is_authoritative(O::ProcessObserved, Some("codex")));
+        assert!(agent_identity_is_authoritative(O::ProcessReleased, Some("claude")));
+        assert!(agent_identity_is_authoritative(O::ProcessDiscovered, Some("kimi")));
+        assert!(agent_identity_is_authoritative(O::Agent, Some("claude")));
+        // An engine names its container, not the agent on top of it.
+        assert!(!agent_identity_is_authoritative(O::Agent, Some("omo")));
+        assert!(!agent_identity_is_authoritative(O::ProcessReleased, Some("pi")));
+        assert!(agent_identity_is_authoritative(O::ProcessObserved, Some("omo")));
+        // An OSC 7501 app name is the program's own free text.
+        assert!(!agent_identity_is_authoritative(O::Protocol, Some("claude")));
+        assert!(!agent_identity_is_authoritative(O::ManualReset, Some("claude")));
+        assert!(!agent_identity_is_authoritative(O::Agent, None));
+        assert!(!agent_identity_is_authoritative(O::Agent, Some("  ")));
+    }
 
     #[test]
     fn suspended_surface_releases_the_renderer() {
