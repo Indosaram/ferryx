@@ -293,6 +293,8 @@ static ENGINES: LazyLock<Mutex<HashMap<String, Engine>>> = LazyLock::new(Default
 /// two engines on one profile dir, and the second fails CEF initialization.
 static LAUNCHING: Mutex<()> = Mutex::new(());
 static TABS: LazyLock<Mutex<HashMap<String, Tab>>> = LazyLock::new(Default::default);
+/// Wakes [`wait_for_tabs`] when a tab registers.
+static TAB_OPENED: LazyLock<tokio::sync::Notify> = LazyLock::new(Default::default);
 /// An engine told to quit (its last tab closed) whose process may still run: Chromium refuses
 /// a profile dir another live engine holds, so the next engine of that profile waits on the
 /// single [`EngineProcess`] waiter until it exits.
@@ -367,6 +369,19 @@ pub fn is_cef_tab(browser_id: &str) -> bool {
 /// The ids of all open engine tabs.
 pub fn tab_ids() -> Vec<String> {
     TABS.lock().keys().cloned().collect()
+}
+
+/// Returns once at least one engine tab is open; parks while there is none.
+pub async fn wait_for_tabs() {
+    while TABS.lock().is_empty() {
+        TAB_OPENED.notified().await;
+    }
+}
+
+fn insert_tab(browser_id: &str, profile: &str) {
+    TABS.lock().insert(browser_id.to_string(), Tab { profile: profile.to_string(), handle: None });
+    // A stored permit: a waiter that checked just before this insert still wakes.
+    TAB_OPENED.notify_one();
 }
 
 pub fn to_physical(bounds: &LogicalRect, scale: f64) -> PhysicalRect {
@@ -536,10 +551,7 @@ pub fn open(
     visible: bool,
 ) -> Result<(), BrowserError> {
     ensure_running(launch, profile, sink)?;
-    TABS.lock().insert(
-        browser_id.to_string(),
-        Tab { profile: profile.to_string(), handle: None },
-    );
+    insert_tab(browser_id, profile);
     let command = EngineCommand::Open {
         tab: browser_id.to_string(),
         rect: rect.into(),
@@ -688,10 +700,7 @@ fn answer_devtools(id: u32, ok: bool, result: String) {
 
 /// Makes a window the engine opened on its own the window of the Ferryx tab `browser_id`.
 pub fn adopt(profile: &str, browser_id: &str, popup: u32) -> bool {
-    TABS.lock().insert(
-        browser_id.to_string(),
-        Tab { profile: profile.to_string(), handle: None },
-    );
+    insert_tab(browser_id, profile);
     let sent = send(profile, &EngineCommand::Adopt { tab: browser_id.to_string(), popup });
     if !sent {
         TABS.lock().remove(browser_id);
@@ -928,15 +937,14 @@ pub(crate) mod fake {
     /// Runs `handler` as the engine of `profile`, serving `tabs`.
     pub(crate) fn install(profile: &str, tabs: &[&str], handler: Handler) {
         HANDLERS.lock().insert(profile.to_string(), handler);
-        let mut known = TABS.lock();
         for tab in tabs {
-            known.insert((*tab).to_string(), Tab { profile: profile.to_string(), handle: None });
+            insert_tab(tab, profile);
         }
     }
 
     /// Registers `tab` under `profile` while no engine runs for that profile.
     pub(crate) fn orphan_tab(profile: &str, tab: &str) {
-        TABS.lock().insert(tab.to_string(), Tab { profile: profile.to_string(), handle: None });
+        insert_tab(tab, profile);
     }
 
     /// Stops the stand-in of `profile`: its tabs and the calls waiting on it go with it.

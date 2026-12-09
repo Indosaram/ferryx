@@ -428,8 +428,9 @@ const ENGINE_POLL_INTERVAL: Duration = Duration::from_millis(1000);
 /// Keeps `browser_media_state` flowing for Chromium engine tabs, which have no page-world push
 /// channel: every second each open engine tab is asked for one snapshot through the existing
 /// page-script evaluation path, and the answers go through the same throttle as the webview
-/// push. Engine tabs only: a system webview tab pushes its own reports. On a build with no
-/// engine (a test or headless target) this does nothing.
+/// push. Engine tabs only: a system webview tab pushes its own reports. The poll starts with the
+/// first engine tab and parks after the last one closes, so a session without engine tabs never
+/// wakes for it. On a build with no engine (a test or headless target) this does nothing.
 #[cfg(feature = "desktop")]
 pub fn install_engine_media_poller<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -440,12 +441,9 @@ pub fn install_engine_media_poller<R: tauri::Runtime>(
         let mut ticker = tokio::time::interval(ENGINE_POLL_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            crate::browser::cef_engine::wait_for_tabs().await;
             ticker.tick().await;
-            let tabs = crate::browser::cef_engine::tab_ids();
-            if tabs.is_empty() {
-                continue;
-            }
-            for browser_id in tabs {
+            for browser_id in crate::browser::cef_engine::tab_ids() {
                 // A tab the manager already dropped needs no snapshot.
                 if manager.get_state(&browser_id).is_err() {
                     continue;
@@ -786,6 +784,21 @@ mod tests {
         let next = browser_media_control_script(MediaControlAction::Next);
         assert!(next.contains("bridge.dispatch('nexttrack'"));
         assert!(!next.contains("seekto"));
+    }
+
+    #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    #[tokio::test]
+    async fn engine_poll_parks_until_the_first_engine_tab_opens() {
+        use crate::browser::cef_engine::{fake, wait_for_tabs};
+        let poller = tokio::spawn(wait_for_tabs());
+        // Lets the poller reach its park when no other test has an engine tab open.
+        tokio::task::yield_now().await;
+        fake::orphan_tab("media-poll-profile", "media-poll-tab");
+        tokio::time::timeout(std::time::Duration::from_secs(5), poller)
+            .await
+            .expect("the first engine tab wakes the poll")
+            .unwrap();
+        fake::remove("media-poll-profile");
     }
 
     #[test]
