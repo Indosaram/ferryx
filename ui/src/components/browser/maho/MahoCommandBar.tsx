@@ -151,7 +151,10 @@ export type MahoCommandBarProps = {
   onClose: () => void;
   /** An open tab was chosen: switch to it rather than navigate. */
   onSelectOpenTab: (browserId: string) => void;
-  /** `profileId` is set for a private tab's row, so its address never opens outside that profile. */
+  /**
+   * `profileId` is set for a private tab's row, and for any non-tab row chosen over a private tab,
+   * so the address never opens outside that profile.
+   */
   onNavigate: (url: string, target: MahoCommandBarTarget, profileId?: string) => void;
   /** Dispatches an Ask Agent prompt attached to the active browser page. */
   onAskPage?: (prompt: string) => void;
@@ -378,6 +381,8 @@ export function MahoCommandBar({
     inputRef.current?.focus();
   }, []);
 
+  const privateContext = Boolean(activeBrowserId && tabs[activeBrowserId]?.private);
+
   const results = useMemo(
     (): MahoCommandBarResult[] => {
       if (askMode) {
@@ -412,10 +417,10 @@ export function MahoCommandBar({
         history: settings.rememberBrowsingHistory ? history : [],
         settings,
         mode,
-        privateContext: Boolean(activeBrowserId && tabs[activeBrowserId]?.private),
+        privateContext,
       });
     },
-    [activeBrowserId, activePageTitle, activePageUrl, activeSite, askMode, commands, commandsMode, history, matchedSite?.query, mode, query, settings, siteSearch, siteUrl, spaces, tabs, tree.bookmarks],
+    [activePageTitle, activePageUrl, activeSite, askMode, commands, commandsMode, history, matchedSite?.query, mode, privateContext, query, settings, siteSearch, siteUrl, spaces, tabs, tree.bookmarks],
   );
 
   // Opening remembers who had focus and takes it. Kept on `open` alone so a second face
@@ -554,11 +559,15 @@ export function MahoCommandBar({
       onClose();
       return;
     }
-    // Only a private tab's row names a profile; other rows keep the two-argument call.
-    if (row.profileId) onNavigate(row.url, resolved, row.profileId);
+    // A private tab's row names its profile. Over a private tab, a typed address, a search and a
+    // bookmark or history row stay private too, so the address never reaches the default profile.
+    // A normal open tab's row keeps the profile it already lives in.
+    const profileId = row.profileId
+      ?? (privateContext && row.source !== "tab" ? PRIVATE_BROWSER_PROFILE.id : undefined);
+    if (profileId) onNavigate(row.url, resolved, profileId);
     else onNavigate(row.url, resolved);
     onClose();
-  }, [commands, mode, onAskPage, onClose, onNavigate, onSelectOpenTab, typedAddressKey]);
+  }, [commands, mode, onAskPage, onClose, onNavigate, onSelectOpenTab, privateContext, typedAddressKey]);
 
   const handleKeyDown = useCallback((event: ReactKeyboardEvent<HTMLInputElement>) => {
     if (event.nativeEvent.isComposing) return;
