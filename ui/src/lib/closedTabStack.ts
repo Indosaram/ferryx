@@ -23,7 +23,12 @@ export type ClosedFileTab = {
 export type ClosedTab = ClosedBrowserTab | ClosedFileTab;
 
 export type ClosedTabStack = {
-  push(entry: ClosedTab): void;
+  /**
+   * Records a closed tab. With `settled` (the close itself), the entry is pending until that
+   * settles: the tab still exists, so reopening it then would duplicate it.
+   */
+  push(entry: ClosedTab, settled?: Promise<unknown>): void;
+  /** The most recent entry, or null when there is none or its close has not settled yet. */
   pop(): ClosedTab | null;
   /** Withdraws an entry pushed for a close that did not happen (matched by identity). */
   remove(entry: ClosedTab): void;
@@ -67,6 +72,7 @@ function loadPersisted(storage: ClosedTabStorage, limit: number): ClosedTab[] {
 export function createClosedTabStack(limit = 50, storage: ClosedTabStorage | null = null): ClosedTabStack {
   const maxLimit = Math.max(0, limit);
   const entries: ClosedTab[] = storage && maxLimit > 0 ? loadPersisted(storage, maxLimit) : [];
+  const pending = new Set<ClosedTab>();
 
   const persist = () => {
     if (!storage) return;
@@ -78,8 +84,13 @@ export function createClosedTabStack(limit = 50, storage: ClosedTabStorage | nul
   };
 
   return {
-    push(entry: ClosedTab): void {
+    push(entry: ClosedTab, settled?: Promise<unknown>): void {
       if (maxLimit === 0) return;
+      if (settled) {
+        pending.add(entry);
+        const release = () => { pending.delete(entry); };
+        void settled.then(release, release);
+      }
       entries.push(entry);
       while (entries.length > maxLimit) {
         entries.shift();
@@ -88,6 +99,7 @@ export function createClosedTabStack(limit = 50, storage: ClosedTabStorage | nul
     },
     pop(): ClosedTab | null {
       while (entries.length > 0) {
+        if (pending.has(entries[entries.length - 1])) return null;
         const entry = entries.pop()!;
         if (entry.kind === "browser" && !entry.url) {
           continue;
@@ -99,6 +111,7 @@ export function createClosedTabStack(limit = 50, storage: ClosedTabStorage | nul
     },
     remove(entry: ClosedTab): void {
       const index = entries.lastIndexOf(entry);
+      pending.delete(entry);
       if (index < 0) return;
       entries.splice(index, 1);
       persist();

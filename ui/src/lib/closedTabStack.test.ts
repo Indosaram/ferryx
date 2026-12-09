@@ -53,6 +53,23 @@ describe("createClosedTabStack", () => {
     expect(stack.pop()).toBeNull();
   });
 
+  it("holds an entry whose close has not settled", async () => {
+    const stack = createClosedTabStack();
+    const older: ClosedBrowserTab = { kind: "browser", url: "https://example.com/older" };
+    const closing: ClosedBrowserTab = { kind: "browser", url: "https://example.com/closing" };
+    let settle!: () => void;
+    const settled = new Promise<void>((resolve) => { settle = resolve; });
+    stack.push(older);
+    stack.push(closing, settled);
+
+    expect(stack.pop()).toBeNull();
+    expect(stack.size()).toBe(2);
+    settle();
+    await settled;
+    expect(stack.pop()).toEqual(closing);
+    expect(stack.pop()).toEqual(older);
+  });
+
   it("empty-url browser entry is skipped", () => {
     const stack = createClosedTabStack();
 

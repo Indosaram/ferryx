@@ -154,6 +154,44 @@ describe("Maho browser shell parity wiring", () => {
     expect(sharedClosedTabStack().size()).toBe(0);
   });
 
+  it("does not reopen a Mod+W-closed tab before its close has settled", async () => {
+    while (sharedClosedTabStack().pop()) { /* drain the process-wide stack */ }
+    vi.mocked(toast.info).mockClear();
+    const store = seed(1);
+    store.touch("tab-0");
+    let finishClose: () => void = () => {};
+    host.invoke.mockImplementation((command, args) => {
+      if (command === "cmd_browser_close") return new Promise<null>((resolve) => { finishClose = () => resolve(null); });
+      if (command === "cmd_browser_create") {
+        return Promise.resolve({ ...(args as { request: { browserId: string } }).request, url: "https://page-0.test", title: "Page 0" });
+      }
+      return Promise.resolve(null);
+    });
+    render(<Shell store={store} />);
+    await act(async () => {});
+    await act(async () => {
+      shortcut("close-tab");
+    });
+    expect(host.invoke).toHaveBeenCalledWith("cmd_browser_close", expect.anything());
+
+    const reopen = async () => {
+      shortcut("command-bar");
+      const input = screen.getByRole("combobox");
+      fireEvent.change(input, { target: { value: ">reopen closed" } });
+      await act(async () => {
+        fireEvent.keyDown(input, { key: "Enter" });
+      });
+    };
+    await reopen();
+    await vi.waitFor(() => expect(toast.info).toHaveBeenCalledWith("No closed tab to reopen"));
+    expect(host.invoke).not.toHaveBeenCalledWith("cmd_browser_create", expect.anything());
+
+    await act(async () => finishClose());
+    await reopen();
+    await vi.waitFor(() => expect(Object.values(store.getState().tabs).map((tab) => tab.url)).toEqual(["https://page-0.test"]));
+    expect(host.invoke.mock.calls.filter(([command]) => command === "cmd_browser_create")).toHaveLength(1);
+  });
+
   /** Holds `cmd_browser_close` open until the test settles it; every command is recorded. */
   function deferredClose(order: string[] = []) {
     let finishClose: () => void = () => {};
