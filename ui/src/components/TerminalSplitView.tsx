@@ -1285,11 +1285,12 @@ type PaneRendererProps = {
   onCloseBrowserSession?: (browserId: string) => void;
 } & PaneChatProps;
 
-function shallowEqualProps<T extends object>(prev: T, next: T): boolean {
+function shallowEqualProps<T extends object>(prev: T, next: T, ignored?: keyof T): boolean {
   const prevKeys = Object.keys(prev) as Array<keyof T>;
   const nextKeys = Object.keys(next) as Array<keyof T>;
   if (prevKeys.length !== nextKeys.length) return false;
   for (const key of prevKeys) {
+    if (key === ignored) continue;
     if (!Object.is(prev[key], next[key])) return false;
   }
   return true;
@@ -1393,9 +1394,11 @@ function paneContentEqual(a: PaneContent, b: PaneContent): boolean {
 function arePaneRendererPropsEqual(prev: PaneRendererProps, next: PaneRendererProps): boolean {
   if (prev.expandedLeafId !== next.expandedLeafId) return false;
   if (prev.tabVisible || next.tabVisible) {
-    return shallowEqualProps(prev, next);
-  }
-  if (
+    // The activity map is rebuilt on every report for ANY pane of the workspace; a visible branch
+    // compares only its own leaves' entries below, so one pane's title or status re-renders that
+    // pane and leaves its siblings alone.
+    if (!shallowEqualProps(prev, next, "activityBySessionId")) return false;
+  } else if (
     prev.node !== next.node ||
     prev.tab !== next.tab ||
     prev.tabLayout !== next.tabLayout ||
@@ -1436,7 +1439,10 @@ function arePaneRendererPropsEqual(prev: PaneRendererProps, next: PaneRendererPr
   );
 }
 
-const PaneRenderer = React.memo(function PaneRenderer(props: PaneRendererProps) {
+// The inner function is not named PaneRenderer on purpose: a function expression's own name is
+// bound inside its body, so the recursive branches below would render the unmemoized function and
+// re-render every leaf of a split whenever any one of them changed.
+const PaneRenderer = React.memo(function PaneBranch(props: PaneRendererProps) {
   const { node, tab, tabLayout, sessions, path, browserPanesVisible, dropFeedbackLeafId, onNavigateBrowserTab, onReloadBrowserTab } = props;
   if (node.type === "leaf") {
     const rawContent = tabLayout.contentsByLeafId?.[node.leafId];

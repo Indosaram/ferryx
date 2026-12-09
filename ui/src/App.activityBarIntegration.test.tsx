@@ -277,6 +277,7 @@ const workspace = {
 };
 
 const workspaceStoreModule = await import("./state/workspaceStore");
+const { workspaceActivityDouble } = await import("./test/workspaceActivityDouble");
 
 vi.mock("./state/workspaceRuntime", () => ({
   useWorkspaceRuntime: () => ({
@@ -310,8 +311,10 @@ describe("Activity Bar shell integration", () => {
     rdStore.reset();
     vi.clearAllMocks();
 
+    const storeActivity = workspaceActivityDouble(() => workspace.storeState as never);
     vi.spyOn(workspaceStoreModule, "useWorkspaceStore").mockImplementation((() => ({
       state: workspace.storeState,
+      activity: storeActivity,
       agents: [],
       tabActivity: {},
       worktreeActivity: {},
