@@ -286,8 +286,9 @@ pub enum BrowserCliRequest {
         #[serde(default)]
         generation: Option<u64>,
     },
-    /// Dispatches trusted native input (key, text, or viewport click) on a desktop Chromium
-    /// engine tab after one-shot native-capability approval in app chrome.
+    /// Dispatches trusted native input (key, text, or viewport click) on a desktop tab of
+    /// either engine (CDP on a Chromium engine tab, the platform input path on a system
+    /// webview tab) after one-shot native-capability approval in app chrome.
     #[serde(rename_all = "camelCase")]
     NativeInput {
         #[serde(alias = "browser_id")]
@@ -3631,7 +3632,7 @@ async fn execute_request<R: tauri::Runtime>(
         BrowserCliRequest::NativeInput { browser_id, action } => {
             match manager.get_state(&browser_id) {
                 Ok(_) => {
-                    match crate::browser::agent::page::native_input(&browser_id, &action).await {
+                    match crate::browser::agent::page::native_input(app, manager, &browser_id, &action).await {
                         Ok(input_mode) => BrowserCliResponse::NativeInputDispatched {
                             browser_id,
                             input_mode: input_mode.to_string(),

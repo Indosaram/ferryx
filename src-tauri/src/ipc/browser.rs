@@ -90,17 +90,6 @@ pub struct ParsedKeypress {
     pub shift_key: bool,
 }
 
-#[cfg(target_os = "macos")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MacosKeypressSpec {
-    characters: String,
-    key_code: u16,
-    meta_key: bool,
-    ctrl_key: bool,
-    alt_key: bool,
-    shift_key: bool,
-}
-
 fn tokenize_keypress(raw: &str) -> Result<Vec<&str>, BrowserError> {
     if raw.is_empty() {
         return Err(BrowserError::AutomationFailed(
@@ -213,116 +202,6 @@ pub fn parse_keypress(raw: &str) -> Result<ParsedKeypress, BrowserError> {
         alt_key,
         shift_key,
     })
-}
-
-#[cfg(target_os = "macos")]
-fn macos_keypress_spec(keypress: &ParsedKeypress) -> Option<MacosKeypressSpec> {
-    let (characters, key_code) = match keypress.key.as_str() {
-        "ArrowUp" => ('\u{f700}', 126),
-        "ArrowDown" => ('\u{f701}', 125),
-        "ArrowLeft" => ('\u{f702}', 123),
-        "ArrowRight" => ('\u{f703}', 124),
-        "Home" => ('\u{f729}', 115),
-        "End" => ('\u{f72b}', 119),
-        "PageUp" => ('\u{f72c}', 116),
-        "PageDown" => ('\u{f72d}', 121),
-        "Backspace" => ('\u{8}', 51),
-        "Delete" => ('\u{f728}', 117),
-        "Enter" => ('\r', 36),
-        "Escape" => ('\u{1b}', 53),
-        "Tab" => ('\t', 48),
-        _ => return None,
-    };
-
-    Some(MacosKeypressSpec {
-        characters: characters.to_string(),
-        key_code,
-        meta_key: keypress.meta_key,
-        ctrl_key: keypress.ctrl_key,
-        alt_key: keypress.alt_key,
-        shift_key: keypress.shift_key,
-    })
-}
-
-#[cfg(target_os = "macos")]
-async fn dispatch_macos_keypress<R: tauri::Runtime>(
-    webview: &tauri::Webview<R>,
-    keypress: &ParsedKeypress,
-) -> Result<bool, BrowserError> {
-    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
-    use objc2_foundation::{NSPoint, NSString};
-
-    let Some(spec) = macos_keypress_spec(keypress) else {
-        return Ok(false);
-    };
-
-    let mut modifiers = NSEventModifierFlags::empty();
-    if spec.meta_key {
-        modifiers.insert(NSEventModifierFlags::Command);
-    }
-    if spec.ctrl_key {
-        modifiers.insert(NSEventModifierFlags::Control);
-    }
-    if spec.alt_key {
-        modifiers.insert(NSEventModifierFlags::Option);
-    }
-    if spec.shift_key {
-        modifiers.insert(NSEventModifierFlags::Shift);
-    }
-
-    // `with_webview` runs the closure inline only on the main thread; from a tokio worker it
-    // is queued to the event loop, so the outcome must be awaited rather than read at once.
-    let (sender, receiver) = tokio::sync::oneshot::channel::<Result<(), BrowserError>>();
-    webview
-        .with_webview(move |platform_webview| unsafe {
-            // SAFETY: Tauri invokes `with_webview` on this app-owned WebView's UI thread.
-            // The platform handle is a WKWebView on macOS, as in the existing history and
-            // navigation-state bridges above. The retained AppKit events live through both
-            // synchronous responder calls and never escape this closure.
-            let outcome = (|| -> Result<(), BrowserError> {
-                let native: &objc2_web_kit::WKWebView = &*platform_webview.inner().cast();
-                let characters = NSString::from_str(&spec.characters);
-                let location = NSPoint { x: 0.0, y: 0.0 };
-                let key_down = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-                    NSEventType::KeyDown,
-                    location,
-                    modifiers,
-                    0.0,
-                    0,
-                    None,
-                    &characters,
-                    &characters,
-                    false,
-                    spec.key_code,
-                )
-                .ok_or_else(|| BrowserError::AutomationFailed("failed to create native keydown event".into()))?;
-                let key_up = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-                    NSEventType::KeyUp,
-                    location,
-                    modifiers,
-                    0.0,
-                    0,
-                    None,
-                    &characters,
-                    &characters,
-                    false,
-                    spec.key_code,
-                )
-                .ok_or_else(|| BrowserError::AutomationFailed("failed to create native keyup event".into()))?;
-
-                native.keyDown(&key_down);
-                native.keyUp(&key_up);
-                Ok(())
-            })();
-            let _ = sender.send(outcome);
-        })
-        .map_err(|error| BrowserError::AutomationFailed(error.to_string()))?;
-    tokio::time::timeout(std::time::Duration::from_secs(5), receiver)
-        .await
-        .map_err(|_| BrowserError::AutomationFailed("native key dispatch timed out".into()))?
-        .map_err(|_| BrowserError::AutomationFailed("native key dispatch did not execute".into()))??;
-
-    Ok(true)
 }
 
 /// The page script for an action that addresses no element (keypress, window scroll, typing
@@ -603,38 +482,6 @@ mod automation_tests {
                 shift_key: true,
             }
         );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_keypress_spec_preserves_navigation_editing_and_modifiers() {
-        let meta_left = macos_keypress_spec(&parse_keypress("Meta+ArrowLeft").unwrap())
-            .expect("map Meta+ArrowLeft");
-        assert_eq!(meta_left.characters, '\u{f702}'.to_string());
-        assert_eq!(meta_left.key_code, 123);
-        assert!(meta_left.meta_key);
-
-        let ctrl_shift_right =
-            macos_keypress_spec(&parse_keypress("Ctrl+Shift+ArrowRight").unwrap())
-                .expect("map Ctrl+Shift+ArrowRight");
-        assert_eq!(ctrl_shift_right.characters, '\u{f703}'.to_string());
-        assert_eq!(ctrl_shift_right.key_code, 124);
-        assert!(ctrl_shift_right.ctrl_key);
-        assert!(ctrl_shift_right.shift_key);
-
-        let alt_backspace = macos_keypress_spec(&parse_keypress("Alt+Backspace").unwrap())
-            .expect("map Alt+Backspace");
-        assert_eq!(alt_backspace.characters, '\u{8}'.to_string());
-        assert_eq!(alt_backspace.key_code, 51);
-        assert!(alt_backspace.alt_key);
-
-        let meta_delete =
-            macos_keypress_spec(&parse_keypress("Meta+Delete").unwrap()).expect("map Meta+Delete");
-        assert_eq!(meta_delete.characters, '\u{f728}'.to_string());
-        assert_eq!(meta_delete.key_code, 117);
-        assert!(meta_delete.meta_key);
-
-        assert!(macos_keypress_spec(&parse_keypress("ñ").unwrap()).is_none());
     }
 
     #[test]
@@ -5048,61 +4895,6 @@ pub async fn cmd_browser_automation_act<R: tauri::Runtime>(
     browser_automation_act(app, manager.inner(), request).await
 }
 
-/// The CDP calls of one trusted keypress in a WebView2 tab: the same `Input.dispatchKeyEvent`
-/// key-down and key-up a Chromium engine tab gets.
-#[cfg(any(target_os = "windows", test))]
-fn windows_keypress_messages(keypress: &ParsedKeypress) -> Vec<(&'static str, String)> {
-    crate::browser::agent::cdp::key_events(keypress)
-        .into_iter()
-        .map(|event| ("Input.dispatchKeyEvent", event.to_string()))
-        .collect()
-}
-
-/// Sends a trusted keypress to a WebView2 tab through its DevTools protocol, in order, and
-/// waits for the last call. WebView2 runs the calls on its UI thread.
-#[cfg(target_os = "windows")]
-async fn dispatch_windows_keypress<R: tauri::Runtime>(
-    webview: &tauri::Webview<R>,
-    keypress: &ParsedKeypress,
-) -> Result<(), BrowserError> {
-    use crate::browser::bridge::windows::cdp_chain;
-    let messages = windows_keypress_messages(keypress);
-    let (sender, receiver) = tokio::sync::oneshot::channel::<Result<(), String>>();
-    webview
-        .with_webview(move |platform| match unsafe { platform.controller().CoreWebView2() } {
-            Ok(core) => cdp_chain(
-                core,
-                messages.into_iter().map(|message| (message, None)).collect(),
-                Box::new(move |result| {
-                    let _ = sender.send(result);
-                }),
-            ),
-            Err(error) => {
-                let _ = sender.send(Err(error.to_string()));
-            }
-        })
-        .map_err(|error| BrowserError::AutomationFailed(error.to_string()))?;
-    tokio::time::timeout(std::time::Duration::from_secs(5), receiver)
-        .await
-        .map_err(|_| BrowserError::AutomationFailed("the keypress timed out in WebView2".into()))?
-        .map_err(|_| BrowserError::AutomationFailed("the keypress was cancelled".into()))?
-        .map_err(BrowserError::AutomationFailed)
-}
-
-/// Linux has no trusted key injection either: the only remaining path is the
-/// synthetic `KeyboardEvent` built by `automation_script`, and an untrusted
-/// event (`isTrusted === false`) triggers no default action - no text
-/// insertion, no form submit, no scrolling - so the command used to report
-/// success while doing nothing. Refuse it instead of lying. A real fix needs
-/// the platform's native key injection (`webkit2gtk` `send_key_event`).
-#[cfg(any(target_os = "linux", test))]
-fn linux_keypress_capability() -> Result<(), IpcError> {
-    Err(IpcError::new(
-        crate::ipc::error::IpcErrorCode::Unsupported,
-        "Trusted browser keypress automation is unavailable on Linux",
-    ))
-}
-
 pub async fn browser_automation_act<R: tauri::Runtime>(
     app: AppHandle<R>,
     manager: &Arc<BrowserManager>,
@@ -5161,10 +4953,6 @@ async fn dispatch_untargeted_act<R: tauri::Runtime>(
     manager.assert_automation_generation(&request.browser_id, request.generation)?;
     // A Chromium engine tab has trusted key input on every platform.
     let engine_tab = crate::browser::agent::page::is_engine_tab(&request.browser_id);
-    #[cfg(target_os = "linux")]
-    if !engine_tab && matches!(request.action, BrowserAutomationAction::Keypress { .. }) {
-        linux_keypress_capability()?;
-    }
     if engine_tab {
         if !crate::browser::agent::page::trusted_act(&request.browser_id, &request.action).await? {
             let script = automation_script(&request.action)?;
@@ -5175,33 +4963,52 @@ async fn dispatch_untargeted_act<R: tauri::Runtime>(
         }
         return Ok(());
     }
+    // A system webview tab takes the platform's trusted input (`trusted_input`) where its act
+    // uses it: AppKit events on macOS, WebView2's DevTools `Input.*` on Windows, GDK events
+    // on Linux.
+    if dispatch_untargeted_trusted(app, manager, request).await? {
+        return Ok(());
+    }
     let state = manager.get_state(&request.browser_id)?;
     let webview = app
         .get_webview(&state.webview_label)
         .ok_or_else(|| BrowserError::WebviewNotFound(state.webview_label.clone()))?;
-
-    #[cfg(target_os = "macos")]
-    if let BrowserAutomationAction::Keypress { key } = &request.action {
-        let keypress = parse_keypress(key)?;
-        crate::browser::agent::service::recheck_act(&request.browser_id)?;
-        if dispatch_macos_keypress(&webview, &keypress).await? {
-            return Ok(());
-        }
-    }
-    // WebView2 is Chromium: its DevTools protocol takes the same trusted key events.
-    #[cfg(target_os = "windows")]
-    if let BrowserAutomationAction::Keypress { key } = &request.action {
-        let keypress = parse_keypress(key)?;
-        crate::browser::agent::service::recheck_act(&request.browser_id)?;
-        dispatch_windows_keypress(&webview, &keypress).await?;
-        return Ok(());
-    }
-
     let script = automation_script(&request.action)?;
     crate::browser::agent::service::recheck_act(&request.browser_id)?;
     let result = eval_webview(webview, script).await?;
     parse_type_refusal(request, &result)?;
     Ok(())
+}
+
+/// The trusted form of an untargeted act on a system webview tab. `Ok(false)` leaves it to the
+/// page script: a scroll, an action this platform's act keeps page-side, or (macOS) a key with no
+/// key code on the US layout, which keeps the page-side keypress it always had.
+async fn dispatch_untargeted_trusted<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    request: &BrowserAutomationRequest,
+) -> Result<bool, IpcError> {
+    use crate::browser::agent::trusted_input::{act_uses_trusted, Step, StepKind};
+    use crate::browser::agent::{observe, page, service};
+    match &request.action {
+        BrowserAutomationAction::Keypress { key } if act_uses_trusted(StepKind::Key) => {
+            let step = Step::Key(parse_keypress(key)?);
+            match page::dispatch_trusted(app, manager, &request.browser_id, step).await {
+                Ok(()) => Ok(true),
+                Err(BrowserError::PlatformUnsupported(_)) if cfg!(target_os = "macos") => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        }
+        BrowserAutomationAction::Type { reference: None, text } if act_uses_trusted(StepKind::InsertText) => {
+            // Typing at the current focus never writes into a password field.
+            service::recheck_act(&request.browser_id)?;
+            let check = observe::focused_credential_check_script().to_string();
+            observe::parse_act(&page::eval(app, manager, &request.browser_id, check).await?)?;
+            page::dispatch_trusted(app, manager, &request.browser_id, Step::InsertText(text.clone())).await?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// A type into an untargeted field reports a refused password field in-band. Reading the
@@ -6639,7 +6446,7 @@ mod tests {
         // Literal CDP params, so the test fails if the message builder and the event builder
         // drift together (both used to share one implementation).
         let enter = super::parse_keypress("Enter").unwrap();
-        let sent: Vec<(&str, serde_json::Value)> = super::windows_keypress_messages(&enter)
+        let sent: Vec<(&str, serde_json::Value)> = crate::browser::agent::trusted_input::windows::messages(&crate::browser::agent::trusted_input::Step::Key(enter))
             .into_iter()
             .map(|(method, params)| (method, serde_json::from_str(&params).unwrap()))
             .collect();
@@ -6664,7 +6471,7 @@ mod tests {
         // A shortcut types nothing: the key goes down raw.
         let select_all = super::parse_keypress("Control+a").unwrap();
         let down: serde_json::Value =
-            serde_json::from_str(&super::windows_keypress_messages(&select_all)[0].1).unwrap();
+            serde_json::from_str(&crate::browser::agent::trusted_input::windows::messages(&crate::browser::agent::trusted_input::Step::Key(select_all))[0].1).unwrap();
         assert_eq!(down["type"], "rawKeyDown");
         assert_eq!(down["windowsVirtualKeyCode"], 65);
         assert!(down.get("text").is_none());
@@ -6675,13 +6482,6 @@ mod tests {
         assert!(super::remote_snapshot_is_text(Some(&serde_json::json!({ "mode": "text" }))));
         assert!(!super::remote_snapshot_is_text(Some(&serde_json::json!({ "mode": "elements" }))));
         assert!(!super::remote_snapshot_is_text(None));
-    }
-
-    #[test]
-    fn linux_keypress_returns_typed_unsupported() {
-        let error =
-            super::linux_keypress_capability().expect_err("no trusted Linux input adapter");
-        assert_eq!(error.code, crate::ipc::error::IpcErrorCode::Unsupported);
     }
 
     #[test]
