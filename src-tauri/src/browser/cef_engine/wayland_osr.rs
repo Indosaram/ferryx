@@ -221,15 +221,13 @@ unsafe extern "C" fn handle_global(
     let bound = unsafe { &mut *(data as *mut Bound) };
     // SAFETY: the compositor always sends a NUL-terminated interface name.
     let Ok(name_str) = unsafe { CStr::from_ptr(interface) }.to_str() else { return };
-    // SAFETY: only the addresses of libwayland's (and our) interface tables are taken.
-    let (slot, iface, wanted) = unsafe {
-        match name_str {
-            "wl_compositor" => (&mut bound.compositor, &raw const wl_compositor_interface, 4),
-            "wl_subcompositor" => (&mut bound.subcompositor, &raw const wl_subcompositor_interface, 1),
-            "wl_shm" => (&mut bound.shm, &raw const wl_shm_interface, 1),
-            "wp_viewporter" => (&mut bound.viewporter, &raw const WP_VIEWPORTER.0, 1),
-            _ => return,
-        }
+    // Only the addresses of libwayland's (and our) interface tables are taken.
+    let (slot, iface, wanted) = match name_str {
+        "wl_compositor" => (&mut bound.compositor, &raw const wl_compositor_interface, 4),
+        "wl_subcompositor" => (&mut bound.subcompositor, &raw const wl_subcompositor_interface, 1),
+        "wl_shm" => (&mut bound.shm, &raw const wl_shm_interface, 1),
+        "wp_viewporter" => (&mut bound.viewporter, &raw const WP_VIEWPORTER.0, 1),
+        _ => return,
     };
     if !slot.is_null() {
         return;

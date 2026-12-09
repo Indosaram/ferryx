@@ -199,7 +199,7 @@ impl Offscreen {
             self.view_height = height;
             return vec![WireRect { x: 0, y: 0, width: width as i32, height: height as i32 }];
         }
-        let rects: Vec<WireRect> = dirty.iter().map(|rect| wire_rect(*rect)).collect();
+        let rects: Vec<WireRect> = dirty.iter().map(wire_rect).collect();
         let rects = wire::normalize(&rects, width, height);
         copy_rects(&mut self.view, source, width as usize * 4, width as usize * 4, &rects);
         rects
@@ -290,7 +290,7 @@ impl Offscreen {
     }
 }
 
-fn wire_rect(rect: Rect) -> WireRect {
+fn wire_rect(rect: &Rect) -> WireRect {
     WireRect { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
 }
 
@@ -748,7 +748,7 @@ wrap_render_handler! {
             let (Some(browser), Some(bounds)) = (browser, character_bounds) else { return };
             let Some(last) = bounds.last() else { return };
             if let Some(Key::Tab(tab)) = key_of(browser) {
-                emit(Event::OsrCaret { tab, rect: wire_rect(last.clone()) });
+                emit(Event::OsrCaret { tab, rect: wire_rect(last) });
             }
         }
     }
