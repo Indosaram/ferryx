@@ -1,3 +1,4 @@
+pub mod direct_path;
 pub mod discovery;
 #[cfg(feature = "signaling")]
 pub mod signaling;

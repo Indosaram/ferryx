@@ -28,7 +28,7 @@ use ferryx_rd_proto::{
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use ferryx_rd_proto::{ClipboardSyncDirection, ClipboardSyncOrigin, ClipboardSyncUpdate};
 use ferryx_rd_proto::{
-    GuestPermissions, PairingTrust, PairingTrustGrant, SecureAttentionResponse, SessionEndReason,
+    DirectPathSwitch, GuestPermissions, PairingTrust, PairingTrustGrant, SecureAttentionResponse, SessionEndReason,
     SessionEnded,
 };
 use openssl::base64;
@@ -3629,6 +3629,8 @@ mod transport_recovery_tests;
 mod udp_input;
 #[path = "udp_recovery.rs"]
 mod udp_recovery;
+#[path = "direct_path.rs"]
+mod direct_path;
 
 type RestartFactory = Arc<dyn Fn(&StreamRestart) -> Arc<dyn MediaSource> + Send + Sync>;
 
@@ -3680,6 +3682,7 @@ fn host_guest_capabilities() -> Capabilities {
         | Capabilities::AUDIO_SOURCE_TIME
         | Capabilities::AUDIO_OPUS
         | Capabilities::CLOCK_CORRELATION
+        | Capabilities::DIRECT_PATH
         | Capabilities::INPUT_ECHO;
     #[cfg(target_os = "windows")]
     {
@@ -4525,6 +4528,9 @@ impl HostServer {
         let mut c2h_cipher = None;
         let mut h2c_cipher = None;
         let mut udp_peer = None;
+        let mut direct_path = direct_path::DirectPathHost::default();
+        // The sender thread's destination, shared so a direct path switch moves its media.
+        let mut sender_peer: Option<Arc<Mutex<SocketAddr>>> = None;
         let mut input_order = ferryx_rd_proto::InputOrder::default();
         let mut media_receiver: Option<Receiver<MediaEvent>> = None;
         #[cfg(not(all(target_os = "linux", test)))]
@@ -5070,6 +5076,47 @@ impl HostServer {
                     if udp_peer.is_none() {
                         self.discover_udp_peer(tcp_peer, &mut udp_peer, c2h_cipher.as_mut())?;
                     }
+                    if direct_path.answering() {
+                        let answer = direct_path.poll_answer(
+                            &self.udp_socket,
+                            &mut self
+                                .udp_recovery
+                                .lock()
+                                .expect("UDP recovery routes poisoned"),
+                            ferryx_rd_net::direct_path::stun_servers_nonblocking,
+                            Instant::now(),
+                        )?;
+                        if let Some(answer) = answer {
+                            send_tcp_control(
+                                &mut stream,
+                                ControlMessage::DirectPathCandidates(answer),
+                            )?;
+                        }
+                    }
+                    if let (Some(tunnel), Some(cipher)) = (udp_peer, c2h_cipher.as_mut()) {
+                        if let Some((direct, candidate_index)) =
+                            self.discover_direct_path(&direct_path, cipher, Instant::now())?
+                        {
+                            self.udp_recovery
+                                .lock()
+                                .expect("UDP recovery routes poisoned")
+                                .register(direct);
+                            udp_peer = Some(direct);
+                            if let Some(shared) = &sender_peer {
+                                *shared.lock().expect("sender peer poisoned") = direct;
+                            }
+                            let token = direct_path.switched(tunnel);
+                            info!(%tunnel, %direct, "media moved to a direct UDP path");
+                            send_tcp_control(
+                                &mut stream,
+                                ControlMessage::DirectPathSwitch(DirectPathSwitch {
+                                    token,
+                                    direct: true,
+                                    candidate_index,
+                                }),
+                            )?;
+                        }
+                    }
                     // One reader and one c2h cipher serve every registered-peer
                     // datagram type, so NACKs and input batches cannot steal each
                     // other's packets or advance the replay window separately.
@@ -5095,6 +5142,8 @@ impl HostServer {
                             let mut receiver = media_receiver.take().unwrap();
                             let udp_socket = self.udp_socket.try_clone()?;
                             let mut cipher = h2c_cipher.take().ok_or(SessionError::PreAuth)?;
+                            let shared_peer = Arc::new(Mutex::new(peer));
+                            sender_peer = Some(Arc::clone(&shared_peer));
                             let mut pixel_width = stream_dims.0;
                             let mut pixel_height = stream_dims.1;
                             let (stx, srx) = mpsc::channel();
@@ -5148,6 +5197,7 @@ impl HostServer {
                                     sender.trace.as_ref().map_or(0, |t| t.time(session_origin));
                                 info!(%peer, "Starting UDP sender thread");
                                 loop {
+                                    let peer = *shared_peer.lock().expect("sender peer poisoned");
                                     sender.bitrate =
                                         transport_bitrate.load(Ordering::Acquire) as u32;
                                     sender.recovery.enabled = recovery_enabled;
@@ -5196,17 +5246,19 @@ impl HostServer {
                                             warn!(%error, "Failed to send macOS audio over UDP");
                                         }
                                     }
-                                    if sender
-                                        .pending
-                                        .as_ref()
-                                        .is_some_and(|pending| Instant::now() >= pending.next_at)
-                                    {
+                                    for _ in 0..MAX_BURSTS_PER_WAKE {
+                                        if !sender.pending.as_ref().is_some_and(|pending| {
+                                            Instant::now() >= pending.next_at
+                                        }) {
+                                            break;
+                                        }
                                         if let Err(error) =
                                             sender.send_video_burst(&udp_socket, peer, &mut cipher)
                                         {
                                             warn!(%error, "video burst dropped; recovering reference chain");
                                             queued_video.clear();
                                             sender.invalidate_reference(&sender_pipeline);
+                                            break;
                                         }
                                     }
                                     sender.request_recovery(&sender_pipeline, Instant::now());
@@ -5974,6 +6026,36 @@ impl HostServer {
                             ControlMessage::RttPing(probe) => {
                                 send_tcp_control(&mut stream, ControlMessage::RttPong(probe))?
                             }
+                            ControlMessage::DirectPathOffer(offer) => {
+                                // Starts resolving the STUN servers before the answer needs them.
+                                let _ = ferryx_rd_net::direct_path::stun_servers_nonblocking();
+                                if let Some(refused) =
+                                    direct_path.offer(offer, &self.udp_socket, Instant::now())
+                                {
+                                    send_tcp_control(
+                                        &mut stream,
+                                        ControlMessage::DirectPathCandidates(refused),
+                                    )?
+                                }
+                            }
+                            ControlMessage::DirectPathSwitch(DirectPathSwitch {
+                                token,
+                                direct: false,
+                                ..
+                            }) => {
+                                if let Some(tunnel) = direct_path.revert(token) {
+                                    if let Some(direct) = udp_peer.replace(tunnel) {
+                                        self.udp_recovery
+                                            .lock()
+                                            .expect("UDP recovery routes poisoned")
+                                            .remove(direct);
+                                    }
+                                    if let Some(shared) = &sender_peer {
+                                        *shared.lock().expect("sender peer poisoned") = tunnel;
+                                    }
+                                    warn!(%tunnel, "client found no direct UDP path; media back on the tunnel");
+                                }
+                            }
                             ControlMessage::SecureAttentionRequest(request) => {
                                 let result = self.guests.secure_attention(
                                     active_guest.as_ref().ok_or(SessionError::PreAuth)?,
@@ -6531,14 +6613,50 @@ impl HostServer {
                 warn!(%error, "Host diagnostic dump failed");
             }
         }
-        if let Some(peer) = udp_peer {
-            self.udp_recovery
+        {
+            let mut routes = self
+                .udp_recovery
                 .lock()
-                .expect("UDP recovery routes poisoned")
-                .remove(peer);
+                .expect("UDP recovery routes poisoned");
+            for peer in udp_peer.into_iter().chain(direct_path.tunnel()) {
+                routes.remove(peer);
+            }
         }
         debug!(?state, "session closed");
         result
+    }
+
+    /// The first authenticated probe for the current direct path offer, from an offered client
+    /// IP, with the host candidate index it names.
+    fn discover_direct_path(
+        &self,
+        direct: &direct_path::DirectPathHost,
+        cipher: &mut DatagramCipher,
+        now: Instant,
+    ) -> Result<Option<(SocketAddr, u8)>, SessionError> {
+        if !direct.pending(now) {
+            return Ok(None);
+        }
+        let mut routes = self
+            .udp_recovery
+            .lock()
+            .expect("UDP recovery routes poisoned");
+        for _ in 0..MAX_UDP_DISCOVERY_BURST {
+            let Some((packet, peer)) =
+                routes.discovery_from(&self.udp_socket, direct.client_ips())?
+            else {
+                return Ok(None);
+            };
+            if packet.len() < ENCRYPTED_DATAGRAM_OVERHEAD {
+                continue;
+            }
+            if let Ok((header, payload)) = cipher.open_datagram(&packet) {
+                if let Some(index) = direct.accept_probe(header.packet_type, &payload) {
+                    return Ok(Some((peer, index)));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn discover_udp_peer(
@@ -6721,6 +6839,23 @@ fn request_forced_idr(
             Ok(false)
         }
     })
+}
+
+/// Pacing debt a late wakeup may repay at once. Sleeps cannot end sooner than the OS timer
+/// period (1 ms on Windows even with `timeBeginPeriod(1)`), while a burst interval at tens of
+/// Mbit/s is a fraction of that. Scheduling the next burst from the previous deadline instead of
+/// from `now` keeps that lateness as credit, so the sender reaches its configured rate rather
+/// than one burst per timer tick; the bound keeps a long stall from turning into a line-rate
+/// flood.
+const PACING_CREDIT: Duration = Duration::from_millis(2);
+
+/// Most bursts sent back to back in one wakeup while repaying pacing debt, so NACK,
+/// cursor and stop handling still run between them.
+const MAX_BURSTS_PER_WAKE: usize = 16;
+
+fn paced_next(previous: Instant, now: Instant, interval: Duration) -> Instant {
+    let floor = now.checked_sub(PACING_CREDIT).unwrap_or(now);
+    previous.max(floor) + interval
 }
 
 fn video_expired(frame: &VideoFrame, now: Instant) -> bool {
@@ -7040,8 +7175,11 @@ impl UdpSender {
         let sent_bytes = (end - pending.index) * self.budget.max_udp_payload_bytes;
         pending.index = end;
         if end < chunks {
-            pending.next_at =
-                Instant::now() + self.burst_interval(sent_bytes, pending.frame.data.len());
+            pending.next_at = paced_next(
+                pending.next_at,
+                Instant::now(),
+                self.burst_interval(sent_bytes, pending.frame.data.len()),
+            );
             self.pending = Some(pending);
             return Ok(());
         }
@@ -7058,11 +7196,14 @@ impl UdpSender {
                     &parity.encode()?,
                 )?;
             }
-            pending.next_at = Instant::now()
-                + self.burst_interval(
+            pending.next_at = paced_next(
+                pending.next_at,
+                Instant::now(),
+                self.burst_interval(
                     self.burst_packets() * self.budget.max_udp_payload_bytes,
                     pending.frame.data.len(),
-                );
+                ),
+            );
             self.pending = Some(pending);
             return Ok(());
         }
@@ -8894,6 +9035,61 @@ mod tests {
         };
         assert!(smaller.burst_packets() < sender.burst_packets());
         assert!(smaller.burst_interval(1200, 0) > sender.burst_interval(1200, 0));
+    }
+
+    #[test]
+    fn pacing_keeps_late_wakeups_as_bounded_credit() {
+        let start = Instant::now();
+        let interval = Duration::from_micros(250);
+        // On time: the next burst follows the previous deadline.
+        assert_eq!(paced_next(start, start, interval), start + interval);
+        // A 1 ms timer tick late: the next deadline is still the previous one plus the interval,
+        // so the following wakeup owes several bursts instead of losing the time.
+        let late = start + Duration::from_millis(1);
+        assert_eq!(paced_next(start, late, interval), start + interval);
+        // A long stall repays at most PACING_CREDIT.
+        let stalled = start + Duration::from_millis(50);
+        assert_eq!(
+            paced_next(start, stalled, interval),
+            stalled - PACING_CREDIT + interval
+        );
+    }
+
+    #[test]
+    fn pacing_reaches_the_configured_rate_with_millisecond_wakeups() {
+        // Simulates a sender whose sleeps all round up to 1 ms (Windows timer period) at
+        // 60 Mbit/s with the 4x catch-up rate. The old `now + interval` rule capped the sender
+        // at one burst per tick; the credit rule must deliver the paced rate.
+        let sender = UdpSender {
+            send_capacity: 4 * 1024 * 1024,
+            bitrate: 60_000_000,
+            budget: SenderBudget::for_udp_payload_bytes(QUIC_TUNNEL_MAX_UDP_PAYLOAD_BYTES),
+            ..Default::default()
+        };
+        let burst_bytes = sender.burst_packets() * sender.budget.max_udp_payload_bytes;
+        let interval = sender.burst_interval(burst_bytes, 0);
+        let origin = Instant::now();
+        let mut next_at = origin;
+        let mut sent = 0usize;
+        let tick = Duration::from_millis(1);
+        for wake in 1..=100u32 {
+            let now = origin + tick * wake;
+            for _ in 0..MAX_BURSTS_PER_WAKE {
+                if now < next_at {
+                    break;
+                }
+                sent += burst_bytes;
+                next_at = paced_next(next_at, now, interval);
+            }
+        }
+        let achieved_bps = sent as f64 * 8.0 / 0.1;
+        let paced_bps = burst_bytes as f64 * 8.0 / interval.as_secs_f64();
+        let one_burst_per_tick_bps = burst_bytes as f64 * 8.0 / tick.as_secs_f64();
+        assert!(paced_bps > one_burst_per_tick_bps * 2.0, "test premise: rate above the old cap");
+        assert!(
+            achieved_bps > paced_bps * 0.95,
+            "achieved {achieved_bps} of paced {paced_bps}"
+        );
     }
 
     #[test]

@@ -1,0 +1,362 @@
+//! Addresses a direct media path can be offered on: this machine's interface addresses, and the
+//! public (server-reflexive) address a STUN server sees for a UDP socket, which lets peers behind
+//! different NATs reach each other once both sides have sent toward the other.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use ferryx_rd_proto::MAX_DIRECT_PATH_CANDIDATES;
+
+/// Unicast IPv4 addresses of this machine's up interfaces, most likely to be reachable first:
+/// private LAN ranges, then CGNAT-range overlays (Tailscale and similar), then any other
+/// address. Loopback, link-local, unspecified, broadcast and multicast addresses never qualify.
+/// The list is capped at [`MAX_DIRECT_PATH_CANDIDATES`] and empty when interfaces cannot be read.
+pub fn local_ipv4_candidates() -> Vec<Ipv4Addr> {
+    let addresses = match if_addrs::get_if_addrs() {
+        Ok(interfaces) => interfaces
+            .into_iter()
+            .filter_map(|interface| match interface.ip() {
+                IpAddr::V4(ip) => Some(ip),
+                IpAddr::V6(_) => None,
+            })
+            .collect(),
+        Err(error) => {
+            tracing::debug!(%error, "cannot enumerate interfaces for a direct media path");
+            Vec::new()
+        }
+    };
+    rank_ipv4_candidates(addresses)
+}
+
+/// Filters, orders and caps `addresses` as [`local_ipv4_candidates`] does.
+pub fn rank_ipv4_candidates(addresses: impl IntoIterator<Item = Ipv4Addr>) -> Vec<Ipv4Addr> {
+    let mut ranked: Vec<(u8, Ipv4Addr)> = addresses
+        .into_iter()
+        .filter(|ip| {
+            !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_unspecified()
+                && !ip.is_broadcast()
+                && !ip.is_multicast()
+                && !ip.is_documentation()
+        })
+        .map(|ip| (rank(ip), ip))
+        .collect();
+    ranked.sort();
+    ranked.dedup_by_key(|(_, ip)| *ip);
+    ranked
+        .into_iter()
+        .map(|(_, ip)| ip)
+        .take(MAX_DIRECT_PATH_CANDIDATES)
+        .collect()
+}
+
+fn rank(ip: Ipv4Addr) -> u8 {
+    let [a, b, ..] = ip.octets();
+    if ip.is_private() {
+        0
+    } else if a == 100 && (64..128).contains(&b) {
+        1
+    } else {
+        2
+    }
+}
+
+/// Set to `reflexive` to offer only STUN-discovered public addresses, to check NAT traversal
+/// between machines that could also reach each other on a shared network.
+pub const CANDIDATES_ENV: &str = "FERRYX_RD_DIRECT_PATH_CANDIDATES";
+
+/// Whether interface addresses are left out of offers (see [`CANDIDATES_ENV`]).
+pub fn reflexive_only() -> bool {
+    std::env::var(CANDIDATES_ENV).is_ok_and(|value| value.trim() == "reflexive")
+}
+
+/// Overrides the STUN servers (comma-separated `host:port`); an empty value turns reflexive
+/// candidates off.
+pub const STUN_SERVERS_ENV: &str = "FERRYX_RD_STUN_SERVERS";
+/// The same public servers the paired-host direct path already uses.
+const DEFAULT_STUN_SERVERS: [&str; 2] = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
+/// How long resolved STUN server addresses are reused.
+const STUN_RESOLVE_TTL: Duration = Duration::from_secs(600);
+
+/// The configured STUN server names.
+pub fn stun_server_names() -> Vec<String> {
+    match std::env::var(STUN_SERVERS_ENV) {
+        Ok(value) => value
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Err(_) => DEFAULT_STUN_SERVERS.map(str::to_owned).to_vec(),
+    }
+}
+
+/// IPv4 addresses of `names`; names that do not resolve are skipped. Blocks on DNS.
+pub fn resolve_stun_servers(names: &[String]) -> Vec<SocketAddr> {
+    let mut servers: Vec<SocketAddr> = names
+        .iter()
+        .filter_map(|name| match name.to_socket_addrs() {
+            Ok(mut addresses) => addresses.find(SocketAddr::is_ipv4),
+            Err(error) => {
+                tracing::debug!(%name, %error, "STUN server does not resolve");
+                None
+            }
+        })
+        .collect();
+    servers.dedup();
+    servers
+}
+
+struct StunCache {
+    resolved: Option<(Instant, Vec<SocketAddr>)>,
+    resolving: bool,
+}
+
+static STUN_CACHE: Mutex<StunCache> = Mutex::new(StunCache {
+    resolved: None,
+    resolving: false,
+});
+
+/// The configured STUN servers without blocking: `None` until a background resolution (started
+/// by the first call, and again once the result is [`STUN_RESOLVE_TTL`] old) has finished.
+pub fn stun_servers_nonblocking() -> Option<Vec<SocketAddr>> {
+    let mut cache = STUN_CACHE.lock().ok()?;
+    let fresh = cache
+        .resolved
+        .as_ref()
+        .is_some_and(|(at, _)| at.elapsed() < STUN_RESOLVE_TTL);
+    if !fresh && !cache.resolving {
+        cache.resolving = true;
+        let spawned = std::thread::Builder::new()
+            .name("ferryx-rd-stun-resolve".into())
+            .spawn(|| {
+                let servers = resolve_stun_servers(&stun_server_names());
+                if let Ok(mut cache) = STUN_CACHE.lock() {
+                    cache.resolved = Some((Instant::now(), servers));
+                    cache.resolving = false;
+                }
+            });
+        if spawned.is_err() {
+            cache.resolving = false;
+        }
+    }
+    cache.resolved.as_ref().map(|(_, servers)| servers.clone())
+}
+
+/// A fresh STUN transaction id.
+pub fn stun_transaction_id() -> [u8; 12] {
+    let mut id = [0_u8; 12];
+    if openssl::rand::rand_bytes(&mut id).is_err() {
+        // Only matching replies to requests depends on it; a clock-derived id still does that.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        id.copy_from_slice(&nanos.to_le_bytes()[..12]);
+    }
+    id
+}
+
+/// An RFC 5389 binding request for `transaction_id`.
+pub fn stun_request(transaction_id: [u8; 12]) -> [u8; 20] {
+    crate::stun::binding_request(transaction_id)
+}
+
+/// The mapped address in a binding response to `transaction_id`, if `data` is one.
+pub fn stun_mapped_address(data: &[u8], transaction_id: [u8; 12]) -> Option<SocketAddr> {
+    crate::stun::parse_binding_response(data, transaction_id).ok()
+}
+
+/// Asks every server in `servers` from `socket` (unconnected) and returns the first mapped
+/// address, waiting at most `wait`. Other datagrams arriving meanwhile are discarded. Blocks.
+pub fn query_reflexive(
+    socket: &UdpSocket,
+    servers: &[SocketAddr],
+    wait: Duration,
+) -> Option<SocketAddr> {
+    if servers.is_empty() {
+        return None;
+    }
+    let transaction_id = stun_transaction_id();
+    let request = stun_request(transaction_id);
+    for server in servers {
+        let _ = socket.send_to(&request, server);
+    }
+    let previous = socket.read_timeout().ok().flatten();
+    let deadline = Instant::now() + wait;
+    let mut buffer = [0_u8; 1024];
+    let mut mapped = None;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        if left.is_zero() || socket.set_read_timeout(Some(left)).is_err() {
+            break;
+        }
+        match socket.recv_from(&mut buffer) {
+            Ok((length, from)) if servers.contains(&from) => {
+                if let Some(address) = stun_mapped_address(&buffer[..length], transaction_id) {
+                    mapped = Some(address);
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break
+            }
+            // A Windows ICMP port-unreachable report from an earlier send; keep waiting.
+            Err(_) => {}
+        }
+    }
+    let _ = socket.set_read_timeout(previous);
+    mapped
+}
+
+/// `local` (interface addresses with the socket's port) followed by `reflexive` when it adds a
+/// usable address no local candidate already names, capped at [`MAX_DIRECT_PATH_CANDIDATES`].
+pub fn with_reflexive(
+    mut local: Vec<SocketAddr>,
+    reflexive: Option<SocketAddr>,
+) -> Vec<SocketAddr> {
+    let Some(reflexive) = reflexive.filter(|address| {
+        let IpAddr::V4(ip) = address.ip() else {
+            return false;
+        };
+        address.port() != 0
+            && !ip.is_loopback()
+            && !ip.is_link_local()
+            && !ip.is_unspecified()
+            && !ip.is_broadcast()
+            && !ip.is_multicast()
+    }) else {
+        local.truncate(MAX_DIRECT_PATH_CANDIDATES);
+        return local;
+    };
+    if local.contains(&reflexive) {
+        local.truncate(MAX_DIRECT_PATH_CANDIDATES);
+        return local;
+    }
+    local.truncate(MAX_DIRECT_PATH_CANDIDATES - 1);
+    local.push(reflexive);
+    local
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Answers each binding request with `mapped` (or the requester's own address).
+    fn fake_stun(mapped: Option<SocketAddr>) -> SocketAddr {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut buffer = [0_u8; 512];
+            while let Ok((length, from)) = server.recv_from(&mut buffer) {
+                if length < 20 {
+                    continue;
+                }
+                let id: [u8; 12] = buffer[8..20].try_into().unwrap();
+                let _ = server.send_to(&test_binding_response(id, mapped.unwrap_or(from)), from);
+            }
+        });
+        address
+    }
+
+    pub(crate) fn test_binding_response(id: [u8; 12], mapped: SocketAddr) -> Vec<u8> {
+        let SocketAddr::V4(mapped) = mapped else {
+            panic!("IPv4 only")
+        };
+        let cookie = 0x2112_a442_u32;
+        let mut response = vec![0x01, 0x01, 0, 12];
+        response.extend_from_slice(&cookie.to_be_bytes());
+        response.extend_from_slice(&id);
+        response.extend_from_slice(&[0x00, 0x20, 0, 8, 0, 1]);
+        response.extend_from_slice(&(mapped.port() ^ (cookie >> 16) as u16).to_be_bytes());
+        response.extend_from_slice(&(u32::from(*mapped.ip()) ^ cookie).to_be_bytes());
+        response
+    }
+
+    #[test]
+    fn queries_the_reflexive_address_and_restores_the_timeout() {
+        let public: SocketAddr = "198.51.100.7:40000".parse().unwrap();
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let servers = [silent.local_addr().unwrap(), fake_stun(Some(public))];
+        let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(7)))
+            .unwrap();
+        let mapped = query_reflexive(&socket, &servers, Duration::from_secs(2));
+        assert_eq!(mapped, Some(public));
+        assert_eq!(
+            socket.read_timeout().unwrap(),
+            Some(Duration::from_millis(7))
+        );
+        assert_eq!(
+            query_reflexive(&socket, &[silent.local_addr().unwrap()], Duration::from_millis(50)),
+            None,
+            "no answer within the wait"
+        );
+        assert_eq!(query_reflexive(&socket, &[], Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn reflexive_candidate_is_appended_once_and_within_the_cap() {
+        let local: Vec<SocketAddr> = (1..=20)
+            .map(|n| SocketAddr::from(([10, 0, 0, n], 5000)))
+            .collect();
+        let public: SocketAddr = "198.51.100.7:40000".parse().unwrap();
+        let joined = with_reflexive(local.clone(), Some(public));
+        assert_eq!(joined.len(), MAX_DIRECT_PATH_CANDIDATES);
+        assert_eq!(joined.last(), Some(&public));
+        assert_eq!(
+            with_reflexive(local[..2].to_vec(), Some(local[0])),
+            local[..2].to_vec(),
+            "a public interface address is not repeated"
+        );
+        assert_eq!(
+            with_reflexive(local[..1].to_vec(), Some("127.0.0.1:9".parse().unwrap())),
+            local[..1].to_vec()
+        );
+        assert_eq!(with_reflexive(Vec::new(), Some(public)), vec![public]);
+    }
+
+    #[test]
+    fn mapped_address_needs_the_matching_transaction() {
+        let mapped: SocketAddr = "203.0.113.9:1234".parse().unwrap();
+        let response = test_binding_response([3; 12], mapped);
+        assert_eq!(stun_mapped_address(&response, [3; 12]), Some(mapped));
+        assert_eq!(stun_mapped_address(&response, [4; 12]), None);
+        assert_eq!(stun_request([3; 12])[8..], [3; 12]);
+    }
+
+    #[test]
+    fn ranks_lan_then_overlay_and_drops_unusable() {
+        let ranked = rank_ipv4_candidates([
+            Ipv4Addr::new(100, 68, 224, 49),
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(169, 254, 1, 2),
+            Ipv4Addr::new(203, 0, 113, 5),
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::new(192, 168, 55, 191),
+            Ipv4Addr::new(192, 168, 55, 191),
+            Ipv4Addr::UNSPECIFIED,
+        ]);
+        assert_eq!(
+            ranked,
+            vec![
+                Ipv4Addr::new(192, 168, 55, 191),
+                Ipv4Addr::new(100, 68, 224, 49),
+                Ipv4Addr::new(8, 8, 8, 8),
+            ]
+        );
+    }
+
+    #[test]
+    fn caps_the_candidate_count() {
+        let many = (1..=20).map(|n| Ipv4Addr::new(10, 0, 0, n));
+        assert_eq!(rank_ipv4_candidates(many).len(), MAX_DIRECT_PATH_CANDIDATES);
+    }
+}

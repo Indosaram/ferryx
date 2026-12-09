@@ -39,6 +39,8 @@ impl Capabilities {
     pub const CURSOR_SHAPE: Self = Self(1 << 18);
     /// Independent portal cursor position metadata (d1).
     pub const CURSOR_METADATA: Self = Self(1 << 21);
+    /// Moving tunneled media to a direct UDP path (`DirectPath*` control messages).
+    pub const DIRECT_PATH: Self = Self(1 << 25);
 
     pub const fn empty() -> Self {
         Self(0)
@@ -69,6 +71,7 @@ impl Capabilities {
                 | Self::AUDIO_SOURCE_TIME.0
                 | Self::CLOCK_CORRELATION.0
                 | Self::CURSOR_METADATA.0
+                | Self::DIRECT_PATH.0
                 | Self::INPUT_ECHO.0,
         )
     }
