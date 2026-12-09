@@ -457,3 +457,41 @@ describe('windows process tree', () => {
     expect(parseWindowsProcessTable('not json')).toEqual([]);
   });
 });
+
+// Captured on a real Linux host (omarchy, x86_64) by the remote gate payload: /proc of a running
+// `bun` process, its `ps -o time=` and the full `ps -A -o pid=,ppid=,comm=` table.
+describe('captured linux sampler output', () => {
+  const fixture = (name) => readFileSync(path.join(import.meta.dir, 'fixtures', name), 'utf8');
+  const meta = JSON.parse(fixture('linux-meta.json'));
+
+  test('/proc/<pid>/stat: ppid, cpu ticks and thread count', () => {
+    const stat = parseProcStat(fixture('linux-proc-stat.txt'));
+    expect(stat).toMatchObject({ ppid: meta.ppid, threads: meta.tasks });
+    expect(Number.isInteger(stat.utimeTicks) && Number.isInteger(stat.stimeTicks)).toBe(true);
+  });
+
+  test('/proc/<pid>/status and a task status carry Threads and both switch counters', () => {
+    const status = parseProcStatus(fixture('linux-proc-status.txt'));
+    expect(status.threads).toBe(meta.tasks);
+    const task = parseProcStatus(fixture('linux-proc-task-status.txt'));
+    expect(Number.isInteger(task.voluntary) && Number.isInteger(task.nonvoluntary)).toBe(true);
+    const tracker = createSwitchTracker();
+    trackTaskSwitches(tracker, [[String(meta.tid), task.voluntary + task.nonvoluntary]]);
+    expect(trackTaskSwitches(tracker, [[String(meta.tid), task.voluntary + task.nonvoluntary + 3]])).toBe(3);
+  });
+
+  test('smaps_rollup Pss in bytes', () => {
+    const text = fixture('linux-proc-smaps_rollup.txt');
+    const kb = Number(/^Pss:\s+(\d+) kB/m.exec(text)[1]);
+    expect(parseSmapsRollupPss(text)).toBe(kb * 1024);
+    expect(kb).toBeGreaterThan(0);
+  });
+
+  test('ps time and the process table', () => {
+    expect(parsePsCpuTime(fixture('linux-ps-time.txt'))).toBe(0);
+    const rows = parsePsTable(fixture('linux-ps-table.txt'));
+    expect(rows.find((row) => row.pid === meta.pid)).toEqual({ pid: meta.pid, ppid: meta.ppid, comm: 'bun' });
+    expect(rows.find((row) => row.pid === 1)?.ppid).toBe(0);
+    expect(rows.length).toBeGreaterThan(100);
+  });
+});
