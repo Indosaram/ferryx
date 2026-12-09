@@ -223,7 +223,7 @@ pub fn uncertain_grew(seen: i64, now: i64) -> bool {
 
 /// The bot token when one is configured. Tests point it at a stub ([`with_test_api`]).
 pub fn bot_token() -> Option<String> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "telegram-stub-api"))]
     if let Some((_, token)) = test_api() {
         return Some(token);
     }
@@ -246,20 +246,21 @@ pub fn plausible_token(token: &str) -> bool {
 }
 
 // Visible only to the test task that entered `TELEGRAM_API_TEST.scope` (and the tasks it
-// spawns through `spawn_carrying_test_api`); no other test is redirected.
-#[cfg(test)]
+// spawns through `spawn_carrying_test_api`); no other test is redirected. Outside this crate's
+// tests it exists only with the `telegram-stub-api` feature, which only the app's tests enable.
+#[cfg(any(test, feature = "telegram-stub-api"))]
 tokio::task_local! {
     static TELEGRAM_API_TEST: (String, String);
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "telegram-stub-api"))]
 fn test_api() -> Option<(String, String)> {
     TELEGRAM_API_TEST.try_with(Clone::clone).ok()
 }
 
 /// Runs `future` with the Bot API pointed at a stand-in (base URL, token).
-#[cfg(all(test, feature = "hub-telegram"))]
-pub(crate) async fn with_test_api<F: std::future::Future>(
+#[cfg(all(any(test, feature = "telegram-stub-api"), feature = "hub-telegram"))]
+pub async fn with_test_api<F: std::future::Future>(
     base: String,
     token: String,
     future: F,
@@ -273,7 +274,7 @@ fn spawn_carrying_test_api<F>(future: F) -> tokio::task::JoinHandle<()>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "telegram-stub-api"))]
     if let Some(pair) = test_api() {
         return tokio::spawn(TELEGRAM_API_TEST.scope(pair, future));
     }
@@ -1272,11 +1273,15 @@ pub struct Api {
 impl Api {
     /// The configured bot (or a test's stand-in); `None` without a token.
     pub fn current() -> Option<Self> {
-        // A test talks to its own stand-in or to nothing: never to Telegram with a token the
-        // machine happens to have.
+        #[cfg(any(test, feature = "telegram-stub-api"))]
+        if let Some((base, token)) = test_api() {
+            return Some(Self { base, token });
+        }
+        // A test of this crate talks to its own stand-in or to nothing: never to Telegram with
+        // a token the machine happens to have.
         #[cfg(test)]
         {
-            test_api().map(|(base, token)| Self { base, token })
+            None
         }
         #[cfg(not(test))]
         {

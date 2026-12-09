@@ -18,6 +18,9 @@ hub-voice = ["dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util", "dep:ba
 # Telegram Bot API connector (long polling, no public endpoint). Off unless the daemon is built
 # with this feature; it runs only when FERRYX_HUB_TELEGRAM_TOKEN resolves.
 hub-telegram = ["dep:reqwest"]
+# Test seam: `chat::telegram::with_test_api` points the Bot API at a stand-in. Only the app's
+# dev-dependencies turn it on, so a shipped hub always talks to api.telegram.org.
+telegram-stub-api = []
 
 [dependencies]
 async-trait = "0.1"

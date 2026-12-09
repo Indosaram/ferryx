@@ -2188,6 +2188,28 @@ fn telegram_owner_now(
         .or_else(|| config.and_then(ferryx_hub::config::telegram_owner_from))
 }
 
+/// The Telegram connector a hub generation serves with `setup`, or none: without a token
+/// nothing is built and nothing is logged; a token without an owner is warned about once per
+/// generation (and reported by `hub status`).
+#[cfg(feature = "hub-telegram")]
+fn telegram_connector(launch: &HubLaunch, setup: &TelegramSetup) -> Option<ferryx_hub::chat::telegram::Telegram> {
+    let Some(owner) = telegram_owner_to_serve(setup.token, setup.owner.as_deref()) else {
+        if setup.token {
+            tracing::warn!(
+                "a Telegram bot token is set but FERRYX_HUB_TELEGRAM_OWNER is not; the Telegram connector stays off"
+            );
+        }
+        return None;
+    };
+    let control: Arc<dyn ferryx_hub::agent_control::AgentControl> = launch.bridge.clone();
+    Some(ferryx_hub::chat::telegram::Telegram::new(
+        launch.hub.pool.clone(),
+        control,
+        &owner,
+        ferryx_hub::chat::telegram::Engine::Installed,
+    ))
+}
+
 /// Installs the lease as the hub crate's holder predicate (chat sends, goal settles), or
 /// removes it for an unleased hub.
 fn install_holder_gate(lease: Option<Arc<dyn LeaseGate>>) {
@@ -5917,26 +5939,10 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         }));
     }
     #[cfg(feature = "hub-telegram")]
+    if let Some(telegram) =
+        telegram_connector(launch, &telegram_setup(launch.config.owner_telegram_id.clone()).await)
     {
-        let setup = telegram_setup(launch.config.owner_telegram_id.clone()).await;
-        let token = setup.token;
-        match telegram_owner_to_serve(token, setup.owner.as_deref()) {
-            Some(owner) => {
-                let control: std::sync::Arc<dyn ferryx_hub::agent_control::AgentControl> =
-                    launch.bridge.clone();
-                let telegram = ferryx_hub::chat::telegram::Telegram::new(
-                    launch.hub.pool.clone(),
-                    control,
-                    &owner,
-                    ferryx_hub::chat::telegram::Engine::Installed,
-                );
-                tasks.push(spawn_telegram_poller(telegram.serve()));
-            }
-            None if token => tracing::warn!(
-                "a Telegram bot token is set but FERRYX_HUB_TELEGRAM_OWNER is not; the Telegram connector stays off"
-            ),
-            None => {}
-        }
+        tasks.push(spawn_telegram_poller(telegram.serve()));
     }
     if ferryx_hub::inbox_watch::inbox_enabled() {
         // The inbox reads mail from this daemon's mail backend.
@@ -8530,6 +8536,66 @@ mod tests {
             effects: effects.clone(),
         };
         (launch, control)
+    }
+
+    /// A hub generation polls Telegram with one connector only when a token and the owner are
+    /// set; its end stops that poller before the next generation starts the next one. The Bot
+    /// API stand-in holds every `getUpdates` open, so each live poller has exactly one call in
+    /// flight and a second poller would show as a second call.
+    #[cfg(feature = "hub-telegram")]
+    #[tokio::test]
+    async fn one_telegram_poller_runs_per_generation_and_none_without_a_token() {
+        const TOKEN: &str = "123456:stub-token";
+        let (polls, mut polled) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let app = axum::Router::new().route(
+            "/{bot}/{method}",
+            axum::routing::post(
+                move |axum::extract::Path((bot, method)): axum::extract::Path<(String, String)>| {
+                    let polls = polls.clone();
+                    async move {
+                        if method == "getUpdates" {
+                            let _ = polls.send(bot);
+                            std::future::pending::<()>().await;
+                        }
+                        axum::Json(json!({ "ok": true, "result": true }))
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let (launch, _) = test_launch(pool, HubConfig::default(), &CountingEffects::new());
+        let no_token = TelegramSetup { token: false, owner: Some("4242".into()) };
+        assert!(telegram_connector(&launch, &no_token).is_none(), "no token, no poller");
+        let no_owner = TelegramSetup { token: true, owner: None };
+        assert!(telegram_connector(&launch, &no_owner).is_none(), "no owner, no poller");
+
+        let setup = TelegramSetup { token: true, owner: Some("4242".into()) };
+        for generation in 1..=2 {
+            let telegram = telegram_connector(&launch, &setup).expect("a token and an owner start Telegram");
+            let poller = spawn_telegram_poller(ferryx_hub::chat::telegram::with_test_api(
+                base.clone(),
+                TOKEN.to_owned(),
+                telegram.serve(),
+            ));
+            let running = Generation { tasks: vec![poller], mhc_supervisor: None };
+            let bot = tokio::time::timeout(std::time::Duration::from_secs(30), polled.recv())
+                .await
+                .unwrap_or_else(|_| panic!("generation {generation} never polled"))
+                .expect("the stand-in is serving");
+            assert_eq!(bot, format!("bot{TOKEN}"));
+            assert!(polled.try_recv().is_err(), "generation {generation} polls with more than one poller");
+            assert!(ferryx_hub::chat::telegram::connector_status().running);
+            running.end().await;
+            assert!(
+                !ferryx_hub::chat::telegram::connector_status().running,
+                "generation {generation}'s end left its poller running"
+            );
+        }
+        assert!(polled.try_recv().is_err(), "a poller outlived its generation");
     }
 
     /// A config that arms the supervisor pane, so a start that got past the gate would launch it.
