@@ -143,8 +143,6 @@ function parseErrorCode(err: unknown): string {
   return extractBrowserErrorCode(err);
 }
 
-const RESTORE_TAB_ACTION = "Restore tab";
-
 // One identity per mount: a handoff to another pane of the same browser is a different surface,
 // so it must be distinguishable from this one even when both are worktree splits.
 let browserPaneSurfaceCounter = 0;
@@ -242,14 +240,11 @@ export function BrowserPane({
   // show effect follows both instead of reading them once.
   const storeSuspended = useBrowserStore((state) => state.tabs[tab.browserId]?.suspended === true);
   const storeHydrationError = useBrowserStore((state) => state.tabs[tab.browserId]?.hydrationError ?? null);
-  // Bumped by the alert's Retry: a failed restore is not retried on its own. A store tab records
-  // its failure as `hydrationError`; a layout-only browser has no store row, so this pane keeps it.
+  // Bumped by "Reopen tab": a failed restore is not retried on its own. Its failure is recorded
+  // for `useBrowserSessionFailure`; this pane also keeps which attempt failed.
   const [restoreAttempt, setRestoreAttempt] = useState(0);
   const retryRequestedRef = useRef(false);
   const failedRestoreAttemptRef = useRef<{ browserId: string; attempt: number } | null>(null);
-  const shownBrowserIdRef = useRef<string | null>(tab.browserId);
-  shownBrowserIdRef.current = tab.browserId;
-  useEffect(() => () => { shownBrowserIdRef.current = null; }, []);
   const maskAwareVisible = visible && surfaceVisible && libraryView === null && !sessionPending;
   const showBrandedChrome = chromeMode !== "maho-minimal";
   const showBrandedChromeRef = useRef(showBrandedChrome);
@@ -588,20 +583,15 @@ export function BrowserPane({
 
   useEffect(() => {
     if (!visible) return;
-    const clearRestoreAlert = () => setPaneAlert((current) => (current?.action === RESTORE_TAB_ACTION ? null : current));
     if (!browserSessionPendingOnShow(tab.browserId)) {
       failedRestoreAttemptRef.current = null;
       setSessionPending(false);
-      clearRestoreAlert();
       return;
     }
     setSessionPending(true);
     const retryRequested = retryRequestedRef.current;
     retryRequestedRef.current = false;
-    if (storeHydrationError && !retryRequested) {
-      setPaneAlert({ action: RESTORE_TAB_ACTION, code: storeHydrationError });
-      return;
-    }
+    if (storeHydrationError && !retryRequested) return;
     const failed = failedRestoreAttemptRef.current;
     if (failed && failed.browserId === tab.browserId && failed.attempt === restoreAttempt) return;
     let disposed = false;
@@ -610,13 +600,10 @@ export function BrowserPane({
         failedRestoreAttemptRef.current = null;
         if (disposed) return;
         setSessionPending(false);
-        clearRestoreAlert();
       },
-      (error: unknown) => {
+      // `ensureBrowserSessionOnShow` records the failure, which the session overlay shows.
+      () => {
         failedRestoreAttemptRef.current = { browserId: tab.browserId, attempt: restoreAttempt };
-        if (shownBrowserIdRef.current === tab.browserId) {
-          setPaneAlert({ action: RESTORE_TAB_ACTION, code: parseErrorCode(error) });
-        }
       },
     );
     return () => {
@@ -1061,19 +1048,6 @@ export function BrowserPane({
             <span className="min-w-0 flex-1 truncate">
               {paneAlert.action} failed: {browserErrorText(paneAlert.code)}
             </span>
-            {paneAlert.action === RESTORE_TAB_ACTION ? (
-              <button
-                type="button"
-                onClick={() => {
-                  retryRequestedRef.current = true;
-                  setRestoreAttempt((current) => current + 1);
-                }}
-                className="flex items-center gap-1 rounded border border-destructive/30 px-2 py-0.5 text-xs hover:bg-destructive/20"
-                data-testid="browser-retry-restore"
-              >
-                <RefreshCw className="size-3" /> Retry
-              </button>
-            ) : null}
           </div>
         ) : null}
         {displayError ? (

@@ -355,6 +355,7 @@ export async function ensureBrowserSessionOnShow(browserId: string, store: Brows
         (error: unknown) => {
           deferred.hydratedKeys.delete(deferred.key);
           deferredLayoutRestores.set(browserId, deferred);
+          markBrowserSessionFailure(store, browserId, extractBrowserErrorCode(error));
           throw error;
         },
       )

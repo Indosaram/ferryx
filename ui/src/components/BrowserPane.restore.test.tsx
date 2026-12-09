@@ -45,6 +45,12 @@ vi.mock("../lib/browserTauri", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/browserTauri")>();
   return { ...actual, ...browserMocks };
 });
+const hydrationSpies = vi.hoisted(() => ({ ensureBrowserSessionOnShow: vi.fn() }));
+vi.mock("../state/browserSessionHydration", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../state/browserSessionHydration")>();
+  hydrationSpies.ensureBrowserSessionOnShow.mockImplementation(actual.ensureBrowserSessionOnShow);
+  return { ...actual, ensureBrowserSessionOnShow: hydrationSpies.ensureBrowserSessionOnShow };
+});
 
 function paneTab(browserId: string, url: string): BrowserTab {
   return { kind: "browser", id: `tab-${browserId}`, label: browserId, browserId, url };
@@ -77,23 +83,29 @@ describe("BrowserPane restore on show", () => {
     expect(browserMocks.ensureBrowser).toHaveBeenCalledWith(expect.objectContaining({ browserId: "b1", visible: false }));
   });
 
-  it("offers Retry after a failed restore and clears the alert once it succeeds", async () => {
+  it("shows Reopen tab after a failed restore and retries the restore from it", async () => {
     browserStore.upsertTab({ browserId: "b2", url: "https://b2.test/" });
     await hydrateGlobalBrowserStore(browserStore);
     browserMocks.ensureBrowser.mockRejectedValueOnce({ code: "BROWSER_CREATE_FAILED", message: "no engine" });
 
     render(<BrowserPane tab={paneTab("b2", "https://b2.test/")} visible onNavigate={vi.fn()} onReload={vi.fn()} />);
 
-    const retry = await screen.findByTestId("browser-retry-restore");
+    const overlay = await screen.findByTestId("browser-session-error");
+    expect(overlay).toHaveAttribute("data-error-code", "BROWSER_CREATE_FAILED");
+    expect(screen.queryByTestId("browser-pane-alert")).toBeNull();
     // The recorded failure must not start a second attempt on its own.
     expect(browserMocks.ensureBrowser).toHaveBeenCalledTimes(1);
+    hydrationSpies.ensureBrowserSessionOnShow.mockClear();
 
     await act(async () => {
-      fireEvent.click(retry);
+      fireEvent.click(screen.getByRole("button", { name: "Reopen tab" }));
     });
 
-    await waitFor(() => expect(screen.queryByTestId("browser-pane-alert")).toBeNull());
+    await waitFor(() => expect(screen.queryByTestId("browser-session-error")).toBeNull());
     expect(browserMocks.ensureBrowser).toHaveBeenCalledTimes(2);
+    expect(hydrationSpies.ensureBrowserSessionOnShow).toHaveBeenCalledWith("b2");
+    expect(browserMocks.ensureBrowser).toHaveBeenLastCalledWith(expect.objectContaining({ browserId: "b2", visible: false }));
     expect(browserStore.getState().tabs.b2.suspended).toBe(false);
+    expect(browserStore.getState().tabs.b2.hydrationError).toBeUndefined();
   });
 });
