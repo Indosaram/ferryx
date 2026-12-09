@@ -2284,7 +2284,7 @@ async fn median_run_secs(pool: &SqlitePool, job: &str) -> Result<Option<f64>> {
     }
     secs.sort_by(f64::total_cmp);
     let middle = secs.len() / 2;
-    Ok(Some(if secs.len() % 2 == 0 {
+    Ok(Some(if secs.len().is_multiple_of(2) {
         (secs[middle - 1] + secs[middle]) / 2.0
     } else {
         secs[middle]

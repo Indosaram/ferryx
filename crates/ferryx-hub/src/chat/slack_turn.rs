@@ -2157,9 +2157,9 @@ where
     A: FnMut(SessionKey, String) -> F,
     F: std::future::Future<Output = bool>,
 {
-    Ok(lanes
+    lanes
         .tick(pool, now, crate::supervisor::system_work::LaneEventBrain::Legacy, admit)
-        .await?)
+        .await
 }
 
 /// The dashboard's direct chat (omo `POST /api/sessions/{id}/chat` and the websocket

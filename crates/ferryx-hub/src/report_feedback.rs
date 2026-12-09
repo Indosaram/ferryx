@@ -735,7 +735,7 @@ mod tests {
         )
         .await;
         assert_eq!(
-            remember_delivered_items(&pool, "slack", DM, "100.1", &["r2"])
+            remember_delivered_items(pool, "slack", DM, "100.1", &["r2"])
                 .await
                 .unwrap(),
             1

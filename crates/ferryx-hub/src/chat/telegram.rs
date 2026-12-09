@@ -2675,9 +2675,11 @@ pub(crate) mod stub_tests {
         })
         .await;
         assert_eq!(own, Handled::Conversed { posted: true });
-        let results = probe.results.lock().unwrap();
-        let submit = &results.iter().find(|(name, _)| *name == "submit").unwrap().1;
-        assert!(submit.is_ok(), "{submit:?}");
+        {
+            let results = probe.results.lock().unwrap();
+            let submit = &results.iter().find(|(name, _)| *name == "submit").unwrap().1;
+            assert!(submit.is_ok(), "{submit:?}");
+        }
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_requests").await, 1);
         assert_eq!(calls_of(&calls, "sendMessage").len(), 3);
     }

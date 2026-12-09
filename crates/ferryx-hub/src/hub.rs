@@ -266,7 +266,7 @@ impl Hub {
             Some(card) if session.platform.eq_ignore_ascii_case(crate::chat::telegram::PLATFORM) => {
                 let keyboard = crate::chat::telegram::approval_keyboard(card);
                 if keyboard.is_some() {
-                    crate::chat::telegram::remember_card(&mut *tx, card).await?;
+                    crate::chat::telegram::remember_card(&mut tx, card).await?;
                 }
                 keyboard.map(serde_json::Value::Array)
             }
