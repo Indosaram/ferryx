@@ -1,6 +1,6 @@
 //! Owner-lifetime metadata consumption; never depends on a desktop attachment.
 use crate::daemon::{
-    session_service::StoredSessionMeta, workspace_service::DaemonWorkspaceService,
+    session_service::SessionMetaTable, workspace_service::DaemonWorkspaceService,
 };
 use crate::{
     native_terminal::{NativeTerminal, TerminalEngine},
@@ -8,12 +8,12 @@ use crate::{
     terminal::TerminalService,
 };
 use parking_lot::RwLock;
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 pub(super) struct MetadataOwner {
     pub workspaces: Arc<DaemonWorkspaceService>,
     pub terminals: Arc<TerminalService>,
-    pub metadata: Arc<RwLock<HashMap<String, StoredSessionMeta>>>,
+    pub metadata: Arc<RwLock<SessionMetaTable>>,
 }
 
 impl MetadataOwner {

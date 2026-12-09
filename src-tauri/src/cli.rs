@@ -5448,6 +5448,8 @@ pub fn run_daemon_headless(
         } else {
             let server = Arc::new(crate::daemon::server::DaemonServer::new());
             hub_server = Some(Arc::clone(&server));
+            // Every spawn needs the login-shell PATH; resolve it now, off the runtime.
+            crate::ipc::agents::prewarm_search_paths();
             let server_clone = Arc::clone(&server);
             let server_task = tokio::spawn(async move {
                 server_clone
