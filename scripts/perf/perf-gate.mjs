@@ -39,8 +39,8 @@
 //              PowerShell loop). Children alive when sampling starts (the session shells) are the
 //              baseline; children born in the window and still alive at its end (a helper started
 //              once, e.g. Xvfb) are listed in notes, not counted.
-//   output     busy/gui with --bytes-per-tick: bytes of the `output` frames one daemon subscriber
-//              (attached to every session) receives, or of the chunks per-PTY `pty.read` long-polls
+//   output     busy/gui with --bytes-per-tick: bytes of the `output` frames the daemon streams to
+//              one subscriber connection per session (an attach owns its connection), or of the chunks per-PTY `pty.read` long-polls
 //              return from the helper - never write acks. Fewer than 90% of the requested bytes is
 //              unverified (exit 4). Windows panes are PowerShell, so the workload is
 //              `[Console]::Out.Write('x' * B)` there and `head -c B /dev/zero | tr` elsewhere.
@@ -1101,14 +1101,16 @@ async function main(argv = process.argv.slice(2)) {
       }
       roles.set('daemon', { pid: daemonEntry.child.pid, name: path.basename(daemonBin, EXE), entry: daemonEntry });
       if (options.bytesPerTick > 0) {
-        const ours = new Set(sessionIds);
-        const subscriber = await connectJsonLines(layout.daemonSocket, 15_000, 30_000, (frame) => {
-          if (frame.type === 'output' && ours.has(frame.sessionId)) observed.bytes += Buffer.from(frame.data ?? '', 'base64').length;
-          else if ((frame.type === 'replayGap' || frame.type === 'gap') && ours.has(frame.sessionId)) observed.gaps += 1;
-        });
-        connections.push(subscriber);
-        await handshakeWith(subscriber, daemonEntry.child.pid);
+        // An attach turns its connection into that one session's output stream (server.rs
+        // pump_session_stream), so each session gets its own subscriber, as each GUI pane does.
         for (const sessionId of sessionIds) {
+          const subscriber = await connectJsonLines(layout.daemonSocket, 15_000, 30_000, (frame) => {
+            if (frame.sessionId !== undefined && frame.sessionId !== sessionId) return;
+            if (frame.type === 'output') observed.bytes += Buffer.from(frame.data ?? '', 'base64').length;
+            else if (frame.type === 'replayGap' || frame.type === 'gap') observed.gaps += 1;
+          });
+          connections.push(subscriber);
+          await handshakeWith(subscriber, daemonEntry.child.pid);
           const attached = await subscriber.call({ type: 'attach', sessionId, afterSequence: 0 });
           if (attached?.type !== 'attachOk') {
             throw new UnverifiedError('OUTPUT_SUBSCRIBE_FAILED', `attach ${sessionId}: ${JSON.stringify(attached).slice(0, 300)}`);
