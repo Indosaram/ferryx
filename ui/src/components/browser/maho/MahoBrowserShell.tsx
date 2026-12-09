@@ -33,10 +33,8 @@ import {
   type ReactNode,
 } from "react";
 
-import { emit } from "@tauri-apps/api/event";
 import { copyTextToClipboard } from "../../../lib/clipboard";
 import {
-  BROWSER_SHORTCUT_REQUESTED_EVENT,
   captureBrowserThumbnail,
   onBrowserStateChanged,
   type BrowserShortcutAction,
@@ -46,6 +44,7 @@ import {
   focusBrowser,
   navigateBrowser,
   reloadBrowser,
+  requestBrowserShortcut,
   type BrowserReloadOptions,
 } from "../../../lib/browserTauri";
 import { browserTabNavigation, goBackInBrowserTab, goForwardInBrowserTab } from "../../../lib/browserTabNavigation";
@@ -664,8 +663,7 @@ export function useMahoBrowserShell({
   }, []);
 
   const dispatchBrowserAction = (action: BrowserShortcutAction) => {
-    void emit(BROWSER_SHORTCUT_REQUESTED_EVENT, { action, browserId: activeBrowserId ?? "" })
-      .catch((error) => toast.error(String(error)));
+    requestBrowserShortcut({ action, browserId: activeBrowserId ?? "" });
   };
 
   const drawer = active && drawerOpen ? (
