@@ -224,6 +224,11 @@ mod dispatch_impl {
                 .first()
                 .map(|entry| entry.keycode() as u16)
                 .unwrap_or(0);
+            // Keys travel the path a real keystroke takes (toplevel window -> its focus widget),
+            // so the tab's webview must be that focus widget.
+            if !target.widget.has_focus() {
+                target.widget.grab_focus();
+            }
             let key = KeyEvent { keyval, hardware, state: modifier_state(keypress), time: now_ms() };
             deliver_key(&target, gdk::EventType::KeyPress, &key);
             Ok((target, key))
@@ -253,7 +258,12 @@ mod dispatch_impl {
         time: u32,
     }
 
+    /// Delivers a key through `gtk_main_do_event` on the toplevel's window, as GDK delivers a real
+    /// keystroke. Handing it to the widget with `gtk_widget_event` instead got it dispatched a second
+    /// time from the main loop under the default input method module, so the page saw every keyup
+    /// twice (measured on WebKitGTK 4.1 under X11; `GTK_IM_MODULE=gtk-im-context-none` hid it).
     fn deliver_key(target: &Target, event_type: gdk::EventType, key: &KeyEvent) {
+        let window = target.widget.toplevel().and_then(|toplevel| toplevel.window()).unwrap_or_else(|| target.window.clone());
         let mut event = gdk::Event::new(event_type);
         if let Some(keyboard) = &target.keyboard {
             event.set_device(Some(keyboard));
@@ -263,7 +273,7 @@ mod dispatch_impl {
         unsafe {
             let raw: *mut gdk::ffi::GdkEvent = event.to_glib_none_mut().0;
             let fields = &mut (*raw).key;
-            fields.window = target.window.to_glib_full();
+            fields.window = window.to_glib_full();
             fields.send_event = 0;
             fields.time = key.time;
             fields.state = key.state;
@@ -271,7 +281,7 @@ mod dispatch_impl {
             fields.hardware_keycode = key.hardware;
             fields.group = 0;
         }
-        target.widget.event(&event);
+        gtk::main_do_event(&mut event);
     }
 
     fn insert_text(view: &webkit2gtk::WebView, text: &str) -> Result<(), BrowserError> {
