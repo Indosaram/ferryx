@@ -4964,7 +4964,7 @@ async fn dispatch_untargeted_act<R: tauri::Runtime>(
         return Ok(());
     }
     // A system webview tab takes the platform's trusted input (`trusted_input`) where its act
-    // uses it: AppKit events on macOS, WebView2's DevTools `Input.*` on Windows, GDK key events
+    // uses it: AppKit events on macOS, WebView2's DevTools `Input.*` on Windows, GDK events
     // on Linux.
     if dispatch_untargeted_trusted(app, manager, request).await? {
         return Ok(());

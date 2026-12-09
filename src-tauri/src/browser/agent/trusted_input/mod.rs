@@ -66,18 +66,8 @@ impl Step {
 /// Whether `browser.act` on a system-webview tab of this build uses trusted input for a step
 /// of this kind, as an engine tab's act does. `browser.native_input` uses every kind this
 /// platform can dispatch whatever this says.
-///
-/// Linux act keeps its page-side click and type until the GDK path is verified in a running
-/// WebKitGTK app; its keypress had no other honest path (a synthetic key event does nothing),
-/// so it takes the GDK path.
-pub const fn act_uses_trusted(kind: StepKind) -> bool {
-    if cfg!(target_os = "macos") || cfg!(target_os = "windows") {
-        true
-    } else if cfg!(target_os = "linux") {
-        matches!(kind, StepKind::Key)
-    } else {
-        false
-    }
+pub const fn act_uses_trusted(_kind: StepKind) -> bool {
+    cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"))
 }
 
 /// The reason a system-webview tab has no trusted input on this build.
@@ -247,15 +237,10 @@ mod tests {
     }
 
     #[test]
-    fn act_uses_trusted_input_where_the_platform_path_is_verified() {
+    fn act_uses_trusted_input_on_every_desktop_platform() {
         let all = [StepKind::Click, StepKind::Key, StepKind::InsertText];
-        if cfg!(any(target_os = "macos", target_os = "windows")) {
-            assert!(all.iter().all(|kind| act_uses_trusted(*kind)));
-        }
-        if cfg!(target_os = "linux") {
-            assert!(act_uses_trusted(StepKind::Key));
-            assert!(!act_uses_trusted(StepKind::Click) && !act_uses_trusted(StepKind::InsertText));
-        }
+        let desktop = cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"));
+        assert!(all.iter().all(|kind| act_uses_trusted(*kind) == desktop));
     }
 
     /// A page that answers each op from a table and records what reached it.
@@ -344,7 +329,7 @@ mod tests {
         )]);
         let typed = BrowserAutomationAction::Type { reference: Some("d1.2".into()), text: "secret-ish".into() };
         let error = act_element(&page, &typed, "x", &ok, &all).await.expect_err("focus was redirected");
-        assert_eq!(crate::ipc::error::IpcError::from(error).code.to_string(), "BROWSER_FOCUS_REDIRECTED");
+        assert_eq!(error, BrowserError::AutomationFailed("the page moved focus away from the addressed element".into()));
         assert!(page.steps.borrow().is_empty(), "no text may be inserted after a redirected focus");
     }
 

@@ -17,7 +17,6 @@ pub const SHIFT_MASK: u32 = 1 << 0;
 pub const CONTROL_MASK: u32 = 1 << 2;
 pub const MOD1_MASK: u32 = 1 << 3;
 pub const BUTTON1_MASK: u32 = 1 << 8;
-pub const BUTTONS_MASK: u32 = 0b1_1111 << 8;
 pub const META_MASK: u32 = 1 << 28;
 
 /// The GDK keyval of a parsed key: X keysyms for named keys, `gdk_unicode_to_keyval` for a
@@ -83,8 +82,6 @@ pub struct PointerEvent {
 pub const MOTION_NOTIFY: i32 = 3;
 pub const BUTTON_PRESS: i32 = 4;
 pub const BUTTON_RELEASE: i32 = 7;
-pub const KEY_PRESS: i32 = 8;
-pub const KEY_RELEASE: i32 = 9;
 
 /// The pointer events of a left click with `count` clicks: a motion to the point, then a
 /// press/release pair per click a few ms apart. WebKitGTK counts clicks itself from the pairs'
@@ -117,6 +114,13 @@ pub(crate) use dispatch_impl::dispatch;
 mod dispatch_impl {
     use gtk::glib::{self, translate::{ToGlibPtr, ToGlibPtrMut}};
     use gtk::prelude::*;
+
+    /// `GDK_BUTTON1_MASK` through `GDK_BUTTON5_MASK`.
+    const BUTTONS_MASK: u32 = 0b1_1111 << 8;
+    /// WebKitGTK filters a key press through its input method before the page sees it, so a
+    /// release delivered in the same main-loop turn reaches the page before the keydown. The
+    /// release goes out this long after the press, on a later turn.
+    const KEY_RELEASE_DELAY_MS: u32 = 20;
 
     use super::super::{await_ui, css_to_view, user_busy_error, Step};
     use super::*;
@@ -202,42 +206,72 @@ mod dispatch_impl {
         Ok(())
     }
 
-    fn key(view: &webkit2gtk::WebView, keypress: &crate::ipc::browser::ParsedKeypress) -> Result<(), BrowserError> {
-        let target = target(view)?;
-        let keyval = keyval(&keypress.key)
-            .ok_or_else(|| BrowserError::PlatformUnsupported(format!("no GDK keyval for '{}'", keypress.key)))?;
-        let keymap = gdk::Keymap::for_display(&target.widget.display())
-            .ok_or_else(|| failed("the display has no keymap"))?;
-        // A key the layout cannot produce still has a keyval; its hardware code is then 0, as
-        // for input-method text.
-        let hardware = keymap
-            .entries_for_keyval(keyval)
-            .first()
-            .map(|entry| entry.keycode() as u16)
-            .unwrap_or(0);
-        let state = modifier_state(keypress);
-        let base = now_ms();
-        for (event_type, offset) in [(gdk::EventType::KeyPress, 0), (gdk::EventType::KeyRelease, 5)] {
-            let mut event = gdk::Event::new(event_type);
-            if let Some(keyboard) = &target.keyboard {
-                event.set_device(Some(keyboard));
+    type Done = tokio::sync::oneshot::Sender<Result<(), BrowserError>>;
+
+    /// Presses the key now and releases it `KEY_RELEASE_DELAY_MS` later, reporting to `done`
+    /// once the release is delivered (or at once when the press is refused).
+    fn key(view: &webkit2gtk::WebView, keypress: &crate::ipc::browser::ParsedKeypress, done: Done) {
+        let pressed = (|| {
+            let target = target(view)?;
+            let keyval = keyval(&keypress.key)
+                .ok_or_else(|| BrowserError::PlatformUnsupported(format!("no GDK keyval for '{}'", keypress.key)))?;
+            let keymap = gdk::Keymap::for_display(&target.widget.display())
+                .ok_or_else(|| failed("the display has no keymap"))?;
+            // A key the layout cannot produce still has a keyval; its hardware code is then 0, as
+            // for input-method text.
+            let hardware = keymap
+                .entries_for_keyval(keyval)
+                .first()
+                .map(|entry| entry.keycode() as u16)
+                .unwrap_or(0);
+            let key = KeyEvent { keyval, hardware, state: modifier_state(keypress), time: now_ms() };
+            deliver_key(&target, gdk::EventType::KeyPress, &key);
+            Ok((target, key))
+        })();
+        match pressed {
+            Ok((target, key)) => {
+                glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(u64::from(KEY_RELEASE_DELAY_MS)),
+                    move || {
+                        let release = KeyEvent { time: key.time.wrapping_add(KEY_RELEASE_DELAY_MS), ..key };
+                        deliver_key(&target, gdk::EventType::KeyRelease, &release);
+                        let _ = done.send(Ok(()));
+                    },
+                );
             }
-            // SAFETY: as for the pointer events; `string` stays null (length 0), which
-            // gdk_event_free accepts and WebKit does not read.
-            unsafe {
-                let raw: *mut gdk::ffi::GdkEvent = event.to_glib_none_mut().0;
-                let key = &mut (*raw).key;
-                key.window = target.window.to_glib_full();
-                key.send_event = 0;
-                key.time = base.wrapping_add(offset);
-                key.state = state;
-                key.keyval = keyval;
-                key.hardware_keycode = hardware;
-                key.group = 0;
+            Err(error) => {
+                let _ = done.send(Err(error));
             }
-            target.widget.event(&event);
         }
-        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    struct KeyEvent {
+        keyval: u32,
+        hardware: u16,
+        state: u32,
+        time: u32,
+    }
+
+    fn deliver_key(target: &Target, event_type: gdk::EventType, key: &KeyEvent) {
+        let mut event = gdk::Event::new(event_type);
+        if let Some(keyboard) = &target.keyboard {
+            event.set_device(Some(keyboard));
+        }
+        // SAFETY: as for the pointer events; `string` stays null (length 0), which
+        // gdk_event_free accepts and WebKit does not read.
+        unsafe {
+            let raw: *mut gdk::ffi::GdkEvent = event.to_glib_none_mut().0;
+            let fields = &mut (*raw).key;
+            fields.window = target.window.to_glib_full();
+            fields.send_event = 0;
+            fields.time = key.time;
+            fields.state = key.state;
+            fields.keyval = key.keyval;
+            fields.hardware_keycode = key.hardware;
+            fields.group = 0;
+        }
+        target.widget.event(&event);
     }
 
     fn insert_text(view: &webkit2gtk::WebView, text: &str) -> Result<(), BrowserError> {
@@ -260,7 +294,7 @@ mod dispatch_impl {
                 let view = platform.inner();
                 let outcome = match &step {
                     Step::Click { x, y, count } => click(&view, *x, *y, *count),
-                    Step::Key(keypress) => key(&view, keypress),
+                    Step::Key(keypress) => return key(&view, keypress, sender),
                     Step::InsertText(text) => insert_text(&view, text),
                 };
                 let _ = sender.send(outcome);
