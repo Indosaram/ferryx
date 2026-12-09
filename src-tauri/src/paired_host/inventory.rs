@@ -85,7 +85,8 @@ pub struct HostView {
     pub generation: Epoch,
     pub auth_status: AuthStatus,
     pub online: bool,
-    /// Set only when the user explicitly links a saved SSH host to this machine.
+    /// The saved SSH host that reaches this machine: linked explicitly, or adopted after an SSH
+    /// forward's attach handshake proved it reaches this `machine_id`.
     pub ssh_host_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
@@ -542,7 +543,9 @@ impl Inventory {
         Ok(())
     }
     /// Links or unlinks a saved SSH host for this machine. Nothing infers an SSH target from a
-    /// hostname or scans for one: only an explicit caller action sets this.
+    /// hostname: the link is set by an explicit caller action or adopted from an SSH forward whose
+    /// attach handshake proved it reaches this machine. A link is a routing hint, not authority,
+    /// so live leases keep running.
     pub fn set_ssh_host_id(
         &mut self,
         id: &str,
@@ -556,7 +559,7 @@ impl Inventory {
             .get_mut(id)
             .ok_or(InventoryError::StaleGeneration)?
             .ssh_host_id = ssh_host_id;
-        self.commit(candidate, id)
+        self.write_disk(candidate)
     }
     pub fn capture(&mut self, id: &str, generation: Epoch) -> Result<CredentialLease> {
         self.validate_generation(id, generation)?;

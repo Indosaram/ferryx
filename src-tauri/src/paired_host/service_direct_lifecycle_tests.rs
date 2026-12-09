@@ -158,3 +158,45 @@ async fn pair_exposes_authenticated_exchange_device_id_on_host_view() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn adopted_ssh_link_persists_and_publishes_one_update() {
+    bounded(async {
+        let mut fixture = Fixture::start().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        fixture.service.set_event_sink(Arc::new(move |event| {
+            let _ = tx.send(event);
+        }));
+        let host = fixture.pair("ssh-link").await;
+        while rx.try_recv().is_ok() {}
+
+        fixture
+            .service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, "ssh-box".into())
+            .await
+            .unwrap();
+        let update = rx.try_recv().expect("a new link publishes an update");
+        assert_eq!(update.r#type, "update");
+        assert_eq!(update.host.unwrap().ssh_host_id.as_deref(), Some("ssh-box"));
+        assert_eq!(
+            fixture.service.list().await.unwrap()[0].ssh_host_id.as_deref(),
+            Some("ssh-box")
+        );
+
+        fixture
+            .service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, "ssh-box".into())
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_err(), "an unchanged link publishes nothing");
+
+        let stale = Epoch(host.generation.0 + 1);
+        assert!(fixture
+            .service
+            .adopt_verified_ssh_link(host.host_id.clone(), stale, "ssh-other".into())
+            .await
+            .is_err());
+        fixture.finish().await;
+    })
+    .await;
+}

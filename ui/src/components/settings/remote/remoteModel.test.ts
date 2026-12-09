@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { machineRowName, matchesQuery, mergePairedHosts } from "./remoteModel";
+import { linkedSshHosts, machineRowName, matchesQuery, mergePairedHosts } from "./remoteModel";
 import type { RemoteHostState } from "../../../state/remoteHostStore";
 import type { AccountMachineView } from "../../../remote/accountSession";
+import type { SshHost } from "../../../lib/sshHosts";
 
 function accountMachine(machineId: string, displayName: string): AccountMachineView {
   return {
@@ -33,5 +34,20 @@ describe("mergePairedHosts", () => {
     const [row] = mergePairedHosts([accountMachine("547d1fd2-d39b", "(none)")], state, "https://relay.ferryx.dev");
     expect(row.name).toBe("Machine 547d1fd2");
     expect(matchesQuery({ kind: "paired", id: row.hostId, name: row.name, host: row }, "no")).toBe(false);
+  });
+});
+
+describe("linkedSshHosts", () => {
+  it("joins a saved SSH host to the account machine whose local record proved the link", () => {
+    const hostId = "https://relay.ferryx.dev/host/box";
+    const state = {
+      hosts: { [hostId]: { hostId, name: "box", address: "", transport: "relay", authStatus: "paired", online: true, machineId: "box", grantScope: "machine", sshHostId: "ssh-box" } },
+    } as unknown as RemoteHostState;
+    const paired = mergePairedHosts([accountMachine("box", "box")], state, "https://relay.ferryx.dev");
+    const ssh = [{ id: "ssh-box", label: "box", hostname: "10.0.0.5" }, { id: "ssh-other", label: "other", hostname: "10.0.0.6" }] as SshHost[];
+
+    const linked = linkedSshHosts(paired, ssh);
+    expect([...linked.entries()].map(([machine, host]) => [machine, host.id])).toEqual([[hostId, "ssh-box"]]);
+    expect(linkedSshHosts(paired, ssh.slice(1)).size).toBe(0);
   });
 });
