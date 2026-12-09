@@ -502,7 +502,6 @@ mod navigation_hooks {
 
     struct Pending {
         handler: RcBlock<dyn Fn(isize, *mut NSURLCredential)>,
-        host: String,
         /// The retained SecTrust of a certificate challenge.
         trust: Option<usize>,
     }
@@ -514,8 +513,6 @@ mod navigation_hooks {
         static HOOKED: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
         /// Completion handlers waiting for the user, by challenge id. Main thread only.
         static PENDING: RefCell<HashMap<String, Pending>> = RefCell::new(HashMap::new());
-        /// Hosts whose untrusted certificate the user accepted this session.
-        static ACCEPTED_HOSTS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     }
 
     #[link(name = "Security", kind = "framework")]
@@ -681,7 +678,7 @@ mod navigation_hooks {
             return;
         };
         let server = space.host().to_string();
-        let pending = Pending { handler: handler.copy(), host: server.clone(), trust: None };
+        let pending = Pending { handler: handler.copy(), trust: None };
         let id = challenge_id(&browser_id);
         let ask = BrowserChallenge {
             browser_id,
@@ -701,8 +698,9 @@ mod navigation_hooks {
             return;
         };
         PENDING.with_borrow_mut(|pending_map| pending_map.insert(id.clone(), Pending { trust: Some(trust), ..pending }));
-        if ACCEPTED_HOSTS.with_borrow(|hosts| hosts.contains(&server)) {
-            host.manager.accept_certificate(&ask.browser_id, &server);
+        // The tab's own profile proceeded past this host before (a private tab's exception
+        // stays in the private session; see `certificate_overrides`).
+        if host.manager.accepts_certificate(&ask.browser_id, &server) {
             finish(&id, BrowserChallengeAnswer::Proceed);
             return;
         }
@@ -764,8 +762,8 @@ mod navigation_hooks {
     pub(super) fn finish(id: &str, answer: BrowserChallengeAnswer) {
         let Some(pending) = take(id) else { return };
         match (answer, pending.trust) {
+            // The manager recorded the exception for the tab's profile before this runs.
             (BrowserChallengeAnswer::Proceed, Some(trust)) => {
-                ACCEPTED_HOSTS.with_borrow_mut(|hosts| hosts.insert(pending.host.clone()));
                 pending.handler.call((USE_CREDENTIAL, trust_credential(trust)));
             }
             (BrowserChallengeAnswer::Credentials { username, password }, None) => {
