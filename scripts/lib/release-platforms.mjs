@@ -713,7 +713,6 @@ mkdir -p "$source_dir/src-tauri/vendor"
 cp -R "$ghostty_dir" "$source_dir/src-tauri/vendor/ghostty"
 node "$source_dir/scripts/sync-version.mjs" --tag ${quoteSh(plan.tag)}
 bun install --cwd "$source_dir/ui" --frozen-lockfile
-bun "$source_dir/scripts/fetch-mhc.mjs" --target x86_64-unknown-linux-gnu --prune
 ${ffmpegPrelude}mkdir "$out_dir"
 ${targetDirCode}
 export SOURCE_DATE_EPOCH=${quoteSh(String(plan.sourceDateEpoch))}
@@ -975,7 +974,6 @@ Remove-Item -LiteralPath (Join-Path $sourceDir 'src-tauri/vendor/ghostty') -Recu
 Copy-Item -LiteralPath $ghosttyDir -Destination (Join-Path $sourceDir 'src-tauri/vendor/ghostty') -Recurse
 node (Join-Path $sourceDir 'scripts/sync-version.mjs') --tag ${quotePowerShell(plan.tag)}; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 bun install --cwd (Join-Path $sourceDir 'ui') --frozen-lockfile; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-bun (Join-Path $sourceDir 'scripts/fetch-mhc.mjs') --target x86_64-pc-windows-msvc --prune; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 ${ffmpegPrelude}New-Item -ItemType Directory -Path $outDir | Out-Null
 ${targetDirCode}
 $env:SOURCE_DATE_EPOCH = ${quotePowerShell(String(plan.sourceDateEpoch))}
@@ -1939,12 +1937,9 @@ export async function buildHost({
           stdio: "pipe",
         });
 
-        // Verified mhc + bun for the arm64 app (Contents/Resources/mhc/<triple>)
-        execFileSync("bun", ["scripts/fetch-mhc.mjs", "--target", "aarch64-apple-darwin", "--prune"], {
-          cwd: isolatedSource,
-          stdio: "pipe",
-        });
-
+        // No mhc payload: release packages ship without the supervisor runtime, which
+        // `ferryx hub setup` installs on demand (src-tauri/src/mhc_install.rs). Only an offline
+        // build bundles it (src-tauri/tauri.offline-mhc.conf.json, LOCAL_RELEASE_RUNBOOK.md).
         mkdirSync(cargoTargetDir, { recursive: true });
 
         buildEnv = {
@@ -1986,7 +1981,8 @@ export async function buildHost({
         );
 
         // ferryx-cli includes remote-desktop hosting by default (no GUI/Tauri stack); server-only
-        // binaries (ferryx-account, ferryx-relay) build without default features.
+        // binaries (ferryx-account, ferryx-relay) build with `--no-default-features --features
+        // server`.
         for (const triple of ["aarch64-apple-darwin"]) {
           runMacExec(
             "cargo",
@@ -2001,7 +1997,7 @@ export async function buildHost({
             "cargo",
             [
               "build", "--manifest-path", join(isolatedSource, "src-tauri", "Cargo.toml"), "--release",
-              "--no-default-features", "--target", triple,
+              "--no-default-features", "--features", "server", "--target", triple,
               "--bin", "ferryx-account", "--bin", "ferryx-relay",
             ],
             { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: buildTimeoutMs },

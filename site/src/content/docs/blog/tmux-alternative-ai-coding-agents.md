@@ -28,7 +28,7 @@ Before comparing tools, fix the criteria. These four separate a shell toy from f
 | Status surface | Which agent needs attention right now? | Pane titles only; no event stream |
 | Structured recovery | After crash or reboot, what returns? | Layout plugins; task state is lost |
 
-Ferryx scores differently on each row because it starts from a different premise: a headless daemon owns every PTY, each session maps to a worktree under `.orca-worktrees/` with its own branch, status arrives as badge events rather than your own polling, and layout plus session identity serialize together for restore. You do not have to adopt Ferryx to use the criteria — but a tool that cannot answer rows two and three will hit the same wall tmux did.
+Ferryx scores differently on each row because it starts from a different premise: a headless daemon owns every PTY, each session maps to a worktree under `.ferryx-worktrees/` with its own branch, status arrives as badge events rather than your own polling, and layout plus session identity serialize together for restore. You do not have to adopt Ferryx to use the criteria — but a tool that cannot answer rows two and three will hit the same wall tmux did.
 
 ## The alternatives, by how far they go
 
@@ -52,7 +52,7 @@ Ferryx scores differently on each row because it starts from a different premise
 
 ## What this looks like in Ferryx today
 
-Ferryx ships the workspace-manager shape end to end: the daemon (`ferryx --daemon`, bundled or run headless) owns PTYs, the desktop and remote clients attach as consumers, and managed worktrees land in `.orca-worktrees/wt-<slug>` on branch `orca/<ws-id>/<slug>`. Cross-platform builds cover macOS (arm64 DMG), Windows (x64 installer), and Linux (AppImage and .deb) — see [product facts](/docs/facts/) for the dated claim list. If you are starting from tmux habits, the [parallel agents use case](/use-cases/parallel-ai-agents/) walks the same five migration steps with this tool specifically.
+Ferryx ships the workspace-manager shape end to end: the daemon (`ferryx --daemon`, bundled or run headless) owns PTYs, the desktop and remote clients attach as consumers, and managed worktrees land in `.ferryx-worktrees/<workspace-id>/<slug>` on branch `ferryx/<workspace-id>/<slug>`. Cross-platform builds cover macOS (arm64 DMG), Windows (x64 installer), and Linux (AppImage and .deb) — see [product facts](/docs/facts/) for the dated claim list. If you are starting from tmux habits, the [parallel agents use case](/use-cases/parallel-ai-agents/) walks the same five migration steps with this tool specifically.
 
 ## FAQ
 

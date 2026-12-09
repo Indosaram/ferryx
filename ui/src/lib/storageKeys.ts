@@ -65,6 +65,14 @@ export function sidebarWidthStorageKey(mode: string): string {
   return `${SIDEBAR_WIDTH_STORAGE_KEY}.${mode}`;
 }
 
+/**
+ * The Changes panel's line notes for one worktree: `ferryx.diffNotes.<worktreePath>`, kept in
+ * `sessionStorage` only (notes are per session). New key, so it has no legacy counterpart.
+ */
+export function diffNotesStorageKey(worktreePath: string): string {
+  return `ferryx.diffNotes.${worktreePath}`;
+}
+
 export const LEGACY_STORAGE_KEY_MAP: Record<string, string[]> = {
   [PROJECTS_STORAGE_KEY]: ["rorca.projects", "orca.projects"],
   [ACTIVE_PROJECT_STORAGE_KEY]: ["rorca.active-project", "orca.active-project"],

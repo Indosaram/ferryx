@@ -28,7 +28,7 @@ use crate::lanes::state::{set_pane, transition, LaneStatus};
 use crate::supervisor::admission::{
     adopt_work, handle_message, is_ordinary_question, submit_work, ActorContext, AdmittedWork,
     AdoptWork, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork, LEGACY_GOAL_OFF,
-    LEGACY_LANE_LIVE, LEGACY_TERMS_CHANGED, SCOPE_NEEDS_OWNER,
+    LEGACY_LANE_LIVE, LEGACY_TERMS_CHANGED, SCOPE_NEEDS_OWNER, SUPERVISOR_GOAL_LIVE, WORKER_CONTRACT,
 };
 use crate::supervisor::dispatcher::{
     DispatchResult, Dispatcher, DISPATCH_FAILED, GRANT_REVOKED, OWNER_APPROVAL_REQUIRED,
@@ -671,6 +671,37 @@ async fn a_read_only_request_is_granted_no_write_operation() {
     assert_eq!(allowed_operations(&instruction), "test", "{instruction}");
 }
 
+/// Every first instruction ends with the worker contract (how to finish, how to ask, stay idle),
+/// once, after the `Done when:` list.
+#[tokio::test]
+async fn the_first_instruction_carries_the_worker_contract_once() {
+    let pool = owner_pool().await;
+    let admitted = admitted(submit_work(&pool, &actor("m-contract", BODY), &work()).await.unwrap());
+    let instruction: String =
+        sqlx::query_scalar("SELECT instruction FROM supervisor_dispatches WHERE request_id = ?")
+            .bind(&admitted.receipt.dispatch_request_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(instruction.matches(WORKER_CONTRACT).count(), 1, "{instruction}");
+    assert_eq!(instruction.matches("BLOCKED:").count(), 1, "{instruction}");
+    let done_when = instruction.find("Done when:").expect("a Done when list");
+    let contract = instruction.find(WORKER_CONTRACT).unwrap();
+    assert!(done_when < contract, "{instruction}");
+    assert!(
+        instruction[done_when..contract].contains("r1: result.txt contains READY"),
+        "{instruction}"
+    );
+    for part in [
+        "at most three sentences",
+        "exact commands you ran with their results",
+        "one line starting with `BLOCKED:` followed by the question, then stop",
+        "stay idle: do not poll or start other work",
+    ] {
+        assert!(WORKER_CONTRACT.contains(part), "{part}");
+    }
+}
+
 #[tokio::test]
 async fn two_goals_on_one_project_start_in_their_own_worktrees_not_the_checkout() {
     crate::lanes::worktree::isolate_test_env();
@@ -763,7 +794,7 @@ async fn a_store_error_after_the_claim_releases_it_and_sends_nothing() {
 async fn an_ordinary_question_creates_no_goal() {
     let pool = owner_pool().await;
     let question = actor("m-q", "What can you do?");
-    let outcome = handle_message(&pool, &question, None).await.unwrap();
+    let outcome = handle_message(&pool, &question, None, false).await.unwrap();
     assert!(matches!(outcome, SubmitOutcome::Conversational { .. }), "{outcome:?}");
     // A model that calls submit_work on a question still launches nothing.
     let outcome = submit_work(&pool, &question, &work()).await.unwrap();
@@ -2184,4 +2215,97 @@ async fn an_adopted_lanes_worktree_is_never_removed_by_a_legacy_close() {
     );
     assert_eq!(tree_state().await, "registered");
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// One Slack-style binding of the owner's supervisor; `thread` empty binds the whole channel.
+async fn bound_actor_factory(pool: &SqlitePool, channel: &str, thread: &str) -> String {
+    let identity = identity_of(pool, OWNER).await.unwrap().unwrap();
+    let address = crate::supervisor::ChannelAddress {
+        provider: ChannelProvider::Slack,
+        workspace_id: "T1".into(),
+        account_id: "UBOT".into(),
+        channel_id: channel.into(),
+        thread_id: thread.into(),
+        owner_principal: OWNER.into(),
+    };
+    crate::supervisor::bind_channel(pool, &identity.supervisor_id, &address, None, None)
+        .await
+        .unwrap()
+        .binding_id
+}
+
+fn bound(binding_id: &str, message_id: &str, body: &str) -> ActorContext {
+    ActorContext {
+        channel_binding_id: Some(binding_id.to_owned()),
+        ..actor(message_id, body)
+    }
+}
+
+/// Plan todo 15: with an engine that sends `correct`, a second submit in a bound thread whose
+/// goal still runs is refused `SUPERVISOR_GOAL_LIVE` with that goal's id (the engine sends it as
+/// a correction instead); the first message's replay still answers its goal; a thread-less
+/// binding never refuses; and once the thread's goal is completed, a new submit there is
+/// admitted as new work. Without such an engine (the pinned one), and for every caller that is
+/// not an engine turn, the follow-up is admitted as new work, as before.
+#[tokio::test]
+async fn a_second_submit_in_a_bound_thread_with_live_work_names_the_running_goal() {
+    let pool = owner_pool().await;
+    let corrects = true;
+    let thread = bound_actor_factory(&pool, "C1", "1700.000001").await;
+    let first = admitted(
+        handle_message(&pool, &bound(&thread, "C1/1", BODY), Some(&work()), corrects).await.unwrap(),
+    );
+    let goal_id = first.receipt.goal_id.clone();
+
+    let refused = handle_message(&pool, &bound(&thread, "C1/2", "Also log the result."), Some(&work()), corrects)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), SUPERVISOR_GOAL_LIVE, "{refused}");
+    assert!(refused.to_string().contains(&goal_id), "{refused}");
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 1);
+
+    let replay = admitted(
+        handle_message(&pool, &bound(&thread, "C1/1", BODY), Some(&work()), corrects).await.unwrap(),
+    );
+    assert_eq!(replay.receipt.goal_id, goal_id, "a replay is unaffected");
+    assert!(replay.duplicate);
+
+    // A whole-channel binding (thread-less, like a Telegram chat) carries unrelated requests.
+    let channel = bound_actor_factory(&pool, "C2", "").await;
+    for (id, body) in [("C2/1", BODY), ("C2/2", "Write notes.txt.")] {
+        admitted(handle_message(&pool, &bound(&channel, id, body), Some(&work()), corrects).await.unwrap());
+    }
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 3);
+
+    // QA failure scenario: the thread's goal completed, so the next submit is new work.
+    sqlx::query("UPDATE supervisor_goals SET run_state = 'verifying' WHERE goal_id = ?")
+        .bind(&goal_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
+    transition_goal(&pool, &goal_id, goal.revision, RunState::Verifying, RunState::Completed, Some("verified"))
+        .await
+        .unwrap();
+    let next = admitted(
+        handle_message(&pool, &bound(&thread, "C1/3", "Now add a README line."), Some(&work()), corrects)
+            .await
+            .unwrap(),
+    );
+    assert_ne!(next.receipt.goal_id, goal_id);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 4);
+
+    // The pinned engine cannot send `correct`: its follow-up in a live thread is new work, and
+    // so is a submit that does not come from an engine turn.
+    let pinned = bound_actor_factory(&pool, "C3", "1700.000003").await;
+    let live = admitted(handle_message(&pool, &bound(&pinned, "C3/1", BODY), Some(&work()), false).await.unwrap());
+    let follow_up = admitted(
+        handle_message(&pool, &bound(&pinned, "C3/2", "Also log the result."), Some(&work()), false)
+            .await
+            .unwrap(),
+    );
+    let direct = admitted(submit_work(&pool, &bound(&pinned, "C3/3", "Write notes.txt."), &work()).await.unwrap());
+    assert_ne!(follow_up.receipt.goal_id, live.receipt.goal_id);
+    assert_ne!(direct.receipt.goal_id, live.receipt.goal_id);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 7);
 }

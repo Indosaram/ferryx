@@ -21,6 +21,12 @@ use crate::meta::mhc_supervisor::{HealthState, SupervisorHealth};
 /// `hub_meta` key: `1` when the owner opted in to seeding owner memory from earlier sessions.
 pub const MEMORY_IMPORT_KEY: &str = "supervisor_memory_import";
 
+/// `hub_meta` key: why the last on-demand install of the supervisor runtime failed; absent once
+/// one succeeded or an mhc is otherwise present.
+pub const MHC_INSTALL_KEY: &str = "supervisor_mhc_install_failed";
+/// `engineFault.code` of a failed on-demand install of the supervisor runtime.
+pub const MHC_INSTALL_FAILED: &str = "MHC_INSTALL_FAILED";
+
 /// Longest owner principal ([`super::provision_identity`] refuses longer ones).
 const MAX_PRINCIPAL_CHARS: usize = 256;
 
@@ -186,6 +192,9 @@ pub struct SetupStatus {
     pub memory_import: MemoryImportStatus,
     pub adoptable: i64,
     pub next_action: NextAction,
+    /// The last on-demand install of the supervisor runtime failed ([`MHC_INSTALL_FAILED`]).
+    #[serde(default)]
+    pub mhc_install: Option<EngineFault>,
 }
 
 fn legacy_text(legacy: LegacyIntake) -> &'static str {
@@ -391,6 +400,38 @@ async fn meta_flag(pool: &SqlitePool, key: &str) -> Result<bool, SupervisorError
     Ok(value.as_deref() == Some("1"))
 }
 
+/// Records the outcome of an on-demand supervisor runtime install: the reason it failed, or
+/// `None` once an mhc is in place.
+pub async fn record_mhc_install(pool: &SqlitePool, failure: Option<&str>) -> Result<(), SupervisorError> {
+    match failure {
+        Some(reason) => {
+            sqlx::query(
+                "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )
+            .bind(MHC_INSTALL_KEY)
+            .bind(reason)
+            .execute(pool)
+            .await?;
+        }
+        None => {
+            sqlx::query("DELETE FROM hub_meta WHERE key = ?").bind(MHC_INSTALL_KEY).execute(pool).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn mhc_install_fault(pool: &SqlitePool) -> Result<Option<EngineFault>, SupervisorError> {
+    let reason: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+        .bind(MHC_INSTALL_KEY)
+        .fetch_optional(pool)
+        .await?;
+    Ok(reason.map(|reason| EngineFault {
+        code: MHC_INSTALL_FAILED.to_owned(),
+        message: format!("the supervisor runtime (mhc) was not installed: {reason}"),
+    }))
+}
+
 /// Legacy lanes the owner could adopt: queued or blocked, not admitted by the supervisor and
 /// not already adopted.
 const ADOPTABLE_WHERE: &str = "FROM lanes l
@@ -451,6 +492,12 @@ pub async fn setup_status(
     }
     if let Some(fault) = launch_fault {
         engine_fault.get_or_insert(fault);
+    }
+    // A failed runtime install explains a missing or failing engine better than its own fault
+    // (a missing executable), so it is named first.
+    let mhc_install = mhc_install_fault(pool).await?;
+    if let Some(fault) = &mhc_install {
+        engine_fault = Some(fault.clone());
     }
     let restart_required = engine.enabled && !engine.installed;
     let owner = identities(pool).await?.into_iter().next().map(|identity| SetupOwner {
@@ -517,6 +564,7 @@ pub async fn setup_status(
         memory_import,
         adoptable,
         next_action,
+        mhc_install,
     })
 }
 

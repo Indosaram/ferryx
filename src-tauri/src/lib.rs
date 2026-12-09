@@ -58,6 +58,7 @@ pub mod util;
 pub mod vault;
 #[cfg(feature = "desktop")]
 pub mod window_registry;
+pub mod mhc_install;
 pub mod worktree;
 pub use worktree::naming as worktree_naming;
 #[cfg(feature = "desktop")]
@@ -2354,6 +2355,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         ipc::supervisor::cmd_supervisor_panel,
         ipc::supervisor::cmd_supervisor_prs,
         ipc::supervisor::cmd_agent_spawn,
+        ipc::supervisor::cmd_agent_deliver,
         ipc::supervisor::cmd_supervisor_move_here,
         ipc::supervisor::cmd_supervisor_setup_status,
         ipc::supervisor::cmd_supervisor_setup_run,

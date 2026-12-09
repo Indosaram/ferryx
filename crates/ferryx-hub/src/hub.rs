@@ -139,7 +139,8 @@ impl Hub {
         })
     }
 
-    /// The platform owner traffic goes to: `discord` when configured, Slack otherwise.
+    /// The platform owner traffic goes to: `discord` or `telegram` when configured, Slack
+    /// otherwise.
     fn home_platform(&self) -> String {
         self.config
             .home_platform
@@ -149,10 +150,14 @@ impl Hub {
     }
 
     /// The owner's id on the home platform. Discord DMs address the user id as the channel,
-    /// exactly as Slack DMs address the user id, so both platforms post the same way.
+    /// exactly as Slack DMs address the user id, so both platforms post the same way; a
+    /// Telegram private chat's id is the user's id, so Telegram does too.
     fn owner_id(&self) -> String {
-        let configured = if self.home_platform().eq_ignore_ascii_case("discord") {
+        let platform = self.home_platform();
+        let configured = if platform.eq_ignore_ascii_case("discord") {
             self.config.owner_discord_id.clone()
+        } else if platform.eq_ignore_ascii_case("telegram") {
+            self.config.owner_telegram_id.clone()
         } else {
             self.config.owner_slack_id.clone()
         };
@@ -182,6 +187,9 @@ impl Hub {
         let platform = self.home_platform();
         let configured = if platform.eq_ignore_ascii_case("discord") {
             self.config.discord_home_channel.clone()
+        } else if platform.eq_ignore_ascii_case("telegram") {
+            // Telegram has no home channel: everything goes to the owner's private chat.
+            None
         } else {
             self.config
                 .slack_home_channel
@@ -248,13 +256,22 @@ impl Hub {
         let report = notice_report(notice);
         let text = format!("{}\n{}", report.body, notice.text);
         let mut tx = self.pool.begin_write().await?;
-        // Approval buttons are Slack Block Kit JSON; another platform posts the notice as text
-        // and its options are still answerable from the pane.
-        let blocks = notice
-            .approval
-            .as_ref()
-            .filter(|_| session.platform.eq_ignore_ascii_case("slack"))
-            .and_then(|card| crate::chat::slack::approval_blocks(&text, card));
+        // Approval buttons are Slack Block Kit JSON on Slack and an inline keyboard on Telegram
+        // (its rows stored where the blocks go); another platform posts the notice as text and
+        // its options are still answerable from the pane.
+        let blocks = match notice.approval.as_ref() {
+            Some(card) if session.platform.eq_ignore_ascii_case("slack") => {
+                crate::chat::slack::approval_blocks(&text, card)
+            }
+            Some(card) if session.platform.eq_ignore_ascii_case(crate::chat::telegram::PLATFORM) => {
+                let keyboard = crate::chat::telegram::approval_keyboard(card);
+                if keyboard.is_some() {
+                    crate::chat::telegram::remember_card(&mut *tx, card).await?;
+                }
+                keyboard.map(serde_json::Value::Array)
+            }
+            _ => None,
+        };
         let (_, id) = match blocks.as_ref().and_then(serde_json::Value::as_array) {
             Some(blocks) => crate::report_gate::queue_card_in(
                 &mut tx, &session.storage_key(), &report, false, &text, blocks,
@@ -567,6 +584,56 @@ mod tests {
         );
         assert_eq!(channel.home_session().channel_id, "C456");
         assert_eq!(channel.owner_session().channel_id, "D123");
+    }
+
+    /// A Telegram hub addresses its owner by Telegram user id, which is the private chat's id,
+    /// and has no home channel; an approval card queues its inline keyboard for that chat.
+    #[tokio::test]
+    async fn a_telegram_hub_addresses_its_owner_in_the_private_chat_with_buttons() {
+        let pool = crate::storage::memory().await.unwrap();
+        let hub = hub_with(
+            pool.clone(),
+            std::time::Duration::ZERO,
+            HubConfig {
+                owner_slack_id: Some("UOWNER".into()),
+                owner_telegram_id: Some("4242".into()),
+                home_platform: Some("telegram".into()),
+                ..HubConfig::default()
+            },
+        );
+        let owner = hub.owner_session();
+        assert_eq!((owner.platform.as_str(), owner.channel_id.as_str()), ("telegram", "4242"));
+        let home = hub.home_session();
+        assert_eq!((home.platform.as_str(), home.channel_id.as_str()), ("telegram", "4242"));
+        let mut observation = blocked(Some("Proceed?"));
+        observation.approval = Some(crate::sessions::watch::ApprovalCard {
+            session_id: "pane".into(),
+            prompt_id: "prompt-7".into(),
+            screen_revision: "rev-1".into(),
+            options: vec!["Yes".into(), "No".into()],
+        });
+        hub.ingest(&observation).await.unwrap();
+        let outbox = crate::chat::reply::pending(&pool).await.unwrap();
+        assert_eq!(outbox.len(), 1, "{outbox:?}");
+        let (platform, blocks): (String, String) =
+            sqlx::query_as("SELECT platform, blocks_json FROM chat_outbox WHERE id = ?")
+                .bind(outbox[0].0)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(platform, "telegram");
+        let rows: serde_json::Value = serde_json::from_str(&blocks).unwrap();
+        assert_eq!(
+            rows[0][0]["callback_data"],
+            crate::chat::telegram::callback_data("prompt-7", "rev-1", 0).unwrap()
+        );
+        assert_eq!(rows[1][0]["text"], "No");
+        let remembered: String =
+            sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = 'telegram_approval:prompt-7'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(remembered.contains("\"pane\"") && remembered.contains("\"rev-1\""), "{remembered}");
     }
 
     #[tokio::test]

@@ -29,7 +29,7 @@ Facts as of 2026-10: checked on 2026-10-24 against the cmux [README](https://git
 
 **Agent status.** Both tools tell you which agent needs you. cmux picks up OSC 9/99/777 sequences and offers a `cmux notify` CLI for agent hooks; its sidebar indicators draw complaints, with [flaky "Running" and "Needs Input" status](https://github.com/manaflow-ai/cmux/issues/1027) among its most-reacted open issues. Ferryx ships status-detection manifests for <!-- agents:count -->16<!-- /agents:count --> agents and drives pane indicators and notifications from them; for Claude Code and Codex that still means reading screen output.
 
-**Worktrees.** Ferryx creates managed git worktrees inside the repository at `.orca-worktrees/<workspace-id>/<slug>` on a branch named `orca/<workspace-id>/<slug>`, with paths jailed to the repository root. cmux's sidebar shows the git branch, linked PR status, working directory, and listening ports per workspace, but the README presents cmux as "a primitive, not a solution" and leaves the worktree workflow to you.
+**Worktrees.** Ferryx creates managed git worktrees inside the repository at `.ferryx-worktrees/<workspace-id>/<slug>` on a branch named `ferryx/<workspace-id>/<slug>`, with paths jailed to the repository root. cmux's sidebar shows the git branch, linked PR status, working directory, and listening ports per workspace, but the README presents cmux as "a primitive, not a solution" and leaves the worktree workflow to you.
 
 ## What cmux does better
 

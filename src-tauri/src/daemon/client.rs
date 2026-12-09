@@ -1210,6 +1210,13 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
                 | crate::agent_control::AgentControlOp::Spawn { .. },
             ..
         } => DaemonClient::PAIRED_MUTATION_OUTER_TIMEOUT,
+        // A delivery waits for the pane to be ready, the input queue's submit, then the turn
+        // start; the flat 15 s would call a delivery still waiting on its pane outcome-unknown.
+        // The same budget the paired path uses, so the daemon always answers first.
+        DaemonRequest::AgentControl {
+            request: crate::agent_control::AgentControlOp::Deliver { .. },
+            ..
+        } => DaemonClient::outer_deadline_for_request(request),
         // A move waits for the holder's final checkpoint, its transfer and the import.
         DaemonRequest::SupervisorMoveHere { .. } => SUPERVISOR_GOAL_REQUEST_TIMEOUT,
         // Setup run can host the owner-memory import turn in the same exchange (a live Ready
@@ -5114,6 +5121,16 @@ impl DaemonClient {
         )
     }
 
+    /// Whether the daemon spawns `TerminalStartup::SetupCommand`. An older daemon cannot decode
+    /// that startup, so callers gate on this instead.
+    pub async fn supports_setup_command(&self) -> bool {
+        matches!(
+            self.send_request(DaemonRequest::GetCapabilities).await,
+            Ok(DaemonResponse::CapabilitiesOk { capabilities })
+                if capabilities.iter().any(|c| c == crate::daemon::protocol::SETUP_COMMAND_CAPABILITY)
+        )
+    }
+
     pub async fn supports_terminal_continue(&self) -> bool {
         matches!(
             self.send_request(DaemonRequest::GetCapabilities).await,
@@ -6660,6 +6677,30 @@ mod tests {
             supervisor_account: None,
         };
         assert_eq!(request_timeout(&answer), DaemonClient::PAIRED_MUTATION_OUTER_TIMEOUT);
+    }
+
+    #[test]
+    fn a_local_deliver_outlasts_the_ready_wait_the_submit_and_the_turn_start() {
+        use crate::agent_control::{delivery, AgentControlOp};
+        let deliver = |observe_ms: u64| DaemonRequest::AgentControl {
+            request: AgentControlOp::Deliver {
+                session_id: "s".into(),
+                text: "notes".into(),
+                request_id: "r".into(),
+                observe_ms,
+            },
+            host_id: None,
+            supervisor_fence: None,
+            supervisor_account: None,
+        };
+        for observe_ms in [0, delivery::TURN_START_MAX_MS] {
+            let request = deliver(observe_ms);
+            let daemon_side = delivery::PANE_READY_WAIT
+                + std::time::Duration::from_millis(crate::remote::reference_chat::input::REFERENCE_SUBMIT_DEADLINE_MS)
+                + delivery::observe_deadline(observe_ms);
+            assert_eq!(request_timeout(&request), DaemonClient::outer_deadline_for_request(&request));
+            assert!(request_timeout(&request) > daemon_side, "observe_ms {observe_ms}");
+        }
     }
     use crate::daemon::server::DaemonServer;
     use crate::remote::state::RemoteNetworkMode;

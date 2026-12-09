@@ -40,6 +40,29 @@ can do, the hub gives you two authorities: `supervisor_submit_work` starts or co
 `supervisor_work_status` reads it back. Use them for anything about work; do not describe work you
 have not submitted through the tool.
 
+## Replies and follow-ups
+
+The owner reads your replies on a phone. Keep them short and never claim more than the hub did.
+
+### After a submit
+
+Reply with one line naming the work, such as \"Started: fix the release build.\" Do not repeat the
+requirements, the receipt or a plan.
+
+### Promising an update
+
+Promise a later update only when this turn submitted a goal: its report follows by itself.
+Without a submit, promise nothing.
+
+### Small lookups
+
+Answer what you can settle by reading (a goal's status, a session's screen, a fact you already
+have) yourself, without submitting work.
+
+### Nothing to say
+
+When nothing needs saying, answer exactly `NO_REPLY`. Nothing is posted.
+
 ## Handing over a session the owner already runs
 
 Some owner messages do not ask for new work: they hand you an agent session the owner is already
@@ -70,7 +93,86 @@ addresses, and one saying \"이 세션 계속\" or \"resume this session\" resum
 
 `supervisor_work_status` reports the admitted work of this conversation. Pass the `goal_id` of an
 earlier receipt to read one goal instead.
+
+## Hub events
+
+Messages in the system conversation come from the hub, never from the owner: lane events, inbox
+alerts, cron problems and worker reports, starting with `[LANE_EVENT]`. Nobody there is waiting
+for an answer.
+
+- Here you may only read sessions and goal status. The hub refuses sending to, answering or
+  stopping a session in this conversation, and the engine's own goal and browser tools are not
+  registered here. Use no other tool to act on the hub's behalf.
+- When an event needs work or an action, call `supervisor_submit_work` with requirements a
+  verifier can check. The goal waits for the owner's approval before anything runs.
+- When nothing needs the owner, answer exactly `NO_REPLY`.
+- Otherwise write to the owner only what needs him, in one or two factual sentences.
 ";
+/// Engine capability saying it has a tool that sends the work action `correct` (`goalId`,
+/// `text`). The pinned engine (mhc v2026.11.01) registers only `supervisor_submit_work` and
+/// `supervisor_work_status`, so it does not advertise this. Until an engine does, the hub keeps
+/// the earlier behaviour: a follow-up in a thread with running work is admitted as new work,
+/// and the contract does not tell the model to send `correct`.
+pub const WORK_CORRECT_CAPABILITY: &str = "supervisor_work_correct";
+/// What the pinned engine (`src-tauri/resources/mhc/pin.json`, mhc v2026.11.01) advertises in
+/// `get_protocol_info` with its in-process tool runtime: mhc
+/// `crates/maho-rpc/src/multi_session_host.rs` `advertised_capabilities`.
+#[cfg(test)]
+pub const PINNED_ENGINE_CAPABILITIES: &[&str] = &[
+    "multi_session",
+    "auto_title_sessions",
+    "media_placeholders",
+    "steer_when_idle",
+    "queued_message_revision",
+    "user_activity",
+    "session_held",
+    "resume_session",
+    "attended",
+    "retain_on_disconnect",
+    "session_context",
+    "session_kind",
+    "auto_title_per_session",
+    "durable_session_id",
+    "memory_write_deny",
+    "memory_write_deny_effects",
+    "effect_tools_deny",
+    "tools_exclude",
+    "supervisor_work_tools",
+    "memory_receipts",
+    "memory_forget",
+    "event_resync",
+    "tool_runtime:in-process",
+    "offload_api",
+];
+/// The rule [`profile_instructions`] adds before "### Nothing to say" for an engine with
+/// [`WORK_CORRECT_CAPABILITY`].
+pub const FOLLOW_UP_INSTRUCTIONS: &str = "\
+### Follow-ups to running work
+
+When a submit is refused `SUPERVISOR_GOAL_LIVE`, or the owner writes a follow-up in a thread whose
+work is still running, send the follow-up to that goal with your work correction tool (work action
+`correct`, that goal's `goalId` and the follow-up as `text`). The running worker gets it as a
+correction, and an answer to a worker's `BLOCKED:` question resumes it. Never submit a second goal
+for the same work. A correction the hub accepted, like a submit, lets you promise its update; a
+refused one does not.
+
+";
+/// Whether `advertised` includes [`WORK_CORRECT_CAPABILITY`].
+pub fn engine_corrects(advertised: &[String]) -> bool {
+    advertised.iter().any(|name| name == WORK_CORRECT_CAPABILITY)
+}
+/// The contract for an engine advertising `advertised`: [`PROFILE_INSTRUCTIONS`], plus
+/// [`FOLLOW_UP_INSTRUCTIONS`] when the engine can send `correct`.
+pub fn profile_instructions(advertised: &[String]) -> String {
+    if !engine_corrects(advertised) {
+        return PROFILE_INSTRUCTIONS.to_owned();
+    }
+    PROFILE_INSTRUCTIONS.replacen(
+        "### Nothing to say",
+        &format!("{FOLLOW_UP_INSTRUCTIONS}### Nothing to say"),
+        1,
+    )
+}
 /// Bare executable name, looked up on the hub child PATH when neither `FERRYX_HUB_MHC_BIN` nor
 /// a bundled mhc is found ([`MhcProfileConfig::from_env_in`] defaults to the bundled one).
 pub const DEFAULT_MHC_BIN: &str = "mhc";
@@ -182,6 +284,14 @@ pub const DECISION_EXCLUDED_TOOLS: [&str; 3] = ["create_goal", "update_goal", "o
 /// and nobody can answer an in-engine question there, so the turn would block until its
 /// deadline. The conversation asks in its reply instead.
 pub const CONVERSATION_EXCLUDED_TOOLS: [&str; 1] = ["ask_user_question"];
+/// Owner 2026-12-09: a hub-event turn (the system conversation,
+/// [`crate::supervisor::system_work::system_scope`]) only reads and reports status. On top of
+/// the conversation's exclusions it never registers the engine-native tools that act outside
+/// the hub's work-tool dispatch: [`DECISION_EXCLUDED_TOOLS`] (`create_goal`, `update_goal`,
+/// `omo_browser_bridge`). The engine takes only a deny-list (`tools_exclude`, plus the effect set
+/// `memory_write = deny` withholds); it has no allow-list, so a tool a later engine adds is
+/// registered here until it is named in this list.
+pub const SYSTEM_CONVERSATION_EXCLUDED_TOOLS: [&str; 3] = DECISION_EXCLUDED_TOOLS;
 /// Concurrent decision contexts.
 pub const DECISION_SLOTS: usize = 4;
 /// Most recent owner source message ids remembered for idempotent ingest.
@@ -348,8 +458,9 @@ impl MhcProfileConfig {
     /// (extra comma-separated names)
     /// refine it for the owning daemon (this process's environment first, then `shared`).
     /// Without `FERRYX_HUB_MHC_BIN` the engine is the mhc bundled next to the running
-    /// executable, else bare `mhc` on the hub child PATH
-    /// ([`crate::meta::supervisor::resolve_mhc_bin`]).
+    /// executable, else the one hub setup installed, else bare `mhc` on the hub child PATH
+    /// ([`crate::meta::supervisor::resolve_mhc_bin`]); a bare `mhc` is resolved again at every
+    /// launch ([`crate::meta::supervisor::current_mhc_bin`]).
     pub fn from_env_in(shared: &BTreeMap<String, String>, process: Option<&str>) -> Option<Self> {
         let process_off = process.is_some_and(is_off);
         if !Self::enabled_in(shared) {
@@ -370,6 +481,7 @@ impl MhcProfileConfig {
             binary: crate::meta::supervisor::resolve_mhc_bin(
                 env_text("FERRYX_HUB_MHC_BIN", shared),
                 std::env::current_exe().ok().as_deref(),
+                crate::meta::supervisor::installed_mhc_dir().as_deref(),
             ),
             ..Self::default()
         };
@@ -618,11 +730,19 @@ impl MhcProfile {
             }
             std::fs::write(&path, wanted)?;
         }
-        // Rewritten whenever the shipped contract changes, so a hub upgrade reaches engines
-        // already running out of this profile directory.
+        // The contract every engine can follow; the handshake adds what the launched engine's
+        // capabilities allow ([`Self::write_instructions`]) before any session opens.
+        self.write_instructions(&[])
+    }
+
+    /// Writes the contract for an engine advertising `advertised` ([`profile_instructions`]).
+    /// Rewritten whenever it changes, so a hub upgrade or a different engine reaches sessions
+    /// opened out of this profile directory afterwards.
+    pub fn write_instructions(&self, advertised: &[String]) -> Result<()> {
+        let wanted = profile_instructions(advertised);
         let instructions = self.instructions_path();
-        if std::fs::read_to_string(&instructions).ok().as_deref() != Some(PROFILE_INSTRUCTIONS) {
-            std::fs::write(&instructions, PROFILE_INSTRUCTIONS)?;
+        if std::fs::read_to_string(&instructions).ok().as_deref() != Some(wanted.as_str()) {
+            std::fs::write(&instructions, wanted)?;
         }
         Ok(())
     }
@@ -745,8 +865,12 @@ impl MhcProfile {
             }
             SessionRole::Conversation(scope) => {
                 let scope_key = scope.key();
+                let hub_events = scope.project_id.is_none()
+                    && scope.channel_key == crate::supervisor::system_work::SYSTEM_CHANNEL;
+                let system_tools: &[&str] = if hub_events { &SYSTEM_CONVERSATION_EXCLUDED_TOOLS } else { &[] };
                 let tools = std::iter::once(self.effect_tools())
                     .chain(CONVERSATION_EXCLUDED_TOOLS.iter().map(|tool| (*tool).to_owned()))
+                    .chain(system_tools.iter().map(|tool| (*tool).to_owned()))
                     .collect::<Vec<_>>()
                     .join(",");
                 context.insert("tools_exclude".to_owned(), tools);
@@ -1217,6 +1341,33 @@ mod tests {
         MhcProfile::resolve(Path::new("/data"), Path::new("/parent"), config)
     }
 
+    /// Owner 2026-12-09: the system (hub-event) conversation also drops the engine-native goal
+    /// and browser tools; the app conversation keeps its policy unchanged.
+    #[test]
+    fn the_system_conversation_excludes_the_engine_goal_and_browser_tools_and_the_app_does_not() {
+        let profile = profile(MhcProfileConfig::default());
+        let excluded = |channel: &str| {
+            let spec = profile.role_spec(&SessionRole::Conversation(ConversationScope {
+                project_id: None,
+                channel_key: channel.to_owned(),
+            }));
+            spec.context["tools_exclude"].clone()
+        };
+        assert_eq!(
+            excluded(crate::supervisor::system_work::SYSTEM_CHANNEL),
+            "bash,edit,write,ask_user_question,create_goal,update_goal,omo_browser_bridge"
+        );
+        assert_eq!(excluded("app"), "bash,edit,write,ask_user_question");
+        // A project-scoped "system" channel is not the hub's conversation.
+        let project = profile.role_spec(&SessionRole::Conversation(ConversationScope {
+            project_id: Some("p-1".into()),
+            channel_key: crate::supervisor::system_work::SYSTEM_CHANNEL.into(),
+        }));
+        assert_eq!(project.context["tools_exclude"], "bash,edit,write,ask_user_question");
+        let system = profile.role_spec(&SessionRole::Conversation(crate::supervisor::system_work::system_scope()));
+        assert_eq!(system.context["memory_write"], "deny");
+    }
+
     #[test]
     fn the_conversation_runs_on_the_owner_default_model_without_explicit_settings() {
         let profile = profile(routed(&OWNER_ENV));
@@ -1315,6 +1466,17 @@ mod tests {
         let path = profile.instructions_path();
         assert_eq!(path, profile.cwd().join("AGENTS.md"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), PROFILE_INSTRUCTIONS);
+        // An engine that can send `correct` gets the follow-up rule; the pinned one does not.
+        let mut correcting = pinned();
+        correcting.push(WORK_CORRECT_CAPABILITY.to_owned());
+        profile.write_instructions(&correcting).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), profile_instructions(&correcting));
+        profile.write_instructions(&pinned()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), PROFILE_INSTRUCTIONS);
+    }
+
+    fn pinned() -> Vec<String> {
+        PINNED_ENGINE_CAPABILITIES.iter().map(|capability| (*capability).to_owned()).collect()
     }
 
     /// Both tools the engine actually registers are named in the contract; a pinned engine that
@@ -1328,6 +1490,43 @@ mod tests {
                 "the contract must name {tool}"
             );
         }
+    }
+
+    /// The reply rules (plan todo 15): each rule header appears exactly once. The follow-up rule
+    /// (the `correct` action and the refusal that calls for it) is there only for an engine
+    /// advertising [`WORK_CORRECT_CAPABILITY`]; the pinned engine has no tool that sends
+    /// `correct`, so its contract never names one.
+    #[test]
+    fn the_contract_states_each_reply_rule_once() {
+        let base = profile_instructions(&pinned());
+        assert!(!engine_corrects(&pinned()));
+        assert_eq!(base, PROFILE_INSTRUCTIONS);
+        let mut advertised = pinned();
+        advertised.push(WORK_CORRECT_CAPABILITY.to_owned());
+        let correcting = profile_instructions(&advertised);
+        for header in [
+            "## Replies and follow-ups",
+            "### After a submit",
+            "### Promising an update",
+            "### Small lookups",
+            "### Nothing to say",
+        ] {
+            for contract in [&base, &correcting] {
+                assert_eq!(contract.matches(header).count(), 1, "{header:?} must appear exactly once");
+            }
+        }
+        let follow_up = "### Follow-ups to running work";
+        assert_eq!(correcting.matches(follow_up).count(), 1);
+        assert!(correcting.find(follow_up) < correcting.find("### Nothing to say"));
+        for term in ["one line naming the work", "answer exactly `NO_REPLY`"] {
+            assert!(base.contains(term), "the contract must say {term:?}");
+        }
+        for term in [crate::supervisor::admission::SUPERVISOR_GOAL_LIVE, "`correct`", "`goalId`"] {
+            assert!(correcting.contains(term), "the correcting contract must say {term:?}");
+            assert!(!base.contains(term), "the pinned engine's contract must not say {term:?}");
+        }
+        assert!(!base.contains(follow_up));
+        assert!(crate::chat::reply::is_explicit_silence("NO_REPLY"));
     }
 
     /// A handover is recognized by the owner's own words plus the addressed-session trailer, so

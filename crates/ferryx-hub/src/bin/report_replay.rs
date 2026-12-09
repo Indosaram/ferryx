@@ -223,6 +223,9 @@ enum Producer {
         link: Option<String>,
         received_at: String,
         thread_ref: Option<String>,
+        /// KakaoTalk room type, which decides a kakao alert's salience.
+        #[serde(default)]
+        room_type: Option<String>,
         earlier: Vec<EarlierMessage>,
     },
     Cron {
@@ -298,7 +301,7 @@ async fn admit(pool: &sqlx::SqlitePool, judge: &Judge, producer: Producer, text:
                 .ok_or_else(|| format!("control admission failed: {reply}"))?.to_owned(),
                 reply.get("outbox_id").and_then(Value::as_i64)));
         }
-        Producer::OwnerAlert { session, item_id, source, author, title, snippet, link, received_at, thread_ref, earlier } => {
+        Producer::OwnerAlert { session, item_id, source, author, title, snippet, link, received_at, thread_ref, room_type, earlier } => {
             let inbox = ferryx_hub::storage::memory().await?;
             for previous in earlier {
                 ferryx_hub::inbox::ingest(&inbox, &previous.id, &source, &previous.id, &previous.snippet, &previous.received_at).await?;
@@ -320,8 +323,9 @@ async fn admit(pool: &sqlx::SqlitePool, judge: &Judge, producer: Producer, text:
                 _ => return Err(format!("unexpected inbox class: {class}").into()),
             }
             (session.storage_key(), ferryx_hub::owner_alert::alert_report(&ferryx_hub::owner_alert::PendingAlert {
-                item_id, source, author, title, snippet, link,
-            }, None))
+                source_ref: item_id.clone(), item_id, source, author, title, snippet, link, room_type,
+                last_read_log_id: None,
+            }, None, &ferryx_hub::inbox_prefilter::PrefilterRules::from_home()))
         }
         // schedule::deliver_run_output
         Producer::Cron { job_id, payload } => {

@@ -176,6 +176,8 @@ pub struct WorktreeSettingsResponse {
     pub worktree_dir: String,
     /// The prefix explicitly stored for this repository, if any.
     pub configured_prefix: Option<String>,
+    /// The command typed into the first shell of every new worktree, if any.
+    pub setup_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,6 +186,9 @@ pub struct WorktreeSettingsSetRequest {
     pub workspace_id: String,
     /// `None` clears the stored prefix and restores the default for the repository.
     pub branch_prefix: Option<String>,
+    /// `None` clears the stored setup command.
+    #[serde(default)]
+    pub setup_command: Option<String>,
 }
 
 fn worktree_settings_for(
@@ -196,6 +201,10 @@ fn worktree_settings_for(
         branch_prefix: layout.branch_prefix,
         worktree_dir: layout.worktree_dir.to_string(),
         configured_prefix: crate::worktree::naming::configured_prefix(
+            manager.settings_path(),
+            manager.repo_root(),
+        ),
+        setup_command: crate::worktree::naming::configured_setup_command(
             manager.settings_path(),
             manager.repo_root(),
         ),
@@ -213,8 +222,10 @@ pub fn worktree_settings_get(
     Ok(worktree_settings_for(workspace_id, &manager))
 }
 
-/// Stores the branch prefix of a local repository after validating it
-/// (`^[a-z0-9][a-z0-9._-]{0,30}$`). An invalid prefix fails with `INVALID_NAMESPACE`.
+/// Stores the branch prefix and setup command of a local repository after validating both.
+/// An invalid prefix (`^[a-z0-9][a-z0-9._-]{0,30}$`) fails with `INVALID_NAMESPACE`; a setup
+/// command that is empty, over 1024 bytes or not a single line fails with
+/// `WORKTREE_SETUP_COMMAND_INVALID`. Nothing is stored when either is invalid.
 pub fn worktree_settings_set(
     registry: &WorkspaceRegistry,
     request: &WorktreeSettingsSetRequest,
@@ -230,13 +241,21 @@ pub fn worktree_settings_set(
             })
         })?;
     }
+    if let Some(command) = request.setup_command.as_deref() {
+        crate::worktree::naming::validate_setup_command(command).map_err(|error| {
+            IpcError::from(crate::worktree::WorktreeError::InvalidSetupCommand {
+                reason: error.reason,
+            })
+        })?;
+    }
     let path = manager.settings_path().ok_or_else(|| {
         IpcError::internal("No Ferryx data directory; set FERRYX_DATA_DIR to store worktree settings")
     })?;
-    crate::worktree::naming::write_configured_prefix(
+    crate::worktree::naming::write_repo_settings(
         path,
         manager.repo_root(),
         request.branch_prefix.as_deref(),
+        request.setup_command.as_deref(),
     )
     .map_err(|error| IpcError::from(crate::worktree::WorktreeError::Io(error)))?;
     Ok(worktree_settings_for(&request.workspace_id, &manager))
@@ -784,6 +803,66 @@ mod git_change_error_tests {
         let working: GitDiffScope =
             serde_json::from_value(serde_json::json!({ "kind": "workingTree" })).unwrap();
         assert_eq!(working, GitDiffScope::WorkingTree);
+    }
+}
+
+#[cfg(test)]
+mod worktree_settings_tests {
+    use super::*;
+
+    fn registry() -> (tempfile::TempDir, WorkspaceRegistry) {
+        let (temp, manager) = crate::worktree::tests::setup_test_repo();
+        let registry = WorkspaceRegistry::new();
+        registry.publish("ws1".into(), manager);
+        (temp, registry)
+    }
+
+    fn set(
+        registry: &WorkspaceRegistry,
+        prefix: Option<&str>,
+        command: Option<&str>,
+    ) -> Result<WorktreeSettingsResponse, IpcError> {
+        worktree_settings_set(
+            registry,
+            &WorktreeSettingsSetRequest {
+                workspace_id: "ws1".into(),
+                branch_prefix: prefix.map(str::to_string),
+                setup_command: command.map(str::to_string),
+            },
+        )
+    }
+
+    #[test]
+    fn setup_command_round_trips_and_a_multi_line_one_is_refused_without_writing() {
+        let (_temp, registry) = registry();
+        let stored = set(&registry, Some("team"), Some("bun install")).unwrap();
+        assert_eq!(stored.configured_prefix.as_deref(), Some("team"));
+        assert_eq!(stored.setup_command.as_deref(), Some("bun install"));
+
+        let refused = set(&registry, Some("other"), Some("bun install\nrm -rf x")).unwrap_err();
+        assert_eq!(
+            serde_json::to_value(&refused.code).unwrap(),
+            "WORKTREE_SETUP_COMMAND_INVALID"
+        );
+        let unchanged = worktree_settings_get(&registry, "ws1").unwrap();
+        assert_eq!(unchanged.configured_prefix.as_deref(), Some("team"));
+        assert_eq!(unchanged.setup_command.as_deref(), Some("bun install"));
+
+        let cleared = set(&registry, Some("team"), None).unwrap();
+        assert_eq!(cleared.configured_prefix.as_deref(), Some("team"));
+        assert_eq!(cleared.setup_command, None);
+    }
+
+    #[test]
+    fn a_request_without_the_setup_command_field_still_parses() {
+        let request: WorktreeSettingsSetRequest =
+            serde_json::from_value(serde_json::json!({ "workspaceId": "ws1", "branchPrefix": null }))
+                .unwrap();
+        assert_eq!(request.setup_command, None);
+        assert_eq!(
+            serde_json::to_value(IpcErrorCode::from_code_str("WORKTREE_SETUP_COMMAND_INVALID")).unwrap(),
+            "WORKTREE_SETUP_COMMAND_INVALID"
+        );
     }
 }
 

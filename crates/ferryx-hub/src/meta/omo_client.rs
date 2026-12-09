@@ -239,37 +239,7 @@ pub fn filter_reasoning(text: &str) -> String {
     re.replace_all(text, "").trim().to_owned()
 }
 
-/// omo-gateway's intentional silence tokens (`[SILENT]`, `NO_REPLY`, "(no response)", "…").
-pub fn is_explicit_silence(text: &str) -> bool {
-    static NARRATION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    const SENTINELS: &[&str] = &["[SILENT]", "SILENT", "NO_REPLY", "NO REPLY"];
-    let stripped = text.trim();
-    if stripped.is_empty() || stripped.chars().count() > 64 {
-        return false;
-    }
-    let normalize = |value: &str| {
-        value
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_uppercase()
-    };
-    if SENTINELS.contains(&normalize(stripped).as_str()) {
-        return true;
-    }
-    let edge = stripped.trim_matches(|c: char| c.is_ascii_punctuation() && c != '[' && c != ']');
-    if !edge.is_empty() && SENTINELS.contains(&normalize(edge).as_str()) {
-        return true;
-    }
-    NARRATION
-        .get_or_init(|| {
-            regex::Regex::new(
-                r"(?i)^[\s*_~`]*\(?\s*(silent|silence|no\s+response|no\s+reply)\s*\.?\)?[\s*_~`]*$|^[\s*_~`]*[\x{1f507}\.\x{2026}]+[\s*_~`]*$",
-            )
-            .expect("valid silence regex")
-        })
-        .is_match(stripped)
-}
+pub use crate::chat::reply::is_explicit_silence;
 
 /// What a chat posts when the turn completes: nothing for a silence token; the text; a line
 /// saying the work ran but no answer was written when tools ran and the user has seen nothing
@@ -952,8 +922,10 @@ impl Drop for GroupKill {
 
 async fn spawn_engine(config: &OmoClientConfig, request: &TurnRequest) -> Result<(Engine, Option<String>)> {
     let stored_id = request.thread_id.clone();
-    let binary = PathBuf::from(&config.binary);
-    let (child_path, guard, session_path) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let configured = config.binary.clone();
+    let (binary, child_path, guard, session_path) = tokio::task::spawn_blocking(move || -> Result<_> {
+        // Resolved per turn: an mhc hub setup installed after this config was built is used.
+        let binary = PathBuf::from(super::supervisor::current_mhc_bin(&configured));
         let path = crate::child_env::child_path().to_owned();
         // A private guard must never write into the running user's ~/.ferryx/hub.
         let dir = std::env::temp_dir().join(format!("ferryx-mhc-guard-{}", uuid::Uuid::new_v4()));
@@ -962,11 +934,11 @@ async fn spawn_engine(config: &OmoClientConfig, request: &TurnRequest) -> Result
         let bin = super::supervisor::install_launchctl_guard(&guard.0)?;
         let path = super::supervisor::mhc_child_path(&binary, vec![bin], &path)
             .map_err(|e| HubError::message(e.to_string()))?;
-        Ok((path, guard, resume_path(stored_id.as_deref())))
+        Ok((binary, path, guard, resume_path(stored_id.as_deref())))
     })
     .await
     .map_err(|e| HubError::message(format!("mhc launch preparation failed: {e}")))??;
-    let mut cmd = crate::child_env::command(&config.binary);
+    let mut cmd = crate::child_env::command(&binary);
     cmd.env("PATH", child_path);
     cmd.args(["--mode", "rpc", "--no-model-fallback"])
         .stdin(Stdio::piped())

@@ -204,6 +204,34 @@ Omitting `--nsis-migration` creates a Store-only Windows plan: it requires MSIX 
 NSIS artifact nor a `windows-x86_64` updater entry. Such a manifest does **not** update legacy
 NSIS clients. Use Store-only only after a separately approved end to legacy updater support.
 
+### Supervisor runtime (mhc): installed on demand, bundled only offline
+
+Release packages do not bundle mhc or its bun. `ferryx hub setup` installs the pinned runtime
+(`src-tauri/resources/mhc/pin.json`) into `~/.ferryx/hub/runtime/mhc/<triple>/{mhc,bun}` with the
+same checks `scripts/fetch-mhc.mjs` makes (mhc sha256 + minisign signature with the pinned key
+and tag; bun sha256 + `SHASUMS256.txt`). A failed install shows as `MHC_INSTALL_FAILED` in
+`ferryx hub setup --status` and `ferryx hub status`.
+
+The default release pipeline (`scripts/lib/release-platforms.mjs`), the local notarized build
+(`scripts/build-notarized-local.mjs`) and `scripts/build-msix.ps1` download and package no mhc.
+
+For an offline package that ships the runtime, build with the overlay config, which restores the
+`fetch-mhc.mjs` step in `beforeBuildCommand` and the `mhc` resource. The `--config` path is
+relative to the repository root, so run the command from the repository root (not from
+`src-tauri/`):
+
+```bash
+# from the repository root
+cargo tauri build --config src-tauri/tauri.offline-mhc.conf.json
+```
+
+The matching opt-ins elsewhere: `bun scripts/build-notarized-local.mjs <worktree> --offline-mhc`
+(fetches the runtime first and passes the same `--config`), and `scripts/build-msix.ps1
+-BundleMhc` (requires `src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc`, from
+`bun scripts/fetch-mhc.mjs --target x86_64-pc-windows-msvc`, and copies it into the package).
+
+The hub prefers a bundled mhc over the installed one, so an offline package never downloads.
+
 ### Remote desktop: the LGPL FFmpeg payload
 
 The remote desktop engine (`crates/ferryx-rd`, cargo feature `remote-desktop`, part of the
@@ -502,6 +530,15 @@ bun scripts/release-local.mjs verify-remote --run "$RUN"
 This verifies public `latest.json` version and availability of `SHA256SUMS.txt`. Final validation
 must also establish exact remote inventory/byte checking if not already guaranteed by the
 published implementation.
+
+Reliability page: once the release is public, `publish` copies the survival table,
+`$RUN/survival/footprint.json` and the optional `$RUN/survival/throughput.json`
+(`bench/throughput/run.mjs`) into `site/src/data/reliability/`, with the waiver it was given.
+Review and commit those files; the site build fails without them. If that step failed, or a result
+arrives later, rerun it with
+`bun scripts/release-local.mjs reliability-data --run "$RUN" [--survival-waiver "<reason>"]`, passing
+the same waiver `publish` used. A result the run did not produce (for example no `throughput.json`)
+is shown as not published, never as an older release's numbers.
 
 Homebrew: the release carries the rendered `ferryx.rb` (cask) and `ferryx-cli.rb` (formula);
 the templates live in `packaging/homebrew/`. No tap is published yet. Once the
@@ -1044,7 +1081,7 @@ The production relay (`relay.ferryx.dev`) runs the standalone `ferryx-relay` bin
 the release profile:
 
 ```bash
-cd src-tauri && cargo build --release --no-default-features --bin ferryx-relay
+cd src-tauri && cargo build --release --no-default-features --features server --bin ferryx-relay
 # output: $CARGO_TARGET_DIR/release/ferryx-relay (default src-tauri/target/release/ferryx-relay)
 ```
 

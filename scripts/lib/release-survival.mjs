@@ -1,14 +1,18 @@
 // Session survival release gate (runbook section 4b). A release is drafted only when every QA
 // host produced a daemon-lifetime summary.json for the release commit with zero FAIL, and the
-// footprint benchmark (bench/footprint, todo 17) left footprint.json next to them.
+// footprint benchmark (bench/footprint, todo 17) left footprint.json next to them. A throughput.json
+// from bench/throughput is optional; when present it must pass that benchmark's validator and is
+// tabulated next to the footprint.
 //
 // Layout under the release run directory:
 //   survival/<platform>/summary.json   node scripts/qa/daemon-lifetime/run.mjs --platform <p> --only ...
 //   survival/footprint.json            bench/footprint/run.mjs
+//   survival/throughput.json           bench/throughput/run.mjs (optional)
 //   survival/survival-report.md        written by this gate
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { validateThroughput } from "../../bench/throughput/run.mjs";
 import { applicable } from "../qa/daemon-lifetime/lib/summary.mjs";
 
 export const SURVIVAL_SCENARIOS = Object.freeze(["Q01", "Q02", "Q03", "Q03b", "Q07", "Q08", "Q08b", "Q11", "Q14"]);
@@ -95,6 +99,18 @@ export function evaluateSurvivalGate({ releaseDir, commitSha, waiver = null }) {
     problems.push({ code: "SURVIVAL_FOOTPRINT_MISSING", detail: `${footprintPath} is missing or not JSON (bench/footprint, todo 17)` });
   }
 
+  const throughputPath = join(survivalDir, "throughput.json");
+  let throughput = null;
+  if (existsSync(throughputPath)) {
+    const doc = readJson(throughputPath);
+    try {
+      throughput = { path: throughputPath, data: validateThroughput(doc) };
+    } catch (error) {
+      // Optional evidence, but numbers that fail their own validator are never published.
+      problems.push({ code: "SURVIVAL_THROUGHPUT_INVALID", detail: `${throughputPath}: ${error?.message ?? error}` });
+    }
+  }
+
   const reason = typeof waiver === "string" && waiver.trim() ? waiver.trim() : null;
   // A waiver covers evidence that could not be produced; a FAIL, a stale commit or an invalid
   // summary always blocks.
@@ -106,6 +122,7 @@ export function evaluateSurvivalGate({ releaseDir, commitSha, waiver = null }) {
     rows,
     platforms,
     footprint: footprint ? { path: footprintPath, data: footprint } : null,
+    throughput,
     problems,
     blocking,
   };
@@ -141,6 +158,29 @@ export function renderFootprintTable(footprint) {
   return lines;
 }
 
+const fixed = (v, digits = 1) => (Number.isFinite(v) ? v.toFixed(digits) : "-");
+
+/**
+ * Markdown table of a validated throughput.json (bench/throughput/run.mjs): PTY throughput, the
+ * two CLI latencies and the GUI cold start, each with the build label it was measured on.
+ * Returns [] when the document has no pty block.
+ */
+export function renderThroughputTable(doc) {
+  if (!doc?.pty) return [];
+  const lines = [
+    "| Measure | Result | Runs | Build |",
+    "| --- | --- | --- | --- |",
+    `| PTY throughput, ${formatBytes(doc.pty.payloadBytes)} per run | median ${fixed(doc.pty.medianMiBps, 2)} MiB/s (p5 ${fixed(doc.pty.p5MiBps, 2)}, p95 ${fixed(doc.pty.p95MiBps, 2)}) | ${doc.pty.runs} | ${doc.pty.build} |`,
+  ];
+  for (const c of doc.cli ?? []) {
+    lines.push(`| \`ferryx-cli ${c.argv.join(" ")}\` (${c.measures}) | p50 ${fixed(c.p50Ms)} ms, p95 ${fixed(c.p95Ms)} ms | ${c.runs} | ${c.build} |`);
+  }
+  lines.push(doc.coldStart
+    ? `| GUI cold start to first frame | median ${fixed(doc.coldStart.medianMs)} ms | ${doc.coldStart.runs} | ${doc.coldStart.build} |`
+    : "| GUI cold start to first frame | not measured (no GUI in this run) | - | - |");
+  return lines;
+}
+
 /** Markdown report: scenario x platform PASS/FAIL table with session counts, waiver and footprint. */
 export function renderSurvivalReport(result) {
   const lines = [
@@ -169,6 +209,11 @@ export function renderSurvivalReport(result) {
     } else {
       lines.push("", "footprint.json has no samples to tabulate.");
     }
+  }
+  lines.push("", `Throughput (throughput.json): ${result.throughput ? "present" : "not measured"}.`);
+  if (result.throughput) {
+    const t = result.throughput.data;
+    lines.push("", `Throughput measured on ${t.platform}, version ${t.version}, commit \`${t.commit}\`, ${t.date}.`, "", ...renderThroughputTable(t));
   }
   if (result.waiver) {
     lines.push("", `**Survival waiver (owner override):** ${result.waiver}`);

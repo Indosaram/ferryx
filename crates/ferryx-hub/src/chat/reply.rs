@@ -42,10 +42,23 @@ pub async fn chat_reply(
     .execute(pool)
     .await?;
     let id = inserted.last_insert_rowid();
+    if session.platform.eq_ignore_ascii_case(super::telegram::PLATFORM) && !has_test_transport() {
+        deliver_telegram(pool, id, session, text).await;
+        return Ok(id);
+    }
     if publish(session, text).await? {
         mark_delivered(pool, id).await?;
     }
     Ok(id)
+}
+
+/// Posts a stored Telegram row through the claimed, part-by-part path, so a part that fails
+/// is resumed by the Telegram outbox drain instead of the whole text being sent again. A
+/// failure leaves the row queued.
+async fn deliver_telegram(pool: &SqlitePool, id: i64, session: &SessionKey, text: &str) {
+    if let Err(error) = deliver_stored_posted(pool, id, &session.storage_key(), text).await {
+        tracing::warn!(%error, outbox_id = id, "telegram message was not posted; the outbox drain retries it");
+    }
 }
 
 /// An owner notice. On Slack a detected prompt is posted as answer buttons under the text;
@@ -69,6 +82,22 @@ pub async fn chat_reply_card(
     .execute(pool)
     .await?;
     let id = inserted.last_insert_rowid();
+    if session.platform.eq_ignore_ascii_case(super::telegram::PLATFORM) && !has_test_transport() {
+        // The keyboard names only the prompt, the option and the screen revision; the click
+        // finds the pane from what is remembered here. The rows stay with the outbox row, so
+        // a retry (by part, see `post_slack_chunks`) still carries them.
+        if let Some(keyboard) = super::telegram::approval_keyboard(card) {
+            sqlx::query("UPDATE chat_outbox SET blocks_json = ? WHERE id = ?")
+                .bind(serde_json::Value::Array(keyboard).to_string())
+                .bind(id)
+                .execute(pool)
+                .await?;
+            let mut conn = pool.acquire().await?;
+            super::telegram::remember_card(&mut conn, card).await?;
+        }
+        deliver_telegram(pool, id, session, text).await;
+        return Ok(id);
+    }
     let posted = if !crate::holder::is_holder_now() {
         false
     } else if session.platform.eq_ignore_ascii_case("slack") {
@@ -100,6 +129,9 @@ async fn publish_posted(session: &SessionKey, text: &str) -> Result<Option<Poste
     if session.platform.eq_ignore_ascii_case("discord") && !has_test_transport() {
         return super::discord::publish_posted(session, text).await;
     }
+    if session.platform.eq_ignore_ascii_case(super::telegram::PLATFORM) && !has_test_transport() {
+        return super::telegram::publish_posted(session, text).await;
+    }
     Ok(publish(session, text).await?.then(|| PostedMessage {
         channel: session.channel_id.clone(),
         ts: None,
@@ -125,6 +157,9 @@ async fn publish(session: &SessionKey, text: &str) -> Result<bool> {
     }
     if session.platform.eq_ignore_ascii_case("discord") {
         return super::discord::publish(session, text).await;
+    }
+    if session.platform.eq_ignore_ascii_case(super::telegram::PLATFORM) {
+        return super::telegram::publish(session, text).await;
     }
     let _ = text;
     Ok(false)
@@ -251,7 +286,9 @@ async fn post_claimed(
     session: &SessionKey,
     claim: &str,
 ) -> Result<Option<PostedMessage>> {
-    if session.platform.eq_ignore_ascii_case("slack") && !has_test_transport() {
+    let chunked = session.platform.eq_ignore_ascii_case("slack")
+        || session.platform.eq_ignore_ascii_case(super::telegram::PLATFORM);
+    if chunked && !has_test_transport() {
         return post_slack_chunks(pool, id, session, claim).await;
     }
     let Some(text) = crate::report_gate::prepare_delivery(pool, id).await? else { return Ok(None); };
@@ -264,8 +301,11 @@ fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
     serde_json::from_str(raw).map_err(|error| crate::HubError::message(error.to_string()))
 }
 
-/// Posts a claimed Slack row chunk by chunk with durable progress (see [`deliver_stored_posted`]).
-/// The first chunk carries the row's blocks and is the message the row's receipt names.
+/// Posts a claimed Slack or Telegram row chunk by chunk with durable progress (see
+/// [`deliver_stored_posted`]), so a retry resumes after the last chunk posted. On Slack the
+/// first chunk carries the row's blocks; on Telegram the row's `blocks_json` holds inline
+/// keyboard rows, which go on the last part. The first chunk is the message the row's receipt
+/// names.
 async fn post_slack_chunks(
     pool: &SqlitePool,
     id: i64,
@@ -273,6 +313,7 @@ async fn post_slack_chunks(
     claim: &str,
 ) -> Result<Option<PostedMessage>> {
     use super::slack::SlackSend;
+    let telegram = session.platform.eq_ignore_ascii_case(super::telegram::PLATFORM);
     let (_, stored, done, blocks, channel, ts): ChunkRow = sqlx::query_as(
         "SELECT text, send_chunks_json, send_chunks_done, blocks_json, posted_channel, posted_ts
            FROM chat_outbox WHERE id = ?",
@@ -286,7 +327,9 @@ async fn post_slack_chunks(
             let Some(text) = crate::report_gate::prepare_delivery(pool, id).await? else {
                 return Ok(None);
             };
-            let mut chunks = if blocks.is_some() {
+            let mut chunks = if telegram {
+                super::telegram::split_message(&text)
+            } else if blocks.is_some() {
                 vec![text.clone()]
             } else {
                 super::slack::outbox_chunks(&text)
@@ -330,8 +373,17 @@ async fn post_slack_chunks(
             uncertain_chunk(pool, id, "chunk claim fence lost before posting").await?;
             return Err(crate::HubError::message("outbox send claim was lost before posting"));
         }
-        let card = if index == 0 { blocks.clone() } else { None };
-        match super::slack::post_chunk(session, chunk, card).await {
+        let sent = if telegram {
+            let keyboard = blocks
+                .as_ref()
+                .and_then(serde_json::Value::as_array)
+                .filter(|rows| !rows.is_empty() && index + 1 == chunks.len());
+            super::telegram::post_part(session, chunk, keyboard.map(Vec::as_slice)).await
+        } else {
+            let card = if index == 0 { blocks.clone() } else { None };
+            super::slack::post_chunk(session, chunk, card).await
+        };
+        match sent {
             SlackSend::Posted(receipt) => {
                 record_chunk(pool, id, claim, index as i64, &receipt).await?;
                 if index == 0 {
@@ -366,7 +418,7 @@ async fn post_slack_chunks(
         uncertain_chunk(pool, id, "completion fence lost").await?;
         return Err(crate::HubError::message("outbox completion fence lost"));
     }
-    if recorded == 1 {
+    if recorded == 1 && !telegram {
         let text: String = sqlx::query_scalar("SELECT text FROM chat_outbox WHERE id = ?")
             .bind(id).fetch_one(pool).await?;
         super::slack::finish_outbox_post(session, &text, blocks.is_none()).await;
@@ -492,6 +544,38 @@ impl Outbound for OutboxOutbound {
     async fn send(&self, _session: &SessionKey, _text: &str) -> Result<()> {
         Ok(())
     }
+}
+
+/// omo-gateway's intentional silence tokens (`[SILENT]`, `NO_REPLY`, "(no response)", "…").
+pub fn is_explicit_silence(text: &str) -> bool {
+    static NARRATION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    const SENTINELS: &[&str] = &["[SILENT]", "SILENT", "NO_REPLY", "NO REPLY"];
+    let stripped = text.trim();
+    if stripped.is_empty() || stripped.chars().count() > 64 {
+        return false;
+    }
+    let normalize = |value: &str| {
+        value
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_uppercase()
+    };
+    if SENTINELS.contains(&normalize(stripped).as_str()) {
+        return true;
+    }
+    let edge = stripped.trim_matches(|c: char| c.is_ascii_punctuation() && c != '[' && c != ']');
+    if !edge.is_empty() && SENTINELS.contains(&normalize(edge).as_str()) {
+        return true;
+    }
+    NARRATION
+        .get_or_init(|| {
+            regex::Regex::new(
+                r"(?i)^[\s*_~`]*\(?\s*(silent|silence|no\s+response|no\s+reply)\s*\.?\)?[\s*_~`]*$|^[\s*_~`]*[\x{1f507}\.\x{2026}]+[\s*_~`]*$",
+            )
+            .expect("valid silence regex")
+        })
+        .is_match(stripped)
 }
 
 #[cfg(test)]
@@ -682,11 +766,13 @@ mod tests {
             let key = SessionKey::new("slack", None::<String>, "C1", None::<String>, "U1").storage_key();
             let alert = PendingAlert { item_id: "first".into(), source: source.into(),
                 author: Some("Service <notify@example.com>".into()), title: Some("Your code 483920 for sign-in".into()),
-                snippet: "Your code 483920 for sign-in".into(), link: None };
+                snippet: "Your code 483920 for sign-in".into(), link: None,
+                room_type: Some("DirectChat".into()), ..Default::default() };
+            let prefilter = crate::inbox_prefilter::PrefilterRules::default();
             // One brief for every source: only mail reads it, and a mail brief that names an
             // action keeps this conversation a live alert rather than a digest line.
             let brief = crate::mail_brief::Brief { summary: "a sign-in code".into(), action: Some("use the code".into()) };
-            let report = alert_report(&alert, Some(&brief));
+            let report = alert_report(&alert, Some(&brief), &prefilter);
             let (decision, id) = queue(&pool, &key, &report, false).await.unwrap();
             assert_eq!(decision, Decision::Sent);
             let (base, slack, _arrivals) = held_slack().await;
@@ -700,12 +786,12 @@ mod tests {
             crate::report_feedback::handle_owner_message(&pool, &crate::judge::Judge::forced("mute_kind"), "slack",
                 &posted.channel, posted.ts.as_deref(), "이거 그만 보내").await.unwrap().unwrap();
             let next = PendingAlert { item_id: "second".into(), title: Some("Your code 791362 for sign-in".into()), ..alert.clone() };
-            assert_eq!(queue(&pool, &key, &alert_report(&next, Some(&brief)), false).await.unwrap().0, Decision::Muted);
+            assert_eq!(queue(&pool, &key, &alert_report(&next, Some(&brief), &prefilter), false).await.unwrap().0, Decision::Muted);
             let unrelated = PendingAlert { item_id: "payment".into(), title: Some("Payment approval required".into()), ..alert };
-            assert_eq!(queue(&pool, &key, &alert_report(&unrelated, Some(&brief)), false).await.unwrap().0, Decision::Sent);
+            assert_eq!(queue(&pool, &key, &alert_report(&unrelated, Some(&brief), &prefilter), false).await.unwrap().0, Decision::Sent);
             crate::report_feedback::handle_owner_message(&pool, &crate::judge::Judge::forced("send_kind"), "slack",
                 &posted.channel, posted.ts.as_deref(), "이건 다시 보내").await.unwrap().unwrap();
-            assert_eq!(queue(&pool, &key, &alert_report(&next, Some(&brief)), false).await.unwrap().0, Decision::Sent);
+            assert_eq!(queue(&pool, &key, &alert_report(&next, Some(&brief), &prefilter), false).await.unwrap().0, Decision::Sent);
         }
     }
 

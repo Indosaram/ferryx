@@ -894,7 +894,15 @@ impl Dispatcher {
                 self.hold_claimed(claimed, RunState::Degraded, detail).await?,
             ));
         };
-        let cwd = match crate::lanes::worktree::create(&self.pool, &goal.lane_key, &cwd).await {
+        // A cron goal's worker fixes the job's live checkout, the one its verifier's run-now
+        // executes; a task-owned worktree would leave the fix where the job never runs.
+        let live_checkout = super::system_work::is_cron_goal(&self.pool, &goal.goal_id).await?;
+        let tree = if live_checkout {
+            Ok(None)
+        } else {
+            crate::lanes::worktree::create(&self.pool, &goal.lane_key, &cwd).await
+        };
+        let cwd = match tree {
             Ok(Some(tree)) => tree,
             Ok(None) => cwd,
             Err(error) => {

@@ -44,7 +44,12 @@ const toastMocks = vi.hoisted(() => ({
 
 vi.mock("sonner", () => ({ toast: toastMocks, Toaster: () => null }));
 const lifecycleMock = vi.hoisted(() => ({ close: vi.fn(), create: vi.fn(), ensure: vi.fn() }));
-vi.mock("../../../lib/browserTauri", () => ({ closeBrowser: lifecycleMock.close, createBrowser: lifecycleMock.create, ensureBrowser: lifecycleMock.ensure }));
+vi.mock("../../../lib/browserTauri", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../lib/browserTauri")>()),
+  closeBrowser: lifecycleMock.close,
+  createBrowser: lifecycleMock.create,
+  ensureBrowser: lifecycleMock.ensure,
+}));
 const menuMock = vi.hoisted(() => ({ open: vi.fn() }));
 vi.mock("../../../lib/nativeMenu", () => ({ openNativePopupMenu: menuMock.open }));
 
@@ -89,6 +94,7 @@ function favoriteOrder(store: BrowserStore): string[] {
 beforeEach(() => {
   lifecycleMock.close.mockReset().mockResolvedValue(undefined);
   lifecycleMock.create.mockReset().mockResolvedValue(undefined);
+  lifecycleMock.ensure.mockReset().mockResolvedValue(undefined);
   menuMock.open.mockReset().mockResolvedValue(() => undefined);
   for (const mock of Object.values(toastMocks)) mock.mockClear();
 });
@@ -305,7 +311,7 @@ describe("Pinned and folders", () => {
     expect(row().getAttribute("data-suspended")).toBe("true");
     expect(screen.getByRole("button", { name: "Close Saved" })).toBeInTheDocument();
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Pinned: Saved" })); });
-    expect(lifecycleMock.create).toHaveBeenCalledWith(expect.objectContaining({ browserId: "saved", url: "https://saved.example.com/", visible: false }));
+    expect(lifecycleMock.ensure).toHaveBeenCalledWith(expect.objectContaining({ browserId: "saved", url: "https://saved.example.com/", visible: false }));
     expect(store.getState().tabs.saved.suspended).toBe(false);
     expect(row().getAttribute("data-suspended")).toBeNull();
     expect(screen.getByRole("button", { name: "Unload Saved" })).toBeInTheDocument();

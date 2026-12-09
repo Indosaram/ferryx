@@ -210,6 +210,20 @@ pub async fn unified_open_for(pool: &SqlitePool, supervisor_id: &str) -> Result<
     Ok(intake_in(&mut conn, supervisor_id).await?.unified_open)
 }
 
+/// Whether the engine may take a new owner turn: ready with every required capability
+/// ([`require_engine`]), or sleeping or cleanly exited without a fault, since the turn itself
+/// relaunches it. An engine that exited early keeps its fault until its backoff ends and a launch
+/// succeeds, so it takes no turn. Every chat adapter (Slack, Telegram) reads this one predicate.
+pub fn takes_turns(health: Option<&SupervisorHealth>) -> bool {
+    let Some(health) = health else {
+        return false;
+    };
+    match health.state {
+        HealthState::Sleeping | HealthState::Exited => health.fault.is_none(),
+        _ => require_engine(Some(health)).is_ok(),
+    }
+}
+
 /// Refuses new autonomy unless `health` is a ready mhc engine that advertises every required
 /// capability. The error names the engine's own fault code (`MHC_CAPABILITY_MISSING`,
 /// `MHC_NOT_RUNNING`, ...); there is no fallback engine and nothing else is consulted.

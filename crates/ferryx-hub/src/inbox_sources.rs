@@ -95,7 +95,7 @@ pub async fn commit_with_rules(
             }
         }
         let inserted = sqlx::query(
-            "INSERT OR IGNORE INTO inbox_items(id, source, source_ref, thread_ref, author, title, snippet, received_at, link, raw_hash, collected_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR IGNORE INTO inbox_items(id, source, source_ref, thread_ref, author, title, snippet, received_at, link, raw_hash, collected_at, room_type) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(&id)
         .bind(item.source)
@@ -108,6 +108,7 @@ pub async fn commit_with_rules(
         .bind(&item.link)
         .bind(&item.source_ref)
         .bind(now_rfc3339())
+        .bind(&item.room_type)
         .execute(pool)
         .await?;
         if inserted.rows_affected() > 0 {
@@ -777,6 +778,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ids, vec!["kakao:2".to_owned()]);
+        let room_type: Option<String> = sqlx::query_scalar("SELECT room_type FROM inbox_items WHERE id = 'kakao:2'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(room_type.as_deref(), Some("DirectChat"), "the room type is stored with the item");
         let dropped: i64 = sqlx::query_scalar(
             "SELECT count FROM inbox_filter_stats WHERE source = 'kakao' AND rule = 'kakao_noise_room_no_keyword'",
         )

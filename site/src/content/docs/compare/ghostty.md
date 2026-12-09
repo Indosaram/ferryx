@@ -18,7 +18,7 @@ Ferryx is a separate desktop application for running coding agents in parallel. 
 - Terminal parsing: handled by libghostty-vt.
 - Rendering: Ferryx's own WGPU pipeline, drawn on a native child surface.
 - Process ownership: a headless Rust PTY daemon owns the pseudoterminals, so closing or reloading the GUI doesn't kill running agent processes. Output is buffered in a ring buffer with monotonic sequence numbers, so a reconnect replays what was missed.
-- Agent isolation: git worktrees, with each managed worktree in `.orca-worktrees/wt-<slug>` on a branch named `orca/<workspace-id>/<slug>`.
+- Agent isolation: git worktrees, with each managed worktree in `.ferryx-worktrees/<workspace-id>/<slug>` on a branch named `ferryx/<workspace-id>/<slug>`.
 - Around the terminal: embedded browser tabs on native WebViews, splittable beside terminal panes, plus an authenticated mobile remote client that renders the terminal with a custom DOM grid.
 
 So the relationship is one library, used for parsing, embedded in an application that isn't a terminal emulator in the traditional sense. Ferryx is independent. It isn't maintained by the Ghostty team, doesn't speak for them, and shouldn't be read as their product.

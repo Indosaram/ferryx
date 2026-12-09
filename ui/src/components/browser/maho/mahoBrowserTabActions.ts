@@ -7,11 +7,15 @@
 
 import { toast } from "sonner";
 import { browserErrorText } from "../../../lib/browserErrorText";
-import { closeBrowser, createBrowser, ensureBrowser } from "../../../lib/browserTauri";
+import { closeBrowser } from "../../../lib/browserTauri";
 import { browserTabNavigation } from "../../../lib/browserTabNavigation";
 import { sharedClosedTabStack, type ClosedBrowserTab } from "../../../lib/closedTabStack";
 import { closeBrowserSessionFromSplit } from "../../../lib/worktreeBrowserBridge";
-import { recoverBrowserSession } from "../../../state/browserSessionFailures";
+import {
+  browserSessionPendingOnShow,
+  ensureBrowserSessionOnShow,
+  suspendBrowserSession,
+} from "../../../state/browserSessionHydration";
 import { reportMahoActionFailure } from "./browserModeShortcutEvent";
 
 import {
@@ -23,21 +27,9 @@ import {
   type BrowserWorktreeTag,
 } from "../../../state/browserStore";
 
-const sessionTransitions = new Map<string, Promise<void>>();
-
+/** Unloads a tab; the close is shared with restores so they run in order. */
 export function suspendMahoTab(store: BrowserStore, browserId: string): Promise<void> {
-  const existing = sessionTransitions.get(browserId);
-  if (existing) return existing;
-  const tab = store.getState().tabs[browserId];
-  if (!tab || tab.suspended) return Promise.resolve();
-  // Clear active ownership before closing so the canvas releases its native surface.
-  store.setSuspended(browserId, true);
-  const task = closeBrowser(browserId).catch((error: unknown) => {
-    store.setSuspended(browserId, false);
-    throw error;
-  }).finally(() => sessionTransitions.delete(browserId));
-  sessionTransitions.set(browserId, task);
-  return task;
+  return suspendBrowserSession(browserId, store);
 }
 
 /**
@@ -141,30 +133,15 @@ export function tabErrorText(tab: BrowserStoreTab): string | null {
 }
 
 export async function activateMahoTab(store: BrowserStore, browserId: string, onActivate?: (id: string) => void): Promise<void> {
-  const pending = sessionTransitions.get(browserId);
-  if (pending) await pending;
+  // Waits for a pending Unload, then brings the session back on the same browserId when the row has
+  // none: unloaded, restored at launch, or failed (an errored session is adopted if it still lives).
+  // A live tab activates in the same tick, as a click on it expects.
+  const before = store.getState().tabs[browserId];
+  if (browserSessionPendingOnShow(browserId, store) || (before && tabNeedsSession(before))) {
+    await ensureBrowserSessionOnShow(browserId, store);
+  }
   const tab = store.getState().tabs[browserId];
   if (!tab) return;
-  if (tabNeedsSession(tab)) {
-    let task = sessionTransitions.get(browserId);
-    if (!task) {
-      // An unloaded row has no session, so it is created. An errored row's session may still be
-      // alive (its failure was reported by a lookup, not a close), and the host refuses to create
-      // an id it has, so it is adopted when it exists. A failed open leaves the suspended flag or
-      // the error in place; a successful one clears both unless a newer failure arrived meanwhile.
-      const request = {
-        browserId,
-        url: tab.url,
-        profile: tab.profileId,
-        ...(tab.worktreeTag ? { workspaceId: tab.worktreeTag.workspaceId, worktreePath: tab.worktreeTag.worktreePath } : {}),
-        visible: false,
-      };
-      task = recoverBrowserSession(store, browserId, () => (tab.suspended ? createBrowser(request) : ensureBrowser(request)))
-        .finally(() => sessionTransitions.delete(browserId));
-      sessionTransitions.set(browserId, task);
-    }
-    await task;
-  }
   if (onActivate) onActivate(browserId);
   else { store.touch(browserId); store.setActiveSpace(tab.spaceId); }
 }

@@ -670,7 +670,7 @@ pub async fn fetch_kind(
             };
             fetch_mail_from(source, cursor).await.map(Some)
         }
-        SourceKind::Kakao => fetch_kakao(cursor).await,
+        SourceKind::Kakao => fetch_kakao(pool, cursor).await,
         SourceKind::Github => {
             if !github_enabled_from(
                 crate::hub_env::var("OMON_GITHUB_SOURCE_ENABLED")
@@ -745,7 +745,10 @@ pub fn piratetalk_url_from(raw: Option<&str>) -> Option<String> {
 
 /// One collection pass of the KakaoTalk source; `None` when `OMON_PIRATETALK_URL` is not set
 /// (logged once per process).
-pub async fn fetch_kakao(cursor: Option<&str>) -> Result<Option<(Vec<SourceItem>, String)>> {
+pub async fn fetch_kakao(
+    pool: &SqlitePool,
+    cursor: Option<&str>,
+) -> Result<Option<(Vec<SourceItem>, String)>> {
     let Some(base) = piratetalk_url_from(crate::hub_env::var("OMON_PIRATETALK_URL").ok().as_deref())
     else {
         static LOGGED: std::sync::Once = std::sync::Once::new();
@@ -755,10 +758,45 @@ pub async fn fetch_kakao(cursor: Option<&str>) -> Result<Option<(Vec<SourceItem>
         return Ok(None);
     };
     let rooms = crate::hub_env::var("OMON_INBOX_KAKAO_ROOMS").ok();
-    fetch_kakao_at(&base, rooms.as_deref(), cursor).await.map(Some)
+    fetch_kakao_at(pool, &base, rooms.as_deref(), cursor).await.map(Some)
+}
+
+/// Records each room's read state as PirateTalk reports it, so an owner alert can tell at send
+/// time whether he already read the message in KakaoTalk. A row changes only when the room's
+/// state did, so an idle poll writes nothing.
+#[cfg(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-voice"))]
+async fn store_kakao_room_reads(pool: &SqlitePool, rooms: &[(&str, &Value)]) -> Result<()> {
+    use crate::storage::WriteTx;
+    let mut tx = pool.begin_write().await?;
+    let stamp = crate::storage::now_rfc3339();
+    for (id, room) in rooms {
+        let last_read = match room.get("lastReadLogId") {
+            Some(Value::String(text)) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+            Some(Value::Number(number)) => Some(number.to_string()),
+            _ => None,
+        };
+        let unread = room.get("unreadCount").and_then(Value::as_i64);
+        sqlx::query(
+            "INSERT INTO kakao_room_reads(room_id, last_read_log_id, unread_count, updated_at)
+             VALUES(?, ?, ?, ?)
+             ON CONFLICT(room_id) DO UPDATE SET last_read_log_id = excluded.last_read_log_id,
+                 unread_count = excluded.unread_count, updated_at = excluded.updated_at
+             WHERE kakao_room_reads.last_read_log_id IS NOT excluded.last_read_log_id
+                OR kakao_room_reads.unread_count IS NOT excluded.unread_count",
+        )
+        .bind(id)
+        .bind(last_read)
+        .bind(unread)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn fetch_kakao_at(
+    pool: &SqlitePool,
     base: &str,
     rooms: Option<&str>,
     cursor: Option<&str>,
@@ -784,17 +822,24 @@ pub async fn fetch_kakao_at(
             .json()
             .await
             .map_err(|error| HubError::message(format!("PirateTalk rooms JSON: {error}")))?;
-        let rooms = rooms_value.as_array().cloned().unwrap_or_default();
+        let rooms: Vec<(&str, &Value)> = rooms_value
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|room| {
+                let id = room.get("chatId").and_then(Value::as_str).unwrap_or("");
+                let wanted = !id.is_empty() && configured.as_ref().is_none_or(|set| set.contains(id));
+                wanted.then_some((id, room))
+            })
+            .collect();
+        // Without read state an alert is never taken as read, so it still reaches the owner.
+        if let Err(error) = store_kakao_room_reads(pool, &rooms).await {
+            tracing::warn!(%error, "KakaoTalk room read state was not stored; collecting anyway");
+        }
         let mut cursor_map = crate::inbox_sources::parse_kakao_cursor(cursor);
         let mut items = Vec::new();
-        for room in rooms {
-            let id = room.get("chatId").and_then(Value::as_str).unwrap_or("");
-            if id.is_empty() {
-                continue;
-            }
-            if configured.as_ref().is_some_and(|set| !set.contains(id)) {
-                continue;
-            }
+        for (id, room) in rooms {
             let title = room.get("title").and_then(Value::as_str);
             let room_type = room.get("type").and_then(Value::as_str).unwrap_or("");
             let floor = cursor_map.get(id).cloned().unwrap_or_default();
@@ -846,7 +891,7 @@ pub async fn fetch_kakao_at(
     }
     #[cfg(not(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-voice")))]
     {
-        let _ = (base, rooms, cursor);
+        let _ = (pool, base, rooms, cursor);
         Err(HubError::message(
             "kakao client needs hub-slack, hub-discord, or hub-voice",
         ))
@@ -1662,7 +1707,13 @@ exit /b 0
                         "chatId": "room-1",
                         "title": "Ada",
                         "type": "DirectChat",
-                        "unreadCount": 1
+                        "unreadCount": 1,
+                        "lastReadLogId": "3991252053365784577"
+                    }, {
+                        "chatId": "room-2",
+                        "title": "Plus",
+                        "type": "PlusChat",
+                        "unreadCount": 0
                     }]))
                 }),
             )
@@ -1687,12 +1738,41 @@ exit /b 0
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let (items, cursor) = fetch_kakao_at(&format!("http://{addr}"), None, None)
+        let pool = crate::storage::memory().await.unwrap();
+        let (items, cursor) = fetch_kakao_at(&pool, &format!("http://{addr}"), Some("room-1,room-2"), None)
             .await
             .unwrap();
-        assert_eq!(items.len(), 1);
+        assert_eq!(items.len(), 2);
         assert_eq!(items[0].snippet, "kakao ping");
+        assert_eq!(items[0].room_type.as_deref(), Some("DirectChat"));
         assert!(cursor.contains("m9"));
+        // Each room's read state is stored as reported; a room without a read id keeps NULL.
+        let reads: Vec<(String, Option<String>, Option<i64>)> = sqlx::query_as(
+            "SELECT room_id, last_read_log_id, unread_count FROM kakao_room_reads ORDER BY room_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            reads,
+            [
+                ("room-1".to_owned(), Some("3991252053365784577".to_owned()), Some(1)),
+                ("room-2".to_owned(), None, Some(0)),
+            ]
+        );
+        // An unchanged room is not rewritten.
+        let stamp: String = sqlx::query_scalar("SELECT updated_at FROM kakao_room_reads WHERE room_id = 'room-1'")
+            .fetch_one(&pool).await.unwrap();
+        sqlx::query("UPDATE kakao_room_reads SET updated_at = 'kept' WHERE room_id = 'room-1'")
+            .execute(&pool).await.unwrap();
+        fetch_kakao_at(&pool, &format!("http://{addr}"), None, Some(&cursor)).await.unwrap();
+        let again: String = sqlx::query_scalar("SELECT updated_at FROM kakao_room_reads WHERE room_id = 'room-1'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(again, "kept", "was {stamp}");
+        // A read state that cannot be stored does not stop the collection pass.
+        sqlx::query("DROP TABLE kakao_room_reads").execute(&pool).await.unwrap();
+        let (items, _) = fetch_kakao_at(&pool, &format!("http://{addr}"), None, None).await.unwrap();
+        assert_eq!(items.len(), 2);
     }
 
     #[tokio::test]

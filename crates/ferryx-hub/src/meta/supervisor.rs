@@ -56,28 +56,80 @@ pub fn bundled_mhc_in(dir: &Path) -> Option<PathBuf> {
     binary.is_file().then_some(binary)
 }
 
+/// The mhc of a runtime hub setup installed under `dir` (`<dir>/<host triple>/mhc/mhc[.exe]`),
+/// only when the install is whole: its bun is there and its `fetch.json` stamp, which the
+/// installer writes last before it renames the finished install into place, names an mhc and a
+/// bun release. A binary without that stamp (a cut-off or foreign copy) is never used.
+pub fn installed_mhc_in(dir: &Path) -> Option<PathBuf> {
+    let binary = bundled_mhc_in(dir)?;
+    bundled_bun_dir(&binary)?;
+    let stamp = std::fs::read_to_string(dir.join(host_triple()).join("fetch.json")).ok()?;
+    let stamp: serde_json::Value = serde_json::from_str(&stamp).ok()?;
+    let named = |part: &str| {
+        ["tag", "asset", "sha256"]
+            .iter()
+            .all(|field| stamp[part][field].as_str().is_some_and(|value| !value.trim().is_empty()))
+    };
+    (named("mhc") && named("bun")).then_some(binary)
+}
+
+/// `<home>/.ferryx/hub/runtime/mhc`: where hub setup installs the pinned mhc and bun on demand
+/// (`src-tauri/src/mhc_install.rs`), in the same `<triple>/{mhc,bun}` layout as the bundle.
+pub fn installed_mhc_dir() -> Option<PathBuf> {
+    Some(state_dir_from_home()?.join("runtime").join(BUNDLED_MHC_DIR))
+}
+
 /// mhc binary for hub turns, in order: `FERRYX_HUB_MHC_BIN`, the mhc bundled next to the running
-/// executable, else bare `mhc` resolved on the hub child PATH.
+/// executable, the mhc installed under [`installed_mhc_dir`], else bare `mhc` resolved on the hub
+/// child PATH. Checks files: call it off the async runtime threads.
 pub fn mhc_bin() -> String {
     resolve_mhc_bin(
         crate::hub_env::var("FERRYX_HUB_MHC_BIN").ok(),
         std::env::current_exe().ok().as_deref(),
+        installed_mhc_dir().as_deref(),
     )
 }
 
-/// [`mhc_bin`] with its inputs explicit.
-pub fn resolve_mhc_bin(override_bin: Option<String>, executable: Option<&Path>) -> String {
+/// [`mhc_bin`] without the PATH fallback: `None` when neither an override, a bundled mhc nor an
+/// installed mhc exists, which is when hub setup installs one.
+pub fn local_mhc_bin() -> Option<String> {
+    find_mhc_bin(
+        crate::hub_env::var("FERRYX_HUB_MHC_BIN").ok(),
+        std::env::current_exe().ok().as_deref(),
+        installed_mhc_dir().as_deref(),
+    )
+}
+
+/// [`mhc_bin`] with its inputs explicit. An installed runtime counts only with a valid stamp
+/// ([`installed_mhc_in`]).
+pub fn resolve_mhc_bin(override_bin: Option<String>, executable: Option<&Path>, installed: Option<&Path>) -> String {
+    find_mhc_bin(override_bin, executable, installed).unwrap_or_else(|| "mhc".into())
+}
+
+/// [`local_mhc_bin`] with its inputs explicit.
+pub fn find_mhc_bin(override_bin: Option<String>, executable: Option<&Path>, installed: Option<&Path>) -> Option<String> {
     if let Some(bin) = override_bin
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
     {
-        return bin;
+        return Some(bin);
     }
     executable
         .and_then(bundled_mhc_dir_near)
         .and_then(|dir| bundled_mhc_in(&dir))
+        .or_else(|| installed.and_then(installed_mhc_in))
         .map(|binary| binary.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "mhc".into())
+}
+
+/// The binary to launch now for one resolved at start as `configured`: a bare `mhc` (nothing
+/// local was found then) is resolved again, so an mhc installed since is used without a
+/// restart. Checks files: call it off the async runtime threads.
+pub fn current_mhc_bin(configured: &str) -> String {
+    if configured == "mhc" {
+        mhc_bin()
+    } else {
+        configured.to_owned()
+    }
 }
 
 /// The bundled bun dir that belongs to a bundled mhc binary (`<triple>/mhc/mhc` ->
@@ -252,26 +304,52 @@ mod tests {
     }
 
     #[test]
-    fn mhc_resolution_prefers_the_override_then_the_bundle_then_path() {
+    fn mhc_resolution_prefers_the_override_then_the_bundle_then_the_install_then_path() {
         let temp = TempDir::new("mhc-order");
         let exe = temp.0.join("Ferryx.app/Contents/MacOS/ferryx");
         touch(&exe);
-        assert_eq!(resolve_mhc_bin(None, Some(&exe)), "mhc", "no bundle: bare mhc on PATH");
-        assert_eq!(resolve_mhc_bin(Some("  ".into()), Some(&exe)), "mhc", "a blank override is ignored");
+        let installed_dir = temp.0.join("home/.ferryx/hub/runtime/mhc");
+        let installed = Some(installed_dir.as_path());
+        assert_eq!(resolve_mhc_bin(None, Some(&exe), installed), "mhc", "nothing local: bare mhc on PATH");
+        assert_eq!(find_mhc_bin(None, Some(&exe), installed), None, "nothing local: setup installs one");
+        assert_eq!(resolve_mhc_bin(Some("  ".into()), Some(&exe), installed), "mhc", "a blank override is ignored");
+
+        let setup_installed = write_payload(&installed_dir, true);
+        assert_eq!(
+            resolve_mhc_bin(None, Some(&exe), installed),
+            "mhc",
+            "an installed mhc without its fetch.json stamp is not used"
+        );
+        let stamp_path = installed_dir.join(host_triple()).join("fetch.json");
+        std::fs::write(&stamp_path, r#"{"mhc":{"tag":"v1","asset":"m.tar.gz","sha256":""},"bun":{"tag":"b","asset":"b.zip","sha256":"ff"}}"#).unwrap();
+        assert_eq!(resolve_mhc_bin(None, Some(&exe), installed), "mhc", "a stamp with an empty field is not valid");
+        std::fs::write(&stamp_path, r#"{"mhc":{"tag":"v1","asset":"m.tar.gz","sha256":"aa"},"bun":{"tag":"b","asset":"b.zip","sha256":"ff"}}"#).unwrap();
+        assert_eq!(
+            resolve_mhc_bin(None, Some(&exe), installed),
+            setup_installed.to_string_lossy(),
+            "the mhc hub setup installed beats PATH"
+        );
+        assert_eq!(bundled_bun_dir(&setup_installed), Some(installed_dir.join(host_triple()).join("bun")));
 
         let bundled = write_payload(&temp.0.join("Ferryx.app/Contents/Resources/mhc"), true);
-        let resolved = PathBuf::from(resolve_mhc_bin(None, Some(&exe)));
+        let resolved = PathBuf::from(resolve_mhc_bin(None, Some(&exe), installed));
         assert_eq!(
             std::fs::canonicalize(resolved).unwrap(),
             std::fs::canonicalize(&bundled).unwrap(),
-            "bundled mhc beats PATH"
+            "bundled mhc beats the installed one"
         );
         assert_eq!(
-            resolve_mhc_bin(Some(" /opt/mhc/bin/mhc ".into()), Some(&exe)),
+            resolve_mhc_bin(Some(" /opt/mhc/bin/mhc ".into()), Some(&exe), installed),
             "/opt/mhc/bin/mhc",
             "FERRYX_HUB_MHC_BIN beats the bundle"
         );
-        assert_eq!(resolve_mhc_bin(None, None), "mhc");
+        assert_eq!(resolve_mhc_bin(None, None, None), "mhc");
+    }
+
+    #[test]
+    fn a_resolved_path_is_kept_and_only_bare_mhc_is_resolved_again() {
+        assert_eq!(current_mhc_bin("/opt/mhc/bin/mhc"), "/opt/mhc/bin/mhc");
+        assert_eq!(current_mhc_bin("mhc"), mhc_bin());
     }
 
     #[test]

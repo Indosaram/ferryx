@@ -6,7 +6,12 @@ import { browserTabNavigation } from "../../../lib/browserTabNavigation";
 import { activateMahoTab, closeMahoTab, closeMahoTabFromRow, rememberClosedMahoTab, suspendMahoTab } from "./mahoBrowserTabActions";
 
 const ipc = vi.hoisted(() => ({ close: vi.fn(), create: vi.fn(), ensure: vi.fn() }));
-vi.mock("../../../lib/browserTauri", () => ({ closeBrowser: ipc.close, createBrowser: ipc.create, ensureBrowser: ipc.ensure }));
+vi.mock("../../../lib/browserTauri", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../lib/browserTauri")>()),
+  closeBrowser: ipc.close,
+  createBrowser: ipc.create,
+  ensureBrowser: ipc.ensure,
+}));
 
 beforeEach(() => { ipc.close.mockReset().mockResolvedValue(undefined); ipc.create.mockReset(); ipc.ensure.mockReset(); });
 
@@ -139,17 +144,17 @@ describe("pinned native-session lifecycle", () => {
     ipc.close.mockImplementation(() => new Promise<void>((resolve) => { finishClose = resolve; }));
     let finishCreate!: () => void;
     const createStarted = new Promise<void>((resolve) => {
-      ipc.create.mockImplementation(() => { resolve(); return new Promise<void>((done) => { finishCreate = done; }); });
+      ipc.ensure.mockImplementation(() => { resolve(); return new Promise<void>((done) => { finishCreate = done; }); });
     });
     const onActivate = vi.fn();
     const unloading = suspendMahoTab(store, "pin");
     expect(store.getState().tabs.pin.suspended).toBe(true);
     const activating = activateMahoTab(store, "pin", onActivate);
-    expect(ipc.create).not.toHaveBeenCalled();
+    expect(ipc.ensure).not.toHaveBeenCalled();
     finishClose();
     await unloading;
     await createStarted;
-    expect(ipc.create).toHaveBeenCalledWith({ browserId: "pin", url: "https://example.test", profile: "default", visible: false });
+    expect(ipc.ensure).toHaveBeenCalledWith({ browserId: "pin", url: "https://example.test", profile: "default", visible: false });
     expect(onActivate).not.toHaveBeenCalled();
     finishCreate();
     await activating;
@@ -165,7 +170,7 @@ describe("pinned native-session lifecycle", () => {
     await expect(suspendMahoTab(store, "pin")).rejects.toThrow("close failed");
     expect(store.getState().tabs.pin.suspended).toBe(false);
     store.setSuspended("pin", true);
-    ipc.create.mockRejectedValueOnce(new Error("create failed"));
+    ipc.ensure.mockRejectedValueOnce(new Error("create failed"));
     await expect(activateMahoTab(store, "pin")).rejects.toThrow("create failed");
     expect(store.getState().tabs.pin.suspended).toBe(true);
   });

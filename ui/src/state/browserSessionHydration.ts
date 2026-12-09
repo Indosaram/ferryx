@@ -12,24 +12,23 @@ import {
 import { getBrowserScroll, recordBrowserScroll, type BrowserScrollPosition } from "../lib/browserHistory";
 import { browserTabNavigation } from "../lib/browserTabNavigation";
 import {
+  closeBrowser,
   ensureBrowser,
   extractBrowserErrorCode,
+  listBrowsers,
   onBrowserStateChanged,
   type BrowserStateChangedPayload,
 } from "../lib/browserTauri";
 import { isPrivateBrowserProfileId, readScrollPosition } from "../lib/sessionPersistence";
-import type { BrowserPaneState, BrowserState, BrowserTab, LayoutState } from "../lib/types";
+import type { BrowserPaneState, BrowserState, BrowserTab, CreateBrowserRequest, LayoutState } from "../lib/types";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import {
   browserStore,
   runBrowserStoreMigrationOnce,
-  selectActiveBrowserId,
-  selectSpaceList,
   type BrowserStore,
-  type BrowserStoreState,
   type BrowserStoreTab,
 } from "./browserStore";
-import { markBrowserSessionFailure } from "./browserSessionFailures";
+import { markBrowserSessionFailure, recoverBrowserSession } from "./browserSessionFailures";
 import type { WorkspaceState } from "./workspaceStore";
 
 export const BROWSER_SCROLL_RESTORED_EVENT = "ferryx:browser-scroll-restored";
@@ -50,6 +49,67 @@ export type BrowserRestoreTarget = {
 // Double-restore guard: global in-flight tracking prevents concurrent or re-entrant
 // hydration runs from spawning duplicate webviews for the same session.
 const inFlightHydrations = new Map<string, Promise<void>>();
+
+// One `ensureBrowser` per browserId at a time, whichever path asks (layout restore, store restore
+// or a pane being shown): two concurrent creates of the same id make the host refuse the second.
+const sessionTasks = new Map<string, Promise<BrowserState>>();
+// A pending Unload (close) per browserId; a restore waits for it so it can never be undone by a
+// create that races the close.
+const sessionTransitions = new Map<string, Promise<void>>();
+// One restore per deferred layout browser, so its history/scroll work runs once per show.
+const deferredRestoreTasks = new Map<string, Promise<void>>();
+// Sessions this frontend created or confirmed: launch suspension must never mark one of them.
+const ensuredSessionIds = new Set<string>();
+
+function ensureSessionOnce(request: CreateBrowserRequest & { browserId: string }): Promise<BrowserState> {
+  const existing = sessionTasks.get(request.browserId);
+  if (existing) return existing;
+  const task = ensureBrowser(request)
+    .then((browserState) => {
+      ensuredSessionIds.add(request.browserId);
+      return browserState;
+    })
+    .finally(() => sessionTasks.delete(request.browserId));
+  sessionTasks.set(request.browserId, task);
+  return task;
+}
+
+/** A restored layout browser that is not on screen yet: its webview is created on first show. */
+type DeferredLayoutRestore = {
+  workspaceId: string;
+  target: BrowserRestoreTarget;
+  hydratedKeys: Set<string>;
+  key: string;
+};
+
+const deferredLayoutRestores = new Map<string, DeferredLayoutRestore>();
+
+/** Layout tabs on screen: the active tab of every tab group (one group when there are none). */
+export function visibleLayoutTabIds(layout: LayoutState): Set<string> {
+  const ids = new Set<string>();
+  if (layout.activeTabId) ids.add(layout.activeTabId);
+  for (const group of Object.values(layout.tabGroups ?? {})) {
+    if (group.activeTabId) ids.add(group.activeTabId);
+  }
+  return ids;
+}
+
+function visibleLayoutBrowserIds(layout: LayoutState): Set<string> {
+  const ids = new Set<string>();
+  for (const tabId of visibleLayoutTabIds(layout)) {
+    const tab = layout.tabs.find((candidate) => candidate.id === tabId);
+    if (tab?.kind === "browser" && tab.browserId) ids.add(tab.browserId);
+    for (const content of Object.values(layout.layoutsByTabId[tabId]?.contentsByLeafId ?? {})) {
+      if (content.kind === "browser" && content.browser?.browserId) ids.add(content.browser.browserId);
+    }
+  }
+  return ids;
+}
+
+/** A restored session now exists, so a store row marked unloaded at launch is live again. */
+function clearLaunchSuspension(store: BrowserStore, browserId: string): void {
+  if (store.getState().tabs[browserId]?.suspended) store.setSuspended(browserId, false);
+}
 
 function addTarget(
   targets: Map<string, BrowserRestoreTarget>,
@@ -172,6 +232,9 @@ export async function hydrateRestoredBrowserSessions(
   if (!settings.restoreTabsOnLaunch) return;
 
   const targets = collectBrowserRestoreTargets(state, worktreePath);
+  const visibleIds = (worktreePath ?? null) === (state.activeWorktreePath ?? null) || worktreePath === undefined
+    ? visibleLayoutBrowserIds(state.layout)
+    : new Set<string>();
   const tasks: Promise<void>[] = [];
 
   for (const target of targets) {
@@ -190,18 +253,43 @@ export async function hydrateRestoredBrowserSessions(
       continue;
     }
 
+    // Only a browser on screen gets its webview at launch; the rest wait for their first show.
+    if (!visibleIds.has(target.browserId)) {
+      deferredLayoutRestores.set(target.browserId, { workspaceId, target, hydratedKeys, key });
+      continue;
+    }
+
     hydratedKeys.add(key);
 
-    const task = ensureBrowser({
-      browserId: target.browserId,
-      workspaceId,
-      worktreePath: target.worktreePath,
-      url: target.url,
-      profile: target.profileId,
-      zoomFactor: target.zoomFactor,
-      visible: false,
-    })
+    const task = restoreLayoutTarget(workspaceId, target)
+      .catch((error: unknown) => {
+        hydratedKeys.delete(key);
+        throw error;
+      })
+      .finally(() => {
+        inFlightHydrations.delete(key);
+      });
+
+    inFlightHydrations.set(key, task);
+    tasks.push(task);
+  }
+
+  await Promise.all(tasks);
+}
+
+function restoreLayoutTarget(workspaceId: string, target: BrowserRestoreTarget): Promise<void> {
+  deferredLayoutRestores.delete(target.browserId);
+  return ensureSessionOnce({
+    browserId: target.browserId,
+    workspaceId,
+    worktreePath: target.worktreePath,
+    url: target.url,
+    profile: target.profileId,
+    zoomFactor: target.zoomFactor,
+    visible: false,
+  })
       .then((browserState) => {
+        clearLaunchSuspension(browserStore, target.browserId);
         // The engine starts with an empty history, so the tab's saved back/forward stack
         // takes over; a tab that survived in the host keeps its engine history.
         browserTabNavigation.restore(
@@ -231,20 +319,96 @@ export async function hydrateRestoredBrowserSessions(
             );
           }
         }
-      })
-      .catch((error: unknown) => {
-        hydratedKeys.delete(key);
-        throw error;
-      })
-      .finally(() => {
-        inFlightHydrations.delete(key);
       });
+}
 
-    inFlightHydrations.set(key, task);
-    tasks.push(task);
+/**
+ * Whether showing this browser has to create its webview first: a restored layout browser that
+ * was off screen at launch, a store tab with no session (`suspended`), or one being unloaded.
+ */
+export function browserSessionPendingOnShow(browserId: string, store: BrowserStore = browserStore): boolean {
+  return (
+    sessionTransitions.has(browserId) ||
+    deferredLayoutRestores.has(browserId) ||
+    store.getState().tabs[browserId]?.suspended === true
+  );
+}
+
+/**
+ * Creates the webview of a browser that is being shown for the first time since launch, on its own
+ * browserId so its URL, history and profile carry over. Resolves at once when it already has one.
+ */
+export async function ensureBrowserSessionOnShow(browserId: string, store: BrowserStore = browserStore): Promise<void> {
+  const transition = sessionTransitions.get(browserId);
+  // A failed close rolls the tab back to live, which the checks below then see.
+  if (transition) await transition.catch(() => undefined);
+  const running = deferredRestoreTasks.get(browserId);
+  if (running) return running;
+  const deferred = deferredLayoutRestores.get(browserId);
+  if (deferred) {
+    // Removed before any await, so a concurrent show joins this task instead of starting another.
+    deferredLayoutRestores.delete(browserId);
+    deferred.hydratedKeys.add(deferred.key);
+    const task = restoreLayoutTarget(deferred.workspaceId, deferred.target)
+      .then(
+        () => clearLaunchSuspension(store, browserId),
+        (error: unknown) => {
+          deferred.hydratedKeys.delete(deferred.key);
+          deferredLayoutRestores.set(browserId, deferred);
+          throw error;
+        },
+      )
+      .finally(() => deferredRestoreTasks.delete(browserId));
+    deferredRestoreTasks.set(browserId, task);
+    return task;
   }
+  const tab = store.getState().tabs[browserId];
+  // A row with no session: unloaded, suspended at launch, or failed. `ensureBrowser` adopts a failed
+  // session that still lives in the host, which refuses to create an id it has.
+  if (!tab || !(tab.suspended || tab.hydrationError)) return;
+  let browserState = null as BrowserState | null;
+  try {
+    // A failure the host reports while this open is still answering outlives it.
+    await recoverBrowserSession(store, browserId, async () => {
+      const opened = await ensureSessionOnce({
+        browserId,
+        url: tab.url,
+        ...(tab.worktreeTag ? { workspaceId: tab.worktreeTag.workspaceId, worktreePath: tab.worktreeTag.worktreePath } : {}),
+        ...(tab.profileId ? { profile: tab.profileId } : {}),
+        visible: false,
+      });
+      browserState = opened;
+      return opened;
+    });
+  } catch (error) {
+    // Structured IPC code only: the message wording is not part of the contract.
+    markBrowserSessionFailure(store, browserId, extractBrowserErrorCode(error));
+    throw error;
+  }
+  if (!store.getState().tabs[browserId]?.hydrationError) applyHydratedSession(store, browserId, browserState);
+}
 
-  await Promise.all(tasks);
+/**
+ * Unloads a tab: it is marked suspended (which releases its surface) and its session is closed.
+ * A failed close puts the tab back as live. Concurrent calls share one close.
+ */
+export function suspendBrowserSession(browserId: string, store: BrowserStore = browserStore): Promise<void> {
+  const existing = sessionTransitions.get(browserId);
+  if (existing) return existing;
+  const tab = store.getState().tabs[browserId];
+  if (!tab || tab.suspended) return Promise.resolve();
+  store.setSuspended(browserId, true);
+  const task = closeBrowser(browserId)
+    .then(() => {
+      ensuredSessionIds.delete(browserId);
+    })
+    .catch((error: unknown) => {
+      store.setSuspended(browserId, false);
+      throw error;
+    })
+    .finally(() => sessionTransitions.delete(browserId));
+  sessionTransitions.set(browserId, task);
+  return task;
 }
 
 export function useBrowserSessionHydration(
@@ -270,75 +434,10 @@ export function useBrowserSessionHydration(
   }, [state.layout, state.worktreeLayouts, state.worktrees, workspaceId, activeWorktreePath, state.activeWorktreePath]);
 }
 
-/**
- * A global store tab that must exist as a native session after startup. Startup is lazy: one
- * target per Space (its active tab) plus whatever a worktree split currently references, never the
- * whole Today list. Background tabs are created on demand when the user opens them.
- */
-export type GlobalBrowserRestoreTarget = {
-  browserId: string;
-  url: string;
-  spaceId: string;
-  workspaceId?: string;
-  worktreePath?: string;
-};
-
-export type CollectGlobalRestoreTargetsOptions = {
-  /** Narrows the scan to these Spaces; every Space by default. */
-  spaceIds?: readonly string[];
-  /** `false` hydrates only active tabs, ignoring worktree split references. */
-  includeSplitAttachments?: boolean;
-};
-
-function addGlobalTarget(
-  targets: Map<string, GlobalBrowserRestoreTarget>,
-  tab: BrowserStoreTab | undefined,
-) {
-  if (!tab) return;
-  // Deduplicate by browserId: a tab referenced by both a Space and a worktree split is one session.
-  if (targets.has(tab.browserId)) return;
-  // Private tabs are never resurrected (privacy policy).
-  if (tab.private) return;
-  // Stale state: an unnavigable URL has nothing to load, so it must not spawn a session.
-  if (!isNavigableBrowserUrl(tab.url)) return;
-
-  const target: GlobalBrowserRestoreTarget = { browserId: tab.browserId, url: tab.url, spaceId: tab.spaceId };
-  if (tab.worktreeTag?.workspaceId) target.workspaceId = tab.worktreeTag.workspaceId;
-  if (tab.worktreeTag?.worktreePath) target.worktreePath = tab.worktreeTag.worktreePath;
-  targets.set(tab.browserId, target);
-}
-
-/**
- * The eager startup set: the active tab of each Space plus every tab a worktree split still
- * references, deduplicated by `browserId`. Inactive background tabs are deliberately excluded so a
- * restart with nine tabs across three Spaces spawns three webviews, not nine.
- */
-export function collectGlobalBrowserRestoreTargets(
-  storeState: BrowserStoreState,
-  options: CollectGlobalRestoreTargetsOptions = {},
-): GlobalBrowserRestoreTarget[] {
-  const targets = new Map<string, GlobalBrowserRestoreTarget>();
-  const spaceIds = options.spaceIds ?? selectSpaceList(storeState).map((space) => space.id);
-
-  for (const spaceId of spaceIds) {
-    const activeBrowserId = selectActiveBrowserId(storeState, spaceId);
-    if (!activeBrowserId) continue;
-    addGlobalTarget(targets, storeState.tabs[activeBrowserId]);
-  }
-
-  if (options.includeSplitAttachments !== false) {
-    for (const browserId of Object.keys(storeState.splitAttachments)) {
-      addGlobalTarget(targets, storeState.tabs[browserId]);
-    }
-  }
-
-  return [...targets.values()];
-}
-
-/** Hydration of every eager target already ran in this session (survives React remounts). */
+/** Launch suspension already ran for these tabs in this session (survives React remounts). */
 const hydratedGlobalBrowserIds = new Set<string>();
 
-export type HydrateGlobalBrowserStoreOptions = CollectGlobalRestoreTargetsOptions & {
+export type HydrateGlobalBrowserStoreOptions = {
   /** Legacy persisted workspace session, migrated into the store before the first hydration. */
   persistedWorkspaceState?: unknown;
   storage?: Storage | null;
@@ -346,9 +445,10 @@ export type HydrateGlobalBrowserStoreOptions = CollectGlobalRestoreTargetsOption
 };
 
 export type GlobalHydrationResult = {
-  hydrated: string[];
-  failed: Array<{ browserId: string; code: string }>;
-  skipped: string[];
+  /** Restored tabs with no live session: their webview is created when they are first shown. */
+  suspended: string[];
+  /** Tabs whose session is still alive in the host (only the UI reloaded), left as they are. */
+  live: string[];
 };
 
 function applyHydratedSession(store: BrowserStore, browserId: string, browserState: BrowserState | null): void {
@@ -373,16 +473,16 @@ function applyHydratedSession(store: BrowserStore, browserId: string, browserSta
 }
 
 /**
- * Startup hydration of the global store: migrates legacy tabs once, then lazily calls
- * `ensureBrowser` for the eager targets. A failing session is recorded on its tab and never
- * aborts the others, and the in-flight map keeps concurrent or re-entrant calls from spawning a
- * second webview for the same `browserId`.
+ * Startup hydration of the global store: migrates legacy tabs once, then marks every restored tab
+ * without a live host session as suspended. No webview is created here: the tab keeps its URL,
+ * history and profile, and its session is created on the same browserId the first time it is shown
+ * (`ensureBrowserSessionOnShow`). Space selection is kept, so the active tab stays active.
  */
 export async function hydrateGlobalBrowserStore(
   store: BrowserStore = browserStore,
   options: HydrateGlobalBrowserStoreOptions = {},
 ): Promise<GlobalHydrationResult> {
-  const result: GlobalHydrationResult = { hydrated: [], failed: [], skipped: [] };
+  const result: GlobalHydrationResult = { suspended: [], live: [] };
 
   if (options.persistedWorkspaceState !== undefined && options.persistedWorkspaceState !== null) {
     runBrowserStoreMigrationOnce({
@@ -396,50 +496,35 @@ export async function hydrateGlobalBrowserStore(
   const settings = loadBrowserSettings();
   if (!settings.restoreTabsOnLaunch) return result;
 
-  const targets = collectGlobalBrowserRestoreTargets(store.getState(), options);
-  const tasks: Promise<void>[] = [];
+  const pending = Object.keys(store.getState().tabs).filter((browserId) => !hydratedGlobalBrowserIds.has(browserId));
+  if (pending.length === 0) return result;
+  for (const browserId of pending) hydratedGlobalBrowserIds.add(browserId);
 
-  for (const target of targets) {
-    if (hydratedGlobalBrowserIds.has(target.browserId)) {
-      result.skipped.push(target.browserId);
-      continue;
+  // A host without the browser bridge (web, remote) has no live sessions to keep.
+  const liveIds = new Set(
+    await listBrowsers().then(
+      (sessions) => (Array.isArray(sessions) ? sessions.map((session) => session.browserId) : []),
+      () => [],
+    ),
+  );
+
+  store.setState((prev) => {
+    let tabs: Record<string, BrowserStoreTab> | null = null;
+    for (const browserId of pending) {
+      const tab = prev.tabs[browserId];
+      if (!tab) continue;
+      if (liveIds.has(browserId) || ensuredSessionIds.has(browserId) || sessionTasks.has(browserId)) {
+        result.live.push(browserId);
+        continue;
+      }
+      // Private tabs are never persisted, so none can be restored here.
+      if (tab.private || tab.suspended) continue;
+      tabs ??= { ...prev.tabs };
+      tabs[browserId] = { ...tab, suspended: true };
+      result.suspended.push(browserId);
     }
-
-    const existing = inFlightHydrations.get(target.browserId);
-    if (existing) {
-      result.skipped.push(target.browserId);
-      tasks.push(existing);
-      continue;
-    }
-
-    const task = ensureBrowser({
-      browserId: target.browserId,
-      workspaceId: target.workspaceId,
-      worktreePath: target.worktreePath,
-      url: target.url,
-      visible: false,
-    })
-      .then((browserState) => {
-        hydratedGlobalBrowserIds.add(target.browserId);
-        applyHydratedSession(store, target.browserId, browserState);
-        result.hydrated.push(target.browserId);
-      })
-      .catch((error: unknown) => {
-        // Structured IPC code only: the message wording is not part of the contract. The tab is
-        // marked instead of the error throwing through the caller, so its row offers the retry.
-        const code = extractBrowserErrorCode(error);
-        markBrowserSessionFailure(store, target.browserId, code);
-        result.failed.push({ browserId: target.browserId, code });
-      })
-      .finally(() => {
-        inFlightHydrations.delete(target.browserId);
-      });
-
-    inFlightHydrations.set(target.browserId, task);
-    tasks.push(task);
-  }
-
-  await Promise.all(tasks);
+    return tabs ? { ...prev, tabs } : prev;
+  });
   return result;
 }
 
@@ -607,4 +692,7 @@ export function useGlobalBrowserStoreSync(store: BrowserStore = browserStore, en
 /** Test seam: forget startup hydration so a test can hydrate a fresh store. */
 export function resetGlobalBrowserHydration(): void {
   hydratedGlobalBrowserIds.clear();
+  ensuredSessionIds.clear();
+  deferredLayoutRestores.clear();
+  deferredRestoreTasks.clear();
 }

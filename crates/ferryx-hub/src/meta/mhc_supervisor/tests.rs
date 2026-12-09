@@ -62,7 +62,7 @@ struct PeerFlags {
 
 /// A scripted engine. Its "disk" (session files and their ids) outlives one connection, so a
 /// relaunch sees the sessions an earlier engine created.
-struct Peer {
+pub(crate) struct Peer {
     capabilities: Vec<String>,
     dir: PathBuf,
     frames: Mutex<Vec<Value>>,
@@ -326,6 +326,14 @@ impl Peer {
                     self.emit(json!({"type": "model_changed", "sessionId": handle,
                         "model": {"provider": "other", "id": "other-model"}, "thinkingLevel": "high", "source": "fallback"}));
                     self.assistant(&handle, "answered by another model");
+                } else if message.contains("SAY_NOTHING") {
+                    self.assistant(&handle, "NO_REPLY");
+                } else if let Some((_, goal_id)) = message.split_once("CORRECT ") {
+                    let durable = self.handles.lock().unwrap()[&handle].clone();
+                    self.emit(json!({"type": "extension_event", "sessionId": handle,
+                        "name": "supervisor.work_request", "data": {
+                            "requestId": "correct-1", "sessionId": durable, "action": "correct",
+                            "payload": {"goalId": goal_id.split_whitespace().next().unwrap_or(""), "text": "Use DONE instead of READY"}}}));
                 } else if message.contains("APP_SESSIONS") {
                     let durable = self.handles.lock().unwrap()[&handle].clone();
                     self.emit(json!({"type": "extension_event", "sessionId": handle,
@@ -387,11 +395,11 @@ impl Peer {
         }
     }
 
-    fn frames(&self) -> Vec<Value> {
+    pub(crate) fn frames(&self) -> Vec<Value> {
         self.frames.lock().unwrap().clone()
     }
 
-    fn of_type(&self, kind: &str) -> Vec<Value> {
+    pub(crate) fn of_type(&self, kind: &str) -> Vec<Value> {
         self.frames()
             .into_iter()
             .filter(|frame| frame["type"] == kind)
@@ -409,7 +417,7 @@ impl Peer {
     }
 
     /// Waits, subscribed before checking, until the received frames satisfy `predicate`.
-    async fn wait_for(&self, what: &str, predicate: impl Fn(&[Value]) -> bool) {
+    pub(crate) async fn wait_for(&self, what: &str, predicate: impl Fn(&[Value]) -> bool) {
         let mut changed = self.changed.subscribe();
         let reached = tokio::time::timeout(WAIT, async {
             loop {
@@ -494,21 +502,21 @@ fn config() -> MhcProfileConfig {
     }
 }
 
-fn all_capabilities() -> Vec<String> {
+pub(crate) fn all_capabilities() -> Vec<String> {
     REQUIRED_CAPABILITIES
         .iter()
         .map(|capability| (*capability).to_owned())
         .collect()
 }
 
-struct Harness {
+pub(crate) struct Harness {
     dir: TempDir,
-    peer: Arc<Peer>,
+    pub(crate) peer: Arc<Peer>,
     launcher: Arc<FakeLauncher>,
 }
 
 impl Harness {
-    fn new(tag: &str, capabilities: Vec<String>) -> Self {
+    pub(crate) fn new(tag: &str, capabilities: Vec<String>) -> Self {
         let dir = TempDir::new(tag);
         let peer = Peer::new(dir.path().join("engine-sessions"), capabilities);
         let launcher = Arc::new(FakeLauncher {
@@ -528,8 +536,13 @@ impl Harness {
         MhcProfile::resolve(&self.data(), Path::new(parent), config)
     }
 
-    fn supervisor(&self) -> MhcSupervisor {
+    pub(crate) fn supervisor(&self) -> MhcSupervisor {
         MhcSupervisor::new(self.profile("/parent", config()), self.launcher.clone())
+    }
+
+    /// Every engine launch fails while `fail` is set.
+    pub(crate) fn fail_launches(&self, fail: bool) {
+        self.launcher.fail.store(fail, Ordering::SeqCst);
     }
 }
 
@@ -2191,7 +2204,11 @@ fn the_engine_binary_defaults_to_the_bundled_mhc_and_the_shared_file_overrides_i
         let config = MhcProfileConfig::from_env_in(&on, None).unwrap();
         assert_eq!(
             config.binary,
-            crate::meta::supervisor::resolve_mhc_bin(None, std::env::current_exe().ok().as_deref())
+            crate::meta::supervisor::resolve_mhc_bin(
+                None,
+                std::env::current_exe().ok().as_deref(),
+                crate::meta::supervisor::installed_mhc_dir().as_deref()
+            )
         );
         let named = BTreeMap::from([
             ("FERRYX_HUB_MHC_SUPERVISOR".to_owned(), "1".to_owned()),
@@ -2878,6 +2895,57 @@ async fn a_supervisor_answer_passes_the_installed_gate_and_is_refused_by_default
     assert_eq!(missing.code, "SUPERVISOR_PROMPT_NOT_FOUND");
 }
 
+/// Plan todo 15: `correct` is a typed work action with a goal id and a non-empty text; nothing
+/// else rides on it.
+#[test]
+fn a_correct_call_is_parsed_and_its_payload_is_closed() {
+    assert_eq!(
+        session_call("correct", json!({"goalId": " g-1 ", "text": "use DONE"})),
+        WorkToolCall::Correct {
+            goal_id: "g-1".into(),
+            text: "use DONE".into()
+        }
+    );
+    for payload in [
+        json!({"goalId": "g-1", "text": "  "}),
+        json!({"goalId": "", "text": "x"}),
+        json!({"text": "x"}),
+        json!({"goalId": "g-1", "text": "x", "requirements": []}),
+        json!({"goalId": "g-1", "text": "x", "expectedRevision": 1}),
+    ] {
+        let rejection =
+            parse_work_call(&json!({"action": "correct", "payload": payload})).unwrap_err();
+        assert_eq!(rejection.code, "SUPERVISOR_WORK_INVALID", "{payload}");
+    }
+}
+
+/// Plan todo 15 review: the contract the sessions read matches what the launched engine can do.
+/// The pinned engine's capabilities leave the follow-up rule out (it has no tool that sends
+/// `correct`); an engine advertising the capability gets the rule at its handshake, before the
+/// first session opens.
+#[tokio::test]
+async fn the_handshake_writes_the_contract_the_engine_can_follow() {
+    use crate::meta::mhc_profile::{
+        profile_instructions, PINNED_ENGINE_CAPABILITIES, WORK_CORRECT_CAPABILITY,
+    };
+    for corrects in [false, true] {
+        let mut capabilities: Vec<String> = PINNED_ENGINE_CAPABILITIES
+            .iter()
+            .map(|capability| (*capability).to_owned())
+            .collect();
+        if corrects {
+            capabilities.push(WORK_CORRECT_CAPABILITY.to_owned());
+        }
+        let harness = Harness::new(&format!("contract-{corrects}"), capabilities.clone());
+        let supervisor = harness.supervisor();
+        supervisor.profile().prepare().unwrap();
+        assert_eq!(supervisor.decide("question").await.unwrap(), "answer:question");
+        let written = std::fs::read_to_string(supervisor.profile().instructions_path()).unwrap();
+        assert_eq!(written, profile_instructions(&capabilities));
+        assert_eq!(written.contains("### Follow-ups to running work"), corrects);
+    }
+}
+
 #[test]
 fn an_invalid_session_ref_is_rejected_when_parsing() {
     let rejection = parse_work_call(&json!({
@@ -2931,6 +2999,33 @@ async fn an_app_turn_reaches_submit_and_the_session_tools_through_the_engine() {
     .unwrap();
     assert_eq!(listed["ok"], true, "{listed}");
     assert_eq!(listed["result"], json!({ "sessions": fleet }));
+
+    // Plan todo 15: the engine's `correct` of the admitted goal reaches the owner correction
+    // (`correct_goal`): the revision moves and no second goal is admitted.
+    let goal_id: String = sqlx::query_scalar("SELECT goal_id FROM supervisor_goals")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let corrected: Value = serde_json::from_str(
+        &app_work::converse(
+            &supervisor,
+            "app-req-3",
+            "Use DONE instead of READY",
+            &format!("CORRECT {goal_id}"),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(corrected["ok"], true, "{corrected}");
+    assert_eq!(corrected["result"]["action"], "correct", "{corrected}");
+    assert_eq!(corrected["result"]["revision"], 2, "{corrected}");
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM supervisor_goals WHERE goal_id = ?")
+        .bind(&goal_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(revision, 2);
 
     // The same engine call outside a registered app turn (an untracked converse) cannot submit.
     let untracked: Value = serde_json::from_str(

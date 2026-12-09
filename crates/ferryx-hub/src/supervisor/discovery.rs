@@ -461,6 +461,7 @@ mod tests {
             None => AppTurnGuard::begin(request_id, text),
         };
         let request = WorkToolRequest {
+            engine_corrects: false,
             request_id: request_id.into(),
             scope: app_scope(),
             turn: Some(turn.token()),

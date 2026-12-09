@@ -16,15 +16,24 @@ pub const MAX_ALERTS_PER_SWEEP: i64 = 10;
 pub const COALESCE_WINDOW_MINUTES: i64 = 30;
 /// A coalesced alert stops growing at this many lines; the next message starts a new alert.
 pub const MAX_COALESCED_LINES: usize = 12;
+/// A KakaoTalk owner item waits this long after it arrived before it is alerted, so a message
+/// the owner reads in the app meanwhile goes to the digest instead ([`alert_salience`]).
+pub const KAKAO_HOLD_MINUTES: i64 = 15;
 
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, sqlx::FromRow)]
 pub struct PendingAlert {
     pub item_id: String,
     pub source: String,
+    /// The item's id at its source; for KakaoTalk the message log id.
+    pub source_ref: String,
     pub author: Option<String>,
     pub title: Option<String>,
     pub snippet: String,
     pub link: Option<String>,
+    /// KakaoTalk room type (`DirectChat`, `MultiChat`, `OM`, ...) the item was collected from.
+    pub room_type: Option<String>,
+    /// The room's last read message id as PirateTalk last reported it (`kakao_room_reads`).
+    pub last_read_log_id: Option<String>,
 }
 
 pub(crate) fn source_label(source: &str) -> &str {
@@ -35,6 +44,7 @@ pub(crate) fn source_label(source: &str) -> &str {
         "imessage" => locale.pick("문자", "SMS"),
         "slack" => locale.pick("슬랙", "Slack"),
         "discord" => locale.pick("디스코드", "Discord"),
+        "telegram" => locale.pick("텔레그램", "Telegram"),
         "github" => "GitHub",
         "cron" => locale.pick("크론", "Cron"),
         other => other,
@@ -43,7 +53,7 @@ pub(crate) fn source_label(source: &str) -> &str {
 
 /// Sources whose `title` is the room or chat name, not a subject: the message is the snippet.
 fn is_chat(source: &str) -> bool {
-    matches!(source, "kakao" | "imessage" | "slack" | "discord")
+    matches!(source, "kakao" | "imessage" | "slack" | "discord" | "telegram")
 }
 
 /// Words a chat app puts in place of a message it cannot show as text (photo, sticker, file).
@@ -123,8 +133,8 @@ fn continuation_line(alert: &PendingAlert, first_sender: Option<&str>) -> String
     }
 }
 
-/// The alert line with the mail brief, when there is one, as two short lines under the subject.
-/// A brief with no action (nothing for the owner to do) adds only the summary line.
+/// The alert line with the mail brief, when there is one, as two short lines under the subject:
+/// what the mail says, and what the sender asks for. A brief with no ask adds only the summary.
 pub fn alert_text(alert: &PendingAlert, brief: Option<&crate::mail_brief::Brief>) -> String {
     let mut text = alert_line(alert);
     if let Some(brief) = brief {
@@ -135,7 +145,7 @@ pub fn alert_text(alert: &PendingAlert, brief: Option<&crate::mail_brief::Brief>
             one_line(&brief.summary, 300)
         ));
         if let Some(action) = &brief.action {
-            text.push_str(&format!("\n{} {}", locale.pick("할 일:", "To do:"), one_line(action, 160)));
+            text.push_str(&format!("\n{} {}", locale.pick("요청:", "Asks:"), one_line(action, 160)));
         }
     }
     text
@@ -155,16 +165,22 @@ pub(crate) fn one_line(text: &str, max_chars: usize) -> String {
     cut
 }
 
+/// The open owner items not alerted yet. A KakaoTalk item is held until
+/// [`KAKAO_HOLD_MINUTES`] after it arrived, so its read check runs at send time.
 pub async fn pending_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<PendingAlert>> {
     let since = (now - Duration::hours(MAX_ALERT_AGE_HOURS)).to_rfc3339();
+    let held_since = (now - Duration::minutes(KAKAO_HOLD_MINUTES)).to_rfc3339();
     let rows = sqlx::query_as::<_, PendingAlert>(
-        "SELECT i.id AS item_id, i.source, i.author, i.title, i.snippet, i.link
+        "SELECT i.id AS item_id, i.source, i.source_ref, i.author, i.title, i.snippet, i.link, i.room_type,
+                r.last_read_log_id
            FROM inbox_decisions d
            JOIN inbox_items i ON i.id = d.item_id
+           LEFT JOIN kakao_room_reads r ON i.source = 'kakao' AND r.room_id = i.thread_ref
           WHERE d.class = 'owner'
             AND d.status = 'open'
-            AND i.source IN ('mail','kakao','imessage','slack','discord','github','cron')
+            AND i.source IN ('mail','kakao','imessage','slack','discord','telegram','github','cron')
             AND julianday(d.decided_at) >= julianday(?)
+            AND (i.source != 'kakao' OR julianday(i.received_at) <= julianday(?))
             -- Earlier builds surfaced these through the action loop; do not repeat them.
             AND NOT EXISTS (SELECT 1 FROM action_loop_outcomes a WHERE a.item_key = 'inbox:' || i.id)
             AND NOT EXISTS (
@@ -176,6 +192,7 @@ pub async fn pending_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec
           LIMIT ?",
     )
     .bind(since)
+    .bind(held_since)
     .bind(OBLIGATION_PREFIX)
     .bind(MAX_ALERTS_PER_SWEEP)
     .fetch_all(pool)
@@ -188,13 +205,15 @@ pub async fn pending_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec
 async fn reissuable_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<PendingAlert>> {
     let since = (now - Duration::hours(MAX_ALERT_AGE_HOURS)).to_rfc3339();
     let rows = sqlx::query_as::<_, PendingAlert>(
-        "SELECT i.id AS item_id, i.source, i.author, i.title, i.snippet, i.link
+        "SELECT i.id AS item_id, i.source, i.source_ref, i.author, i.title, i.snippet, i.link, i.room_type,
+                r.last_read_log_id
            FROM inbox_decisions d
            JOIN inbox_items i ON i.id = d.item_id
            JOIN delivery_obligations o ON o.id = ? || i.id AND o.state = 'pending'
+           LEFT JOIN kakao_room_reads r ON i.source = 'kakao' AND r.room_id = i.thread_ref
           WHERE d.class = 'owner'
             AND d.status = 'open'
-            AND i.source IN ('mail','kakao','imessage','slack','discord','github','cron')
+            AND i.source IN ('mail','kakao','imessage','slack','discord','telegram','github','cron')
             AND julianday(d.decided_at) >= julianday(?)
             AND NOT EXISTS (SELECT 1 FROM action_loop_outcomes a WHERE a.item_key = 'inbox:' || i.id)
           ORDER BY d.decided_at ASC
@@ -208,18 +227,32 @@ async fn reissuable_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<
     Ok(rows)
 }
 
-/// How much one owner item needs the owner. Mail is the noisy source: most of it is a receipt,
-/// a sign-in notice or a newsletter, and mailing each one verbatim is what flooded the owner DM.
-/// A mail alert is `Action` only when it is an account/security/billing notice
-/// ([`crate::inbox_prefilter::is_account_critical`]) or its brief says there is something to do;
-/// every other mail goes to the daily digest as `Fyi`, still with its brief. Every other source
-/// keeps `Action`: a message a human sent the owner is never folded into a digest.
+/// How much one owner item needs the owner. No model is asked; the rules are:
+/// - mail is `Action` only when it is an account/security/billing notice
+///   ([`crate::inbox_prefilter::is_account_critical`]) or its brief names an ask; other mail goes
+///   to the daily digest as `Fyi`, still with its brief;
+/// - KakaoTalk is `Action` for a direct chat, and for a group chat (`MultiChat`) only when the
+///   message names the owner (`owner_kakao_name` / `owner_kakao_authors`); any other or unknown
+///   room type is `Fyi`. A message the owner already read in the app (its id at or below the
+///   room's last read id) is `Fyi`; an unreadable id never makes it `Fyi`;
+/// - every other source (iMessage, Slack, Discord, Telegram, GitHub, cron) is `Action`.
 pub(crate) fn alert_salience(
     alert: &PendingAlert,
     brief: Option<&crate::mail_brief::Brief>,
+    rules: &crate::inbox_prefilter::PrefilterRules,
 ) -> crate::report_gate::Salience {
-    if alert.source != "mail" {
-        return crate::report_gate::Salience::Action;
+    use crate::report_gate::Salience;
+    match alert.source.as_str() {
+        "mail" => {}
+        "kakao" => {
+            let needs_owner = match alert.room_type.as_deref() {
+                Some("DirectChat") => true,
+                Some("MultiChat") => names_owner(&alert.snippet, rules),
+                _ => false,
+            };
+            return if needs_owner && !read_in_app(alert) { Salience::Action } else { Salience::Fyi };
+        }
+        _ => return Salience::Action,
     }
     let text = [
         alert.author.as_deref().unwrap_or_default(),
@@ -230,9 +263,39 @@ pub(crate) fn alert_salience(
     .to_lowercase();
     let actionable = brief.is_some_and(|brief| brief.action.is_some());
     if actionable || crate::inbox_prefilter::is_account_critical(&text) {
-        crate::report_gate::Salience::Action
+        Salience::Action
     } else {
-        crate::report_gate::Salience::Fyi
+        Salience::Fyi
+    }
+}
+
+/// True when a KakaoTalk message mentions one of the owner's names.
+/// An ASCII name must stand as a word ("indo" is not in "window"); a Korean name is matched
+/// anywhere, since a particle or honorific attaches to it ("윤인도님").
+fn names_owner(snippet: &str, rules: &crate::inbox_prefilter::PrefilterRules) -> bool {
+    let snippet = snippet.to_lowercase();
+    std::iter::once(&rules.owner_kakao_name)
+        .chain(&rules.owner_kakao_authors)
+        .map(|name| name.trim().to_lowercase())
+        .filter(|name| !name.is_empty())
+        .any(|name| {
+            if !name.is_ascii() {
+                return snippet.contains(&name);
+            }
+            snippet.match_indices(&name).any(|(at, _)| {
+                let word = |ch: Option<char>| ch.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+                !word(snippet[..at].chars().next_back()) && !word(snippet[at + name.len()..].chars().next())
+            })
+        })
+}
+
+/// True when the owner already read this KakaoTalk message: its log id is at or below its room's
+/// last read log id, both read as unsigned integers. False when either is missing or unreadable.
+fn read_in_app(alert: &PendingAlert) -> bool {
+    let id = |text: &str| text.trim().parse::<u64>().ok();
+    match (id(&alert.source_ref), alert.last_read_log_id.as_deref().and_then(id)) {
+        (Some(message), Some(read)) => message <= read,
+        _ => false,
     }
 }
 
@@ -244,6 +307,7 @@ pub(crate) fn alert_salience(
 pub fn alert_report(
     alert: &PendingAlert,
     brief: Option<&crate::mail_brief::Brief>,
+    rules: &crate::inbox_prefilter::PrefilterRules,
 ) -> crate::report_gate::Report {
     let label = source_label(&alert.source);
     let author = alert.author.as_deref().map(str::trim);
@@ -262,7 +326,7 @@ pub fn alert_report(
         format!("{OBLIGATION_PREFIX}{}", alert.item_id),
         alert.source.clone(),
         format!("inbox:{}", alert.item_id),
-        alert_salience(alert, brief),
+        alert_salience(alert, brief, rules),
         crate::locale::current().pick(
             &format!("확인이 필요한 {label} 연락"),
             &format!("A {label} message that needs you"),
@@ -283,15 +347,38 @@ pub async fn sweep(pool: &SqlitePool, owner_session: &str, now: DateTime<Utc>) -
     if alerts.is_empty() {
         return Ok(0);
     }
-    for alert in &alerts {
+    let rules = crate::inbox_prefilter::PrefilterRules::from_home();
+    sweep_alerts(pool, owner_session, now, &alerts, &rules).await
+}
+
+/// [`sweep`] under the given owner rules instead of the ones in `HOME`.
+#[cfg(test)]
+pub(crate) async fn sweep_with(
+    pool: &SqlitePool,
+    owner_session: &str,
+    now: DateTime<Utc>,
+    rules: &crate::inbox_prefilter::PrefilterRules,
+) -> Result<usize> {
+    let alerts = pending_alerts(pool, now).await?;
+    sweep_alerts(pool, owner_session, now, &alerts, rules).await
+}
+
+async fn sweep_alerts(
+    pool: &SqlitePool,
+    owner_session: &str,
+    now: DateTime<Utc>,
+    alerts: &[PendingAlert],
+    rules: &crate::inbox_prefilter::PrefilterRules,
+) -> Result<usize> {
+    for alert in alerts {
         let brief = if alert.source == "mail" {
             crate::mail_brief::for_item(&alert.item_id).await
         } else {
             None
         };
-        let report = alert_report(alert, brief.as_ref());
+        let report = alert_report(alert, brief.as_ref(), rules);
         let obligation = format!("{OBLIGATION_PREFIX}{}", alert.item_id);
-        // A mail item the gate sends to the digest is one line there, never an addition to an
+        // An item the gate sends to the digest is one line there, never an addition to an
         // unanswered alert of the same conversation.
         let anchor = if report.salience == crate::report_gate::Salience::Fyi {
             None
@@ -495,8 +582,8 @@ async fn edit_posted(_session: &str, _channel: Option<&str>, _ts: Option<&str>, 
 }
 
 /// omo's `OwnerAlerter::send_owner_alert`: one line to the owner's DM through the report
-/// gate. The text is the topic, so the same line is said once. Returns true when it was sent
-/// and a transport took it.
+/// gate. The text is the topic, so the same line is said once. A line has no item behind it, so
+/// it opts in to the identical-text check. Returns true when it was sent and a transport took it.
 pub async fn notify_owner(pool: &SqlitePool, owner_session: &str, text: &str) -> Result<bool> {
     let report = crate::report_gate::Report::new(
         uuid::Uuid::new_v4().to_string(),
@@ -504,7 +591,8 @@ pub async fn notify_owner(pool: &SqlitePool, owner_session: &str, text: &str) ->
         format!("hub:{}", crate::report_gate::state_hash(text)),
         crate::report_gate::Salience::Action,
         text,
-    );
+    )
+    .repeat_by_text();
     notify_report(pool, owner_session, &report).await
 }
 
@@ -725,9 +813,11 @@ pub async fn reissue(
     // changed notice as a duplicate. Only a version mismatch reaches here, so folding the
     // version into the state never lets an unchanged notice through.
     fresh = fresh.with_state(&format!("open:{}#v{}", obligation.trim_start_matches(OBLIGATION_PREFIX), &version[..12]));
-    let (_, outbox_id) =
+    let (decision, outbox_id) =
         crate::report_gate::queue_delivery_in(&mut tx, owner_session, &fresh, false, text, None).await?;
-    if outbox_id.is_none() {
+    // A digest verdict (a KakaoTalk message the owner read in the app meanwhile) is still a
+    // delivery: the old line is cancelled and the obligation waits for the digest line.
+    if outbox_id.is_none() && decision != crate::report_gate::Decision::Digest {
         // The gate held the new version back; the obligation keeps its link.
         tx.rollback().await?;
         return Ok(current);
@@ -843,6 +933,7 @@ pub(crate) async fn delivery_tick(pool: &SqlitePool, owner_session: &str) {
     // re-issued, so a line that was just sent is never replaced behind the owner's back.
     match reissuable_alerts(pool, Utc::now()).await {
         Ok(alerts) => {
+            let rules = crate::inbox_prefilter::PrefilterRules::from_home();
             for alert in &alerts {
                 let obligation = format!("{OBLIGATION_PREFIX}{}", alert.item_id);
                 let brief = if alert.source == "mail" {
@@ -852,7 +943,7 @@ pub(crate) async fn delivery_tick(pool: &SqlitePool, owner_session: &str) {
                 };
                 let text = alert_text(alert, brief.as_ref());
                 if let Err(error) =
-                    reissue(pool, owner_session, &obligation, &alert_report(alert, brief.as_ref()), &text).await
+                    reissue(pool, owner_session, &obligation, &alert_report(alert, brief.as_ref(), &rules), &text).await
                 {
                     tracing::warn!(%error, %obligation, "owner alert reissue failed");
                 }
@@ -880,6 +971,10 @@ pub async fn delivered(pool: &SqlitePool, item_id: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn no_rules() -> crate::inbox_prefilter::PrefilterRules {
+        crate::inbox_prefilter::PrefilterRules::default()
+    }
 
     #[tokio::test]
     async fn an_evidence_only_rewrite_keeps_the_report_id_and_queues_nothing() {
@@ -1209,6 +1304,7 @@ mod tests {
             title: Some("Quote".into()),
             snippet: "please sign".into(),
             link: Some("https://mail.example/t1".into()),
+            ..Default::default()
         };
         let brief = crate::mail_brief::Brief {
             summary: "견적서에 서명을 요청합니다.".into(),
@@ -1216,7 +1312,7 @@ mod tests {
         };
         assert_eq!(
             alert_text(&alert, Some(&brief)),
-            "📬 [메일] Ada <ada@x.example> — Quote\nhttps://mail.example/t1\n내용: 견적서에 서명을 요청합니다.\n할 일: 금요일까지 서명해 회신하세요."
+            "📬 [메일] Ada <ada@x.example> — Quote\nhttps://mail.example/t1\n내용: 견적서에 서명을 요청합니다.\n요청: 금요일까지 서명해 회신하세요."
         );
         assert_eq!(alert_text(&alert, None), alert_line(&alert));
         let nothing = crate::mail_brief::Brief { action: None, ..brief };
@@ -1232,13 +1328,14 @@ mod tests {
             let alert = PendingAlert {
                 item_id: "kakao:9".into(), source: "kakao".into(), author: Some("Ann".into()),
                 title: Some("Ann".into()), snippet: "Bring the straws".into(), link: None,
+                room_type: Some("DirectChat".into()), ..Default::default()
             };
             assert_eq!(alert_line(&alert), "📬 [KakaoTalk] Ann — Bring the straws");
             assert_eq!(source_label("imessage"), "SMS");
             assert_eq!(source_label("mail"), "Mail");
-            assert_eq!(alert_report(&alert, None).body, "A KakaoTalk message that needs you");
+            assert_eq!(alert_report(&alert, None, &no_rules()).body, "A KakaoTalk message that needs you");
             let brief = crate::mail_brief::Brief { summary: "A quote.".into(), action: Some("Sign it.".into()) };
-            assert!(alert_text(&alert, Some(&brief)).ends_with("\nSummary: A quote.\nTo do: Sign it."));
+            assert!(alert_text(&alert, Some(&brief)).ends_with("\nSummary: A quote.\nAsks: Sign it."));
         });
     }
 
@@ -1249,6 +1346,7 @@ mod tests {
         let alert = PendingAlert {
             item_id: "kakao:1".into(), source: "kakao".into(), author: Some("여신님😍".into()),
             title: Some("여신님😍".into()), snippet: "18페이지 내적부터 해주면 돼".into(), link: None,
+            room_type: Some("DirectChat".into()), ..Default::default()
         };
         assert_eq!(alert_line(&alert), "📬 [카톡] 여신님😍 — 18페이지 내적부터 해주면 돼");
         // A group room names the room and the sender; its title is not the message.
@@ -1259,18 +1357,19 @@ mod tests {
         assert_eq!(alert_line(&group), "📬 [카톡] NESL 연말모임 · 강우용 — 저녁 만찬장은 어디인가요??");
         for empty in ["", " 여신님😍 ", "[이모티콘]", "사진", "(사진)", "https://x.example/a.png"] {
             let blank = PendingAlert { snippet: empty.into(), ..alert.clone() };
-            assert_eq!(alert_report(&blank, None).quote.as_deref(), Some(""), "{empty:?}");
+            assert_eq!(alert_report(&blank, None, &no_rules()).quote.as_deref(), Some(""), "{empty:?}");
             assert_eq!(alert_line(&blank), "📬 [카톡] 여신님😍", "{empty:?}");
         }
     }
 
+    /// A direct-chat KakaoTalk owner item decided at `at`, which arrived one hold earlier.
     async fn chat_item(pool: &SqlitePool, id: &str, thread: &str, snippet: &str, at: DateTime<Utc>) {
         sqlx::query(
-            "INSERT INTO inbox_items(id, source, source_ref, thread_ref, author, title, snippet, received_at, link, raw_hash, collected_at)
-             VALUES(?,'kakao',?,?,'여신님','여신님',?,?,NULL,'h',?)",
+            "INSERT INTO inbox_items(id, source, source_ref, thread_ref, author, title, snippet, received_at, link, raw_hash, collected_at, room_type)
+             VALUES(?,'kakao',?,?,'여신님','여신님',?,?,NULL,'h',?,'DirectChat')",
         )
         .bind(id).bind(id).bind(thread).bind(snippet)
-        .bind(at.to_rfc3339()).bind(at.to_rfc3339())
+        .bind((at - Duration::minutes(KAKAO_HOLD_MINUTES)).to_rfc3339()).bind(at.to_rfc3339())
         .execute(pool).await.unwrap();
         sqlx::query(
             "INSERT INTO inbox_decisions(item_id, class, reason, status, decided_at) VALUES(?,'owner','needs you','open',?)",
@@ -1535,12 +1634,13 @@ mod tests {
         let mut alert = PendingAlert {
             item_id: "kakao:1".into(), source: "kakao".into(), author: Some("여신님😍".into()),
             title: Some("여신님😍".into()), snippet: " 여신님😍 ".into(), link: None,
+            room_type: Some("DirectChat".into()), ..Default::default()
         };
         let pool = crate::storage::memory().await.unwrap();
-        assert_eq!(crate::report_gate::submit(&pool, &alert_report(&alert, None)).await.unwrap(),
+        assert_eq!(crate::report_gate::submit(&pool, &alert_report(&alert, None, &no_rules())).await.unwrap(),
             crate::report_gate::Decision::Empty);
         alert.snippet = "빨대 있으면 가져다주세요".into();
-        assert_eq!(alert_report(&alert, None).quote.as_deref(), Some("빨대 있으면 가져다주세요"));
+        assert_eq!(alert_report(&alert, None, &no_rules()).quote.as_deref(), Some("빨대 있으면 가져다주세요"));
     }
 
     #[tokio::test]
@@ -1624,10 +1724,10 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let now = Utc::now();
         sqlx::query(
-            "INSERT INTO inbox_items(id, source, source_ref, author, title, snippet, received_at, link, raw_hash, collected_at)
-             VALUES('ka-1','kakao','ref','여신님','','[사진]',?,NULL,'h',?)",
+            "INSERT INTO inbox_items(id, source, source_ref, author, title, snippet, received_at, link, raw_hash, collected_at, room_type)
+             VALUES('ka-1','kakao','ref','여신님','','[사진]',?,NULL,'h',?,'DirectChat')",
         )
-        .bind(now.to_rfc3339())
+        .bind((now - Duration::minutes(KAKAO_HOLD_MINUTES)).to_rfc3339())
         .bind(now.to_rfc3339())
         .execute(&pool)
         .await
@@ -1662,11 +1762,13 @@ mod tests {
             title: Some("가족".into()),
             snippet: "우산을 가져다 주세요".into(),
             link: None,
+            room_type: Some("DirectChat".into()),
+            ..Default::default()
         };
         assert!(alert_line(&alert).ends_with(&alert.snippet));
-        assert_eq!(alert_report(&alert, None).quote.as_deref(), Some(alert.snippet.as_str()));
+        assert_eq!(alert_report(&alert, None, &no_rules()).quote.as_deref(), Some(alert.snippet.as_str()));
         let image = PendingAlert { snippet: "[사진]".into(), ..alert };
-        assert_eq!(crate::report_gate::decide(&alert_report(&image, None), None, None, false),
+        assert_eq!(crate::report_gate::decide(&alert_report(&image, None, &no_rules()), None, None, false),
             crate::report_gate::Decision::Empty);
     }
     /// A mail item as the mail watcher stores it: title is the subject, snippet the preview.
@@ -1765,18 +1867,19 @@ mod tests {
             title: Some("Quick call?".into()),
             snippet: "Are you free this week?".into(),
             link: None,
+            ..Default::default()
         };
         let brief = crate::mail_brief::Brief {
             summary: "A recruiter asks for a call.".into(),
             action: Some("Reply with a time.".into()),
         };
-        assert_eq!(alert_salience(&alert, None), crate::report_gate::Salience::Fyi);
-        assert_eq!(alert_salience(&alert, Some(&brief)), crate::report_gate::Salience::Action);
+        assert_eq!(alert_salience(&alert, None, &no_rules()), crate::report_gate::Salience::Fyi);
+        assert_eq!(alert_salience(&alert, Some(&brief), &no_rules()), crate::report_gate::Salience::Action);
         let pool = crate::storage::memory().await.unwrap();
         let (decision, outbox) = crate::report_gate::queue_delivery(
             &pool,
             "owner-dm",
-            &alert_report(&alert, Some(&brief)),
+            &alert_report(&alert, Some(&brief), &no_rules()),
             false,
             &alert_text(&alert, Some(&brief)),
             Some(&format!("{OBLIGATION_PREFIX}mail:act")),
@@ -1801,5 +1904,159 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(decision, "sent");
+    }
+
+    fn kakao(room_type: Option<&str>, snippet: &str) -> PendingAlert {
+        PendingAlert {
+            item_id: "kakao:3991252053365784577".into(),
+            source: "kakao".into(),
+            source_ref: "3991252053365784577".into(),
+            author: Some("Ada".into()),
+            title: Some("Room".into()),
+            snippet: snippet.into(),
+            room_type: room_type.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    fn owner_named() -> crate::inbox_prefilter::PrefilterRules {
+        crate::inbox_prefilter::PrefilterRules {
+            owner_kakao_name: "Indo".into(),
+            owner_kakao_authors: vec!["윤인도".into()],
+            ..Default::default()
+        }
+    }
+
+    /// GAP-6: only a direct chat, or a group chat that names the owner, is a live KakaoTalk
+    /// alert; every other room type, known or not, goes to the digest.
+    #[test]
+    fn a_kakao_alert_is_action_only_for_a_direct_or_owner_named_group_chat() {
+        use crate::report_gate::Salience::{Action, Fyi};
+        let rules = owner_named();
+        assert_eq!(alert_salience(&kakao(Some("DirectChat"), "점심 먹었어?"), None, &rules), Action);
+        assert_eq!(alert_salience(&kakao(Some("MultiChat"), "다들 점심 먹었어?"), None, &rules), Fyi);
+        assert_eq!(alert_salience(&kakao(Some("MultiChat"), "윤인도님 확인 부탁해요"), None, &rules), Action);
+        assert_eq!(alert_salience(&kakao(Some("MultiChat"), "ask indo first"), None, &rules), Action);
+        assert_eq!(alert_salience(&kakao(Some("MultiChat"), "Indo, 확인해 줘"), None, &rules), Action);
+        assert_eq!(alert_salience(&kakao(Some("MultiChat"), "close the window"), None, &rules), Fyi, "ASCII names match whole words");
+        assert_eq!(alert_salience(&kakao(Some("MultiChat"), "indonesia trip"), None, &rules), Fyi);
+        assert_eq!(
+            alert_salience(&kakao(Some("MultiChat"), "윤인도님 확인 부탁해요"), None, &no_rules()),
+            Fyi,
+            "no configured owner name names no one"
+        );
+        for other in [Some("OM"), Some("OD"), Some("PlusChat"), Some("MemoChat"), Some(""), None] {
+            assert_eq!(alert_salience(&kakao(other, "윤인도님 확인 부탁해요"), None, &rules), Fyi, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_person_on_any_other_chat_source_is_action() {
+        for source in ["imessage", "slack", "discord", "telegram"] {
+            let alert = PendingAlert { source: source.into(), snippet: "call me".into(), ..Default::default() };
+            assert_eq!(alert_salience(&alert, None, &owner_named()), crate::report_gate::Salience::Action, "{source}");
+        }
+    }
+
+    /// A message the owner already read in KakaoTalk goes to the digest; the ids compare as
+    /// unsigned integers, and an unreadable read id fails safe to telling the owner.
+    #[test]
+    fn a_kakao_message_read_in_the_app_is_fyi_and_an_unreadable_read_id_stays_action() {
+        use crate::report_gate::Salience::{Action, Fyi};
+        let direct = |read: Option<&str>| PendingAlert {
+            last_read_log_id: read.map(str::to_owned),
+            ..kakao(Some("DirectChat"), "점심 먹었어?")
+        };
+        assert_eq!(alert_salience(&direct(Some("3991252053365784577")), None, &no_rules()), Fyi);
+        assert_eq!(alert_salience(&direct(Some("3991252053365784578")), None, &no_rules()), Fyi);
+        assert_eq!(alert_salience(&direct(Some("3991252053365784576")), None, &no_rules()), Action);
+        // Text order would call "999" newer than the message; as integers it is older.
+        assert_eq!(alert_salience(&direct(Some("999")), None, &no_rules()), Action);
+        for unreadable in [None, Some(""), Some("log-1"), Some("-1"), Some("99999999999999999999999")] {
+            assert_eq!(alert_salience(&direct(unreadable), None, &no_rules()), Action, "{unreadable:?}");
+        }
+        let odd_ref = PendingAlert { source_ref: "m9".into(), ..direct(Some("3991252053365784578")) };
+        assert_eq!(alert_salience(&odd_ref, None, &no_rules()), Action);
+    }
+
+    /// A KakaoTalk owner item waits [`KAKAO_HOLD_MINUTES`] after it arrived; the read check runs
+    /// when it is swept, so a message the owner read in the meantime reaches only the digest.
+    #[tokio::test]
+    async fn a_kakao_alert_is_held_fifteen_minutes_and_read_in_time_goes_to_the_digest() {
+        assert_eq!(KAKAO_HOLD_MINUTES, 15);
+        let pool = crate::storage::memory().await.unwrap();
+        let arrived = Utc::now() - Duration::minutes(5);
+        for (id, room) in [("101", "room-read"), ("201", "room-unread")] {
+            sqlx::query(
+                "INSERT INTO inbox_items(id, source, source_ref, thread_ref, author, title, snippet, received_at, raw_hash, collected_at, room_type)
+                 VALUES(?, 'kakao', ?, ?, 'Ada', 'Ada', '내일 시간 돼?', ?, 'h', ?, 'DirectChat')",
+            )
+            .bind(format!("kakao:{id}")).bind(id).bind(room)
+            .bind(arrived.to_rfc3339()).bind(arrived.to_rfc3339())
+            .execute(&pool).await.unwrap();
+            sqlx::query(
+                "INSERT INTO inbox_decisions(item_id, class, reason, status, decided_at) VALUES(?, 'owner', 'needs you', 'open', ?)",
+            )
+            .bind(format!("kakao:{id}")).bind(arrived.to_rfc3339())
+            .execute(&pool).await.unwrap();
+        }
+        let before_hold = arrived + Duration::minutes(KAKAO_HOLD_MINUTES - 1);
+        assert!(pending_alerts(&pool, before_hold).await.unwrap().is_empty(), "held for 15 minutes");
+        assert_eq!(sweep(&pool, "owner-dm", before_hold).await.unwrap(), 0);
+        // Meanwhile the owner reads one room in KakaoTalk.
+        sqlx::query(
+            "INSERT INTO kakao_room_reads(room_id, last_read_log_id, unread_count, updated_at)
+             VALUES('room-read', '150', 0, 'now'), ('room-unread', '50', 1, 'now')",
+        )
+        .execute(&pool).await.unwrap();
+        let after_hold = arrived + Duration::minutes(KAKAO_HOLD_MINUTES);
+        let due = pending_alerts(&pool, after_hold).await.unwrap();
+        assert_eq!(due.len(), 2);
+        assert_eq!(due.iter().find(|a| a.item_id == "kakao:101").unwrap().last_read_log_id.as_deref(), Some("150"));
+        assert_eq!(sweep(&pool, "owner-dm", after_hold).await.unwrap(), 2);
+        assert_eq!(live_outbox(&pool).await, vec!["📬 [카톡] Ada — 내일 시간 돼?".to_owned()]);
+        let decisions: Vec<(String, String)> = sqlx::query_as(
+            "SELECT report_id, decision FROM report_suppressions ORDER BY report_id",
+        )
+        .fetch_all(&pool).await.unwrap();
+        assert_eq!(
+            decisions,
+            vec![
+                (format!("{OBLIGATION_PREFIX}kakao:101"), "digest".to_owned()),
+                (format!("{OBLIGATION_PREFIX}kakao:201"), "sent".to_owned()),
+            ]
+        );
+        // Other sources are not held.
+        owner_item(&pool, "im-now", after_hold).await;
+        assert_eq!(pending_alerts(&pool, after_hold).await.unwrap().len(), 1);
+    }
+
+    /// An alert queued while unread, then read in KakaoTalk before any transport took it, is
+    /// re-issued as a digest item: its undelivered line is cancelled and the obligation waits
+    /// for the digest line.
+    #[tokio::test]
+    async fn a_queued_kakao_alert_read_before_delivery_is_reissued_to_the_digest() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now();
+        chat_item(&pool, "300", "room-r", "내일 시간 돼?", now).await;
+        assert_eq!(sweep(&pool, "owner-dm", now).await.unwrap(), 1);
+        let old: (i64, String) = sqlx::query_as("SELECT o.id, d.report_id FROM chat_outbox o JOIN report_delivery_parts p ON p.outbox_id = o.id JOIN delivery_obligations d ON d.report_id = p.report_id")
+            .fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO kakao_room_reads(room_id, last_read_log_id, unread_count, updated_at) VALUES('room-r', '300', 0, 'now')")
+            .execute(&pool).await.unwrap();
+        let alerts = reissuable_alerts(&pool, now).await.unwrap();
+        assert_eq!(alerts.len(), 1);
+        let report = alert_report(&alerts[0], None, &no_rules());
+        assert_eq!(report.salience, crate::report_gate::Salience::Fyi);
+        let obligation = format!("{OBLIGATION_PREFIX}300");
+        let id = reissue(&pool, "owner-dm", &obligation, &report, &alert_text(&alerts[0], None)).await.unwrap().unwrap();
+        assert_ne!(id, old.1);
+        assert!(live_outbox(&pool).await.is_empty(), "the undelivered line is cancelled");
+        let (linked, state): (String, String) = sqlx::query_as("SELECT report_id, state FROM delivery_obligations WHERE id = ?")
+            .bind(&obligation).fetch_one(&pool).await.unwrap();
+        assert_eq!((linked.as_str(), state.as_str()), (id.as_str(), "pending"));
+        let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_digest_pending WHERE report_id = ?")
+            .bind(&id).fetch_one(&pool).await.unwrap();
+        assert_eq!(waiting, 1);
     }
 }

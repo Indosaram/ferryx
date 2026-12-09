@@ -213,6 +213,8 @@ pub(super) fn panel_sources() -> ferryx_hub::fleet::PanelSources {
         log: Some(installed.autonomy.action_log()),
         rules: Some(installed.autonomy.rule_store()),
         escalations: Some(installed.autonomy.escalation_source()),
+        // The panel snapshot adds the goal list from the hub that serves supervisor state.
+        work: None,
     })
 }
 
@@ -1040,6 +1042,7 @@ pub(crate) mod tests {
             log: Some(autonomy.action_log()),
             rules: Some(autonomy.rule_store()),
             escalations: Some(autonomy.escalation_source()),
+            work: None,
         };
         let snapshot = ferryx_hub::fleet::assemble_panel(&sources, vec![blocked("p2")], false, true, 0).await;
         assert_eq!(snapshot.decisions.len(), 1);

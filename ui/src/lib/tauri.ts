@@ -212,6 +212,9 @@ export type SpawnTerminalRequest = {
     kind: "agentLaunch";
     command: string;
     args: string[];
+  } | {
+    kind: "setupCommand";
+    command: string;
   } | null;
   createOnly?: boolean | null;
   preparedLocalSplit?: import("./types").PreparedLocalSplit | null;
@@ -518,14 +521,23 @@ export type WorktreeSettings = {
   branchPrefix: string;
   worktreeDir: string;
   configuredPrefix: string | null;
+  /** Typed into the first shell of every new worktree of this repository. */
+  setupCommand: string | null;
 };
 
 export async function getWorktreeSettings(workspaceId: string) {
   return invokeCommand<WorktreeSettings>("cmd_worktree_settings_get", { workspaceId });
 }
 
-/** Stores the branch prefix (`^[a-z0-9][a-z0-9._-]{0,30}$`); `null` restores the default. */
-export async function setWorktreeSettings(request: { workspaceId: string; branchPrefix: string | null }) {
+/**
+ * Stores the branch prefix (`^[a-z0-9][a-z0-9._-]{0,30}$`) and the single-line setup command;
+ * `null` clears either. An invalid command fails with `WORKTREE_SETUP_COMMAND_INVALID`.
+ */
+export async function setWorktreeSettings(request: {
+  workspaceId: string;
+  branchPrefix: string | null;
+  setupCommand: string | null;
+}) {
   return invokeCommand<WorktreeSettings>("cmd_worktree_settings_set", { request });
 }
 
@@ -677,6 +689,30 @@ export async function spawnAgent(request: {
 }
 
 /**
+ * What a delivery learned (`DeliveryReport` in `src-tauri/src/agent_control/delivery.rs`).
+ * `started`: the pane started a turn only this request can have caused. `accepted`: the text
+ * was typed but no start attributable to it was seen; never resend it. `notReady`: nothing was
+ * typed because the pane was busy, so the same send can be tried again.
+ */
+export type AgentDeliveryReport =
+  | { stage: "started"; requestId: string; sessionId: string; runId: string }
+  | { stage: "accepted"; requestId: string; sessionId: string; code: string }
+  | { stage: "notReady"; requestId: string; sessionId: string; code: string };
+
+/**
+ * Type text into a live agent pane (agent control `Deliver`). `requestId` makes the daemon
+ * deduplicate a retry, so the same send is never delivered twice.
+ */
+export async function deliverToAgent(request: {
+  sessionId: string;
+  text: string;
+  requestId: string;
+}): Promise<{ delivery: AgentDeliveryReport }> {
+  if (!isTauri()) throw toIpcError(new Error("The supervisor is reachable only in the desktop app"));
+  return invokeCommand<{ delivery: AgentDeliveryReport }>("cmd_agent_deliver", request);
+}
+
+/**
  * Panel writes. Each names the Tauri command `docs/plans/SUPERVISOR_PANEL_CONTRACT.md` fixes for
  * it; none of them is registered in `src-tauri` on every build, and a missing command rejects
  * (never resolves), so the caller shows the failure instead of a success that did not happen.
@@ -819,6 +855,9 @@ function sanitizeSpawnStartup(startup: SpawnTerminalRequest["startup"]): SpawnTe
       command: String(startup.command ?? ""),
       args: Array.isArray(startup.args) ? startup.args.map(String) : [],
     };
+  }
+  if (startup.kind === "setupCommand") {
+    return { kind: "setupCommand", command: String(startup.command ?? "") };
   }
   if (startup.kind === "agentContinue") {
     if (startup.mode !== "fork" && startup.mode !== "resume") return null;
