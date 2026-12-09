@@ -19,13 +19,7 @@ import {
   verifyMhcArchive,
   verifyMhcManifest,
 } from "./fetch-mhc.mjs";
-
-const TRIPLES = [
-  "aarch64-apple-darwin",
-  "x86_64-unknown-linux-gnu",
-  "aarch64-unknown-linux-gnu",
-  "x86_64-pc-windows-msvc",
-];
+import { RELEASE_TRIPLES } from "./bump-mhc.mjs";
 
 const sha256 = (buffer) => createHash("sha256").update(buffer).digest("hex");
 
@@ -148,12 +142,12 @@ function fixture(triple = "x86_64-unknown-linux-gnu") {
 
 const quiet = () => {};
 
-test("pin.json pins mhc and bun for every desktop triple with sha256 values", () => {
+test("pin.json pins mhc and bun for every shipped desktop triple with sha256 values", () => {
   const pin = readPin();
-  assert.match(pin.mhc.tag, /^v\d{4}\.\d{2}\.\d{2}$/);
+  assert.match(pin.mhc.tag, /^v\d{4}\.\d{2}\.\d{2}(?:\.\d+)?$/);
   assert.match(pin.bun.tag, /^bun-v1\.(?:[4-9]|\d{2,})\.\d+$/, "bun >= 1.4 is required by mhc's eval kernel");
   assert.match(pin.mhc.publicKey, /^untrusted comment: minisign public key /);
-  for (const triple of TRIPLES) {
+  for (const triple of RELEASE_TRIPLES) {
     for (const tool of ["mhc", "bun"]) {
       assert.match(pin[tool].assets[triple]?.sha256 ?? "", /^[0-9a-f]{64}$/, `${tool} ${triple}`);
     }
