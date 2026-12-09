@@ -816,6 +816,8 @@ mod tests {
             "browser_request_grant" => json!({ "origin": "*.example.com", "scopes": ["read"] }),
             "browser_request_capability" => json!({ "tool": "browser_focus" }),
             "browser_await_approval" => json!({ "approval_id": "a1" }),
+            "browser_network_body" => json!({ "tab_id": "t1", "request_id": "9.4" }),
+            "browser_viewport_set" => json!({ "tab_id": "t1", "width": 390, "height": 844 }),
             _ => json!({ "tab_id": "t1" }),
         }
     }
