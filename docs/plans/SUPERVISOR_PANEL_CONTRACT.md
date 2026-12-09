@@ -20,13 +20,14 @@ Code: hub `crates/ferryx-hub/src/supervisor/panel_contract.rs` (serde camelCase)
 | `RuleKind` | upstreamRetry, stallRestart, quotaResume, askBeforeIrreversible |
 | `RuleScope` | `{repo?, hostId?, agent?}` (null = any) |
 | `StandingRule` | `{id, scope, kind, params, createdFromMessageId?, createdAtMs}` |
-| `PanelSnapshot` | `{decisions: Escalation[], handling: ActionEntry[] (live), sessions: FleetSession[], log: ActionEntry[], rules, paused, setupRequired}` |
+| `PanelSnapshot` | `{decisions: Escalation[], handling: ActionEntry[] (live), sessions: FleetSession[], log: ActionEntry[], rules, paused, setupRequired, work: WorkItem[]}` (`work` absent from an older hub) |
+| `WorkItem` | `{goalId, title, runState, origin: "owner" \| "cron" \| "system", doneMeans: string[], detail: string \| null, updatedAtMs}`: an open supervisor goal, or one completed or cancelled in the last 24 hours |
 
 Default rules (`default_rules()`, seconds): `upstreamRetry {backoffSecs:[60,120,300,600], thenEverySecs:600}`; `stallRestart {thresholdSecs:300, maxRestarts:1}`; `quotaResume {fallbackSecs:600}`; `askBeforeIrreversible {enabled:true}`.
 
 `resume_text(agent)`: `claude` / `claude-code` / `codex` -> `"continue"`; others `None` (escalate).
 
-Hub traits (all in `panel_contract.rs`, `async_trait`): `ActionLog` (`upsert_incident`, `list_today`, `mark_undone`), `RuleStore` (`list`, `upsert`), `HealthClassifier` (`classify(&FleetSession, tail, rules, now_ms) -> HealthKind`, sync), `SessionControl` (`stop`, `send`, `answer`, `read_tail`; `answer` returns `Option<String>`, the `requestId` of the delivery receipt the host accepted it under, which an `answered` row stores as its only `receipt` evidence; no receipt, no evidence). Errors: `crate::error::HubError`.
+Hub traits (all in `panel_contract.rs`, `async_trait`): `ActionLog` (`upsert_incident`, `list_today`, `mark_undone`), `RuleStore` (`list`, `upsert`), `WorkSource` (`list(since_ms)`; `SqliteWorkList` in `supervisor/work_list.rs`), `HealthClassifier` (`classify(&FleetSession, tail, rules, now_ms) -> HealthKind`, sync), `SessionControl` (`stop`, `send`, `answer`, `read_tail`; `answer` returns `Option<String>`, the `requestId` of the delivery receipt the host accepted it under, which an `answered` row stores as its only `receipt` evidence; no receipt, no evidence). Errors: `crate::error::HubError`.
 
 ## Daemon fields (no code in this task)
 

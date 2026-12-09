@@ -4785,11 +4785,15 @@ async fn hub_running(state: &RemoteGatewayState) -> bool {
 pub async fn supervisor_panel(state: &Arc<RemoteGatewayState>) -> ferryx_hub::supervisor::panel_contract::PanelSnapshot {
     let sessions = panel_autonomy::fleet_sessions(state).await;
     // What the panel reads besides the fleet: the current hub's stores, or empty sections.
-    let sources = panel_autonomy::panel_sources();
+    let mut sources = panel_autonomy::panel_sources();
     // The pause the owner set is the hub's persisted flag; the in-process one only covers a
-    // daemon whose hub is not open.
+    // daemon whose hub is not open. The work list is that same hub's supervisor goals.
     let paused = match supervisor_service(state).await {
-        Ok((pool, _, _)) => ferryx_hub::control::is_paused(&pool).await.unwrap_or(false),
+        Ok((pool, _, _)) => {
+            let paused = ferryx_hub::control::is_paused(&pool).await.unwrap_or(false);
+            sources.work = Some(Arc::new(ferryx_hub::supervisor::work_list::SqliteWorkList::new(pool)));
+            paused
+        }
         Err(_) => PANEL_PAUSED.load(std::sync::atomic::Ordering::Acquire),
     };
     ferryx_hub::fleet::assemble_panel(

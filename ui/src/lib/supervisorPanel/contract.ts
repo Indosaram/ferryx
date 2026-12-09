@@ -2,6 +2,7 @@
 // crates/ferryx-hub/src/supervisor/panel_contract.rs (wire shape, camelCase).
 // Routes, commands and events: docs/plans/SUPERVISOR_PANEL_CONTRACT.md.
 import type { LaneLifecycleModel } from '../sidebarPersistence';
+import type { SupervisorRunState } from '../unifiedSupervisor';
 
 /** `<hostId>:<backendSessionId>` */
 export type SessionRef = string;
@@ -162,6 +163,24 @@ export interface PanelSnapshot {
   rules: StandingRule[];
   paused: boolean;
   setupRequired: boolean;
+  /** Every supervisor goal the owner should see. Absent from an older hub's snapshot. */
+  work?: WorkItem[];
+}
+
+/** Who a supervisor goal is for: the owner, a cron fix the hub opened, or other hub work. */
+export type WorkOrigin = 'owner' | 'cron' | 'system';
+
+/** One supervisor goal in the panel's work list, with what done means for it. */
+export interface WorkItem {
+  goalId: string;
+  title: string;
+  runState: SupervisorRunState;
+  origin: WorkOrigin;
+  /** The goal's requirement texts, in the order they were set. */
+  doneMeans: string[];
+  /** Why the goal is in its state. */
+  detail: string | null;
+  updatedAtMs: number;
 }
 
 // Route payloads.

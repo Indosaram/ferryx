@@ -15,6 +15,7 @@
 //! `auto_retry` covers the automatic retry of configuration launch failures (plan todo 4).
 //! `lifecycle` covers migration 0067: `lanes.status` as the one lifecycle authority, the
 //! atomic lane settlement of a terminal goal, and the repair of disagreeing rows.
+//! `work_list` covers the panel's list of supervisor goals (plan todo 16).
 mod admission;
 mod auto_retry;
 mod bound_session;
@@ -31,3 +32,4 @@ mod schema;
 mod setup;
 mod transcript;
 mod wakes;
+mod work_list;

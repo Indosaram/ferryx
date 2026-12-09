@@ -12,6 +12,7 @@ use crate::storage::WriteTx;
 use crate::supervisor::panel_contract::{
     attention_group, ActionEntry, ActionLog, Attention, AttentionOwnership, Escalation,
     FleetSession, HealthKind, PanelSnapshot, PendingPrompt, RuleStore, SessionRef, StandingRule,
+    WorkItem, WorkSource,
 };
 
 /// One host in a fleet list. A failure is an entry, not an error for the whole list.
@@ -392,6 +393,7 @@ pub struct PanelSources {
     pub log: Option<Arc<dyn ActionLog>>,
     pub rules: Option<Arc<dyn RuleStore>>,
     pub escalations: Option<Arc<dyn EscalationSource>>,
+    pub work: Option<Arc<dyn WorkSource>>,
 }
 
 /// A legacy refusal row that records no action: an unknown-agent incident whose session moved
@@ -405,7 +407,8 @@ pub fn is_refusal_noise(entry: &ActionEntry) -> bool {
 
 /// Assembles the panel snapshot. `log` is every action entry updated since `since_ms` (minus
 /// [`is_refusal_noise`] rows) and
-/// `handling` its live subset. A store that fails is logged and shown empty, never an error for
+/// `handling` its live subset; `work` is every open supervisor goal plus the ones completed or
+/// cancelled since `since_ms`. A store that fails is logged and shown empty, never an error for
 /// the whole panel. With no hub running (`hub_running == false`) the panel asks for setup.
 pub async fn assemble_panel(
     sources: &PanelSources,
@@ -436,6 +439,13 @@ pub async fn assemble_panel(
         }),
         None => Vec::new(),
     };
+    let work: Vec<WorkItem> = match &sources.work {
+        Some(source) => source.list(since_ms).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "panel: work list unavailable");
+            Vec::new()
+        }),
+        None => Vec::new(),
+    };
     let mut sessions = sessions;
     for session in &mut sessions {
         overlay_attention(session, &log, &decisions);
@@ -448,6 +458,7 @@ pub async fn assemble_panel(
         rules,
         paused,
         setup_required: !hub_running,
+        work,
     }
 }
 
@@ -710,6 +721,7 @@ mod tests {
             log: Some(Arc::new(FakeLog(vec![action(1, true), action(2, false)]))),
             rules: Some(Arc::new(FakeRules)),
             escalations: Some(Arc::new(FakeEscalations(vec![escalation.clone()]))),
+            work: None,
         };
         let panel = assemble_panel(&sources, one_session(), true, true, 0).await;
         assert_eq!(panel.decisions, vec![escalation]);
