@@ -102,7 +102,7 @@ impl GrantTarget {
             return Err(refused("a domain grant cannot end with a dot"));
         }
         // The pattern must sit at or below a registrable domain: never a whole public suffix.
-        if psl::domain_str(&domain).is_none() {
+        if is_public_suffix(&domain) {
             return Err(refused(
                 "a domain grant must name a registrable domain, never a public suffix such as com, co.uk or github.io",
             ));
@@ -177,6 +177,49 @@ impl Ord for GrantTarget {
         };
         rank(self).cmp(&rank(other)).then_with(|| self.canonical().cmp(&other.canonical()))
     }
+}
+
+/// Multi-label public suffixes a domain grant must never name on its own: the common
+/// second-level registries of country-code TLDs and the shared hosting suffixes where every
+/// subdomain belongs to a different tenant. This is an embedded subset of the Public Suffix
+/// List, kept small on purpose; [`is_public_suffix`] also refuses any `<generic>.<cc>` name
+/// (`co.il`, `com.ar`, ...) so ccTLD registries that are not listed still fail closed.
+const MULTI_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
+    // Country-code registries whose shape the generic rule below does not cover.
+    "ltd.uk", "plc.uk", "me.uk", "nhs.uk", "police.uk", "sch.uk",
+    "ne.jp", "or.jp", "ad.jp", "ed.jp", "gr.jp", "lg.jp",
+    "ne.kr", "or.kr", "go.kr", "re.kr", "pe.kr", "hs.kr", "ms.kr", "es.kr", "sc.kr", "kg.kr",
+    "id.au", "asn.au", "csiro.au",
+    "net.nz", "gen.nz", "school.nz", "govt.nz",
+    "idv.tw", "firm.in", "ind.in", "gen.in", "res.in",
+    // Shared hosting: every subdomain is a different owner.
+    "github.io", "gitlab.io", "githubusercontent.com", "pages.dev", "workers.dev", "vercel.app",
+    "netlify.app", "netlify.com", "herokuapp.com", "appspot.com", "web.app", "firebaseapp.com",
+    "blogspot.com", "cloudfront.net", "amazonaws.com", "s3.amazonaws.com", "azurewebsites.net",
+    "azurestaticapps.net", "cloudapp.net", "fly.dev", "onrender.com", "ngrok.io", "ngrok-free.app",
+    "ngrok.app", "glitch.me", "repl.co", "replit.dev", "surge.sh", "now.sh", "deno.dev", "r2.dev",
+    "trycloudflare.com", "readthedocs.io", "bitbucket.io", "wordpress.com", "tumblr.com",
+    "myshopify.com", "azureedge.net", "web.core.windows.net", "run.app", "cloudfunctions.net",
+];
+
+/// Second-level labels country-code registries sell names under (`co.uk`, `com.au`, `ac.jp`).
+const GENERIC_SECOND_LEVEL_LABELS: &[&str] =
+    &["ac", "co", "com", "edu", "gob", "gov", "mil", "net", "nic", "nom", "org"];
+
+/// Whether `domain` (lowercase, punycode, no trailing dot) is a public suffix rather than a name
+/// at or below a registrable domain: a single label, a listed multi-label suffix, or a generic
+/// second-level label under a two-letter country code.
+fn is_public_suffix(domain: &str) -> bool {
+    let mut labels = domain.rsplit('.');
+    let (Some(tld), Some(second)) = (labels.next(), labels.next()) else { return true };
+    if labels.next().is_none()
+        && tld.len() == 2
+        && tld.bytes().all(|b| b.is_ascii_alphabetic())
+        && GENERIC_SECOND_LEVEL_LABELS.contains(&second)
+    {
+        return true;
+    }
+    MULTI_LABEL_PUBLIC_SUFFIXES.contains(&domain)
 }
 
 /// Whether a domain or all-sites grant may satisfy `tool`'s origin-grant obligation.
@@ -274,6 +317,10 @@ mod tests {
             "*.com",
             "*.co.uk",
             "*.github.io",
+            "*.com.au",
+            "*.co.il",
+            "*.vercel.app",
+            "*.s3.amazonaws.com",
             "*.localhost",
             "*.LOCALHOST",
             "*.127.0.0.1",
@@ -308,6 +355,8 @@ mod tests {
         assert_eq!(domain("*.example.co.uk").canonical(), "https://*.example.co.uk:443");
         assert_eq!(domain("*.me.github.io").canonical(), "https://*.me.github.io:443");
         assert_eq!(domain("*.app.localhost").canonical(), "https://*.app.localhost:443");
+        assert_eq!(domain("*.example.com.au").canonical(), "https://*.example.com.au:443");
+        assert_eq!(domain("*.example.io").canonical(), "https://*.example.io:443");
     }
 
     #[test]

@@ -242,7 +242,6 @@ web-push = { version = "=0.11.0", default-features = false }
 ece = "=2.3.1"
 jwt-simple = { version = "=0.12.11", default-features = false, features = ["pure-rust"] }
 openssl = { version = "=0.10.81", features = ["vendored"] }
-psl = "2"
 
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
