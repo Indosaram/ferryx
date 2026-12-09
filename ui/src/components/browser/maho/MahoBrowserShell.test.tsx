@@ -24,6 +24,7 @@ vi.mock("./mahoAutoArchive", () => ({ useBrowserAutoArchive: () => {} }));
 vi.mock("../../ui/sonner", () => ({ toast: { info: vi.fn(), success: vi.fn(), error: vi.fn() } }));
 
 import { BROWSER_MODE_SHORTCUT_EVENT, useMahoBrowserShell } from "./MahoBrowserShell";
+import { onBrowserShortcutRequested, type BrowserShortcutRequestedPayload } from "../../../lib/browserTauri";
 import { toast } from "../../ui/sonner";
 import { sharedClosedTabStack } from "../../../lib/closedTabStack";
 import type { BrowserAgentActivity } from "./MahoAgentControl";
@@ -91,13 +92,36 @@ describe("Maho browser shell parity wiring", () => {
 
   it("routes split commands to the app's real shortcut handler", async () => {
     const store = seed(1);
+    const appHandler = vi.fn();
+    const unlisten = await onBrowserShortcutRequested(appHandler);
     render(<Shell store={store} />);
     await act(async () => {});
     shortcut("command-bar");
     const input = screen.getByRole("combobox");
     fireEvent.change(input, { target: { value: ">split right" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(host.emit).toHaveBeenCalledWith("browser_shortcut_requested", expect.objectContaining({ action: "split-right" }));
+    expect(appHandler).toHaveBeenCalledWith(expect.objectContaining({ action: "split-right" }));
+    unlisten();
+  });
+
+  // Another app window hears this one only through a Tauri emit, which reaches every window.
+  it.each([
+    [">toggle sidebar", "Toggle sidebar"],
+    [">open library", "Open library"],
+  ])("keeps the %s sidebar toggle in this window", async (query, title) => {
+    const store = seed(1);
+    const thisWindow = vi.fn<(payload: BrowserShortcutRequestedPayload) => void>();
+    const unlisten = await onBrowserShortcutRequested(thisWindow);
+    render(<Shell store={store} drawerOpen={false} />);
+    await act(async () => {});
+    shortcut("command-bar");
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: query } });
+    expect(screen.getAllByRole("option")[0]).toHaveTextContent(title);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(thisWindow.mock.calls.map(([payload]) => payload.action)).toEqual(["sidebar-toggle"]);
+    expect(host.emit).not.toHaveBeenCalled();
+    unlisten();
   });
 
   it("executes the shell reload command", async () => {

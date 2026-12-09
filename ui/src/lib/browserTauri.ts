@@ -885,10 +885,34 @@ export function onBrowserDownloadRequested(
   return listen<BrowserDownloadRequestedPayload>(BROWSER_DOWNLOAD_REQUESTED_EVENT, (event) => listener(event.payload));
 }
 
+/**
+ * Window-local twin of `browser_shortcut_requested` for actions raised by this webview's own UI
+ * (the Maho command bar). A Tauri `emit` reaches every app window, so a sidebar toggle there
+ * would also toggle the other windows' sidebars.
+ */
+const LOCAL_BROWSER_SHORTCUT_REQUESTED_EVENT = "ferryx:browser-shortcut-requested";
+
+/** Delivers `payload` to this window's `onBrowserShortcutRequested` listeners only. */
+export function requestBrowserShortcut(payload: BrowserShortcutRequestedPayload): void {
+  window.dispatchEvent(new CustomEvent<BrowserShortcutRequestedPayload>(LOCAL_BROWSER_SHORTCUT_REQUESTED_EVENT, { detail: payload }));
+}
+
+/** Native guest shortcuts (Tauri event) plus this window's `requestBrowserShortcut` calls. */
 export function onBrowserShortcutRequested(
   listener: (payload: BrowserShortcutRequestedPayload) => void,
 ): Promise<UnlistenFn> {
-  return listen<BrowserShortcutRequestedPayload>(BROWSER_SHORTCUT_REQUESTED_EVENT, (event) => listener(event.payload));
+  const local = (event: Event) => listener((event as CustomEvent<BrowserShortcutRequestedPayload>).detail);
+  window.addEventListener(LOCAL_BROWSER_SHORTCUT_REQUESTED_EVENT, local);
+  return listen<BrowserShortcutRequestedPayload>(BROWSER_SHORTCUT_REQUESTED_EVENT, (event) => listener(event.payload)).then(
+    (unlisten) => () => {
+      window.removeEventListener(LOCAL_BROWSER_SHORTCUT_REQUESTED_EVENT, local);
+      unlisten();
+    },
+    (error: unknown) => {
+      window.removeEventListener(LOCAL_BROWSER_SHORTCUT_REQUESTED_EVENT, local);
+      throw error;
+    },
+  );
 }
 
 export function onBrowserElementPicked(

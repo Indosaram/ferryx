@@ -24,12 +24,33 @@ import {
   setBrowserBounds,
   setBrowserAppearance,
   setBrowserVisible,
+  onBrowserShortcutRequested,
+  requestBrowserShortcut,
+  type BrowserShortcutRequestedPayload,
 } from "./browserTauri";
 import type { BrowserAutomationRequest, BrowserAutomationSnapshot } from "./types";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
 }));
+
+// One Tauri event bus shared by every app window: `emit` reaches all of their listeners.
+const tauriBus = vi.hoisted(() => {
+  const listeners = new Map<string, Set<(event: { payload: unknown }) => void>>();
+  return {
+    listeners,
+    listen: async (name: string, handler: (event: { payload: unknown }) => void) => {
+      const set = listeners.get(name) ?? new Set();
+      set.add(handler);
+      listeners.set(name, set);
+      return () => { set.delete(handler); };
+    },
+    emit: async (name: string, payload: unknown) => {
+      for (const handler of listeners.get(name) ?? []) handler({ payload });
+    },
+  };
+});
+vi.mock("@tauri-apps/api/event", () => ({ listen: tauriBus.listen, emit: tauriBus.emit }));
 
 function deferred() {
   let resolve!: () => void;
@@ -38,6 +59,30 @@ function deferred() {
   });
   return { promise, resolve };
 }
+
+describe("browser shortcut requests", () => {
+  it("delivers a window's own request to its listeners only, never to another window", async () => {
+    const thisWindow = vi.fn<(payload: BrowserShortcutRequestedPayload) => void>();
+    const unlisten = await onBrowserShortcutRequested(thisWindow);
+    // The second window's onBrowserShortcutRequested subscribes through the shared Tauri bus.
+    const otherWindow = vi.fn();
+    const unlistenOther = await tauriBus.listen("browser_shortcut_requested", (event) => otherWindow(event.payload));
+
+    requestBrowserShortcut({ browserId: "b-1", action: "sidebar-toggle" });
+    expect(thisWindow).toHaveBeenCalledWith({ browserId: "b-1", action: "sidebar-toggle" });
+    expect(otherWindow).not.toHaveBeenCalled();
+
+    // Native guest shortcuts still arrive through the Tauri event.
+    await tauriBus.emit("browser_shortcut_requested", { browserId: "b-1", action: "reload" });
+    expect(thisWindow).toHaveBeenLastCalledWith({ browserId: "b-1", action: "reload" });
+
+    unlisten();
+    unlistenOther();
+    requestBrowserShortcut({ browserId: "b-1", action: "sidebar-toggle" });
+    await tauriBus.emit("browser_shortcut_requested", { browserId: "b-1", action: "reload" });
+    expect(thisWindow).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe("browser thumbnails", () => {
   it("invokes native thumbnail capture and preserves typed platform refusals", async () => {
