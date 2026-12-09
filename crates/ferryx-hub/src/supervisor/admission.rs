@@ -373,17 +373,21 @@ pub fn is_ordinary_question(body: &str) -> bool {
 }
 
 /// A conversational message never launches anything. With a `submit_work` call attached, the
-/// message is admitted exactly like [`submit_work`].
+/// message is admitted like [`submit_work`]. When `engine_corrects` (the engine advertised
+/// [`crate::meta::mhc_profile::WORK_CORRECT_CAPABILITY`], so it can send the follow-up to the
+/// running goal as `correct`), a submit in a thread whose goal still runs is refused
+/// [`SUPERVISOR_GOAL_LIVE`]; without it the follow-up is admitted as new work.
 pub async fn handle_message(
     pool: &SqlitePool,
     actor: &ActorContext,
     work: Option<&SubmitWork>,
+    engine_corrects: bool,
 ) -> Result<SubmitOutcome, AdmissionError> {
     match work {
         None => Ok(SubmitOutcome::Conversational {
             reason: "a message without a work submission is conversation".into(),
         }),
-        Some(work) => submit_work(pool, actor, work).await,
+        Some(work) => submit_scoped(pool, actor, work, None, engine_corrects).await,
     }
 }
 
@@ -398,7 +402,7 @@ pub async fn submit_work(
     actor: &ActorContext,
     work: &SubmitWork,
 ) -> Result<SubmitOutcome, AdmissionError> {
-    submit_scoped(pool, actor, work, None).await
+    submit_scoped(pool, actor, work, None, false).await
 }
 
 /// Like [`submit_work`], but a goal it admits is held in `awaiting_owner` with `reason` whatever
@@ -410,14 +414,17 @@ pub async fn submit_work_held(
     work: &SubmitWork,
     reason: &str,
 ) -> Result<SubmitOutcome, AdmissionError> {
-    submit_scoped(pool, actor, work, Some(reason.to_owned())).await
+    submit_scoped(pool, actor, work, Some(reason.to_owned()), false).await
 }
 
+/// `refuse_live_thread`: a submit in a thread whose goal still runs is refused
+/// [`SUPERVISOR_GOAL_LIVE`] ([`handle_message`]).
 async fn submit_scoped(
     pool: &SqlitePool,
     actor: &ActorContext,
     work: &SubmitWork,
     owner_hold: Option<String>,
+    refuse_live_thread: bool,
 ) -> Result<SubmitOutcome, AdmissionError> {
     // No new work before the generation has reconciled the lanes it inherited.
     crate::lanes::reconcile::await_startup().await;
@@ -436,7 +443,11 @@ async fn submit_scoped(
     if let Some(outcome) = replay(pool, &identity, &source).await? {
         return Ok(outcome);
     }
-    if let Some((goal_id, state)) = live_thread_goal(pool, actor).await? {
+    let live = match refuse_live_thread {
+        true => live_thread_goal(pool, actor).await?,
+        false => None,
+    };
+    if let Some((goal_id, state)) = live {
         return Err(AdmissionError::Refused {
             code: SUPERVISOR_GOAL_LIVE,
             message: format!(

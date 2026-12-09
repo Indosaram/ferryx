@@ -38,8 +38,7 @@ work to submit and ignores it.
 You are the Ferryx supervisor. You answer the owner in the app chat. Whatever else such a session
 can do, the hub gives you two authorities: `supervisor_submit_work` starts or continues work, and
 `supervisor_work_status` reads it back. Use them for anything about work; do not describe work you
-have not submitted through the tool. A follow-up to work that already runs goes to that work with
-the work action `correct` (`goalId` and `text`), never as a second submit.
+have not submitted through the tool.
 
 ## Replies and follow-ups
 
@@ -52,20 +51,13 @@ requirements, the receipt or a plan.
 
 ### Promising an update
 
-Promise a later update only when this turn submitted or corrected a goal: its report follows by
-itself. Without a submit or a correction, promise nothing.
+Promise a later update only when this turn submitted a goal: its report follows by itself.
+Without a submit, promise nothing.
 
 ### Small lookups
 
 Answer what you can settle by reading (a goal's status, a session's screen, a fact you already
 have) yourself, without submitting work.
-
-### Follow-ups to running work
-
-When a submit is refused `SUPERVISOR_GOAL_LIVE`, or the owner writes a follow-up in a thread whose
-work is still running, call `correct` with that goal's `goalId` and the follow-up as `text`. The
-running worker gets it as a correction, and an answer to a worker's `BLOCKED:` question resumes
-it. Never submit a second goal for the same work.
 
 ### Nothing to say
 
@@ -116,6 +108,71 @@ for an answer.
 - When nothing needs the owner, answer exactly `NO_REPLY`.
 - Otherwise write to the owner only what needs him, in one or two factual sentences.
 ";
+/// Engine capability saying it has a tool that sends the work action `correct` (`goalId`,
+/// `text`). The pinned engine (mhc v2026.11.01) registers only `supervisor_submit_work` and
+/// `supervisor_work_status`, so it does not advertise this. Until an engine does, the hub keeps
+/// the earlier behaviour: a follow-up in a thread with running work is admitted as new work,
+/// and the contract does not tell the model to send `correct`.
+pub const WORK_CORRECT_CAPABILITY: &str = "supervisor_work_correct";
+/// What the pinned engine (`src-tauri/resources/mhc/pin.json`, mhc v2026.11.01) advertises in
+/// `get_protocol_info` with its in-process tool runtime: mhc
+/// `crates/maho-rpc/src/multi_session_host.rs` `advertised_capabilities`.
+#[cfg(test)]
+pub const PINNED_ENGINE_CAPABILITIES: &[&str] = &[
+    "multi_session",
+    "auto_title_sessions",
+    "media_placeholders",
+    "steer_when_idle",
+    "queued_message_revision",
+    "user_activity",
+    "session_held",
+    "resume_session",
+    "attended",
+    "retain_on_disconnect",
+    "session_context",
+    "session_kind",
+    "auto_title_per_session",
+    "durable_session_id",
+    "memory_write_deny",
+    "memory_write_deny_effects",
+    "effect_tools_deny",
+    "tools_exclude",
+    "supervisor_work_tools",
+    "memory_receipts",
+    "memory_forget",
+    "event_resync",
+    "tool_runtime:in-process",
+    "offload_api",
+];
+/// The rule [`profile_instructions`] adds before "### Nothing to say" for an engine with
+/// [`WORK_CORRECT_CAPABILITY`].
+pub const FOLLOW_UP_INSTRUCTIONS: &str = "\
+### Follow-ups to running work
+
+When a submit is refused `SUPERVISOR_GOAL_LIVE`, or the owner writes a follow-up in a thread whose
+work is still running, send the follow-up to that goal with your work correction tool (work action
+`correct`, that goal's `goalId` and the follow-up as `text`). The running worker gets it as a
+correction, and an answer to a worker's `BLOCKED:` question resumes it. Never submit a second goal
+for the same work. A correction the hub accepted, like a submit, lets you promise its update; a
+refused one does not.
+
+";
+/// Whether `advertised` includes [`WORK_CORRECT_CAPABILITY`].
+pub fn engine_corrects(advertised: &[String]) -> bool {
+    advertised.iter().any(|name| name == WORK_CORRECT_CAPABILITY)
+}
+/// The contract for an engine advertising `advertised`: [`PROFILE_INSTRUCTIONS`], plus
+/// [`FOLLOW_UP_INSTRUCTIONS`] when the engine can send `correct`.
+pub fn profile_instructions(advertised: &[String]) -> String {
+    if !engine_corrects(advertised) {
+        return PROFILE_INSTRUCTIONS.to_owned();
+    }
+    PROFILE_INSTRUCTIONS.replacen(
+        "### Nothing to say",
+        &format!("{FOLLOW_UP_INSTRUCTIONS}### Nothing to say"),
+        1,
+    )
+}
 /// Bare executable name, looked up on the hub child PATH when neither `FERRYX_HUB_MHC_BIN` nor
 /// a bundled mhc is found ([`MhcProfileConfig::from_env_in`] defaults to the bundled one).
 pub const DEFAULT_MHC_BIN: &str = "mhc";
@@ -673,11 +730,19 @@ impl MhcProfile {
             }
             std::fs::write(&path, wanted)?;
         }
-        // Rewritten whenever the shipped contract changes, so a hub upgrade reaches engines
-        // already running out of this profile directory.
+        // The contract every engine can follow; the handshake adds what the launched engine's
+        // capabilities allow ([`Self::write_instructions`]) before any session opens.
+        self.write_instructions(&[])
+    }
+
+    /// Writes the contract for an engine advertising `advertised` ([`profile_instructions`]).
+    /// Rewritten whenever it changes, so a hub upgrade or a different engine reaches sessions
+    /// opened out of this profile directory afterwards.
+    pub fn write_instructions(&self, advertised: &[String]) -> Result<()> {
+        let wanted = profile_instructions(advertised);
         let instructions = self.instructions_path();
-        if std::fs::read_to_string(&instructions).ok().as_deref() != Some(PROFILE_INSTRUCTIONS) {
-            std::fs::write(&instructions, PROFILE_INSTRUCTIONS)?;
+        if std::fs::read_to_string(&instructions).ok().as_deref() != Some(wanted.as_str()) {
+            std::fs::write(&instructions, wanted)?;
         }
         Ok(())
     }
@@ -1401,6 +1466,17 @@ mod tests {
         let path = profile.instructions_path();
         assert_eq!(path, profile.cwd().join("AGENTS.md"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), PROFILE_INSTRUCTIONS);
+        // An engine that can send `correct` gets the follow-up rule; the pinned one does not.
+        let mut correcting = pinned();
+        correcting.push(WORK_CORRECT_CAPABILITY.to_owned());
+        profile.write_instructions(&correcting).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), profile_instructions(&correcting));
+        profile.write_instructions(&pinned()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), PROFILE_INSTRUCTIONS);
+    }
+
+    fn pinned() -> Vec<String> {
+        PINNED_ENGINE_CAPABILITIES.iter().map(|capability| (*capability).to_owned()).collect()
     }
 
     /// Both tools the engine actually registers are named in the contract; a pinned engine that
@@ -1416,34 +1492,40 @@ mod tests {
         }
     }
 
-    /// The reply rules (plan todo 15): each rule header appears exactly once, and the rules name
-    /// the follow-up action, the refusal that calls for it and the silence token the reply
-    /// paths suppress.
+    /// The reply rules (plan todo 15): each rule header appears exactly once. The follow-up rule
+    /// (the `correct` action and the refusal that calls for it) is there only for an engine
+    /// advertising [`WORK_CORRECT_CAPABILITY`]; the pinned engine has no tool that sends
+    /// `correct`, so its contract never names one.
     #[test]
     fn the_contract_states_each_reply_rule_once() {
+        let base = profile_instructions(&pinned());
+        assert!(!engine_corrects(&pinned()));
+        assert_eq!(base, PROFILE_INSTRUCTIONS);
+        let mut advertised = pinned();
+        advertised.push(WORK_CORRECT_CAPABILITY.to_owned());
+        let correcting = profile_instructions(&advertised);
         for header in [
             "## Replies and follow-ups",
             "### After a submit",
             "### Promising an update",
             "### Small lookups",
-            "### Follow-ups to running work",
             "### Nothing to say",
         ] {
-            assert_eq!(
-                PROFILE_INSTRUCTIONS.matches(header).count(),
-                1,
-                "the contract must state {header:?} exactly once"
-            );
+            for contract in [&base, &correcting] {
+                assert_eq!(contract.matches(header).count(), 1, "{header:?} must appear exactly once");
+            }
         }
-        for term in [
-            "one line naming the work",
-            "submitted or corrected a goal",
-            crate::supervisor::admission::SUPERVISOR_GOAL_LIVE,
-            "call `correct`",
-            "answer exactly `NO_REPLY`",
-        ] {
-            assert!(PROFILE_INSTRUCTIONS.contains(term), "the contract must say {term:?}");
+        let follow_up = "### Follow-ups to running work";
+        assert_eq!(correcting.matches(follow_up).count(), 1);
+        assert!(correcting.find(follow_up) < correcting.find("### Nothing to say"));
+        for term in ["one line naming the work", "answer exactly `NO_REPLY`"] {
+            assert!(base.contains(term), "the contract must say {term:?}");
         }
+        for term in [crate::supervisor::admission::SUPERVISOR_GOAL_LIVE, "`correct`", "`goalId`"] {
+            assert!(correcting.contains(term), "the correcting contract must say {term:?}");
+            assert!(!base.contains(term), "the pinned engine's contract must not say {term:?}");
+        }
+        assert!(!base.contains(follow_up));
         assert!(crate::chat::reply::is_explicit_silence("NO_REPLY"));
     }
 

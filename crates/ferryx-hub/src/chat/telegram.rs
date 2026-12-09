@@ -20,10 +20,12 @@
 //!   act through the same scope-to-actor path as the app and the hub's own events
 //!   ([`crate::supervisor::app_work::AppWorkTools`]), as the installation owner with adapter
 //!   `telegram`. A goal admitted there reports back in the chat
-//!   ([`crate::supervisor::goal_report`]). A silence token posts nothing. A project or host
-//!   question a submit asks is the chat's (adapter `telegram`, the chat as `channel_id`); the
-//!   owner's next message that names its id, or is a bare option number while it is the chat's
-//!   only open question, carries that question id ([`answered_question`]) and answers it here.
+//!   ([`crate::supervisor::goal_report`]). A silence token drops the model's words; what
+//!   admission did still posts. A project or host question a submit asks is the chat's (adapter
+//!   `telegram`, the chat as `channel_id`); the owner's next message that names its id, or is a
+//!   bare option number right after the reply that asked it, carries that question
+//!   ([`answered_question`]) and answers it here. A bare number that picks no option answers
+//!   nothing: the turn's submit stays the model's own.
 //!   A follow-up to running work is the owner's `correct`, never a quoted turn's.
 //! - **Delivery.** Replies go through `chat_outbox` with `platform = 'telegram'` and are posted
 //!   at once; [`drain_outbox`] posts every other due Telegram row (system-turn reports, digests,
@@ -60,7 +62,7 @@ use crate::meta::mhc_supervisor::{
     WorkToolRequest,
 };
 use crate::supervisor::admission::SubmitOutcome;
-use crate::supervisor::app_work::{AppTurnGuard, AppWorkTools, OwnerChannel};
+use crate::supervisor::app_work::{AppTurnGuard, AppWorkTools, OwnerChannel, QuestionAnswer};
 use crate::supervisor::ChannelProvider;
 
 pub const PLATFORM: &str = "telegram";
@@ -908,7 +910,7 @@ impl Telegram {
     }
 
     /// The owner's private chat, as an outbox session: the chat id is the owner's user id.
-    fn session(chat: &str) -> SessionKey {
+    pub(crate) fn session(chat: &str) -> SessionKey {
         SessionKey::new(PLATFORM, None::<String>, chat, None::<String>, chat)
     }
 
@@ -1035,7 +1037,9 @@ impl Telegram {
         let outcomes = guard.outcomes();
         drop(guard);
         let reply = match reply {
-            Ok(reply) if super::reply::is_explicit_silence(&reply) => return Ok(Handled::Silent),
+            // An explicit silence drops only the model's own words: what admission did (a
+            // receipt, a question to answer) is still the owner's to read.
+            Ok(reply) if super::reply::is_explicit_silence(&reply) => render_reply("", &outcomes),
             Ok(reply) => render_reply(&reply, &outcomes),
             Err(error) => {
                 tracing::warn!(%error, "telegram supervisor turn failed");
@@ -1091,14 +1095,15 @@ impl Telegram {
 }
 
 /// The open question of `chat` that the owner's `text` answers: the one whose id the text names
-/// (the question tells the owner to name it), or, when the chat has exactly one open question,
-/// a bare option number. Anything else answers no question and is an ordinary message.
+/// (the question tells the owner to name it), or, for a bare option number, the open question
+/// the chat's most recent reply asked. A bare number after any later reply, like anything else,
+/// answers no question and is an ordinary message.
 pub(crate) async fn answered_question(
     pool: &SqlitePool,
     owner: &str,
     chat: &str,
     text: &str,
-) -> Option<String> {
+) -> Option<QuestionAnswer> {
     let open: Vec<String> = sqlx::query_scalar(
         "SELECT question_id FROM supervisor_questions
          WHERE owner_principal = ? AND adapter = 'telegram' AND channel_id = ? AND status = 'open'
@@ -1111,14 +1116,26 @@ pub(crate) async fn answered_question(
     .map_err(|error| tracing::warn!(%error, "open Telegram questions were not read"))
     .ok()?;
     if let Some(named) = open.iter().find(|id| text.contains(id.as_str())) {
-        return Some(named.clone());
+        return Some(QuestionAnswer::Named(named.clone()));
     }
     let number = text.trim().trim_end_matches('.');
     let bare_number = !number.is_empty() && number.len() <= 3 && number.bytes().all(|b| b.is_ascii_digit());
-    match open.as_slice() {
-        [only] if bare_number => Some(only.clone()),
-        _ => None,
+    if !bare_number || open.is_empty() {
+        return None;
     }
+    let last_reply: Option<String> = sqlx::query_scalar(
+        "SELECT content FROM messages WHERE session_key = ? AND role = 'assistant'
+         ORDER BY sequence DESC LIMIT 1",
+    )
+    .bind(Telegram::session(chat).storage_key())
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| tracing::warn!(%error, "the chat's last Telegram reply was not read"))
+    .ok()?;
+    let last_reply = last_reply?;
+    open.into_iter()
+        .find(|id| last_reply.contains(id.as_str()))
+        .map(QuestionAnswer::Bare)
 }
 
 /// The reply as the owner reads it: the model's answer, then the acknowledgment of every goal
@@ -2320,6 +2337,65 @@ mod stub_tests {
         assert!(!error.to_string().contains("stub-token"), "{error}");
     }
 
+    /// A conversation that submits work in its turn, as the engine would, then answers
+    /// `NO_REPLY`.
+    struct QuietSubmit {
+        tools: TelegramWorkTools,
+    }
+
+    #[async_trait]
+    impl Conversation for QuietSubmit {
+        async fn converse(
+            &self,
+            scope: &ConversationScope,
+            turn: u64,
+            _message: &str,
+        ) -> std::result::Result<String, String> {
+            self.tools
+                .handle(WorkToolRequest {
+                    engine_corrects: false,
+                    request_id: "quiet-submit".into(),
+                    scope: scope.clone(),
+                    turn: Some(turn),
+                    call: WorkToolCall::Submit {
+                        title: "Write result.txt".into(),
+                        requirements: vec!["result.txt contains READY".into()],
+                        worker: crate::meta::mhc_supervisor::WorkerPreference::Any,
+                        project: Some("ferryx".into()),
+                        cwd: None,
+                    },
+                })
+                .await
+                .map_err(|rejection| rejection.message)?;
+            Ok("NO_REPLY".into())
+        }
+    }
+
+    /// Todo 15 review: `NO_REPLY` silences only the model's words. A turn that registered work
+    /// still posts its receipt, as Slack does, and the token itself never reaches the chat.
+    #[tokio::test]
+    async fn a_silence_token_still_posts_what_the_turn_registered() {
+        let pool = owner_pool(None).await;
+        let (base, calls) = serve_stub(Vec::new()).await;
+        let quiet = Arc::new(QuietSubmit { tools: TelegramWorkTools::new(pool.clone()) });
+        let (telegram, _) = connector(&pool, Engine::Fixed(quiet));
+        let handled = with_test_api(base, TOKEN.into(), async {
+            let message = private(1, OWNER_ID, 80, "Create result.txt containing READY.");
+            telegram.handle_update(parse_update(&message).unwrap()).await.unwrap()
+        })
+        .await;
+        assert_eq!(handled, Handled::Conversed { posted: true });
+        let goal_id: String = sqlx::query_scalar("SELECT goal_id FROM supervisor_goals")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let sent = calls_of(&calls, "sendMessage");
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let text = sent[0]["text"].as_str().unwrap();
+        assert!(text.starts_with(&format!("Goal {goal_id} is registered")), "{text}");
+        assert!(!text.contains("NO_REPLY"), "{text}");
+    }
+
     /// A conversation that calls the chat's work tools in its turn, as the engine would, and
     /// records what each call returned.
     struct ToolProbe {
@@ -2362,6 +2438,7 @@ mod stub_tests {
                 let result = self
                     .tools
                     .handle(WorkToolRequest {
+                        engine_corrects: false,
                         request_id: format!("probe-{name}"),
                         scope: scope.clone(),
                         turn: Some(turn),

@@ -456,6 +456,10 @@ pub struct WorkToolRequest {
     /// The caller's token of the conversation turn that emitted the request
     /// ([`MhcSupervisor::converse_in_turn`]); a request from any other turn is never passed on.
     pub turn: Option<u64>,
+    /// The engine advertised [`crate::meta::mhc_profile::WORK_CORRECT_CAPABILITY`]: it has a
+    /// tool that sends `correct`, so a submit in a thread with running work is refused and
+    /// sent there instead. Without it a follow-up is admitted as new work, as before.
+    pub engine_corrects: bool,
     pub call: WorkToolCall,
 }
 
@@ -1885,7 +1889,23 @@ impl Inner {
             launched_at: tokio::time::Instant::now(),
         };
         match checked {
-            Ok(info) => engine.info = info,
+            Ok(info) => {
+                // Sessions read the contract from the profile when they open, so it matches
+                // what this engine can do before the first one does: the follow-up rule only
+                // for an engine that sends `correct`.
+                let profile = self.profile.clone();
+                let advertised = info.capabilities.clone();
+                match tokio::task::spawn_blocking(move || profile.write_instructions(&advertised)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "the engine contract was not written for its capabilities")
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "the engine contract was not written for its capabilities")
+                    }
+                }
+                engine.info = info;
+            }
             Err(fault) => {
                 // Nothing was sent past the handshake; the process is ended and reaped before
                 // the profile lock is released.
@@ -2601,6 +2621,9 @@ impl Inner {
                     self.work_handler()
                         .handle(WorkToolRequest {
                             request_id: request_id.clone(),
+                            engine_corrects: crate::meta::mhc_profile::engine_corrects(
+                                &engine.info.capabilities,
+                            ),
                             scope,
                             turn,
                             call,

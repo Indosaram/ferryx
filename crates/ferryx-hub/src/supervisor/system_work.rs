@@ -647,6 +647,7 @@ pub(crate) mod tests {
             cwd: None,
         };
         let request = |scope: ConversationScope, turn: Option<u64>| WorkToolRequest {
+            engine_corrects: false,
             request_id: "req".into(),
             scope,
             turn,

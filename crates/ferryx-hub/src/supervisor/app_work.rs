@@ -789,9 +789,28 @@ struct AppTurn {
     binding_id: Option<String>,
     request_id: String,
     text: String,
-    question_id: Option<String>,
+    question: Option<QuestionAnswer>,
     mentions: Vec<SessionRef>,
     outcomes: Vec<SubmitOutcome>,
+}
+
+/// How a turn's message answers an open question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QuestionAnswer {
+    /// The owner named the question (its id, or the app's answer to it): an answer that picks
+    /// none of its options is refused.
+    Named(String),
+    /// A bare option number, bound to the question the chat's last reply asked: one that picks
+    /// none of its options answers nothing, and the turn's submit is the model's own.
+    Bare(String),
+}
+
+impl QuestionAnswer {
+    pub(crate) fn id(&self) -> &str {
+        match self {
+            QuestionAnswer::Named(id) | QuestionAnswer::Bare(id) => id,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -828,7 +847,7 @@ impl AppTurnGuard {
             binding_id: None,
             request_id: request_id.to_owned(),
             text: owner_text.to_owned(),
-            question_id: Some(question_id.to_owned()),
+            question: Some(QuestionAnswer::Named(question_id.to_owned())),
             mentions: Vec::new(),
             outcomes: Vec::new(),
         })
@@ -850,21 +869,21 @@ impl AppTurnGuard {
         Self::begin_bound_for_question(channel, request_id, text, binding_id, None)
     }
 
-    /// [`Self::begin_bound`] for a message that answers the open question `question_id` the
+    /// [`Self::begin_bound`] for a message that answers the open question `question` the
     /// channel asked earlier: the turn's submit answers it instead of proposing new work.
     pub(crate) fn begin_bound_for_question(
         channel: OwnerChannel,
         request_id: &str,
         text: &str,
         binding_id: Option<String>,
-        question_id: Option<String>,
+        question: Option<QuestionAnswer>,
     ) -> Self {
         Self::register(AppTurn {
             channel,
             binding_id,
             request_id: request_id.to_owned(),
             text: text.to_owned(),
-            question_id,
+            question,
             mentions: Vec::new(),
             outcomes: Vec::new(),
         })
@@ -889,7 +908,7 @@ impl AppTurnGuard {
             binding_id: None,
             request_id: request_id.to_owned(),
             text: owner_text.to_owned(),
-            question_id: None,
+            question: None,
             mentions,
             outcomes: Vec::new(),
         })
@@ -1257,14 +1276,16 @@ impl AppWorkTools {
     }
 
     /// Admits a turn's work: the owner's own turn through admission's rules, a hub event's
-    /// held for the owner whatever its scope ([`HUB_EVENT_NEEDS_OWNER`]).
+    /// held for the owner whatever its scope ([`HUB_EVENT_NEEDS_OWNER`]). `engine_corrects` is
+    /// [`WorkToolRequest::engine_corrects`].
     async fn admit(
         &self,
         actor: &ActorContext,
         work: &SubmitWork,
+        engine_corrects: bool,
     ) -> Result<SubmitOutcome, admission::AdmissionError> {
         if self.channel.owner_authored {
-            admission::handle_message(&self.pool, actor, Some(work)).await
+            admission::handle_message(&self.pool, actor, Some(work), engine_corrects).await
         } else {
             admission::submit_work_held(&self.pool, actor, work, HUB_EVENT_NEEDS_OWNER).await
         }
@@ -1314,19 +1335,30 @@ impl WorkToolHandler for AppWorkTools {
                         work.cwd = cwd;
                     }
                 }
-                let explicit_question = turn.and_then(|generation| {
-                    registry().live.get(&generation).and_then(|live| live.question_id.clone())
+                let question = turn.and_then(|generation| {
+                    registry().live.get(&generation).and_then(|live| live.question.clone())
                 });
-                if let Some(question_id) = explicit_question {
-                    // A chat answer may repeat the question id the question told it to name.
-                    let answer = actor.source_body.replace(&question_id, " ");
-                    let answer = answer.trim().trim_start_matches([':', '-', ',']).trim();
-                    let Some((draft, selected)) = super::questions::answer_question(
-                        &self.pool, &owner, &question_id, answer,
-                    ).await.map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
-                    else {
-                        return Err(WorkToolRejection::new("SUPERVISOR_QUESTION_INVALID", "That clarification is stale or the answer is invalid."));
-                    };
+                let answered = match &question {
+                    Some(question) => {
+                        let question_id = question.id();
+                        // A chat answer may repeat the question id the question told it to name.
+                        let answer = actor.source_body.replace(question_id, " ");
+                        let answer = answer.trim().trim_start_matches([':', '-', ',']).trim();
+                        let answered = super::questions::answer_question(
+                            &self.pool, &owner, question_id, answer,
+                        ).await.map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
+                        match (answered, question) {
+                            (None, QuestionAnswer::Named(_)) => {
+                                return Err(WorkToolRejection::new("SUPERVISOR_QUESTION_INVALID", "That clarification is stale or the answer is invalid."));
+                            }
+                            // A bare number that picks none of the options answers nothing: the
+                            // model's own submit stands.
+                            (answered, _) => answered,
+                        }
+                    }
+                    None => None,
+                };
+                if let Some((draft, selected)) = answered {
                     work = draft.work;
                     match draft.missing.as_str() {
                         "project" => {
@@ -1340,7 +1372,7 @@ impl WorkToolHandler for AppWorkTools {
                         "host" => work.host_id = Some(selected),
                         _ => return Err(WorkToolRejection::new("SUPERVISOR_QUESTION_INVALID", "Unsupported clarification.")),
                     }
-                    let outcome = self.admit(&actor, &work).await
+                    let outcome = self.admit(&actor, &work, request.engine_corrects).await
                         .map_err(|error| refused(&error))?;
                     if let Some(generation) = turn {
                         if let Some(live) = registry().live.get_mut(&generation) { live.outcomes.push(outcome.clone()); }
@@ -1415,7 +1447,7 @@ impl WorkToolHandler for AppWorkTools {
                     Ok(work) => work,
                     Err(error) => return Err(refused(&error)),
                 };
-                let outcome = self.admit(&actor, &work).await;
+                let outcome = self.admit(&actor, &work, request.engine_corrects).await;
                 let outcome = match outcome {
                     // Only the owner can answer a question; a hub event's choice stays open.
                     Ok(SubmitOutcome::NeedsChoice { missing, detail })
@@ -1736,6 +1768,7 @@ mod tests {
 
     fn request(scope: ConversationScope, turn: Option<u64>, call: WorkToolCall) -> WorkToolRequest {
         WorkToolRequest {
+            engine_corrects: false,
             request_id: "req".into(),
             scope,
             turn,
@@ -2997,8 +3030,10 @@ mod tests {
 
     /// Carried from the todo 13 review: a project question a Telegram turn asks is recorded as
     /// that chat's (adapter `telegram`, the chat as `channel_id`), and the owner answers it in
-    /// the chat: a bare option number, or the question id plus an option, carries the question
-    /// id on the next turn, whose goal is the chat's (adapter `telegram`).
+    /// the chat: the question id plus an option, or a bare option number right after the reply
+    /// that asked it, carries the question on the next turn, whose goal is the chat's (adapter
+    /// `telegram`). Todo 15 review: a bare number after a later reply answers nothing, and a
+    /// bare number that picks no option leaves the turn's submit the model's own.
     #[tokio::test]
     async fn a_telegram_question_is_the_chats_and_is_answered_there() {
         let pool = many_project_pool().await;
@@ -3020,13 +3055,40 @@ mod tests {
         assert_eq!((adapter.as_str(), chat.as_str()), ("telegram", "4242"));
 
         use crate::chat::telegram::answered_question;
-        assert_eq!(answered_question(&pool, OWNER, "4242", "2").await.as_deref(), Some(question_id.as_str()));
-        assert_eq!(
-            answered_question(&pool, OWNER, "4242", &format!("{question_id} 2")).await.as_deref(),
-            Some(question_id.as_str())
-        );
+        let transcript = crate::chat::telegram::Telegram::session("4242").storage_key();
+        let named = Some(QuestionAnswer::Named(question_id.clone()));
+        let bare = Some(QuestionAnswer::Bare(question_id.clone()));
+        assert_eq!(answered_question(&pool, OWNER, "4242", "2").await, None, "no reply asked it yet");
+        let asking = outcome["detail"].as_str().unwrap();
+        assert!(asking.contains(&question_id), "{asking}");
+        crate::chat::transcript::record(&pool, &transcript, "assistant", asking).await.unwrap();
+        crate::chat::transcript::record(&pool, &transcript, "user", "2").await.unwrap();
+        assert_eq!(answered_question(&pool, OWNER, "4242", "2").await, bare);
+        assert_eq!(answered_question(&pool, OWNER, "4242", &format!("{question_id} 2")).await, named);
         assert_eq!(answered_question(&pool, OWNER, "4242", "fix the build").await, None);
         assert_eq!(answered_question(&pool, OWNER, "99", "2").await, None, "another chat's question");
+
+        // A bare number that picks none of the options answers nothing: the model's submit goes
+        // through admission on its own terms, never refused as an invalid answer.
+        let unmatched = AppTurnGuard::begin_bound_for_question(channel.clone(), "m-9", "99", None, bare.clone());
+        let own = tools
+            .handle(request(channel.scope(), Some(unmatched.token()), submit()))
+            .await
+            .unwrap();
+        drop(unmatched);
+        assert_ne!(own["outcome"], "admitted", "the model's submit names no project: {own}");
+        let status: String = sqlx::query_scalar("SELECT status FROM supervisor_questions WHERE question_id = ?")
+            .bind(&question_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "open");
+
+        // Once a later reply asked nothing, a bare number is an ordinary message again; the id
+        // still names the question.
+        crate::chat::transcript::record(&pool, &transcript, "assistant", "Noted.").await.unwrap();
+        assert_eq!(answered_question(&pool, OWNER, "4242", "2").await, None, "a later reply asked nothing");
+        assert_eq!(answered_question(&pool, OWNER, "4242", &format!("{question_id} 2")).await, named);
 
         let answer = AppTurnGuard::begin_bound_for_question(
             channel.clone(),

@@ -737,7 +737,10 @@ async fn admit(
             if let Some(work) = message.work.as_mut() {
                 with_project(&mut work.project_id, project)?;
             }
-            admission::handle_message(pool, &actor(message.text), message.work.as_ref()).await?
+            // Not an engine turn: a caller here sends `correct` itself, so its follow-up is
+            // admitted as it asks.
+            admission::handle_message(pool, &actor(message.text), message.work.as_ref(), false)
+                .await?
         }
         // One owner action adopts one old channel session (`sessionKey`) or one old lane
         // (`laneKey`) as one new goal contract.

@@ -794,7 +794,7 @@ async fn a_store_error_after_the_claim_releases_it_and_sends_nothing() {
 async fn an_ordinary_question_creates_no_goal() {
     let pool = owner_pool().await;
     let question = actor("m-q", "What can you do?");
-    let outcome = handle_message(&pool, &question, None).await.unwrap();
+    let outcome = handle_message(&pool, &question, None, false).await.unwrap();
     assert!(matches!(outcome, SubmitOutcome::Conversational { .. }), "{outcome:?}");
     // A model that calls submit_work on a question still launches nothing.
     let outcome = submit_work(&pool, &question, &work()).await.unwrap();
@@ -2241,32 +2241,40 @@ fn bound(binding_id: &str, message_id: &str, body: &str) -> ActorContext {
     }
 }
 
-/// Plan todo 15: a second submit in a bound thread whose goal still runs is refused
-/// `SUPERVISOR_GOAL_LIVE` with that goal's id (the engine sends it as a correction instead);
-/// the first message's replay still answers its goal; a thread-less binding never refuses; and
-/// once the thread's goal is completed, a new submit there is admitted as new work.
+/// Plan todo 15: with an engine that sends `correct`, a second submit in a bound thread whose
+/// goal still runs is refused `SUPERVISOR_GOAL_LIVE` with that goal's id (the engine sends it as
+/// a correction instead); the first message's replay still answers its goal; a thread-less
+/// binding never refuses; and once the thread's goal is completed, a new submit there is
+/// admitted as new work. Without such an engine (the pinned one), and for every caller that is
+/// not an engine turn, the follow-up is admitted as new work, as before.
 #[tokio::test]
 async fn a_second_submit_in_a_bound_thread_with_live_work_names_the_running_goal() {
     let pool = owner_pool().await;
+    let corrects = true;
     let thread = bound_actor_factory(&pool, "C1", "1700.000001").await;
-    let first = admitted(submit_work(&pool, &bound(&thread, "C1/1", BODY), &work()).await.unwrap());
+    let first = admitted(
+        handle_message(&pool, &bound(&thread, "C1/1", BODY), Some(&work()), corrects).await.unwrap(),
+    );
     let goal_id = first.receipt.goal_id.clone();
 
-    let refused = submit_work(&pool, &bound(&thread, "C1/2", "Also log the result."), &work())
+    let refused = handle_message(&pool, &bound(&thread, "C1/2", "Also log the result."), Some(&work()), corrects)
         .await
         .unwrap_err();
     assert_eq!(refused.code(), SUPERVISOR_GOAL_LIVE, "{refused}");
     assert!(refused.to_string().contains(&goal_id), "{refused}");
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 1);
 
-    let replay = admitted(submit_work(&pool, &bound(&thread, "C1/1", BODY), &work()).await.unwrap());
+    let replay = admitted(
+        handle_message(&pool, &bound(&thread, "C1/1", BODY), Some(&work()), corrects).await.unwrap(),
+    );
     assert_eq!(replay.receipt.goal_id, goal_id, "a replay is unaffected");
     assert!(replay.duplicate);
 
     // A whole-channel binding (thread-less, like a Telegram chat) carries unrelated requests.
     let channel = bound_actor_factory(&pool, "C2", "").await;
-    admitted(submit_work(&pool, &bound(&channel, "C2/1", BODY), &work()).await.unwrap());
-    admitted(submit_work(&pool, &bound(&channel, "C2/2", "Write notes.txt."), &work()).await.unwrap());
+    for (id, body) in [("C2/1", BODY), ("C2/2", "Write notes.txt.")] {
+        admitted(handle_message(&pool, &bound(&channel, id, body), Some(&work()), corrects).await.unwrap());
+    }
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 3);
 
     // QA failure scenario: the thread's goal completed, so the next submit is new work.
@@ -2279,7 +2287,25 @@ async fn a_second_submit_in_a_bound_thread_with_live_work_names_the_running_goal
     transition_goal(&pool, &goal_id, goal.revision, RunState::Verifying, RunState::Completed, Some("verified"))
         .await
         .unwrap();
-    let next = admitted(submit_work(&pool, &bound(&thread, "C1/3", "Now add a README line."), &work()).await.unwrap());
+    let next = admitted(
+        handle_message(&pool, &bound(&thread, "C1/3", "Now add a README line."), Some(&work()), corrects)
+            .await
+            .unwrap(),
+    );
     assert_ne!(next.receipt.goal_id, goal_id);
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 4);
+
+    // The pinned engine cannot send `correct`: its follow-up in a live thread is new work, and
+    // so is a submit that does not come from an engine turn.
+    let pinned = bound_actor_factory(&pool, "C3", "1700.000003").await;
+    let live = admitted(handle_message(&pool, &bound(&pinned, "C3/1", BODY), Some(&work()), false).await.unwrap());
+    let follow_up = admitted(
+        handle_message(&pool, &bound(&pinned, "C3/2", "Also log the result."), Some(&work()), false)
+            .await
+            .unwrap(),
+    );
+    let direct = admitted(submit_work(&pool, &bound(&pinned, "C3/3", "Write notes.txt."), &work()).await.unwrap());
+    assert_ne!(follow_up.receipt.goal_id, live.receipt.goal_id);
+    assert_ne!(direct.receipt.goal_id, live.receipt.goal_id);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 7);
 }

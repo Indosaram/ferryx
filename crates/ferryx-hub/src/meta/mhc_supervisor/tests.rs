@@ -2919,6 +2919,33 @@ fn a_correct_call_is_parsed_and_its_payload_is_closed() {
     }
 }
 
+/// Plan todo 15 review: the contract the sessions read matches what the launched engine can do.
+/// The pinned engine's capabilities leave the follow-up rule out (it has no tool that sends
+/// `correct`); an engine advertising the capability gets the rule at its handshake, before the
+/// first session opens.
+#[tokio::test]
+async fn the_handshake_writes_the_contract_the_engine_can_follow() {
+    use crate::meta::mhc_profile::{
+        profile_instructions, PINNED_ENGINE_CAPABILITIES, WORK_CORRECT_CAPABILITY,
+    };
+    for corrects in [false, true] {
+        let mut capabilities: Vec<String> = PINNED_ENGINE_CAPABILITIES
+            .iter()
+            .map(|capability| (*capability).to_owned())
+            .collect();
+        if corrects {
+            capabilities.push(WORK_CORRECT_CAPABILITY.to_owned());
+        }
+        let harness = Harness::new(&format!("contract-{corrects}"), capabilities.clone());
+        let supervisor = harness.supervisor();
+        supervisor.profile().prepare().unwrap();
+        assert_eq!(supervisor.decide("question").await.unwrap(), "answer:question");
+        let written = std::fs::read_to_string(supervisor.profile().instructions_path()).unwrap();
+        assert_eq!(written, profile_instructions(&capabilities));
+        assert_eq!(written.contains("### Follow-ups to running work"), corrects);
+    }
+}
+
 #[test]
 fn an_invalid_session_ref_is_rejected_when_parsing() {
     let rejection = parse_work_call(&json!({
