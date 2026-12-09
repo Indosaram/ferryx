@@ -2447,12 +2447,55 @@ type ProcessSnapshotCapture = Arc<
     dyn Fn() -> std::io::Result<crate::terminal::foreground::ProcessSnapshot> + Send + Sync,
 >;
 
-/// Longest an unchanged set of panes goes without a full process listing. A foreground
-/// change inside the same process group (an `exec`, a job without job control) is caught here.
-const FOREGROUND_IDLE_REFRESH: Duration = Duration::from_secs(2);
+/// How often the foreground marker of a pane with recent activity is re-read.
+const FOREGROUND_POLL: Duration = Duration::from_millis(250);
+/// How long after a pane's last input or output its marker keeps being re-read: a program the
+/// input started takes the foreground a moment after the echo that woke the observer.
+const FOREGROUND_ACTIVITY_TRAIL: Duration = Duration::from_secs(1);
+/// Quiet time after a pane's activity before the listing it asks for, so the listing sees the
+/// state the burst left rather than its first byte.
+const FOREGROUND_SETTLE: Duration = Duration::from_millis(300);
+/// Least time between two activity-driven listings for one pane, however busy it is.
+const FOREGROUND_LISTING_INTERVAL: Duration = Duration::from_secs(2);
+/// Period of the safety listing, which catches a foreground change inside one process group (an
+/// `exec`, a job without job control). It runs only while some pane's marker changed within
+/// [`FOREGROUND_SAFETY_WINDOW`]: an idle daemon lists nothing.
+const FOREGROUND_SAFETY_REFRESH: Duration = Duration::from_secs(30);
+const FOREGROUND_SAFETY_WINDOW: Duration = Duration::from_secs(60);
 
-/// One pane's cheap per-tick foreground marker: its foreground process group on Unix. ConPTY
-/// has no equivalent, so there the observer relies on the idle refresh alone.
+/// What the foreground observer remembers of one pane's activity.
+struct ForegroundWatch {
+    /// The pane's last input or output, `None` before any.
+    last_activity: Option<tokio::time::Instant>,
+    /// Activity since the last listing asked for one; when it began.
+    wanted_since: Option<tokio::time::Instant>,
+    last_listed: Option<tokio::time::Instant>,
+}
+
+impl ForegroundWatch {
+    /// When this pane's activity is owed a listing: once the burst settled (or has run for a
+    /// whole interval), and never sooner than an interval after the previous listing.
+    fn listing_due_at(&self) -> Option<tokio::time::Instant> {
+        let wanted_since = self.wanted_since?;
+        let settled = self
+            .last_activity
+            .map_or(wanted_since, |at| at + FOREGROUND_SETTLE)
+            .min(wanted_since + FOREGROUND_LISTING_INTERVAL);
+        Some(
+            self.last_listed
+                .map_or(settled, |at| settled.max(at + FOREGROUND_LISTING_INTERVAL)),
+        )
+    }
+
+    /// Whether the pane's marker is still worth re-reading at `now`.
+    fn trailing(&self, now: tokio::time::Instant) -> bool {
+        self.last_activity
+            .is_some_and(|at| now < at + FOREGROUND_ACTIVITY_TRAIL)
+    }
+}
+
+/// One pane's cheap foreground marker: its foreground process group on Unix. ConPTY has no
+/// equivalent, so there the observer relies on activity-driven listings alone.
 fn foreground_marker(session: &crate::terminal::session::PtySession) -> Option<u32> {
     #[cfg(unix)]
     {
@@ -2463,6 +2506,36 @@ fn foreground_marker(session: &crate::terminal::session::PtySession) -> Option<u
         let _ = session;
         None
     }
+}
+
+/// The earliest moment the foreground observer has work without new activity: the next marker
+/// read of a pane with recent activity, a settled pane's listing, a due probe, or the safety
+/// listing. `None` when nothing is pending: the observer then waits for activity alone.
+fn next_foreground_wake(
+    now: tokio::time::Instant,
+    watches: &HashMap<String, ForegroundWatch>,
+    probes: &HashMap<String, MachineIdentityProbe>,
+    last_snapshot_at: Option<tokio::time::Instant>,
+    last_marker_change: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    let poll = watches
+        .values()
+        .any(|watch| watch.trailing(now))
+        .then(|| now + FOREGROUND_POLL);
+    let listing = watches
+        .values()
+        .filter_map(ForegroundWatch::listing_due_at)
+        .min();
+    let probe = probes
+        .values()
+        .filter(|probe| !probe.finished && !probe.in_flight)
+        .map(|probe| probe.next_at)
+        .min();
+    let safety = last_marker_change.and_then(|changed| {
+        let at = last_snapshot_at.map_or(now, |at| at + FOREGROUND_SAFETY_REFRESH);
+        (at < changed + FOREGROUND_SAFETY_WINDOW).then_some(at)
+    });
+    [poll, listing, probe, safety].into_iter().flatten().min()
 }
 
 /// Publishes OSC 7501 summaries as Protocol states and remembers, per session, which foreground
@@ -6074,8 +6147,15 @@ impl DaemonServer {
 
     /// The observer with its full process listing injected, so a test can count how often
     /// the expensive capture runs.
+    ///
+    /// The observer is event driven: it sleeps until a pane produces output or receives input
+    /// ([`TerminalOutputHub::touch_activity`]). A touched pane has its cheap marker re-read for
+    /// [`FOREGROUND_ACTIVITY_TRAIL`]; a marker change is listed at once, and the activity itself
+    /// asks for one listing once it settles, at most one per [`FOREGROUND_LISTING_INTERVAL`] per
+    /// pane (the only listings ConPTY gets). A pane that does nothing costs nothing.
     fn spawn_foreground_observer_with(self: &Arc<Self>, capture: ProcessSnapshotCapture) {
         let server = Arc::downgrade(self);
+        let mut activity = self.terminal_service.output_hub().subscribe_activity();
         tokio::spawn(async move {
             let mut transitions =
                 HashMap::<String, crate::terminal::foreground::ProcessTransition>::new();
@@ -6085,26 +6165,61 @@ impl DaemonServer {
             let mut keyboard_modes =
                 HashMap::<String, crate::terminal::foreground::KeyboardModeTransition>::new();
             // Each session's cheap foreground marker (tcgetpgrp on Unix) as of the last full
-            // listing. An idle pane's foreground cannot change without this marker changing,
-            // so the full listing only runs on a change, a due probe, or the slow refresh.
+            // listing, and as last read. A foreground change shows in the marker, so a changed
+            // marker is listed at once.
             let mut sampled_markers = HashMap::<String, Option<u32>>::new();
             let mut markers = HashMap::<String, Option<u32>>::new();
+            let mut watches = HashMap::<String, ForegroundWatch>::new();
             let mut requested_revisions = HashMap::<String, u64>::new();
             let mut last_snapshot_at: Option<tokio::time::Instant> = None;
+            let mut last_marker_change: Option<tokio::time::Instant> = None;
+            let mut last_pass: Option<tokio::time::Instant> = None;
             // Re-explore-4 G2: per-pane discovery of the provider session an agent that reports
-            // nothing holds. Probes run off the tick and post back whether to stop.
+            // nothing holds. Probes run off the pass and post back whether to stop.
             let mut probes = HashMap::<String, MachineIdentityProbe>::new();
             let (probe_done_tx, mut probe_done) =
                 tokio::sync::mpsc::unbounded_channel::<(String, u32, bool)>();
-            // Inspect even without output. This cadence only collects positive process
-            // evidence; neither elapsed time nor silence can release activity.
-            let mut sample = tokio::time::interval(std::time::Duration::from_millis(250));
-            sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut wake_at: Option<tokio::time::Instant> = None;
             loop {
-                sample.tick().await;
+                // Sleep until a pane is touched, a probe finishes or the earliest pending deadline.
+                // Neither elapsed time nor silence can release activity: deadlines only collect
+                // positive process evidence.
+                if last_pass.is_some() {
+                    let deadline = async {
+                        match wake_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::select! {
+                        changed = activity.changed() => {
+                            // The hub is gone with its server.
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                        Some(done) = probe_done.recv() => {
+                            let (id, agent_pid, finished) = done;
+                            if let Some(probe) = probes.get_mut(&id).filter(|p| p.agent_pid == agent_pid) {
+                                probe.in_flight = false;
+                                probe.finished |= finished;
+                            }
+                        }
+                        () = deadline => {}
+                    }
+                }
+                // A streaming pane touches the hub continuously: at most one pass per poll period.
+                if let Some(previous) = last_pass {
+                    tokio::time::sleep_until(previous + FOREGROUND_POLL).await;
+                }
+                let now = tokio::time::Instant::now();
+                last_pass = Some(now);
+                wake_at = None;
                 let Some(server) = server.upgrade() else {
                     break;
                 };
+                activity.borrow_and_update();
+                let touched = server.terminal_service.output_hub().take_activity();
                 let sessions: Vec<_> = server
                     .terminal_service
                     .list_sessions()
@@ -6122,6 +6237,9 @@ impl DaemonServer {
                     transitions.retain(|id, _| live_ids.contains(id.as_str()));
                     keyboard_modes.retain(|id, _| live_ids.contains(id.as_str()));
                     probes.retain(|id, _| live_ids.contains(id.as_str()));
+                    watches.retain(|id, _| live_ids.contains(id.as_str()));
+                    sampled_markers.retain(|id, _| live_ids.contains(id.as_str()));
+                    markers.retain(|id, _| live_ids.contains(id.as_str()));
                     server
                         .protocol_reporters
                         .retain(|id| live_ids.contains(id));
@@ -6134,31 +6252,76 @@ impl DaemonServer {
                 }
                 // No live session means nothing to classify: skip the process listing.
                 if sessions.is_empty() {
-                    sampled_markers.clear();
-                    markers.clear();
                     requested_revisions.clear();
                     continue;
                 }
-                markers.clear();
+                for (id, _) in &sessions {
+                    // A pane seen for the first time (or at startup) is listed at once.
+                    let watch = watches.entry(id.clone()).or_insert_with(|| ForegroundWatch {
+                        last_activity: None,
+                        wanted_since: Some(now),
+                        last_listed: None,
+                    });
+                    if touched.contains(id) {
+                        watch.last_activity = Some(now);
+                        watch.wanted_since.get_or_insert(now);
+                    }
+                }
+                // The cheap marker, only for panes with recent activity.
+                let mut marker_changed = false;
                 for (id, session) in &sessions {
+                    if !watches.get(id).is_some_and(|watch| watch.trailing(now)) {
+                        continue;
+                    }
                     let marker = foreground_marker(session);
-                    // Every tick's group, listing or not: a child group sampled before an OSC 7501
-                    // report attributed to the shell's group marks that report as the child's.
+                    // A child group sampled before an OSC 7501 report attributed to the shell's
+                    // group marks that report as the child's.
                     server.protocol_reporters.sampled(id, marker);
+                    // ConPTY has no marker, so a missing one never counts as a change.
+                    marker_changed |= marker.is_some()
+                        && sampled_markers.get(id).copied().flatten() != marker;
                     markers.insert(id.clone(), marker);
                 }
-                let now = tokio::time::Instant::now();
+                if marker_changed {
+                    last_marker_change = Some(now);
+                }
                 let probe_due = probes
                     .values()
                     .any(|probe| !probe.finished && !probe.in_flight && now >= probe.next_at);
-                let refresh_due = last_snapshot_at.is_none_or(|at| {
-                    now.duration_since(at) >= FOREGROUND_IDLE_REFRESH
+                let activity_due = watches
+                    .values()
+                    .any(|watch| watch.listing_due_at().is_some_and(|at| now >= at));
+                let safety_due = last_marker_change.is_some_and(|changed| {
+                    now.duration_since(changed) < FOREGROUND_SAFETY_WINDOW
+                        && last_snapshot_at.is_none_or(|at| {
+                            now.duration_since(at) >= FOREGROUND_SAFETY_REFRESH
+                        })
                 });
-                if markers == sampled_markers && !probe_due && !refresh_due {
+                if !(marker_changed || probe_due || activity_due || safety_due) {
+                    wake_at = next_foreground_wake(
+                        now,
+                        &watches,
+                        &probes,
+                        last_snapshot_at,
+                        last_marker_change,
+                    );
                     continue;
                 }
-                std::mem::swap(&mut sampled_markers, &mut markers);
+                // The listing classifies every pane, so each one's marker is read now, not when
+                // it was last active.
+                for (id, session) in &sessions {
+                    if !watches.get(id).is_some_and(|watch| watch.trailing(now)) {
+                        let marker = foreground_marker(session);
+                        server.protocol_reporters.sampled(id, marker);
+                        markers.insert(id.clone(), marker);
+                    }
+                }
+                sampled_markers.clone_from(&markers);
                 last_snapshot_at = Some(now);
+                for watch in watches.values_mut() {
+                    watch.wanted_since = None;
+                    watch.last_listed = Some(now);
+                }
                 // Each session's newest OSC 7501 revision, read before the listing is requested:
                 // a report applied by then was written by a process that already existed, so a
                 // listing without any such process proves it gone. A report applied later is
@@ -6172,12 +6335,10 @@ impl DaemonServer {
                 }
                 let capture = Arc::clone(&capture);
                 let observations = crate::ipc::run_blocking(move || {
-                    // One process listing per tick. On Windows that listing is a full
-                    // PowerShell enumeration, so capturing it per session multiplied the
-                    // cost by the pane count; every session in this tick is classified
-                    // against the same sample. A failed capture is unknown ownership for
-                    // all of them, which is the same evidence a failed per-session
-                    // inspection already produced.
+                    // One process listing per pass, shared by every session: it walks the whole
+                    // process table, so a per-session listing would multiply that cost by the
+                    // pane count. A failed capture is unknown ownership for all of them, which
+                    // is the same evidence a failed per-session inspection already produced.
                     let snapshot = capture();
                     Ok(sessions
                         .into_iter()
@@ -6313,6 +6474,13 @@ impl DaemonServer {
                         tracing::warn!(%error, "foreground observer failed; holding state")
                     }
                 }
+                wake_at = next_foreground_wake(
+                    tokio::time::Instant::now(),
+                    &watches,
+                    &probes,
+                    last_snapshot_at,
+                    last_marker_change,
+                );
             }
         });
     }
@@ -8236,6 +8404,8 @@ impl DaemonServer {
                 Ok(DaemonRequest::RemoteWrite { session_id, generation, data }) if self.serves_paired_here(&session_id) => {
                     // Raw input: marked before it is written, so no supervisor delivery claims its turn.
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
+                    // Input may start or end a program: the foreground observer looks at this pane.
+                    self.terminal_service.output_hub().touch_activity(&session_id);
                     match self.terminal_service.write_input_operation(&session_id, generation, data) {
                         Ok(op) => match op.await {
                             Ok(()) => if qa_hold_write_ack(&session_id, &mut reader).await { DaemonResponse::WriteOk } else { break },
@@ -8253,6 +8423,8 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::RemoteWrite { session_id, generation, data }) => {
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
+                    // Input may start or end a program: the foreground observer looks at this pane.
+                    self.terminal_service.output_hub().touch_activity(&session_id);
                     match (!self.terminal_service.remote().contains(&session_id))
                         .then(|| self.session_service.router().find_legacy_peer_for_session(&session_id))
                         .flatten()
@@ -8607,6 +8779,8 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::Write { session_id, data }) if self.serves_paired_here(&session_id) => {
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
+                    // Input may start or end a program: the foreground observer looks at this pane.
+                    self.terminal_service.output_hub().touch_activity(&session_id);
                     let typed = crate::hub_runtime::panel_autonomy::typed_answer_of(&session_id, &data);
                     match self.terminal_service.write_input_operation(&session_id, 0, data) {
                         Ok(pending) => match pending.await {
@@ -8633,6 +8807,8 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::Write { session_id, data }) => {
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
+                    // Input may start or end a program: the foreground observer looks at this pane.
+                    self.terminal_service.output_hub().touch_activity(&session_id);
                     // The owner's digit on a tracked prompt is learned once it went through.
                     let typed = crate::hub_runtime::panel_autonomy::typed_answer_of(&session_id, &data);
                     #[cfg(feature = "local-split-qa")]
@@ -8683,6 +8859,8 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::PasteWrite { session_id, paste_id, data, final_chunk }) => {
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
+                    // Input may start or end a program: the foreground observer looks at this pane.
+                    self.terminal_service.output_hub().touch_activity(&session_id);
                     let served_here = self.serves_paired_here(&session_id);
                     if served_here || self.session_router.is_local_session(&session_id) {
                         let result = if served_here {
@@ -12200,6 +12378,9 @@ mod protocol_release_tests {
         }));
         tokio::time::timeout(Duration::from_secs(10), async {
             listed_rx.recv().await.unwrap();
+            // The pane is silent while the agent waits: activity asks for the second listing,
+            // which the observer takes only after it classified the first.
+            server.terminal_service.output_hub().touch_activity(&id);
             listed_rx.recv().await.unwrap();
         })
         .await
@@ -12826,6 +13007,9 @@ mod protocol_release_tests {
         }));
         tokio::time::timeout(Duration::from_secs(10), async {
             listed_rx.recv().await.unwrap();
+            // The pane is silent while the agent waits: activity asks for the second listing,
+            // which the observer takes only after it classified the first.
+            server.terminal_service.output_hub().touch_activity(&id);
             listed_rx.recv().await.unwrap();
         })
         .await
@@ -12925,12 +13109,28 @@ mod protocol_release_tests {
 #[cfg(all(test, unix))]
 mod idle_cost_tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// An idle pane's foreground cannot change without its process group changing, so the
-    /// observer must not fork a full process listing every tick for it.
+    /// Waits for a marker the pane itself prints: a protocol handshake, not a delay.
+    async fn output_until(output: &mut tokio::sync::mpsc::Receiver<Vec<u8>>, marker: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut seen = Vec::new();
+            while let Some(chunk) = output.recv().await {
+                seen.extend(chunk);
+                if String::from_utf8_lossy(&seen).contains(marker) {
+                    return;
+                }
+            }
+            panic!("PTY closed before {marker}");
+        })
+        .await
+        .expect("pane marker");
+    }
+
+    /// An idle pane costs the foreground observer nothing: after the listing a new pane gets, it
+    /// takes no listing at all until the pane does something, and a program taking the pane's
+    /// foreground is listed as soon as its output wakes the observer.
     #[tokio::test]
-    async fn idle_session_takes_at_most_one_full_snapshot_per_two_seconds() {
+    async fn an_idle_session_takes_no_listing_until_activity_wakes_the_observer() {
         let server = Arc::new(DaemonServer::new());
         let mut command = portable_pty::CommandBuilder::new("/bin/bash");
         command.args(["--noprofile", "--norc", "-i"]);
@@ -12944,38 +13144,39 @@ mod idle_cost_tests {
         session
             .write_input(b"stty -echo; PS1='SHELL_''READY>'\n")
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let mut seen = Vec::new();
-            while let Some(chunk) = output.recv().await {
-                seen.extend(chunk);
-                if String::from_utf8_lossy(&seen).contains("SHELL_READY>") {
-                    return;
-                }
-            }
-            panic!("PTY closed before the prompt");
-        })
-        .await
-        .expect("shell prompt");
+        output_until(&mut output, "SHELL_READY>").await;
 
-        let taken = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&taken);
-        // The shell sits idle at its prompt from here on. The sampling rate is the behavior
-        // under test, so this window is measured in real time: paused virtual time cannot
-        // auto-advance while the daemon holds a long-lived blocking task.
+        let (listed_tx, mut listed) = tokio::sync::mpsc::unbounded_channel::<()>();
         server.spawn_foreground_observer_with(Arc::new(move || {
-            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = listed_tx.send(());
             crate::terminal::foreground::capture_process_snapshot()
         }));
-        tokio::time::sleep(Duration::from_millis(5_000)).await;
-        let taken = taken.load(Ordering::SeqCst);
-        assert!(taken >= 1, "the observer must still classify the idle session");
-        // Windows starting at 0s, 2s and 4s: at most three listings in five idle seconds,
-        // where a per-tick listing takes about twenty.
+        tokio::time::timeout(Duration::from_secs(10), listed.recv())
+            .await
+            .expect("a new pane is listed once")
+            .unwrap();
+        // The shell sits idle at its prompt. The absence of a listing is the behavior under
+        // test, so it is observed over a bounded window longer than the old 2 s idle refresh
+        // and the 300 ms settle.
         assert!(
-            taken <= 3,
-            "an idle session allows at most one full snapshot per 2s window, took {taken} in 5s"
+            tokio::time::timeout(Duration::from_secs(5), listed.recv())
+                .await
+                .is_err(),
+            "an idle pane must take no listing"
         );
 
+        // A program takes the foreground. This pane's output does not pass through the hub, so
+        // the input is recorded the way the daemon's Write request records it; the touch wakes
+        // the observer, the marker changes and the pane is listed without waiting for a refresh.
+        session.write_input(b"sleep 30\n").unwrap();
+        server.terminal_service.output_hub().touch_activity(&id);
+        tokio::time::timeout(Duration::from_secs(2), listed.recv())
+            .await
+            .expect("activity wakes the observer into a listing")
+            .unwrap();
+
+        session.write_input(b"\x03").unwrap();
+        output_until(&mut output, "SHELL_READY>").await;
         session.write_input(b"exit\n").unwrap();
         server
             .terminal_service
@@ -12984,6 +13185,33 @@ mod idle_cost_tests {
             .await
             .unwrap();
         drop(output);
+    }
+
+    /// The listing rate an active pane earns: each touch asks for one listing once the burst
+    /// settles, and a pane that never stops gets at most one per interval.
+    #[test]
+    fn activity_listings_settle_and_respect_the_interval() {
+        let start = tokio::time::Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut watch = ForegroundWatch {
+            last_activity: Some(at(0)),
+            wanted_since: Some(at(0)),
+            last_listed: None,
+        };
+        assert_eq!(watch.listing_due_at(), Some(at(300)), "listed once the burst settles");
+        watch.last_activity = Some(at(1_900));
+        assert_eq!(
+            watch.listing_due_at(),
+            Some(at(2_000)),
+            "a burst that never settles is listed after one interval"
+        );
+        watch.last_listed = Some(at(1_000));
+        watch.last_activity = Some(at(1_100));
+        assert_eq!(watch.listing_due_at(), Some(at(3_000)), "never twice within an interval");
+        watch.wanted_since = None;
+        assert_eq!(watch.listing_due_at(), None, "no activity, no listing");
+        assert!(watch.trailing(at(2_000)));
+        assert!(!watch.trailing(at(2_100)));
     }
 
     /// A successor's lock wait sleeps between attempts; on a current_thread runtime another
