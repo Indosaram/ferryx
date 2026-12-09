@@ -151,7 +151,7 @@ fn catalog_tools() -> Vec<CatalogTool> {
         (
             ToolId::NativeInput,
             "native",
-            "Dispatch trusted native input on a desktop Chromium engine tab (needs one-shot native capability)",
+            "Dispatch trusted (isTrusted) native input on a desktop tab of either engine (needs one-shot native capability)",
             object_schema(
                 json!({
                     "tab_id": { "type": "string" },

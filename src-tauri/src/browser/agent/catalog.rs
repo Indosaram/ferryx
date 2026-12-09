@@ -201,7 +201,7 @@ pub struct ToolSpec {
 const SCREENSHOT_UNSUPPORTED_REASON: &str =
     "native webview capture supports macOS, Windows and Linux only";
 const NATIVE_INPUT_UNSUPPORTED_REASON: &str =
-    "trusted native browser input supports macOS, Windows and Linux desktop engine tabs only";
+    "trusted native browser input supports macOS, Windows and Linux desktop tabs only (CDP on Chromium engine tabs; AppKit events, WebView2 DevTools input or GDK events on system-webview tabs)";
 const UPLOAD_UNSUPPORTED_REASON: &str =
     "browser file upload supports macOS, Windows and Linux desktop tabs only";
 

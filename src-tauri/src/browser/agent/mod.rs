@@ -30,6 +30,8 @@ pub mod redact;
 pub mod page;
 #[cfg(feature = "desktop")]
 pub mod service;
+#[cfg(feature = "desktop")]
+pub mod trusted_input;
 pub mod wire;
 
 pub use catalog::{GrantScope, Platform, PlatformSupport, Scope, ToolId, ToolSpec, Unsupported};

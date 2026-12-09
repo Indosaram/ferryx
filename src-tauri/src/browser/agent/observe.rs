@@ -108,19 +108,25 @@ pub fn act_script(action: &BrowserAutomationAction, expect: &str, isolated: bool
 /// The script that resolves a ref and returns the viewport point a trusted click lands on
 /// (`null` when the element has no box or something else covers it).
 pub fn point_script(reference: &str, expect: &str, isolated: bool) -> String {
+    element_op_script(reference, expect, isolated, "point")
+}
+
+/// One of the element ops trusted input runs before it dispatches (`point`, `credentialCheck`,
+/// `focusBind`) in either world: `isolated` false for a system webview tab, where observe.js
+/// builds its own clean realm instead of trusting the page's prototypes.
+pub fn element_op_script(reference: &str, expect: &str, isolated: bool, op: &str) -> String {
     script(json!({
         "op": "act",
         "isolated": isolated,
         "ref": reference,
         "expect": expect,
-        "action": { "type": "point" },
+        "action": { "type": op },
     }))
 }
 
 /// Checks the same ref as a trusted type action before inserting text through CDP.
 pub fn credential_check_script(reference: &str, expect: &str) -> String {
-    script(json!({ "op": "act", "isolated": true, "ref": reference, "expect": expect,
-        "action": { "type": "credentialCheck" } }))
+    element_op_script(reference, expect, true, "credentialCheck")
 }
 
 pub fn focused_credential_check_script() -> &'static str {
@@ -133,13 +139,7 @@ pub fn focused_credential_check_script() -> &'static str {
 /// Focuses the addressed element and verifies that the page did not move focus elsewhere.
 /// Used before trusted text insertion on CEF tabs.
 pub fn focus_bind_script(reference: &str, expect: &str) -> String {
-    script(json!({
-        "op": "act",
-        "isolated": true,
-        "ref": reference,
-        "expect": expect,
-        "action": { "type": "focusBind" },
-    }))
+    element_op_script(reference, expect, true, "focusBind")
 }
 
 /// Evaluates in the isolated world and returns the raw `<input type="file">` DOM element

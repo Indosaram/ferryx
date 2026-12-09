@@ -283,10 +283,48 @@ pub async fn act_element<R: tauri::Runtime>(
     if is_engine_tab(browser_id) {
         return super::cef_backend::act_element(browser_id, action, expect).await;
     }
+    // A system webview tab clicks and types with the platform's trusted input where its act
+    // uses it, as an engine tab does over CDP; otherwise (or for a covered element) the
+    // page-side action runs.
+    let page = WebviewPage { app, manager, browser_id };
+    let recheck = || super::service::recheck_act(browser_id);
+    if super::trusted_input::act_element(&page, action, expect, &recheck, &super::trusted_input::act_uses_trusted).await? {
+        return Ok(());
+    }
     let script = super::observe::act_script(action, expect, false)
         .ok_or_else(|| BrowserError::AutomationFailed("the action addresses no element".into()))?;
     super::service::recheck_act(browser_id)?;
     super::observe::parse_act(&eval(app, manager, browser_id, script).await?)
+}
+
+/// A system webview tab as the trusted element act sees it.
+struct WebviewPage<'a, R: tauri::Runtime> {
+    app: &'a AppHandle<R>,
+    manager: &'a BrowserManager,
+    browser_id: &'a str,
+}
+
+impl<R: tauri::Runtime> super::trusted_input::TrustedPage for WebviewPage<'_, R> {
+    async fn eval(&self, script: String) -> Result<String, BrowserError> {
+        eval(self.app, self.manager, self.browser_id, script).await
+    }
+
+    async fn dispatch(&self, step: super::trusted_input::Step) -> Result<(), BrowserError> {
+        dispatch_trusted(self.app, self.manager, self.browser_id, step).await
+    }
+}
+
+/// Dispatches one trusted input step to a system webview tab, after the act fence.
+pub async fn dispatch_trusted<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    browser_id: &str,
+    step: super::trusted_input::Step,
+) -> Result<(), BrowserError> {
+    let label = manager.get_webview_label(browser_id)?;
+    let webview = app.get_webview(&label).ok_or(BrowserError::WebviewNotFound(label))?;
+    super::service::recheck_act(browser_id)?;
+    super::trusted_input::dispatch(&webview, step).await
 }
 
 /// Runs the trusted-input form of an action that addresses no element, in an engine tab.
@@ -357,21 +395,42 @@ pub async fn upload_file<R: tauri::Runtime>(
     Ok((staged.file_name, byte_len, staged.sha256))
 }
 
-/// Dispatches trusted native input on a Chromium engine tab; refuses honestly on system webviews
-/// where synthetic DOM events cannot be trusted.
-pub async fn native_input(
+/// Dispatches trusted native input (`isTrusted === true`): over CDP on a Chromium engine tab,
+/// through the platform's own input path on a system webview tab (`trusted_input`). A path a
+/// platform cannot serve is refused with a typed `PlatformUnsupported`, never faked with DOM
+/// events.
+pub async fn native_input<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
     browser_id: &str,
     action: &BrowserNativeInputAction,
 ) -> Result<&'static str, BrowserError> {
+    use super::trusted_input::{click_step, Step};
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if is_engine_tab(browser_id) {
         super::cef_backend::native_input(browser_id, action).await?;
         return Ok("trusted");
     }
-    let _ = (browser_id, action);
-    Err(BrowserError::PlatformUnsupported(
-        "trusted native input requires a Chromium engine tab; use request_help to hand off to the user".into(),
-    ))
+    if !cfg!(any(target_os = "windows", target_os = "macos", target_os = "linux")) {
+        return Err(BrowserError::PlatformUnsupported(format!(
+            "{}; use request_help to hand off to the user",
+            super::trusted_input::UNSUPPORTED_REASON
+        )));
+    }
+    let step = match action {
+        BrowserNativeInputAction::Key { key } => Step::Key(crate::ipc::browser::parse_keypress(key)?),
+        BrowserNativeInputAction::Type { text } => {
+            // Typing goes wherever the focus is: never into a password field.
+            super::service::recheck_act(browser_id)?;
+            super::observe::parse_act(
+                &eval(app, manager, browser_id, super::observe::focused_credential_check_script().to_string()).await?,
+            )?;
+            Step::InsertText(text.clone())
+        }
+        BrowserNativeInputAction::Click { x, y, click_count } => click_step(x.as_f64(), y.as_f64(), *click_count)?,
+    };
+    dispatch_trusted(app, manager, browser_id, step).await?;
+    Ok("trusted")
 }
 
 #[cfg(test)]
@@ -884,13 +943,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_input_on_non_engine_tab_returns_platform_unsupported() {
-        let err = native_input(
-            "non-engine-tab-id",
-            &BrowserNativeInputAction::Key { key: "Tab".into() },
-        )
-        .await
-        .expect_err("non-engine tab must refuse trusted native input");
-        assert!(matches!(err, BrowserError::PlatformUnsupported(_)));
+    async fn native_input_on_a_webview_tab_takes_the_platform_path_and_validates_first() {
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        // An unknown tab is refused before anything is dispatched.
+        let err = native_input(app.handle(), &manager, "no-such-tab", &BrowserNativeInputAction::Key { key: "Tab".into() })
+            .await
+            .expect_err("an unknown tab");
+        assert!(matches!(err, BrowserError::NotFound(_)), "{err:?}");
+        // A bad click or key is refused before the webview is looked up.
+        session(&manager, "webview-tab");
+        let bad_click = BrowserNativeInputAction::Click { x: serde_json::Number::from(-1), y: serde_json::Number::from(1), click_count: None };
+        let err = native_input(app.handle(), &manager, "webview-tab", &bad_click).await.expect_err("negative x");
+        assert!(matches!(err, BrowserError::AutomationFailed(_)), "{err:?}");
+        let err = native_input(app.handle(), &manager, "webview-tab", &BrowserNativeInputAction::Key { key: "Ctrl+".into() })
+            .await
+            .expect_err("no base key");
+        assert!(matches!(err, BrowserError::AutomationFailed(_)), "{err:?}");
+        // A valid step reaches the webview lookup (the mock app has no native webview).
+        let err = native_input(app.handle(), &manager, "webview-tab", &BrowserNativeInputAction::Key { key: "Tab".into() })
+            .await
+            .expect_err("the mock app has no webview");
+        assert!(matches!(err, BrowserError::WebviewNotFound(_)), "{err:?}");
     }
 }
