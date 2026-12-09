@@ -789,21 +789,22 @@ test("slots=1 keeps the single claim file, messages and exit codes", async t => 
   assert.ok(second.err.includes(`one: claimed (until ${epoch})`), second.err);
 });
 
-test("a live sibling slot relaxes the busy checks but keeps the floors", async t => {
-  const BUSY = "32 20.00 60 180 3";
+test("a live sibling slot drops the load and build checks but keeps the floors", async t => {
+  // Every core saturated (load/core 2.0) with builds running: one cargo build looks like this.
+  const BUSY = "32 64.00 60 180 3";
   const { dir, pick, setProbe } = pickerSandbox(t, "big ssh-unix big slots=2\n", { big: BUSY });
   const none = await pick();
   assert.equal(none.code, 3, "with no claim of ours the running builds belong to someone else");
   writeFileSync(join(dir, "big"), legacyPayload("pid", process.pid));
-  setProbe("big", "32 20.00 2 180 3");
+  setProbe("big", "32 64.00 2 180 3");
   const lowRam = await pick();
   assert.equal(lowRam.code, 3, "the RAM floor still applies to a shared host");
-  setProbe("big", "32 30.00 60 180 3");
-  const overloaded = await pick();
-  assert.equal(overloaded.code, 3, "load above the shared limit still excludes the host");
+  setProbe("big", "32 64.00 60 3 3");
+  const lowDisk = await pick();
+  assert.equal(lowDisk.code, 3, "the disk floor still applies to a shared host");
   setProbe("big", BUSY);
   const shared = await pick();
-  assert.equal(shared.code, 0, shared.err);
+  assert.equal(shared.code, 0, "a fully loaded host with a live sibling is still eligible: " + shared.err);
   assert.equal(shared.out, "big\n");
   assert.match(claimText(dir, "big@2"), /^until \d+$/);
   assert.equal(readFileSync(join(dir, "big"), "utf8"), legacyPayload("pid", process.pid), "slot 1 is untouched");

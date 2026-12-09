@@ -14,7 +14,6 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 MIN_FREE_GB=${MIN_FREE_GB:-8}
 MIN_DISK_GB=${MIN_DISK_GB:-15}
 MAX_LOAD_PER_CORE=${MAX_LOAD_PER_CORE:-0.5}
-MAX_LOAD_PER_CORE_SHARED=${MAX_LOAD_PER_CORE_SHARED:-0.85}
 tmo() { local t=$1; shift; perl -e 'alarm shift; exec @ARGV' "$t" "$@"; }
 LOCKDIR=$(fx_lockdir); mkdir -p "$LOCKDIR" || { echo "picker: cannot create lock dir $LOCKDIR" >&2; exit 2; }
 HOSTS_FILE=${FERRYX_BUILD_HOSTS_FILE:-$HOME/.config/ferryx/build-hosts}
@@ -175,12 +174,13 @@ while read -r h transport target f4 f5 _rest; do
     unset cores load ram disk busy extra
     continue
   fi
-  # With a sibling slot live, the running cargo/rustc/zig are its build and the load
-  # limit is the looser shared one; the RAM and disk floors apply either way.
-  ml=$MAX_LOAD_PER_CORE; sh=0; slotinfo=""
-  [ "$shared" = 1 ] && { ml=$MAX_LOAD_PER_CORE_SHARED; sh=1; }
+  # With a sibling slot live, the running cargo/rustc/zig are its build, and that one
+  # build saturates every core, so neither the build count nor the load may gate a free
+  # slot; the RAM and disk floors apply either way.
+  sh=0; slotinfo=""
+  [ "$shared" = 1 ] && sh=1
   [ "$nslots" -gt 1 ] && slotinfo=" slots=$held/$nslots"
-  ok=$(awk -v c="$cores" -v l="$load" -v r="$ram" -v d="$disk" -v b="$busy" -v mr="$mr" -v md="$md" -v ml="$ml" -v sh="$sh" 'BEGIN{print (c>0 && l/c<ml && r>=mr && d>=md && (sh==1 || b==0))?1:0}')
+  ok=$(awk -v c="$cores" -v l="$load" -v r="$ram" -v d="$disk" -v b="$busy" -v mr="$mr" -v md="$md" -v ml="$MAX_LOAD_PER_CORE" -v sh="$sh" 'BEGIN{print (c>0 && r>=mr && d>=md && (sh==1 || (l/c<ml && b==0)))?1:0}')
   echo "$h: cores=$cores load=$load freeRAM=${ram}G/min=${mr}G freeDisk=${disk}G/min=${md}G builds=$busy prio=$prio$slotinfo idle=$ok" >&2
   if [ "$ok" = 1 ]; then
     s=$(awk -v c="$cores" -v l="$load" 'BEGIN{printf "%d", l/c*1000}')
