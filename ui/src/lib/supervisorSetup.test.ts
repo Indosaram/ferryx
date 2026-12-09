@@ -10,8 +10,10 @@ import {
   normalizeSetupStatus,
   parseAdoptAll,
   readiness,
+  MHC_INSTALL_FAILED,
   runSetup,
   SETUP_NEXT_ACTIONS,
+  setupErrorText,
   setupChecklist,
   setupFinished,
   setupNeedsAttention,
@@ -72,7 +74,15 @@ describe("normalizeSetupStatus", () => {
       memoryImport: { enabled: true, sessions: 4, turns: 20, lastAt: "2026-11-01T00:00:00Z" },
       adoptable: 0,
       nextAction: "none",
+      mhcInstall: null,
     });
+  });
+
+  it("reads a failed runtime install and words it for the person", () => {
+    const parsed = status("fix_engine", { mhcInstall: { code: "MHC_INSTALL_FAILED", message: "the supervisor runtime (mhc) was not installed: timed out" } });
+    expect(parsed.mhcInstall).toEqual({ code: MHC_INSTALL_FAILED, message: "the supervisor runtime (mhc) was not installed: timed out" });
+    expect(setupErrorText(parsed.mhcInstall!)).toMatch(/^Couldn't download the agent runtime\..*try again\. \(the supervisor runtime \(mhc\) was not installed: timed out\)$/);
+    expect(setupErrorText({ code: "FORBIDDEN", message: "view device" })).toBe("FORBIDDEN: view device");
   });
 
   it.each([

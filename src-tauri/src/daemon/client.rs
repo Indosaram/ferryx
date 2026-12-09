@@ -1185,6 +1185,8 @@ const MAIL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// pane to start the turn (up to the 120s turn-start maximum), so the client must outlast it
 /// and let the daemon report the outcome. Matches the CLI's `GOAL_CLI_TIMEOUT`.
 const SUPERVISOR_GOAL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// Setup run: the import turn plus, on the first macOS/Linux run, the agent runtime download.
+const SUPERVISOR_SETUP_RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 const REMOTE_DESKTOP_SET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 /// An owner vault operation blocks on OS presence (the broker's approval and presence budgets
 /// are 120 s), so the default 15 s would abandon a confirmation the owner is still answering.
@@ -1226,10 +1228,14 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         // durable ingest session in waiting_human/interrupted_run and every later prompt timed
         // out (todo12 root cause). 180 s is the budget the other long supervisor actions use:
         // ~7x the measured import turn, still under the hub's own 600 s engine turn ceiling
-        // (crates/ferryx-hub/src/meta/mhc_profile.rs, MhcTimeouts::turn).
+        // (crates/ferryx-hub/src/meta/mhc_profile.rs, MhcTimeouts::turn). On macOS and Linux the
+        // first run also downloads the agent runtime (mhc + bun, about 120 MB; mhc_install.rs),
+        // and hanging up cancels that install, so a slow link would never finish it: the run
+        // gets SUPERVISOR_SETUP_RUN_TIMEOUT. A stalled download still fails on its own read
+        // timeout long before that.
         DaemonRequest::SupervisorSetup {
             request: crate::daemon::protocol::SupervisorSetupAction::Run { .. },
-        } => SUPERVISOR_GOAL_REQUEST_TIMEOUT,
+        } => SUPERVISOR_SETUP_RUN_TIMEOUT,
         // Turning the remote desktop host on probes capture and binds; the host bounds that at 30 s.
         DaemonRequest::RemoteDesktopHostSet { .. }
         | DaemonRequest::RemoteDesktopLocalPair { .. } => REMOTE_DESKTOP_SET_TIMEOUT,
@@ -6635,18 +6641,18 @@ mod tests {
     }
 
     #[test]
-    fn a_supervisor_setup_run_outlasts_the_import_turn_and_status_keeps_fifteen_seconds() {
+    fn a_supervisor_setup_run_outlasts_the_import_turn_and_runtime_download_and_status_keeps_fifteen_seconds() {
         use crate::daemon::protocol::SupervisorSetupAction;
         let run = DaemonRequest::SupervisorSetup {
             request: SupervisorSetupAction::Run { import_memory: true, projects: Vec::new() },
         };
-        assert_eq!(request_timeout(&run), std::time::Duration::from_secs(180));
+        assert_eq!(request_timeout(&run), std::time::Duration::from_secs(1200));
         // The import turn is a whole model turn; the old 15 s default cut it off mid-turn.
         assert!(request_timeout(&run) > std::time::Duration::from_secs(15));
         let projects_only = DaemonRequest::SupervisorSetup {
             request: SupervisorSetupAction::Run { import_memory: false, projects: Vec::new() },
         };
-        assert_eq!(request_timeout(&projects_only), std::time::Duration::from_secs(180));
+        assert_eq!(request_timeout(&projects_only), std::time::Duration::from_secs(1200));
         let status = DaemonRequest::SupervisorSetup { request: SupervisorSetupAction::Status };
         assert_eq!(request_timeout(&status), std::time::Duration::from_secs(15));
         let switches = DaemonRequest::SupervisorSetup { request: SupervisorSetupAction::ProjectMemory };

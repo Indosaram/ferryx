@@ -41,7 +41,24 @@ export type SetupStatus = {
   memoryImport: { enabled: boolean; sessions: number; turns: number; lastAt: string | null };
   adoptable: number;
   nextAction: SetupNextAction;
+  /** The last on-demand install of the agent runtime (mhc + bun) failed; absent on older daemons. */
+  mhcInstall?: { code: string; message: string } | null;
 };
+
+/** The wire code of a failed on-demand agent runtime install (setup run and `mhcInstall`). */
+export const MHC_INSTALL_FAILED = "MHC_INSTALL_FAILED";
+
+/** Shown while setup runs: macOS and Linux packages download the runtime on the first setup. */
+export const RUNTIME_DOWNLOAD_NOTICE =
+  "If this computer does not have the agent runtime yet, setup downloads it first (about 120 MB). This can take a few minutes.";
+
+/** What to tell the person about a refused setup call; branches on the wire code only. */
+export function setupErrorText(error: { code: string; message: string }): string {
+  if (error.code === MHC_INSTALL_FAILED) {
+    return `Couldn't download the agent runtime. Check this computer's internet connection and try again. (${error.message})`;
+  }
+  return `${error.code}: ${error.message}`;
+}
 
 /** One registered local project handed to setup for mapping. */
 export type SetupProject = { name: string; path: string };
@@ -103,6 +120,7 @@ export function normalizeSetupStatus(raw: unknown): SetupStatus | null {
   const owner = record(value.owner);
   const intake = record(value.intake);
   const memory = record(value.memoryImport);
+  const install = record(value.mhcInstall);
   return {
     engineEnabled: bool(value.engineEnabled),
     engineInstalled: bool(value.engineInstalled),
@@ -134,6 +152,7 @@ export function normalizeSetupStatus(raw: unknown): SetupStatus | null {
     },
     adoptable: count(value.adoptable),
     nextAction: value.nextAction,
+    mhcInstall: install ? { code: text(install.code, MHC_INSTALL_FAILED) || MHC_INSTALL_FAILED, message: text(install.message) } : null,
   };
 }
 
