@@ -78,6 +78,7 @@ import {
   type BrowserModeShortcutDetail,
 } from "./components/browser/maho/MahoBrowserShell";
 import { useBrowserAgentActivity } from "./components/browser/maho/MahoAgentControl";
+import { activateMahoTab } from "./components/browser/maho/mahoBrowserTabActions";
 import { loadRevealOnWorktreeCreate, useGeneralSettings } from "./lib/generalSettings";
 import { NotificationCoordinator, isWindowForegroundFocused } from "./lib/notificationCoordinator";
 import { startSupervisorFeed } from "./lib/supervisor";
@@ -6029,9 +6030,10 @@ function WorkspaceApp({
         return;
       }
       if (resolved.target === "browser-mode") {
-        browserStore.touch(resolved.browserId);
-        browserStore.setActiveSpace(resolved.spaceId);
+        // The same activation a click on its Browser-mode row runs, so an errored row is brought
+        // back before the canvas is asked to show it.
         selectActivityMode("browser");
+        void activateMahoTab(browserStore, resolved.browserId).catch(() => toast.error("Could not restore tab"));
         return;
       }
       toast.warning(`Browser tab for ${browserId} is not open in this window.`);

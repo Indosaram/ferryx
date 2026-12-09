@@ -6568,6 +6568,79 @@ describe("App project workspace flow", () => {
         onTabSwitchSpy.mockRestore();
       }
     });
+
+    it("hides the page Browser mode was showing when it switches to a background tab", async () => {
+      const browser = await import("./lib/browserTauri");
+      const { browserStore } = await import("./state/browserStore");
+      browserStore.reset();
+      browserStore.upsertTab({ browserId: "browser-front", url: "https://front.test/" });
+      browserStore.upsertTab({ browserId: "browser-back", url: "https://back.test/" });
+      browserStore.touch("browser-front");
+      localStorage.setItem("ferryx.activity.mode", "browser");
+      const bounds = vi.spyOn(browser, "setBrowserBounds").mockResolvedValue();
+      const visibility = vi.spyOn(browser, "setBrowserVisible").mockResolvedValue();
+      const { listener, onTabSwitchSpy } = await mountTabSwitchListener();
+
+      try {
+        render(<App />);
+        await waitFor(() => expect(onTabSwitchSpy).toHaveBeenCalled());
+        await waitFor(() => expect(visibility).toHaveBeenLastCalledWith("browser-front", true));
+        visibility.mockClear();
+
+        act(() => {
+          listener()({ browserId: "browser-back", index: 2 });
+        });
+
+        await waitFor(() => expect(visibility).toHaveBeenCalledWith("browser-back", true));
+        const frontCalls = visibility.mock.calls.filter(([browserId]) => browserId === "browser-front");
+        expect(frontCalls.at(-1)).toEqual(["browser-front", false]);
+      } finally {
+        browserStore.reset();
+        bounds.mockRestore();
+        visibility.mockRestore();
+        onTabSwitchSpy.mockRestore();
+      }
+    });
+
+    it("brings an errored background tab back before showing it, as a click on its row does", async () => {
+      const browser = await import("./lib/browserTauri");
+      const { browserStore } = await import("./state/browserStore");
+      const { markBrowserSessionFailure } = await import("./state/browserSessionFailures");
+      browserStore.reset();
+      browserStore.upsertTab({ browserId: "browser-front", url: "https://front.test/" });
+      browserStore.upsertTab({ browserId: "browser-back", url: "https://back.test/" });
+      browserStore.touch("browser-front");
+      // The host still has the session (the CLI just found it), but its row reports a failure.
+      markBrowserSessionFailure(browserStore, "browser-back", "WEBVIEW_NOT_FOUND");
+      localStorage.setItem("ferryx.activity.mode", "browser");
+      const bounds = vi.spyOn(browser, "setBrowserBounds").mockResolvedValue();
+      const visibility = vi.spyOn(browser, "setBrowserVisible").mockResolvedValue();
+      const ensure = vi.spyOn(browser, "ensureBrowser").mockResolvedValue({ browserId: "browser-back" } as any);
+      const { listener, onTabSwitchSpy } = await mountTabSwitchListener();
+
+      try {
+        render(<App />);
+        await waitFor(() => expect(onTabSwitchSpy).toHaveBeenCalled());
+        await waitFor(() => expect(visibility).toHaveBeenLastCalledWith("browser-front", true));
+        visibility.mockClear();
+
+        act(() => {
+          listener()({ browserId: "browser-back", index: 2 });
+        });
+
+        await waitFor(() => expect(visibility).toHaveBeenCalledWith("browser-back", true));
+        expect(ensure).toHaveBeenCalledWith(expect.objectContaining({ browserId: "browser-back", visible: false }));
+        expect(browserStore.getState().tabs["browser-back"]?.hydrationError).toBeUndefined();
+        const frontCalls = visibility.mock.calls.filter(([browserId]) => browserId === "browser-front");
+        expect(frontCalls.at(-1)).toEqual(["browser-front", false]);
+      } finally {
+        browserStore.reset();
+        bounds.mockRestore();
+        visibility.mockRestore();
+        ensure.mockRestore();
+        onTabSwitchSpy.mockRestore();
+      }
+    });
   });
 
   describe("Wave 3a Onboarding and Welcome", () => {
