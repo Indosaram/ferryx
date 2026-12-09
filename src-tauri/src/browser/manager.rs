@@ -495,6 +495,15 @@ impl BrowserManager {
         }
     }
 
+    /// Whether `browser_id`'s engine store already proceeded past `host`'s certificate, with
+    /// `host` as the engine names it in a challenge.
+    pub fn accepts_certificate(&self, browser_id: &str, host: &str) -> bool {
+        self.sessions
+            .read()
+            .get(browser_id)
+            .is_some_and(|s| crate::browser::certificate_overrides::accepts(s.engine, &s.profile_id, host))
+    }
+
     /// Marks a private tab that had to share the default data store.
     pub fn set_private_profile_degraded(
         &self,
@@ -1276,7 +1285,15 @@ impl BrowserManager {
                     return Err(live);
                 }
             }
-            sessions.remove(browser_id)
+            let removed = sessions.remove(browser_id);
+            if let Some(session) = removed.as_ref() {
+                let store_open =
+                    sessions.values().any(|s| s.engine == session.engine && s.profile_id == session.profile_id);
+                if !store_open {
+                    crate::browser::certificate_overrides::end_session(session.engine, &session.profile_id);
+                }
+            }
+            removed
         };
         {
             let mut bridge = self.bridge.lock();
@@ -2509,5 +2526,62 @@ mod tests {
         // Accepting it again reports nothing new.
         manager.accept_certificate("cert-asker", "proceed.cert-manager.test");
         assert!(notified.try_recv().is_err());
+    }
+
+    fn private_request(browser_id: &str) -> CreateBrowserRequest {
+        CreateBrowserRequest { profile: Some(BrowserProfileId::Private), ..create_request(browser_id) }
+    }
+
+    /// A proceed in a private tab never lets a normal tab load the host silently, nor marks it,
+    /// and a proceed in a normal tab never reaches a private one.
+    #[test]
+    fn a_private_proceed_stays_in_the_private_session() {
+        let _private = crate::browser::certificate_overrides::PRIVATE_SCOPE_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let manager = watchdog_manager("cert-normal");
+        manager.register_session(private_request("cert-private")).expect("register");
+        manager.update_url("cert-normal", "https://split.cert-manager.test/").expect("navigate");
+        manager.update_url("cert-private", "https://split.cert-manager.test/").expect("navigate");
+
+        let proceed = BrowserChallengeAnswer::Proceed;
+        manager.note_challenge_answer(&certificate_ask("cert-private", "split.cert-manager.test"), &proceed);
+        assert!(manager.accepts_certificate("cert-private", "split.cert-manager.test"));
+        assert!(manager.get_state("cert-private").expect("state").certificate_overridden);
+        assert!(!manager.accepts_certificate("cert-normal", "split.cert-manager.test"));
+        assert!(!manager.get_state("cert-normal").expect("state").certificate_overridden);
+
+        manager.update_url("cert-normal", "https://normal-first.cert-manager.test/").expect("navigate");
+        manager.update_url("cert-private", "https://normal-first.cert-manager.test/").expect("navigate");
+        manager.note_challenge_answer(&certificate_ask("cert-normal", "normal-first.cert-manager.test"), &proceed);
+        assert!(manager.get_state("cert-normal").expect("state").certificate_overridden);
+        assert!(!manager.accepts_certificate("cert-private", "normal-first.cert-manager.test"));
+        assert!(!manager.get_state("cert-private").expect("state").certificate_overridden);
+        assert!(!manager.accepts_certificate("cert-gone", "split.cert-manager.test"), "an unknown tab accepts nothing");
+    }
+
+    /// The private session's bridge-held exceptions end with its last tab, not before.
+    #[test]
+    fn closing_the_last_private_tab_ends_its_exceptions_where_the_bridge_holds_them() {
+        let _private = crate::browser::certificate_overrides::PRIVATE_SCOPE_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let manager = watchdog_manager("cert-ending-normal");
+        manager.register_session(private_request("cert-ending-a")).expect("register");
+        manager.register_session(private_request("cert-ending-b")).expect("register");
+        manager.accept_certificate("cert-ending-a", "ending.cert-manager.test");
+        manager.accept_certificate("cert-ending-normal", "ending.cert-manager.test");
+
+        manager.remove_session("cert-ending-a");
+        assert!(manager.accepts_certificate("cert-ending-b", "ending.cert-manager.test"), "a private tab is still open");
+
+        manager.remove_session("cert-ending-b");
+        manager.register_session(private_request("cert-ending-c")).expect("register");
+        // Only the macOS bridge answers from this record; other engines keep theirs.
+        assert_eq!(
+            manager.accepts_certificate("cert-ending-c", "ending.cert-manager.test"),
+            !cfg!(target_os = "macos"),
+        );
+        assert!(manager.accepts_certificate("cert-ending-normal", "ending.cert-manager.test"));
     }
 }

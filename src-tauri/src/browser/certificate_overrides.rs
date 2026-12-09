@@ -1,37 +1,35 @@
-//! Hosts the user chose to load past an untrusted certificate. Every engine keeps that exception
-//! for the life of the process and skips the prompt on later loads of the host: WKWebView through
-//! the bridge's `ACCEPTED_HOSTS` (every system tab of the process), WebView2 through
+//! Hosts the user chose to load past an untrusted certificate, per engine and profile. Every
+//! engine skips the prompt on later loads of the host in that profile's data store: WKWebView
+//! through the macOS bridge, which answers from this set (see [`accepts`]), WebView2 through
 //! `ALWAYS_ALLOW`, WebKitGTK through `allow_tls_certificate_for_host`, and the Chromium engine
-//! after `cont()`, each for its profile's data store. An https page on such a host is therefore
-//! not a secure connection, in every window, and `BrowserState::certificate_overridden` says so.
+//! after `cont()`. An https page on such a host is therefore not a secure connection in any
+//! window of that profile, and `BrowserState::certificate_overridden` says so. An exception made
+//! in a private tab never reaches a normal profile, nor one made in a normal profile a private tab.
 //!
-//! The set only grows. Keyed by host rather than by certificate, it can name a host the engine
-//! would still prompt for (another certificate, a restarted Chromium engine); the address bar then
-//! warns where it might have shown the lock, never the other way round.
+//! Keyed by host rather than by certificate, the set can name a host the engine would still
+//! prompt for (another certificate, a restarted Chromium engine); the address bar then warns where
+//! it might have shown the lock, never the other way round. So it only grows, except where this
+//! set is the engine's only record of the exception: the macOS bridge's private exceptions end
+//! with the last private tab (see [`end_session`]).
 
 use crate::browser::model::{BrowserEngine, BrowserProfileId};
 use parking_lot::RwLock;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-/// The engine store an exception lives in.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Scope {
-    /// Every tab of the engine in this process.
-    Process(BrowserEngine),
-    /// One profile's data store of the engine.
-    Profile(BrowserEngine, String),
-}
+/// The engine store an exception lives in: one profile's data store of the engine.
+type Scope = (BrowserEngine, String);
 
 fn scope(engine: BrowserEngine, profile: &BrowserProfileId) -> Scope {
-    // The macOS bridge answers every WKWebView tab's challenge from one `ACCEPTED_HOSTS`.
-    if cfg!(target_os = "macos") && engine == BrowserEngine::System {
-        return Scope::Process(engine);
-    }
-    Scope::Profile(engine, profile.as_str().to_string())
+    (engine, profile.as_str().to_string())
 }
 
 static OVERRIDES: LazyLock<RwLock<HashSet<(Scope, String)>>> = LazyLock::new(Default::default);
+
+/// Serializes the tests that rely on the system webview's private exceptions: on macOS, closing
+/// any manager's last private tab drops them for the whole process.
+#[cfg(test)]
+pub(crate) static PRIVATE_SCOPE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The host of `url`, lowercased, as the exceptions are keyed.
 pub fn host_of(url: &str) -> Option<String> {
@@ -61,6 +59,33 @@ pub fn covers(engine: BrowserEngine, profile: &BrowserProfileId, url: &str) -> b
     OVERRIDES.read().contains(&(scope(engine, profile), host))
 }
 
+/// Whether a tab of `engine` and `profile` already proceeded past `host`'s certificate, with
+/// `host` as the engine names it in a challenge.
+pub fn accepts(engine: BrowserEngine, profile: &BrowserProfileId, host: &str) -> bool {
+    normalize(host).is_some_and(|host| OVERRIDES.read().contains(&(scope(engine, profile), host)))
+}
+
+/// The last tab of `engine` and `profile` closed. A private session's exceptions end with it
+/// where this set is the engine's only record of them; elsewhere the engine may still hold them,
+/// so they stay and the address bar keeps warning.
+pub fn end_session(engine: BrowserEngine, profile: &BrowserProfileId) {
+    if ends_with_session(engine, profile) {
+        forget(engine, profile);
+    }
+}
+
+/// Whether `profile`'s exceptions of `engine` end with its last tab: a private profile's, where
+/// this set is the engine's only record of them (the macOS bridge answers every WKWebView
+/// certificate challenge from it).
+fn ends_with_session(engine: BrowserEngine, profile: &BrowserProfileId) -> bool {
+    profile.is_private() && cfg!(target_os = "macos") && engine == BrowserEngine::System
+}
+
+fn forget(engine: BrowserEngine, profile: &BrowserProfileId) {
+    let gone = scope(engine, profile);
+    OVERRIDES.write().retain(|(scope, _)| *scope != gone);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,15 +108,49 @@ mod tests {
     }
 
     #[test]
-    fn a_system_webview_exception_spans_profiles_exactly_where_the_engine_does() {
-        assert!(record(BrowserEngine::System, &BrowserProfileId::Default, "system.cert-test.example").is_some());
-        assert!(covers(BrowserEngine::System, &BrowserProfileId::Default, "https://system.cert-test.example/"));
-        // WKWebView's `ACCEPTED_HOSTS` is process-wide; the other engines keep it per profile.
-        assert_eq!(
-            covers(BrowserEngine::System, &BrowserProfileId::Private, "https://system.cert-test.example/"),
-            cfg!(target_os = "macos"),
-        );
-        assert!(!covers(BrowserEngine::Chromium, &BrowserProfileId::Default, "https://system.cert-test.example/"));
+    fn a_private_exception_and_a_normal_one_never_cover_each_other() {
+        let _private = PRIVATE_SCOPE_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let work = BrowserProfileId::Named("work".into());
+        assert!(record(BrowserEngine::System, &BrowserProfileId::Private, "private.cert-test.example").is_some());
+        assert!(covers(BrowserEngine::System, &BrowserProfileId::Private, "https://private.cert-test.example/"));
+        assert!(accepts(BrowserEngine::System, &BrowserProfileId::Private, "PRIVATE.cert-test.example"));
+        for normal in [&BrowserProfileId::Default, &work] {
+            assert!(!covers(BrowserEngine::System, normal, "https://private.cert-test.example/"));
+            assert!(!accepts(BrowserEngine::System, normal, "private.cert-test.example"));
+        }
+
+        assert!(record(BrowserEngine::System, &BrowserProfileId::Default, "normal.cert-test.example").is_some());
+        assert!(accepts(BrowserEngine::System, &BrowserProfileId::Default, "normal.cert-test.example"));
+        assert!(!accepts(BrowserEngine::System, &work, "normal.cert-test.example"));
+        assert!(!accepts(BrowserEngine::System, &BrowserProfileId::Private, "normal.cert-test.example"));
+        assert!(!accepts(BrowserEngine::Chromium, &BrowserProfileId::Default, "normal.cert-test.example"));
+    }
+
+    #[test]
+    fn forgetting_a_profile_drops_only_its_own_exceptions() {
+        let profile = BrowserProfileId::Named("forget-me".into());
+        let kept = BrowserProfileId::Named("keep-me".into());
+        record(BrowserEngine::System, &profile, "forget.cert-test.example");
+        record(BrowserEngine::Chromium, &profile, "forget.cert-test.example");
+        record(BrowserEngine::System, &kept, "forget.cert-test.example");
+
+        forget(BrowserEngine::System, &profile);
+
+        assert!(!accepts(BrowserEngine::System, &profile, "forget.cert-test.example"));
+        assert!(accepts(BrowserEngine::Chromium, &profile, "forget.cert-test.example"));
+        assert!(accepts(BrowserEngine::System, &kept, "forget.cert-test.example"));
+        // Proceeding again records it anew.
+        assert!(record(BrowserEngine::System, &profile, "forget.cert-test.example").is_some());
+    }
+
+    #[test]
+    fn only_the_macos_bridge_private_exceptions_end_with_the_session() {
+        let work = BrowserProfileId::Named("work".into());
+        assert_eq!(ends_with_session(BrowserEngine::System, &BrowserProfileId::Private), cfg!(target_os = "macos"));
+        // The Chromium engine keeps its own record, so the exception stays and the bar warns.
+        assert!(!ends_with_session(BrowserEngine::Chromium, &BrowserProfileId::Private));
+        assert!(!ends_with_session(BrowserEngine::System, &BrowserProfileId::Default));
+        assert!(!ends_with_session(BrowserEngine::System, &work));
     }
 
     #[test]
