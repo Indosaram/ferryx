@@ -623,7 +623,10 @@ mod tests {
                 .unwrap();
         assert_eq!(platform, "telegram");
         let rows: serde_json::Value = serde_json::from_str(&blocks).unwrap();
-        assert_eq!(rows[0][0]["callback_data"], "ap:prompt-7:0");
+        assert_eq!(
+            rows[0][0]["callback_data"],
+            crate::chat::telegram::callback_data("prompt-7", "rev-1", 0).unwrap()
+        );
         assert_eq!(rows[1][0]["text"], "No");
         let remembered: String =
             sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = 'telegram_approval:prompt-7'")

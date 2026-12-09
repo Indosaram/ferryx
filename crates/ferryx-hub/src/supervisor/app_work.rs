@@ -945,6 +945,13 @@ fn turn_current(channel: &OwnerChannel, turn: Option<u64>) -> bool {
     }
 }
 
+/// The channel of the live turn `turn`; `None` when no such turn is in flight. A connector
+/// with more than one kind of turn on one channel key (a Telegram chat's own words and the
+/// messages its owner forwards) reads which kind the request belongs to from here.
+pub(crate) fn live_turn_channel(turn: Option<u64>) -> Option<OwnerChannel> {
+    registry().live.get(&turn?).map(|live| live.channel.clone())
+}
+
 /// The actor of the live `channel` turn `turn` acts in, for the installation's `owner`; `None`
 /// without a live turn of that channel.
 fn turn_actor(channel: &OwnerChannel, owner: &str, turn: Option<u64>) -> Option<ActorContext> {
