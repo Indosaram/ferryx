@@ -262,7 +262,49 @@ RUNNER
 } > "$HOME/bin/fx-run"
 chmod +x "$HOME/bin/fx-run"
 
+# 8. Disk janitor. Shared cargo targets grow past the picker's 15 GB free-disk floor within
+#    days; a user timer prunes stale incremental/build units, /tmp scratch and idle worktrees
+#    every 2 hours (see scripts/ferryx-disk-janitor.sh for the exact rules). It is copied, not
+#    linked, so whatever branch the canonical clone is on later does not change it.
+JANITOR_SRC="$CANONICAL/scripts/ferryx-disk-janitor.sh"
+if [ -f "$JANITOR_SRC" ]; then
+  log "installing the disk janitor timer"
+  install -m 755 "$JANITOR_SRC" "$HOME/bin/ferryx-disk-janitor.sh"
+  unit_dir="$HOME/.config/systemd/user"
+  mkdir -p "$unit_dir"
+  cat > "$unit_dir/ferryx-disk-janitor.service" <<UNIT
+[Unit]
+Description=Ferryx build host disk janitor
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+Environment=FERRYX_CANONICAL_ROOT=$CANONICAL
+Environment=FERRYX_WORKTREE_ROOT=$WORKTREE_ROOT
+Environment=FERRYX_TARGET_DIR=$TARGET_DIR
+ExecStart=%h/bin/ferryx-disk-janitor.sh
+UNIT
+  cat > "$unit_dir/ferryx-disk-janitor.timer" <<'UNIT'
+[Unit]
+Description=Run the Ferryx disk janitor every 2 hours
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=2h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+  systemctl --user daemon-reload &&
+    systemctl --user enable --now ferryx-disk-janitor.timer >/dev/null ||
+    log "could not enable ferryx-disk-janitor.timer; the disk will fill without it"
+else
+  log "no $JANITOR_SRC in the canonical clone yet: disk janitor not installed"
+fi
+
 log "arch=$ZIG_ARCH rust-target=$RUST_TARGET no-default-features=${NO_DEFAULT_FEATURES:-0}"
-# 8. A first-build smoke test is deliberately NOT run here: it needs a worktree, and the
+# 9. A first-build smoke test is deliberately NOT run here: it needs a worktree, and the
 #    build-host rule keeps worktrees out of this script's scope. See AGENTS.md.
 log "done"
