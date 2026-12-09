@@ -7,8 +7,10 @@
 //!   ([`open_goal`]): a worker fixes the job's live checkout under an edit-and-test grant, and
 //!   the goal completes only when its verifier (`ferryx-cli hub cron run-now <job> --json
 //!   --started-by verifier:<goal_id>`) proves the job's next run succeeds; a publishing job's
-//!   goal waits for the owner's `ferryx hub cron approve-rerun` instead. A natural recovery
-//!   cancels the goal `CRON_RECOVERED`. While the unified intake is closed (before cutover, or
+//!   goal waits for the owner's `ferryx hub cron approve-rerun` instead. The fix stays
+//!   uncommitted in the live checkout, so the settlement gate does not refuse it as unsent
+//!   work. A natural recovery before the goal's own verifier run succeeded cancels the goal
+//!   `CRON_RECOVERED`. While the unified intake is closed (before cutover, or
 //!   after a rollback) the problem opens a legacy `cron-fix-*` remediation lane instead, which
 //!   settles only when a hub-owned rerun verifies;
 //! - login, quota, or payment trouble goes to the owner;
@@ -2558,7 +2560,8 @@ async fn clean_run_starter(pool: &SqlitePool, job: &str, run_id: Option<&str>) -
 /// supervisor goal owns is not closed here: the goal is cancelled [`CRON_RECOVERED`] instead,
 /// unless the clean run is that goal's own verifier run (`verifier:<goal_id>`), which the goal's
 /// verification grades, or a remediation rerun (the owner-approved rerun of a publishing fix,
-/// which completes its goal). `run_id` is the clean run, when known.
+/// which completes its goal), or that goal's own verifier run already succeeded (the worker's
+/// fix was verified, so its completion decides). `run_id` is the clean run, when known.
 pub async fn reconcile_fixed(pool: &SqlitePool, job: &str, run_id: Option<&str>) -> Result<()> {
     let owned: Vec<(String, String)> = sqlx::query_as(
         "SELECT DISTINCT p.lane_key, g.goal_id FROM cron_problems p
@@ -2573,9 +2576,18 @@ pub async fn reconcile_fixed(pool: &SqlitePool, job: &str, run_id: Option<&str>)
         let starter = clean_run_starter(pool, job, run_id).await?;
         for (lane, goal_id) in owned {
             let own_verifier = format!("{}{goal_id}", crate::schedule::STARTED_BY_VERIFIER_PREFIX);
-            match starter.as_deref() {
-                Some(by) if by == own_verifier || by == crate::schedule::STARTED_BY_REMEDIATION => {}
-                by => cancel_recovered(pool, &lane, job, by.unwrap_or("an unrecorded caller")).await?,
+            if matches!(starter.as_deref(), Some(by) if by == own_verifier || by == crate::schedule::STARTED_BY_REMEDIATION) {
+                continue;
+            }
+            let verified: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM cron_runs WHERE job_id = ? AND started_by = ? AND status = 'succeeded')",
+            )
+            .bind(job)
+            .bind(&own_verifier)
+            .fetch_one(pool)
+            .await?;
+            if !verified {
+                cancel_recovered(pool, &lane, job, starter.as_deref().unwrap_or("an unrecorded caller")).await?;
             }
         }
     }

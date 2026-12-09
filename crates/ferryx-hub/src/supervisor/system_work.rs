@@ -135,6 +135,20 @@ pub async fn is_cron_goal(pool: &SqlitePool, goal_id: &str) -> Result<bool, sqlx
     .await
 }
 
+/// True for the lane of a cron goal ([`is_cron_goal`]): the job's live checkout, where the
+/// worker's fix stays uncommitted and unpushed by design (its grant has no Commit or Push).
+pub async fn is_cron_lane(pool: &SqlitePool, lane_key: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_requests r
+           JOIN supervisor_goals g ON g.goal_id = r.goal_id
+          WHERE g.lane_key = ? AND r.source_adapter = 'system' AND r.source_message_id LIKE ?)",
+    )
+    .bind(lane_key)
+    .bind(format!("{SYSTEM_CHANNEL}:{CRON_SOURCE_PREFIX}%"))
+    .fetch_one(pool)
+    .await
+}
+
 /// The supervisor project and host whose checkout contains a cron job's working directory
 /// `cwd`: the deepest checkout wins, and of one checkout mapped on several hosts this machine's
 /// (`local`) is taken, else the first by host id. `None` when no project contains it.

@@ -2032,14 +2032,25 @@ async fn only_a_natural_recovery_cancels_the_goal_and_it_posts_nothing() {
     let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
     quiet_hub(&pool, &checkout).on_problem(id, "meta").await.unwrap();
     let (goal_id, _, _, _) = the_goal(&pool).await;
-    let posted = count(&pool, "SELECT COUNT(*) FROM chat_outbox").await;
     // The goal's own verifier run succeeding is the goal's evidence, not a recovery.
     clean_run(&pool, "nightly-report", "v1", &format!("verifier:{goal_id}")).await;
     let (_, _, state, _) = the_goal(&pool).await;
     assert_eq!(state, "ready");
     assert_eq!(status(&pool, id).await.0, "fixed");
-    // Another goal's verifier is not this goal's.
+    // Once that run verified the fix, a later clean run is no recovery either: the goal's
+    // completion decides.
     sqlx::query("UPDATE cron_problems SET status = 'remediating'").execute(&pool).await.unwrap();
+    clean_run(&pool, "nightly-report", "s1", crate::schedule::STARTED_BY_SCHEDULED).await;
+    let (_, _, state, _) = the_goal(&pool).await;
+    assert_eq!(state, "ready");
+    let _ = std::fs::remove_dir_all(checkout);
+
+    // Another goal's verifier is not this goal's, whose fix nothing verified: it recovered.
+    let checkout = job_checkout(true);
+    let cwd = checkout.join("jobs");
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    quiet_hub(&pool, &checkout).on_problem(id, "meta").await.unwrap();
+    let posted = count(&pool, "SELECT COUNT(*) FROM chat_outbox").await;
     clean_run(&pool, "nightly-report", "v2", "verifier:another-goal").await;
     let (_, _, state, detail) = the_goal(&pool).await;
     assert_eq!(state, "cancelled");
@@ -2142,4 +2153,135 @@ async fn a_publishing_fix_waits_for_the_owner_after_its_staged_file_passes() {
     sqlx::query("UPDATE cron_problems SET status = 'fixed'").execute(&pool).await.unwrap();
     assert_eq!(publish_hold(&pool, &lane_key).await.unwrap(), None);
     let _ = std::fs::remove_dir_all(checkout);
+}
+
+// A cron goal's worker leaves its fix uncommitted in the job's live checkout (its grant has no
+// Commit or Push); the job's verified run decides done.
+
+fn git_in(root: &Path, args: &[&str]) {
+    let output = crate::child_env::std_command("git")
+        .args(["-c", "user.name=qa", "-c", "user.email=qa@example.invalid", "-c", "commit.gpgsign=false", "-C"])
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// A real git checkout for a cron job, a repository of its own wherever the temp dir is: the
+/// job's `jobs/run.sh` (exits 1, the bug) committed, and with `remote` that commit on
+/// `origin/main`. Removed by the caller.
+fn git_job_checkout(remote: bool) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("fx-cron-goal-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(dir.join("jobs")).unwrap();
+    git_in(&dir, &["init", "-q"]);
+    std::fs::write(dir.join("jobs/run.sh"), "exit 1\n").unwrap();
+    git_in(&dir, &["add", "jobs/run.sh"]);
+    git_in(&dir, &["commit", "-q", "-m", "job"]);
+    if remote {
+        git_in(&dir, &["remote", "add", "origin", "https://example.invalid/jobs.git"]);
+        git_in(&dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    }
+    dir
+}
+
+/// Answers the completion driver's judge turns in order: the assessment, then the blind check.
+struct ScriptedTurns(Mutex<Vec<&'static str>>);
+
+#[async_trait]
+impl crate::lanes::kibitzer::ModelTurn for ScriptedTurns {
+    async fn complete(&self, _prompt: &str) -> Result<String> {
+        let mut answers = self.0.lock().unwrap();
+        if answers.is_empty() {
+            return Err(HubError::message("no scripted answer"));
+        }
+        Ok(answers.remove(0).to_owned())
+    }
+}
+
+/// The worker fixes the job's tracked script in its live checkout and leaves it uncommitted:
+/// the edit is evidence, not a refusal, and the job's verified run completes the goal and fixes
+/// the problem, even when a scheduled run succeeded before the grading.
+async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
+    use crate::agent_control::{FixedLauncher, RecordingControl, LOCAL_HOST_ID};
+    use crate::supervisor::completion::{CompletionDriver, CompletionHandler};
+    let checkout = git_job_checkout(remote);
+    let cwd = checkout.join("jobs");
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    quiet_hub(&pool, &checkout).on_problem(id, "meta").await.unwrap();
+    let (goal_id, lane_key, _, _) = the_goal(&pool).await;
+    // The test has no ferryx-cli: the verifier stands in as the job's own script run live
+    // (`sh -c` names no script to pin), and its run-now's record is written below.
+    sqlx::query("UPDATE lane_goal_requirements SET verifier = ? WHERE lane_key = ?")
+        .bind(format!("command {}", json!(["sh", "-c", "sh run.sh"])))
+        .bind(&lane_key)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let control = Arc::new(RecordingControl::observing());
+    *control.result.lock().unwrap() = json!({
+        "session": {"state": "idle", "stateSource": "provider", "tier": "provider", "pending": null,
+                    "screen": {"revision": "r1", "text": "fixed run.sh"}}
+    });
+    crate::supervisor::dispatcher::Dispatcher::new(
+        pool.clone(),
+        control.clone(),
+        Arc::new(FixedLauncher::new("pane-cron")),
+        LOCAL_HOST_ID,
+    )
+    .drain()
+    .await;
+    let lane_cwd: String = sqlx::query_scalar("SELECT cwd FROM lanes WHERE key = ?")
+        .bind(&lane_key)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(lane_cwd, cwd.to_string_lossy(), "the worker runs in the live checkout");
+
+    std::fs::write(cwd.join("run.sh"), "exit 0\n").unwrap();
+    let settled = crate::supervisor::receipts::record_pty_settle(&pool, LOCAL_HOST_ID, "pane-cron", RecordingControl::EPOCH, 1_000)
+        .await
+        .unwrap();
+    assert!(matches!(settled, crate::supervisor::receipts::PtySettle::Settled(_)), "{settled:?}");
+    let bundle = crate::goals::evidence::collect_for_run(&pool, control.as_ref(), &lane_key, None, None, &[])
+        .await
+        .unwrap();
+    let edit = bundle.get("git:dirty").unwrap_or_else(|| panic!("{bundle:?}"));
+    assert_eq!(edit.passed, None, "{edit:?}");
+    assert!(edit.detail.contains("jobs/run.sh"), "{edit:?}");
+
+    // The verifier's run-now succeeded, then a scheduled run did: the verified fix is not
+    // cancelled as a recovery.
+    clean_run(&pool, "nightly-report", "v1", &format!("verifier:{goal_id}")).await;
+    clean_run(&pool, "nightly-report", "s1", crate::schedule::STARTED_BY_SCHEDULED).await;
+    assert_eq!(the_goal(&pool).await.2, "running", "a verified fix is not cancelled as a recovery");
+
+    let model = Arc::new(ScriptedTurns(Mutex::new(vec![
+        r#"{"gaps":[],"decision":{"decision":"complete"}}"#,
+        r#"{"requirements":[{"req_id":"r1","met":true,"evidence_refs":["sig:req:r1"]}]}"#,
+    ])));
+    let judge = Arc::new(Judge::bare().with_pool(pool.clone()).with_fallback(model));
+    let driver = CompletionDriver::new(pool.clone(), judge, control.clone(), LOCAL_HOST_ID);
+    // The settle's wake moves the goal to verifying and grades it, as the daemon does.
+    let tick = crate::supervisor::wakes::WakeScheduler::new(pool.clone(), Arc::new(CompletionHandler::new(pool.clone(), driver)))
+        .tick(chrono::DateTime::parse_from_rfc3339("2026-10-27T12:00:00Z").unwrap().with_timezone(&chrono::Utc))
+        .await
+        .unwrap();
+    assert_eq!(tick.delivered.len(), 1, "{tick:?}");
+    let (_, _, state, detail) = the_goal(&pool).await;
+    assert_eq!(state, "completed", "{detail:?}");
+    follow_goals(&pool).await.unwrap();
+    assert_eq!(status(&pool, id).await.0, "fixed");
+    assert_eq!(std::fs::read_to_string(cwd.join("run.sh")).unwrap(), "exit 0\n", "the fix stays in place");
+    let _ = std::fs::remove_dir_all(checkout);
+}
+
+#[tokio::test]
+async fn an_uncommitted_cron_fix_completes_with_a_remote() {
+    an_uncommitted_cron_fix_completes_its_goal(true).await;
+}
+
+#[tokio::test]
+async fn an_uncommitted_cron_fix_completes_without_a_remote() {
+    an_uncommitted_cron_fix_completes_its_goal(false).await;
 }

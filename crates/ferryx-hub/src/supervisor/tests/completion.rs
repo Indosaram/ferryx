@@ -951,6 +951,33 @@ async fn a_goal_the_verifier_completes_is_reported_once() {
     assert!(reports[0].contains(VERIFIED), "{reports:?}");
 }
 
+/// The cron goal's exemption from the unsent-work check is scoped to cron goals: an ordinary
+/// goal whose worker leaves a tracked file edited in its worktree is still refused at the
+/// settlement gate, though its verifier passes and the blind check cites it.
+#[tokio::test]
+async fn an_uncommitted_edit_in_an_ordinary_goals_worktree_is_still_refused() {
+    let pool = owner_pool().await;
+    let (goal, lane) = admit(&pool, "m-1", None).await;
+    let control = idle_control();
+    dispatcher(&pool, control.clone(), PANE).drain().await;
+    let repo = use_clean_repo(&pool, &lane, "READY").await;
+    std::fs::write(repo.0.join("verify.sh"), "test \"$(cat result.txt)\" = READY # edited\n").unwrap();
+    settle(&pool, PANE, 1_000).await;
+
+    let check_only = r#"{"requirements":[{"req_id":"r1","met":true,"evidence_refs":["sig:req:r1"]}]}"#;
+    let model = ScriptedModel::new(&[ASSESS_COMPLETE, check_only]);
+    completion_scheduler(&pool, model, control)
+        .tick(epoch())
+        .await
+        .unwrap();
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert_eq!(state, RunState::AwaitingOwner, "{detail}");
+    assert!(
+        detail.starts_with(SETTLE_REFUSED) && detail.contains("uncommitted"),
+        "{detail}"
+    );
+}
+
 /// A verify-time hold that commits inside the verifier's transaction is reported once too: the
 /// owner is asked the question the grant withheld, in the same app transcript.
 #[tokio::test]
