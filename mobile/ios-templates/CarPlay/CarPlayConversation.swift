@@ -3,9 +3,10 @@ import Foundation
 
 /// The car surface: a spoken conversation with the supervisor, and nothing else.
 ///
-/// A driver cannot read a card and cannot tap one, so this surface has no list, no decision
-/// queue, and no options to choose. It listens, hands the words to the supervisor, and reads the
-/// reply back. Everything else the phone app can do stays on the phone.
+/// A driver cannot read a card and cannot tap one, so this surface has no decision queue and no
+/// options to choose; its only list is the one-row root CarPlay requires, which starts the
+/// conversation again. It listens, hands the words to the supervisor, and reads the reply back.
+/// Everything else the phone app can do stays on the phone.
 ///
 /// Three rules hold for the same reason:
 /// - silence is never a message: a listen that hears nothing loops back instead of sending "";
@@ -35,9 +36,12 @@ final class CarPlayConversation {
     private let voice: CarPlayVoice
     private let client: CarPlayPanelClient?
 
+    /// CarPlay requires a root template at connect, and `CPVoiceControlTemplate` can only be
+    /// presented modally, so the root is a one-row list that also restarts a finished conversation.
+    private var rootTemplate: CPListTemplate?
     private var voiceTemplate: CPVoiceControlTemplate?
     private var running = false
-    private var stopped = false
+    private var disconnected = false
     private var lastTurnAt = Date()
 
     init(
@@ -53,38 +57,51 @@ final class CarPlayConversation {
     // MARK: - Lifetime
 
     func start() {
-        guard !running else { return }
+        installRoot()
+        guard !running, !disconnected else { return }
         running = true
         lastTurnAt = Date()
-        Task { await run() }
+        Task {
+            await run()
+            running = false
+        }
     }
 
+    /// The car went away: end the loop and release the microphone and the audio route.
     func stop() {
-        stopped = true
+        disconnected = true
         voice.stop()
     }
 
     // MARK: - Loop
 
     private func run() async {
+        // Voice is the primary modality, so every outcome, including the ones that end the
+        // conversation at once, is spoken over the voice control screen.
+        guard await presentVoice() else { return }
+        await converse()
+        setState(.waiting)
+        // Only hold the audio session while voice is in use.
+        voice.stop()
+        await dismissVoice()
+    }
+
+    private func converse() async {
         guard let client else {
-            await setState(.waiting)
+            setState(.speaking)
             await voice.speak("Sign in to Ferryx on your phone to use this screen.")
             return
         }
 
         let mayListen = await voice.prepare()
         guard mayListen else {
-            await setState(.waiting)
+            setState(.speaking)
             await voice.speak("Microphone access is off. Turn it on in Settings to talk to Ferryx.")
             return
         }
 
-        await presentVoice()
-        defer { Task { await dismissVoice() } }
-
-        while !stopped, Date().timeIntervalSince(lastTurnAt) < Self.idleDeadline {
-            await setState(.listening)
+        while !disconnected, Date().timeIntervalSince(lastTurnAt) < Self.idleDeadline {
+            setState(.listening)
             guard let heard = await voice.listen(timeout: Self.listenTimeout) else {
                 // Silence is not a message. Keep listening until the deadline.
                 continue
@@ -92,31 +109,26 @@ final class CarPlayConversation {
 
             let text = heard.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
-            if Self.isStopWord(text) {
-                stopped = true
-                break
-            }
+            if Self.isStopWord(text) { return }
 
-            await setState(.thinking)
+            setState(.thinking)
             do {
                 let reply = try await client.converse(text: text)
                 lastTurnAt = Date()
-                await setState(.speaking)
+                setState(.speaking)
                 await voice.speak(reply.isEmpty ? "The supervisor had nothing to say." : reply)
             } catch CarPlayPanelError.notPermitted {
-                await setState(.waiting)
+                setState(.speaking)
                 await voice.speak("This phone can no longer act on Ferryx. Open the app to sign in again.")
                 return
             } catch {
                 // A failed turn is spoken so the driver knows to try again, and the surface stays
                 // open: the host being briefly unreachable is not a reason to end the drive.
-                await setState(.waiting)
+                setState(.speaking)
                 await voice.speak("Ferryx is not reachable right now.")
                 lastTurnAt = Date()
             }
         }
-
-        await setState(.waiting)
     }
 
     /// Words that end the surface instead of being sent. Matched on the whole utterance so an
@@ -140,24 +152,50 @@ final class CarPlayConversation {
         ]
     }
 
-    private func presentVoice() async {
-        guard voiceTemplate == nil else { return }
-        let template = CPVoiceControlTemplate(voiceControlStates: states)
-        voiceTemplate = template
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            interfaceController.setRootTemplate(template, animated: false) { _, _ in continuation.resume() }
+    private func installRoot() {
+        guard rootTemplate == nil else { return }
+        let talk = CPListItem(text: "Talk to the supervisor", detailText: nil)
+        talk.handler = { [weak self] _, completion in
+            Task { @MainActor in self?.start() }
+            completion()
         }
-        // Activation before the template is presented is dropped by the system; it must follow
-        // the presentation completion.
-        await setState(.listening)
+        let root = CPListTemplate(title: "Ferryx", sections: [CPListSection(items: [talk])])
+        rootTemplate = root
+        interfaceController.setRootTemplate(root, animated: false) { _, error in
+            if let error { NSLog("Ferryx CarPlay: root template rejected: %@", String(describing: error)) }
+        }
+    }
+
+    /// Presents the voice control screen and reports whether CarPlay accepted it. State changes
+    /// sent before the presentation completes are dropped by the system, so callers activate a
+    /// state only after this returns true.
+    private func presentVoice() async -> Bool {
+        if voiceTemplate != nil { return true }
+        let template = CPVoiceControlTemplate(voiceControlStates: states)
+        let presented = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            interfaceController.presentTemplate(template, animated: true) { presented, error in
+                if let error { NSLog("Ferryx CarPlay: voice template rejected: %@", String(describing: error)) }
+                continuation.resume(returning: presented)
+            }
+        }
+        if presented { voiceTemplate = template }
+        return presented
     }
 
     private func dismissVoice() async {
         guard voiceTemplate != nil else { return }
         voiceTemplate = nil
+        // A disconnected interface controller never completes the dismissal.
+        guard !disconnected else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            interfaceController.dismissTemplate(animated: true) { _, error in
+                if let error { NSLog("Ferryx CarPlay: voice template not dismissed: %@", String(describing: error)) }
+                continuation.resume()
+            }
+        }
     }
 
-    private func setState(_ state: State) async {
+    private func setState(_ state: State) {
         voiceTemplate?.activateVoiceControlState(withIdentifier: state.rawValue)
     }
 }
