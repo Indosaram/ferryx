@@ -1481,6 +1481,11 @@ impl PtySession {
         self.reader_paused.load(Ordering::Acquire)
     }
 
+    /// A pause a handover export asked for and nothing has resumed yet.
+    pub(crate) fn is_pause_requested(&self) -> bool {
+        self.pause_requested.load(Ordering::Acquire)
+    }
+
     /// Hands the task that publishes this session's output channel into the hub the ack it calls
     /// after each publish, so a handover export can wait until the hub holds every chunk the reader
     /// already took off the master.

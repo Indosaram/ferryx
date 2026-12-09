@@ -730,6 +730,9 @@ pub struct PtyManager {
     /// Watcher passes, so a test can see that it neither ticks nor spins.
     #[cfg(test)]
     lifecycle_watcher_passes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Watcher passes started by its fallback timer rather than by an event.
+    #[cfg(test)]
+    lifecycle_watcher_timer_wakes: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     lifecycle_watcher_exit_notify: Arc<tokio::sync::Notify>,
     /// Signalled on every registry removal; a concurrent close waits on it.
@@ -767,6 +770,8 @@ impl PtyManager {
             lifecycle_watcher_spawns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             lifecycle_watcher_passes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            lifecycle_watcher_timer_wakes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             lifecycle_watcher_exit_notify: Arc::new(tokio::sync::Notify::new()),
             removal_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1535,7 +1540,12 @@ impl PtyManager {
                                 m.finalize_natural_exit(&session_id, None).await;
                             });
                         }
-                        Ok(None) if session.output_receiver_closed() => {
+                        // An exported session belongs to the successor: the predecessor's receiver
+                        // going away must not end the child it handed over. A session handed back is
+                        // re-checked when `resume_paused_readers` wakes the watcher.
+                        Ok(None)
+                            if session.output_receiver_closed() && !session.is_pause_requested() =>
+                        {
                             // Info, not debug: this branch closes (SIGHUP/SIGTERM) a shell that has not
                             // exited, so the log must say why.
                             tracing::info!(
@@ -1631,7 +1641,12 @@ impl PtyManager {
                             woken = futures_util::FutureExt::now_or_never(wakes.next()).flatten();
                         }
                     }
-                    _ = tokio::time::sleep(fallback.unwrap_or_default()), if fallback.is_some() => {}
+                    _ = tokio::time::sleep(fallback.unwrap_or_default()), if fallback.is_some() => {
+                        #[cfg(test)]
+                        manager
+                            .lifecycle_watcher_timer_wakes
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             }
         });
@@ -2216,12 +2231,18 @@ impl PtyManager {
         // flight, which is the property the handover needs. `pause_reader` writes the reader's wake
         // byte so the wait ends at once instead of on the child's next output.
         session.pause_reader();
+        // A refused export hands the session back, which may have lost its receiver meanwhile and
+        // which no event reports any more: one watcher pass re-checks it.
+        let retain = |error: PtyError| {
+            session.resume_reader();
+            self.lifecycle_wake.notify_one();
+            Err(error)
+        };
         if !session.await_reader_parked(EXPORT_READER_PARK_TIMEOUT) {
             // A read may still be in flight, so handing the master over would lose the next bytes
             // the child prints. Resume and refuse instead: the predecessor keeps serving the session
             // and the handover reports it as not transferred.
-            session.resume_reader();
-            return Err(PtyError::Other(format!(
+            return retain(PtyError::Other(format!(
                 "PTY session '{session_id}' reader did not park for handover; source retained"
             )));
         }
@@ -2229,8 +2250,7 @@ impl PtyManager {
         // their sequence numbers. The output pump publishes them; a pump that cannot catch up in
         // time leaves the session here rather than exporting a snapshot with a hole.
         if !session.await_output_published(EXPORT_READER_PARK_TIMEOUT) {
-            session.resume_reader();
-            return Err(PtyError::Other(format!(
+            return retain(PtyError::Other(format!(
                 "PTY session '{session_id}' output was not published before handover; source retained"
             )));
         }
@@ -2238,10 +2258,7 @@ impl PtyManager {
             Ok(export) => Ok(export),
             // A failed export leaves the session untouched and the predecessor keeps serving it, so
             // give the reader back rather than leaving it parked for a handover that did not happen.
-            Err(error) => {
-                session.resume_reader();
-                Err(error)
-            }
+            Err(error) => retain(error),
         }
     }
 
@@ -2261,6 +2278,11 @@ impl PtyManager {
             if session.resume_reader() {
                 resumed += 1;
             }
+        }
+        // A session handed back may have lost its receiver while it was exported, which no event
+        // reports any more: one watcher pass re-checks it.
+        if resumed > 0 {
+            self.lifecycle_wake.notify_one();
         }
         resumed
     }
@@ -3121,19 +3143,31 @@ mod tests {
         let (session_id, _rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
         let session = manager.get_session(&session_id).expect("session registered");
         await_reader_eof(&session).await;
-        let passes = || {
-            manager
-                .lifecycle_watcher_passes
-                .load(std::sync::atomic::Ordering::Relaxed)
+        let counters = || {
+            (
+                manager
+                    .lifecycle_watcher_passes
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                manager
+                    .lifecycle_watcher_timer_wakes
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
         };
-        let passes_at_eof = passes();
+        let (passes_at_eof, timer_wakes_at_eof) = counters();
         // Time is the behaviour under test: a periodic tick (250 ms before, or the 1 s fallback)
-        // would add passes over this window, a spin thousands. Only the EOF wake itself may land
-        // after the count above was read.
+        // would wake the watcher by its timer over this window, a spin would add thousands of
+        // passes. Only the watcher's first pass and the EOF wake may land after the counts above
+        // were read: the child can close its terminal before the new watcher has run at all.
         tokio::time::sleep(EXIT_FALLBACK_POLL_INTERVAL + Duration::from_millis(100)).await;
-        let idle_passes = passes() - passes_at_eof;
+        let (passes, timer_wakes) = counters();
+        let idle_passes = passes - passes_at_eof;
+        assert_eq!(
+            timer_wakes - timer_wakes_at_eof,
+            0,
+            "the watcher woke by timer while the child kept running"
+        );
         assert!(
-            idle_passes <= 1,
+            idle_passes <= 2,
             "the watcher made {idle_passes} passes while the child kept running"
         );
         assert!(
