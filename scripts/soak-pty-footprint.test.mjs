@@ -2,9 +2,9 @@
 //
 // Nothing here spawns a process, reads a clock or touches a socket: the soak's runtime half needs
 // real binaries and 60 wall-clock minutes, so what is pinned here is exactly the arithmetic and the
-// argument shapes that decide whether a run can be believed. `node --test` only.
+// argument shapes that decide whether a run can be believed. `bun test` only.
 
-import test from 'node:test';
+import { test } from 'bun:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
