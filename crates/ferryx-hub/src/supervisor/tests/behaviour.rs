@@ -5,11 +5,12 @@
 //! control instead of panes. Only the edges are stand-ins: the model, the Slack and Telegram
 //! APIs (local stubs) and the `ferryx-cli` a cron verifier runs.
 //! No test sleeps: clock-dependent rules take the `now` the code already accepts, and
-//! asynchronous turns are awaited on their own settle signal.
+//! asynchronous turns are awaited on their own settle signal under a bounded deadline.
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use sqlx::SqlitePool;
+use tokio::time::timeout;
 
 use crate::inbox_prefilter::PrefilterRules;
 use crate::lanes::kibitzer::ModelTurn;
@@ -18,6 +19,9 @@ use crate::owner_alert::{self, sweep_with, KAKAO_HOLD_MINUTES};
 use crate::supervisor::system_work::tests::{dm, engine, owner_pool, queue_event, system_prompts};
 use crate::supervisor::system_work::{LaneDispatch, LaneEventBrain, SystemTurns};
 use crate::supervisor::RunState;
+
+/// Bound on every awaited signal. Reaching it fails the test; it never makes one pass.
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The owner DM session the hub's alerts are queued to.
 const OWNER_DM: &str = "owner-dm";
@@ -1083,7 +1087,9 @@ async fn s15_after_cutover_a_lane_event_runs_in_the_engine_never_the_legacy_turn
     );
     let turns = SystemTurns::new(pool.clone(), supervisor, dm(), lanes);
     assert_eq!(turns.tick(Utc::now()).await.unwrap(), 1);
-    turns.settled().await;
+    timeout(DEADLINE, turns.settled())
+        .await
+        .expect("the lane event turn settles");
     let prompts = system_prompts(&harness);
     assert_eq!(prompts.len(), 1, "{prompts:?}");
     assert!(

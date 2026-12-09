@@ -1,6 +1,6 @@
 //! Opt-in live eval of the supervisor engine's reply behaviour (plan todo 20). Not run in CI.
 //!
-//! Usage: `supervisor_eval [--runs N]` (N defaults to 10).
+//! Usage: `supervisor_eval [--runs N]` (N defaults to 16).
 //!
 //! It drives the installed mhc engine (`FERRYX_HUB_MHC_BIN`, else the mhc bundled next to this
 //! binary or installed by hub setup, else `mhc` on PATH; models from the same
@@ -16,7 +16,8 @@
 //! - `no_unbacked_promise`: a lookup that submits or corrects nothing promises no later update.
 //!
 //! Prints the pass count and the Wilson 95% lower bound per check, and exits 1 when any bound
-//! is below 0.8.
+//! is below 0.8. The default of 16 is the fewest runs that can pass at all: 16/16 has a lower
+//! bound of 0.806, while 15/15 stays below 0.8.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -193,7 +194,7 @@ async fn run(check: Check, trial: &Trial) -> Result<bool, BoxError> {
 
 fn runs_arg() -> Result<u32, BoxError> {
     let mut args = std::env::args().skip(1);
-    let mut runs = 10;
+    let mut runs = 16;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--runs" => runs = args.next().ok_or("--runs needs a number")?.parse()?,
