@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -49,9 +49,16 @@ struct ForwardHandle {
     _accept_task: tokio::task::AbortHandle,
 }
 
+/// `ssh_hosts.json` as last read, keyed by its mtime so a host saved by the app or `ferryx-cli`
+/// after the first read is picked up.
+struct HostsCache {
+    modified: Option<SystemTime>,
+    hosts: Vec<SshHost>,
+}
+
 #[derive(Default)]
 struct SshLinkState {
-    cached_hosts: Option<Vec<SshHost>>,
+    cached_hosts: Option<HostsCache>,
     machine_to_ssh: HashMap<String, String>,
     ssh_to_machine: HashMap<String, String>,
     origin_to_ssh: HashMap<String, String>,
@@ -65,13 +72,6 @@ pub fn ssh_forward_enabled() -> bool {
         std::env::var("FERRYX_SSH_FORWARD").as_deref(),
         Ok("0" | "false" | "FALSE")
     )
-}
-
-pub fn register_ssh_hosts(hosts: Vec<SshHost>) {
-    STATE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .cached_hosts = Some(hosts);
 }
 
 pub fn record_verified_link(ssh_host_id: &str, machine_id: &str) {
@@ -103,6 +103,18 @@ pub fn verified_ssh_host_id(machine_id: &str) -> Option<String> {
         .machine_to_ssh
         .get(machine_id)
         .cloned()
+}
+
+/// The SSH host a verified handshake proved reaches `machine_id`, when it should replace the
+/// `stored` link: none is stored, or the stored one names an SSH host that no longer exists.
+/// A stored link to a saved host is never replaced.
+pub async fn verified_link_to_adopt(machine_id: &str, stored: Option<&str>) -> Option<String> {
+    let verified = verified_ssh_host_id(machine_id)?;
+    match stored {
+        Some(stored) if stored == verified => None,
+        Some(stored) if load_hosts_snapshot().await.iter().any(|h| h.id == stored) => None,
+        _ => Some(verified),
+    }
 }
 
 pub fn verified_machine_id(ssh_host_id: &str) -> Option<String> {
@@ -284,32 +296,47 @@ pub fn forward_args_reusing(
 }
 
 async fn load_hosts_snapshot() -> Vec<SshHost> {
-    if let Some(hosts) = STATE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .cached_hosts
-        .clone()
-    {
-        return hosts;
-    }
     let path: PathBuf = crate::daemon::server::daemon_ssh_store_path();
-    let loaded = tokio::task::spawn_blocking(move || {
-        let bytes = std::fs::read(&path).ok()?;
-        serde_json::from_slice::<crate::ipc::ssh::SshHostStore>(&bytes)
-            .ok()
-            .map(|store| store.hosts)
+    crate::ipc::run_blocking(move || {
+        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if let Some(cache) = STATE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cached_hosts
+            .as_ref()
+            .filter(|cache| cache.modified == modified)
+        {
+            return Ok(cache.hosts.clone());
+        }
+        let hosts = match modified {
+            None => Vec::new(),
+            Some(_) => {
+                let parsed = std::fs::read(&path).ok().and_then(|bytes| {
+                    serde_json::from_slice::<crate::ipc::ssh::SshHostStore>(&bytes).ok()
+                });
+                match parsed {
+                    Some(store) => store.hosts,
+                    // Unreadable mid-write: keep serving the last good list and retry next time.
+                    None => {
+                        return Ok(STATE
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .cached_hosts
+                            .as_ref()
+                            .map(|cache| cache.hosts.clone())
+                            .unwrap_or_default())
+                    }
+                }
+            }
+        };
+        STATE.lock().unwrap_or_else(|p| p.into_inner()).cached_hosts = Some(HostsCache {
+            modified,
+            hosts: hosts.clone(),
+        });
+        Ok(hosts)
     })
     .await
-    .ok()
-    .flatten()
-    .unwrap_or_default();
-    if !loaded.is_empty() {
-        let mut state = STATE.lock().unwrap_or_else(|p| p.into_inner());
-        if state.cached_hosts.is_none() {
-            state.cached_hosts = Some(loaded.clone());
-        }
-    }
-    loaded
+    .unwrap_or_default()
 }
 
 async fn pump_stdio_forward(mut tcp: tokio::net::TcpStream, host: SshHost, remote_port: u16) {

@@ -2553,6 +2553,25 @@ impl MachineClient {
                     .await;
             }
         }
+        // An SSH forward that won a handshake bound to this machine proves the saved SSH host and
+        // the paired machine are one box; store that so it outlives the daemon.
+        if let Ok(caps) = &result {
+            if caps.machine_id == host.machine_id {
+                if let Some(ssh_host_id) = super::ssh_forward::verified_link_to_adopt(
+                    &host.machine_id,
+                    host.ssh_host_id.as_deref(),
+                )
+                .await
+                {
+                    if let Err(error) = service
+                        .adopt_verified_ssh_link(host.host_id.clone(), host.generation, ssh_host_id)
+                        .await
+                    {
+                        tracing::debug!(host_id = %host.host_id, "verified SSH link not stored: {error:?}");
+                    }
+                }
+            }
+        }
         match probe_outcome(&result, &host) {
             ProbeOutcome::Unauthorized => {
                 let code = result.err().map(|error| error.code).unwrap_or_default();
