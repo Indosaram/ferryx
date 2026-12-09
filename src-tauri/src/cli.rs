@@ -216,6 +216,28 @@ pub enum BrowserCliCommand {
         x: serde_json::Number,
         y: serde_json::Number,
     },
+    /// A trusted pointer drag between two observed refs or viewport points (Chromium tabs).
+    Drag {
+        browser_id: String,
+        generation: u64,
+        from: crate::browser::model::BrowserDragEnd,
+        to: crate::browser::model::BrowserDragEnd,
+    },
+    Network {
+        browser_id: String,
+        limit: Option<u32>,
+        clear: bool,
+    },
+    NetworkBody {
+        browser_id: String,
+        request_id: String,
+        max_bytes: Option<u32>,
+    },
+    /// `viewport --width W --height H [...]`, or `viewport --reset` (`set` `None`).
+    Viewport {
+        browser_id: String,
+        set: Option<CliViewport>,
+    },
     /// `extensions list` or `extensions remove <id>` (`--profile <id>`, default profile when
     /// absent).
     Extensions {
@@ -365,6 +387,34 @@ fn parse_required_generation(args: &[String]) -> Result<u64, String> {
     required_option(args, "--generation")?
         .parse()
         .map_err(|_| "--generation must be an unsigned integer".to_string())
+}
+
+/// A device emulation `ferryx browser viewport` asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliViewport {
+    pub width: u32,
+    pub height: u32,
+    pub scale: Option<serde_json::Number>,
+    pub mobile: bool,
+    pub touch: bool,
+    pub user_agent: Option<String>,
+}
+
+/// One end of `ferryx browser drag`: `--<end>-ref R`, or `--<end>-x X --<end>-y Y` (CSS pixels).
+fn parse_drag_end(args: &[String], end: &str) -> Result<crate::browser::model::BrowserDragEnd, String> {
+    if let Some(reference) = optional_option(args, &format!("--{end}-ref"))? {
+        return Ok(crate::browser::model::BrowserDragEnd::Element { reference });
+    }
+    let coordinate = |axis: &str| -> Result<serde_json::Number, String> {
+        let name = format!("--{end}-{axis}");
+        required_option(args, &name)
+            .map_err(|_| format!("drag needs --{end}-ref or --{end}-x and --{end}-y"))?
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .ok_or_else(|| format!("{name} must be a number"))
+    };
+    Ok(crate::browser::model::BrowserDragEnd::Point { x: coordinate("x")?, y: coordinate("y")? })
 }
 
 fn parse_optional_i64_option(args: &[String], name: &str) -> Result<Option<i64>, String> {
@@ -723,6 +773,59 @@ where
                 path,
                 x,
                 y,
+            })
+        }
+        Some("drag") => {
+            let browser_id = required_option(&args, "--browser-id")?;
+            Ok(BrowserCliCommand::Drag {
+                browser_id,
+                generation: parse_required_generation(&args)?,
+                from: parse_drag_end(&args, "from")?,
+                to: parse_drag_end(&args, "to")?,
+            })
+        }
+        Some("network") => {
+            let browser_id = required_option(&args, "--browser-id")?;
+            let limit = optional_option(&args, "--limit")?
+                .map(|value| value.parse::<u32>().map_err(|_| "--limit must be an unsigned integer".to_string()))
+                .transpose()?;
+            Ok(BrowserCliCommand::Network { browser_id, limit, clear: args.iter().any(|arg| arg == "--clear") })
+        }
+        Some("network-body") => {
+            let browser_id = required_option(&args, "--browser-id")?;
+            let request_id = required_option(&args, "--request-id")?;
+            let max_bytes = optional_option(&args, "--max-bytes")?
+                .map(|value| value.parse::<u32>().map_err(|_| "--max-bytes must be an unsigned integer".to_string()))
+                .transpose()?;
+            Ok(BrowserCliCommand::NetworkBody { browser_id, request_id, max_bytes })
+        }
+        Some("viewport") => {
+            let browser_id = required_option(&args, "--browser-id")?;
+            if args.iter().any(|arg| arg == "--reset") {
+                return Ok(BrowserCliCommand::Viewport { browser_id, set: None });
+            }
+            let side = |name: &str| -> Result<u32, String> {
+                required_option(&args, name)?.parse::<u32>().map_err(|_| format!("{name} must be an unsigned integer"))
+            };
+            let scale = optional_option(&args, "--scale")?
+                .map(|value| {
+                    value
+                        .parse::<f64>()
+                        .ok()
+                        .and_then(serde_json::Number::from_f64)
+                        .ok_or_else(|| "--scale must be a number".to_string())
+                })
+                .transpose()?;
+            Ok(BrowserCliCommand::Viewport {
+                browser_id,
+                set: Some(CliViewport {
+                    width: side("--width")?,
+                    height: side("--height")?,
+                    scale,
+                    mobile: args.iter().any(|arg| arg == "--mobile"),
+                    touch: args.iter().any(|arg| arg == "--touch"),
+                    user_agent: optional_option(&args, "--user-agent")?,
+                }),
             })
         }
         Some("cookies") => {
@@ -1955,6 +2058,10 @@ fn browser_cli_verb(command: &BrowserCliCommand) -> &'static str {
         BrowserCliCommand::Download { .. } => "download",
         BrowserCliCommand::Highlight { .. } => "highlight",
         BrowserCliCommand::DropFiles { .. } => "drop-files",
+        BrowserCliCommand::Drag { .. } => "drag",
+        BrowserCliCommand::Network { .. } => "network",
+        BrowserCliCommand::NetworkBody { .. } => "network-body",
+        BrowserCliCommand::Viewport { .. } => "viewport",
         BrowserCliCommand::Extensions { .. } => "extensions",
         BrowserCliCommand::Tab { .. } => "tab",
         BrowserCliCommand::State { .. } => "state",
@@ -2410,6 +2517,30 @@ fn browser_cli_request(command: BrowserCliCommand) -> BrowserCliRequest {
             path,
             x,
             y,
+        },
+        BrowserCliCommand::Drag { browser_id, generation, from, to } => BrowserCliRequest::Act {
+            request: crate::browser::BrowserAutomationRequest {
+                postcondition: None,
+                browser_id,
+                generation,
+                action: BrowserAutomationAction::Drag { from, to },
+            },
+        },
+        BrowserCliCommand::Network { browser_id, limit, clear } => {
+            BrowserCliRequest::NetworkList { browser_id, limit, clear: Some(clear) }
+        }
+        BrowserCliCommand::NetworkBody { browser_id, request_id, max_bytes } => {
+            BrowserCliRequest::NetworkBody { browser_id, request_id, max_bytes }
+        }
+        BrowserCliCommand::Viewport { browser_id, set: None } => BrowserCliRequest::ViewportReset { browser_id },
+        BrowserCliCommand::Viewport { browser_id, set: Some(viewport) } => BrowserCliRequest::ViewportSet {
+            browser_id,
+            width: viewport.width,
+            height: viewport.height,
+            device_scale_factor: viewport.scale,
+            mobile: Some(viewport.mobile),
+            touch: Some(viewport.touch),
+            user_agent: viewport.user_agent,
         },
         BrowserCliCommand::Extensions { action, extension_id, profile } => {
             BrowserCliRequest::Extensions { action, extension_id, profile }
@@ -4653,6 +4784,11 @@ fn format_browser_cli_response(
             serde_json::to_string(&listing).map_err(|error| error.to_string())
         }
         BrowserCliResponse::FileOpened { path } => Ok(format!("opened {path}")),
+        BrowserCliResponse::NetworkLog { listing } => Ok(listing.to_string()),
+        BrowserCliResponse::NetworkBody { body } => Ok(body.to_string()),
+        BrowserCliResponse::ViewportChanged { reset } => {
+            Ok(serde_json::json!({ "type": "viewportChanged", "reset": reset }).to_string())
+        }
         BrowserCliResponse::Error { code, message, .. } => {
             print_browser_cli_error(&code, &message);
             Err(message)
@@ -4997,6 +5133,10 @@ fn browser_command_id(command: &BrowserCliCommand) -> Option<&str> {
         | BrowserCliCommand::Dialog { browser_id, .. }
         | BrowserCliCommand::Highlight { browser_id, .. }
         | BrowserCliCommand::DropFiles { browser_id, .. }
+        | BrowserCliCommand::Drag { browser_id, .. }
+        | BrowserCliCommand::Network { browser_id, .. }
+        | BrowserCliCommand::NetworkBody { browser_id, .. }
+        | BrowserCliCommand::Viewport { browser_id, .. }
         | BrowserCliCommand::State { browser_id, .. } => Some(browser_id),
         BrowserCliCommand::Vault { browser_id, .. } => Some(browser_id),
         BrowserCliCommand::List
@@ -10714,6 +10854,76 @@ mod tests {
             ])
             .unwrap_err(),
             "--duration-ms must be an unsigned integer"
+        );
+    }
+
+    #[test]
+    fn browser_drag_network_and_viewport_cli_parse_to_their_requests() {
+        use crate::browser::model::BrowserDragEnd;
+        let drag = parse_browser_cli([
+            "ferryx", "browser", "drag", "--browser-id", "b-1", "--generation", "4", "--from-ref", "f2:d.3", "--to-x",
+            "10", "--to-y", "20.5",
+        ])
+        .expect("parse drag");
+        assert_eq!(
+            browser_cli_request(drag),
+            BrowserCliRequest::Act {
+                request: crate::browser::BrowserAutomationRequest {
+                    postcondition: None,
+                    browser_id: "b-1".into(),
+                    generation: 4,
+                    action: BrowserAutomationAction::Drag {
+                        from: BrowserDragEnd::Element { reference: "f2:d.3".into() },
+                        to: BrowserDragEnd::Point {
+                            x: serde_json::Number::from_f64(10.0).unwrap(),
+                            y: serde_json::Number::from_f64(20.5).unwrap(),
+                        },
+                    },
+                },
+            }
+        );
+        assert_eq!(
+            parse_browser_cli(["ferryx", "browser", "drag", "--browser-id", "b-1", "--generation", "4", "--from-ref", "d.1"])
+                .unwrap_err(),
+            "drag needs --to-ref or --to-x and --to-y"
+        );
+
+        let network = parse_browser_cli(["ferryx", "browser", "network", "--browser-id", "b-1", "--limit", "5", "--clear"])
+            .expect("parse network");
+        assert_eq!(
+            browser_cli_request(network),
+            BrowserCliRequest::NetworkList { browser_id: "b-1".into(), limit: Some(5), clear: Some(true) }
+        );
+        let body = parse_browser_cli(["ferryx", "browser", "network-body", "--browser-id", "b-1", "--request-id", "7.1"])
+            .expect("parse network-body");
+        assert_eq!(
+            browser_cli_request(body),
+            BrowserCliRequest::NetworkBody { browser_id: "b-1".into(), request_id: "7.1".into(), max_bytes: None }
+        );
+
+        let set = parse_browser_cli([
+            "ferryx", "browser", "viewport", "--browser-id", "b-1", "--width", "390", "--height", "844", "--scale", "3",
+            "--mobile", "--touch",
+        ])
+        .expect("parse viewport");
+        assert_eq!(
+            browser_cli_request(set),
+            BrowserCliRequest::ViewportSet {
+                browser_id: "b-1".into(),
+                width: 390,
+                height: 844,
+                device_scale_factor: serde_json::Number::from_f64(3.0),
+                mobile: Some(true),
+                touch: Some(true),
+                user_agent: None,
+            }
+        );
+        let reset = parse_browser_cli(["ferryx", "browser", "viewport", "--browser-id", "b-1", "--reset"]).expect("reset");
+        assert_eq!(browser_cli_request(reset), BrowserCliRequest::ViewportReset { browser_id: "b-1".into() });
+        assert_eq!(
+            parse_browser_cli(["ferryx", "browser", "viewport", "--browser-id", "b-1", "--width", "wide", "--height", "1"])
+                .unwrap_err(),
+            "--width must be an unsigned integer"
         );
     }
 

@@ -589,6 +589,11 @@ impl From<crate::browser::BrowserError> for IpcError {
                     .with_details(json!({ "type": kind, "message": text }));
             }
             crate::browser::BrowserError::PlatformUnsupported(_) => IpcErrorCode::Unsupported,
+            // The typed reason, so a caller tells an old engine from a frame it may not enter.
+            crate::browser::BrowserError::AutomationUnsupported(limit) => {
+                return Self::new(IpcErrorCode::Unsupported, message)
+                    .with_details(json!({ "reason": limit.as_token() }));
+            }
             crate::browser::BrowserError::Internal(_) => IpcErrorCode::InternalError,
             // Keeps the authority code and details (pairing command, epochs, tool).
             crate::browser::BrowserError::Authority(error) => return Self::from(error),

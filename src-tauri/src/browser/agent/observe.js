@@ -13,6 +13,13 @@
 //
 // Values are never read: no input, textarea or password value reaches the result.
 //
+// Frames: an observe enters every same-origin iframe, frame or object document it can reach
+// (`contentDocument`) and lists its elements with refs from the same store, so acting on them
+// works as on the top document. A frame whose document is out of reach (another origin) is
+// listed with `entered: false` and reason `frame_unsupported`; on Chromium engine tabs the host
+// enters such frames itself in their own isolated worlds. A click point inside an entered frame
+// is translated to this document's viewport through each frame element's content box.
+//
 // Before acting on a ref the script checks that the node still has the tag, role and name the
 // observe showed (`op.expect`, supplied by the host from its own record of that observe).
 //
@@ -118,6 +125,41 @@
   var SPACES = new P.RegExp('\\s+', 'g');
   var CANDIDATES = 'a[href],button,input,select,textarea,summary,[role],[contenteditable=""],[contenteditable="true"],[tabindex]';
   var FRAMES = 'iframe,frame,object,embed';
+  // Most documents one observe walks (the top document and the frames it enters).
+  var MAX_DOCUMENTS = 32;
+  M.nodeType = getter('Node', 'nodeType');
+  M.ownerDocument = getter('Node', 'ownerDocument');
+  M.defaultView = getter('Document', 'defaultView');
+  M.clientLeft = getter('Element', 'clientLeft');
+  M.clientTop = getter('Element', 'clientTop');
+  var FRAME_DOCUMENTS = {
+    iframe: getter('HTMLIFrameElement', 'contentDocument'),
+    frame: getter('HTMLFrameElement', 'contentDocument'),
+    object: getter('HTMLObjectElement', 'contentDocument'),
+  };
+  function isDocument(node) { return call(M.nodeType, node) === 9; }
+  // The document a frame element shows, or null when it is out of reach (another origin, not
+  // loaded, an embed).
+  function frameDocument(el, tag) {
+    var get = FRAME_DOCUMENTS[tag];
+    if (!get) return null;
+    try {
+      var doc = call(get, el);
+      return doc && isDocument(doc) ? doc : null;
+    } catch (error) {
+      return null;
+    }
+  }
+  // The frame element hosting `doc`, or null for this world's top document.
+  function hostOf(doc) {
+    if (doc === document) return null;
+    try {
+      var view = call(M.defaultView, doc);
+      return view ? view.frameElement : null;
+    } catch (error) {
+      return null;
+    }
+  }
 
   function attr(el, name) { return call(M.attr, el, [name]); }
   function tagOf(el) { return call(M.lower, call(M.tag, el)); }
@@ -202,7 +244,7 @@
   }
   function textById(el, ids) {
     var root = call(M.root, el);
-    var byId = root === document ? M.byId : M.fragById;
+    var byId = isDocument(root) ? M.byId : M.fragById;
     var parts = call(M.split, ids, [SPACES]);
     var out = '';
     for (var i = 0; i < parts.length; i += 1) {
@@ -254,10 +296,11 @@
     var truncated = false;
     var max = op.max || 1000;
     var roots = [];
+    var documents = 1;
     push(roots, document);
     for (var r = 0; r < roots.length; r += 1) {
       var root = roots[r];
-      var qsa = root === document ? M.qsa : M.fragQsa;
+      var qsa = isDocument(root) ? M.qsa : M.fragQsa;
       each(call(qsa, root, ['*']), function (el) {
         var shadow = call(M.shadow, el);
         if (shadow) push(roots, shadow);
@@ -277,7 +320,16 @@
       each(call(qsa, root, [FRAMES]), function (el) {
         if (el === frame) return true;
         var tag = tagOf(el);
-        push(frames, { kind: tag, title: clean(attr(el, 'title')), src: clean(attr(el, tag === 'object' ? 'data' : 'src'), 2048) });
+        var entry = { kind: tag, title: clean(attr(el, 'title')), src: clean(attr(el, tag === 'object' ? 'data' : 'src'), 2048), entered: false };
+        var inner = frameDocument(el, tag);
+        if (inner && !hidden(el) && documents < MAX_DOCUMENTS) {
+          documents += 1;
+          entry.entered = true;
+          push(roots, inner);
+        } else if (!inner && tag !== 'embed') {
+          entry.reason = 'frame_unsupported';
+        }
+        push(frames, entry);
       });
     }
     var keys = call(M.mapKeys, store.refs);
@@ -306,7 +358,6 @@
   // Roles a text line names as one ref; any other `[role]` or `[tabindex]` container is walked.
   var LEAF_ROLES = { link: 1, button: 1, textbox: 1, searchbox: 1, checkbox: 1, radio: 1, combobox: 1, listbox: 1, slider: 1, spinbutton: 1, switch: 1, tab: 1, menuitem: 1, menuitemcheckbox: 1, menuitemradio: 1, option: 1 };
   M.childNodes = getter('Node', 'childNodes');
-  M.nodeType = getter('Node', 'nodeType');
   M.data = getter('CharacterData', 'data');
   M.matches = method('Element', 'matches');
   function observeText(store) {
@@ -316,6 +367,7 @@
     var truncated = false;
     var run = '';
     var elements = [];
+    var frames = 1;
     function emit(line) {
       if (truncated || !line) return;
       if (used + line.length + 1 > budget) {
@@ -342,6 +394,19 @@
         if (type === 3) { run += ' ' + call(M.data, child); continue; }
         if (type !== 1) continue;
         var tag = tagOf(child);
+        if ((tag === 'iframe' || tag === 'frame') && !hiddenSelf(child)) {
+          var inner = frameDocument(child, tag);
+          var innerBody = inner ? call(M.body, inner) : null;
+          if (innerBody && frames < MAX_DOCUMENTS) {
+            frames += 1;
+            flush();
+            emit('[frame]');
+            walk(innerBody, depth + 1);
+            flush();
+            emit('[/frame]');
+          }
+          continue;
+        }
         if (SKIP_TEXT[tag] && !(tag === 'input' || tag === 'textarea' || tag === 'select')) continue;
         if (hiddenSelf(child)) continue;
         if (tag === 'input' && call(M.inputType, child) === 'hidden') continue;
@@ -478,6 +543,18 @@
     }
     return false;
   }
+  // Offset of a frame element's content box (inside its border and padding) in its document.
+  function contentOffset(host) {
+    var rect = call(M.rect, host);
+    var style = null;
+    try { style = call(P.getComputedStyle, P, [host]); } catch (error) { style = null; }
+    var padLeft = style ? P.parseFloat(style.paddingLeft) || 0 : 0;
+    var padTop = style ? P.parseFloat(style.paddingTop) || 0 : 0;
+    return {
+      x: read(M.rectLeft, rect, 'left') + call(M.clientLeft, host) + padLeft,
+      y: read(M.rectTop, rect, 'top') + call(M.clientTop, host) + padTop,
+    };
+  }
   function point(el) {
     reveal(el);
     var rect = call(M.rect, el);
@@ -486,12 +563,34 @@
     if (!(width > 0 && height > 0) || !M.fromPoint) return null;
     var x = read(M.rectLeft, rect, 'left') + width / 2;
     var y = read(M.rectTop, rect, 'top') + height / 2;
+    var doc = call(M.ownerDocument, el);
     var root = call(M.root, el);
-    var hit = root !== document && M.shadowFromPoint
+    var hit = root !== doc && M.shadowFromPoint
       ? call(M.shadowFromPoint, root, [x, y])
-      : call(M.fromPoint, document, [x, y]);
+      : call(M.fromPoint, doc, [x, y]);
     if (!hit || !(hit === el || call(M.contains, el, [hit]))) return null;
+    // Up through each entered frame to this world's top document: the point moves by the frame
+    // element's content box, and the frame element itself must be what is hit there.
+    for (var host = hostOf(doc), depth = 0; host && depth < MAX_DOCUMENTS; depth += 1) {
+      var offset = contentOffset(host);
+      x += offset.x;
+      y += offset.y;
+      doc = call(M.ownerDocument, host);
+      if (call(M.fromPoint, doc, [x, y]) !== host) return null;
+      host = hostOf(doc);
+    }
     return { x: x, y: y };
+  }
+  // Whether `el` has the focus of its document and every frame up to this world's top one.
+  function focused(el) {
+    var doc = call(M.ownerDocument, el);
+    if (doc.activeElement !== el) return false;
+    for (var host = hostOf(doc), depth = 0; host && depth < MAX_DOCUMENTS; depth += 1) {
+      doc = call(M.ownerDocument, host);
+      if (doc.activeElement !== host) return false;
+      host = hostOf(doc);
+    }
+    return true;
   }
 
   function act(store) {
@@ -512,7 +611,7 @@
       // able to redirect a write meant for the authorised element.
       case 'focusBind':
         focus(el);
-        if (document.activeElement !== el) {
+        if (!focused(el)) {
           return fail('BROWSER_FOCUS_REDIRECTED', 'the page moved focus away from the addressed element');
         }
         return { ok: true };

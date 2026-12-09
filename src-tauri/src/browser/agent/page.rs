@@ -271,6 +271,71 @@ pub fn agent_world_isolated(browser_id: &str) -> bool {
     is_engine_tab(browser_id)
 }
 
+/// Completes an observe with its frames and returns the frame list (unredacted).
+///
+/// The page script entered every same-origin frame itself. On a Chromium engine tab whose engine
+/// runs child sessions, the host then enters each frame of another origin in its own world
+/// (`cdp_automation::observe_frames`), adding its elements (refs `f<n>:`), its text section and
+/// its frame entry, which replaces the page's unentered entry for it. An engine that predates
+/// child sessions keeps the page's list, those frames marked `engine_update_required`. A system
+/// webview keeps the page's list as is: a frame of another origin is `frame_unsupported`.
+pub async fn complete_frames(
+    browser_id: &str,
+    observation: &mut super::observe::Observation,
+    text_chars: Option<u32>,
+) -> Vec<crate::browser::model::BrowserAutomationFrame> {
+    use super::limits::AutomationLimit;
+    let page_frames: Vec<_> = observation.frames.drain(..).map(super::observe::PageFrame::into_frame).collect();
+    if !is_engine_tab(browser_id) {
+        return page_frames;
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    {
+        let is_frame = |kind: &str| matches!(kind, "iframe" | "frame");
+        if !super::cdp_automation::frames_supported(browser_id) {
+            return page_frames
+                .into_iter()
+                .map(|mut frame| {
+                    if !frame.entered && is_frame(&frame.kind) {
+                        frame.reason = Some(AutomationLimit::EngineUpdateRequired);
+                    }
+                    frame
+                })
+                .collect();
+        }
+        let max = super::observe::MAX_OBSERVED_ELEMENTS.saturating_sub(observation.elements.len() as u32);
+        let chars = text_chars.map(|chars| chars.saturating_sub(observation.text.len() as u32).max(1));
+        match super::cdp_automation::observe_frames(browser_id, max, chars).await {
+            Ok(entered) => {
+                observation.elements.extend(entered.elements);
+                observation.truncated |= entered.truncated;
+                for section in entered.text {
+                    if !observation.text.is_empty() {
+                        observation.text.push('\n');
+                    }
+                    observation.text.push_str(&section);
+                }
+                // The host's inventory names every frame of another origin; the page's own
+                // unentered entries for them would list each twice.
+                page_frames
+                    .into_iter()
+                    .filter(|frame| frame.entered || !is_frame(&frame.kind))
+                    .chain(entered.frames)
+                    .collect()
+            }
+            Err(error) => {
+                tracing::warn!(%browser_id, %error, "the cross-origin frames of the page were not observed");
+                page_frames
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (text_chars, AutomationLimit::FrameUnsupported);
+        page_frames
+    }
+}
+
 /// Runs an element action addressed by ref, bound to the fingerprint its observe recorded.
 pub async fn act_element<R: tauri::Runtime>(
     app: &AppHandle<R>,
@@ -431,6 +496,102 @@ pub async fn native_input<R: tauri::Runtime>(
     };
     dispatch_trusted(app, manager, browser_id, step).await?;
     Ok("trusted")
+}
+
+/// One resolved end of a drag: an observed element (with the fingerprint its observe recorded,
+/// a frame-qualified ref included) or a viewport point in CSS pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DragEnd {
+    Element { reference: String, expect: String },
+    Point { x: f64, y: f64 },
+}
+
+/// The typed refusal of a tool a system webview tab has no equivalent for.
+fn system_webview_refusal() -> BrowserError {
+    BrowserError::AutomationUnsupported(super::limits::AutomationLimit::SystemWebview)
+}
+
+/// Drags from `from` to `to` with trusted pointer input on a Chromium engine tab, HTML5
+/// drag-and-drop included. A system webview has no trusted pointer input an agent may drive
+/// (synthetic DOM drag events are untrusted and most drop targets ignore them), so it is
+/// refused with the typed `system_webview` limit rather than faked.
+pub async fn drag(browser_id: &str, from: &DragEnd, to: &DragEnd) -> Result<(), BrowserError> {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if is_engine_tab(browser_id) {
+        let html5 = super::cdp_automation::drag(browser_id, from, to).await?;
+        tracing::debug!(%browser_id, html5, "agent drag dispatched");
+        return Ok(());
+    }
+    let _ = (browser_id, from, to);
+    Err(system_webview_refusal())
+}
+
+/// The tab's recent requests (`browser.network.list`), redacted; Chromium engine tabs only. A
+/// system webview exposes no request log: WKWebView and WebKitGTK have no network observer API
+/// for page loads, and WebView2's `WebResourceResponseReceived` is not wired here.
+pub async fn network_list(
+    browser_id: &str,
+    limit: Option<u32>,
+    clear: bool,
+) -> Result<serde_json::Value, BrowserError> {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if is_engine_tab(browser_id) {
+        let listing =
+            super::cdp_automation::network_list(browser_id, limit.map(|limit| limit as usize), clear).await?;
+        return serde_json::to_value(listing).map_err(|error| BrowserError::Internal(error.to_string()));
+    }
+    let _ = (browser_id, limit, clear);
+    Err(system_webview_refusal())
+}
+
+/// One logged response body (`browser.network.body`), capped and redacted; Chromium engine tabs
+/// only.
+pub async fn network_body(
+    browser_id: &str,
+    request_id: &str,
+    max_bytes: Option<u32>,
+) -> Result<serde_json::Value, BrowserError> {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if is_engine_tab(browser_id) {
+        let body =
+            super::cdp_automation::network_body(browser_id, request_id, max_bytes.map(|max| max as usize)).await?;
+        return serde_json::to_value(body).map_err(|error| BrowserError::Internal(error.to_string()));
+    }
+    let _ = (browser_id, request_id, max_bytes);
+    Err(system_webview_refusal())
+}
+
+/// A device emulation for `browser.viewport.set`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewportOverride {
+    pub width: u32,
+    pub height: u32,
+    /// `None` keeps the display's pixel ratio.
+    pub device_scale_factor: Option<f64>,
+    pub mobile: bool,
+    pub touch: bool,
+    pub user_agent: Option<String>,
+}
+
+/// Emulates a device in a Chromium engine tab. A system webview cannot override its layout
+/// viewport or pixel ratio without resizing the pane, so it is refused.
+pub async fn viewport_set(browser_id: &str, viewport: &ViewportOverride) -> Result<(), BrowserError> {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if is_engine_tab(browser_id) {
+        return super::cdp_automation::viewport_set(browser_id, viewport).await;
+    }
+    let _ = (browser_id, viewport);
+    Err(system_webview_refusal())
+}
+
+/// Ends a Chromium engine tab's device emulation.
+pub async fn viewport_reset(browser_id: &str) -> Result<(), BrowserError> {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if is_engine_tab(browser_id) {
+        return super::cdp_automation::viewport_reset(browser_id).await;
+    }
+    let _ = browser_id;
+    Err(system_webview_refusal())
 }
 
 #[cfg(test)]

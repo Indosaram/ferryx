@@ -16,3 +16,22 @@ export function onBrowserEngineFallback(
 export async function takeBrowserEngineFallback(browserId: string): Promise<BrowserEngineFallbackNotice | null> {
   return invoke<BrowserEngineFallbackNotice | null>("cmd_browser_engine_take_fallback", { browserId });
 }
+
+export const BROWSER_MEDIA_UNSUPPORTED_EVENT = "browser_media_unsupported";
+
+/** A Chromium tab could not play the page's media: a codec the engine lacks, or refused DRM. */
+export type BrowserMediaUnsupported = { browserId: string; kind: "decode" | "drm" };
+
+export function onBrowserMediaUnsupported(
+  listener: (report: BrowserMediaUnsupported) => void,
+): Promise<UnlistenFn> {
+  return listen<BrowserMediaUnsupported>(BROWSER_MEDIA_UNSUPPORTED_EVENT, (event) => listener(event.payload));
+}
+
+/**
+ * Keeps the system engine for the tab's site and closes its Chromium session; resolves to the
+ * page URL. The caller opens the same tab id again, which the host now puts on the system webview.
+ */
+export async function openInSystemEngine(browserId: string): Promise<string> {
+  return invoke<string>("cmd_browser_open_in_system_engine", { browserId });
+}

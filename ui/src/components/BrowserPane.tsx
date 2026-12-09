@@ -53,6 +53,8 @@ import { BrowserLibraryPanel, type BrowserLibraryOpenRequest, type BrowserLibrar
 import { BrowserSignInHandoffBar } from "./BrowserSignInHandoffBar";
 import { BrowserDownloadsShelf } from "./BrowserDownloadsShelf";
 import { BrowserEngineFallbackNotice } from "./BrowserEngineFallbackNotice";
+import { BrowserCodecFallbackBar } from "./BrowserCodecFallbackBar";
+import { openInSystemEngine } from "../lib/browserEngineFallback";
 import { BrowserMediaCaptureIndicator, BrowserPermissionPrompts } from "./BrowserPermissionPrompt";
 import { BrowserChallengeBar } from "./BrowserChallengeBar";
 import { onBrowserFindResult } from "../lib/browserSystem";
@@ -755,6 +757,20 @@ export function BrowserPane({
       .catch((error: unknown) => setPaneAlert({ action: "Reopen tab", code: parseErrorCode(error) }));
   };
 
+  // The codec fallback bar: the host keeps the system engine for this site and closes the
+  // Chromium session, then the same tab id opens again, now on the system webview.
+  const reopenInSystemEngine = async () => {
+    const url = await openInSystemEngine(tab.browserId);
+    await recoverBrowserSession(browserStore, tab.browserId, () => ensureBrowser({
+      browserId: tab.browserId,
+      url,
+      profile: tab.profileId,
+      ...(workspaceId ? { workspaceId } : {}),
+      worktreePath: tab.worktreePath,
+      visible: false,
+    }));
+  };
+
   const retryBoundsAndVisibility = () => {
     setDisplayError(null);
     updateBoundsRef.current();
@@ -999,6 +1015,11 @@ export function BrowserPane({
           </div>
         ) : null}
         <BrowserEngineFallbackNotice browserId={tab.browserId} />
+        <BrowserCodecFallbackBar
+          browserId={tab.browserId}
+          chromium={liveTab.engine === "chromium"}
+          onOpenInSystemEngine={reopenInSystemEngine}
+        />
         {engineCrash ? (
           <div
             role="alert"

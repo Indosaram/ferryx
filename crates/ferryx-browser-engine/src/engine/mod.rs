@@ -430,9 +430,11 @@ fn devtools_failure(tab: String, id: u32, message: &str) {
 }
 
 /// Runs one CDP call on the tab's browser through CEF's in-process DevTools message API; the
-/// answer arrives in [`EngineDevtoolsObserver`]. No DevTools port is opened.
-fn devtools(tab: String, id: u32, method: &str, params: &str) {
-    if !is_cdp_method(method) || !params.trim_start().starts_with('{') || i32::try_from(id).is_err() {
+/// answer arrives in [`EngineDevtoolsObserver`]. No DevTools port is opened. `session` routes
+/// the call to a flattened child session (an out-of-process iframe the tab auto-attached).
+fn devtools(tab: String, id: u32, session: Option<&str>, method: &str, params: &str) {
+    let session_ok = session.is_none_or(ferryx_browser_engine_protocol::is_cdp_session_id);
+    if !session_ok || !is_cdp_method(method) || !params.trim_start().starts_with('{') || i32::try_from(id).is_err() {
         devtools_failure(tab, id, "malformed devtools call");
         return;
     }
@@ -447,11 +449,47 @@ fn devtools(tab: String, id: u32, method: &str, params: &str) {
         }
     });
     DEVTOOLS_CALLS.with_borrow_mut(|calls| calls.insert(id, tab.clone()));
-    let message = format!("{{\"id\":{id},\"method\":\"{method}\",\"params\":{params}}}");
+    let message = match session {
+        Some(session) => {
+            format!("{{\"id\":{id},\"sessionId\":\"{session}\",\"method\":\"{method}\",\"params\":{params}}}")
+        }
+        None => format!("{{\"id\":{id},\"method\":\"{method}\",\"params\":{params}}}"),
+    };
     if host.send_dev_tools_message(Some(message.as_bytes())) == 0 {
         DEVTOOLS_CALLS.with_borrow_mut(|calls| calls.remove(&id));
         devtools_failure(tab, id, "the browser refused the devtools call");
     }
+}
+
+/// Emits a forwarded CDP event for the tab `browser` belongs to. Method results (`id`) and
+/// events outside `FORWARDED_CDP_EVENTS` are left alone.
+fn forward_devtools_event(browser: &mut Browser, message: &[u8]) {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(message) else { return };
+    if value.get("id").is_some() {
+        return;
+    }
+    let Some(method) = value.get("method").and_then(serde_json::Value::as_str) else { return };
+    if !ferryx_browser_engine_protocol::is_forwarded_cdp_event(method) {
+        return;
+    }
+    // A binding call is forwarded for the media probe's binding only: the vault's carries a
+    // submitted password and must never leave the engine.
+    if method == "Runtime.bindingCalled"
+        && !value
+            .pointer("/params/name")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(ferryx_browser_engine_protocol::is_forwarded_binding)
+    {
+        return;
+    }
+    let Some(Key::Tab(tab)) = key_of(browser) else { return };
+    let session = value
+        .get("sessionId")
+        .and_then(serde_json::Value::as_str)
+        .filter(|session| ferryx_browser_engine_protocol::is_cdp_session_id(session))
+        .map(str::to_string);
+    let params = value.get("params").map_or_else(|| "{}".to_string(), serde_json::Value::to_string);
+    emit(Event::DevtoolsEvent { tab, session, method: method.to_string(), params });
 }
 
 fn execute(command: Command) {
@@ -520,7 +558,10 @@ fn execute(command: Command) {
         Command::DownloadControl { download, action } => system::download_control(download, action),
         Command::FileChosen { request, paths } => system::file_chosen(request, &paths),
         Command::NotificationPermission { tab, state } => system::notification_permission(&tab, state),
-        Command::Devtools { tab, id, method, params } => devtools(tab, id, &method, &params),
+        Command::Devtools { tab, id, method, params } => devtools(tab, id, None, &method, &params),
+        Command::SessionDevtools { tab, id, session, method, params } => {
+            devtools(tab, id, Some(&session), &method, &params)
+        }
         Command::ImportCookies { path } => {
             import_cookies::apply(std::path::Path::new(&path));
         }
@@ -775,6 +816,11 @@ fn quit() {
 }
 
 fn read_commands() {
+    // Announced before any command is read, so Ferryx knows what this build runs before it sends
+    // a session call or relies on forwarded events.
+    emit(Event::Features {
+        names: ferryx_browser_engine_protocol::ENGINE_FEATURES.iter().map(|name| name.to_string()).collect(),
+    });
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         if let Some(command) = Command::parse(&line) {
@@ -1273,6 +1319,20 @@ wrap_dev_tools_message_observer! {
     struct EngineDevtoolsObserver;
 
     impl DevToolsMessageObserver {
+        /// Forwards the CDP events Ferryx reads (`FORWARDED_CDP_EVENTS`) with the session they
+        /// came from; CEF's parsed `on_dev_tools_event` drops the session id, so the raw message
+        /// is read here. Returns 0 so CEF still parses the message for the result callback.
+        fn on_dev_tools_message(
+            &self,
+            browser: Option<&mut Browser>,
+            message: Option<&[u8]>,
+        ) -> ::std::os::raw::c_int {
+            if let (Some(browser), Some(message)) = (browser, message) {
+                forward_devtools_event(browser, message);
+            }
+            0
+        }
+
         fn on_dev_tools_method_result(
             &self,
             _browser: Option<&mut Browser>,

@@ -396,6 +396,18 @@ static NEXT_DEVTOOLS_ID: AtomicU32 = AtomicU32::new(1);
 static EXTENSION_CALLS: LazyLock<Mutex<HashMap<u32, PendingDevtools>>> = LazyLock::new(Default::default);
 static NEXT_EXTENSION_ID: AtomicU32 = AtomicU32::new(1);
 
+/// What each profile's running engine announced in its `features` line
+/// (`ferryx_browser_engine_protocol::ENGINE_FEATURES`). An engine that predates the line
+/// announces nothing, so a session call or an event-driven tool is refused for it instead of
+/// being sent to an engine that would drop it.
+static ENGINE_FEATURES: LazyLock<Mutex<HashMap<String, HashSet<String>>>> = LazyLock::new(Default::default);
+
+/// Whether the engine serving `browser_id` announced `feature`.
+pub fn tab_engine_supports(browser_id: &str, feature: &str) -> bool {
+    let Some(profile) = TABS.lock().get(browser_id).map(|tab| tab.profile.clone()) else { return false };
+    ENGINE_FEATURES.lock().get(&profile).is_some_and(|features| features.contains(feature))
+}
+
 /// Ids at and above this belong to the engine's own vault DevTools calls on the same browser
 /// (`engine/vault.rs`), so Ferryx's calls stay below it and never collide with them.
 const ENGINE_OWN_DEVTOOLS_IDS: u32 = 1_000_000;
@@ -606,6 +618,8 @@ fn engine_gone(profile: &str, pid: u32) {
     // Dropping the waiters tells every DevTools call in flight that the engine is gone.
     DEVTOOLS_CALLS.lock().retain(|_, pending| pending.profile != profile);
     EXTENSION_CALLS.lock().retain(|_, pending| pending.profile != profile);
+    // A restarted engine announces its features again.
+    ENGINE_FEATURES.lock().remove(profile);
     let restart = engine.relaunch.filter(|_| crashed).and_then(|relaunch| {
         let delay = restart_delay(RESTARTS.lock().entry(profile.to_string()).or_default(), Instant::now())?;
         RESTARTING.lock().insert(profile.to_string());
@@ -1047,6 +1061,17 @@ fn read_events(stdout: std::process::ChildStdout, profile: &str, pid: u32, sink:
                 answer_devtools(*id, *ok, result.clone());
                 continue;
             }
+            Event::Features { names } => {
+                ENGINE_FEATURES.lock().insert(profile.to_string(), names.iter().cloned().collect());
+                continue;
+            }
+            // The media probe's binding call goes to the tab's event sink, which offers the
+            // system engine; every other forwarded event serves the agent backend.
+            Event::DevtoolsEvent { method, .. } if method == "Runtime.bindingCalled" => {}
+            Event::DevtoolsEvent { tab, session, method, params } => {
+                deliver_devtools_event(tab, session.as_deref(), method, params);
+                continue;
+            }
             Event::Extensions { id, ok, result } => {
                 if let Some(pending) = EXTENSION_CALLS.lock().remove(id) {
                     let _ = pending.reply.send((*ok, result.clone()));
@@ -1118,6 +1143,13 @@ pub fn set_engine_appearance(profile: Option<&str>, appearance: &BrowserAppearan
 /// Opens Chromium's DevTools for the tab, in a window of their own.
 pub fn show_devtools(browser_id: &str) -> Result<(), BrowserError> {
     send_to_tab(browser_id, EngineCommand::ShowDevTools { tab: browser_id.to_string() })
+}
+
+/// Hands a forwarded CDP event to the agent backend (child sessions, network log). A
+/// malformed params object is dropped.
+fn deliver_devtools_event(tab: &str, session: Option<&str>, method: &str, params: &str) {
+    let Ok(params) = serde_json::from_str::<serde_json::Value>(params) else { return };
+    crate::browser::agent::cef_backend::on_devtools_event(tab, session, method, &params);
 }
 
 /// Hands an engine's DevTools answer to the call waiting for it (none after a timeout).
@@ -1235,19 +1267,47 @@ pub async fn devtools(
     params: serde_json::Value,
     timeout: Duration,
 ) -> Result<serde_json::Value, BrowserError> {
+    devtools_in(browser_id, None, method, params, timeout).await
+}
+
+/// [`devtools`] in a flattened child session of the tab (`session`), or the tab's own session
+/// for `None`. A child session needs an engine that announced
+/// `ferryx_browser_engine_protocol::FEATURE_CDP_SESSIONS`; an older engine is refused with
+/// the typed `engine_update_required` limit, never sent a line it would drop.
+pub async fn devtools_in(
+    browser_id: &str,
+    session: Option<&str>,
+    method: &str,
+    params: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, BrowserError> {
     let profile = TABS
         .lock()
         .get(browser_id)
         .map(|tab| tab.profile.clone())
         .ok_or_else(|| BrowserError::NotFound(browser_id.to_string()))?;
+    if session.is_some() && !tab_engine_supports(browser_id, ferryx_browser_engine_protocol::FEATURE_CDP_SESSIONS) {
+        return Err(BrowserError::AutomationUnsupported(
+            crate::browser::agent::limits::AutomationLimit::EngineUpdateRequired,
+        ));
+    }
     let id = next_devtools_id();
     let (reply, answer) = tokio::sync::oneshot::channel();
     DEVTOOLS_CALLS.lock().insert(id, PendingDevtools { profile: profile.clone(), reply });
-    let command = EngineCommand::Devtools {
-        tab: browser_id.to_string(),
-        id,
-        method: method.to_string(),
-        params: params.to_string(),
+    let command = match session {
+        Some(session) => EngineCommand::SessionDevtools {
+            tab: browser_id.to_string(),
+            id,
+            session: session.to_string(),
+            method: method.to_string(),
+            params: params.to_string(),
+        },
+        None => EngineCommand::Devtools {
+            tab: browser_id.to_string(),
+            id,
+            method: method.to_string(),
+            params: params.to_string(),
+        },
     };
     if !send(&profile, &command) {
         DEVTOOLS_CALLS.lock().remove(&id);
@@ -1398,10 +1458,18 @@ pub(crate) mod fake {
     /// Runs `handler` as the engine of `profile`, serving `tabs`.
     pub(crate) fn install(profile: &str, tabs: &[&str], handler: Handler) {
         HANDLERS.lock().insert(profile.to_string(), handler);
+        // A stand-in is a current engine: it announces every feature (see `set_features`).
+        set_features(profile, ferryx_browser_engine_protocol::ENGINE_FEATURES);
         let mut known = TABS.lock();
         for tab in tabs {
             known.insert((*tab).to_string(), Tab::new(profile));
         }
+    }
+
+    /// What the stand-in of `profile` announced, as an engine's `features` line would set it;
+    /// an empty list is an engine that predates the line.
+    pub(crate) fn set_features(profile: &str, names: &[&str]) {
+        ENGINE_FEATURES.lock().insert(profile.to_string(), names.iter().map(|name| name.to_string()).collect());
     }
 
     /// Registers `tab` under `profile` while no engine runs for that profile.
@@ -1427,6 +1495,7 @@ pub(crate) mod fake {
     }
 
     fn exited(profile: &str) {
+        ENGINE_FEATURES.lock().remove(profile);
         DEVTOOLS_CALLS.lock().retain(|_, pending| pending.profile != profile);
         TABS.lock().retain(|_, tab| tab.profile != profile);
     }
@@ -1446,9 +1515,15 @@ pub(crate) mod fake {
         if lines.iter().any(|line| line == REFUSE) {
             return Some(false);
         }
+        // Lines are read in order, as the engine reader does: an event printed before an answer
+        // reaches the agent before the call that caused it returns.
         for line in lines {
-            if let Some(Event::Devtools { id, ok, result, .. }) = Event::parse(&line) {
-                answer_devtools(id, ok, result);
+            match Event::parse(&line) {
+                Some(Event::Devtools { id, ok, result, .. }) => answer_devtools(id, ok, result),
+                Some(Event::DevtoolsEvent { tab, session, method, params }) => {
+                    deliver_devtools_event(&tab, session.as_deref(), &method, &params)
+                }
+                _ => {}
             }
         }
         Some(true)

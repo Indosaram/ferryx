@@ -274,6 +274,48 @@ pub enum BrowserCliRequest {
         #[serde(default)]
         profile: Option<String>,
     },
+    /// The tab's recent requests (Chromium engine tabs): URLs, statuses, timing and sizes with
+    /// credential headers and secret parameters redacted. Recording starts with the first call.
+    #[serde(rename_all = "camelCase")]
+    NetworkList {
+        #[serde(alias = "browser_id")]
+        browser_id: String,
+        #[serde(default)]
+        limit: Option<u32>,
+        #[serde(default)]
+        clear: Option<bool>,
+    },
+    /// One logged response body, capped at `max_bytes`; needs an eval grant.
+    #[serde(rename_all = "camelCase")]
+    NetworkBody {
+        #[serde(alias = "browser_id")]
+        browser_id: String,
+        #[serde(alias = "request_id")]
+        request_id: String,
+        #[serde(default, alias = "max_bytes")]
+        max_bytes: Option<u32>,
+    },
+    /// Emulates a device's viewport in a Chromium engine tab until `ViewportReset`.
+    #[serde(rename_all = "camelCase")]
+    ViewportSet {
+        #[serde(alias = "browser_id")]
+        browser_id: String,
+        width: u32,
+        height: u32,
+        #[serde(default, alias = "device_scale_factor")]
+        device_scale_factor: Option<serde_json::Number>,
+        #[serde(default)]
+        mobile: Option<bool>,
+        #[serde(default)]
+        touch: Option<bool>,
+        #[serde(default, alias = "user_agent")]
+        user_agent: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ViewportReset {
+        #[serde(alias = "browser_id")]
+        browser_id: String,
+    },
     /// Attaches a local file to an observed `<input type="file">` element after one-shot
     /// file-capability approval in app chrome.
     #[serde(rename_all = "camelCase")]
@@ -1847,6 +1889,17 @@ pub enum BrowserCliResponse {
     Extensions {
         listing: serde_json::Value,
     },
+    /// `NetworkList`: `entries`, `dropped`, `withheld`, `startedNow`.
+    NetworkLog {
+        listing: serde_json::Value,
+    },
+    /// `NetworkBody`: `id`, `mimeType`, `base64`, `body`, `size`, `truncated`.
+    NetworkBody {
+        body: serde_json::Value,
+    },
+    ViewportChanged {
+        reset: bool,
+    },
     #[serde(rename_all = "camelCase")]
     FileOpened {
         path: String,
@@ -2599,13 +2652,21 @@ where
                             }
                             let request =
                                 agent::with_resolved_tab(envelope.request, admitted.resolved_tab);
-                            let response = match admitted.fence {
-                                Some(fence) => {
-                                    agent::ACT_FENCE
-                                        .scope(fence, execute_request(&app, &manager, request))
-                                        .await
+                            let execute = async {
+                                match admitted.fence {
+                                    Some(fence) => {
+                                        agent::ACT_FENCE
+                                            .scope(fence, execute_request(&app, &manager, request))
+                                            .await
+                                    }
+                                    None => execute_request(&app, &manager, request).await,
                                 }
-                                None => execute_request(&app, &manager, request).await,
+                            };
+                            // A request that reaches into an embedded frame checks that frame's
+                            // own origin grant for this controller.
+                            let response = match admitted.controller {
+                                Some(controller) => agent::ADMITTED_CONTROLLER.scope(controller, execute).await,
+                                None => execute.await,
                             };
                             agent::filter_response(admitted.listing, &manager, response)
                         }
@@ -2881,7 +2942,8 @@ pub(crate) async fn browser_text_snapshot<R: tauri::Runtime>(
     let isolated = page::agent_world_isolated(&browser_id);
     let script = observe::observe_text_script(isolated, max_chars);
     let raw = page::eval_agent(app, manager, &browser_id, script).await?;
-    let observation = observe::parse_observation(&raw)?;
+    let mut observation = observe::parse_observation(&raw)?;
+    page::complete_frames(&browser_id, &mut observation, Some(max_chars.unwrap_or(observe::DEFAULT_TEXT_CHARS))).await;
     manager.record_observed_refs(
         &browser_id,
         state.generation,
@@ -3580,6 +3642,50 @@ async fn execute_request<R: tauri::Runtime>(
             }) {
                 Ok(listing) => BrowserCliResponse::Extensions { listing },
                 Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::NetworkList { browser_id, limit, clear } => {
+            if let Err(error) = manager.get_state(&browser_id) {
+                return error_response(error.into());
+            }
+            match crate::browser::agent::page::network_list(&browser_id, limit, clear.unwrap_or(false)).await {
+                Ok(listing) => BrowserCliResponse::NetworkLog { listing },
+                Err(error) => error_response(error.into()),
+            }
+        }
+        BrowserCliRequest::NetworkBody { browser_id, request_id, max_bytes } => {
+            if let Err(error) = manager.get_state(&browser_id) {
+                return error_response(error.into());
+            }
+            match crate::browser::agent::page::network_body(&browser_id, &request_id, max_bytes).await {
+                Ok(body) => BrowserCliResponse::NetworkBody { body },
+                Err(error) => error_response(error.into()),
+            }
+        }
+        BrowserCliRequest::ViewportSet { browser_id, width, height, device_scale_factor, mobile, touch, user_agent } => {
+            if let Err(error) = manager.get_state(&browser_id) {
+                return error_response(error.into());
+            }
+            let viewport = crate::browser::agent::page::ViewportOverride {
+                width,
+                height,
+                device_scale_factor: device_scale_factor.map(|scale| scale.as_f64().unwrap_or(f64::NAN)),
+                mobile: mobile.unwrap_or(false),
+                touch: touch.unwrap_or(false),
+                user_agent,
+            };
+            match crate::browser::agent::page::viewport_set(&browser_id, &viewport).await {
+                Ok(()) => BrowserCliResponse::ViewportChanged { reset: false },
+                Err(error) => error_response(error.into()),
+            }
+        }
+        BrowserCliRequest::ViewportReset { browser_id } => {
+            if let Err(error) = manager.get_state(&browser_id) {
+                return error_response(error.into());
+            }
+            match crate::browser::agent::page::viewport_reset(&browser_id).await {
+                Ok(()) => BrowserCliResponse::ViewportChanged { reset: true },
+                Err(error) => error_response(error.into()),
             }
         }
         BrowserCliRequest::OpenInboundUrl { url } => {

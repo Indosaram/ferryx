@@ -13,6 +13,7 @@ const RAW_STATUS_PALETTE = /\b(?:text|bg|border|fill|ring)-(?:amber|emerald|red|
 
 const BROWSER_CHROME_SOURCES = [
   "./BrowserEngineFallbackNotice.tsx",
+  "./BrowserCodecFallbackBar.tsx",
   "./BrowserDownloadRow.tsx",
   "./BrowserPermissionPrompt.tsx",
   "./BrowserPane.tsx",

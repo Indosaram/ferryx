@@ -525,7 +525,9 @@ pub struct BrowserAutomationSnapshot {
     /// More elements exist than the observe cap returned.
     #[serde(default)]
     pub truncated: bool,
-    /// Embedded frames the observe did not enter (their content is never read).
+    /// Embedded frames: the ones the observe entered (their elements are listed with the rest,
+    /// refs of a frame entered in its own world prefixed `f<n>:`) and the ones it could not
+    /// (`entered: false` with a typed `reason`; their content is never read).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frames: Vec<BrowserAutomationFrame>,
     /// The page script ran in an isolated world the page's own scripts cannot reach
@@ -541,6 +543,20 @@ pub struct BrowserAutomationFrame {
     pub kind: String,
     pub title: String,
     pub src: String,
+    /// The observe listed this frame's elements.
+    #[serde(default)]
+    pub entered: bool,
+    /// The frame key (`f<n>`) prefixing the refs of a frame entered in its own isolated world
+    /// (a cross-origin frame of a Chromium engine tab); absent for a same-origin frame, whose
+    /// refs carry no prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<String>,
+    /// The frame document's origin, when the engine reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Why the observe did not enter it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<crate::browser::agent::limits::AutomationLimit>,
 }
 
 /// What an act did. `dispatched` means the input reached the element; `applied` is set only
@@ -606,6 +622,23 @@ pub enum BrowserAutomationAction {
         #[serde(alias = "value")]
         text: String,
     },
+    /// A pointer drag from one end to the other: trusted mouse input, with HTML5 drag-and-drop
+    /// delivered when the page starts one. Chromium engine tabs only.
+    Drag {
+        from: BrowserDragEnd,
+        to: BrowserDragEnd,
+    },
+}
+
+/// One end of a drag: an observed element (its center) or a viewport point in CSS pixels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BrowserDragEnd {
+    Element {
+        #[serde(alias = "ref")]
+        reference: String,
+    },
+    Point { x: serde_json::Number, y: serde_json::Number },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1113,7 +1146,7 @@ mod tests {
 
     #[test]
     fn test_automation_actions_serde_roundtrip() {
-        let cases: Vec<(BrowserAutomationAction, &str)> = vec![
+        let mut cases: Vec<(BrowserAutomationAction, &str)> = vec![
             (
                 BrowserAutomationAction::Click {
                     reference: "btn1".into(),
@@ -1191,6 +1224,13 @@ mod tests {
             ),
         ];
 
+        cases.push((
+            BrowserAutomationAction::Drag {
+                from: BrowserDragEnd::Element { reference: "f2:d.4".into() },
+                to: BrowserDragEnd::Point { x: 10.into(), y: serde_json::Number::from_f64(20.5).unwrap() },
+            },
+            r#"{"type":"drag","from":{"reference":"f2:d.4"},"to":{"x":10,"y":20.5}}"#,
+        ));
         for (action, expected_json) in cases {
             let serialized = serde_json::to_string(&action).unwrap();
             assert_eq!(serialized, expected_json);

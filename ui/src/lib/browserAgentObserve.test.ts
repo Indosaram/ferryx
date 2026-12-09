@@ -27,7 +27,7 @@ type Observation = {
   title: string;
   doc: string;
   elements: ObservedElement[];
-  frames: { kind: string; title: string; src: string }[];
+  frames: { kind: string; title: string; src: string; entered: boolean; reason?: string }[];
   truncated: boolean;
 };
 type Failure = { ok: false; code: string; message: string };
@@ -87,7 +87,11 @@ describe("agent observe.js", () => {
     expect(find(observation, "button", "Later").disabled).toBe(true);
     expect(find(observation, "link", "Docs")).toBeTruthy();
     expect(find(observation, "checkbox", "Remember").checked).toBe(true);
-    expect(observation.frames).toEqual([{ kind: "iframe", title: "Other origin frame", src: "http://127.0.0.1:18762/frame" }]);
+    // jsdom loads no frame source: the frame shows an empty same-origin document, which the
+    // observe enters (its cross-origin case is below).
+    expect(observation.frames).toEqual([
+      { kind: "iframe", title: "Other origin frame", src: "http://127.0.0.1:18762/frame", entered: true },
+    ]);
     expect(observation.title).toBe("Fixture");
     expect(observation.truncated).toBe(false);
   });
@@ -269,5 +273,89 @@ describe("agent observe.js", () => {
     expect(result.truncated).toBe(true);
     expect(result.text.length).toBeLessThanOrEqual(100);
     expect(result.text.startsWith("Paragraph number 0\nParagraph number 1")).toBe(true);
+  });
+  describe("frames", () => {
+    /** A page whose iframe document holds `inner` (same origin: jsdom loads no frame source). */
+    function framed(inner: string, op: Record<string, unknown> = {}) {
+      const fixture = page(`<button>Top</button><iframe title="Embedded"></iframe>`);
+      const frame = fixture.document.querySelector("iframe")!;
+      frame.contentDocument!.body.innerHTML = inner;
+      const observe = () => fixture.run({ op: "observe", max: 1000, ...op }) as Observation;
+      return { ...fixture, frame, inner: frame.contentDocument!, observe };
+    }
+
+    it("enters a same-origin frame and acts on its elements by ref", () => {
+      const { inner, observe, act } = framed(`<button id="inner">Inner action</button>`);
+      let clicks = 0;
+      inner.getElementById("inner")!.addEventListener("click", () => {
+        clicks += 1;
+      });
+      const observation = observe();
+      expect(observation.frames).toEqual([{ kind: "iframe", title: "Embedded", src: "", entered: true }]);
+      const button = find(observation, "button", "Inner action");
+      expect(find(observation, "button", "Top")).toBeTruthy();
+      // One store for the whole observe: the frame's refs carry the top document's token.
+      expect(button.reference.split(".")[0]).toBe(observation.doc);
+      expect(act(button, { type: "click" })).toEqual({ ok: true });
+      expect(clicks).toBe(1);
+    });
+
+    it("fails a frame element replaced since the observe as stale and a changed one as changed", () => {
+      const { inner, observe, act } = framed(`<button id="inner">Inner action</button>`);
+      const button = find(observe(), "button", "Inner action");
+      inner.getElementById("inner")!.textContent = "Renamed";
+      expect(act(button, { type: "click" })).toMatchObject({ ok: false, code: "changed" });
+      inner.body.innerHTML = `<button>Inner action</button>`;
+      expect(act(button, { type: "click" })).toMatchObject({ ok: false, code: "stale" });
+    });
+
+    it("fills inside a frame but never reads a frame's password value", () => {
+      const { inner, observe, act } = framed(
+        `<label for="q">Query</label><input id="q"><label for="pw">Secret</label><input id="pw" type="password" value="frame-password-9b1d">`,
+      );
+      const observation = observe();
+      expect(JSON.stringify(observation)).not.toContain("frame-password-9b1d");
+      const query = find(observation, "textbox", "Query");
+      expect(act(query, { type: "fill", value: "ferryx" })).toEqual({ ok: true });
+      expect((inner.getElementById("q") as HTMLInputElement).value).toBe("ferryx");
+      const secret = find(observation, "textbox", "Secret");
+      expect(act(secret, { type: "fill", value: "x" })).toMatchObject({ ok: false, code: "BROWSER_CREDENTIAL_BLOCKED" });
+    });
+
+    it("lists a frame it cannot reach with the frame_unsupported reason and none of its content", () => {
+      // An isolated-world run uses the page's own accessors; a cross-origin frame's document is
+      // null there, which this stands in for.
+      const fixture = page(`<button>Top</button><iframe title="Other origin" src="https://other.test/embed"></iframe>`);
+      const frame = fixture.document.querySelector("iframe")!;
+      const proto = fixture.window.HTMLIFrameElement.prototype;
+      const original = Object.getOwnPropertyDescriptor(proto, "contentDocument")!;
+      Object.defineProperty(proto, "contentDocument", {
+        configurable: true,
+        get(this: HTMLIFrameElement) {
+          return this === frame ? null : original.get!.call(this);
+        },
+      });
+      const observation = fixture.run({ op: "observe", isolated: true, max: 1000 }) as Observation;
+      expect(observation.frames).toEqual([
+        { kind: "iframe", title: "Other origin", src: "https://other.test/embed", entered: false, reason: "frame_unsupported" },
+      ]);
+      expect(observation.elements.map((element) => element.name)).toEqual(["Top"]);
+    });
+
+    it("does not enter a hidden frame", () => {
+      const fixture = page(`<iframe hidden title="Invisible"></iframe>`);
+      fixture.document.querySelector("iframe")!.contentDocument!.body.innerHTML = `<button>Ghost</button>`;
+      const observation = fixture.observe();
+      expect(observation.frames).toEqual([{ kind: "iframe", title: "Invisible", src: "", entered: false }]);
+      expect(observation.elements).toEqual([]);
+    });
+
+    it("text mode walks a same-origin frame between frame markers", () => {
+      const { observe } = framed(`<p>Frame paragraph</p><button>Inner</button>`, { mode: "text", maxChars: 2000 });
+      const result = observe() as Observation & { text: string };
+      const lines = result.text.split("\n");
+      expect(lines[0]).toMatch(/^\[.+\] button "Top"$/);
+      expect(lines.slice(1)).toEqual(["[frame]", "Frame paragraph", expect.stringMatching(/^\[.+\] button "Inner"$/), "[/frame]"]);
+    });
   });
 });
