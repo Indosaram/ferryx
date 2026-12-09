@@ -4105,17 +4105,42 @@ pub fn focus_browser_session<R: tauri::Runtime>(
     address: bool,
 ) -> Result<(), IpcError> {
     set_browser_session_visible(app, manager, browser_id, true)?;
-    record_session_created(browser_id);
     tracing::info!(%browser_id, address, "browser focus request");
+    present_browser_session_window(app, manager, browser_id)?;
     // A Chromium-engine tab has no Tauri webview: its engine focuses the page or Chrome's own
-    // address bar. Refocusing an already focused Ferryx window would only race that request.
+    // address bar.
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if crate::browser::cef_engine::is_cef_tab(browser_id) {
-        // The window that owns the tab (the primary window when no owner is known).
+        crate::browser::cef_engine::focus(browser_id, address)?;
+        return Ok(());
+    }
+    let state = manager.get_state(browser_id)?;
+    let webview = app
+        .get_webview(&state.webview_label)
+        .ok_or_else(|| BrowserError::WebviewNotFound(state.webview_label.clone()))?;
+    webview.set_focus().map_err(|error| {
+        BrowserError::Internal(format!("failed to focus browser webview: {error}"))
+    })?;
+    Ok(())
+}
+
+/// Raises the app window that hosts `browser_id` and makes it the CLI's most recent tab, without
+/// changing which page view is on screen. `browser tab switch` stops here and leaves showing the
+/// tab to the GUI, which reveals it in the same handoff that hides the page it was showing.
+pub fn present_browser_session_window<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    browser_id: &str,
+) -> Result<(), IpcError> {
+    record_session_created(browser_id);
+    // A Chromium-engine tab has no Tauri webview, so its owner window is raised (the primary
+    // window when no owner is known). Refocusing an already focused Ferryx window would only race
+    // the engine's own focus request.
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if crate::browser::cef_engine::is_cef_tab(browser_id) {
         if let Some(window) = crate::window_registry::window_for_session(app, browser_id) {
             present_window(&window, false)?;
         }
-        crate::browser::cef_engine::focus(browser_id, address)?;
         return Ok(());
     }
     let state = manager.get_state(browser_id)?;
@@ -4127,9 +4152,6 @@ pub fn focus_browser_session<R: tauri::Runtime>(
     if crate::window_registry::is_app_window_label(host_window.label()) {
         present_window(&host_window, true)?;
     }
-    webview.set_focus().map_err(|error| {
-        BrowserError::Internal(format!("failed to focus browser webview: {error}"))
-    })?;
     Ok(())
 }
 
