@@ -371,7 +371,9 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
 });
 
 /// What a released `wl_buffer` was: the tab, its buffer generation and the slot.
-static BUFFER_TAGS: LazyLock<Mutex<HashMap<usize, (String, u32, u32)>>> = LazyLock::new(Default::default);
+type BufferTag = (String, u32, u32);
+
+static BUFFER_TAGS: LazyLock<Mutex<HashMap<usize, BufferTag>>> = LazyLock::new(Default::default);
 static NEXT_TAG: AtomicUsize = AtomicUsize::new(1);
 
 unsafe extern "C" fn handle_release(data: *mut c_void, _buffer: *mut c_void) {
