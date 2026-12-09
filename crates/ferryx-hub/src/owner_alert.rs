@@ -348,13 +348,35 @@ pub async fn sweep(pool: &SqlitePool, owner_session: &str, now: DateTime<Utc>) -
         return Ok(0);
     }
     let rules = crate::inbox_prefilter::PrefilterRules::from_home();
-    for alert in &alerts {
+    sweep_alerts(pool, owner_session, now, &alerts, &rules).await
+}
+
+/// [`sweep`] under the given owner rules instead of the ones in `HOME`.
+#[cfg(test)]
+pub(crate) async fn sweep_with(
+    pool: &SqlitePool,
+    owner_session: &str,
+    now: DateTime<Utc>,
+    rules: &crate::inbox_prefilter::PrefilterRules,
+) -> Result<usize> {
+    let alerts = pending_alerts(pool, now).await?;
+    sweep_alerts(pool, owner_session, now, &alerts, rules).await
+}
+
+async fn sweep_alerts(
+    pool: &SqlitePool,
+    owner_session: &str,
+    now: DateTime<Utc>,
+    alerts: &[PendingAlert],
+    rules: &crate::inbox_prefilter::PrefilterRules,
+) -> Result<usize> {
+    for alert in alerts {
         let brief = if alert.source == "mail" {
             crate::mail_brief::for_item(&alert.item_id).await
         } else {
             None
         };
-        let report = alert_report(alert, brief.as_ref(), &rules);
+        let report = alert_report(alert, brief.as_ref(), rules);
         let obligation = format!("{OBLIGATION_PREFIX}{}", alert.item_id);
         // An item the gate sends to the digest is one line there, never an addition to an
         // unanswered alert of the same conversation.

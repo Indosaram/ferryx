@@ -1769,7 +1769,7 @@ impl Runtime for Fake {
 
 /// A checkout directory for a cron job: `<tmp>/<name>` with a `.git` directory unless `git` is
 /// false. Removed by the caller.
-fn job_checkout(git: bool) -> PathBuf {
+pub(crate) fn job_checkout(git: bool) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("fx-cron-goal-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(dir.join("jobs")).unwrap();
     if git {
@@ -1780,7 +1780,12 @@ fn job_checkout(git: bool) -> PathBuf {
 
 /// A hub with one owner, one project mapped at `checkout` on this machine, the intake
 /// `(legacy, unified)`, and one open problem of job `job` whose working directory is `cwd`.
-async fn goal_hub(checkout: &Path, cwd: &Path, job: &str, intake: (&str, &str)) -> (SqlitePool, i64) {
+pub(crate) async fn goal_hub(
+    checkout: &Path,
+    cwd: &Path,
+    job: &str,
+    intake: (&str, &str),
+) -> (SqlitePool, i64) {
     let (pool, id) = seeded(
         job,
         json!({"name": "nightly", "workdir": cwd.to_string_lossy(), "command": "true"}),
@@ -1813,7 +1818,7 @@ async fn goal_hub(checkout: &Path, cwd: &Path, job: &str, intake: (&str, &str)) 
 }
 
 /// The hub runtime with the owner DM set, posting nothing (its gate still records decisions).
-fn quiet_hub(pool: &SqlitePool, dir: &Path) -> Remediator {
+pub(crate) fn quiet_hub(pool: &SqlitePool, dir: &Path) -> Remediator {
     let mut hub = HubRuntime::new(pool.clone(), Some("owner-dm".into()));
     hub.briefs = dir.join("briefs");
     hub.log_paths = vec![dir.join("missing.log")];
@@ -2011,7 +2016,7 @@ async fn a_job_too_slow_to_verify_is_held_for_the_owner() {
 }
 
 /// Records one clean run of `job` started by `by`, then settles the job as the scheduler does.
-async fn clean_run(pool: &SqlitePool, job: &str, run: &str, by: &str) {
+pub(crate) async fn clean_run(pool: &SqlitePool, job: &str, run: &str, by: &str) {
     let at = now_rfc3339();
     sqlx::query("INSERT INTO cron_runs(id, job_id, status, started_at, finished_at, output, started_by) VALUES(?, ?, 'succeeded', ?, ?, 'ok', ?)")
         .bind(run)

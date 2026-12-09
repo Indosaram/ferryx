@@ -670,7 +670,7 @@ fn undeliverable_notice() -> String {
 
 /// What became of the one owner notice for an unacknowledged turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AckNotice {
+pub(crate) enum AckNotice {
     /// This caller claimed the notice and queued it as this `chat_outbox` row.
     Queued(i64),
     /// The notice for this owner turn was already claimed (retry, resume or restart).
@@ -697,7 +697,7 @@ fn owner_turn_id(turn: &SessionTurn) -> Option<String> {
 }
 
 #[cfg(test)]
-async fn notify_ack_failure(
+pub(crate) async fn notify_ack_failure(
     pool: &SqlitePool,
     turn: &SessionTurn,
     result: &Result<omo_client::TurnOutcome>,

@@ -1908,7 +1908,7 @@ mod tests {
 
 /// End-to-end checks against a local stand-in of the Bot API: no network, no real token.
 #[cfg(all(test, feature = "hub-telegram"))]
-mod stub_tests {
+pub(crate) mod stub_tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -1917,10 +1917,10 @@ mod stub_tests {
     use crate::meta::mhc_supervisor::tests::{all_capabilities, Harness};
     use crate::supervisor::system_work::tests::{owner_pool, OWNER};
 
-    const TOKEN: &str = "123456:stub-token";
-    const OWNER_ID: i64 = 4242;
+    pub(crate) const TOKEN: &str = "123456:stub-token";
+    pub(crate) const OWNER_ID: i64 = 4242;
 
-    type Calls = Arc<Mutex<Vec<(String, Value)>>>;
+    pub(crate) type Calls = Arc<Mutex<Vec<(String, Value)>>>;
     type Script = Arc<Mutex<HashMap<String, Vec<(u16, Value)>>>>;
 
     #[derive(Clone)]
@@ -1962,7 +1962,7 @@ mod stub_tests {
 
     /// A Bot API stand-in on 127.0.0.1: every call is recorded; `script` answers a method with
     /// its listed (status, body) pairs in order, the last one repeating.
-    async fn serve_stub(script: Vec<(&str, Vec<(u16, Value)>)>) -> (String, Calls) {
+    pub(crate) async fn serve_stub(script: Vec<(&str, Vec<(u16, Value)>)>) -> (String, Calls) {
         let stub = Stub {
             calls: Arc::default(),
             script: Arc::new(Mutex::new(
@@ -1980,7 +1980,7 @@ mod stub_tests {
         (base, stub.calls)
     }
 
-    fn calls_of(calls: &Calls, method: &str) -> Vec<Value> {
+    pub(crate) fn calls_of(calls: &Calls, method: &str) -> Vec<Value> {
         calls
             .lock()
             .unwrap()
@@ -1990,7 +1990,7 @@ mod stub_tests {
             .collect()
     }
 
-    fn private(update_id: i64, from: i64, message_id: i64, text: &str) -> Value {
+    pub(crate) fn private(update_id: i64, from: i64, message_id: i64, text: &str) -> Value {
         json!({"update_id": update_id, "message": {"message_id": message_id, "text": text,
             "chat": {"id": from, "type": "private"}, "from": {"id": from, "is_bot": false}}})
     }

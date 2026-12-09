@@ -49,20 +49,20 @@ use crate::supervisor::{
 };
 
 const OWNER: &str = "slack:T1:U-owner";
-const HOST: &str = "host-a";
+pub(super) const HOST: &str = "host-a";
 const REPO: &str = "/home/owner/code/ferryx";
 const BODY: &str = "Create result.txt containing READY. Run the verifier.";
-const PANE: &str = "pane-sv-1";
-const EPOCH: &str = RecordingControl::EPOCH;
+pub(super) const PANE: &str = "pane-sv-1";
+pub(super) const EPOCH: &str = RecordingControl::EPOCH;
 /// Bound on every awaited signal. Reaching it fails the test; it never makes one pass.
 const DEADLINE: Duration = Duration::from_secs(10);
 
-const ASSESS_COMPLETE: &str = r#"{"gaps":[],"decision":{"decision":"complete"}}"#;
+pub(super) const ASSESS_COMPLETE: &str = r#"{"gaps":[],"decision":{"decision":"complete"}}"#;
 const ASSESS_CONTINUE: &str = r#"{"gaps":[{"id":"g1","kind":"work","requirement_ids":["r1"],"summary":"verify.sh failed"}],"decision":{"decision":"continue","instruction":"fix result.txt and rerun verify.sh","gap_ids":["g1"],"expected_change":"verify.sh exits 0","verification":"git:clean"}}"#;
 /// A continue whose instruction asks for an operation the baseline grant withholds.
 const ASSESS_PUSH: &str = r#"{"gaps":[{"id":"g1","kind":"work","requirement_ids":["r1"],"summary":"not on origin"}],"decision":{"decision":"continue","instruction":"push the fix to origin main","gap_ids":["g1"],"expected_change":"pushed","verification":"git:clean"}}"#;
 /// Cites the check Ferryx ran from r1's verifier.
-const CONVERGED: &str =
+pub(super) const CONVERGED: &str =
     r#"{"requirements":[{"req_id":"r1","met":true,"evidence_refs":["git:clean","sig:req:r1"]}]}"#;
 /// The worker's own claim and a check Ferryx never ran.
 const FABRICATED: &str =
@@ -72,14 +72,14 @@ const SCREEN_ONLY: &str = r#"{"requirements":[{"req_id":"r1","met":true,"evidenc
 
 /// Answers judge turns from a script, recording every prompt. When `gate` is set, the first
 /// turn reports itself on `entered` and waits for the gate before answering.
-struct ScriptedModel {
+pub(super) struct ScriptedModel {
     answers: Mutex<VecDeque<String>>,
     prompts: Mutex<Vec<String>>,
     gate: Option<(mpsc::UnboundedSender<()>, Arc<Notify>)>,
 }
 
 impl ScriptedModel {
-    fn new(answers: &[&str]) -> Arc<Self> {
+    pub(super) fn new(answers: &[&str]) -> Arc<Self> {
         Arc::new(Self::with(answers, None))
     }
 
@@ -91,7 +91,7 @@ impl ScriptedModel {
         }
     }
 
-    fn prompts(&self) -> Vec<String> {
+    pub(super) fn prompts(&self) -> Vec<String> {
         self.prompts.lock().unwrap().clone()
     }
 }
@@ -116,11 +116,11 @@ impl ModelTurn for ScriptedModel {
     }
 }
 
-fn judge(pool: &SqlitePool, model: Arc<ScriptedModel>) -> Arc<Judge> {
+pub(super) fn judge(pool: &SqlitePool, model: Arc<ScriptedModel>) -> Arc<Judge> {
     Arc::new(Judge::bare().with_pool(pool.clone()).with_fallback(model))
 }
 
-async fn owner_pool() -> SqlitePool {
+pub(super) async fn owner_pool() -> SqlitePool {
     let pool = crate::storage::memory().await.unwrap();
     let identity = ensure_identity(&pool, OWNER).await.unwrap();
     let project = create_project(
@@ -150,7 +150,11 @@ fn actor(message_id: &str) -> ActorContext {
 }
 
 /// Admits one full-mode goal with one requirement; returns (goal id, lane key).
-async fn admit(pool: &SqlitePool, message_id: &str, turn_limit: Option<u32>) -> (String, String) {
+pub(super) async fn admit(
+    pool: &SqlitePool,
+    message_id: &str,
+    turn_limit: Option<u32>,
+) -> (String, String) {
     let work = SubmitWork {
         project_id: None,
         host_id: None,
@@ -177,7 +181,7 @@ async fn admit(pool: &SqlitePool, message_id: &str, turn_limit: Option<u32>) -> 
 }
 
 /// A temporary git repository, removed when dropped.
-struct TempRepo(std::path::PathBuf);
+pub(super) struct TempRepo(std::path::PathBuf);
 
 impl Drop for TempRepo {
     fn drop(&mut self) {
@@ -185,7 +189,7 @@ impl Drop for TempRepo {
     }
 }
 
-fn git(root: &std::path::Path, args: &[&str]) -> String {
+pub(super) fn git(root: &std::path::Path, args: &[&str]) -> String {
     let output = crate::child_env::std_command("git")
         .args([
             "-c",
@@ -232,7 +236,7 @@ fn clean_repo(result: &str) -> (TempRepo, String) {
 /// Points the lane at a clean repository whose result.txt holds `result`, after its pane was
 /// launched, recorded as the lane's task-owned worktree started at the admitted commit (as
 /// the dispatcher's auto worktree records it). Keep the returned guard alive for the test.
-async fn use_clean_repo(pool: &SqlitePool, lane: &str, result: &str) -> TempRepo {
+pub(super) async fn use_clean_repo(pool: &SqlitePool, lane: &str, result: &str) -> TempRepo {
     let (repo, head) = clean_repo(result);
     let path = repo.0.to_string_lossy().into_owned();
     sqlx::query("UPDATE lanes SET cwd = ? WHERE key = ?")
@@ -307,7 +311,7 @@ async fn use_poison_repo(pool: &SqlitePool, lane: &str, result: &str) -> TempRep
 
 /// A target that reports a causal start for every delivery and reads its panes idle, with no
 /// prompt and a screen whose (worker-controlled) text claims success.
-fn idle_control() -> Arc<RecordingControl> {
+pub(super) fn idle_control() -> Arc<RecordingControl> {
     let control = RecordingControl::observing();
     *control.result.lock().unwrap() = json!({
         "session": {
@@ -321,7 +325,11 @@ fn idle_control() -> Arc<RecordingControl> {
     Arc::new(control)
 }
 
-fn dispatcher(pool: &SqlitePool, control: Arc<dyn AgentControl>, pane: &str) -> Dispatcher {
+pub(super) fn dispatcher(
+    pool: &SqlitePool,
+    control: Arc<dyn AgentControl>,
+    pane: &str,
+) -> Dispatcher {
     Dispatcher::new(
         pool.clone(),
         control,
@@ -341,7 +349,7 @@ fn sends(control: &RecordingControl) -> Vec<String> {
         .collect()
 }
 
-fn sends_text(control: &RecordingControl) -> Vec<String> {
+pub(super) fn sends_text(control: &RecordingControl) -> Vec<String> {
     control
         .ops()
         .into_iter()
@@ -353,20 +361,20 @@ fn sends_text(control: &RecordingControl) -> Vec<String> {
 }
 
 /// The hub observer's idle reading of `pane` that ends its live run.
-async fn settle(pool: &SqlitePool, pane: &str, sequence: u64) {
+pub(super) async fn settle(pool: &SqlitePool, pane: &str, sequence: u64) {
     let settled = record_pty_settle(pool, HOST, pane, EPOCH, sequence)
         .await
         .unwrap();
     assert!(matches!(settled, PtySettle::Settled(_)), "{settled:?}");
 }
 
-fn epoch() -> DateTime<Utc> {
+pub(super) fn epoch() -> DateTime<Utc> {
     DateTime::parse_from_rfc3339("2026-10-27T12:00:00Z")
         .unwrap()
         .with_timezone(&Utc)
 }
 
-fn completion_scheduler(
+pub(super) fn completion_scheduler(
     pool: &SqlitePool,
     model: Arc<ScriptedModel>,
     control: Arc<dyn AgentControl>,
@@ -378,7 +386,7 @@ fn completion_scheduler(
     )
 }
 
-async fn goal_state(pool: &SqlitePool, goal_id: &str) -> (RunState, String) {
+pub(super) async fn goal_state(pool: &SqlitePool, goal_id: &str) -> (RunState, String) {
     let goal = goal_of(pool, goal_id).await.unwrap().unwrap();
     (goal.run_state, goal.state_detail.unwrap_or_default())
 }
@@ -907,7 +915,7 @@ async fn a_correction_naming_a_withheld_operation_waits_for_the_owner() {
 }
 
 /// The reports the app transcript holds for `goal_id`, in the order they were written.
-async fn reports_of(pool: &SqlitePool, goal_id: &str) -> Vec<String> {
+pub(super) async fn reports_of(pool: &SqlitePool, goal_id: &str) -> Vec<String> {
     use crate::supervisor::goal_report::report_key;
     let states = [RunState::Completed, RunState::Degraded, RunState::AwaitingOwner];
     let mut texts = Vec::new();
@@ -1454,7 +1462,7 @@ async fn an_early_settle_on_a_busy_pane_is_not_graded() {
 }
 
 /// Sets the bound pane's screen to `text`, idle and with no pending prompt.
-fn show_screen(control: &RecordingControl, text: &str) {
+pub(super) fn show_screen(control: &RecordingControl, text: &str) {
     *control.result.lock().unwrap() = json!({
         "session": {
             "state": "idle",

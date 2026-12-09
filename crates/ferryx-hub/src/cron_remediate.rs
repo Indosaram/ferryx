@@ -2722,7 +2722,7 @@ pub async fn serve(pool: SqlitePool, owner_session: Option<String>, home_session
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     include!("cron_remediate/tests.rs");
 
     #[tokio::test]

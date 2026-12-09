@@ -66,7 +66,7 @@ pub fn child_path() -> &'static OsStr {
 pub fn command(program: impl AsRef<OsStr>) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program);
     command.envs(crate::hub_env::child_env());
-    command.env("PATH", child_path());
+    command.env("PATH", spawn_path());
     command
 }
 
@@ -74,8 +74,27 @@ pub fn command(program: impl AsRef<OsStr>) -> tokio::process::Command {
 pub fn std_command(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
     command.envs(crate::hub_env::child_env());
-    command.env("PATH", child_path());
+    command.env("PATH", spawn_path());
     command
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Test hook: a directory put first on the PATH of children spawned in this task, where a
+    /// test keeps stand-ins for programs the hub runs (the `ferryx-cli` a cron verifier calls).
+    pub(crate) static TEST_BIN_DIR: PathBuf;
+}
+
+/// The PATH a child gets: [`child_path`], behind a test's stand-in directory.
+fn spawn_path() -> std::borrow::Cow<'static, OsStr> {
+    #[cfg(test)]
+    if let Ok(dir) = TEST_BIN_DIR.try_with(Clone::clone) {
+        let entries = std::iter::once(dir).chain(std::env::split_paths(child_path()));
+        if let Ok(path) = std::env::join_paths(entries) {
+            return std::borrow::Cow::Owned(path);
+        }
+    }
+    std::borrow::Cow::Borrowed(child_path())
 }
 
 /// First executable named `name` on the hub child PATH.
