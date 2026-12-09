@@ -174,10 +174,11 @@ export RUN="$HOME/ferryx-release-runs/$TAG"
 
 Do not export secret values into shell tracing, command transcripts, or shared terminal logs.
 
-### 0. Move the bundled mhc to the latest release
+### 0. Move the pinned mhc to the latest release
 
-Every desktop package bundles the supervisor runtime mhc at the version pinned in
-`src-tauri/resources/mhc/pin.json`. `prepare` refuses a commit whose pin is behind the latest
+Every desktop build runs the supervisor runtime mhc at the version pinned in
+`src-tauri/resources/mhc/pin.json`: Windows packages bundle it, and macOS and Linux installs
+download that release at hub setup. `prepare` refuses a commit whose pin is behind the latest
 [Indosaram/mhc](https://github.com/Indosaram/mhc) release, so bump the pin before choosing
 `$COMMIT`:
 
@@ -228,16 +229,19 @@ Omitting `--nsis-migration` creates a Store-only Windows plan: it requires MSIX 
 NSIS artifact nor a `windows-x86_64` updater entry. Such a manifest does **not** update legacy
 NSIS clients. Use Store-only only after a separately approved end to legacy updater support.
 
-### Supervisor runtime (mhc): installed on demand, bundled only offline
+### Supervisor runtime (mhc): installed on demand, bundled on Windows
 
-Release packages do not bundle mhc or its bun. `ferryx hub setup` installs the pinned runtime
+macOS and Linux release packages do not bundle mhc or its bun. `ferryx hub setup` installs the pinned runtime
 (`src-tauri/resources/mhc/pin.json`) into `~/.ferryx/hub/runtime/mhc/<triple>/{mhc,bun}` with the
 same checks `scripts/fetch-mhc.mjs` makes (mhc sha256 + minisign signature with the pinned key
 and tag; bun sha256 + `SHASUMS256.txt`). A failed install shows as `MHC_INSTALL_FAILED` in
 `ferryx hub setup --status` and `ferryx hub status`.
 
-The default release pipeline (`scripts/lib/release-platforms.mjs`), the local notarized build
-(`scripts/build-notarized-local.mjs`) and `scripts/build-msix.ps1` download and package no mhc.
+Windows release packages bundle it, because the Microsoft Store forbids an app from downloading
+executables: the Windows build in `scripts/lib/release-platforms.mjs` runs
+`fetch-mhc.mjs --target x86_64-pc-windows-msvc`, adds the `mhc` resource to the NSIS overlay and
+packages the MSIX with `-BundleMhc`. The macOS and Linux release builds and the local notarized
+build (`scripts/build-notarized-local.mjs`) download and package no mhc.
 
 For an offline package that ships the runtime, build with the overlay config, which restores the
 `fetch-mhc.mjs` step in `beforeBuildCommand` and the `mhc` resource. The `--config` path is

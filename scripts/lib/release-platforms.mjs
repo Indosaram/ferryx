@@ -931,6 +931,9 @@ $ffmpegPayload = Join-Path $sourceDir '${FFMPEG_PAYLOAD_REL}/x86_64-pc-windows-m
 $env:FFMPEG_DIR = Join-Path $ffmpegPayload 'sdk'
 $nsisConfig = Get-Content -LiteralPath (Join-Path $ffmpegPayload 'tauri.ffmpeg.conf.json') -Raw | ConvertFrom-Json
 $nsisConfig | Add-Member -NotePropertyName build -NotePropertyValue ([PSCustomObject]@{ beforeBuildCommand = '' }) -Force
+# Windows packages ship the verified mhc + bun (the Microsoft Store forbids downloading executables):
+# the same resource tauri.offline-mhc.conf.json adds, merged into the NSIS overlay.
+$nsisConfig.bundle.resources | Add-Member -NotePropertyName 'resources/mhc/payload' -NotePropertyValue 'mhc' -Force
 $nsisConfigPath = Join-Path $workspace 'tauri.nsis.ffmpeg.conf.json'
 [System.IO.File]::WriteAllText($nsisConfigPath, ($nsisConfig | ConvertTo-Json -Depth 10))
 `;
@@ -974,6 +977,7 @@ Remove-Item -LiteralPath (Join-Path $sourceDir 'src-tauri/vendor/ghostty') -Recu
 Copy-Item -LiteralPath $ghosttyDir -Destination (Join-Path $sourceDir 'src-tauri/vendor/ghostty') -Recurse
 node (Join-Path $sourceDir 'scripts/sync-version.mjs') --tag ${quotePowerShell(plan.tag)}; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 bun install --cwd (Join-Path $sourceDir 'ui') --frozen-lockfile; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+bun (Join-Path $sourceDir 'scripts/fetch-mhc.mjs') --target x86_64-pc-windows-msvc --prune; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 ${ffmpegPrelude}New-Item -ItemType Directory -Path $outDir | Out-Null
 ${targetDirCode}
 $env:SOURCE_DATE_EPOCH = ${quotePowerShell(String(plan.sourceDateEpoch))}
@@ -1026,7 +1030,7 @@ $rdMissing = @($rdStaged | Where-Object { $rdEntries -notcontains $_ })
 if ($rdMissing.Count -gt 0) { throw "The RD client zip is missing: $($rdMissing -join ', ')" }
 if ($rdEntries.Count -ne $rdStaged.Count) { throw "The RD client zip carries $($rdEntries.Count) entries, expected $($rdStaged.Count)" }
 if ((Get-Item -LiteralPath $rdZip).Length -le 0) { throw 'The RD client zip is empty' }
-& (Join-Path $sourceDir 'scripts/build-msix.ps1') -ExePath $executables[0].FullName -Version ${quotePowerShell(plan.msixVersion)} -OutputDir $outDir -SkipSigning -FfmpegPayloadDir $ffmpegPayload
+& (Join-Path $sourceDir 'scripts/build-msix.ps1') -ExePath $executables[0].FullName -Version ${quotePowerShell(plan.msixVersion)} -OutputDir $outDir -SkipSigning -FfmpegPayloadDir $ffmpegPayload -BundleMhc
 if ($LASTEXITCODE -ne $null -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 ${nsisBuild}Pop-Location
 $msix = @(Get-ChildItem -Path $outDir -Filter '*.msix' -File)
@@ -1937,9 +1941,9 @@ export async function buildHost({
           stdio: "pipe",
         });
 
-        // No mhc payload: release packages ship without the supervisor runtime, which
-        // `ferryx hub setup` installs on demand (src-tauri/src/mhc_install.rs). Only an offline
-        // build bundles it (src-tauri/tauri.offline-mhc.conf.json, LOCAL_RELEASE_RUNBOOK.md).
+        // No mhc payload: macOS packages ship without the supervisor runtime, which
+        // `ferryx hub setup` installs on demand (src-tauri/src/mhc_install.rs). Only Windows
+        // packages and an offline build bundle it (src-tauri/tauri.offline-mhc.conf.json, LOCAL_RELEASE_RUNBOOK.md).
         mkdirSync(cargoTargetDir, { recursive: true });
 
         buildEnv = {

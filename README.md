@@ -268,23 +268,28 @@ bun install --cwd ui
 bun install --cwd site
 ```
 
-### Fetch the bundled agent runtime (mhc + bun)
+### The agent runtime (mhc + bun)
 
 The hub runs its Slack, cron and judge turns through [mhc](https://github.com/Indosaram/mhc),
-and mhc's eval and bash tools need [bun](https://github.com/oven-sh/bun). Every desktop package
-ships both. The versions and their sha256 values are pinned in `src-tauri/resources/mhc/pin.json`.
-One command downloads both from their public GitHub releases for your machine. It verifies the
-mhc minisign signature and the sha256 of both files, then places them in the gitignored
-`src-tauri/resources/mhc/payload/<target triple>/`:
+and mhc's eval and bash tools need [bun](https://github.com/oven-sh/bun). The versions and their
+sha256 values are pinned in `src-tauri/resources/mhc/pin.json`. macOS and Linux packages do not
+ship them: `ferryx hub setup` downloads and verifies the pinned releases and installs them under
+`~/.ferryx/hub/runtime/mhc/`. Windows packages ship both, because the Microsoft Store forbids an
+app from downloading executables.
+
+To bundle them (Windows releases, offline packages), one command downloads both from their public
+GitHub releases. It verifies the mhc minisign signature and the sha256 of both files, then places
+them in the gitignored `src-tauri/resources/mhc/payload/<target triple>/`:
 
 ```bash
 bun scripts/fetch-mhc.mjs
 ```
 
 The command is idempotent: it skips a download that is already present and verified.
-`--target <triple>` fetches for another platform; macOS releases use `--target aarch64-apple-darwin` only. Release builds run it automatically: `cargo tauri build` calls it from
-`beforeBuildCommand`. A dev build works without it. The hub then uses `FERRYX_HUB_MHC_BIN`
-when set, else an mhc bundled next to the running executable, else `mhc` from your PATH.
+`--target <triple>` fetches for another platform. The Windows release build runs it; an offline
+package runs it from `cargo tauri build --config src-tauri/tauri.offline-mhc.conf.json`. A dev
+build works without it. The hub uses `FERRYX_HUB_MHC_BIN` when set, else an mhc bundled next to
+the running executable, else the installed runtime, else `mhc` from your PATH.
 
 `bun scripts/bump-mhc.mjs` moves the pin to the latest mhc release after verifying it with the
 pinned minisign key (`--check` reports whether the pin is behind). A release `prepare` refuses a
