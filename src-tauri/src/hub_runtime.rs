@@ -867,6 +867,7 @@ impl RunNow {
 }
 
 /// Longest wait for a run-now receipt. A cron goal's verifier is itself bounded at 120 s.
+#[cfg(unix)]
 const RUN_NOW_RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// Prints the outcome of one run-now receipt line and returns the exit code: 0 only when the
