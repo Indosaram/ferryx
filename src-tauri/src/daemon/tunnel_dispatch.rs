@@ -75,10 +75,11 @@ use std::{
 const ADOPTION_GRACE_MS: u64 = 5_000;
 /// One observer tick per daemon. Not per host, not per tunnel.
 const OBSERVER_TICK: std::time::Duration = std::time::Duration::from_secs(5);
-/// The re-sweep does NOT share the observer's interval: that one is cancelled
-/// when nothing is live, and the case the re-sweep exists for — a successor whose
-/// predecessor was SIGKILLed mid-drain — is exactly a daemon with zero live
-/// runtimes. The boot pass is just this timer's first tick.
+/// The re-sweep does NOT share the observer's arming: the case it exists for — a
+/// successor whose predecessor was SIGKILLed mid-drain — is exactly a daemon with
+/// zero live runtimes, and what keeps it armed then is a foreign record still on
+/// file. With no foreign record and nothing live it parks until a runtime goes
+/// live. The boot pass is this timer's first tick.
 const SWEEP_TICK: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Where a daemon's two tunnel files live, plus the data directory that holds the
@@ -413,16 +414,43 @@ impl TunnelDispatch {
             let Some(mut stop) = self.background_start.lock().unwrap().take() else { return };
             let mut sweep_stop = stop.clone();
             let dispatch = Arc::downgrade(self);
+            let sweep_registry = Arc::clone(&runtime.registry);
             handle.spawn(async move {
                 let mut ticker = tokio::time::interval(SWEEP_TICK);
+                // After a long park the next pass runs once, not as a burst.
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut boot = true;
                 loop {
                     tokio::select! {
                         biased;
                         _ = sweep_stop.wait_for(|stopped| *stopped) => return,
-                        _ = ticker.tick() => {
-                            let Some(owner) = dispatch.upgrade() else { return };
-                            owner.sweep_once();
+                        _ = ticker.tick() => {}
+                    }
+                    let Some(owner) = dispatch.upgrade() else { return };
+                    let first = std::mem::take(&mut boot);
+                    // The sweep takes the sidecar flock with a bounded retry and
+                    // reads start times through `ps`: never on a runtime worker.
+                    let pending = crate::ipc::run_blocking(move || {
+                        let pending = owner.sweep_once();
+                        if first {
+                            if let Ok(records) = owner.records() {
+                                records.reap_stale_instance_locks();
+                            }
                         }
+                        Ok(pending)
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(?error, "Tunnel runtime sweep did not complete");
+                        true
+                    });
+                    if pending {
+                        continue;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = sweep_stop.wait_for(|stopped| *stopped) => return,
+                        _ = sweep_registry.wait_until_live() => {}
                     }
                 }
             });
@@ -462,11 +490,13 @@ impl TunnelDispatch {
         }
     }
 
-    /// One sweep. Split out so a test drives it without a timer.
-    pub fn sweep_once(&self) {
+    /// One sweep. Split out so a test drives it without a timer. Blocking (sidecar
+    /// flock, `ps`). True while records of other instances remain on file.
+    pub fn sweep_once(&self) -> bool {
         #[cfg(unix)]
         if let Ok(runtime) = self.runtime() {
-            for record in runtime.registry.sweep_records(&runtime.records) {
+            let outcome = runtime.registry.sweep_records(&runtime.records);
+            for record in outcome.swept {
                 tracing::warn!(
                     runtime_id = %record.runtime_id,
                     port = record.local_port,
@@ -474,7 +504,9 @@ impl TunnelDispatch {
                     "Reclaimed a tunnel runtime of a dead daemon instance"
                 );
             }
+            return outcome.foreign_remaining;
         }
+        false
     }
 
     /// One observer tick. Only a clean strict load may drive a teardown or an
@@ -1188,16 +1220,24 @@ impl TunnelDispatch {
             let registry = self.registry()?;
             let result = registry.shutdown().await;
             // The children are reaped, so this instance's records are stale. Only
-            // its own are removed; a live predecessor's must survive.
+            // its own are removed; a live predecessor's must survive. Then its
+            // instance lock goes too, or one file is left behind per daemon life.
             let records = self.runtime()?.records.clone();
-            let owner = records.owner().owner_instance_id.clone();
-            for record in records.load().unwrap_or_default().into_values() {
-                if record.owner.owner_instance_id == owner {
-                    let _ = records.remove(
-                        &TunnelRuntimeId(record.runtime_id.clone()),
-                        record.generation,
-                    );
+            let retired = crate::ipc::run_blocking(move || {
+                let owner = records.owner().owner_instance_id.clone();
+                for record in records.load().unwrap_or_default().into_values() {
+                    if record.owner.owner_instance_id == owner {
+                        let _ = records.remove(
+                            &TunnelRuntimeId(record.runtime_id.clone()),
+                            record.generation,
+                        );
+                    }
                 }
+                records.retire().map_err(|error| IpcError::internal(error.to_string()))
+            })
+            .await;
+            if let Err(error) = retired {
+                tracing::warn!(?error, "Cannot remove this daemon's tunnel instance lock");
             }
             result
         }
