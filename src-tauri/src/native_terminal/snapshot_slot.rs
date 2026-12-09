@@ -43,6 +43,10 @@ pub struct SnapshotSlot {
     /// Whether the last completed frame found the surface occluded. Kitty animations are not
     /// ticked and arm no pump deadline while this holds.
     render_suspended: AtomicBool,
+    /// Set when output advanced the grid while the surface was occluded and no frame was built for
+    /// it. The ready frame is then older than the grid: it must not be acknowledged as presented,
+    /// and the pump publishes a current frame as soon as the surface is visible again.
+    stale: AtomicBool,
     /// Wakes the session pump to re-read its Kitty animation deadline after a frame prepared
     /// outside the pump armed one, or after the surface became visible again.
     animation_wake: tokio::sync::Notify,
@@ -66,6 +70,7 @@ impl SnapshotSlot {
             attached: AtomicBool::new(false),
             attachment_epoch: AtomicU64::new(1),
             render_suspended: AtomicBool::new(false),
+            stale: AtomicBool::new(false),
             animation_wake: tokio::sync::Notify::new(),
             history_read: tokio::sync::Notify::new(),
         }
@@ -79,6 +84,7 @@ impl SnapshotSlot {
         self.attached.store(attached, Ordering::SeqCst);
         // A new attachment owns a new surface; its visibility is unknown until it renders.
         self.render_suspended.store(false, Ordering::Release);
+        self.stale.store(false, Ordering::Release);
         if !attached {
             *ready = None;
         }
@@ -119,8 +125,22 @@ impl SnapshotSlot {
             attach_tuple,
             covered_sequence,
         });
-        *self.ready.lock() = Some(frame);
+        let mut ready = self.ready.lock();
+        *ready = Some(frame);
+        self.stale.store(false, Ordering::Release);
         generation
+    }
+
+    /// Records that the grid moved past the ready frame without a new frame being built, because
+    /// the surface is occluded. Cleared by the next [`Self::publish`].
+    pub(crate) fn mark_stale(&self) {
+        let _ready = self.ready.lock();
+        self.stale.store(true, Ordering::Release);
+    }
+
+    /// Whether the ready frame is older than the grid (see [`Self::mark_stale`]).
+    pub(crate) fn is_stale(&self) -> bool {
+        self.stale.load(Ordering::Acquire)
     }
 
     pub(crate) fn consume(&self) -> Option<Arc<PublishedFrame>> {
@@ -153,7 +173,10 @@ impl SnapshotSlot {
         let Some(current_frame) = ready.as_ref() else {
             return false;
         };
+        // A frame older than the grid is not what the pane shows; acknowledging it would tell a
+        // waiter the current content is on screen when it is not.
         if !receipt.presented || receipt.render_deferred || receipt.render_suspended
+            || self.stale.load(Ordering::Acquire)
             || !self.is_attached_with_epoch(attachment_epoch)
             || current_frame.generation != generation
             || current_frame.attachment_epoch != attachment_epoch

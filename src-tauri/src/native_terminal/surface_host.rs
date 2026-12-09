@@ -3690,6 +3690,100 @@ mod pane_liveness_native_binding_tests {
     }
 
     #[tokio::test]
+    async fn occluded_pane_builds_no_frame_and_shows_current_output_when_uncovered() {
+        let state = super::NativeTerminalSurfaceHostState::default();
+        let active = tuple();
+        let id = &active.backend_session_id;
+        state.attach_test_session_for_liveness(id, 7, None).unwrap();
+        let token = state.begin_replay_request_with_tuple(id, Some(active.clone())).unwrap();
+        let (offer, output) = resident_offer(id, 7, 1, 1, b"before\r\n");
+        state.attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+            id, offer, None, None, Some(token),
+        ).unwrap();
+        let bounds = super::LogicalBounds { x: 0.0, y: 0.0, width: 800.0, height: 480.0, scale_factor: 1.0 };
+        let layout = state.prepare_session_layout(super::NativeTerminalBoundsRequest {
+            session_id: id.clone(), bounds,
+        }, super::font_manager::derived_cell_metrics()).unwrap();
+        let slot = state.session_snapshot_slot(id).unwrap();
+        let mut updates = state.test_session(id).lock().update_sender.subscribe();
+        updates.borrow_and_update();
+        let frame_text = |frame: &crate::native_terminal::snapshot_slot::PublishedFrame| -> String {
+            (0..frame.input.snapshot.rows as usize)
+                .map(|row| frame.input.snapshot.row_text(row))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let send = |sequence: u64, data: &'static [u8]| {
+            let output = output.clone();
+            let session_id = id.clone();
+            async move {
+                output.send(crate::daemon::DaemonStreamMessage::Output {
+                    session_id: session_id.into(),
+                    sequence,
+                    data: data.to_vec().into(),
+                    metrics_read_unix_micros: None,
+                }).await.expect("pump alive");
+            }
+        };
+        async fn wait_until(
+            updates: &mut tokio::sync::watch::Receiver<()>,
+            done: impl Fn() -> bool,
+        ) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !done() {
+                    updates.changed().await.expect("session alive");
+                }
+            })
+            .await
+            .expect("pump reached the expected state");
+        }
+        let applied = |sequence: u64| {
+            let handle = state.test_session(id);
+            move || handle.lock().last_sequence >= Some(sequence)
+        };
+
+        // Visible: output publishes a frame with the new content.
+        let visible_generation = slot.generation();
+        send(2, b"visible-update\r\n").await;
+        wait_until(&mut updates, applied(2)).await;
+        assert!(slot.generation() > visible_generation, "a visible pane publishes its output");
+        assert!(frame_text(&slot.consume().unwrap()).contains("visible-update"));
+
+        // Occluded: output builds no frame, and the stale ready frame cannot be acknowledged.
+        slot.set_render_suspended(true);
+        let hidden_generation = slot.generation();
+        send(3, b"hidden-update\r\n").await;
+        wait_until(&mut updates, applied(3)).await;
+        assert_eq!(slot.generation(), hidden_generation, "an occluded pane must not build a frame per output batch");
+        assert!(slot.is_stale());
+        let stale = slot.consume().unwrap();
+        assert!(!frame_text(&stale).contains("hidden-update"));
+        let receipt = super::NativeTerminalSurfaceReceipt {
+            presented: true,
+            ..super::NativeTerminalSurfaceReceipt::from_snapshot(layout, &stale.input.snapshot, 0, 0,
+                super::font_manager::derived_cell_metrics(), Some(bounds))
+        };
+        assert!(
+            !slot.publish_presentation(stale.generation, stale.attachment_epoch, Some(&active), receipt),
+            "a frame older than the grid must not be reported as presented"
+        );
+
+        // Uncovered: the pump publishes the current grid without waiting for more output.
+        slot.set_render_suspended(false);
+        wait_until(&mut updates, || !slot.is_stale()).await;
+        let current = slot.consume().unwrap();
+        assert!(current.generation > hidden_generation);
+        assert!(frame_text(&current).contains("hidden-update"), "the uncovered pane shows the output it missed");
+        let receipt = super::NativeTerminalSurfaceReceipt {
+            presented: true,
+            ..super::NativeTerminalSurfaceReceipt::from_snapshot(layout, &current.input.snapshot, 0, 0,
+                super::font_manager::derived_cell_metrics(), Some(bounds))
+        };
+        assert!(slot.publish_presentation(current.generation, current.attachment_epoch, Some(&active), receipt));
+        state.teardown();
+    }
+
+    #[tokio::test]
     async fn pane_liveness_native_binding_bounds_response_carries_observed_tuple() {
         let state = super::NativeTerminalSurfaceHostState::default();
         let active = tuple();
@@ -5170,15 +5264,19 @@ impl NativeTerminalSurfaceHostState {
                     _ = slot.animation_woken() => {
                         // A visible pane with no armed deadline (it was just uncovered) may hold
                         // a paused animation: prepare one frame so its tick re-arms the deadline.
+                        // Output that arrived while it was occluded left the ready frame stale;
+                        // the uncovered pane must show the current grid.
                         let redraw = with_session_owned_by(&sessions, &session_id_owned, (pump_generation, &slot), |session| {
-                            let resume = kitty_animation_active(
+                            let visible = kitty_animation_active(
                                 session.surface_attached,
                                 session.snapshot_slot.render_suspended(),
-                            ) && session.terminal.animation_deadline().is_none();
-                            if resume {
+                            );
+                            let stale = visible && session.snapshot_slot.is_stale();
+                            let resume = visible && session.terminal.animation_deadline().is_none();
+                            if stale || resume {
                                 session.publish_frame();
                             }
-                            resume && session.terminal.animation_deadline().is_some()
+                            stale || (resume && session.terminal.animation_deadline().is_some())
                         })
                         .unwrap_or(false);
                         if redraw {
@@ -5296,7 +5394,16 @@ impl NativeTerminalSurfaceHostState {
                                 return (false, Vec::new());
                             }
                             resized_at = sess.pty_resized_at.take();
-                            let published = sess.publish_frame_returning_snapshot();
+                            // An occluded surface presents nothing, so a frame built for it now
+                            // would be replaced before anyone sees it. Mark the ready frame stale
+                            // instead; the pump publishes a current one once the surface is
+                            // visible again. Detached panes have no layout and build nothing.
+                            let published = if sess.snapshot_slot.render_suspended() {
+                                sess.snapshot_slot.mark_stale();
+                                None
+                            } else {
+                                sess.publish_frame_returning_snapshot()
+                            };
                             (
                                 true,
                                 take_native_terminal_events(
@@ -5312,6 +5419,10 @@ impl NativeTerminalSurfaceHostState {
                         if session_exists {
                             agent_detect_maybe_pending = true;
                             compression.mark_activity(std::time::Instant::now());
+                        }
+                        // The per-batch render receipt fires at output cadence; a build without
+                        // the debug opt-in must not even assemble its JSON tree.
+                        if session_exists && crate::ipc::debug::high_frequency_switch_debug_enabled() {
                             crate::ipc::debug::log_native_switch_debug(serde_json::json!({
                                 "event": "terminal.render.vt_consumed",
                                 "details": {
