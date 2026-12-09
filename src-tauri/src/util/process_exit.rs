@@ -245,7 +245,7 @@ mod tests {
     async fn an_exit_wakes_the_watch_without_reaping_the_child() {
         #[cfg(unix)]
         let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "read _"])
+            .args(["-c", "read _; exit 3"])
             .stdin(std::process::Stdio::piped())
             .spawn()
             .expect("spawn child");
@@ -274,6 +274,11 @@ mod tests {
             .await
             .expect("an exited watch stays ready")
             .expect("watch error");
-        assert!(child.wait().expect("reap").success(), "the status is still the owner's");
+        // The watch never collected the status: the owner still reads the child's own code.
+        let status = child.wait().expect("reap");
+        #[cfg(unix)]
+        assert_eq!(status.code(), Some(3), "the status is still the owner's");
+        #[cfg(windows)]
+        assert!(status.code().is_some(), "the status is still the owner's");
     }
 }

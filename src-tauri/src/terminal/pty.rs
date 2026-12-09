@@ -3094,9 +3094,14 @@ mod tests {
         await_removal(&manager, &session_id).await;
         let reported_after = eof_at.elapsed();
         assert_eq!(session.state(), PtySessionState::Exited { code: Some(7) });
+        let watch = match session.child_exit_watch() {
+            ChildExitWatch::Event(_) => "event",
+            ChildExitWatch::Exited => "exited",
+            ChildExitWatch::Poll => "poll",
+        };
         assert!(
             reported_after < Duration::from_millis(100),
-            "the exit must be reported within 100ms, took {reported_after:?}"
+            "the exit must be reported within 100ms, took {reported_after:?} (watch: {watch})"
         );
     }
 
