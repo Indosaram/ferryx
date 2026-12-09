@@ -111,7 +111,12 @@ impl SyncKey {
         let cleaned: String = secret
             .chars()
             .filter(|c| !c.is_whitespace() && *c != '-')
-            .map(|c| c.to_ascii_uppercase())
+            .map(|c| match c.to_ascii_uppercase() {
+                // Applied before the prefix check so a look-alike in `FXS1` is tolerated too.
+                'O' => '0',
+                'I' | 'L' => '1',
+                other => other,
+            })
             .collect();
         let body = cleaned.strip_prefix(RECOVERY_PREFIX).ok_or(SyncCryptoError::InvalidRecoverySecret)?;
         let bytes = Zeroizing::new(base32_decode(body).ok_or(SyncCryptoError::InvalidRecoverySecret)?);
@@ -201,11 +206,6 @@ fn base32_decode(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 5 / 8);
     let (mut buffer, mut bits) = (0u32, 0u32);
     for c in text.chars() {
-        let c = match c {
-            'O' => '0',
-            'I' | 'L' => '1',
-            other => other,
-        };
         let value = CROCKFORD.iter().position(|candidate| *candidate as char == c)? as u32;
         buffer = (buffer << 5) | value;
         bits += 5;
