@@ -683,9 +683,13 @@ export async function spawnAgent(request: {
   cwd: string;
   prompt?: string;
   requestId: string;
+  /** Required by the daemon when the pane has no parent session. */
+  workspaceId?: string;
+  name?: string;
 }): Promise<unknown> {
   if (!isTauri()) throw toIpcError(new Error("The supervisor is reachable only in the desktop app"));
-  return invokeCommand<unknown>("cmd_agent_spawn", request);
+  // `cmd_agent_spawn` takes one struct parameter named `args`; Tauri keys it by that name.
+  return invokeCommand<unknown>("cmd_agent_spawn", { args: request });
 }
 
 /**

@@ -107,7 +107,7 @@ fn initial_settings() -> AgentSettings {
     }
 }
 
-async fn ensure_loaded() -> Result<(), IpcError> {
+pub(super) async fn ensure_loaded() -> Result<(), IpcError> {
     if SERVICE.lock().loaded {
         return Ok(());
     }
@@ -156,7 +156,7 @@ fn load_registry_file(path: &Path) -> Result<PersistedFile, IpcError> {
 }
 
 /// Writes the registry (digests only, never secrets) with an atomic replace, owner-only.
-async fn persist() -> Result<(), IpcError> {
+pub(super) async fn persist() -> Result<(), IpcError> {
     let (seq, file) = {
         let mut service = SERVICE.lock();
         service.next_persist_seq += 1;
@@ -217,10 +217,15 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-fn notify_approvals<R: tauri::Runtime>(app: &AppHandle<R>) {
+pub(super) fn notify_approvals<R: tauri::Runtime>(app: &AppHandle<R>) {
     let pending = SERVICE.lock().state.pending_approvals(Instant::now());
     let _ = app.emit(BROWSER_AGENT_APPROVALS_EVENT, pending);
     RESOLVED.notify_waiters();
+}
+
+/// Runs `f` on the registry under its lock (the desktop attach path in `attach.rs`).
+pub(super) fn with_state<T>(f: impl FnOnce(&mut AuthorityState) -> T) -> T {
+    f(&mut SERVICE.lock().state)
 }
 
 /// What a CLI request may do after admission.
@@ -774,7 +779,7 @@ pub fn tab_closed(browser_id: &str) {
     super::page::cleanup_upload_staging(browser_id);
 }
 
-fn desktop_only<R: tauri::Runtime>(webview: &tauri::Webview<R>) -> Result<(), IpcError> {
+pub(super) fn desktop_only<R: tauri::Runtime>(webview: &tauri::Webview<R>) -> Result<(), IpcError> {
     Principal::for_app_webview(webview.label()).map(|_| ()).map_err(IpcError::from)
 }
 

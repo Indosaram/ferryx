@@ -576,6 +576,19 @@
   background-color: var(--maho-space-accent);
 }
 
+/* An agent attached to the tab ("Attach agent to this tab"); detach is in the row's menu. */
+.maho-agent-attached {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  color: var(--maho-space-accent);
+}
+
+.maho-agent-attached svg {
+  width: 12px;
+  height: 12px;
+}
+
 /* ---- Today -------------------------------------------------------------- */
 
 .maho-today {

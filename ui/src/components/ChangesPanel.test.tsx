@@ -529,7 +529,7 @@ describe("ChangesPanel send notes to agent", () => {
 
     await waitFor(() => expect(getNotes(WT_PATH)).toEqual([]));
     expect(agentCalls()).toEqual([
-      ["cmd_agent_spawn", { agent: "claude", cwd: WT_PATH, prompt: text, requestId: expect.any(String) }],
+      ["cmd_agent_spawn", { args: { agent: "claude", cwd: WT_PATH, prompt: text, requestId: expect.any(String) } }],
     ]);
   });
 

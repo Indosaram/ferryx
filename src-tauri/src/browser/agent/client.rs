@@ -84,6 +84,20 @@ pub fn load_auth(dir: &Path, explicit: Option<&str>) -> Result<Option<Controller
     Ok(Some(ControllerAuth { id: record.id, secret: record.secret }))
 }
 
+/// Writes the credential of a controller the desktop app paired for an agent it spawned
+/// ("Attach agent to this tab"), so that agent's `--controller <uuid>` finds it. The default
+/// selection is left alone: the attached agent names its controller explicitly.
+pub fn store_attached_credential(dir: &Path, id: &str, label: &str, secret: &str) -> std::io::Result<()> {
+    let record = ClientRecord { id: id.to_string(), label: label.to_string(), secret: secret.to_string() };
+    let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
+    write_private(&client_path(dir, id), &bytes)
+}
+
+/// A fresh controller secret (hex of 32 random bytes).
+pub fn new_controller_secret() -> String {
+    new_secret()
+}
+
 /// Picks the `--controller <uuid>` option out of browser arguments.
 pub fn take_controller_option(args: &mut Vec<String>) -> Result<Option<String>, String> {
     let Some(index) = args.iter().position(|arg| arg == "--controller") else {
@@ -324,5 +338,16 @@ mod tests {
         }
         assert_eq!(new_secret().len(), 64);
         assert!(!format!("{:?}", load_auth(dir, None).unwrap().unwrap()).contains(&record.secret));
+    }
+
+    #[test]
+    fn an_attached_credential_is_found_by_id_and_leaves_the_default_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let id = uuid::Uuid::new_v4().to_string();
+        let secret = new_controller_secret();
+        store_attached_credential(dir, &id, "Claude Code", &secret).unwrap();
+        assert_eq!(load_auth(dir, Some(&id)).unwrap().unwrap().secret, secret);
+        assert!(load_auth(dir, None).unwrap().is_none(), "no default selection is written");
     }
 }

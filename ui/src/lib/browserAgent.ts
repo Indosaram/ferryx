@@ -80,6 +80,41 @@ export function reclaimBrowserAgent(browserId: string, reclaim: boolean): Promis
   return invoke("cmd_browser_agent_reclaim", { browserId, reclaim });
 }
 
+/** What `cmd_browser_agent_attach` answers: the controller paired for an agent about to spawn. */
+export type BrowserAgentAttachReply = {
+  controllerId: string;
+  label: string;
+  /** The exact origin the grant card asks for; null for a page no grant can name. */
+  origin: string | null;
+  approvalId: string | null;
+};
+
+/**
+ * "Attach agent to this tab": pairs a controller on this click (no pairing card), stores its
+ * credential for `--controller <id>`, hands it the tab's lease and opens the origin grant card.
+ */
+export function attachBrowserAgentController(browserId: string, label: string): Promise<BrowserAgentAttachReply> {
+  return invoke<BrowserAgentAttachReply>("cmd_browser_agent_attach", { browserId, label });
+}
+
+/** A bounded (16 KiB), redacted page extract read host-side through the text observe. */
+export type BrowserPageContext = {
+  browserId: string;
+  url: string;
+  title: string;
+  selection: string | null;
+  text: string;
+  truncated: boolean;
+};
+
+/**
+ * Reads a tab's page context. A private tab is refused (`PERMISSION_DENIED`, details
+ * `{ reason: "privateTab" }`) unless `allowPrivate` records the user's explicit ask.
+ */
+export function getBrowserPageContext(browserId: string, allowPrivate = false): Promise<BrowserPageContext> {
+  return invoke<BrowserPageContext>("cmd_browser_page_context", { browserId, allowPrivate });
+}
+
 export function onBrowserAgentHelpRequest(listener: (request: HandoffRequestPayload) => void): Promise<UnlistenFn> {
   return listen<HandoffRequestPayload>(BROWSER_AGENT_HELP_REQUESTED_EVENT, (event) => listener(event.payload));
 }

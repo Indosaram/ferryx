@@ -2489,6 +2489,8 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         crate::browser::agent::service::cmd_browser_agent_revoke,
         crate::browser::agent::service::cmd_browser_agent_reclaim,
         crate::browser::agent::service::cmd_browser_agent_set_settings,
+        crate::browser::agent::attach::cmd_browser_agent_attach,
+        crate::browser::agent::attach::cmd_browser_page_context,
         cmd_browser_import_sources,
         cmd_browser_import_run,
         cmd_browser_import_cancel,

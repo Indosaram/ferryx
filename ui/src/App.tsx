@@ -78,6 +78,9 @@ import {
   type BrowserModeShortcutDetail,
 } from "./components/browser/maho/MahoBrowserShell";
 import { useBrowserAgentActivity } from "./components/browser/maho/MahoAgentControl";
+import { registerBrowserAgentAttachHost } from "./lib/browserAgentAttach";
+import { findBrowserLeaf, planAttachedAgentSplit } from "./state/browserAgentPlacement";
+import { safeRandomUUID } from "./lib/uuid";
 import { activateMahoTab } from "./components/browser/maho/mahoBrowserTabActions";
 import { loadRevealOnWorktreeCreate, useGeneralSettings } from "./lib/generalSettings";
 import { NotificationCoordinator, isWindowForegroundFocused } from "./lib/notificationCoordinator";
@@ -5520,16 +5523,16 @@ function WorkspaceApp({
    * terminal tab. It deliberately does not go through `openBrowserPane`: that mints a new browser
    * session, which would throw away the cookies, scroll offset and history the click came from.
    */
-  const handleOpenBrowserBeside = useCallback(
-    (browserId: string) => {
-      if (!browserId) return;
+  const openBrowserBesideLeaf = useCallback(
+    async (browserId: string): Promise<{ tabId: string; leafId: string } | null> => {
+      if (!browserId) return null;
       if (activeRemoteHostRef.current) {
         refuseTerminalOpen("remote-host-active", "Browser pane was not opened while a remote host is active.");
-        return;
+        return null;
       }
       if (activeProjectRef.current.target?.kind === "pairedDaemon" && remoteHostStore.getState().machineFeaturesEnabled !== true) {
         refuseTerminalOpen("paired-features-disabled", "Browser pane was not opened: paired machine features are not enabled.");
-        return;
+        return null;
       }
       const currentState = stateRef.current;
       // Browser mode owns the screen when Maho is visible, so the active layout tab can be a
@@ -5545,18 +5548,18 @@ function WorkspaceApp({
         activeLayout?.activeLeafId ?? (activeLayout?.root ? collectLeafIds(activeLayout.root)[0] : null);
       if (!activeTab || !targetLeafId) {
         refuseTerminalOpen("no-terminal-tab", "Browser pane was not opened: there is no terminal pane to split.");
-        return;
+        return null;
       }
       const tab = browserStore.getState().tabs[browserId];
       if (!tab) {
         refuseTerminalOpen("browser-missing", "Browser pane was not opened: that browser tab is gone.");
-        return;
+        return null;
       }
       const targetTabId = activeTab.id;
       const worktreeTag = tab.worktreeTag;
       // A suspended tab has no backend session: it is restored on the SAME browserId through the
       // shared on-show path, so the pane shows the clicked tab and no other caller creates it twice.
-      void ensureBrowserSessionOnShow(browserId)
+      return ensureBrowserSessionOnShow(browserId)
         .then(() => splitPane(targetTabId, targetLeafId, "horizontal", {
           content: createBrowserPaneContent({
             browserId: tab.browserId,
@@ -5571,7 +5574,7 @@ function WorkspaceApp({
           }),
         }))
         .then((leafId) => {
-          if (!leafId) return;
+          if (!leafId) return null;
           // Only a worktree-owned tab is a split attachment: a tab that lives purely in Browser
           // mode has no worktree whose deletion would detach it, so it must not claim one.
           if (worktreeTag) {
@@ -5580,11 +5583,57 @@ function WorkspaceApp({
           browserStore.touch(browserId);
           selectActivityMode("worktrees");
           handleContinuityFocusPane(targetTabId, leafId);
+          return { tabId: targetTabId, leafId };
         })
-        .catch(reportRuntimeError);
+        .catch((error: unknown) => {
+          reportRuntimeError(error);
+          return null;
+        });
     },
     [handleContinuityFocusPane, refuseTerminalOpen, reportRuntimeError, selectActivityMode, splitPane],
   );
+  const handleOpenBrowserBeside = useCallback(
+    (browserId: string) => {
+      void openBrowserBesideLeaf(browserId);
+    },
+    [openBrowserBesideLeaf],
+  );
+
+  // "Attach agent to this tab": the agent runs in the tab's worktree (or the active one) and
+  // its pane opens beside the pane that shows the browser, which is opened beside the focused
+  // terminal first when no pane shows it yet.
+  useEffect(() => {
+    return registerBrowserAgentAttachHost({
+      resolveTarget: (tab) => {
+        if (tab.worktreeTag) return { workspaceId: tab.worktreeTag.workspaceId, cwd: tab.worktreeTag.worktreePath };
+        const current = stateRef.current;
+        const workspaceId = current.workspaceId ?? activeProjectRef.current.workspaceId;
+        const cwd = current.activeWorktreePath ?? current.worktrees[0]?.path ?? null;
+        return workspaceId && cwd ? { workspaceId, cwd } : null;
+      },
+      place: async ({ backendSessionId, agent, browserId, workspaceId, cwd }) => {
+        const described = await tauriApi.describeTerminal(backendSessionId).catch(() => null);
+        const target = findBrowserLeaf(stateRef.current.layout, browserId) ?? (await openBrowserBesideLeaf(browserId));
+        if (!target) return false;
+        const action = planAttachedAgentSplit(
+          stateRef.current,
+          target,
+          {
+            backendSessionId,
+            agent,
+            cwd,
+            workspaceId,
+            incarnation: described?.incarnation ?? null,
+            worktree: described?.worktree ?? null,
+          },
+          { frontendSessionId: `session:${safeRandomUUID()}`, newLeafId: `pane:${safeRandomUUID()}` },
+        );
+        if (!action) return false;
+        dispatchWorkspaceActionRef.current(action);
+        return true;
+      },
+    });
+  }, [openBrowserBesideLeaf]);
 
   const handleSplitChat = useCallback(
     (tabId: string, direction: PaneDirection, agent: { name: string; command: string; args: string }) => {

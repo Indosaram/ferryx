@@ -9,6 +9,8 @@
 //! request on that path. `pipe` and `mcp` are CLI-side clients of the same
 //! socket: they translate their frames into CLI requests and hold no policy.
 
+#[cfg(feature = "desktop")]
+pub mod attach;
 pub mod authority;
 mod catalog;
 #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]

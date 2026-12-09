@@ -584,4 +584,33 @@ describe("MahoCommandBar", () => {
     expect(onAskPage).toHaveBeenCalledWith("Review the diff and summarize blockers");
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("mentions an open tab with @ in ask mode and passes its browser id", () => {
+    browserStore.upsertTab({ browserId: "tab-pr", url: "https://github.com/ferryx/ferryx/pull/1", title: "GitHub PR" });
+    browserStore.upsertTab({ browserId: "tab-docs", url: "https://docs.example.com/api", title: "API docs" });
+    const onAskPage = vi.fn();
+    render(
+      <MahoCommandBar
+        open
+        mode="ask"
+        onClose={vi.fn()}
+        onNavigate={vi.fn()}
+        onSelectOpenTab={vi.fn()}
+        onAskPage={onAskPage}
+        activePageTitle="GitHub PR"
+        activeBrowserId="tab-pr"
+      />,
+    );
+    const field = screen.getByTestId("maho-command-bar-input") as HTMLInputElement;
+    fireEvent.change(field, { target: { value: "Compare with @ap" } });
+    const options = screen.getAllByRole("option");
+    expect(options[0]).toHaveTextContent("API docs");
+    expect(options.some((option) => option.textContent?.includes("GitHub PR") && option.textContent.includes("Mention"))).toBe(false);
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onAskPage).not.toHaveBeenCalled();
+    expect(field.value).toBe("Compare with @API-docs ");
+    fireEvent.change(field, { target: { value: "Compare with @API-docs please" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onAskPage).toHaveBeenCalledWith("Compare with @API-docs please", ["tab-docs"]);
+  });
 });
