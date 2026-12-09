@@ -1080,8 +1080,10 @@ impl Telegram {
         let op = answer_op(&click, &format!("telegram-approval-{prompt_id}"));
         match self.control.execute(None, op).await {
             Ok(_) => {
-                forget_card(&self.pool, &prompt_id).await?;
                 acknowledge(callback_id, "Answered.").await;
+                if let Err(error) = forget_card(&self.pool, &prompt_id).await {
+                    tracing::warn!(%error, "an answered Telegram approval card was not forgotten");
+                }
                 Ok(Handled::Answered)
             }
             Err(error) => {
