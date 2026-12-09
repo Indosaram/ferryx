@@ -164,6 +164,39 @@ removed afterwards. Bundles and artifacts move in 32 KiB write / 256 KiB read ch
 connections and are checked by size and sha256 against `sha256sum` on the host. Expect roughly
 1-2 MiB/s up and 3 MiB/s down. A host that is offline or not paired fails preflight by name.
 
+### macOS compile on a remote Darwin build host
+
+The macOS compile can run on another arm64 Mac so nothing is compiled on the release Mac. Add
+`buildSsh` (an SSH destination) and `buildRoot` (an absolute path on that host) to the
+`macbook` entry, which keeps `"ssh": null`; with `buildSsh` set, `path` names PATH entries on the
+build host:
+
+```json
+"macbook": {
+  "ssh": null,
+  "platform": "darwin",
+  "root": "/Volumes/T9-Mac/ferryx-release-builds",
+  "minFreeBytes": 32212254720,
+  "notaryProfile": "FerryxNotary",
+  "signingIdentity": "Developer ID Application: Indo Yoon (5DUM8WPB4C)",
+  "buildSsh": "i552267@100.65.239.35",
+  "buildRoot": "/Users/I552267/ferryx-releases",
+  "path": "/Users/I552267/.local/zig-0.17.0:/Users/I552267/.cargo/bin:/Users/I552267/.local/bin:/opt/homebrew/bin"
+}
+```
+
+`build --host macbook` then uploads the source and ghostty bundles to `<buildRoot>/<runId>`,
+checks out the plan's commit and ghostty pin there, and runs `scripts/release-macos-prebuilt.sh`
+(unsigned: it unsets every signing variable) with `CARGO_TARGET_DIR=<buildRoot>/cargo-target`.
+The output comes back as one archive, checked against the sha256 the build host printed, and is
+imported exactly like `FERRYX_MACOS_PREBUILT`: keeper install, dSYM gate, Developer ID signing,
+notarization, stapling, DMG and updater archive all run on this Mac, and the identity, notary
+profile and updater key never reach the build host. The remote workspace is removed afterwards;
+the shared cargo target and FFmpeg cache stay for the next release. Preflight checks the build host
+over SSH (arm64 Darwin, free space under `buildRoot` against `minFreeBytes`, bun, zig, rustc and
+cargo on `path`) and on this Mac only bun and the signing setup. `FERRYX_MACOS_PREBUILT`, when
+set, still wins. Without `buildSsh` the macbook stage compiles locally as before.
+
 Preserve continuity with the updater public key already committed at
 `src-tauri/tauri.conf.json` and with the established macOS Developer ID identity. Moving releases
 off CI is not a reason to rotate either identity. Key rotation is a separate migration project.

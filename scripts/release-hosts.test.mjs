@@ -356,6 +356,42 @@ test("validateHostConfig: accepts relay transport on the linux host only", () =>
   assert.throws(() => validateHostConfig(badLabel), /Invalid SSH destination for host 'omaki'/);
 });
 
+test("validateHostConfig: accepts a remote Darwin build host on the macbook only", () => {
+  assert.equal("buildSsh" in validateHostConfig(makeValidConfig()).hosts.macbook, false);
+
+  const remote = makeValidConfig();
+  remote.hosts.macbook.buildSsh = "i552267@100.65.239.35";
+  remote.hosts.macbook.buildRoot = "/Users/I552267/ferryx-releases";
+  const normalized = validateHostConfig(remote).hosts.macbook;
+  assert.equal(normalized.ssh, null);
+  assert.equal(normalized.buildSsh, "i552267@100.65.239.35");
+  assert.equal(normalized.buildRoot, "/Users/I552267/ferryx-releases");
+  assert.ok(Object.isFrozen(normalized));
+
+  const onLinux = makeValidConfig();
+  onLinux.hosts.omaki.buildSsh = "builder@mac";
+  onLinux.hosts.omaki.buildRoot = "/Users/builder/r";
+  assert.throws(() => validateHostConfig(onLinux), /buildSsh and buildRoot are only permitted on the macbook host, got on 'omaki'/);
+
+  const noRoot = makeValidConfig();
+  noRoot.hosts.macbook.buildSsh = "builder@mac";
+  assert.throws(() => validateHostConfig(noRoot), /macbook buildRoot must be an absolute path/);
+
+  const noSsh = makeValidConfig();
+  noSsh.hosts.macbook.buildRoot = "/Users/builder/r";
+  assert.throws(() => validateHostConfig(noSsh), /Invalid buildSsh destination for host 'macbook'/);
+
+  const badDest = makeValidConfig();
+  badDest.hosts.macbook.buildSsh = "-oProxyCommand=evil";
+  badDest.hosts.macbook.buildRoot = "/Users/builder/r";
+  assert.throws(() => validateHostConfig(badDest), /Invalid buildSsh destination for host 'macbook'/);
+
+  const relativeRoot = makeValidConfig();
+  relativeRoot.hosts.macbook.buildSsh = "builder@mac";
+  relativeRoot.hosts.macbook.buildRoot = "ferryx-releases";
+  assert.throws(() => validateHostConfig(relativeRoot), /macbook buildRoot must be an absolute path/);
+});
+
 // ---------------------------------------------------------------------------
 // 2. Shell Quoting Tests
 // ---------------------------------------------------------------------------

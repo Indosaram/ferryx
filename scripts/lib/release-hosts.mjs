@@ -16,6 +16,8 @@ export const ALLOWED_ROOT_KEYS = Object.freeze([
 export const ALLOWED_HOST_KEYS = Object.freeze([
   "ssh",
   "transport",
+  "buildSsh",
+  "buildRoot",
   "platform",
   "root",
   "minFreeBytes",
@@ -189,6 +191,19 @@ export function validateHostConfig(value) {
       }
     }
 
+    // Optional remote Darwin build host: macbook only, buildSsh and buildRoot together
+    if (host.buildSsh !== undefined || host.buildRoot !== undefined) {
+      if (hostName !== "macbook") {
+        throw new Error(`buildSsh and buildRoot are only permitted on the macbook host, got on '${hostName}'`);
+      }
+      if (typeof host.buildSsh !== "string" || host.buildSsh.startsWith("-") || !SSH_DEST_REGEX.test(host.buildSsh)) {
+        throw new Error(`Invalid buildSsh destination for host 'macbook': '${host.buildSsh}'`);
+      }
+      if (typeof host.buildRoot !== "string" || !host.buildRoot.startsWith("/") || /[\s'"\\$`]/.test(host.buildRoot)) {
+        throw new Error(`macbook buildRoot must be an absolute path without spaces or quotes when buildSsh is set, got '${host.buildRoot}'`);
+      }
+    }
+
     // root path
     if (typeof host.root !== "string" || host.root.trim() === "") {
       throw new Error(`Host '${hostName}' root must be a non-empty string`);
@@ -294,6 +309,7 @@ export function validateHostConfig(value) {
     normalizedHosts[hostName] = Object.freeze({
       ssh: host.ssh,
       ...(host.platform === "linux" ? { transport: host.transport ?? "ssh" } : {}),
+      ...(host.buildSsh !== undefined ? { buildSsh: host.buildSsh, buildRoot: host.buildRoot } : {}),
       platform: host.platform,
       root: host.root,
       minFreeBytes: host.minFreeBytes,
