@@ -172,7 +172,19 @@ impl EscalationSource for EscalationRegistry {
 /// A git remote URL in a form two checkouts of one repository share.
 pub(crate) fn normalize_remote(url: &str) -> String {
     let url = url.trim().trim_end_matches('/');
-    url.strip_suffix(".git").unwrap_or(url).to_ascii_lowercase()
+    let url = url.strip_suffix(".git").unwrap_or(url);
+    // Credentials in the authority (`https://user:token@host/...`) are never kept.
+    let url = match url.split_once("://") {
+        Some((scheme, rest)) => match rest.split_once('/') {
+            Some((authority, path)) => match authority.rsplit_once('@') {
+                Some((_, host)) => format!("{scheme}://{host}/{path}"),
+                None => url.to_owned(),
+            },
+            None => url.to_owned(),
+        },
+        None => url.to_owned(),
+    };
+    url.to_ascii_lowercase()
 }
 
 /// The repository key of a working directory: its normalized `origin` URL, so every worktree

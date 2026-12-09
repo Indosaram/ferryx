@@ -27,7 +27,7 @@ Facts as of 2026-10: checked on 2026-10-24 against the Orca [README](https://git
 
 **Sessions across updates.** Both tools keep terminals in a background daemon. On Orca, [app updates leave previous daemon generations running](https://github.com/stablyai/orca/issues/9138): the reporter found four generations alive, killed 370 orphaned processes, and recovered about 20 GB of swap. That issue was still open on 2026-10-24. Ferryx's update handover keeps sessions alive by design: the old daemon keeps its PTYs and retires only after its last session ends. Ferryx has its own limit: if the daemon crashes, its PTYs die, and only macOS restarts it automatically (launchd).
 
-**Worktrees.** Ferryx puts managed worktrees inside the repository at `.orca-worktrees/<workspace-id>/<slug>` on a branch named `orca/<workspace-id>/<slug>`, with paths jailed to the repository root. Orca fans one prompt across several agents, each in its own worktree, so you can compare the results and merge the winner. Neither tool does multi-repo workspaces yet; on Orca that is the [most-reacted open request](https://github.com/stablyai/orca/issues/1099), and Ferryx maps one workspace to one repository as well.
+**Worktrees.** Ferryx puts managed worktrees inside the repository at `.ferryx-worktrees/<workspace-id>/<slug>` on a branch named `ferryx/<workspace-id>/<slug>`, with paths jailed to the repository root. Orca fans one prompt across several agents, each in its own worktree, so you can compare the results and merge the winner. Neither tool does multi-repo workspaces yet; on Orca that is the [most-reacted open request](https://github.com/stablyai/orca/issues/1099), and Ferryx maps one workspace to one repository as well.
 
 ## What Orca does better
 

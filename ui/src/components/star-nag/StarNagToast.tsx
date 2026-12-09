@@ -96,6 +96,7 @@ function StarNagToast(props: {
       role="dialog"
       aria-label="Star Ferryx on GitHub"
       data-native-terminal-yield="off"
+      data-maho-nonmodal=""
       className="relative w-[min(340px,calc(100vw-32px))] overflow-hidden rounded-lg border border-border bg-popover p-3.5 text-popover-foreground shadow-2xl"
     >
       <div className="flex items-start justify-between gap-3">

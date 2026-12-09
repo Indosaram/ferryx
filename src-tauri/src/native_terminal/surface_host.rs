@@ -251,6 +251,40 @@ fn panic_free_layout(
     SurfaceCompositionLayout::compute(bounds, cell_metrics)
 }
 
+/// Line `bench/throughput/run.mjs --gui-exe` waits for on stderr to time GUI cold start.
+const BENCH_FIRST_FRAME_MARKER: &str = "FERRYX_BENCH_FIRST_FRAME";
+static BENCH_FIRST_FRAME_EMITTED: AtomicBool = AtomicBool::new(false);
+
+fn bench_markers_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| bench_markers_enabled_from(std::env::var_os("FERRYX_BENCH_MARKERS")))
+}
+
+fn bench_markers_enabled_from(value: Option<std::ffi::OsString>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// The marker owed for this receipt: only with the benchmark variable set, only for a presented
+/// frame, and only the first time per process (`emitted` latches).
+fn bench_first_frame_marker(
+    enabled: bool,
+    emitted: &AtomicBool,
+    receipt: &NativeTerminalSurfaceReceipt,
+) -> Option<&'static str> {
+    if !enabled || !receipt.presented || emitted.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    Some(BENCH_FIRST_FRAME_MARKER)
+}
+
+fn emit_bench_first_frame_marker(receipt: &NativeTerminalSurfaceReceipt) {
+    if let Some(marker) =
+        bench_first_frame_marker(bench_markers_enabled(), &BENCH_FIRST_FRAME_EMITTED, receipt)
+    {
+        eprintln!("{marker}");
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NativeTerminalSurfaceReceipt {
     pub presented: bool,
@@ -295,6 +329,55 @@ impl NativeTerminalSurfaceReceipt {
             cell_height_px: cell_metrics.height_px,
             effective_scale_factor: logical_bounds.map(|bounds| bounds.scale_factor),
         }
+    }
+}
+
+#[cfg(test)]
+mod bench_first_frame_marker_tests {
+    use super::{
+        bench_first_frame_marker, bench_markers_enabled_from, NativeTerminalSurfaceReceipt,
+        BENCH_FIRST_FRAME_MARKER,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    fn receipt(presented: bool) -> NativeTerminalSurfaceReceipt {
+        NativeTerminalSurfaceReceipt {
+            presented,
+            render_deferred: false,
+            render_suspended: false,
+            renderer_released: false,
+            cols: 80,
+            rows: 24,
+            rebuilt_rows: 24,
+            reused_rows: 0,
+            cursor_col: 0,
+            cursor_row: 0,
+            cell_width_px: 8,
+            cell_height_px: 16,
+            effective_scale_factor: None,
+        }
+    }
+
+    #[test]
+    fn marker_prints_once_for_the_first_presented_frame_with_the_variable_set() {
+        let emitted = AtomicBool::new(false);
+        assert_eq!(bench_first_frame_marker(true, &emitted, &receipt(false)), None);
+        assert_eq!(
+            bench_first_frame_marker(true, &emitted, &receipt(true)),
+            Some(BENCH_FIRST_FRAME_MARKER)
+        );
+        assert_eq!(bench_first_frame_marker(true, &emitted, &receipt(true)), None);
+    }
+
+    #[test]
+    fn marker_never_prints_without_the_variable() {
+        let emitted = AtomicBool::new(false);
+        assert_eq!(bench_first_frame_marker(false, &emitted, &receipt(true)), None);
+        assert_eq!(bench_first_frame_marker(false, &emitted, &receipt(true)), None);
+        assert!(!bench_markers_enabled_from(None));
+        assert!(!bench_markers_enabled_from(Some("0".into())));
+        assert!(!bench_markers_enabled_from(Some("".into())));
+        assert!(bench_markers_enabled_from(Some("1".into())));
     }
 }
 
@@ -2369,6 +2452,7 @@ fn dispatch_owned_render_inner<R: Runtime>(
                                 receipt,
                             );
                             if accepted {
+                                emit_bench_first_frame_marker(&receipt);
                                 if let Some(host) = viewer_host_mut(
                                     &mut hosts_guard,
                                     &completion_session_id,
@@ -2769,6 +2853,9 @@ fn dispatch_viewer_frame<R: Runtime>(
                         let label = completion_window.label().to_string();
                         let presented = matches!(&receipt, Ok(receipt) if receipt.presented);
                         if presented && worker_slot.is_attached_with_epoch(frame_epoch) {
+                            if let Ok(receipt) = &receipt {
+                                emit_bench_first_frame_marker(receipt);
+                            }
                             if let Some(host) = viewer_host_mut(&mut hosts.lock(), &session_id, &label) {
                                 host.finish_presentation(&completion_window);
                             }

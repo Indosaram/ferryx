@@ -9,6 +9,12 @@ describe("browserErrorText", () => {
     }
   });
 
+  it("names a refused presence check as a retryable save", () => {
+    const text = describeBrowserError({ code: "BROWSER_VAULT_PRESENCE_REFUSED", message: "denied" });
+    expect(text).not.toBe("BROWSER_VAULT_PRESENCE_REFUSED");
+    expect(text).not.toBe(browserErrorText("BROWSER_VAULT_PROMPT_EXPIRED"));
+  });
+
   it("passes an unmapped code through so it stays identifiable", () => {
     expect(browserErrorText("SOME_NEW_CODE")).toBe("SOME_NEW_CODE");
     expect(describeBrowserError({ code: "SOME_NEW_CODE", message: "x" })).toBe("SOME_NEW_CODE");

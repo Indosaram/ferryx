@@ -6,48 +6,142 @@
 // reports itself is `addTabToFavorites`. Components stay presentational.
 
 import { toast } from "sonner";
-import { closeBrowser, createBrowser } from "../../../lib/browserTauri";
+import { browserErrorText } from "../../../lib/browserErrorText";
+import { closeBrowser } from "../../../lib/browserTauri";
+import { browserTabNavigation } from "../../../lib/browserTabNavigation";
+import { sharedClosedTabStack, type ClosedBrowserTab } from "../../../lib/closedTabStack";
+import { closeBrowserSessionFromSplit } from "../../../lib/worktreeBrowserBridge";
+import {
+  browserSessionPendingOnShow,
+  ensureBrowserSessionOnShow,
+  suspendBrowserSession,
+} from "../../../state/browserSessionHydration";
+import { reportMahoActionFailure } from "./browserModeShortcutEvent";
 
 import {
   selectFavoriteTabs,
   selectTabsInSection,
   type BrowserSection,
   type BrowserStore,
+  type BrowserStoreTab,
   type BrowserWorktreeTag,
 } from "../../../state/browserStore";
 
-const sessionTransitions = new Map<string, Promise<void>>();
-
+/** Unloads a tab; the close is shared with restores so they run in order. */
 export function suspendMahoTab(store: BrowserStore, browserId: string): Promise<void> {
-  const existing = sessionTransitions.get(browserId);
-  if (existing) return existing;
+  return suspendBrowserSession(browserId, store);
+}
+
+/**
+ * Records a Maho tab the user is closing on the shared closed-tab stack, so "reopen closed tab"
+ * brings it back from Browser mode or worktrees and after a restart. The stack never writes a
+ * private tab to disk; transient mini sessions are not tabs the user kept, so they are skipped.
+ * Returns the recorded entry, or null when nothing was recorded.
+ */
+export function rememberClosedMahoTab(store: BrowserStore, browserId: string): ClosedBrowserTab | null {
+  const entry = closedMahoTabEntry(store, browserId);
+  if (entry) sharedClosedTabStack().push(entry);
+  return entry;
+}
+
+function closedMahoTabEntry(store: BrowserStore, browserId: string): ClosedBrowserTab | null {
   const tab = store.getState().tabs[browserId];
-  if (!tab || tab.suspended) return Promise.resolve();
-  // Clear active ownership before closing so the canvas releases its native surface.
-  store.setSuspended(browserId, true);
-  const task = closeBrowser(browserId).catch((error: unknown) => {
-    store.setSuspended(browserId, false);
-    throw error;
-  }).finally(() => sessionTransitions.delete(browserId));
-  sessionTransitions.set(browserId, task);
-  return task;
+  if (!tab || !tab.url || browserId === store.getState().miniBrowserId) return null;
+  return {
+    kind: "browser",
+    url: tab.url,
+    profileId: tab.private ? "private" : tab.profileId,
+    worktreePath: tab.worktreeTag?.worktreePath,
+  };
+}
+
+/**
+ * A close the host refused left the session running behind no row. The row comes back (out of
+ * the archive `closeTab` put it in; not into a split, whose pane the host already dropped), and
+ * if it was the Space's page and nothing replaced it, it is again, so Mod+W can close it again.
+ * A row that reappeared meanwhile is kept.
+ */
+function restoreUnclosedMahoTab(store: BrowserStore, tab: BrowserStoreTab, wasActive: boolean): void {
+  store.setState((prev) => {
+    if (prev.tabs[tab.browserId]) return prev;
+    const reactivate = wasActive && !prev.activeBrowserIdBySpace[tab.spaceId];
+    return {
+      ...prev,
+      tabs: { ...prev.tabs, [tab.browserId]: tab },
+      archive: prev.archive.filter((entry) => entry.tab.browserId !== tab.browserId),
+      ...(reactivate ? {
+        activeBrowserIdBySpace: { ...prev.activeBrowserIdBySpace, [tab.spaceId]: tab.browserId },
+        mru: [tab.browserId, ...prev.mru.filter((id) => id !== tab.browserId)],
+      } : {}),
+    };
+  });
+}
+
+/**
+ * The person closes a Maho tab (its row's x, Mod+W): it is recorded for "reopen closed tab",
+ * leaves the store and any worktree split, and its session ends. `onSessionClosed` tells the host
+ * so no worktree layout keeps (and persists) a pane for it. Returns the session close, or null
+ * when the store had no such tab. The record cannot be reopened until the close settles, so a
+ * reopen meanwhile cannot duplicate the tab. A rejected close restores the row (its session was
+ * never destroyed, so it keeps its back/forward stack) and withdraws the record.
+ */
+export function closeMahoTab(
+  store: BrowserStore,
+  browserId: string,
+  onSessionClosed?: (browserId: string) => void,
+): Promise<void> | null {
+  const before = store.getState();
+  const tab = before.tabs[browserId];
+  const wasActive = Boolean(tab && before.activeBrowserIdBySpace[tab.spaceId] === browserId);
+  const entry = closedMahoTabEntry(store, browserId);
+  let closing: Promise<void> | null = null;
+  closeBrowserSessionFromSplit(browserId, (id) => {
+    onSessionClosed?.(id);
+    const task = closeBrowser(id).then(() => {
+      browserTabNavigation.forget(id);
+    }, (error: unknown) => {
+      if (tab) restoreUnclosedMahoTab(store, tab, wasActive);
+      if (entry) sharedClosedTabStack().remove(entry);
+      throw error;
+    });
+    if (entry) sharedClosedTabStack().push(entry, task);
+    closing = task;
+  }, store);
+  return closing;
+}
+
+/** Closes a Maho tab from its row exactly as Mod+W does. */
+export function closeMahoTabFromRow(
+  store: BrowserStore,
+  browserId: string,
+  onSessionClosed?: (browserId: string) => void,
+): void {
+  void closeMahoTab(store, browserId, onSessionClosed)?.catch(reportMahoActionFailure("Close tab"));
+}
+
+/**
+ * Whether a row has no live native session behind it: the person unloaded it, or its session
+ * failed to restore or lost its engine (`hydrationError`). Activating such a row recreates it.
+ */
+export function tabNeedsSession(tab: BrowserStoreTab): boolean {
+  return Boolean(tab.suspended || tab.hydrationError);
+}
+
+/** What an errored row or tile tells the person (tooltip and accessible description), or null. */
+export function tabErrorText(tab: BrowserStoreTab): string | null {
+  return tab.hydrationError ? `${browserErrorText(tab.hydrationError)} Open the tab to retry.` : null;
 }
 
 export async function activateMahoTab(store: BrowserStore, browserId: string, onActivate?: (id: string) => void): Promise<void> {
-  const pending = sessionTransitions.get(browserId);
-  if (pending) await pending;
+  // Waits for a pending Unload, then brings the session back on the same browserId when the row has
+  // none: unloaded, restored at launch, or failed (an errored session is adopted if it still lives).
+  // A live tab activates in the same tick, as a click on it expects.
+  const before = store.getState().tabs[browserId];
+  if (browserSessionPendingOnShow(browserId, store) || (before && tabNeedsSession(before))) {
+    await ensureBrowserSessionOnShow(browserId, store);
+  }
   const tab = store.getState().tabs[browserId];
   if (!tab) return;
-  if (tab.suspended) {
-    let task = sessionTransitions.get(browserId);
-    if (!task) {
-      task = createBrowser({ browserId, url: tab.url, profile: tab.profileId, visible: false })
-        .then(() => { store.setSuspended(browserId, false); })
-        .finally(() => sessionTransitions.delete(browserId));
-      sessionTransitions.set(browserId, task);
-    }
-    await task;
-  }
   if (onActivate) onActivate(browserId);
   else { store.touch(browserId); store.setActiveSpace(tab.spaceId); }
 }
@@ -92,7 +186,7 @@ export function clearTodayWithUndo(store: BrowserStore, spaceId: string): number
   return count;
 }
 
-/** What the URL pill shows: the bare host, Maho-style, never the full URL. */
+/** A tab's bare host, Maho-style, never the full URL. */
 export function displayHost(url: string): string {
   if (!url || url === "about:blank") return "New Tab";
   try {

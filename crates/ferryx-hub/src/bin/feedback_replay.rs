@@ -15,8 +15,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             author: Some("Service <notify@example.com>".into()),
             title: Some("New sign-in from location 123".into()),
             snippet: "새 위치에서 로그인했습니다. 확인해 주세요.".into(), link: None,
+            room_type: Some("DirectChat".into()), ..Default::default()
         };
-        let (initial, id) = report_gate::queue(&pool, "owner", &alert_report(&alert, None), false).await?;
+        let prefilter = ferryx_hub::inbox_prefilter::PrefilterRules::default();
+        let (initial, id) = report_gate::queue(&pool, "owner", &alert_report(&alert, None, &prefilter), false).await?;
         if initial != report_gate::Decision::Sent { return Err(format!("{source}: default did not send").into()); }
         // Synthetic transport receipt: tests rule linkage, not delivery to a live person.
         report_feedback::posted_from_outbox(&pool, id.ok_or("missing outbox")?,
@@ -30,16 +32,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pool.close().await;
         pool = storage::connect(&path).await?;
         let next = PendingAlert { item_id: format!("{source}:next"), title: Some("New sign-in from location 456".into()), ..alert.clone() };
-        let muted = report_gate::queue(&pool, "owner", &alert_report(&next, None), false).await?.0;
+        let muted = report_gate::queue(&pool, "owner", &alert_report(&next, None, &prefilter), false).await?.0;
         if muted != report_gate::Decision::Muted { return Err(format!("{source}: new matching item escaped after reopen").into()); }
         let other = PendingAlert { item_id: format!("{source}:payment"), title: Some("Payment approval required".into()), ..alert };
-        if report_gate::queue(&pool, "owner", &alert_report(&other, None), false).await?.0 != report_gate::Decision::Sent {
+        if report_gate::queue(&pool, "owner", &alert_report(&other, None, &prefilter), false).await?.0 != report_gate::Decision::Sent {
             return Err(format!("{source}: unrelated action was suppressed").into());
         }
         let judge = Judge::from_config(ferryx_hub::judge::typesafe_from_env()).with_pool(pool.clone());
         let restored = report_feedback::handle_owner_message(&pool, &judge, "slack", "DTEST", Some(source), "이건 다시 보내. 앞으로 이런 알림은 꼭 알려 줘.").await?;
         if restored.is_none() { return Err(format!("{source}: real judge did not recognize send-again feedback").into()); }
-        if report_gate::queue(&pool, "owner", &alert_report(&next, None), false).await?.0 != report_gate::Decision::Sent {
+        if report_gate::queue(&pool, "owner", &alert_report(&next, None, &prefilter), false).await?.0 != report_gate::Decision::Sent {
             return Err(format!("{source}: new send rule did not supersede mute").into());
         }
         println!("{}", json!({"source":source,"default_send":true,"mute_persisted_after_reopen":true,"unrelated_action_preserved":true,"send_again":true}));

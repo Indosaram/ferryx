@@ -735,7 +735,7 @@ mod tests {
         )
         .await;
         assert_eq!(
-            remember_delivered_items(&pool, "slack", DM, "100.1", &["r2"])
+            remember_delivered_items(pool, "slack", DM, "100.1", &["r2"])
                 .await
                 .unwrap(),
             1
@@ -999,10 +999,12 @@ mod tests {
                 author: Some("Service <Notify@Example.com>".into()),
                 title: Some("Your code 483920 for sign-in".into()),
                 snippet: "Your code 483920 for sign-in".into(), link: None,
+                room_type: Some("DirectChat".into()), ..Default::default()
             };
+            let prefilter = crate::inbox_prefilter::PrefilterRules::default();
             // Mail reads the brief; a brief with an action keeps the mail alert a live alert.
             let brief = crate::mail_brief::Brief { summary: "a sign-in code".into(), action: Some("use the code".into()) };
-            let report = alert_report(&alert, Some(&brief));
+            let report = alert_report(&alert, Some(&brief), &prefilter);
             let (decision, id) = queue(&pool, "owner", &report, false).await.unwrap();
             assert_eq!(decision, Decision::Sent);
             posted_from_outbox(&pool, id.unwrap(), &crate::chat::reply::PostedMessage {
@@ -1015,13 +1017,13 @@ mod tests {
             assert_eq!(rules[0].scope.topic_key, None);
             let next = PendingAlert { item_id: "second".into(),
                 title: Some("Your code 791362 for sign-in".into()), ..alert.clone() };
-            let next_report = alert_report(&next, Some(&brief));
+            let next_report = alert_report(&next, Some(&brief), &prefilter);
             assert!(report_rules::matching_rule(&pool, source, next.author.as_deref(),
                 next.title.as_deref(), Some(&next_report.topic_key)).await.unwrap().is_some());
             assert_eq!(queue(&pool, "owner", &next_report, false).await.unwrap().0, Decision::Muted);
             let other = PendingAlert { item_id: "other".into(),
                 title: Some("Payment approval required".into()), ..alert.clone() };
-            assert_eq!(queue(&pool, "owner", &alert_report(&other, Some(&brief)), false).await.unwrap().0, Decision::Sent);
+            assert_eq!(queue(&pool, "owner", &alert_report(&other, Some(&brief), &prefilter), false).await.unwrap().0, Decision::Sent);
             handle_owner_message(&pool, &Judge::forced("send_kind"), "slack", DM, Some("100.1"), "이건 다시 보내")
                 .await.unwrap().unwrap();
             assert_eq!(queue(&pool, "owner", &next_report, false).await.unwrap().0, Decision::Sent);

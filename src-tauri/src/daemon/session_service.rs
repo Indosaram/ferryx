@@ -4006,6 +4006,12 @@ impl DaemonSessionService {
                     Err(crate::terminal::shell::AgentResumeError::ContinueUnsupported(_)) => {
                         return Err(SpawnError::ContinueUnsupported);
                     }
+                    Err(crate::terminal::shell::AgentResumeError::InvalidSetupCommand(reason)) => {
+                        return Err(SpawnError::Structured(crate::ipc::IpcError::new(
+                            crate::ipc::IpcErrorCode::WorktreeSetupCommandInvalid,
+                            reason,
+                        )));
+                    }
                     Err(err) => return Err(SpawnError::InvalidAgentResume(err.to_string())),
                 };
                 #[cfg(test)]

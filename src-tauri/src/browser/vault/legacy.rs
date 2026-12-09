@@ -104,6 +104,10 @@ impl LegacyStore {
             .ok_or_else(|| VaultError::NotFound(id.to_string()))
     }
 
+    pub(crate) fn saved_summary(&self, id: &str) -> Result<VaultItemSummary, VaultError> {
+        Ok(self.summary(self.item(id)?))
+    }
+
     fn is_readable(&self, item: &StoredItem) -> bool {
         !self.readonly_fallback || self.usernames.contains_key(&item.id)
     }

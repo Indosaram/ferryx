@@ -15,6 +15,12 @@ hub-slack = ["dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util"]
 hub-discord = ["dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util", "dep:songbird"]
 # Speech client: Codex sign-in dictation and Realtime spoken replies. The huddle sidecar is bun.
 hub-voice = ["dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util", "dep:base64"]
+# Telegram Bot API connector (long polling, no public endpoint). Off unless the daemon is built
+# with this feature; it runs only when FERRYX_HUB_TELEGRAM_TOKEN resolves.
+hub-telegram = ["dep:reqwest"]
+# Test seam: `chat::telegram::with_test_api` points the Bot API at a stand-in. Only the app's
+# dev-dependencies turn it on, so a shipped hub always talks to api.telegram.org.
+telegram-stub-api = []
 
 [dependencies]
 async-trait = "0.1"

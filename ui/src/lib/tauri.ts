@@ -212,6 +212,9 @@ export type SpawnTerminalRequest = {
     kind: "agentLaunch";
     command: string;
     args: string[];
+  } | {
+    kind: "setupCommand";
+    command: string;
   } | null;
   createOnly?: boolean | null;
   preparedLocalSplit?: import("./types").PreparedLocalSplit | null;
@@ -518,14 +521,23 @@ export type WorktreeSettings = {
   branchPrefix: string;
   worktreeDir: string;
   configuredPrefix: string | null;
+  /** Typed into the first shell of every new worktree of this repository. */
+  setupCommand: string | null;
 };
 
 export async function getWorktreeSettings(workspaceId: string) {
   return invokeCommand<WorktreeSettings>("cmd_worktree_settings_get", { workspaceId });
 }
 
-/** Stores the branch prefix (`^[a-z0-9][a-z0-9._-]{0,30}$`); `null` restores the default. */
-export async function setWorktreeSettings(request: { workspaceId: string; branchPrefix: string | null }) {
+/**
+ * Stores the branch prefix (`^[a-z0-9][a-z0-9._-]{0,30}$`) and the single-line setup command;
+ * `null` clears either. An invalid command fails with `WORKTREE_SETUP_COMMAND_INVALID`.
+ */
+export async function setWorktreeSettings(request: {
+  workspaceId: string;
+  branchPrefix: string | null;
+  setupCommand: string | null;
+}) {
   return invokeCommand<WorktreeSettings>("cmd_worktree_settings_set", { request });
 }
 
@@ -671,9 +683,37 @@ export async function spawnAgent(request: {
   cwd: string;
   prompt?: string;
   requestId: string;
+  /** Required by the daemon when the pane has no parent session. */
+  workspaceId?: string;
+  name?: string;
 }): Promise<unknown> {
   if (!isTauri()) throw toIpcError(new Error("The supervisor is reachable only in the desktop app"));
-  return invokeCommand<unknown>("cmd_agent_spawn", request);
+  // `cmd_agent_spawn` takes one struct parameter named `args`; Tauri keys it by that name.
+  return invokeCommand<unknown>("cmd_agent_spawn", { args: request });
+}
+
+/**
+ * What a delivery learned (`DeliveryReport` in `src-tauri/src/agent_control/delivery.rs`).
+ * `started`: the pane started a turn only this request can have caused. `accepted`: the text
+ * was typed but no start attributable to it was seen; never resend it. `notReady`: nothing was
+ * typed because the pane was busy, so the same send can be tried again.
+ */
+export type AgentDeliveryReport =
+  | { stage: "started"; requestId: string; sessionId: string; runId: string }
+  | { stage: "accepted"; requestId: string; sessionId: string; code: string }
+  | { stage: "notReady"; requestId: string; sessionId: string; code: string };
+
+/**
+ * Type text into a live agent pane (agent control `Deliver`). `requestId` makes the daemon
+ * deduplicate a retry, so the same send is never delivered twice.
+ */
+export async function deliverToAgent(request: {
+  sessionId: string;
+  text: string;
+  requestId: string;
+}): Promise<{ delivery: AgentDeliveryReport }> {
+  if (!isTauri()) throw toIpcError(new Error("The supervisor is reachable only in the desktop app"));
+  return invokeCommand<{ delivery: AgentDeliveryReport }>("cmd_agent_deliver", request);
 }
 
 /**
@@ -819,6 +859,9 @@ function sanitizeSpawnStartup(startup: SpawnTerminalRequest["startup"]): SpawnTe
       command: String(startup.command ?? ""),
       args: Array.isArray(startup.args) ? startup.args.map(String) : [],
     };
+  }
+  if (startup.kind === "setupCommand") {
+    return { kind: "setupCommand", command: String(startup.command ?? "") };
   }
   if (startup.kind === "agentContinue") {
     if (startup.mode !== "fork" && startup.mode !== "resume") return null;
@@ -1365,6 +1408,19 @@ export async function onNextTabMenu(handler: () => void): Promise<UnlistenFn> {
 export async function onPrevTabMenu(handler: () => void): Promise<UnlistenFn> {
   if (!isTauri()) return () => undefined;
   return listenShortcut<void>("menu_prev_tab", () => handler());
+}
+
+/** Cmd+Shift+] from the macOS monitor: step to the next tab directly. Ctrl+Tab stays
+ * `menu_next_tab`, which Browser mode answers with the tab switcher. */
+export async function onCycleNextTabMenu(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listenShortcut<void>("menu_cycle_next_tab", () => handler());
+}
+
+/** Cmd+Shift+[ from the macOS monitor: step to the previous tab directly. */
+export async function onCyclePrevTabMenu(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listenShortcut<void>("menu_cycle_prev_tab", () => handler());
 }
 
 export async function onSplitRightMenu(handler: () => void): Promise<UnlistenFn> {

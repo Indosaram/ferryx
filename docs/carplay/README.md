@@ -32,8 +32,11 @@ Info.plist would connect to a delegate with no CarPlay code in it. Nothing in ta
 0.37.2 fixes this, and tauri offers no app-delegate hook to override it.
 
 `FerryxCarPlaySceneHook.m` swizzles that one method after launch: for
-`CPTemplateApplicationSceneSessionRoleApplication` it returns the Info.plist configuration
-untouched, and for every other role it calls the original implementation. It names no class, so a
+`CPTemplateApplicationSceneSessionRoleApplication` it returns `session.configuration`, which UIKit
+has already filled from the Info.plist entry, and for every other role it calls the original
+implementation. A configuration built with a `nil` name matches no `UISceneConfigurationName`
+and carries no delegate class, so the first version of the hook always fell through to tao and
+the car scene connected to `TaoSceneDelegate`. It names no class, so a
 product rename cannot break it. Remove the hook if a future tao stops overwriting the delegate.
 
 ## What the surface does
@@ -46,8 +49,9 @@ Voice only, in Apple's templates. The constraints are not stylistic:
 - **No wake word, no vehicle control, no iPhone control, no navigation.**
 
 So the CarPlay screen is: launch → speak the highest-risk pending decision → listen → resolve it
-→ next. `CPVoiceControlTemplate` carries the listening/speaking state; `CPListTemplate` carries
-the queue of pending items labelled by session title, never by command text.
+→ next. CarPlay requires a root template at connect and accepts `CPVoiceControlTemplate` only as a
+modal (`presentTemplate`), so the root is a one-row `CPListTemplate` that restarts the
+conversation, and the voice control template is presented over it while voice is active.
 
 An unanswered decision returns to the desktop after ten minutes, matching the expiry the desktop
 supervisor already enforces, so a driver who ignores the car cannot leave an agent blocked.

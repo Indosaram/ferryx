@@ -220,7 +220,7 @@ unsafe extern "system" fn collect_page_window(window: HWND, found: LPARAM) -> BO
 /// Views' screen position for it is stale, and a drag across the page stopped mapping to it
 /// partway (Windows probe run 42983241753: dragenter and two dragovers, then no drop).
 fn page_point(tab: &str, hwnd: HWND, point: POINTL) -> Option<(i32, i32)> {
-    let browser = TABS.with_borrow(|tabs| tabs.get(tab)?.view.browser())?;
+    let browser = TABS.with_borrow(|tabs| tabs.get(tab)?.surface.browser())?;
     let mut windows: Vec<HWND> = Vec::new();
     unsafe { EnumChildWindows(hwnd, Some(collect_page_window), &mut windows as *mut Vec<HWND> as LPARAM) };
     let (page, rect) = windows.into_iter().find_map(|window| {
@@ -246,7 +246,7 @@ fn page_point(tab: &str, hwnd: HWND, point: POINTL) -> Option<(i32, i32)> {
 
 /// Sends one `Input.dispatchDragEvent` of `kind` to the tab's page.
 fn dispatch(tab: &str, kind: &str, (x, y): (i32, i32), paths: &[String]) -> bool {
-    let Some(host) = TABS.with_borrow(|tabs| tabs.get(tab).and_then(|pane| pane.view.browser())).and_then(|browser| browser.host())
+    let Some(host) = TABS.with_borrow(|tabs| tabs.get(tab).and_then(|pane| pane.surface.browser())).and_then(|browser| browser.host())
     else {
         return false;
     };

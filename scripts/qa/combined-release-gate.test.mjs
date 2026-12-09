@@ -480,7 +480,8 @@ test('one shipped floor on both documents passes', () => {
 // The seal is read from the shipped archive's own `_CodeSignature/CodeResources`, and only the keeper
 // is checked against it. Apple records the main executable's hash in the CodeDirectory, not in this
 // resource seal: every real bundle on the authoring Mac (2026.1025.4, 2026.1026.1, 2026.1027.6) lists
-// `MacOS/ferryx-account`, `-cli` and `-relay` - nested code - and never `MacOS/ferryx`. A check that
+// `MacOS/ferryx-cli` (and, in bundles built before the `server` feature gate, `-account` and
+// `-relay`) - nested code - and never `MacOS/ferryx`. A check that
 // demanded it could never pass on an honest build, so the daemon is bound to the candidate by
 // `buildCandidate`'s digest comparison instead. These pin both halves.
 // ---------------------------------------------------------------------------------------------

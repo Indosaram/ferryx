@@ -58,6 +58,41 @@ impl UdpRecoveryRoutes {
         let (peer, bytes) = self.admission.remove(index).expect("position exists");
         Ok(Some((bytes, peer)))
     }
+    /// The oldest admission datagram from any of `ips`, leaving every other endpoint's.
+    pub fn discovery_from(
+        &mut self,
+        socket: &UdpSocket,
+        ips: &[std::net::IpAddr],
+    ) -> io::Result<Option<(Vec<u8>, SocketAddr)>> {
+        self.drain(socket)?;
+        let Some(index) = self
+            .admission
+            .iter()
+            .position(|(peer, _)| ips.contains(&peer.ip()))
+        else {
+            return Ok(None);
+        };
+        let (peer, bytes) = self.admission.remove(index).expect("position exists");
+        Ok(Some((bytes, peer)))
+    }
+    /// Removes and returns the first admission datagram `wanted` accepts, leaving every other
+    /// one for its own session.
+    pub fn take_admission(
+        &mut self,
+        socket: &UdpSocket,
+        wanted: impl Fn(SocketAddr, &[u8]) -> bool,
+    ) -> io::Result<Option<(Vec<u8>, SocketAddr)>> {
+        self.drain(socket)?;
+        let Some(index) = self
+            .admission
+            .iter()
+            .position(|(peer, bytes)| wanted(*peer, bytes))
+        else {
+            return Ok(None);
+        };
+        let (peer, bytes) = self.admission.remove(index).expect("position exists");
+        Ok(Some((bytes, peer)))
+    }
     pub(super) fn receive(
         &mut self,
         socket: &UdpSocket,

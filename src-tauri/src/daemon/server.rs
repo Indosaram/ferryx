@@ -9488,6 +9488,7 @@ impl DaemonServer {
                     capabilities.push(crate::daemon::protocol::AGENT_PROMPT_CAPABILITY.into());
                     capabilities.push(crate::daemon::protocol::AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY.into());
                     capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY.into());
+                    capabilities.push(crate::daemon::protocol::SETUP_COMMAND_CAPABILITY.into());
                     capabilities.push(crate::daemon::protocol::AGENT_MEMORY_BLOCK_CAPABILITY.into());
                     capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY.into());
                     capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1.into());
@@ -10543,6 +10544,46 @@ impl DaemonServer {
                         }
                         // One command on a paired host, through the same relay route the remote
                         // UI uses. A lost answer is outcome-unknown and is not issued again.
+                        // Driver lease calls (`browser driver claim|release|heartbeat --host`)
+                        // go through the lease service, which builds their fencing context.
+                        Some(host_id) if command == "driverClaim" => {
+                            crate::remote::browser_command_service::claim_driver(
+                                &self.paired_hosts,
+                                host_id,
+                                browser_id,
+                            )
+                            .await
+                        }
+                        Some(host_id)
+                            if command == "driverRelease" || command == "driverHeartbeat" =>
+                        {
+                            let number = |value: Option<String>| value.and_then(|v| v.parse().ok());
+                            let lease = crate::daemon::browser_command::BrowserLeaseFields {
+                                lease_epoch: number(lease_epoch),
+                                device_id,
+                                connection_id,
+                                browser_instance_id,
+                                desktop_epoch: number(desktop_epoch),
+                                document_generation: number(document_generation),
+                            };
+                            if command == "driverRelease" {
+                                crate::remote::browser_command_service::release_driver(
+                                    &self.paired_hosts,
+                                    host_id,
+                                    browser_id,
+                                    lease,
+                                )
+                                .await
+                            } else {
+                                crate::remote::browser_command_service::heartbeat_driver(
+                                    &self.paired_hosts,
+                                    host_id,
+                                    browser_id,
+                                    lease,
+                                )
+                                .await
+                            }
+                        }
                         Some(host_id) => {
                             crate::remote::browser_command_service::forward_browser(
                                 &self.remote_state,

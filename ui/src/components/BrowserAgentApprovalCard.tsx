@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
-import { ShieldQuestion } from "lucide-react";
+import { ShieldAlert, ShieldQuestion } from "lucide-react";
 
 import { extractBrowserErrorCode } from "../lib/browserTauri";
 import {
   controllerName,
+  describeGrantTarget,
   describeScopes,
+  grantRisk,
   getBrowserAgentOverview,
   onBrowserAgentApprovals,
   resolveBrowserAgentApproval,
@@ -23,6 +25,8 @@ export function BrowserAgentApprovalCard() {
   const [pending, setPending] = useState<BrowserAgentApproval[]>([]);
   const [controllers, setControllers] = useState<BrowserAgentController[]>([]);
   const [remember, setRemember] = useState(false);
+  // Scripts on every website: Approve stays off until the user ticks the acknowledgement.
+  const [acknowledged, setAcknowledged] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -60,6 +64,7 @@ export function BrowserAgentApprovalCard() {
   const current = pending[0];
   useEffect(() => {
     setRemember(false);
+    setAcknowledged(false);
     setError(null);
   }, [current?.id]);
 
@@ -78,21 +83,66 @@ export function BrowserAgentApprovalCard() {
   };
 
   const { title, detail } = describeApproval(current, controllers);
+  const risk = current.kind === "originGrant" ? grantRisk(current.breadth, current.scopes) : "normal";
+  const approveBlocked = risk === "evalAll" && !acknowledged;
 
   return (
     <div
       role="alertdialog"
       aria-labelledby="browser-agent-approval-title"
       data-testid="browser-agent-approval"
-      className="fixed left-1/2 top-2 z-[60] w-[min(440px,calc(100vw-24px))] -translate-x-1/2 rounded-lg border border-border bg-popover p-3 text-popover-foreground shadow-lg"
+      // A card above the tab bar, not a modal: the Browser-mode tab chords keep working.
+      data-maho-nonmodal=""
+      data-risk={risk}
+      className={`fixed left-1/2 top-2 z-[60] w-[min(440px,calc(100vw-24px))] -translate-x-1/2 rounded-lg border bg-popover p-3 text-popover-foreground shadow-lg ${
+        risk === "evalAll" ? "border-2 border-destructive" : risk === "broad" ? "border-amber-500" : "border-border"
+      }`}
     >
       <div className="flex items-start gap-2">
-        <ShieldQuestion className="mt-0.5 h-4 w-4 shrink-0 text-primary" aria-hidden />
+        {risk === "normal" ? (
+          <ShieldQuestion className="mt-0.5 h-4 w-4 shrink-0 text-primary" aria-hidden />
+        ) : (
+          <ShieldAlert
+            className={`mt-0.5 h-4 w-4 shrink-0 ${risk === "evalAll" ? "text-destructive" : "text-amber-500"}`}
+            aria-hidden
+          />
+        )}
         <div className="min-w-0 flex-1">
           <p id="browser-agent-approval-title" className="break-words text-[13px] font-medium">
             {title}
           </p>
           <p className="mt-1 text-[12px] text-muted-foreground">{detail}</p>
+          {risk === "broad" ? (
+            <p data-testid="browser-agent-approval-broad" className="mt-2 rounded border border-amber-500/50 bg-amber-500/10 px-2 py-1 text-[12px]">
+              {current.kind === "originGrant" && current.breadth === "allSites"
+                ? "This covers every website you open, including ones you are signed in to. "
+                : "This covers the whole domain, including subdomains you may not use. "}
+              Passwords, cookies and site storage still need a grant for each exact site.
+            </p>
+          ) : null}
+          {risk === "evalAll" ? (
+            <div
+              role="alert"
+              data-testid="browser-agent-approval-eval-all"
+              className="mt-2 rounded border border-destructive bg-destructive/10 px-2 py-1.5 text-[12px] text-destructive"
+            >
+              <p className="font-semibold">Scripts on every website</p>
+              <p className="mt-0.5">
+                This agent could run any code on every page you open, including your email, bank and work accounts, and
+                read or change anything those pages show. Saved passwords stay blocked on every site while this grant
+                exists. Only allow this for an agent you fully trust.
+              </p>
+              <label className="mt-1.5 flex items-center gap-2 font-medium">
+                <input
+                  type="checkbox"
+                  checked={acknowledged}
+                  onChange={(event) => setAcknowledged(event.target.checked)}
+                  data-testid="browser-agent-approval-eval-all-ack"
+                />
+                I understand, let it run scripts on every website
+              </label>
+            </div>
+          ) : null}
           {current.kind === "originGrant" ? (
             <label className="mt-2 flex items-center gap-2 text-[12px]">
               <input
@@ -123,10 +173,23 @@ export function BrowserAgentApprovalCard() {
             >
               Deny
             </Button>
+            {current.kind === "nativeCapability" ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={busy}
+                onClick={() => resolve("approveForSession")}
+                className="h-7 px-3 text-[12px]"
+              >
+                Allow for this session
+              </Button>
+            ) : null}
             <Button
               type="button"
               size="sm"
-              disabled={busy}
+              disabled={busy || approveBlocked}
+              variant={risk === "evalAll" ? "destructive" : "default"}
               onClick={() => resolve(remember ? "approvePersistent" : "approveOnce")}
               className="h-7 px-3 text-[12px]"
             >
@@ -149,11 +212,19 @@ function describeApproval(
         title: `Allow "${approval.label}" to control the browser?`,
         detail: "A local program asks to pair as a browser automation controller. It gets no page access until you grant sites.",
       };
-    case "originGrant":
+    case "originGrant": {
+      const target = describeGrantTarget(approval.origin, approval.breadth);
+      const where =
+        approval.breadth === "allSites"
+          ? "on every website"
+          : approval.breadth === "domain"
+            ? `on ${target}`
+            : "on this site only";
       return {
-        title: `Let ${controllerName(controllers, approval.controller)} use ${approval.origin}?`,
-        detail: `It could ${describeScopes(approval.scopes)} on this site only.`,
+        title: `Let ${controllerName(controllers, approval.controller)} use ${target}?`,
+        detail: `It could ${describeScopes(approval.scopes)} ${where}.`,
       };
+    }
     case "fileCapability":
       return {
         title: `Let ${controllerName(controllers, approval.controller)} run ${approval.tool} once?`,
@@ -162,7 +233,7 @@ function describeApproval(
     case "nativeCapability":
       return {
         title: `Let ${controllerName(controllers, approval.controller)} run ${approval.tool} once?`,
-        detail: "This is a one-time permission for the next call only.",
+        detail: "Approve covers the next call only; Allow for this session keeps it until Ferryx quits.",
       };
   }
 }

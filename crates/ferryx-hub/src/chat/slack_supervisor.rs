@@ -105,16 +105,7 @@ pub enum EngineGap {
 /// since the next use relaunches it and a Slack turn is such a use. An engine that exited early
 /// keeps its fault in health until its backoff ends and a launch succeeds, so it is not ready.
 fn engine_ready(health: Option<&crate::meta::mhc_supervisor::SupervisorHealth>) -> bool {
-    use crate::meta::mhc_supervisor::HealthState;
-    let Some(health) = health else {
-        return false;
-    };
-    match health.state {
-        // A sleeping or cleanly exited engine relaunches on this turn, so it takes new work; one
-        // that exited early keeps its fault until its backoff ends and a launch succeeds.
-        HealthState::Sleeping | HealthState::Exited => health.fault.is_none(),
-        _ => crate::supervisor::cutover::require_engine(Some(health)).is_ok(),
-    }
+    crate::supervisor::cutover::takes_turns(health)
 }
 /// The installed supervisor conversation when this process owns an mhc engine that is ready
 /// for new work; otherwise why not. An installed engine that is still starting, degraded or
@@ -152,6 +143,10 @@ pub struct TurnRecord {
     pub rejected: Vec<String>,
     /// The turn read an existing goal of this owner through the Status tool.
     pub status_used: bool,
+    /// Goals this turn's follow-up corrected, with the revision each correction made: the
+    /// owner's message reached work that already runs, so nothing new was registered and
+    /// nothing has to be.
+    pub corrected: Vec<(String, i64)>,
     /// The reply names an existing goal of this owner.
     pub cites_owned_goal: bool,
     /// A goal the reply names or the thread is bound to is held `degraded`, so it is not
@@ -347,6 +342,7 @@ impl SlackWorkTools {
         actor: &ActorContext,
         question_id: &str,
         answer: &str,
+        engine_corrects: bool,
     ) -> Result<SubmitOutcome, WorkToolRejection> {
         let Some((mut draft, selected)) = crate::supervisor::questions::answer_question(
             &self.pool,
@@ -374,7 +370,7 @@ impl SlackWorkTools {
             "host" => draft.work.host_id = Some(selected),
             _ => return Err(WorkToolRejection::new("SUPERVISOR_QUESTION_INVALID", "Unsupported clarification.")),
         }
-        admission::handle_message(&self.pool, actor, Some(&draft.work))
+        admission::handle_message(&self.pool, actor, Some(&draft.work), engine_corrects)
             .await
             .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))
     }
@@ -406,7 +402,10 @@ impl WorkToolHandler for SlackWorkTools {
         if let Some(reference) = reply_reference_for(&request.scope, turn) {
             match referenced_question(&self.pool, &actor, &request.scope, &reference).await {
                 Ok(Some((question_id, answer))) => {
-                    match self.answer_question(&actor, &question_id, &answer).await {
+                    match self
+                        .answer_question(&actor, &question_id, &answer, request.engine_corrects)
+                        .await
+                    {
                         Ok(outcome) => {
                             update_record(&request.scope, turn, |record| {
                                 record.outcomes.push(outcome.clone());
@@ -494,7 +493,13 @@ impl WorkToolHandler for SlackWorkTools {
                 if let (Some(project_id), Some(cwd)) = (work.project_id.as_deref(), work.cwd.take()) {
                     work.cwd = crate::supervisor::app_work::validate_cwd_hint(&self.pool, project_id, &cwd).await;
                 }
-                let outcome = match admission::handle_message(&self.pool, &actor, Some(&work)).await
+                let outcome = match admission::handle_message(
+                    &self.pool,
+                    &actor,
+                    Some(&work),
+                    request.engine_corrects,
+                )
+                .await
                 {
                     Ok(SubmitOutcome::NeedsChoice { missing, detail })
                         if missing == "project" || missing == "host" =>
@@ -573,6 +578,29 @@ impl WorkToolHandler for SlackWorkTools {
                         "no such goal for this owner",
                     )),
                 }
+            }
+            WorkToolCall::Correct { goal_id, text } => {
+                let corrected = match crate::supervisor::app_work::correct_for_actor(
+                    &self.pool, &actor, &goal_id, &text,
+                )
+                .await
+                {
+                    Ok(corrected) => corrected,
+                    Err(rejection) => {
+                        // A refused correction reached no goal: the reply must say so.
+                        let code = rejection.code.clone();
+                        update_record(&request.scope, turn, |record| record.rejected.push(code));
+                        return Err(rejection);
+                    }
+                };
+                let revision = corrected
+                    .get("revision")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default();
+                update_record(&request.scope, turn, |record| {
+                    record.corrected.push((goal_id.clone(), revision));
+                });
+                Ok(corrected)
             }
             call => match &self.sessions {
                 Some(sessions) => sessions.execute(call).await,
@@ -659,7 +687,7 @@ fn acceptance_claim() -> &'static Regex {
     static CLAIM: OnceLock<Regex> = OnceLock::new();
     CLAIM.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(registered|accepted|admitted|queued|submitted|created a goal|kicked (it )?off|started (on |the )?work(ing)?|started on it|working on (it|this|that)|i'?m on it|i'?ll get (it|this|that) done)\b|^\W*on it\b|접수|등록(했|됐|되었|완료|해\s*두)|시작(했|할게|하겠|합니다|됐|되었)|진행\s*(했|할게|하겠|합니다|중)",
+            r"(?i)\b(registered|accepted|admitted|queued|submitted|created a goal|kicked (it )?off|started (on |the )?work(ing)?|started on it|working on (it|this|that)|i'?m on it|i'?ll get (it|this|that) done)\b|^\W*on it\b|접수|등록(했|됐|되었|완료|해\s*두)|시작(했|할게|하겠|합니다|됐|되었)|진행\s*(했|할게|하겠|합니다|중(이|입|에))",
         )
         .expect("acceptance pattern compiles")
     })
@@ -680,6 +708,13 @@ pub fn claims_acceptance(text: &str) -> bool {
 ///   its failure and retry status are appended, and unless this turn persisted a goal a body
 ///   claiming acceptance or progress is replaced by that note.
 pub fn render_reply(model: &str, record: &TurnRecord) -> String {
+    // An explicit silence (`NO_REPLY`) is no body: only what the record must say is shown, and
+    // with nothing to say the reply is empty and nothing is posted.
+    let model = if super::reply::is_explicit_silence(model) {
+        ""
+    } else {
+        model
+    };
     let mut persisted = false;
     let mut notes = Vec::new();
     for outcome in &record.outcomes {
@@ -697,7 +732,13 @@ pub fn render_reply(model: &str, record: &TurnRecord) -> String {
     for code in &record.rejected {
         notes.push(format!("The work submission was refused ({code})."));
     }
-    let status_answer = record.status_used || record.cites_owned_goal;
+    for (goal_id, revision) in &record.corrected {
+        notes.push(format!(
+            "Sent to goal {goal_id} as a correction (revision {revision})."
+        ));
+    }
+    let status_answer =
+        record.status_used || record.cites_owned_goal || !record.corrected.is_empty();
     let claims = claims_acceptance(model);
     // A degraded goal exists, so the "nothing was registered" notice would be wrong; its own
     // note takes the claim's place.
@@ -1347,6 +1388,18 @@ pub async fn try_handle(
     )
     .await;
     let text = render_reply(&model, &record);
+    if text.trim().is_empty() {
+        // The supervisor chose silence and the turn left nothing the owner must read: no post.
+        // The owner was answered by it, so the obligation closes as a suppressed silence does.
+        if let Err(error) =
+            crate::supervisor::obligations::mark_answered(pool, "slack", &routed.source_message_id).await
+        {
+            tracing::error!(%error, "silent owner answer was not marked answered");
+        }
+        super::slack_turn::react(&admitted.channel, &admitted.message_ts, "eyes", false).await;
+        super::slack_turn::react(&admitted.channel, &admitted.message_ts, "white_check_mark", true).await;
+        return Some(String::new());
+    }
     let answer = OwnerAnswer {
         channel: &admitted.channel,
         thread: admitted.reply_thread.as_deref(),
@@ -1524,9 +1577,14 @@ mod tests {
         for answer in [
             "I'm working on that answer for you: 42.",
             "현재 진행중인 작업은 없어요.",
+            "진행 중단했어요.",
         ] {
             let shown = render_reply(answer, &nothing);
             assert!(shown.starts_with(answer), "{shown}");
+        }
+        // A status answer that only mentions progress is not an acceptance claim.
+        for answer in ["현재 진행중인 작업은 없어요.", "진행 중단했어요."] {
+            assert!(!claims_acceptance(answer), "{answer}");
         }
         assert_eq!(
             render_reply("I can edit, test and commit in your projects.", &nothing),
@@ -1717,6 +1775,7 @@ mod tests {
         };
         let guard = TurnGuard::register(&scope, actor, None);
         let status = |goal_id: Option<&str>| WorkToolRequest {
+            engine_corrects: false,
             request_id: "req-s".into(),
             scope: scope.clone(),
             turn: Some(guard.generation),
@@ -1741,6 +1800,7 @@ mod tests {
 
         let submitted = tools
             .handle(WorkToolRequest {
+                engine_corrects: false,
                 request_id: "req-w".into(),
                 scope: scope.clone(),
                 turn: Some(guard.generation),
@@ -1761,6 +1821,7 @@ mod tests {
         // A call carrying another turn's token never acts for this turn.
         let foreign = tools
             .handle(WorkToolRequest {
+                engine_corrects: false,
                 turn: Some(guard.generation + 1_000_000),
                 ..status(Some(&goal_id))
             })
@@ -1769,6 +1830,7 @@ mod tests {
         assert_eq!(foreign.code, "SUPERVISOR_WORK_SCOPE");
         let without = tools
             .handle(WorkToolRequest {
+                engine_corrects: false,
                 turn: None,
                 ..status(None)
             })
@@ -1842,11 +1904,21 @@ mod tests {
     const WORK: &str = "Create result.txt containing READY. Run the verifier.";
     const CLAIM: &str = "Done, I registered the task and started work.";
 
+    fn pinned_capabilities() -> Vec<String> {
+        crate::meta::mhc_profile::PINNED_ENGINE_CAPABILITIES
+            .iter()
+            .map(|capability| (*capability).to_owned())
+            .collect()
+    }
+
     /// The retained conversation as a stand-in: it records every turn and owner-ingest call,
     /// and when `submit` is set it calls the typed `submit` work tool the way the engine does.
     struct FakeConversation {
         tools: SlackWorkTools,
         submit: bool,
+        /// What the engine advertised at its handshake: the pinned engine's set unless a test
+        /// says otherwise.
+        capabilities: Vec<String>,
         reply: String,
         fail: AtomicBool,
         error: Mutex<Option<String>>,
@@ -1862,6 +1934,7 @@ mod tests {
             Arc::new(Self {
                 tools: SlackWorkTools::new(pool.clone()),
                 submit,
+                capabilities: pinned_capabilities(),
                 reply: reply.into(),
                 fail: AtomicBool::new(false),
                 error: Mutex::new(None),
@@ -1872,10 +1945,22 @@ mod tests {
             })
         }
 
+        /// A submitting conversation whose engine advertises
+        /// [`crate::meta::mhc_profile::WORK_CORRECT_CAPABILITY`].
+        fn correcting(pool: &SqlitePool, reply: &str) -> Arc<Self> {
+            let mut capabilities = pinned_capabilities();
+            capabilities.push(crate::meta::mhc_profile::WORK_CORRECT_CAPABILITY.to_owned());
+            Arc::new(Self {
+                capabilities,
+                ..Arc::into_inner(Self::new(pool, true, reply)).unwrap()
+            })
+        }
+
         fn with_error(pool: &SqlitePool, error: &str) -> Arc<Self> {
             Arc::new(Self {
                 tools: SlackWorkTools::new(pool.clone()),
                 submit: false,
+                capabilities: pinned_capabilities(),
                 reply: String::new(),
                 fail: AtomicBool::new(false),
                 error: Mutex::new(Some(error.to_owned())),
@@ -1891,6 +1976,7 @@ mod tests {
             Arc::new(Self {
                 tools: SlackWorkTools::new(pool.clone()),
                 submit: false,
+                capabilities: pinned_capabilities(),
                 reply: String::new(),
                 fail: AtomicBool::new(false),
                 error: Mutex::new(None),
@@ -1937,6 +2023,9 @@ mod tests {
             if self.submit {
                 self.tools
                     .handle(WorkToolRequest {
+                        engine_corrects: crate::meta::mhc_profile::engine_corrects(
+                            &self.capabilities,
+                        ),
                         request_id: "req-1".into(),
                         scope: scope.clone(),
                         turn: Some(turn),
@@ -2146,6 +2235,7 @@ mod tests {
         let refused = fake
             .tools
             .handle(WorkToolRequest {
+                engine_corrects: false,
                 request_id: "req-x".into(),
                 scope: ConversationScope {
                     project_id: None,
@@ -2639,33 +2729,8 @@ mod tests {
     #[tokio::test]
     async fn an_owner_mention_in_a_channel_binds_its_thread_and_follow_ups_reuse_it() {
         let (pool, _, _) = owner_pool().await;
-        let config = slack_config(false);
         let fake = FakeConversation::new(&pool, true, "On it.");
-        let conversation: Arc<dyn SupervisorConversation> = fake.clone();
-        let root = mention("UOWNER", "CLED", "7901.000001", WORK);
-        let follow = thread_message(
-            "UOWNER",
-            "CLED",
-            "7901.000002",
-            "7901.000001",
-            "and the tests too",
-        );
-        let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
-        let (first, second) = with_test_api(base, "xoxb-test".into(), async {
-            TEST_CONVERSATION
-                .scope(conversation, async {
-                    let first = admit(&config, &root, "UBOT", false).expect("owner mention");
-                    let first_route = route(&pool, &first).await.expect("owner-led thread");
-                    assert!(handle(&config, &pool, first).await);
-                    let known = crate::chat::slack_turn::known_thread(&pool, &follow).await;
-                    let second = admit(&config, &follow, "UBOT", known).expect("thread reply");
-                    let second_route = route(&pool, &second).await.expect("bound thread");
-                    assert!(handle(&config, &pool, second).await);
-                    (first_route, second_route)
-                })
-                .await
-        })
-        .await;
+        let (first, second, calls) = mention_then_follow_up(&pool, fake.clone(), "CLED", "7901").await;
         assert_eq!(
             bindings(&pool).await,
             vec![("CLED".to_owned(), "7901.000001".to_owned())],
@@ -2675,19 +2740,81 @@ mod tests {
         assert_eq!(first.channel_binding_id, second.channel_binding_id);
         assert_eq!(first.scope, second.scope, "one conversation per thread");
         assert_eq!(fake.turns(), 2, "both owner messages reached the supervisor");
+        // The pinned engine has no way to send a follow-up to the running goal, so the
+        // follow-up is admitted as its own work, as before plan todo 15.
+        assert!(!crate::meta::mhc_profile::engine_corrects(&fake.capabilities));
         assert_eq!(goals(&pool).await, 2, "each owner message admitted its goal");
-        let sources: Vec<String> = sqlx::query_scalar(
-            "SELECT source_message_id FROM supervisor_requests ORDER BY source_message_id",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        assert_eq!(sources, ["CLED/7901.000001", "CLED/7901.000002"]);
+        assert_eq!(thread_sources(&pool).await, ["CLED/7901.000001", "CLED/7901.000002"]);
         let replies = posted(&calls);
         assert_eq!(replies.len(), 2, "{replies:?}");
+        assert!(replies.iter().all(|reply| !reply["text"].as_str().unwrap_or("").contains("SUPERVISOR_GOAL_LIVE")));
         assert!(replies
             .iter()
             .all(|reply| reply["channel"] == "CLED" && reply["thread_ts"] == "7901.000001"));
+    }
+
+    /// Plan todo 15: an engine that can send `correct` gets the follow-up's submit refused
+    /// `SUPERVISOR_GOAL_LIVE` while the thread's goal runs, so it corrects that goal instead;
+    /// no second goal is admitted and the reply shows the refusal.
+    #[tokio::test]
+    async fn an_engine_that_corrects_gets_a_live_thread_follow_up_refused() {
+        let (pool, _, _) = owner_pool().await;
+        let fake = FakeConversation::correcting(&pool, "On it.");
+        let (_, _, calls) = mention_then_follow_up(&pool, fake.clone(), "CLEC", "7902").await;
+        assert_eq!(fake.turns(), 2);
+        assert_eq!(goals(&pool).await, 1, "a follow-up in a live thread admits no second goal");
+        assert_eq!(thread_sources(&pool).await, ["CLEC/7902.000001"]);
+        let replies = posted(&calls);
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert!(
+            replies[1]["text"].as_str().unwrap_or("").contains("SUPERVISOR_GOAL_LIVE"),
+            "{replies:?}"
+        );
+    }
+
+    /// The owner's mention in `channel` at `<ts>.000001`, then a follow-up in its thread, both
+    /// through `fake`. Each test takes its own channel: turns are registered per scope.
+    async fn mention_then_follow_up(
+        pool: &SqlitePool,
+        fake: Arc<FakeConversation>,
+        channel: &str,
+        ts: &str,
+    ) -> (Routed, Routed, Calls) {
+        let config = slack_config(false);
+        let conversation: Arc<dyn SupervisorConversation> = fake;
+        let root_ts = format!("{ts}.000001");
+        let root = mention("UOWNER", channel, &root_ts, WORK);
+        let follow = thread_message(
+            "UOWNER",
+            channel,
+            &format!("{ts}.000002"),
+            &root_ts,
+            "and the tests too",
+        );
+        let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
+        let (first, second) = with_test_api(base, "xoxb-test".into(), async {
+            TEST_CONVERSATION
+                .scope(conversation, async {
+                    let first = admit(&config, &root, "UBOT", false).expect("owner mention");
+                    let first_route = route(pool, &first).await.expect("owner-led thread");
+                    assert!(handle(&config, pool, first).await);
+                    let known = crate::chat::slack_turn::known_thread(pool, &follow).await;
+                    let second = admit(&config, &follow, "UBOT", known).expect("thread reply");
+                    let second_route = route(pool, &second).await.expect("bound thread");
+                    assert!(handle(&config, pool, second).await);
+                    (first_route, second_route)
+                })
+                .await
+        })
+        .await;
+        (first, second, calls)
+    }
+
+    async fn thread_sources(pool: &SqlitePool) -> Vec<String> {
+        sqlx::query_scalar("SELECT source_message_id FROM supervisor_requests ORDER BY source_message_id")
+            .fetch_all(pool)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -3432,5 +3559,131 @@ mod tests {
             text.contains("엔진이 재시작되어 작업이 중단됐습니다: process terminated by SIGKILL"),
             "posted reply must contain the interruption notice and restart reason, got: {text}"
         );
+    }
+
+
+    /// Plan todo 15: `NO_REPLY` from the supervisor posts nothing in Slack, and a turn that
+    /// must still report something (a refused submit) shows that note without the token.
+    #[tokio::test]
+    async fn a_no_reply_turn_posts_nothing_in_slack() {
+        let (pool, _, _) = owner_pool().await;
+        let config = slack_config(false);
+        let fake = FakeConversation::new(&pool, false, "NO_REPLY");
+        let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+        let admitted = admit(&config, &dm("UOWNER", "D15", "7115.000001", "ok thanks"), "UBOT", false)
+            .expect("the owner DM is admitted");
+        let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
+        let handled = with_test_api(base, "xoxb-test".into(), async {
+            TEST_CONVERSATION
+                .scope(conversation, async { handle(&config, &pool, admitted.clone()).await })
+                .await
+        })
+        .await;
+        assert!(handled, "the supervisor owned the message");
+        assert_eq!(fake.turns(), 1);
+        assert!(posted(&calls).is_empty(), "{:?}", posted(&calls));
+        let unanswered: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM owner_answer_obligations WHERE answered_at IS NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(unanswered, 0, "a silence answers the owner");
+
+        assert_eq!(render_reply("NO_REPLY", &TurnRecord::default()), "");
+        let refused = TurnRecord {
+            rejected: vec!["SUPERVISOR_GOAL_LIVE".into()],
+            ..TurnRecord::default()
+        };
+        let shown = render_reply("NO_REPLY", &refused);
+        assert!(!shown.contains("NO_REPLY"), "{shown}");
+        assert!(shown.contains("refused (SUPERVISOR_GOAL_LIVE)"), "{shown}");
+    }
+
+    /// Plan todo 15: the owner's follow-up in a Slack thread corrects the running goal through
+    /// the same request service as the app (`correct_goal`): the revision moves, the record
+    /// names the correction, and the reply says where it went instead of claiming nothing ran.
+    #[tokio::test]
+    async fn a_slack_follow_up_corrects_the_running_goal() {
+        let (pool, _, _) = owner_pool().await;
+        let tools = SlackWorkTools::new(pool.clone());
+        let scope = ConversationScope {
+            project_id: None,
+            channel_key: "slack:T1:UBOT:D16:".into(),
+        };
+        let actor = |id: &str, body: &str| ActorContext {
+            principal: OWNER.into(),
+            source_adapter: ChannelProvider::Slack,
+            source_message_id: id.into(),
+            source_body: body.into(),
+            original_body: None,
+            channel_binding_id: None,
+            choices: OwnerChoices::default(),
+        };
+        let first = TurnGuard::register(&scope, actor("D16/1.1", WORK), None);
+        let submitted = tools
+            .handle(WorkToolRequest {
+                engine_corrects: false,
+                request_id: "req-w".into(),
+                scope: scope.clone(),
+                turn: Some(first.generation),
+                call: WorkToolCall::Submit {
+                    title: "Write result.txt".into(),
+                    requirements: vec!["result.txt contains READY".into()],
+                    worker: WorkerPreference::Any,
+                    project: None,
+                    cwd: None,
+                },
+            })
+            .await
+            .unwrap();
+        drop(first);
+        let goal_id = submitted["receipt"]["goal_id"].as_str().unwrap().to_owned();
+        let follow = TurnGuard::register(&scope, actor("D16/1.2", "Use DONE instead of READY"), None);
+        let corrected = tools
+            .handle(WorkToolRequest {
+                engine_corrects: false,
+                request_id: "req-c".into(),
+                scope: scope.clone(),
+                turn: Some(follow.generation),
+                call: WorkToolCall::Correct {
+                    goal_id: goal_id.clone(),
+                    text: "Use DONE instead of READY".into(),
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(corrected["revision"], 2);
+        let record = follow.record();
+        assert_eq!(record.corrected, vec![(goal_id.clone(), 2)]);
+        assert_eq!(goals(&pool).await, 1);
+        let shown = render_reply("Passed it on.", &record);
+        assert!(shown.starts_with("Passed it on."), "{shown}");
+        assert!(shown.contains(&format!("Sent to goal {goal_id} as a correction (revision 2).")), "{shown}");
+        assert!(!shown.contains(NO_GOAL_NOTICE), "{shown}");
+        drop(follow);
+
+        // A refused correction reached no goal: the record keeps its code, so the reply shows
+        // the refusal instead of the model's claim alone.
+        let refused_turn = TurnGuard::register(&scope, actor("D16/1.3", "Also log it"), None);
+        let refused = tools
+            .handle(WorkToolRequest {
+                engine_corrects: false,
+                request_id: "req-n".into(),
+                scope: scope.clone(),
+                turn: Some(refused_turn.generation),
+                call: WorkToolCall::Correct {
+                    goal_id: "goal-missing".into(),
+                    text: "Also log it".into(),
+                },
+            })
+            .await
+            .unwrap_err();
+        let record = refused_turn.record();
+        assert_eq!(record.rejected, vec![refused.code.clone()]);
+        assert!(record.corrected.is_empty());
+        let shown = render_reply("Sent it to the running work.", &record);
+        assert!(shown.contains(&format!("refused ({})", refused.code)), "{shown}");
+        assert_eq!(goal_of(&pool, &goal_id).await.unwrap().unwrap().revision, 2);
     }
 }

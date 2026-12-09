@@ -314,6 +314,45 @@ describe("pending approvals in the section", () => {
   });
 });
 
+describe("broad grant approvals in the section", () => {
+  it("names a domain grant in words and sends scripts on every website to the full card", async () => {
+    const store = makeStore();
+    addTab(store, "docs", { title: "Docs", agentControlled: true });
+    host.overview = overview([
+      { id: "d1", kind: "originGrant", controller: controllerId, origin: "https://*.example.com:443", breadth: "domain", scopes: ["read"], expiresInMs: 60_000 },
+      { id: "e1", kind: "originGrant", controller: controllerId, origin: "*", breadth: "allSites", scopes: ["eval"], expiresInMs: 60_000 },
+    ]);
+    const view = await mountSurfaces(store, "docs");
+
+    const rows = await view.findAllByTestId("maho-agent-task-approval");
+    expect(rows[0]).toHaveTextContent("example.com and all its subdomains");
+    expect(within(rows[0]).getByRole("button", { name: "Approve" })).toBeInTheDocument();
+    expect(rows[1]).toHaveTextContent("every website");
+    expect(within(rows[1]).queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(within(rows[1]).getByTestId("maho-agent-eval-all-on-card")).toBeInTheDocument();
+    fireEvent.click(within(rows[1]).getByRole("button", { name: "Deny" }));
+    await vi.waitFor(() => expect(host.resolve).toHaveBeenCalledWith("e1", "deny"));
+  });
+});
+
+describe("session approval for native capabilities", () => {
+  it("sends approveForSession from the section and offers it only for native capabilities", async () => {
+    const store = makeStore();
+    addTab(store, "docs", { title: "Docs", agentControlled: true });
+    host.overview = overview([
+      { id: "a1", kind: "nativeCapability", controller: controllerId, tool: "browser.focus", expiresInMs: 60_000 },
+      { id: "a2", kind: "originGrant", controller: controllerId, origin: "https://docs.example.com", scopes: ["read"], expiresInMs: 60_000 },
+    ]);
+    const view = await mountSurfaces(store, "docs");
+
+    const rows = await view.findAllByTestId("maho-agent-task-approval");
+    expect(rows).toHaveLength(2);
+    expect(within(rows[1]).queryByRole("button", { name: "Allow for this session" })).toBeNull();
+    fireEvent.click(within(rows[0]).getByRole("button", { name: "Allow for this session" }));
+    await vi.waitFor(() => expect(host.resolve).toHaveBeenCalledWith("a1", "approveForSession"));
+  });
+});
+
 describe("structured IPC failures", () => {
   it("surfaces { code } from a failed take over without reading the message", async () => {
     const store = makeStore();

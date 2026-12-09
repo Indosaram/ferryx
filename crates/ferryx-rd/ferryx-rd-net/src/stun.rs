@@ -103,7 +103,7 @@ fn resolve_ipv4(server: &str) -> Result<SocketAddr, StunError> {
         .ok_or(StunError::NoAddress)
 }
 
-fn binding_request(transaction_id: [u8; 12]) -> [u8; HEADER_SIZE] {
+pub(crate) fn binding_request(transaction_id: [u8; 12]) -> [u8; HEADER_SIZE] {
     let mut request = [0_u8; HEADER_SIZE];
     request[..2].copy_from_slice(&BINDING_REQUEST.to_be_bytes());
     request[4..8].copy_from_slice(&MAGIC_COOKIE.to_be_bytes());
@@ -111,7 +111,7 @@ fn binding_request(transaction_id: [u8; 12]) -> [u8; HEADER_SIZE] {
     request
 }
 
-fn parse_binding_response(data: &[u8], transaction_id: [u8; 12]) -> Result<SocketAddr, StunError> {
+pub(crate) fn parse_binding_response(data: &[u8], transaction_id: [u8; 12]) -> Result<SocketAddr, StunError> {
     if data.len() < HEADER_SIZE {
         return Err(StunError::Invalid("truncated header"));
     }

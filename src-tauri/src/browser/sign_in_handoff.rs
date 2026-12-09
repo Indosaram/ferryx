@@ -762,6 +762,7 @@ mod tests {
             version: "1".into(),
             previous: None,
             inactive: inactive.map(str::to_string),
+            inactive_detail: None,
         };
         assert_eq!(
             EngineAvailability::from_status(&installed(None)),

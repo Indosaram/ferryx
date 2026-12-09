@@ -86,6 +86,13 @@ struct Harness {
 
 impl Harness {
     fn new(direct: bool) -> Self {
+        Self::with(direct, false)
+    }
+
+    /// `relay`: the stream is reported as the relay transport, and the host's media socket
+    /// listens on every interface as the daemon-embedded host's does, so the session can move
+    /// its media to a direct UDP path.
+    fn with(direct: bool, relay: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
         let state = {
@@ -114,7 +121,7 @@ impl Harness {
         let keyframe_bytes = fixture.split_whitespace().map(|hex| u8::from_str_radix(hex, 16).unwrap()).collect();
         let config = HostConfig {
             tcp_addr: "127.0.0.1:0".parse().unwrap(),
-            udp_addr: "127.0.0.1:0".parse().unwrap(),
+            udp_addr: if relay { "0.0.0.0:0" } else { "127.0.0.1:0" }.parse().unwrap(),
             bootstrap_pin: None,
             pairing_window: BOUND,
             pairing_store: host_store,
@@ -189,8 +196,13 @@ impl Harness {
                 let tcp_port = listener.local_addr().unwrap().port();
                 let udp_port = udp.local_addr().unwrap().port();
                 let (bridge_stop, stopped) = tokio::sync::watch::channel(false);
+                let transport = if relay {
+                    RdBridgeTransport::Relay
+                } else {
+                    RdBridgeTransport::Direct { epoch, dgram_channel_id: channel_id }
+                };
                 let bridge = tokio::spawn(transport::start_bridge(listener, udp, RdStreamConnection {
-                    socket, transport: RdBridgeTransport::Direct { epoch, dgram_channel_id: channel_id },
+                    socket, transport,
                 }, transport::StreamSource {
                     client: Arc::new(MachineClient::new()),
                     service: PairedHostService::open(dir.path().join("client")),
@@ -317,6 +329,39 @@ fn direct_quic_decodes_video_records_telemetry_and_queues_headless_pcm() {
     h.media_ready("quic_datagram");
     assert_eq!(h.host_mux.len(), 1);
     assert_eq!(h.client_mux.len(), 1);
+    h.shutdown();
+}
+
+/// A session on the relay stream (gateway route, WebSocket bridge, loopback endpoints on both
+/// ends) moves its media to a direct UDP path by itself and keeps decoding there. The relay
+/// server between the two WebSocket ends only forwards the stream's bytes, so it is left out.
+#[test]
+fn relay_stream_session_moves_media_to_a_direct_udp_path() {
+    if ferryx_rd_net::direct_path::local_ipv4_candidates().is_empty() {
+        eprintln!("skipped: no non-loopback IPv4 interface");
+        return;
+    }
+    let mut h = Harness::with(false, true);
+    h.media_ready("ws_relay");
+    let deadline = Instant::now() + BOUND;
+    while !h.session.direct_path_active() {
+        assert!(Instant::now() < deadline, "no direct path within bound");
+        // Draining keeps the viewer channel flowing while the switch happens.
+        let _ = h.frames.recv_timeout(Duration::from_millis(20));
+    }
+    // Past the client's two-second verification window the path is still direct, and the
+    // viewer keeps decoding video that now arrives on it.
+    let verified = Instant::now() + Duration::from_millis(2500);
+    let mut video_after = 0;
+    while Instant::now() < verified {
+        if let Ok(bytes) = h.frames.recv_timeout(Duration::from_millis(50)) {
+            if bytes[0] == wire::FRAME_KIND_VIDEO {
+                video_after += 1;
+            }
+        }
+    }
+    assert!(h.session.direct_path_active(), "the direct path held past verification");
+    assert!(video_after > 10, "video decoded on the direct path ({video_after} frames)");
     h.shutdown();
 }
 

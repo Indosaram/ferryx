@@ -228,20 +228,24 @@ export function useShortcutPreset(isMac: boolean = isMacShortcutPlatform()) {
   return { preset, setPreset };
 }
 
+/** Per action: one binding, or a preset's primary binding followed by its aliases; null unbinds. */
+export type NativeShortcutTable = Partial<Record<ShortcutActionId, ShortcutBinding | readonly ShortcutBinding[] | null>>;
+
 /**
- * The table native key sources receive: the preset's primary bindings as overrides, with the
+ * The table native key sources receive (keys.rs `NativeOverrides`): the preset's bindings, each
+ * entry with aliases sent as `[binding, ...aliases]` so every alias stays live natively, with the
  * user's sparse overrides on top. On macOS, or with the `default` preset, it is the overrides alone.
  */
 export function nativeShortcutTableFor(
   overrides: ShortcutOverrides,
   preset: ShortcutPreset,
   isMac: boolean = isMacShortcutPlatform(),
-): ShortcutOverrides {
+): NativeShortcutTable {
   const layer = shortcutPresetLayer(preset, isMac);
   if (!layer) return overrides;
-  const table: ShortcutOverrides = {};
+  const table: NativeShortcutTable = {};
   for (const [id, entry] of Object.entries(layer)) {
-    if (entry) table[id as ShortcutActionId] = entry.binding;
+    if (entry) table[id as ShortcutActionId] = entry.aliases?.length ? [entry.binding, ...entry.aliases] : entry.binding;
   }
   return { ...table, ...overrides };
 }

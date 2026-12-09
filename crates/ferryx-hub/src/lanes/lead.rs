@@ -62,12 +62,20 @@ pub async fn owner_dm_lead(
 }
 
 /// Resolves the lead once per process like omo's boot (`set_default_lead`): the owner DM
-/// session, else `fallback`. Every caller after the first gets the same key.
+/// session, else `fallback`. Every caller after the first gets the same key. A Telegram
+/// `fallback` (a Telegram home: the owner's private chat) is the lead itself, unless
+/// `OMON_LANE_DEFAULT_LEAD` names another: there is no Slack DM to look up or open.
 pub async fn resolve(pool: &SqlitePool, owner: &str, fallback: &str) -> String {
     static RESOLVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _once = RESOLVING.lock().await;
     if let Some(lead) = DEFAULT_LEAD.get() {
         return lead.clone();
+    }
+    let configured = crate::hub_env::var("OMON_LANE_DEFAULT_LEAD").ok();
+    if let Some(lead) = telegram_home_lead(fallback, configured.as_deref()) {
+        tracing::info!(lead = %lead, "the owner's Telegram chat is the lead");
+        set_default_lead(lead.clone());
+        return lead;
     }
     #[cfg_attr(not(feature = "hub-slack"), allow(unused_mut))]
     let mut lead = owner_dm_lead(pool, owner, None).await;
@@ -90,6 +98,22 @@ pub async fn resolve(pool: &SqlitePool, owner: &str, fallback: &str) -> String {
             fallback.to_owned()
         }
     }
+}
+
+/// The lead of a Telegram home, without any Slack lookup: `configured`
+/// (`OMON_LANE_DEFAULT_LEAD`) when set, else `fallback`. `None` when `fallback` is not a
+/// Telegram session.
+fn telegram_home_lead(fallback: &str, configured: Option<&str>) -> Option<String> {
+    SessionKey::from_storage_key(fallback)
+        .ok()
+        .filter(|key| key.platform.eq_ignore_ascii_case(crate::chat::telegram::PLATFORM))?;
+    Some(
+        configured
+            .map(str::trim)
+            .filter(|lead| !lead.is_empty())
+            .unwrap_or(fallback)
+            .to_owned(),
+    )
 }
 
 /// The newest stored Slack DM session of the owner.
@@ -137,6 +161,17 @@ pub async fn report_target(pool: &SqlitePool, lead: &SessionKey) -> Option<Sessi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_telegram_home_leads_with_its_own_chat_and_never_looks_for_a_slack_dm() {
+        let telegram = SessionKey::new("telegram", None::<String>, "4242", None::<String>, "4242").storage_key();
+        assert_eq!(telegram_home_lead(&telegram, None).as_deref(), Some(telegram.as_str()));
+        assert_eq!(telegram_home_lead(&telegram, Some("  ")).as_deref(), Some(telegram.as_str()));
+        assert_eq!(telegram_home_lead(&telegram, Some("lead-x")).as_deref(), Some("lead-x"));
+        let slack = SessionKey::new("slack", None::<String>, "D1", None::<String>, "U1").storage_key();
+        assert_eq!(telegram_home_lead(&slack, None), None);
+        assert_eq!(telegram_home_lead("meta", None), None);
+    }
 
     #[tokio::test]
     async fn the_lead_is_the_owner_dm_omo_keeps() {

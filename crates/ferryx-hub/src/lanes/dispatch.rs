@@ -605,8 +605,6 @@ enum CronDisposition {
 fn owner_dm_worthy(kind: &str, body: &str) -> bool {
     match kind {
         "inbox_urgent" | "owner_reply_failed" | "dead" | "launch_failed" | "startup_error" => true,
-        // The kibitzer already judged that the owner should act now.
-        "kibitzer" => true,
         "cron_problem" => body.contains("needs_owner"),
         _ => false,
     }
@@ -869,7 +867,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_kibitzer_wake_reaches_the_owner_dm_without_a_second_judgment() {
+    async fn a_kibitzer_wake_is_admitted_without_a_second_judgment() {
         let pool = crate::storage::memory().await.unwrap();
         let dm = SessionKey::new("slack", None::<String>, "D0DM", None::<String>, "U0OWNER")
             .with_bot_id("U0BOT")

@@ -807,6 +807,20 @@ export type TabSplitEdge = "left" | "right" | "top" | "bottom";
 /** A backend session spawned by the caller before opening its tab. The daemon epoch and
  *  incarnation are required for the pane's durable attach tuple, so callers must pass the
  *  identity reported by the detailed spawn rather than a bare session id. */
+/** The setup step of a just-created worktree: the command, and the startup that runs it. */
+export type WorktreeSetupSpawn = {
+  command: string;
+  /** `null` when the daemon refused the startup kind and the command is typed instead. */
+  startup: SpawnTerminalRequest["startup"];
+};
+
+export type NewWorktreeTab = {
+  tabId: string | null;
+  /** Backend session of the tab spawned for this call; null when an existing tab was reused. */
+  createdBackendSessionId: string | null;
+  typeSetupCommand: boolean;
+};
+
 export type PreSpawnedBackend = {
   sessionId: string;
   agentType?: string;
@@ -903,6 +917,8 @@ export type WorkspaceAction =
       tabId: string;
       leafId: string;
     }
+  /** The host ended this browser session: drop every pane and tab that shows it, in any layout. */
+  | { type: "BROWSER_SESSION_GONE"; browserId: string }
   | { type: "FOCUS_PANE"; tabId: string; leafId: string }
   | { type: "SET_PANE_VIEW"; tabId: string; leafId: string; view: PaneView }
   | {
@@ -1594,7 +1610,7 @@ export function useWorkspaceStore({
   }, [dispatch, dispatchToOwner]);
 
   const createSpawnedTab = useCallback(
-    async (worktree: Worktree, label?: string, backendOverride?: PreSpawnedBackend, shell?: string) => {
+    async (worktree: Worktree, label?: string, backendOverride?: PreSpawnedBackend, shell?: string, setup?: WorktreeSetupSpawn) => {
       await services.ensureTerminalEvents();
       // The detailed spawn is the only one that reports the session's incarnation and the daemon
       // epoch, and a pane without an incarnation can never form the durable seven-field attach
@@ -1615,6 +1631,7 @@ export function useWorkspaceStore({
             worktree: worktreeIdentity(worktree),
             cwd: worktree.path,
             shell,
+            ...(setup?.startup ? { startup: setup.startup } : {}),
             ...initialGridFields(grid),
           });
           backendSessionId = detailed.sessionId;
@@ -1626,6 +1643,7 @@ export function useWorkspaceStore({
             worktree: worktreeIdentity(worktree),
             cwd: worktree.path,
             shell,
+            ...(setup?.startup ? { startup: setup.startup } : {}),
             ...initialGridFields(grid),
           });
         }
@@ -1640,6 +1658,7 @@ export function useWorkspaceStore({
         worktree: worktreeIdentity(worktree),
         backendSessionId,
         ...(backendOverride?.agentType ? { agentType: backendOverride.agentType } : {}),
+        ...(setup ? { setupCommand: setup.command } : {}),
         ...(daemonEpoch !== null ? { daemonEpoch } : {}),
         ...(incarnation !== null ? { incarnation } : {}),
         ...(backendOverride?.attemptGeneration !== undefined
@@ -1673,8 +1692,15 @@ export function useWorkspaceStore({
     [services, workspaceId],
   );
 
-  const openTab = useCallback(
-    async (worktree: Worktree, label?: string, backendOverride?: PreSpawnedBackend, shell?: string, view?: PaneView) => {
+  const openTabBinding = useCallback(
+    async (
+      worktree: Worktree,
+      label?: string,
+      backendOverride?: PreSpawnedBackend,
+      shell?: string,
+      view?: PaneView,
+      setup?: WorktreeSetupSpawn,
+    ): Promise<{ tabId: string; backendSessionId: string | null } | null> => {
       const capturedWorktreePath = worktree.path;
       switchDebug("terminal.open.start", {
         workspaceId,
@@ -1683,7 +1709,7 @@ export function useWorkspaceStore({
         sessionCount: Object.keys(stateRef.current.sessions).length,
         backendOverride: backendOverride?.sessionId ?? null,
       });
-      const binding = await createSpawnedTab(worktree, label, backendOverride, shell);
+      const binding = await createSpawnedTab(worktree, label, backendOverride, shell, setup);
       // The active project can change while the spawn is in flight; landing this
       // tab now would inject one project's worktree into another's state, and
       // dropping it silently would orphan the backend PTY we just created.
@@ -1696,7 +1722,7 @@ export function useWorkspaceStore({
             }
             dispatchToOwner({ type: "ADD_TAB_WITH_SESSION", ...binding, targetWorktreePath: capturedWorktreePath, view }, workspaceId);
             dispatchToOwner({ type: "SELECT_WORKTREE", path: capturedWorktreePath }, workspaceId);
-            return binding.tab.id;
+            return { tabId: binding.tab.id, backendSessionId: binding.session.backendSessionId };
           }
         }
         switchDebug("terminal.open.discarded", {
@@ -1723,9 +1749,15 @@ export function useWorkspaceStore({
         backendSessionId: binding.session.backendSessionId,
         tabCount: stateRef.current.layout.tabs.length,
       });
-      return binding.tab.id;
+      return { tabId: binding.tab.id, backendSessionId: binding.session.backendSessionId };
     },
     [createSpawnedTab, dispatch, dispatchToOwner, services, workspaceId],
+  );
+
+  const openTab = useCallback(
+    async (worktree: Worktree, label?: string, backendOverride?: PreSpawnedBackend, shell?: string, view?: PaneView) =>
+      (await openTabBinding(worktree, label, backendOverride, shell, view))?.tabId ?? null,
+    [openTabBinding],
   );
 
   /**
@@ -2053,7 +2085,8 @@ export function useWorkspaceStore({
   );
 
   const ensureTabForWorktreeOnce = useCallback(
-    async (worktree: Worktree, options?: { allowCreate?: boolean }) => {
+    async (worktree: Worktree, options?: { allowCreate?: boolean; openNew?: (worktree: Worktree) => Promise<string | null> }) => {
+      const openNew = options?.openNew ?? ((target: Worktree) => openTab(target));
       const allowCreate = options?.allowCreate ?? true;
       const restoreStatus = getWorkspaceRestoreStatus(workspaceId);
       const isRestoring = restoreStatus === "loading";
@@ -2150,7 +2183,7 @@ export function useWorkspaceStore({
         });
         const adoptedActive = await tryAdoptRunningSession();
         if (adoptedActive !== null) return adoptedActive;
-        return openTab(worktree);
+        return openNew(worktree);
       }
 
       const selectWorktreeImmediately = () => {
@@ -2222,7 +2255,7 @@ export function useWorkspaceStore({
       });
       const adoptedNew = await tryAdoptRunningSession();
       if (adoptedNew !== null) return adoptedNew;
-      return openTab(worktree);
+      return openNew(worktree);
     },
     [adoptBackendSession, dispatch, openTab, services, workspaceId],
   );
@@ -2245,6 +2278,46 @@ export function useWorkspaceStore({
       return pending;
     },
     [ensureTabForWorktreeOnce, workspaceId],
+  );
+
+  /**
+   * Like `ensureTabForWorktree`, for a worktree that was just created: only when a new tab is
+   * spawned does that shell get the setup step, and the new tab's backend session id is returned.
+   * An adopted, parked or existing tab gets nothing and reports `createdBackendSessionId: null`.
+   * `typeSetupCommand` is true when the daemon refused the startup and the shell is plain.
+   */
+  const ensureTabForNewWorktree = useCallback(
+    async (worktree: Worktree, setup: WorktreeSetupSpawn): Promise<NewWorktreeTab> => {
+      let createdBackendSessionId: string | null = null;
+      let typeSetupCommand = false;
+      const key = `${workspaceId}\u0000${worktree.path}\u0000true`;
+      const inFlight = ensureInFlightRef.current;
+      const existing = inFlight.get(key);
+      if (existing) return { tabId: await existing, createdBackendSessionId, typeSetupCommand };
+      const pending = ensureTabForWorktreeOnce(worktree, {
+        openNew: async (target) => {
+          let opened;
+          try {
+            opened = await openTabBinding(target, undefined, undefined, undefined, undefined, setup);
+          } catch (error) {
+            // An older daemon refuses the startup kind: spawn a plain shell and let the caller
+            // type the command, as an agent launch does.
+            if (!setup.startup || toIpcError(error).code !== "UNSUPPORTED") throw error;
+            typeSetupCommand = true;
+            opened = await openTabBinding(target, undefined, undefined, undefined, undefined, { ...setup, startup: null });
+          }
+          createdBackendSessionId = opened?.backendSessionId ?? null;
+          return opened?.tabId ?? null;
+        },
+      });
+      inFlight.set(key, pending);
+      const release = () => {
+        if (inFlight.get(key) === pending) inFlight.delete(key);
+      };
+      void pending.then(release, release);
+      return { tabId: await pending, createdBackendSessionId, typeSetupCommand };
+    },
+    [ensureTabForWorktreeOnce, openTabBinding, workspaceId],
   );
 
   const splitPane = useCallback(
@@ -3066,7 +3139,7 @@ export function useWorkspaceStore({
   }, []);
 
   const createBrowserTab = useCallback(
-    async (url = "http://localhost:3000", label?: string, options?: { worktreePath?: string; profileId?: string; browserId?: string; opener?: { browserId: string; handle: string } }) => {
+    async (url = "http://localhost:3000", label?: string, options?: { worktreePath?: string; profileId?: string; browserId?: string; opener?: { browserId: string; handle: string }; background?: boolean }) => {
       const capturedWorktreePath = options?.worktreePath ?? stateRef.current.activeWorktreePath ?? undefined;
       const targetWorktree = capturedWorktreePath
         ? stateRef.current.worktrees.find((wt) => wt.path === capturedWorktreePath)
@@ -3121,7 +3194,13 @@ export function useWorkspaceStore({
         worktreePath: targetWorktree?.path,
       };
 
-      dispatch({ type: "ADD_TAB_WITH_SESSION", tab: browserTab, targetWorktreePath: capturedWorktreePath });
+      dispatch({
+        type: "ADD_TAB_WITH_SESSION",
+        tab: browserTab,
+        targetWorktreePath: capturedWorktreePath,
+        // A background tab (middle-click) lands in the strip without taking focus.
+        activate: options?.background ? false : undefined,
+      });
       return tabId;
     },
     [dispatch, workspaceId],
@@ -3314,6 +3393,7 @@ export function useWorkspaceStore({
     (
       browserState: BrowserState | BrowserSessionCreatedPayload["browser"],
       targetWorkspaceId?: string | null,
+      options?: { activate?: boolean },
     ): string | null => {
       const allTabs = [
         ...stateRef.current.layout.tabs,
@@ -3362,7 +3442,7 @@ export function useWorkspaceStore({
         worktreePath: targetWorktree?.path,
       };
 
-      dispatch({ type: "ADD_TAB_WITH_SESSION", tab: browserTab, targetWorktreePath });
+      dispatch({ type: "ADD_TAB_WITH_SESSION", tab: browserTab, targetWorktreePath, activate: options?.activate });
       return tabId;
     },
     [dispatch],
@@ -3550,6 +3630,7 @@ export function useWorkspaceStore({
     navigateBrowserTab: navigateBrowserTabAction,
     reloadBrowserTab: reloadBrowserTabAction,
     ensureTabForWorktree,
+    ensureTabForNewWorktree,
     openWorkspacePortInBrowser,
     ensureSessionBackends,
     dispatchWorkspaceAction: dispatch,
@@ -4713,6 +4794,35 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       const activityBySessionId = { ...(state.activityBySessionId ?? {}) };
       delete activityBySessionId[closingSessionId];
       return { ...candidateState, sessions, activityBySessionId };
+    }
+    case "BROWSER_SESSION_GONE": {
+      // Only browser leaves showing this session go. A terminal pane in the same tab keeps its
+      // session (no PTY is closed here), and a tab left with no pane at all is closed outright,
+      // pinned or not: a pinned tab with no session would only be a blank pane.
+      let next = state;
+      const layouts = [state.layout, ...Object.values(state.worktreeLayouts ?? {})];
+      for (const layout of layouts) {
+        for (const tab of layout.tabs) {
+          const leafIds = browserLeafIdsForTab(layout, tab.id, action.browserId);
+          const ownsSession = tab.kind === "browser" && tab.browserId === action.browserId;
+          if (leafIds.length === 0 && !ownsSession) continue;
+          const tabLayout = layout.layoutsByTabId[tab.id];
+          const remaining = tabLayout ? collectLeafIds(tabLayout.root).filter((leafId) => !leafIds.includes(leafId)) : [];
+          // A legacy browser tab may name the session without a browser leaf: it closes only when
+          // no terminal pane would go with it.
+          const holdsTerminal = leafIds.length === 0 && getTabSessionIdsForLayout(layout, tab.id).size > 0;
+          if (remaining.length === 0 || (leafIds.length === 0 && !holdsTerminal)) {
+            next = workspaceReducer(next, { type: "CLOSE_TAB", tabId: tab.id });
+            continue;
+          }
+          next = updateLayoutHoldingTab(next, tab.id, (current) => {
+            let updated = current;
+            for (const leafId of leafIds) updated = layoutReducer(updated, { type: "CLOSE_PANE", tabId: tab.id, leafId });
+            return ownsSession ? retypeTabToSurvivingPane(updated, tab.id) : updated;
+          });
+        }
+      }
+      return next;
     }
     case "CLOSE_TAB": {
       const closingSessionIds = getTabSessionIds(state, action.tabId);
@@ -6019,6 +6129,55 @@ function isSessionReferencedOutsideTab(state: WorkspaceState, sessionId: string,
 
 function isSessionReferenced(state: WorkspaceState, sessionId: string): boolean {
   return getAllTabs(state).some((tab) => getTabSessionIds(state, tab.id).has(sessionId));
+}
+
+/** The leaves of `tabId`'s pane tree that show `browserId`. */
+function browserLeafIdsForTab(layout: LayoutState, tabId: string, browserId: string): string[] {
+  const tabLayout = layout.layoutsByTabId[tabId];
+  if (!tabLayout) return [];
+  return collectLeafIds(tabLayout.root).filter((leafId) => {
+    const content = tabLayout.contentsByLeafId?.[leafId];
+    return content?.kind === "browser" && (content.browser?.browserId ?? content.browserId) === browserId;
+  });
+}
+
+/** Applies `update` to whichever layout (on screen or parked) holds `tabId`. */
+function updateLayoutHoldingTab(
+  state: WorkspaceState,
+  tabId: string,
+  update: (layout: LayoutState) => LayoutState,
+): WorkspaceState {
+  if (state.layout.tabs.some((tab) => tab.id === tabId)) return { ...state, layout: update(state.layout) };
+  const entry = Object.entries(state.worktreeLayouts ?? {}).find(([, layout]) => layout.tabs.some((tab) => tab.id === tabId));
+  if (!entry) return state;
+  return { ...state, worktreeLayouts: { ...state.worktreeLayouts, [entry[0]]: update(entry[1]) } };
+}
+
+/**
+ * A browser tab whose own session is gone but which still holds other panes becomes a tab of a
+ * surviving pane, so nothing keeps naming the dead browser id: the focused pane when it has a tab
+ * type, else a terminal pane, else any other typed pane. A `dag` pane has no tab type, so a tab
+ * left with only those keeps its shell with the browser id cleared, which restore skips.
+ */
+function retypeTabToSurvivingPane(layout: LayoutState, tabId: string): LayoutState {
+  const tabLayout = layout.layoutsByTabId[tabId];
+  const tab = layout.tabs.find((candidate) => candidate.id === tabId);
+  if (!tabLayout || !tab) return layout;
+  const leafIds = collectLeafIds(tabLayout.root);
+  const typedTabForLeaf = (leafId: string) => {
+    const sessionId = tabLayout.sessionIdsByLeafId[leafId] ?? "";
+    // Absent content is a terminal pane: layouts saved before panes carried content only name sessions.
+    const content = tabLayout.contentsByLeafId?.[leafId] ?? (sessionId ? createTerminalPaneContent(sessionId) : undefined);
+    return { content, tab: createTabForPaneContent(tab.id, tab.label, content, sessionId, { pinned: tab.pinned }) };
+  };
+  const candidates = leafIds.map(typedTabForLeaf);
+  const focused = tabLayout.activeLeafId ? candidates[leafIds.indexOf(tabLayout.activeLeafId)] : undefined;
+  const retyped = focused?.tab
+    ?? candidates.find((candidate) => candidate.content?.kind === "terminal" && candidate.tab)?.tab
+    ?? candidates.find((candidate) => candidate.tab)?.tab
+    ?? (tab.kind === "browser" ? { ...tab, browserId: "" } : null);
+  if (!retyped) return layout;
+  return { ...layout, tabs: layout.tabs.map((candidate) => (candidate.id === tabId ? retyped : candidate)) };
 }
 
 function getBrowserIdForTab(layout: LayoutState, tabId: string, paneBrowserId?: string): string | undefined {

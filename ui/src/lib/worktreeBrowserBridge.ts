@@ -52,7 +52,7 @@ export type OpenBrowserInWorktreeSplitInput = {
 /** The store a bridge call works on; defaults to the global singleton at the call site. */
 export type BridgeStore = Pick<
   BrowserStore,
-  "getState" | "upsertTab" | "attachSplit" | "detachSplit" | "detachAllForWorkspace" | "closeTab" | "touch"
+  "getState" | "upsertTab" | "attachSplit" | "detachSplit" | "detachAllForWorkspace" | "closeTab" | "setSuspended" | "touch"
 >;
 
 /**
@@ -116,6 +116,21 @@ export function closeBrowserSessionFromSplit(
 }
 
 /**
+ * The host ended a session the person did not close (an agent or the CLI closed it, its page
+ * called `window.close()`, or its engine went away). A pinned or favorite row is something the
+ * person curated, so it is unloaded the way its own row button unloads it, and comes back on the
+ * next click. A Today row leaves the sidebar and is archived as host-closed, never as the
+ * person's own close. Returns whether a row was suspended or removed.
+ */
+export function releaseHostClosedBrowserSession(browserId: string, store: BridgeStore): boolean {
+  store.detachSplit(browserId);
+  const tab = store.getState().tabs[browserId];
+  if (!tab) return false;
+  if (tab.section === "pinned" || tab.section === "favorite") return store.setSuspended(browserId, true).ok;
+  return store.closeTab(browserId, { reason: "host-closed" }).ok;
+}
+
+/**
  * Worktree deletion: only the split references for that workspace go. Tabs survive so the user
  * keeps every page in Browser mode after the worktree is gone.
  */
@@ -158,6 +173,8 @@ export function adoptCliBrowserSession(
     browserId: browser.browserId,
     url: browser.url,
     title: browser.title ?? undefined,
+    // The host session's own profile decides privacy, not the Space that happens to be active.
+    profileId: browser.profileId,
     ...(isAgentSpawnedBrowser(browser) ? { agentControlled: true } : {}),
     ...(browser.engine ? { engine: browser.engine } : {}),
     ...(resolvedWorkspaceId && worktreePath
@@ -195,8 +212,16 @@ export function resolveBrowserTabSwitch(
   browserId: string,
   store: BridgeStore,
   layout: LayoutState | null | undefined,
+  browserModeOnScreen = false,
 ): BrowserTabSwitchTarget {
   if (!browserId) return { target: "not-found" };
+
+  // In Browser mode the tab is switched where the person is looking; a worktree layout tab that
+  // also shows it is off screen, and activating it would leave Browser mode's active tab as is.
+  const storeTab = store.getState().tabs[browserId];
+  if (browserModeOnScreen && storeTab) {
+    return { target: "browser-mode", spaceId: storeTab.spaceId, browserId: storeTab.browserId };
+  }
 
   if (layout) {
     for (const tab of layout.tabs) {

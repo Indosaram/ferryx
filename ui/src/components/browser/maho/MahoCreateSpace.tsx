@@ -14,7 +14,7 @@ export function MahoCreateSpace({ store, onDone }: { store: BrowserStore; onDone
   const [pickingIcon, setPickingIcon] = useState(false);
   const [error, setError] = useState("");
   return (
-    <form className="maho-create-space-pane" role="dialog" aria-label="Create Space" onSubmit={(event) => {
+    <form className="maho-create-space-pane" role="dialog" aria-label="Create Space" data-maho-nonmodal="" onSubmit={(event) => {
       event.preventDefault();
       const result = store.createSpace({ name, color, icon, profileId });
       if (!result.ok) { setError("Could not create Space. Enter a name and try again."); return; }

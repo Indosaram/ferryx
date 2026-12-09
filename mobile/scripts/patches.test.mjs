@@ -196,6 +196,8 @@ describe("carplay patches", () => {
     const once = patchCarPlayInfoPlist(plist);
     expect(once).toContain("CPTemplateApplicationSceneSessionRoleApplication");
     expect(once).toContain("$(PRODUCT_MODULE_NAME).FerryxCarPlaySceneDelegate");
+    // The scene asks for speech recognition; without the purpose string iOS kills the app.
+    expect(once).toContain("<key>NSSpeechRecognitionUsageDescription</key>");
     expect(patchCarPlayInfoPlist(once)).toBe(once);
   });
 

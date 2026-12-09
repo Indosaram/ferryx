@@ -5,7 +5,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc, Arc, Condvar, Mutex,
     },
     thread,
@@ -36,6 +36,8 @@ mod tcp_write_tests;
 
 #[path = "receiver_trace.rs"]
 mod receiver_trace;
+#[path = "direct_path.rs"]
+mod direct_path;
 pub use receiver_trace::*;
 
 #[path = "session_recovery.rs"]
@@ -93,6 +95,7 @@ impl SessionConfig {
             | Capabilities::PAIRING_TRUST
             | Capabilities::UDP_INPUT
             | Capabilities::CURSOR_SHAPE
+            | Capabilities::DIRECT_PATH
     }
 
     pub fn direct(host: impl Into<String>, client_name: impl Into<String>) -> Self {
@@ -358,6 +361,11 @@ pub struct ClientSession {
     pinned_endpoint: Arc<Mutex<Option<(String, u16, u16)>>>,
     relay_stop: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     relay_worker: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
+    direct_path: Arc<Mutex<direct_path::DirectPathClient>>,
+    /// Set while a switched direct path waits for its first authenticated datagram.
+    direct_path_verifying: Arc<AtomicBool>,
+    /// Authenticated datagrams received, for direct path verification.
+    udp_authenticated: Arc<AtomicU64>,
     trace: ReceiverTrace,
     #[cfg(test)]
     tcp_wait: Arc<Mutex<Option<mpsc::Sender<()>>>>,
@@ -395,6 +403,9 @@ impl ClientSession {
             pinned_endpoint: Arc::new(Mutex::new(None)),
             relay_stop: Arc::new(Mutex::new(None)),
             relay_worker: Arc::new(Mutex::new(None)),
+            direct_path: Arc::new(Mutex::new(direct_path::DirectPathClient::default())),
+            direct_path_verifying: Arc::new(AtomicBool::new(false)),
+            udp_authenticated: Arc::new(AtomicU64::new(0)),
             trace: std::env::var_os("MAHO_RECEIVER_TRACE_PATH")
                 .map(|path| ReceiverTrace::at_path(path.into()))
                 .unwrap_or_default(),
@@ -1658,7 +1669,9 @@ impl ClientSession {
                 }
                 if matches!(&error, SessionError::Io(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock))
                 {
-                    self.send_recovery_feedback(at.unwrap_or_else(std::time::Instant::now))?;
+                    let now = at.unwrap_or_else(std::time::Instant::now);
+                    self.check_direct_path(now)?;
+                    self.send_recovery_feedback(now)?;
                 }
                 return Err(error);
             }
@@ -1701,6 +1714,8 @@ impl ClientSession {
         };
         record.event = ReceiverTraceEvent::Authenticated;
         self.udp_registered.store(true, Ordering::Relaxed);
+        self.udp_authenticated.fetch_add(1, Ordering::Relaxed);
+        self.check_direct_path(received_at)?;
         record.frame = if self.trace.enabled() {
             match header.packet_type {
                 PacketType::FrameHeader => FrameHeader::decode(&payload).ok().map(|h| h.frame_id),
@@ -1725,6 +1740,20 @@ impl ClientSession {
         self.send_recovery_feedback(received_at)?;
         self.tick_abr(received_at)?;
         Ok(event)
+    }
+
+    /// Abandons any direct path attempt and releases the tunnel transport it held.
+    fn end_direct_path(&self) -> Result<(), SessionError> {
+        self.direct_path_verifying.store(false, Ordering::Release);
+        let tunnel = self
+            .direct_path
+            .lock()
+            .map_err(|_| SessionError::Poisoned)?
+            .reset();
+        if let Some(tunnel) = tunnel {
+            tunnel.cancel.send_replace(true);
+        }
+        Ok(())
     }
 
     pub fn interrupt_handle(&self) -> SessionInterruptHandle {
@@ -1774,6 +1803,7 @@ impl ClientSession {
         if let Some(udp) = self.udp.lock().map_err(|_| SessionError::Poisoned)?.take() {
             udp.cancel.send_replace(true);
         }
+        self.end_direct_path()?;
         if let Some(tcp) = self.tcp.lock().map_err(|_| SessionError::Poisoned)?.take() {
             match ferryx_rd_net::shutdown_socket(tcp.ssl_stream().get_ref()) {
                 Ok(()) => {}
@@ -2146,6 +2176,7 @@ impl ClientSession {
         ))?;
         self.udp_registered.store(false, Ordering::Relaxed);
         self.registration_attempts.store(0, Ordering::Relaxed);
+        self.end_direct_path()?;
         let reg_header = PacketHeader::new(PacketType::Ping, 0, current_unix_ms() as u32, 0);
         let reg_packet = udp_send.seal_datagram(&reg_header, &[])?;
         let _ = udp.send(&reg_packet);
@@ -2180,6 +2211,7 @@ impl ClientSession {
         state.state = SessionState::Ready;
         drop(state);
         self.emit_progress(ConnectPhase::StartingVideo);
+        self.offer_direct_path(udp_address);
         Ok(ready)
     }
 
@@ -2511,6 +2543,21 @@ impl ClientSession {
                         state
                             .parity
                             .pong(probe.timestamp_us, std::time::Instant::now());
+                        Ok(SessionEvent::Ignored)
+                    }
+                    ControlMessage::DirectPathCandidates(answer) => {
+                        drop(state);
+                        // A failed upgrade only leaves media on the tunnel.
+                        if let Err(error) = self.on_direct_path_candidates(answer) {
+                            tracing::debug!(%error, "direct media path probe failed");
+                        }
+                        Ok(SessionEvent::Ignored)
+                    }
+                    ControlMessage::DirectPathSwitch(switch) => {
+                        drop(state);
+                        if let Err(error) = self.on_direct_path_switch(switch) {
+                            tracing::debug!(%error, "direct media path switch failed");
+                        }
                         Ok(SessionEvent::Ignored)
                     }
                     ControlMessage::ClipboardImageChunk(chunk) => {

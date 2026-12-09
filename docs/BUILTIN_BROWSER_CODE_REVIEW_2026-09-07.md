@@ -81,6 +81,8 @@ The shadow history is also wrong by construction: in-page navigations that WebKi
 
 ### F10 — LOW: several correctness and consistency nits
 
+> **Status, 2026-12-07 (rechecked against the code):** most of this is out of date. Cookie import no longer falls back to the main app webview: with no tab of the profile open it returns an error (`cmd_browser_import_cookies`, `ipc/browser.rs`). `cmd_browser_open_external` returns the result of `open_system_target`, and Windows uses `ShellExecute` instead of `cmd /C start`. Re-fetched downloads report progress and can be cancelled (`download_url_with_cookies`, `download.rs`). The toolbar zoom steps now run `0.25..5.0`, the same as the manager, so only the Settings default (`75..200`) is narrower. Still true: `update_url_with_context` and `update_navigation_state` each bump `generation` (`manager.rs`), a stale ref still surfaces as `BROWSER_STALE_REF`, `has_sessions()` still has only test callers, and `rememberBrowsingHistory` still has its second storage key.
+
 - **Zoom range disagreement.** The manager clamps to `0.25..5.0` (`manager.rs:317`), the toolbar buttons clamp to `0.5..2.0` (`BrowserToolbar.tsx:222,231`), and Settings offers `75..200` (`browserSettings.ts:44`). A restored 250% zoom is accepted by the backend but unreachable and unrepresentable in the UI.
 - **`update_navigation_state` bumps `generation` on URL change and clears automation targets** (`manager.rs:359-365`) while `begin_reload`/`update_url` also bump it — a single navigation can advance the generation twice, invalidating a CLI snapshot the agent just took, surfacing as `AutomationSnapshotStale` with no explanation.
 - **`has_sessions()`** (`manager.rs:390`) has no non-test caller — dead API.

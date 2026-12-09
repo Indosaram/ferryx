@@ -642,7 +642,7 @@ async fn e2e_a_cron_delivery_rides_on_the_next_turn_of_its_thread_once() {
     .await
     .unwrap();
     with_test_api(base.clone(), "xoxb-test".into(), async {
-        crate::schedule::run_native_job(&pool, "wx", false, true)
+        crate::schedule::run_native_job(&pool, "wx", false, true, crate::schedule::STARTED_BY_RUN_NOW)
             .await
             .unwrap()
     })

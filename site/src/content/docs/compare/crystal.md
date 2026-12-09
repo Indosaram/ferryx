@@ -21,7 +21,7 @@ Ferryx has no cloud service: code and agent processes stay on your machine. That
 
 Both tools lean on the same git mechanism, which keeps this part simple.
 
-Ferryx puts each managed worktree in `.orca-worktrees/wt-<slug>` on a branch named `orca/<workspace-id>/<slug>`, so concurrent agents work in separate checkouts of the same repository and merges stay explicit.
+Ferryx puts each managed worktree in `.ferryx-worktrees/<workspace-id>/<slug>` on a branch named `ferryx/<workspace-id>/<slug>`, so concurrent agents work in separate checkouts of the same repository and merges stay explicit.
 
 Nimbalyst, per its repository description, runs multiple Codex and Claude Code sessions in parallel git worktrees. Agents get separate checkouts the same way, while you test and compare approaches from one window.
 

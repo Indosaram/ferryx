@@ -175,9 +175,16 @@ impl ProcessLauncher {
     }
 
     pub fn spec(&self, profile: &MhcProfile) -> Result<LaunchSpec, SupervisorFault> {
+        // The live launcher resolves the binary at every launch, so an mhc installed by hub
+        // setup after the engine was built is used by the next (re)launch without a restart. A
+        // launcher with an explicit search path (tests) resolves the configured name only.
+        let binary = match self.search_path {
+            None => super::supervisor::current_mhc_bin(&profile.config.binary),
+            Some(_) => profile.config.binary.clone(),
+        };
         let program = self
-            .resolve(&profile.config.binary)
-            .ok_or_else(|| SupervisorFault::missing_executable(&profile.config.binary))?;
+            .resolve(&binary)
+            .ok_or_else(|| SupervisorFault::missing_executable(&binary))?;
         Ok(LaunchSpec {
             program,
             args: profile.launch_args(),
@@ -412,6 +419,13 @@ pub enum WorkToolCall {
     Status {
         goal_id: Option<String>,
     },
+    /// The owner's follow-up to a goal that is still open: an owner goal correction of
+    /// `goal_id` at its current revision ([`crate::supervisor::request`] `correct`), never a
+    /// second goal. `text` is the correction as the worker should read it.
+    Correct {
+        goal_id: String,
+        text: String,
+    },
     /// Every session of the fleet.
     ListSessions,
     ReadSession {
@@ -442,6 +456,10 @@ pub struct WorkToolRequest {
     /// The caller's token of the conversation turn that emitted the request
     /// ([`MhcSupervisor::converse_in_turn`]); a request from any other turn is never passed on.
     pub turn: Option<u64>,
+    /// The engine advertised [`crate::meta::mhc_profile::WORK_CORRECT_CAPABILITY`]: it has a
+    /// tool that sends `correct`, so a submit in a thread with running work is refused and
+    /// sent there instead. Without it a follow-up is admitted as new work, as before.
+    pub engine_corrects: bool,
     pub call: WorkToolCall,
 }
 
@@ -500,6 +518,13 @@ struct StatusPayload {
     goal_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CorrectPayload {
+    goal_id: String,
+    text: String,
+}
+
 /// Lines `read_session` returns when the call names none.
 pub const DEFAULT_READ_LINES: usize = 40;
 /// Most lines one `read_session` call may return.
@@ -556,6 +581,19 @@ pub(crate) fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolReje
             let payload: StatusPayload = serde_json::from_value(payload).map_err(invalid)?;
             Ok(WorkToolCall::Status {
                 goal_id: payload.goal_id,
+            })
+        }
+        Some("correct") => {
+            let payload: CorrectPayload = serde_json::from_value(payload).map_err(invalid)?;
+            if payload.goal_id.trim().is_empty() || payload.text.trim().is_empty() {
+                return Err(WorkToolRejection::new(
+                    "SUPERVISOR_WORK_INVALID",
+                    "correct needs a goalId and a non-empty text",
+                ));
+            }
+            Ok(WorkToolCall::Correct {
+                goal_id: payload.goal_id.trim().to_owned(),
+                text: payload.text,
             })
         }
         Some("list_sessions") => Ok(WorkToolCall::ListSessions),
@@ -727,7 +765,9 @@ impl SessionTools {
                 self.control.stop(&session_ref).await.map_err(failed)?;
                 Ok(json!({ "ok": true, "sessionRef": session_ref }))
             }
-            WorkToolCall::Submit { .. } | WorkToolCall::Status { .. } => Err(
+            WorkToolCall::Submit { .. }
+            | WorkToolCall::Status { .. }
+            | WorkToolCall::Correct { .. } => Err(
                 WorkToolRejection::new("SUPERVISOR_WORK_INVALID", "not a session tool"),
             ),
         }
@@ -1849,7 +1889,23 @@ impl Inner {
             launched_at: tokio::time::Instant::now(),
         };
         match checked {
-            Ok(info) => engine.info = info,
+            Ok(info) => {
+                // Sessions read the contract from the profile when they open, so it matches
+                // what this engine can do before the first one does: the follow-up rule only
+                // for an engine that sends `correct`.
+                let profile = self.profile.clone();
+                let advertised = info.capabilities.clone();
+                match tokio::task::spawn_blocking(move || profile.write_instructions(&advertised)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "the engine contract was not written for its capabilities")
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "the engine contract was not written for its capabilities")
+                    }
+                }
+                engine.info = info;
+            }
             Err(fault) => {
                 // Nothing was sent past the handshake; the process is ended and reaped before
                 // the profile lock is released.
@@ -2565,6 +2621,9 @@ impl Inner {
                     self.work_handler()
                         .handle(WorkToolRequest {
                             request_id: request_id.clone(),
+                            engine_corrects: crate::meta::mhc_profile::engine_corrects(
+                                &engine.info.capabilities,
+                            ),
                             scope,
                             turn,
                             call,
@@ -3380,4 +3439,4 @@ pub fn model_when(configured: bool) -> Option<Arc<dyn ModelTurn>> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

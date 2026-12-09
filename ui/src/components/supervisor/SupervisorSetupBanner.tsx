@@ -13,7 +13,9 @@ import {
   dismissSetupKind,
   loadDismissedSetupKinds,
   readiness,
+  RUNTIME_DOWNLOAD_NOTICE,
   SETUP_BANNER_DISMISSED_EVENT,
+  setupErrorText,
   setupNeedsAttention,
   type SetupActions,
   type SetupNextAction,
@@ -87,10 +89,11 @@ export function SupervisorSetupBanner({
     setNotice(null);
     if (action.primary === "adopt") {
       const result = await actions.adopt();
-      setNotice(result.kind === "ok" ? { tone: "info", text: adoptSummary(result) } : { tone: "error", text: `${result.code}: ${result.message}` });
+      setNotice(result.kind === "ok" ? { tone: "info", text: adoptSummary(result) } : { tone: "error", text: setupErrorText(result) });
     } else {
+      setNotice({ tone: "info", text: RUNTIME_DOWNLOAD_NOTICE });
       const result = await actions.run({ importMemory, projects: [...projects] });
-      if (result.kind === "error") setNotice({ tone: "error", text: `${result.code}: ${result.message}` });
+      setNotice(result.kind === "error" ? { tone: "error", text: setupErrorText(result) } : null);
     }
     setBusy(false);
   };
@@ -193,6 +196,15 @@ export function SupervisorSetupBanner({
         </p>
       ) : null}
 
+      {!notice && status.mhcInstall ? (
+        <p
+          data-testid="supervisor-setup-runtime-fault"
+          role="alert"
+          className={cn("break-words text-destructive", touch ? "pl-6" : "pl-[22px]")}
+        >
+          {setupErrorText(status.mhcInstall)}
+        </p>
+      ) : null}
       {notice ? (
         <p
           data-testid="supervisor-setup-notice"

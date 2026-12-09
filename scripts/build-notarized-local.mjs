@@ -4,9 +4,12 @@
  *
  * Runs from a clean detached worktree at merged main HEAD:
  *   1. bun install for the UI workspace
- *   1b. bun scripts/fetch-mhc.mjs: the pinned, verified mhc + bun (Contents/Resources/mhc)
+ *   1b. only with --offline-mhc: bun scripts/fetch-mhc.mjs, the pinned, verified mhc + bun
+ *      (Contents/Resources/mhc). By default the app ships without them and `ferryx hub setup`
+ *      installs the runtime on demand.
  *   2. cargo tauri build --bundles app with APPLE_SIGNING_IDENTITY + updater key
- *      and an isolated CARGO_TARGET_DIR
+ *      and an isolated CARGO_TARGET_DIR (plus --config src-tauri/tauri.offline-mhc.conf.json,
+ *      relative to the worktree root, with --offline-mhc)
  *   3. assembleDaemonHelper: add the signed Contents/Helpers/Ferryx Daemon.app
  *      and record the outer app's entitlements
  *   4. finalizeMacosBundle: re-sign inside-out (helper payload Mach-O, helper
@@ -21,7 +24,7 @@
  * .env (its value is never printed), the signing identity is in the keychain, and the
  * build tools are on PATH. `--check` runs only the preflight.
  *
- *   bun scripts/build-notarized-local.mjs <detached-worktree-dir> [--check]
+ *   bun scripts/build-notarized-local.mjs <detached-worktree-dir> [--check] [--offline-mhc]
  *
  * The split release path compiles on the build host and signs here:
  *
@@ -60,8 +63,11 @@ export const DEFAULT_SIGNING_IDENTITY = "Developer ID Application: Indo Yoon (5D
 export const INSTALLED_APP = "/Applications/Ferryx.app";
 export const NOTARY_PROFILE = "FerryxNotary";
 export const FFMPEG_TARGET = "aarch64-apple-darwin";
+/** The overlay that bundles the supervisor runtime, relative to the worktree root (the build's cwd). */
+export const OFFLINE_MHC_CONFIG = "src-tauri/tauri.offline-mhc.conf.json";
+
 export const USAGE =
-  "bun scripts/build-notarized-local.mjs <detached-worktree-dir> [--check] | " +
+  "bun scripts/build-notarized-local.mjs <detached-worktree-dir> [--check] [--offline-mhc] | " +
   "bun scripts/build-notarized-local.mjs --finalize-only <Ferryx.app> --ffmpeg-payload <payload-dir>";
 
 /** The updater key and password from the main repo .env. Values are returned, never logged. */
@@ -139,12 +145,13 @@ export function preflight({
  * bundle that was compiled elsewhere.
  */
 export function parseArgs(args) {
-  const parsed = { mode: "build", worktree: null, appPath: null, ffmpegPayload: null, checkOnly: false };
+  const parsed = { mode: "build", worktree: null, appPath: null, ffmpegPayload: null, checkOnly: false, offlineMhc: false };
   const rest = [...args];
   const fail = (error) => ({ ok: false, error, usage: USAGE });
   while (rest.length) {
     const arg = rest.shift();
     if (arg === "--check") parsed.checkOnly = true;
+    else if (arg === "--offline-mhc") parsed.offlineMhc = true;
     else if (arg === "--finalize-only") parsed.appPath = rest.shift() ?? "";
     else if (arg === "--ffmpeg-payload") parsed.ffmpegPayload = rest.shift() ?? "";
     else if (arg.startsWith("--")) return fail(`unknown option ${arg}`);
@@ -160,6 +167,7 @@ export function parseArgs(args) {
   if (!parsed.ffmpegPayload) return fail("--finalize-only needs --ffmpeg-payload <payload-dir>");
   if (parsed.worktree) return fail(`--finalize-only takes no worktree (got ${parsed.worktree})`);
   if (parsed.checkOnly) return fail("--check is a build-mode preflight; --finalize-only has no preflight");
+  if (parsed.offlineMhc) return fail("--offline-mhc changes the build; --finalize-only does not build");
   return { ok: true, ...parsed };
 }
 
@@ -434,11 +442,15 @@ async function buildMain({ cli, signingIdentity, repoDir, spawn, env, log, print
     throw new Error(`bun install failed:\n${install.out.slice(-2000)}`);
   }
 
-  // 1b. The pinned mhc + bun for this Mac's triple (verified; skipped when already present). The
-  // build's beforeBuildCommand runs the same fetch; doing it here fails fast before the long build.
-  const fetchMhc = run("bun", [path.join(worktree, "scripts/fetch-mhc.mjs"), "--prune"]);
-  if (fetchMhc.exit !== 0) {
-    throw new Error("fetch-mhc failed: the bundled mhc could not be fetched and verified");
+  // 1b. Offline builds only (--offline-mhc): the pinned mhc + bun for this Mac's triple
+  // (verified; skipped when already present). The offline config's beforeBuildCommand runs the
+  // same fetch; doing it here fails fast before the long build. A default build downloads no
+  // runtime: `ferryx hub setup` installs it on demand.
+  if (cli.offlineMhc) {
+    const fetchMhc = run("bun", [path.join(worktree, "scripts/fetch-mhc.mjs"), "--prune"]);
+    if (fetchMhc.exit !== 0) {
+      throw new Error("fetch-mhc failed: the bundled mhc could not be fetched and verified");
+    }
   }
 
   // 1c. LGPL FFmpeg dylibs for the default `remote-desktop` feature. Without this the links against
@@ -465,7 +477,7 @@ async function buildMain({ cli, signingIdentity, repoDir, spawn, env, log, print
 
   const build = run(
     "cargo",
-    ["tauri", "build", "--bundles", "app"],
+    ["tauri", "build", "--bundles", "app", ...(cli.offlineMhc ? ["--config", OFFLINE_MHC_CONFIG] : [])],
     {
       APPLE_SIGNING_IDENTITY: signingIdentity,
       TAURI_SIGNING_PRIVATE_KEY: updaterKey,

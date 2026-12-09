@@ -5,6 +5,7 @@ import {
   useState,
   type PropsWithChildren,
   type ReactElement,
+  type RefObject,
 } from "react";
 import { isMacShortcutPlatform } from "./shortcuts";
 import { setNativeTerminalDomOverlayInput } from "./tauri";
@@ -32,7 +33,22 @@ const INPUT_OWNER_SELECTOR = '[data-native-terminal-input-owner="true"]';
 // This applies to the marked surface only; it never exempts a separate modal.
 const KEEP_VISIBLE_SELECTOR = '[data-native-terminal-keep-visible="true"]';
 
-type OverlayState = { inputOwned: boolean; occluding: boolean; externalInputOwned: boolean };
+// A surface anchored to a trigger (a Radix popover or menu, or one that marks itself) covers
+// only its own box, so a native surface elsewhere on screen can stay visible under it. Every
+// other yielding surface is treated as covering the whole viewport: modal dialogs draw a
+// full-window backdrop that is not itself the dialog element.
+const RECT_OCCLUDER_SELECTOR = '[data-radix-popper-content-wrapper], [data-native-terminal-occlusion="rect"]';
+
+type OcclusionRect = Readonly<{ left: number; top: number; right: number; bottom: number }>;
+type Occluder = OcclusionRect | "viewport";
+
+type OverlayState = {
+  inputOwned: boolean;
+  occluding: boolean;
+  externalInputOwned: boolean;
+  /** What each occluding surface covers, for owners that hide only under an overlap. */
+  occluders: readonly Occluder[];
+};
 
 const overlaySubscribers = new Set<(state: OverlayState) => void>();
 let overlayObserver: MutationObserver | null = null;
@@ -40,13 +56,14 @@ let lastReportedInputOwner: boolean | undefined;
 
 function getOverlayState(): OverlayState {
   if (typeof document === "undefined") {
-    return { inputOwned: false, occluding: false, externalInputOwned: false };
+    return { inputOwned: false, occluding: false, externalInputOwned: false, occluders: [] };
   }
   // A surface only forces the terminal to yield when it (and its ancestors) has
   // not opted out. Consulting the closest opt-out for every matching surface
   // means an opted-out popover cannot suppress a second, real modal.
   let inputOwned = false;
   let occluding = false;
+  const occluders: Occluder[] = [];
   const surfaces = document.querySelectorAll(YIELDING_SURFACE_SELECTOR);
   for (const surface of surfaces) {
     if (surface.closest(OPT_OUT_SELECTOR) !== null) continue;
@@ -56,7 +73,14 @@ function getOverlayState(): OverlayState {
       continue;
     }
     inputOwned = true;
-    if (!surface.matches(KEEP_VISIBLE_SELECTOR)) occluding = true;
+    // A docked surface keeps the terminal rendering beside it, but a browser surface drawn
+    // above the app webview would still paint over it wherever the two boxes meet.
+    if (surface.matches(KEEP_VISIBLE_SELECTOR)) {
+      occluders.push(boxOf(surface));
+      continue;
+    }
+    occluding = true;
+    occluders.push(occluderFor(surface));
   }
   // An input owner takes the keys only: it never hides or detaches the terminal behind it,
   // because a pane that stays attached keeps its PTY binding and scrollback across the switch.
@@ -67,7 +91,29 @@ function getOverlayState(): OverlayState {
     externalInputOwned = true;
     break;
   }
-  return { inputOwned, occluding, externalInputOwned };
+  return { inputOwned, occluding, externalInputOwned, occluders };
+}
+
+function occluderFor(surface: Element): Occluder {
+  if (surface.closest(FORCE_YIELD_SELECTOR) !== null) return "viewport";
+  const anchored = surface.closest(RECT_OCCLUDER_SELECTOR);
+  return anchored === null ? "viewport" : boxOf(anchored);
+}
+
+function boxOf(element: Element): OcclusionRect {
+  const { left, top, right, bottom } = element.getBoundingClientRect();
+  return { left, top, right, bottom };
+}
+
+/** Whether any occluder covers part of `target`. An unmeasured target counts as covered. */
+function occludesTarget(occluders: readonly Occluder[], target: Element | null): boolean {
+  if (occluders.length === 0) return false;
+  if (target === null) return true;
+  const box = target.getBoundingClientRect();
+  return occluders.some((occluder) => occluder === "viewport" || (
+    occluder.left < box.right && occluder.right > box.left &&
+    occluder.top < box.bottom && occluder.bottom > box.top
+  ));
 }
 
 /**
@@ -128,8 +174,12 @@ export function NativeTerminalVisibilityProvider({
   occluded = false,
   children,
 }: PropsWithChildren<{ visible: boolean; occluded?: boolean }>): ReactElement {
+  // A nested owner narrows its parent: a tab shown inside a hidden surface is still hidden.
+  const parent = useContext(NativeTerminalVisibilityContext);
   return (
-    <NativeTerminalVisibilityContext.Provider value={{ visible, occluded }}>
+    <NativeTerminalVisibilityContext.Provider
+      value={{ visible: parent.visible && visible, occluded: parent.occluded || occluded }}
+    >
       {children}
     </NativeTerminalVisibilityContext.Provider>
   );
@@ -167,6 +217,43 @@ export function useNativeTerminalVisibilityState(): { readonly visible: boolean;
 
 export function useNativeTerminalVisibility(): boolean {
   return useNativeTerminalVisibilityState().interactive;
+}
+
+/**
+ * Whether a native surface drawn above the app webview (a browser child webview) may stay on
+ * screen at `target`'s box: its owner shows it and no occluding overlay overlaps that box.
+ * Unlike the terminal, such a surface paints over DOM overlays on every platform, so it hides
+ * under any overlap; an overlay elsewhere on screen leaves it visible.
+ */
+export function useNativeSurfaceUnobstructed(target: RefObject<Element | null>): boolean {
+  const owner = useContext(NativeTerminalVisibilityContext);
+  const [covered, setCovered] = useState(() => occludesTarget(getOverlayState().occluders, null));
+
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof MutationObserver === "undefined") {
+      return;
+    }
+
+    let frame: number | null = null;
+    const unsubscribe = subscribeOverlayState((next) => {
+      setCovered(occludesTarget(next.occluders, target.current));
+      if (frame !== null) cancelAnimationFrame(frame);
+      frame = null;
+      if (!next.occluders.some((occluder) => occluder !== "viewport")) return;
+      // An anchored popover is placed by a style write the observer does not watch (it starts
+      // off screen until its position is computed), so its box is measured again once laid out.
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        setCovered(occludesTarget(getOverlayState().occluders, target.current));
+      });
+    });
+    return () => {
+      if (frame !== null) cancelAnimationFrame(frame);
+      unsubscribe();
+    };
+  }, [target]);
+
+  return owner.visible && !owner.occluded && !covered;
 }
 
 /**

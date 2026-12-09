@@ -77,6 +77,47 @@ describe("BrowserPane global surface masking", () => {
     await waitFor(() => expect(lastVisibleCall()).toBe(true));
   });
 
+  it("keeps the child webview visible under a popover that does not overlap the pane", async () => {
+    const { getByTestId } = render(<BrowserPane tab={tab} onNavigate={() => undefined} onReload={() => undefined} />);
+    await waitFor(() => expect(lastVisibleCall()).toBe(true));
+    const pane = getByTestId("browser-viewport");
+    vi.spyOn(pane, "getBoundingClientRect").mockReturnValue(DOMRect.fromRect({ x: 400, y: 0, width: 600, height: 500 }));
+    const callsBefore = browserMocks.setBrowserVisible.mock.calls.length;
+
+    const wrapper = document.createElement("div");
+    wrapper.setAttribute("data-radix-popper-content-wrapper", "");
+    vi.spyOn(wrapper, "getBoundingClientRect").mockReturnValue(DOMRect.fromRect({ x: 10, y: 10, width: 200, height: 300 }));
+    const popover = document.createElement("div");
+    popover.setAttribute("role", "dialog");
+    wrapper.appendChild(popover);
+    await act(async () => {
+      document.body.appendChild(wrapper);
+    });
+
+    expect(browserMocks.setBrowserVisible.mock.calls.slice(callsBefore)).not.toContainEqual(["browser-1", false]);
+    wrapper.remove();
+  });
+
+  it("hides the child webview under a popover that overlaps the pane", async () => {
+    const { getByTestId } = render(<BrowserPane tab={tab} onNavigate={() => undefined} onReload={() => undefined} />);
+    await waitFor(() => expect(lastVisibleCall()).toBe(true));
+    const pane = getByTestId("browser-viewport");
+    vi.spyOn(pane, "getBoundingClientRect").mockReturnValue(DOMRect.fromRect({ x: 100, y: 0, width: 600, height: 500 }));
+
+    const wrapper = document.createElement("div");
+    wrapper.setAttribute("data-radix-popper-content-wrapper", "");
+    vi.spyOn(wrapper, "getBoundingClientRect").mockReturnValue(DOMRect.fromRect({ x: 10, y: 10, width: 200, height: 300 }));
+    const popover = document.createElement("div");
+    popover.setAttribute("role", "dialog");
+    wrapper.appendChild(popover);
+    await act(async () => {
+      document.body.appendChild(wrapper);
+    });
+
+    expect(lastVisibleCall()).toBe(false);
+    wrapper.remove();
+  });
+
   it("keeps a role=search surface masking the child webview", async () => {
     render(<BrowserPane tab={tab} onNavigate={() => undefined} onReload={() => undefined} />);
     await waitFor(() => expect(lastVisibleCall()).toBe(true));

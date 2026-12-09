@@ -10,8 +10,9 @@ fn test_default_desktop_user_agent() {
     #[cfg(target_os = "macos")]
     {
         assert!(ua.contains("Macintosh; Intel Mac OS X 10_15_7"));
-        assert!(ua.contains("AppleWebKit/537.36") || ua.contains("AppleWebKit/605.1.15"));
-        assert!(ua.contains("Chrome/") || ua.contains("Safari/"));
+        assert!(ua.contains("AppleWebKit/605.1.15"));
+        assert!(ua.contains("Safari/"));
+        assert!(!ua.contains("Chrome/"));
     }
     #[cfg(target_os = "windows")]
     {
@@ -21,9 +22,9 @@ fn test_default_desktop_user_agent() {
     }
     #[cfg(target_os = "linux")]
     {
-        assert!(ua.contains("X11; Linux x86_64") || ua.contains("Linux"));
-        assert!(ua.contains("AppleWebKit/537.36"));
-        assert!(ua.contains("Chrome/"));
+        assert!(ua.contains("Linux"));
+        assert!(ua.contains("AppleWebKit/605.1.15"));
+        assert!(!ua.contains("Chrome/"));
     }
 }
 

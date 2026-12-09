@@ -10,8 +10,9 @@
 //! Opening can wait on the legacy keystore and on the migration's presence prompt for as long as
 //! the user takes, so it runs under its own `opening` lock (taken only on blocking threads) and
 //! never under the store, prompts or backend locks. Closing a tab (`forget_browser`) and the
-//! status error path therefore never wait on it. Lock order: `opening`, then `store`, then
-//! `prompts`; `backend` is a leaf.
+//! status error path therefore never wait on it. A Save waits on the broker's presence sheet
+//! holding only the store's own write lock, which reads, offers and tab closes never take: the
+//! store is shared out of its slot and the prompts lock only guards map updates. Lock order: `opening`, then `store`; `backend` and the prompts' entries are leaves.
 
 #[cfg(test)]
 use std::path::Path;
@@ -41,11 +42,12 @@ pub const VAULT_MIGRATION_FAILED: &str = crate::browser::vault::MIGRATION_FAILED
 pub const VAULT_PRESENCE_REFUSED: &str = "BROWSER_VAULT_PRESENCE_REFUSED";
 
 struct Vault {
-    store: Mutex<Option<VaultStore>>,
+    /// The open store, shared out to each call so no call holds this lock while it runs.
+    store: Mutex<Option<Arc<VaultStore>>>,
     backend: Mutex<&'static str>,
     /// Serializes opens; held across the keystore call, so only ever taken on blocking threads.
     opening: Mutex<()>,
-    prompts: Mutex<PendingPrompts>,
+    prompts: PendingPrompts,
 }
 
 impl Vault {
@@ -54,7 +56,7 @@ impl Vault {
             store: Mutex::new(None),
             backend: Mutex::new("unsupported"),
             opening: Mutex::new(()),
-            prompts: Mutex::new(PendingPrompts::default()),
+            prompts: PendingPrompts::default(),
         }
     }
 
@@ -70,7 +72,7 @@ impl Vault {
         }
         *self.backend.lock() = keystore.backend();
         let opened = VaultStore::open(dir, keystore)?;
-        *self.store.lock() = Some(opened);
+        *self.store.lock() = Some(Arc::new(opened));
         Ok(())
     }
 
@@ -107,30 +109,34 @@ impl Vault {
             }
             vault::MigrationStatus::NoLegacyStore => {}
         }
-        *self.store.lock() = Some(outcome.store);
+        *self.store.lock() = Some(Arc::new(outcome.store));
         Ok(())
     }
 
-    /// Runs `f` on the open store and the pending prompts (connecting/migrating first).
+    /// Runs `f` on the open store and the pending prompts (connecting/migrating first). No
+    /// vault lock is held while `f` runs.
     fn with_open_broker<T>(
         &self,
         legacy_dir: &std::path::Path,
         keystore: &dyn keystore::KeyStore,
-        f: impl FnOnce(&mut VaultStore, &mut PendingPrompts) -> Result<T, VaultError>,
+        f: impl FnOnce(&VaultStore, &PendingPrompts) -> Result<T, VaultError>,
     ) -> Result<T, VaultError> {
         self.ensure_open_broker(legacy_dir, keystore)?;
-        let mut store = self.store.lock();
-        let store = store.as_mut().ok_or_else(not_open)?;
-        let mut prompts = self.prompts.lock();
-        f(store, &mut prompts)
+        let store = self.open_store()?;
+        f(&*store, &self.prompts)
+    }
+
+    fn open_store(&self) -> Result<Arc<VaultStore>, VaultError> {
+        self.store.lock().clone().ok_or_else(not_open)
     }
 
     fn backend(&self) -> &'static str {
         *self.backend.lock()
     }
 
+    /// Takes only the prompts' leaf lock, which no store or broker call ever holds.
     fn forget_browser(&self, browser_id: &str) {
-        self.prompts.lock().forget_browser(browser_id);
+        self.prompts.forget_browser(browser_id);
     }
 }
 
@@ -166,7 +172,7 @@ pub(crate) async fn with_store<R, T, F>(app: &AppHandle<R>, f: F) -> Result<T, I
 where
     R: tauri::Runtime,
     T: Send + 'static,
-    F: FnOnce(&mut VaultStore, &mut PendingPrompts) -> Result<T, VaultError> + Send + 'static,
+    F: FnOnce(&VaultStore, &PendingPrompts) -> Result<T, VaultError> + Send + 'static,
 {
     let dir = vault_dir(app)?;
     let vault = Arc::clone(&VAULT);
@@ -191,12 +197,12 @@ pub(crate) fn app_vault<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<AppVaul
 impl crate::browser::import::ingest::PasswordVault for AppVault {
     fn with_vault(
         &self,
-        f: &mut dyn FnMut(&mut VaultStore) -> Result<(), VaultError>,
+        f: &mut dyn FnMut(&VaultStore) -> Result<(), VaultError>,
     ) -> Result<(), VaultError> {
         let keystore = keystore::platform(&self.dir);
         VAULT.ensure_open_broker(&self.dir, keystore.as_ref())?;
-        let mut store = VAULT.store.lock();
-        f(store.as_mut().ok_or_else(not_open)?)
+        let store = VAULT.open_store()?;
+        f(&*store)
     }
 }
 
@@ -527,5 +533,60 @@ mod tests {
         release_tx.send(()).unwrap();
         opener.join().unwrap().unwrap();
         assert!(vault.store.lock().is_some());
+    }
+
+    #[test]
+    fn a_save_waiting_on_presence_does_not_block_tab_close_status_or_other_prompts() {
+        use crate::browser::vault::parse_submission;
+
+        // The broker's presence check blocks until released, as the OS sheet does.
+        let home = tempfile::tempdir().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let broker = crate::browser::vault::test_broker::TestBroker::start_blocking(
+            home.path(),
+            entered_tx,
+            release_rx,
+        );
+        let vault = Arc::new(Vault::new());
+        *vault.store.lock() = Some(Arc::new(broker.store()));
+        let submit = |user: &str| {
+            let raw = serde_json::json!({ "v": 1, "kind": "formSubmitted", "origin": "https://example.com", "username": user, "password": "pw" }).to_string();
+            parse_submission(&raw, "https://example.com/").unwrap()
+        };
+        let now = Instant::now();
+        let store = vault.open_store().unwrap();
+        let first = vault.prompts.offer(&store, "b1", submit("alice"), now).unwrap().unwrap();
+
+        let saver = {
+            let vault = Arc::clone(&vault);
+            let prompt_id = first.prompt_id.clone();
+            std::thread::spawn(move || {
+                let store = vault.open_store().unwrap();
+                vault.prompts.accept(&store, &prompt_id, now)
+            })
+        };
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // The presence sheet is up: closing another tab, reading status, offering and
+        // dismissing other prompts, and a second Save on the same prompt all finish.
+        let (done_tx, done_rx) = mpsc::channel();
+        {
+            let vault = Arc::clone(&vault);
+            std::thread::spawn(move || {
+                vault.forget_browser("b2");
+                let backend = vault.backend();
+                let store = vault.open_store().unwrap();
+                let other = vault.prompts.offer(&store, "b3", submit("bob"), now).unwrap().unwrap();
+                vault.prompts.dismiss(&other.prompt_id, now).unwrap();
+                let again = vault.prompts.accept(&store, &first.prompt_id, now);
+                vault.forget_browser("b1");
+                let _ = done_tx.send((backend, matches!(again, Err(VaultError::InvalidArgument(_)))));
+            });
+        }
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), ("unsupported", true));
+
+        release_tx.send(()).unwrap();
+        assert_eq!(saver.join().unwrap().unwrap().username, "alice");
     }
 }

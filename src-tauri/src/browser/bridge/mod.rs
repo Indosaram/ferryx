@@ -9,7 +9,7 @@
 //! # Platform seam
 //!
 //! Each OS module (`macos.rs`, `linux.rs`, `windows.rs`, `fallback.rs`) implements exactly these
-//! two functions with these signatures, so a platform step never edits this file:
+//! three functions with these signatures, so a platform step never edits this file:
 //!
 //! ```ignore
 //! pub(crate) fn install<R: tauri::Runtime>(
@@ -21,6 +21,12 @@
 //!     webview: tauri::Webview<R>,
 //!     script: String,
 //! ) -> Result<String, BrowserError>;
+//!
+//! pub(crate) fn add_page_document_start_script<R: tauri::Runtime>(
+//!     webview: &tauri::Webview<R>,
+//!     script: String,
+//!     done: DocumentStartDone,
+//! ) -> Result<(), BrowserError>;
 //! ```
 //!
 //! `install` runs on the main thread right after `add_child`, while the guest is still at
@@ -31,11 +37,20 @@
 //! channel. The macOS step also calls
 //! `ctx.manager.register_guest_view(&ctx.browser_id, wk_webview_ptr as usize)` so the native
 //! key monitor in `lib.rs` can attribute guest-focused chords. The Windows step records
-//! native user-initiated navigations with `ctx.manager.record_native_user_initiated`.
+//! native user-initiated navigations with `ctx.manager.record_native_user_initiated`,
+//! normalized by [`normalize_user_initiated_uri`].
 //!
 //! `eval_in_world` evaluates `script` in the same isolated world (main frame) and resolves to
 //! the string result, like `crate::ipc::browser::eval_webview` does for the page world.
 //! Without a world it fails with `BrowserError::PlatformUnsupported`.
+//!
+//! `add_page_document_start_script` adds `script` to the page world of every later main-frame
+//! document of the guest, at document start (after the guest bridge, which wry added when the
+//! webview was built). Scripts run in the order they were added and none is removed, so a later
+//! one overrides what an earlier one set. The platform function takes a third argument,
+//! `done: DocumentStartDone`, and calls it from inside its webview callback with the engine's
+//! own answer; the seam here awaits it. The fallback target has no such API and fails with
+//! `BrowserError::PlatformUnsupported`.
 
 // macOS, Linux and Windows each have a real platform module; only the catch-all target
 // uses the fallback, and the bridge tests exercise it on every target.
@@ -84,10 +99,20 @@ pub enum TrustedBridgeKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustedAction {
     Download { url: String },
-    Link { url: String, modifier: bool },
+    /// `blank` is the anchor's `target="_blank"`; `background` is a middle-click.
+    Link { url: String, modifier: bool, blank: bool, background: bool },
+    /// A click on a non-web link (mailto:, tel:, an app scheme) for the OS handler.
+    ExternalScheme { url: String },
     PopupOpen { url: String, handle: String },
+    /// The page-world shim is about to call the engine's own window.open for `url` (Windows),
+    /// so the native new-window request that follows is a scripted open. Host bookkeeping
+    /// only: it opens nothing.
+    ScriptedOpen { url: String },
     PickReady { token: String },
     PopupSelfClose,
+    /// The page's geolocation request failed with PERMISSION_DENIED. `origin` is the requesting
+    /// frame's, read by the broker from its own `location` (page script cannot set it).
+    GeolocationDenied { origin: String },
 }
 
 /// Who vouches for a request.
@@ -114,9 +139,15 @@ pub struct TrustedEnvelope {
     #[serde(default)]
     pub modifier: Option<bool>,
     #[serde(default)]
+    pub blank: Option<bool>,
+    #[serde(default)]
+    pub background: Option<bool>,
+    #[serde(default)]
     pub token: Option<String>,
     #[serde(default)]
     pub activation_age_ms: Option<f64>,
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -133,6 +164,8 @@ pub enum EnvelopeError {
     Missing(&'static str),
     #[error("trusted envelope URL is not http(s): {0}")]
     BadUrl(String),
+    #[error("URL is not an external app link: {0}")]
+    BadExternalScheme(String),
     #[error("trusted envelope activation is stale or invalid")]
     StaleActivation,
 }
@@ -142,12 +175,68 @@ pub const MAX_ENVELOPE_BYTES: usize = 8 * 1024;
 pub const ACTIVATION_WINDOW_MS: u64 = 1000;
 const MAX_ID_BYTES: usize = 128;
 
+/// An http(s) origin exactly as `URL.origin` serializes it: no path, query or credentials.
+fn web_origin(raw: Option<String>) -> Result<String, EnvelopeError> {
+    let raw = raw.ok_or(EnvelopeError::Missing("origin"))?;
+    match url::Url::parse(&raw) {
+        Ok(parsed)
+            if matches!(parsed.scheme(), "http" | "https")
+                && parsed.origin().ascii_serialization() == raw =>
+        {
+            Ok(raw)
+        }
+        _ => Err(EnvelopeError::BadUrl(raw)),
+    }
+}
+
 fn http_url(raw: Option<String>) -> Result<String, EnvelopeError> {
     let raw = raw.ok_or(EnvelopeError::Missing("url"))?;
     match url::Url::parse(&raw) {
         Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => Ok(parsed.to_string()),
         _ => Err(EnvelopeError::BadUrl(raw)),
     }
+}
+
+/// A native user-initiated URI in the form admit() and the new-window check compare against
+/// (`url::Url` normalization, the type `tauri::Url` re-exports; http(s) only). Anything else is
+/// not worth recording. This module also builds into the headless bins, which have no tauri.
+pub fn normalize_user_initiated_uri(uri: &str) -> Option<String> {
+    match url::Url::parse(uri) {
+        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => Some(parsed.to_string()),
+        _ => None,
+    }
+}
+
+/// Schemes never handed to the OS: script and document carriers, local files, the
+/// browser's own pages, Ferryx/Tauri internals, web URLs (those stay Ferryx tabs), and Windows
+/// shell handlers known to run local code (`shell:`, `ms-msdt:`, `search-ms:`, `ms-officecmd:`,
+/// `ms-appinstaller:`, `hcp:`, the CHM handlers `ms-its:`/`its:`/`mk:`, `ms-cxh:`), fetch and
+/// open remote documents (the Office `ofe|u|` handlers `ms-word:`/`ms-excel:`/`ms-powerpoint:`/
+/// `ms-visio:`/`ms-access:`/`ms-project:`/`ms-publisher:`/`ms-spd:`/`ms-infopath:`/`onenote:`), open an arbitrary
+/// URL outside Ferryx (`microsoft-edge:`), reach system settings (`ms-settings:`) or open
+/// WebView2's internal pages (`edge:`). Mirrored in broker.js `NATIVE_SCHEMES`.
+const DENIED_EXTERNAL_SCHEMES: &[&str] = &[
+    "http", "https", "javascript", "data", "file", "vbscript", "blob", "about", "filesystem",
+    "view-source", "chrome", "chrome-extension", "devtools", "ws", "wss", "ferryx", "tauri",
+    "asset", "ipc", "shell", "ms-msdt", "search-ms", "search", "ms-officecmd", "edge",
+    "ms-appinstaller", "microsoft-edge", "ms-word", "ms-excel", "ms-powerpoint", "hcp", "ms-its",
+    "its", "mk", "ms-cxh", "ms-cxh-full", "ms-settings", "ms-visio", "ms-access", "ms-project",
+    "ms-publisher", "ms-spd", "ms-infopath", "onenote",
+];
+
+/// Validates a link meant for the OS scheme handler (mailto:, tel:, sms:, slack://, ...).
+/// Returns the normalized URL. Callers that open it must still ask the user first.
+pub fn validate_external_scheme_url(raw: &str) -> Result<String, EnvelopeError> {
+    let bad = || EnvelopeError::BadExternalScheme(raw.to_string());
+    if raw.len() > MAX_ENVELOPE_BYTES {
+        return Err(EnvelopeError::TooLarge);
+    }
+    let parsed = url::Url::parse(raw.trim()).map_err(|_| bad())?;
+    // A one-letter scheme is a Windows drive path (`c:/Windows/...`), never an app link.
+    if parsed.scheme().len() < 2 || DENIED_EXTERNAL_SCHEMES.contains(&parsed.scheme()) {
+        return Err(bad());
+    }
+    Ok(parsed.to_string())
 }
 
 fn bounded_id(raw: Option<String>, field: &'static str) -> Result<String, EnvelopeError> {
@@ -178,6 +267,13 @@ pub fn parse_envelope(raw: &str) -> Result<TrustedAction, EnvelopeError> {
         "link" => Ok(TrustedAction::Link {
             url: http_url(envelope.url)?,
             modifier: envelope.modifier.unwrap_or(false),
+            blank: envelope.blank.unwrap_or(false),
+            background: envelope.background.unwrap_or(false),
+        }),
+        "externalScheme" => Ok(TrustedAction::ExternalScheme {
+            url: validate_external_scheme_url(
+                envelope.url.as_deref().ok_or(EnvelopeError::Missing("url"))?,
+            )?,
         }),
         "popupOpen" => {
             let url = http_url(envelope.url)?;
@@ -190,10 +286,16 @@ pub fn parse_envelope(raw: &str) -> Result<TrustedAction, EnvelopeError> {
             }
             Ok(TrustedAction::PopupOpen { url, handle })
         }
+        "scriptedOpen" => Ok(TrustedAction::ScriptedOpen {
+            url: http_url(envelope.url)?,
+        }),
         "pickReady" => Ok(TrustedAction::PickReady {
             token: bounded_id(envelope.token, "token")?,
         }),
         "popupSelfClose" => Ok(TrustedAction::PopupSelfClose),
+        "geolocationDenied" => Ok(TrustedAction::GeolocationDenied {
+            origin: web_origin(envelope.origin)?,
+        }),
         other => Err(EnvelopeError::UnknownKind(other.to_string())),
     }
 }
@@ -202,12 +304,16 @@ pub fn parse_envelope(raw: &str) -> Result<TrustedAction, EnvelopeError> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeEmit {
     Download { url: String },
-    Link { url: String, modifier: bool },
+    Link { url: String, modifier: bool, blank: bool, background: bool },
+    /// Offer `url` to the OS scheme handler; only ever sent as NeedsConfirmation.
+    ExternalScheme { url: String },
     /// Navigate the sending tab itself; the page could already do that on its own.
     NavigateInTab { url: String },
     PopupOpen { url: String, handle: String },
     ElementPicked { token: String },
     CloseSelf,
+    /// Tell the user the OS refused location to `origin` (macOS: no location delegate).
+    GeolocationRefused { origin: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,6 +356,21 @@ pub const DENY_SELF_CLOSE_NOT_POPUP: &str = "window.close() is honoured only in 
 pub const DENY_POPUP_ACTIVATION: &str =
     "popup blocked: window.open needs a user click within 1000 ms";
 pub const DENY_POPUP_RATE: &str = "popup blocked: more than 5 popups per second from this tab";
+/// A scripted-open note is recorded by the bridge sink before admission and is never an action.
+pub const DENY_SCRIPTED_OPEN_NOT_AN_ACTION: &str = "a scripted-open note opens nothing";
+pub const DENY_EXTERNAL_SCHEME_UNATTESTED: &str =
+    "external link blocked: only a trusted click can offer an app link";
+pub const DENY_GEOLOCATION_ASKED: &str =
+    "geolocation was refused by a permission prompt, not by the system";
+
+/// Whether a page's PERMISSION_DENIED geolocation error means the OS refused without asking.
+/// macOS WKWebView denies every request because wry installs no CoreLocation delegate;
+/// WebView2 and WebKitGTK route the request through Ferryx's site-permission prompt, so a
+/// denial there is the user's answer and needs no explanation.
+pub const fn geolocation_denial_is_os_refusal() -> bool {
+    cfg!(target_os = "macos")
+}
+
 pub const DENY_NEW_WINDOW_UNATTESTED: &str =
     "popup blocked: this tab has no trusted bridge, so a new window cannot be verified as user-initiated";
 
@@ -262,12 +383,21 @@ pub enum NewWindowDecision {
     Deny,
     /// Deny and show this warning in the page.
     DenyWithWarning(&'static str),
+    /// Deny the native window and open the URL as a Ferryx tab instead.
+    OfferTab,
 }
 
-pub fn new_window_policy(kind: TrustedBridgeKind, url: &str) -> NewWindowDecision {
+/// `attested` is whether the platform proved a user gesture for this exact request (WebView2
+/// `IsUserInitiated`). An attested http(s) request becomes a Ferryx tab in either kind: the
+/// top-frame broker never sees iframe `_blank` clicks or the context menu's "open in new
+/// window", so those arrive only here. Windows also runs the native `window.open` alongside the
+/// broker intent; the caller drops whichever of the two arrives second (see
+/// `BrowserManager::claim_native_popup`), so one click opens one tab.
+pub fn new_window_policy(kind: TrustedBridgeKind, url: &str, attested: bool) -> NewWindowDecision {
     let http = url::Url::parse(url)
         .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
     match kind {
+        _ if attested && http => NewWindowDecision::OfferTab,
         TrustedBridgeKind::Isolated => NewWindowDecision::Deny,
         TrustedBridgeKind::Unavailable if http => {
             NewWindowDecision::DenyWithWarning(DENY_NEW_WINDOW_UNATTESTED)
@@ -312,11 +442,18 @@ pub fn admit(
                 Decision::NeedsConfirmation(BridgeEmit::Download { url })
             }
         }
-        TrustedAction::Link { url, modifier } => {
+        TrustedAction::Link { url, modifier, blank, background } => {
             if isolated || native(&url) {
-                Decision::Emit(BridgeEmit::Link { url, modifier })
+                Decision::Emit(BridgeEmit::Link { url, modifier, blank, background })
             } else {
                 Decision::Downgrade(BridgeEmit::NavigateInTab { url })
+            }
+        }
+        TrustedAction::ExternalScheme { url } => {
+            if isolated {
+                Decision::NeedsConfirmation(BridgeEmit::ExternalScheme { url })
+            } else {
+                Decision::Deny(DENY_EXTERNAL_SCHEME_UNATTESTED)
             }
         }
         TrustedAction::PopupOpen { url, handle } => {
@@ -326,6 +463,7 @@ pub fn admit(
                 Decision::Deny(DENY_POPUP_ACTIVATION)
             }
         }
+        TrustedAction::ScriptedOpen { .. } => Decision::Deny(DENY_SCRIPTED_OPEN_NOT_AN_ACTION),
         TrustedAction::PickReady { token } => {
             if !isolated {
                 Decision::Deny(DENY_PICK_UNAVAILABLE)
@@ -340,6 +478,14 @@ pub fn admit(
                 Decision::Emit(BridgeEmit::CloseSelf)
             } else {
                 Decision::Deny(DENY_SELF_CLOSE_NOT_POPUP)
+            }
+        }
+        // Only a notice: it carries no page data and acts on nothing, so any channel may send it.
+        TrustedAction::GeolocationDenied { origin } => {
+            if geolocation_denial_is_os_refusal() {
+                Decision::Emit(BridgeEmit::GeolocationRefused { origin })
+            } else {
+                Decision::Deny(DENY_GEOLOCATION_ASKED)
             }
         }
     }
@@ -375,6 +521,50 @@ pub(crate) async fn eval_in_world<R: tauri::Runtime>(
 ) -> Result<String, BrowserError> {
     platform::eval_in_world(webview, script).await
 }
+
+#[cfg(feature = "desktop")]
+/// Runs `script` in the page world at the start of every later main-frame document. Resolves
+/// to what the engine itself answered: the platform reports from inside its webview callback
+/// (on Windows, from the CDP completion), so `Ok` means the script was really added.
+pub(crate) async fn add_page_document_start_script<R: tauri::Runtime>(
+    webview: &tauri::Webview<R>,
+    script: String,
+) -> Result<(), BrowserError> {
+    let (sender, receiver) = tokio::sync::oneshot::channel::<Result<(), BrowserError>>();
+    platform::add_page_document_start_script(
+        webview,
+        script,
+        Box::new(move |result| {
+            let _ = sender.send(result);
+        }),
+    )?;
+    document_start_result(receiver).await
+}
+
+/// How long [`add_page_document_start_script`] waits for the engine's answer.
+#[cfg(feature = "desktop")]
+const DOCUMENT_START_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The answer of a platform document-start callback. A callback that never ran (its closure was
+/// dropped) or never answered is a failure, never a success.
+#[cfg(feature = "desktop")]
+async fn document_start_result(
+    receiver: tokio::sync::oneshot::Receiver<Result<(), BrowserError>>,
+) -> Result<(), BrowserError> {
+    match tokio::time::timeout(DOCUMENT_START_TIMEOUT, receiver).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err(BrowserError::AutomationFailed(
+            "the webview never ran the document-start script callback".into(),
+        )),
+        Err(_) => Err(BrowserError::AutomationFailed(
+            "the webview did not answer the document-start script in time".into(),
+        )),
+    }
+}
+
+/// The completion a platform `add_page_document_start_script` calls exactly once.
+#[cfg(feature = "desktop")]
+pub(crate) type DocumentStartDone = Box<dyn FnOnce(Result<(), BrowserError>) + Send>;
 
 /// Isolated-world broker (design 3.4). The platform `install` injects it at document start
 /// in the main frame only. All state is closure- or world-local: an isolated world has its

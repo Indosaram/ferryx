@@ -1,5 +1,8 @@
 //! Opt-in, reversible MCP server registration for supported coding agents.
 //!
+//! The functions without a server argument register `ferryx-vault` ([`VAULT_SERVER`]); the
+//! `*_server` variants take any [`McpServerSpec`] (the browser registers `ferryx-browser`).
+//!
 //! Never runs by default: callers invoke [`install`], [`uninstall`], or [`uninstall_all`] only
 //! after an explicit user action. Existing config files are always backed up to
 //! `<file>.ferryx-backup-<ts>` before any write, sibling entries (such as `mahord`) are never
@@ -19,8 +22,8 @@ pub use cli_runner::{CliOutput, CliRunner, NoCliRunner, SystemCliRunner};
 pub use fs::{stable_ferryx_cli_path, FERRYX_CLI_PATH_ENV};
 pub use types::{
     AgentRegistrationStatus, InstallMethod, InstallOptions, InstallResult, McpAgent,
-    McpRegisterError, RegistrationState, UninstallResult, MCP_ARGS, MCP_SERVER_NAME,
-    UNSUPPORTED_AGENTS,
+    McpRegisterError, McpServerSpec, RegistrationState, UninstallResult, MCP_ARGS,
+    MCP_SERVER_NAME, UNSUPPORTED_AGENTS, VAULT_SERVER,
 };
 
 use formats::{inspect_text, merge_text, remove_text, EntryStatus};
@@ -32,6 +35,16 @@ pub fn install(
     home_override: Option<&Path>,
     cli_runner: &dyn CliRunner,
 ) -> Result<InstallResult, McpRegisterError> {
+    install_server(VAULT_SERVER, agent, home_override, cli_runner)
+}
+
+/// Registers `server` for `agent` using the resolved stable `ferryx-cli` path.
+pub fn install_server(
+    server: McpServerSpec,
+    agent: McpAgent,
+    home_override: Option<&Path>,
+    cli_runner: &dyn CliRunner,
+) -> Result<InstallResult, McpRegisterError> {
     let home = resolve_home(home_override)?;
     let cli_path = stable_ferryx_cli_path(Some(&home));
     let opts = InstallOptions {
@@ -39,11 +52,20 @@ pub fn install(
         home_override,
         cli_path: &cli_path,
     };
-    install_with_options(&opts, cli_runner)
+    install_server_with_options(server, &opts, cli_runner)
 }
 
 /// Registers `ferryx-vault` using an explicit `ferryx-cli` path.
 pub fn install_with_options(
+    opts: &InstallOptions<'_>,
+    cli_runner: &dyn CliRunner,
+) -> Result<InstallResult, McpRegisterError> {
+    install_server_with_options(VAULT_SERVER, opts, cli_runner)
+}
+
+/// Registers `server` using an explicit `ferryx-cli` path.
+pub fn install_server_with_options(
+    server: McpServerSpec,
     opts: &InstallOptions<'_>,
     cli_runner: &dyn CliRunner,
 ) -> Result<InstallResult, McpRegisterError> {
@@ -52,7 +74,7 @@ pub fn install_with_options(
     let cli_path_str = opts.cli_path.to_string_lossy().into_owned();
     let existing_raw = read_existing_utf8(&config_path)?;
     let existing_status = match existing_raw.as_deref() {
-        Some(raw) => inspect_text(opts.agent.format(), raw).map_err(|detail| {
+        Some(raw) => inspect_text(opts.agent.format(), server, raw).map_err(|detail| {
             McpRegisterError::ConfigUnparsable { path: config_path.clone(), detail }
         })?,
         None => EntryStatus::Absent,
@@ -60,7 +82,7 @@ pub fn install_with_options(
 
     match &existing_status {
         EntryStatus::UserModified => {
-            return Err(McpRegisterError::NameTaken { agent: opts.agent, path: config_path });
+            return Err(McpRegisterError::NameTaken { agent: opts.agent, server: server.name, path: config_path });
         }
         EntryStatus::FerryxOwned { cli_path } if cli_path == &cli_path_str => {
             return Ok(InstallResult {
@@ -78,7 +100,7 @@ pub fn install_with_options(
     // to preserve. Once the user has a config, Ferryx splices the entry in place instead, which is
     // the only way their comments, key order and layout stay byte-identical.
     if existing_raw.is_none() {
-        if let Some((program, args)) = opts.agent.cli_add_spec(&cli_path_str) {
+        if let Some((program, args)) = opts.agent.cli_add_spec(server, &cli_path_str) {
             if cli_runner.is_available(program) {
                 match cli_runner.run(program, &args, opts.home_override) {
                     Ok(output) if output.success() => {
@@ -105,7 +127,7 @@ pub fn install_with_options(
         }
     }
 
-    let merged = merge_text(opts.agent.format(), existing_raw.as_deref(), &cli_path_str).map_err(
+    let merged = merge_text(opts.agent.format(), server, existing_raw.as_deref(), &cli_path_str).map_err(
         |detail| McpRegisterError::ConfigUnparsable { path: config_path.clone(), detail },
     )?;
     let backup_path = if existing_raw.is_some() {
@@ -127,6 +149,15 @@ pub fn uninstall(
     agent: McpAgent,
     home_override: Option<&Path>,
 ) -> Result<UninstallResult, McpRegisterError> {
+    uninstall_server(VAULT_SERVER, agent, home_override)
+}
+
+/// Removes `server` from `agent`'s config only when it has the exact Ferryx-owned shape.
+pub fn uninstall_server(
+    server: McpServerSpec,
+    agent: McpAgent,
+    home_override: Option<&Path>,
+) -> Result<UninstallResult, McpRegisterError> {
     let home = resolve_home(home_override)?;
     let config_path = config_path_for(agent, &home, home_override.is_some());
     let Some(raw) = read_existing_utf8(&config_path)? else {
@@ -138,7 +169,7 @@ pub fn uninstall(
             backup_path: None,
         });
     };
-    let status = inspect_text(agent.format(), &raw).map_err(|detail| {
+    let status = inspect_text(agent.format(), server, &raw).map_err(|detail| {
         McpRegisterError::ConfigUnparsable { path: config_path.clone(), detail }
     })?;
     match status {
@@ -157,7 +188,7 @@ pub fn uninstall(
             backup_path: None,
         }),
         EntryStatus::FerryxOwned { .. } => {
-            let updated = remove_text(agent.format(), &raw).map_err(|detail| {
+            let updated = remove_text(agent.format(), server, &raw).map_err(|detail| {
                 McpRegisterError::ConfigUnparsable { path: config_path.clone(), detail }
             })?;
             let backup_path = Some(create_backup(&config_path)?);
@@ -187,10 +218,15 @@ pub struct UninstallAllOutcome {
 /// Continues past any single agent's unparsable file so healthy configs are still cleaned up; the
 /// first error is returned alongside the outcomes instead of replacing them.
 pub fn uninstall_all(home_override: Option<&Path>) -> UninstallAllOutcome {
+    uninstall_all_server(VAULT_SERVER, home_override)
+}
+
+/// Removes Ferryx-owned `server` registrations across every supported agent (see [`uninstall_all`]).
+pub fn uninstall_all_server(server: McpServerSpec, home_override: Option<&Path>) -> UninstallAllOutcome {
     let mut outcomes = Vec::with_capacity(McpAgent::ALL.len());
     let mut first_error: Option<McpRegisterError> = None;
     for agent in McpAgent::ALL {
-        match uninstall(agent, home_override) {
+        match uninstall_server(server, agent, home_override) {
             Ok(outcome) => outcomes.push(outcome),
             Err(error) => {
                 if first_error.is_none() {
@@ -207,18 +243,26 @@ pub fn uninstall_all(home_override: Option<&Path>) -> UninstallAllOutcome {
 pub fn list_registrations(
     home_override: Option<&Path>,
 ) -> Result<Vec<AgentRegistrationStatus>, McpRegisterError> {
+    list_server_registrations(VAULT_SERVER, home_override)
+}
+
+/// Registration state of `server` for every agent (see [`list_registrations`]).
+pub fn list_server_registrations(
+    server: McpServerSpec,
+    home_override: Option<&Path>,
+) -> Result<Vec<AgentRegistrationStatus>, McpRegisterError> {
     let home = resolve_home(home_override)?;
     let isolated = home_override.is_some();
     let mut out = Vec::with_capacity(McpAgent::ALL.len() + UNSUPPORTED_AGENTS.len());
     for agent in McpAgent::ALL {
         let config_path = config_path_for(agent, &home, isolated);
-        out.push(inspect_agent_status(agent, config_path));
+        out.push(inspect_agent_status(server, agent, config_path));
     }
     out.extend(UNSUPPORTED_AGENTS.iter().map(|name| AgentRegistrationStatus::unsupported(name)));
     Ok(out)
 }
 
-fn inspect_agent_status(agent: McpAgent, config_path: PathBuf) -> AgentRegistrationStatus {
+fn inspect_agent_status(server: McpServerSpec, agent: McpAgent, config_path: PathBuf) -> AgentRegistrationStatus {
     match read_existing_utf8(&config_path) {
         Ok(None) => AgentRegistrationStatus {
             agent: agent.as_str().to_owned(),
@@ -230,7 +274,7 @@ fn inspect_agent_status(agent: McpAgent, config_path: PathBuf) -> AgentRegistrat
             error_code: None,
             error_message: None,
         },
-        Ok(Some(raw)) => match inspect_text(agent.format(), &raw) {
+        Ok(Some(raw)) => match inspect_text(agent.format(), server, &raw) {
             Ok(EntryStatus::Absent) => status_ok(agent, config_path, RegistrationState::Disabled),
             Ok(EntryStatus::FerryxOwned { .. }) => {
                 status_ok(agent, config_path, RegistrationState::Enabled)

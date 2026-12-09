@@ -51,6 +51,8 @@ export type MahoBrowserSidebarProps = {
   onActivateTab?: (browserId: string) => void;
   /** Puts a tab in a pane beside the focused terminal. Absent where no pane system exists. */
   onOpenBesideTerminal?: (browserId: string) => void;
+  /** A row's x ended this tab's session; the host drops any pane that still shows it. */
+  onSessionClosed?: (browserId: string) => void;
   onOpenCommandBar?: () => void;
   onNewTab?: () => void;
   onTidy?: () => void;
@@ -82,6 +84,7 @@ export function MahoBrowserSidebar({
   onReload,
   onActivateTab,
   onOpenBesideTerminal,
+  onSessionClosed,
   onNewTab,
   onTidy,
   controlActivity,
@@ -167,6 +170,7 @@ export function MahoBrowserSidebar({
                 activeBrowserId={selectedBrowserId}
                 onActivateTab={onActivateTab}
                 onOpenBesideTerminal={onOpenBesideTerminal}
+                onSessionClosed={onSessionClosed}
               />
               <div className="maho-sidebar__separator" aria-hidden="true" />
               <MahoActionRow store={store} spaceId={space.id} onNewTab={onNewTab} onTidy={onTidy} />
@@ -176,6 +180,7 @@ export function MahoBrowserSidebar({
                 activeBrowserId={selectedBrowserId}
                 onActivateTab={onActivateTab}
                 onOpenBesideTerminal={onOpenBesideTerminal}
+                onSessionClosed={onSessionClosed}
               />
             </div>
           </>

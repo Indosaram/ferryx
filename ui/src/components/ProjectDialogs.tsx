@@ -19,14 +19,17 @@ import { createRemoteWorktree, registerRemoteProject, toRegisteredProject } from
 import { formatSshTarget, useSshHosts } from "../lib/sshHosts";
 import {
   createWorktree,
+  getWorktreeSettings,
   isTauriRuntime,
   listProjectRefs,
   previewGitHubIssue,
   registerProject,
+  setWorktreeSettings,
   toIpcError,
   type GitHubIssuePreview,
   type ProjectRefs,
   type RegisteredProject,
+  type WorktreeSettings,
 } from "../lib/tauri";
 import type { Worktree } from "../lib/types";
 import { RemoteDirectoryPicker } from "./RemoteDirectoryPicker";
@@ -833,6 +836,10 @@ export function AddWorktreeDialog({
   const [loadingIssue, setLoadingIssue] = useState(false);
   const [issueError, setIssueError] = useState<string | null>(null);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  // Loaded only for local git-backed projects; the field stays hidden until it is known, so a
+  // save can always keep the stored prefix.
+  const [worktreeSettings, setWorktreeSettingsState] = useState<WorktreeSettings | null>(null);
+  const [setupCommand, setSetupCommand] = useState("");
   const submitInFlight = useRef(false);
   const issueRequestId = useRef(0);
   const supportsIssueIntake = isGitBacked && !isRemote;
@@ -874,6 +881,25 @@ export function AddWorktreeDialog({
       })
       .finally(() => {
         if (alive) setLoadingBranches(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [project.workspaceId, isGitBacked, isRemote]);
+
+  useEffect(() => {
+    setWorktreeSettingsState(null);
+    setSetupCommand("");
+    if (isRemote || !isGitBacked) return;
+    let alive = true;
+    void getWorktreeSettings(project.workspaceId)
+      .then((settings) => {
+        if (!alive) return;
+        setWorktreeSettingsState(settings);
+        setSetupCommand(settings.setupCommand ?? "");
+      })
+      .catch((cause) => {
+        console.warn("Worktree settings unavailable; the setup command field is hidden:", cause);
       });
     return () => {
       alive = false;
@@ -939,6 +965,15 @@ export function AddWorktreeDialog({
         };
         await onCreated(worktree);
       } else {
+        const nextSetupCommand = setupCommand.trim() || null;
+        if (worktreeSettings && nextSetupCommand !== (worktreeSettings.setupCommand ?? null)) {
+          // Saved first, so the worktree created next already runs it; the stored prefix is kept.
+          setWorktreeSettingsState(await setWorktreeSettings({
+            workspaceId: project.workspaceId,
+            branchPrefix: worktreeSettings.configuredPrefix,
+            setupCommand: nextSetupCommand,
+          }));
+        }
         // An empty ref bases the worktree on HEAD; the backend validates any typed ref.
         const worktree = await createWorktree({
           workspaceId: project.workspaceId,
@@ -1041,6 +1076,25 @@ export function AddWorktreeDialog({
                       </option>
                     ))}
                   </select>
+                </label>
+              ) : null}
+              {worktreeSettings ? (
+                <label className="block space-y-1 text-[11px] text-muted-foreground">
+                  <span>Setup command</span>
+                  <textarea
+                    aria-label="Setup command"
+                    rows={1}
+                    className={`${fieldClass} h-auto min-h-8 resize-none py-1.5 font-mono`}
+                    value={setupCommand}
+                    disabled={submitting}
+                    placeholder="bun install"
+                    autoComplete="off"
+                    spellCheck={false}
+                    onChange={(event) => setSetupCommand(event.target.value)}
+                  />
+                  <span className="block text-[10px] text-muted-foreground/70">
+                    Runs in a terminal in every new worktree of this repository, under /bin/sh on macOS and Linux and PowerShell on Windows
+                  </span>
                 </label>
               ) : null}
               {supportsIssueIntake ? (

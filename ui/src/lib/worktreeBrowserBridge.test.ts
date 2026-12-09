@@ -15,6 +15,7 @@ import {
   detachBrowserFromWorktreeSplit,
   handleWorktreeDeletedForBrowsers,
   openBrowserInWorktreeSplit,
+  releaseHostClosedBrowserSession,
   resolveBrowserTabSwitch,
 } from "./worktreeBrowserBridge";
 import { createBrowserStore, type BrowserStore } from "../state/browserStore";
@@ -150,6 +151,45 @@ describe("closeBrowserSessionFromSplit", () => {
   });
 });
 
+describe("releaseHostClosedBrowserSession", () => {
+  it.each(["pinned", "favorite"] as const)("unloads a %s row instead of removing or archiving it", (section) => {
+    const store = makeStore();
+    openBrowserInWorktreeSplit(OPEN_INPUT, store);
+    store.upsertTab({ browserId: "browser-split-1", section });
+
+    expect(releaseHostClosedBrowserSession("browser-split-1", store)).toBe(true);
+
+    const state = store.getState();
+    expect(state.tabs["browser-split-1"]).toMatchObject({ section, suspended: true });
+    expect(state.splitAttachments["browser-split-1"]).toBeUndefined();
+    expect(state.archive).toHaveLength(0);
+  });
+
+  it("archives a Today row as host-closed, never as the person's own close", () => {
+    const store = makeStore();
+    openBrowserInWorktreeSplit(OPEN_INPUT, store);
+
+    expect(releaseHostClosedBrowserSession("browser-split-1", store)).toBe(true);
+
+    const state = store.getState();
+    expect(state.tabs["browser-split-1"]).toBeUndefined();
+    expect(state.archive.map((entry) => [entry.tab.browserId, entry.reason])).toEqual([["browser-split-1", "host-closed"]]);
+  });
+
+  it("does not archive the Mini Pane tab", () => {
+    const store = makeStore();
+    store.upsertTab({ browserId: "mini-1", url: "https://example.com/mini" });
+    store.setMini("mini-1");
+
+    expect(releaseHostClosedBrowserSession("mini-1", store)).toBe(true);
+
+    const state = store.getState();
+    expect(state.tabs["mini-1"]).toBeUndefined();
+    expect(state.miniBrowserId).toBeNull();
+    expect(state.archive).toHaveLength(0);
+  });
+});
+
 describe("handleWorktreeDeletedForBrowsers", () => {
   it("detaches only that workspace's splits and keeps every tab in the store", () => {
     const store = makeStore();
@@ -179,6 +219,19 @@ describe("adoptCliBrowserSession", () => {
       expect(outcome, mode).toMatchObject({ adopted: true, browserId: "browser-cli-1" });
       expect(store.getState().tabs["browser-cli-1"]).toBeDefined();
     }
+  });
+
+  it("keeps the host session's profile, so a normal tab opened while a Private Space is active stays normal", () => {
+    const store = makeStore();
+    const privateSpace = store.createSpace({ name: "Private", profileId: "private" });
+    if (!privateSpace.ok) throw new Error("space");
+    store.setActiveSpace(privateSpace.value.id);
+
+    adoptCliBrowserSession(sampleSession({ browserId: "cli-normal", profileId: "default" }), "ws-a", null, store);
+    adoptCliBrowserSession(sampleSession({ browserId: "cli-private", profileId: "private" }), "ws-a", null, store);
+
+    expect(store.getState().tabs["cli-normal"]).toMatchObject({ private: false, profileId: "default" });
+    expect(store.getState().tabs["cli-private"]).toMatchObject({ private: true, profileId: "private" });
   });
 
   it("refuses with remote-host-active and writes nothing when a remote host is active", () => {
@@ -277,6 +330,19 @@ describe("resolveBrowserTabSwitch", () => {
 
     expect(resolveBrowserTabSwitch("browser-split-1", store, { tabs: [], activeTabId: null } as unknown as LayoutState))
       .toEqual({ target: "browser-mode", spaceId: store.getState().tabs["browser-split-1"].spaceId, browserId: "browser-split-1" });
+  });
+
+  it("switches in Browser mode while Browser mode is on screen, even when a layout tab shows the session", () => {
+    const store = makeStore();
+    openBrowserInWorktreeSplit(OPEN_INPUT, store);
+    const layout = layoutWithPane("browser-split-1");
+
+    expect(resolveBrowserTabSwitch("browser-split-1", store, layout, true)).toEqual({
+      target: "browser-mode",
+      spaceId: store.getState().tabs["browser-split-1"].spaceId,
+      browserId: "browser-split-1",
+    });
+    expect(resolveBrowserTabSwitch("browser-split-1", store, layout, false)).toMatchObject({ target: "split" });
   });
 
   it("returns not-found for an unknown id", () => {
@@ -382,47 +448,77 @@ describe("routeBrowserModeShortcut", () => {
     ...overrides,
   });
 
-  it("routes Cmd/Ctrl+T, W and L to Maho in Browser mode", () => {
+  // F_theme r7 cell 2: Mod+T/W/L are registry actions (tab.newTerminal, tab.close,
+  // browser.focusAddress) so a user override applies; useShortcuts dispatches them and App routes
+  // them to Maho in Browser mode. The router must not claim the default chords.
+  it("leaves Cmd/Ctrl+T, W and L to useShortcuts so user overrides apply", () => {
     for (const isMac of [true, false]) {
       const mode: ShortcutActivityMode = "browser";
-      expect(routeBrowserModeShortcut(modEvent("t", {}, isMac), mode, isMac)).toBe("new-tab");
-      expect(routeBrowserModeShortcut(modEvent("w", {}, isMac), mode, isMac)).toBe("close-tab");
-      expect(routeBrowserModeShortcut(modEvent("l", {}, isMac), mode, isMac)).toBe("command-bar");
+      expect(routeBrowserModeShortcut(modEvent("t", {}, isMac), mode)).toBeNull();
+      expect(routeBrowserModeShortcut(modEvent("w", {}, isMac), mode)).toBeNull();
+      expect(routeBrowserModeShortcut(modEvent("l", {}, isMac), mode)).toBeNull();
     }
   });
 
+  it("routes bare Ctrl+PageDown/PageUp to the Maho switcher in Browser mode, Shift or not", () => {
+    for (const shiftKey of [false, true]) {
+      expect(routeBrowserModeShortcut(chord({ key: "PageDown", code: "PageDown", ctrlKey: true, shiftKey }), "browser"))
+        .toBe("switcher-next");
+      expect(routeBrowserModeShortcut(chord({ key: "PageUp", code: "PageUp", ctrlKey: true, shiftKey }), "browser"))
+        .toBe("switcher-prev");
+    }
+    // Not bare Ctrl: Alt (terminal-first) and Cmd chords, and any other mode, are left alone.
+    expect(routeBrowserModeShortcut(chord({ key: "PageDown", code: "PageDown", ctrlKey: true, altKey: true }), "browser"))
+      .toBeNull();
+    expect(routeBrowserModeShortcut(chord({ key: "PageDown", code: "PageDown", ctrlKey: true, metaKey: true }), "browser"))
+      .toBeNull();
+    expect(routeBrowserModeShortcut(chord({ key: "PageDown", code: "PageDown", ctrlKey: true }), "worktrees")).toBeNull();
+  });
+
   it("routes Ctrl+Tab and Ctrl+Shift+Tab to the Maho switcher in Browser mode", () => {
-    expect(routeBrowserModeShortcut(chord({ key: "Tab", code: "Tab", ctrlKey: true }), "browser", true)).toBe("switcher-next");
-    expect(routeBrowserModeShortcut(chord({ key: "Tab", code: "Tab", ctrlKey: true, shiftKey: true }), "browser", false))
+    expect(routeBrowserModeShortcut(chord({ key: "Tab", code: "Tab", ctrlKey: true }), "browser")).toBe("switcher-next");
+    expect(routeBrowserModeShortcut(chord({ key: "Tab", code: "Tab", ctrlKey: true, shiftKey: true }), "browser"))
       .toBe("switcher-prev");
   });
 
+  it("leaves Mod+Shift+] and [ to useShortcuts so user overrides of tab.next/previous apply", () => {
+    for (const isMac of [true, false]) {
+      const mod = isMac ? { metaKey: true } : { ctrlKey: true };
+      expect(routeBrowserModeShortcut(chord({ key: "}", code: "BracketRight", shiftKey: true, ...mod }), "browser"))
+        .toBeNull();
+      expect(routeBrowserModeShortcut(chord({ key: "{", code: "BracketLeft", shiftKey: true, ...mod }), "browser"))
+        .toBeNull();
+      expect(routeBrowserModeShortcut(chord({ key: "}", code: "BracketRight", shiftKey: true, ...mod }), "worktrees"))
+        .toBeNull();
+    }
+  });
+
   it("never claims Cmd+Tab on macOS, which belongs to the OS window switcher", () => {
-    expect(routeBrowserModeShortcut(chord({ key: "Tab", code: "Tab", metaKey: true }), "browser", true)).toBeNull();
+    expect(routeBrowserModeShortcut(chord({ key: "Tab", code: "Tab", metaKey: true }), "browser")).toBeNull();
   });
 
   it("returns null in Worktrees mode so Ctrl+Tab stays tab-next and Cmd+Shift+I stays Supervisor", () => {
-    expect(routeBrowserModeShortcut(chord({ key: "Tab", code: "Tab", ctrlKey: true }), "worktrees", true)).toBeNull();
-    expect(routeBrowserModeShortcut(modEvent("t"), "worktrees", true)).toBeNull();
-    expect(routeBrowserModeShortcut(modEvent("w"), "worktrees", true)).toBeNull();
-    expect(routeBrowserModeShortcut(modEvent("l"), "worktrees", true)).toBeNull();
+    expect(routeBrowserModeShortcut(chord({ key: "Tab", code: "Tab", ctrlKey: true }), "worktrees")).toBeNull();
+    expect(routeBrowserModeShortcut(modEvent("t"), "worktrees")).toBeNull();
+    expect(routeBrowserModeShortcut(modEvent("w"), "worktrees")).toBeNull();
+    expect(routeBrowserModeShortcut(modEvent("l"), "worktrees")).toBeNull();
     // Mod+Shift+I is notifications.toggle (Supervisor) and has no browser-mode meaning.
-    expect(routeBrowserModeShortcut(chord({ key: "i", code: "KeyI", metaKey: true, shiftKey: true }), "worktrees", true))
+    expect(routeBrowserModeShortcut(chord({ key: "i", code: "KeyI", metaKey: true, shiftKey: true }), "worktrees"))
       .toBeNull();
-    expect(routeBrowserModeShortcut(chord({ key: "i", code: "KeyI", metaKey: true, shiftKey: true }), "browser", true))
+    expect(routeBrowserModeShortcut(chord({ key: "i", code: "KeyI", metaKey: true, shiftKey: true }), "browser"))
       .toBeNull();
   });
 
   it("returns null in the other two modes", () => {
     for (const mode of ["supervisor", "remoteDesktop"] as const) {
-      expect(routeBrowserModeShortcut(modEvent("t"), mode, true)).toBeNull();
-      expect(routeBrowserModeShortcut(chord({ key: "Tab", code: "Tab", ctrlKey: true }), mode, true)).toBeNull();
+      expect(routeBrowserModeShortcut(modEvent("t"), mode)).toBeNull();
+      expect(routeBrowserModeShortcut(chord({ key: "Tab", code: "Tab", ctrlKey: true }), mode)).toBeNull();
     }
   });
 
   it("leaves Alt-carrying and shifted letter chords alone", () => {
-    expect(routeBrowserModeShortcut(modEvent("t", { altKey: true }), "browser", true)).toBeNull();
-    expect(routeBrowserModeShortcut(modEvent("t", { shiftKey: true }), "browser", true)).toBeNull();
-    expect(routeBrowserModeShortcut(chord({ key: "r", code: "KeyR" }), "browser", true)).toBeNull();
+    expect(routeBrowserModeShortcut(modEvent("t", { altKey: true }), "browser")).toBeNull();
+    expect(routeBrowserModeShortcut(modEvent("t", { shiftKey: true }), "browser")).toBeNull();
+    expect(routeBrowserModeShortcut(chord({ key: "r", code: "KeyR" }), "browser")).toBeNull();
   });
 });

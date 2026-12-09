@@ -60,7 +60,7 @@ Ordering:
    # desktops
    cargo build --manifest-path src-tauri/Cargo.toml --bin ferryx --bin ferryx-cli --features local-split-qa
    # session host (headless: no GUI stack)
-   cargo build --manifest-path src-tauri/Cargo.toml --no-default-features --features local-split-qa --bin ferryx-cli --bin ferryx-relay
+   cargo build --manifest-path src-tauri/Cargo.toml --no-default-features --features local-split-qa --features server --bin ferryx-cli --bin ferryx-relay
    bun scripts/qa/fixtures/candidate-manifest.mjs --binary <binary> --ui-dist ui/dist --base-revision REV --patch-hash <sha256 of empty patch>
    ```
    The session host's `binary` and `cli` are both `ferryx-cli` (its daemon runs as `ferryx-cli --daemon`).

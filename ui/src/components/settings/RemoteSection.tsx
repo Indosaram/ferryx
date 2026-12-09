@@ -49,6 +49,7 @@ import {
   defaultNegotiate,
   describeAccountError,
   matchesQuery,
+  linkedSshHosts,
   mergePairedHosts,
   type MixedItem,
 } from "./remote/remoteModel";
@@ -626,13 +627,21 @@ export function RemoteSection({
     const target = tailscaleTargetFor(host);
     return (host.source === "tailscale" || Boolean(target)) && !isTailscaleProvisioned(target);
   };
+  const pairedHosts = mergePairedHosts(accountMachines, state, accountOrigin);
+  // A saved SSH host proven to reach a paired machine is one of its routes, so it is listed under
+  // that machine instead of as a second one. The SSH filter still lists every saved SSH host.
+  const linkedSsh = linkedSshHosts(pairedHosts, sshHosts);
+  const linkedSshIds = new Set([...linkedSsh.values()].map((h) => h.id));
+  const byName = (a: MixedItem, b: MixedItem) => a.name.localeCompare(b.name);
+  const sshItem = (h: SshHost): MixedItem => ({ kind: "ssh", id: h.id, name: h.label || h.hostname, host: h });
+  const listedSshHosts = sshHosts.filter((h) => !isDiscovered(h));
   const mixedItems: MixedItem[] = [
-    ...mergePairedHosts(accountMachines, state, accountOrigin).map((h) => ({ kind: "paired" as const, id: h.hostId, name: h.name || DEFAULT_MACHINE_LABEL, host: h })),
-    ...sshHosts.filter((h) => !isDiscovered(h)).map((h) => ({ kind: "ssh" as const, id: h.id, name: h.label || h.hostname, host: h })),
-  ].sort((a, b) => a.name.localeCompare(b.name));
+    ...pairedHosts.map((h) => ({ kind: "paired" as const, id: h.hostId, name: h.name || DEFAULT_MACHINE_LABEL, host: h })),
+    ...listedSshHosts.filter((h) => !linkedSshIds.has(h.id)).map(sshItem),
+  ].sort(byName);
   // The filter narrows what is shown, never what exists: `total` follows the scoped list so the
   // header count and the empty state describe the same thing the user is looking at.
-  const scopedItems = machineFilter === "ssh" ? mixedItems.filter((item) => item.kind === "ssh") : mixedItems;
+  const scopedItems = machineFilter === "ssh" ? listedSshHosts.map(sshItem).sort(byName) : mixedItems;
   const filteredItems = scopedItems.filter((item) => matchesQuery(item, searchQuery));
   const sshStatusInput = (host: SshHost) => ({
     host,
@@ -677,10 +686,10 @@ export function RemoteSection({
     row.focus({ preventScroll: true });
   });
 
-  // Discovered rows are saved SSH hosts too; their Details opens the same SSH drawer as My machines.
+  // Every saved SSH host keeps its drawer, including Discovered ones and those listed as a route.
   const drawerCandidates: MixedItem[] = [
-    ...mixedItems,
-    ...discovered.map(({ host }) => ({ kind: "ssh" as const, id: host.id, name: host.label || host.hostname, host })),
+    ...mixedItems.filter((item) => item.kind === "paired"),
+    ...sshHosts.map(sshItem),
   ];
   const drawerItem = drawerKey ? drawerCandidates.find((item) => `${item.kind}:${item.id}` === drawerKey) : undefined;
   let drawerContent: MachineDrawerContent | null = null;
@@ -839,6 +848,10 @@ export function RemoteSection({
                 onOpenRemoteDesktop={remoteDesktopSupported && onOpenRemoteDesktop
                   ? () => onOpenRemoteDesktop(host.hostId, pairedDisplayName(host))
                   : undefined}
+                linkedSsh={(() => {
+                  const ssh = linkedSsh.get(host.hostId);
+                  return ssh ? { label: ssh.label || ssh.hostname, onOpen: () => openDrawer(`ssh:${ssh.id}`, true) } : undefined;
+                })()}
               />
             );
           }

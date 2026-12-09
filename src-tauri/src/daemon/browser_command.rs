@@ -8,6 +8,153 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::daemon::protocol::{DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION};
 
+/// The driver lease a caller holds for a browser; sent with every command so the host can
+/// admit mutations. Wire values are decimal strings, as the host's lease guard reads them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrowserLeaseFields {
+    pub lease_epoch: Option<u64>,
+    pub device_id: Option<String>,
+    pub connection_id: Option<String>,
+    pub browser_instance_id: Option<String>,
+    pub desktop_epoch: Option<u64>,
+    pub document_generation: Option<u64>,
+}
+
+impl BrowserLeaseFields {
+    /// Reads the lease a `driverClaim` answer carries (`value` of the host's command result,
+    /// decimal strings or numbers). Every field must be present, or the host would refuse it.
+    pub fn from_claim(value: &serde_json::Value) -> Result<Self, String> {
+        let text = |key: &str| {
+            value
+                .get(key)
+                .and_then(|field| match field {
+                    serde_json::Value::String(text) => Some(text.clone()),
+                    serde_json::Value::Number(number) => Some(number.to_string()),
+                    _ => None,
+                })
+                .filter(|text| !text.trim().is_empty())
+                .ok_or_else(|| format!("the driver claim answer has no `{key}`"))
+        };
+        let number = |key: &str| {
+            text(key)?
+                .parse::<u64>()
+                .map_err(|_| format!("the driver claim answer's `{key}` is not an unsigned integer"))
+        };
+        Ok(Self {
+            lease_epoch: Some(number("leaseEpoch")?),
+            device_id: Some(text("deviceId")?),
+            connection_id: Some(text("connectionId")?),
+            browser_instance_id: Some(text("browserInstanceId")?),
+            desktop_epoch: Some(number("desktopEpoch")?),
+            document_generation: Some(number("documentGeneration")?),
+        })
+    }
+}
+
+/// The lease file a `browser driver claim --host` keeps for one browser on one host:
+/// `<runtime>/browser-driver-leases/<sha256(host)>/<browser>.json`, owner-only. A host id is
+/// `{origin}/host/{machine}`, so it names its directory by hash; a browser id that is not a
+/// plain token is refused so it cannot name a path outside that directory.
+pub fn lease_path(runtime_dir: &std::path::Path, host_id: &str, browser_id: &str) -> Result<std::path::PathBuf, String> {
+    use sha2::{Digest, Sha256};
+    let plain = !browser_id.is_empty()
+        && browser_id.len() <= 200
+        && browser_id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && browser_id != "."
+        && browser_id != "..";
+    if host_id.is_empty() || !plain {
+        return Err("a host id is required and a browser id must be a plain token ([A-Za-z0-9._-])".into());
+    }
+    let host_dir: String = Sha256::digest(host_id.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(runtime_dir
+        .join("browser-driver-leases")
+        .join(host_dir)
+        .join(format!("{browser_id}.json")))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredLease {
+    lease_epoch: u64,
+    device_id: String,
+    connection_id: String,
+    browser_instance_id: String,
+    desktop_epoch: u64,
+    document_generation: u64,
+}
+
+/// Writes the lease file (directory 0700, file 0600 on Unix; the runtime dir is per user).
+pub fn store_lease(path: &std::path::Path, lease: &BrowserLeaseFields) -> Result<(), String> {
+    use std::io::Write;
+    let missing = || "a stored lease needs the full fencing tuple".to_string();
+    let stored = StoredLease {
+        lease_epoch: lease.lease_epoch.ok_or_else(missing)?,
+        device_id: lease.device_id.clone().ok_or_else(missing)?,
+        connection_id: lease.connection_id.clone().ok_or_else(missing)?,
+        browser_instance_id: lease.browser_instance_id.clone().ok_or_else(missing)?,
+        desktop_epoch: lease.desktop_epoch.ok_or_else(missing)?,
+        document_generation: lease.document_generation.ok_or_else(missing)?,
+    };
+    let io = |error: std::io::Error| format!("cannot write {}: {error}", path.display());
+    if let Some(parent) = path.parent() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(parent).map_err(io)?;
+    }
+    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let bytes = serde_json::to_vec(&stored).map_err(|error| error.to_string())?;
+    let mut file = options.open(&temp).map_err(io)?;
+    file.write_all(&bytes).map_err(io)?;
+    drop(file);
+    std::fs::rename(&temp, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temp);
+        io(error)
+    })
+}
+
+/// The stored lease, or `None` when this CLI holds none for that browser.
+pub fn load_lease(path: &std::path::Path) -> Result<Option<BrowserLeaseFields>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
+    let stored: StoredLease = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("unreadable driver lease {}: {error}", path.display()))?;
+    Ok(Some(BrowserLeaseFields {
+        lease_epoch: Some(stored.lease_epoch),
+        device_id: Some(stored.device_id),
+        connection_id: Some(stored.connection_id),
+        browser_instance_id: Some(stored.browser_instance_id),
+        desktop_epoch: Some(stored.desktop_epoch),
+        document_generation: Some(stored.document_generation),
+    }))
+}
+
+/// Forgets the stored lease; a missing file is already forgotten.
+pub fn remove_lease(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("cannot remove {}: {error}", path.display())),
+    }
+}
+
 /// Runs one browser command through the daemon and returns its answer as printed JSON.
 ///
 /// `host_id` absent runs it on this machine's browser; `Some` forwards it to that paired host.
@@ -16,6 +163,7 @@ pub async fn request_browser_daemon(
     command: String,
     params: Option<serde_json::Value>,
     host_id: Option<String>,
+    lease: BrowserLeaseFields,
 ) -> Result<String, String> {
     let (mut reader, mut write_half) = open_session().await?;
     let response = exchange(
@@ -26,12 +174,12 @@ pub async fn request_browser_daemon(
             command,
             params,
             host_id,
-            document_generation: None,
-            browser_instance_id: None,
-            desktop_epoch: None,
-            lease_epoch: None,
-            device_id: None,
-            connection_id: None,
+            document_generation: lease.document_generation.map(|value| value.to_string()),
+            browser_instance_id: lease.browser_instance_id,
+            desktop_epoch: lease.desktop_epoch.map(|value| value.to_string()),
+            lease_epoch: lease.lease_epoch.map(|value| value.to_string()),
+            device_id: lease.device_id,
+            connection_id: lease.connection_id,
         },
     )
     .await?;
@@ -208,4 +356,62 @@ where
     }
     serde_json::from_str(response.trim())
         .map_err(|error| format!("unreadable daemon response: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_claim_answer_round_trips_through_the_owner_only_lease_file() {
+        let claim = serde_json::json!({
+            "leaseEpoch": "7", "deviceId": "dev-1", "connectionId": "conn-1",
+            "browserInstanceId": "inst-1", "desktopEpoch": "3", "documentGeneration": 12,
+            "expiresInMs": 15000,
+        });
+        let lease = BrowserLeaseFields::from_claim(&claim).unwrap();
+        assert_eq!(lease.lease_epoch, Some(7));
+        assert_eq!(lease.document_generation, Some(12));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = lease_path(dir.path(), "host-a", "b1").unwrap();
+        assert_eq!(load_lease(&path).unwrap(), None);
+        store_lease(&path, &lease).unwrap();
+        assert_eq!(load_lease(&path).unwrap(), Some(lease));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        remove_lease(&path).unwrap();
+        remove_lease(&path).unwrap();
+        assert_eq!(load_lease(&path).unwrap(), None);
+    }
+
+    #[test]
+    fn a_partial_claim_or_a_path_like_id_is_refused() {
+        let partial = serde_json::json!({ "leaseEpoch": "7", "deviceId": "dev-1" });
+        assert!(BrowserLeaseFields::from_claim(&partial).unwrap_err().contains("connectionId"));
+        let root = std::path::Path::new("/run");
+        for (host, browser) in [("host", "../b1"), ("host", "b/1"), ("host", ".."), ("", "b1")] {
+            assert!(lease_path(root, host, browser).is_err(), "{host:?} {browser:?}");
+        }
+    }
+
+    /// A real paired-host id (`{origin}/host/{machine}`) names one hashed directory under the
+    /// lease root, distinct per host, and a traversal-shaped host id cannot escape it.
+    #[test]
+    fn a_relay_host_id_maps_to_a_hashed_directory_under_the_lease_root() {
+        let root = std::path::Path::new("/run");
+        let leases = root.join("browser-driver-leases");
+        let path = lease_path(root, "https://relay.x/host/m-1", "b1").unwrap();
+        assert_eq!(path.parent().unwrap().parent().unwrap(), leases);
+        assert_eq!(path.file_name().unwrap(), "b1.json");
+        let dir = path.parent().unwrap().file_name().unwrap().to_str().unwrap();
+        assert_eq!(dir.len(), 64);
+        assert!(dir.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(path, lease_path(root, "https://relay.x/host/m-2", "b1").unwrap());
+        let escaped = lease_path(root, "../../etc", "b1").unwrap();
+        assert_eq!(escaped.parent().unwrap().parent().unwrap(), leases);
+    }
 }

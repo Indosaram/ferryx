@@ -117,23 +117,128 @@ the input may be typed twice.
 
 ## Drive a browser: `ferryx-cli browser`
 
+Three ways in, all admitted by the same policy in the running app:
+
+- The CLI: one command per call, one JSON or text answer on stdout.
+- `ferryx-cli browser mcp`: an MCP server on stdio. Its tools are named `browser_list`,
+  `browser_snapshot`, `browser_act`, `browser_screenshot` (returns the image) and so on;
+  `tools/list` shows the ones this platform supports.
+- `ferryx-cli browser pipe`: newline-delimited JSON on stdio, one
+  `{"id":1,"op":"observe","tab_id":"<id>"}` per line, answered in order.
+
+`mcp` and `pipe` take no arguments besides `--controller <uuid>`. `ferryx browser ...` (the
+app binary) works the same as `ferryx-cli browser ...` on this machine.
+
+### Pair and get grants
+
+By default a browser command from an unpaired client is refused with
+`BROWSER_CONTROLLER_PAIRING_REQUIRED`. Pair once; the desktop user approves the card in
+Ferryx:
+
 ```
+ferryx-cli browser controllers pair --name <label>
+ferryx-cli browser controllers grant --origin <url> --scopes read,interact[,eval]
+ferryx-cli browser controllers grant --tool <browser.tool> [--path <file>]
+ferryx-cli browser controllers list
+ferryx-cli browser controllers revoke
+```
+
+- `pair` and `grant` wait until the user answers the card. The new controller becomes the
+  default; `--controller <uuid>` (or `FERRYX_BROWSER_CONTROLLER`) picks another on any
+  browser command.
+- A grant is for one exact origin (scheme, host and port). `read` covers snapshot and console,
+  `interact` covers act commands, and `eval` covers `eval`, cookies and storage.
+- `grant --tool` asks for a one-time file or native capability, for example
+  `browser.screenshot --path <file>`, `browser.upload` or `browser.focus`.
+- For `browser.focus` and `browser.tab_activate` the card also offers "Allow for this
+  session": later calls then need no card until the controller is revoked or paired again.
+
+### Observe, then act
+
+```
+ferryx-cli browser list
 ferryx-cli browser snapshot --browser-id <id>
-ferryx-cli <host> browser snapshot --browser-id <id>
+ferryx-cli browser snapshot --browser-id <id> --mode text [--max-chars <n>]
+ferryx-cli browser click --browser-id <id> --generation <g> --ref <ref>
+ferryx-cli browser fill --browser-id <id> --generation <g> --ref <ref> --value <text>
+ferryx-cli browser keypress --browser-id <id> --generation <g> --key <key>
+ferryx-cli browser screenshot --browser-id <id> [--out <file>]
 ```
 
-Against this machine every subcommand works. Against a paired host only the set the host
-accepts is forwarded: `navigate`, `back`, `forward`, `reload`, `click`, `fill`, `keypress`,
-`wait`, `snapshot` and `getState` (behind `url` and `title`). Anything else is refused before
-it travels, with `BROWSER_UNSUPPORTED_ON_HOST`.
+- `snapshot` lists the interactive elements with refs. `--mode text` returns the page as
+  reading-order text (headings, landmarks, `[ref] role "name"` lines and visible text) as JSON
+  with its generation; `--max-chars` defaults to 20000 and is capped at 200000. Form values are
+  never read.
+- Every act command needs the `--generation` from the snapshot whose refs it uses. After a
+  navigation that generation is stale and the command is refused; take a new snapshot.
+- `screenshot` without `--out` writes a new PNG to `<data>/agent-screenshots/<controller>/`
+  and needs no approval card, only the `read` grant for the tab's origin. `--out <file>` also
+  needs a `browser.screenshot` grant for that path.
+- `reload` after a failed load (DNS, refused, TLS, timeout) loads the address that failed, like
+  the pane's Retry; a Chromium engine tab reloads in its engine. A load the page started (a
+  link, a form) that fails before it commits leaves `url` on the previous page; the failed
+  address is `failedUrl` in the app's browser state, which the CLI does not print.
+- `tab switch <index|browser-id>` shows the tab where the user is looking: in Browser mode when
+  Browser mode is on screen and has the tab, otherwise in the worktree layout that holds it,
+  leaving Browser mode when only a split shows the tab.
 
-`eval` is refused on a host with `BROWSER_EVAL_REQUIRES_LOCAL_APPROVAL`: a forwarded command
-never carries an approval, so the host would refuse it anyway. Use `snapshot` and then
-`click`/`fill`.
+### Paired hosts
 
-A host that changes pages needs the driver lease: a command that changes the page is refused
-with `BROWSER_FORBIDDEN` unless this client holds control of that browser. A lost answer is
-`OPERATION_OUTCOME_UNKNOWN` and is never retried, because the command may have applied.
+```
+ferryx-cli <host> browser driver claim --browser-id <id>
+ferryx-cli <host> browser snapshot --browser-id <id>
+ferryx-cli <host> browser click --browser-id <id> --generation <g> --ref <ref>
+ferryx-cli <host> browser driver heartbeat --browser-id <id>
+ferryx-cli <host> browser driver release --browser-id <id>
+```
+
+Only the set the host accepts is forwarded: `navigate`, `back`, `forward`, `reload`, `click`,
+`fill`, `keypress`, `wait`, `snapshot` (elements or text) and `getState` (behind `url` and
+`title`). Anything else is refused before it travels, with `BROWSER_UNSUPPORTED_ON_HOST`.
+`browser driver` exists only in this host form.
+
+- A command that changes the page needs the driver lease. `driver claim` takes it and stores
+  it in this user's runtime dir; later commands carry it. Each page-changing command first
+  renews the lease, then sends the command's `--generation`, or the host's current generation
+  when the command has none. The lease lasts 15 s without use.
+- Without a lease, a page-changing command is refused with `BROWSER_FORBIDDEN`, and a refused
+  lease is forgotten, so claim again. A browser another client drives is
+  `BROWSER_DRIVER_BUSY`, and too many claims are `RATE_LIMITED`. `heartbeat` or `release`
+  without a stored lease is `BROWSER_DRIVER_NO_LEASE`. Release the lease when you are done.
+- A refusal of one command keeps the lease: `BROWSER_STALE_GENERATION` (the page navigated;
+  read `state` and retry), `BROWSER_STALE_REF` (the page changed after your snapshot; take a
+  new one) and `BROWSER_URL_SCHEME_DENIED`. `BROWSER_STALE_IDENTITY` means the tab was
+  recreated, and the lease is gone.
+- `eval` is refused on a host with `BROWSER_EVAL_REQUIRES_LOCAL_APPROVAL`: a forwarded command
+  never carries an approval. Use `snapshot` and then `click`/`fill`.
+- A lost answer is `OPERATION_OUTCOME_UNKNOWN` and is never retried, because the command may
+  have applied.
+
+### Limits
+
+- Trusted keypress works on macOS and Windows; a Linux system-webview tab refuses it with a
+  typed `UNSUPPORTED`.
+- On a Chromium engine tab, console output is recorded only from your first `console` call,
+  and dialogs only from your first command on that tab.
+- On every tab the user answers page dialogs until you set a policy
+  (`dialog policy auto-accept|auto-dismiss`); `dialog list` shows them with
+  `handled: false`, `action: native` and the user's answer. After you set a policy, it
+  answers them instead, on that page and on every page the tab loads later, until the tab
+  closes.
+- A command that waits on a page while a dialog nobody answered is open fails with
+  `BROWSER_DIALOG_BLOCKING`; its `details` carry the dialog's `type` (`alert`, `confirm`,
+  `prompt`, `beforeunload`) and `message`. The page runs nothing until the dialog closes: set
+  a policy for the next ones and ask the user to answer this one.
+- Chromium engine tabs ask the user through the same certificate and login bar (HTTP and proxy
+  logins) with engine `156.2.0-ferryx.2`. With `156.2.0-ferryx.1` installed, a login-protected
+  or untrusted page fails instead of asking. The agent cannot answer these prompts; ask the user.
+- Plain `http://` pages (a local dev server, for example) load on every OS, macOS included;
+  the address bar marks them "Not secure".
+- macOS refuses page geolocation; Ferryx shows the user a `GEOLOCATION_UNAVAILABLE` notice.
+- On a system-webview tab, `click` is a DOM click the page cannot tell from script. A
+  `target=_blank` link or a `window.open` it triggers opens no tab, because a new tab needs a
+  real user gesture. Read the link's `href` and `open --url` it instead, or ask the user to
+  click it.
 
 ## Report your own status: OSC 7501
 

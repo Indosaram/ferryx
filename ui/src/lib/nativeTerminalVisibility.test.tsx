@@ -43,6 +43,17 @@ describe("useNativeTerminalVisibility", () => {
     document.body.innerHTML = "";
   });
 
+  // A hidden outer surface (the worktree layout behind Browser mode) hides an active inner tab.
+  it("a nested owner cannot show a terminal its hidden parent hides", () => {
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <NativeTerminalVisibilityProvider visible={false}>
+        <NativeTerminalVisibilityProvider visible>{children}</NativeTerminalVisibilityProvider>
+      </NativeTerminalVisibilityProvider>
+    );
+    const { result } = renderHook(() => useNativeTerminalVisibilityState(), { wrapper });
+    expect(result.current).toEqual({ visible: false, interactive: false });
+  });
+
   it.each([
     { platform: "non-Mac", mac: false, ownerVisible: true, toastVisible: true, interactive: true },
     { platform: "Mac", mac: true, ownerVisible: true, toastVisible: true, interactive: true },

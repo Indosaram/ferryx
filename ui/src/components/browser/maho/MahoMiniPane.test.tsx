@@ -18,12 +18,20 @@ vi.mock("../../BrowserPane", () => ({
   ),
 }));
 
+/** The native page-focused shortcut events (`browser:shortcut-requested`) the pane subscribes to. */
+const shortcutListeners = vi.hoisted(() => new Set<(payload: { browserId: string; action: string }) => void>());
+
 vi.mock("../../../lib/browserTauri", () => ({
   navigateBrowser: vi.fn(() => Promise.resolve()),
   reloadBrowser: vi.fn(() => Promise.resolve()),
   setBrowserVisible: vi.fn(() => Promise.resolve()),
   setBrowserBounds: vi.fn(() => Promise.resolve()),
   focusBrowser: vi.fn(() => Promise.resolve()),
+  focusAppWebview: vi.fn(() => Promise.resolve()),
+  onBrowserShortcutRequested: vi.fn((listener: (payload: { browserId: string; action: string }) => void) => {
+    shortcutListeners.add(listener);
+    return Promise.resolve(() => { shortcutListeners.delete(listener); });
+  }),
 }));
 
 import {
@@ -33,7 +41,7 @@ import {
   type BrowserStore,
 } from "../../../state/browserStore";
 import { browserViewportCoordinator } from "../../../lib/browserViewportCoordinator";
-import { focusBrowser, setBrowserVisible } from "../../../lib/browserTauri";
+import { focusAppWebview, focusBrowser, setBrowserVisible } from "../../../lib/browserTauri";
 import { MAHO_MINI_PANE_PREFS_STORAGE_KEY } from "../../../lib/storageKeys";
 import {
   DEFAULT_MINI_PANE_GEOMETRY,
@@ -55,6 +63,7 @@ function seed(store: BrowserStore, browserId: string, url = `https://${browserId
 function paneProps(store: BrowserStore) {
   return {
     store,
+    scheme: "dark" as const,
     onDestroyMiniSession: vi.fn(),
     onPromoted: vi.fn(),
   };
@@ -71,7 +80,7 @@ describe("MahoMiniPane", () => {
     seed(store, "mini-1", "https://example.com/docs");
     expect(store.setMini("mini-1").ok).toBe(true);
 
-    render(<MahoMiniPane store={store} onDestroyMiniSession={vi.fn()} />);
+    render(<MahoMiniPane store={store} scheme="dark" onDestroyMiniSession={vi.fn()} />);
 
     const probe = screen.getByTestId("browser-pane-probe");
     expect(probe).toHaveAttribute("data-browser-id", "mini-1");
@@ -213,7 +222,7 @@ describe("MahoMiniPane", () => {
       priority: 0,
     });
 
-    render(<MahoMiniPane store={store} visible={false} onDestroyMiniSession={vi.fn()} />);
+    render(<MahoMiniPane store={store} scheme="dark" visible={false} onDestroyMiniSession={vi.fn()} />);
     await act(async () => {});
 
     // No BrowserPane mounts while hidden, so nothing claims the surface and nothing hides it.
@@ -237,10 +246,10 @@ describe("MahoMiniPane", () => {
     seed(store, "mini-1");
     expect(store.setMini("mini-1").ok).toBe(true);
 
-    const { rerender } = render(<MahoMiniPane store={store} visible={false} onDestroyMiniSession={vi.fn()} />);
+    const { rerender } = render(<MahoMiniPane store={store} scheme="dark" visible={false} onDestroyMiniSession={vi.fn()} />);
     expect(screen.queryByTestId("browser-pane-probe")).toBeNull();
 
-    rerender(<MahoMiniPane store={store} visible onDestroyMiniSession={vi.fn()} />);
+    rerender(<MahoMiniPane store={store} scheme="dark" visible onDestroyMiniSession={vi.fn()} />);
     expect(screen.getByTestId("browser-pane-probe")).toHaveAttribute("data-browser-id", "mini-1");
   });
 
@@ -268,9 +277,21 @@ describe("MahoMiniPane", () => {
     expect(onCopyUrl).toHaveBeenCalledWith("https://example.com/docs");
   });
 
+  it("tints the card with the light Space palette in the light scheme", () => {
+    const store = makeStore();
+    seed(store, "mini-1");
+    store.setMini("mini-1");
+    const { rerender } = render(<MahoMiniPane {...paneProps(store)} scheme="light" />);
+    const lightSurface = screen.getByTestId("maho-mini-pane").style.getPropertyValue("--maho-space-surface");
+    rerender(<MahoMiniPane {...paneProps(store)} scheme="dark" />);
+    const darkSurface = screen.getByTestId("maho-mini-pane").style.getPropertyValue("--maho-space-surface");
+    expect(lightSurface).not.toBe("");
+    expect(lightSurface).not.toBe(darkSurface);
+  });
+
   it("renders nothing without a mini slot", () => {
     const store = makeStore();
-    render(<MahoMiniPane store={store} onDestroyMiniSession={vi.fn()} />);
+    render(<MahoMiniPane store={store} scheme="dark" onDestroyMiniSession={vi.fn()} />);
     expect(screen.queryByTestId("maho-mini-pane")).toBeNull();
   });
 });
@@ -380,5 +401,29 @@ describe("MahoMiniPane as Peek's card", () => {
 
     expect(screen.getByTestId("maho-mini-pane")).toHaveAttribute("data-visible", "false");
     expect(store.getState().miniBrowserId).toBe("mini-1");
+  });
+
+  // r2 new 2: outside Browser mode nothing else answers a page-focused Cmd/Ctrl+L on the mini.
+  it("focuses its Address field on a page-focused Cmd+L for its own page when the host asks it to", async () => {
+    const { props } = openMini();
+    render(<MahoMiniPane {...props} answersAddressShortcut />);
+    await act(async () => {});
+    const address = screen.getByRole("textbox", { name: "Address" });
+    expect(address).not.toHaveFocus();
+
+    act(() => { for (const listener of shortcutListeners) listener({ browserId: "other", action: "focus-address" }); });
+    act(() => { for (const listener of shortcutListeners) listener({ browserId: "mini-1", action: "reload" }); });
+    expect(address).not.toHaveFocus();
+
+    await act(async () => { for (const listener of shortcutListeners) listener({ browserId: "mini-1", action: "focus-address" }); });
+    expect(address).toHaveFocus();
+    expect(vi.mocked(focusAppWebview)).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves Cmd+L alone when the host routes it (Browser mode's Command Bar)", async () => {
+    const { props } = openMini();
+    render(<MahoMiniPane {...props} />);
+    await act(async () => {});
+    expect(shortcutListeners.size).toBe(0);
   });
 });

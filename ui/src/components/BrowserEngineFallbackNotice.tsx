@@ -43,7 +43,7 @@ export function BrowserEngineFallbackNotice({ browserId }: { browserId: string }
     <div
       role="status"
       data-testid="browser-engine-fallback"
-      className="flex items-center gap-2 border-b border-amber-500/20 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-600"
+      className="flex items-center gap-2 border-b border-status-warning-border bg-status-warning-container px-3 py-1.5 text-xs text-status-warning-on"
     >
       <CircleAlert className="size-3.5 shrink-0" />
       <span className="min-w-0 flex-1 truncate" title={message}>

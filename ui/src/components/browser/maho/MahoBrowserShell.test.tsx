@@ -24,8 +24,12 @@ vi.mock("./mahoAutoArchive", () => ({ useBrowserAutoArchive: () => {} }));
 vi.mock("../../ui/sonner", () => ({ toast: { info: vi.fn(), success: vi.fn(), error: vi.fn() } }));
 
 import { BROWSER_MODE_SHORTCUT_EVENT, useMahoBrowserShell } from "./MahoBrowserShell";
+import { onBrowserShortcutRequested, type BrowserShortcutRequestedPayload } from "../../../lib/browserTauri";
+import { toast } from "../../ui/sonner";
+import { sharedClosedTabStack } from "../../../lib/closedTabStack";
 import type { BrowserAgentActivity } from "./MahoAgentControl";
 import { createBrowserStore, type BrowserStore } from "../../../state/browserStore";
+import * as nativeWindowFocus from "../../../lib/nativeWindowFocus";
 
 const activity: BrowserAgentActivity = {
   activeTasks: [], pendingApprovals: [], controlledBrowserIds: [], handoffRequests: [],
@@ -35,8 +39,8 @@ const activity: BrowserAgentActivity = {
   takeOver: async () => {}, doneHandoff: async () => {}, respondToHelp: async () => {},
   revokeController: async () => {}, resolveApproval: async () => {},
 };
-function Shell({ store }: { store: BrowserStore }) {
-  return useMahoBrowserShell({ active: true, drawerOpen: true, activity, store }).overlays;
+function Shell({ store, drawerOpen = true, onSessionClosed }: { store: BrowserStore; drawerOpen?: boolean; onSessionClosed?: (browserId: string) => void }) {
+  return useMahoBrowserShell({ active: true, drawerOpen, activity, store, onSessionClosed }).overlays;
 }
 function seed(count: number) {
   const store = createBrowserStore({ storage: null, now: () => 1 });
@@ -88,13 +92,36 @@ describe("Maho browser shell parity wiring", () => {
 
   it("routes split commands to the app's real shortcut handler", async () => {
     const store = seed(1);
+    const appHandler = vi.fn();
+    const unlisten = await onBrowserShortcutRequested(appHandler);
     render(<Shell store={store} />);
     await act(async () => {});
     shortcut("command-bar");
     const input = screen.getByRole("combobox");
     fireEvent.change(input, { target: { value: ">split right" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(host.emit).toHaveBeenCalledWith("browser_shortcut_requested", expect.objectContaining({ action: "split-right" }));
+    expect(appHandler).toHaveBeenCalledWith(expect.objectContaining({ action: "split-right" }));
+    unlisten();
+  });
+
+  // Another app window hears this one only through a Tauri emit, which reaches every window.
+  it.each([
+    [">toggle sidebar", "Toggle sidebar"],
+    [">open library", "Open library"],
+  ])("keeps the %s sidebar toggle in this window", async (query, title) => {
+    const store = seed(1);
+    const thisWindow = vi.fn<(payload: BrowserShortcutRequestedPayload) => void>();
+    const unlisten = await onBrowserShortcutRequested(thisWindow);
+    render(<Shell store={store} drawerOpen={false} />);
+    await act(async () => {});
+    shortcut("command-bar");
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: query } });
+    expect(screen.getAllByRole("option")[0]).toHaveTextContent(title);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(thisWindow.mock.calls.map(([payload]) => payload.action)).toEqual(["sidebar-toggle"]);
+    expect(host.emit).not.toHaveBeenCalled();
+    unlisten();
   });
 
   it("executes the shell reload command", async () => {
@@ -107,5 +134,459 @@ describe("Maho browser shell parity wiring", () => {
     fireEvent.change(input, { target: { value: ">reload" } });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(host.invoke).toHaveBeenCalledWith("cmd_browser_reload", expect.objectContaining({ browserId: "tab-0" }));
+  });
+
+  it("tells the host which session Mod+W ended, so no worktree pane keeps it", async () => {
+    const store = seed(2);
+    store.touch("tab-1");
+    const onSessionClosed = vi.fn();
+    render(<Shell store={store} onSessionClosed={onSessionClosed} />);
+    await act(async () => {});
+    await act(async () => {
+      shortcut("close-tab");
+    });
+    expect(onSessionClosed).toHaveBeenCalledTimes(1);
+    expect(onSessionClosed).toHaveBeenCalledWith("tab-1");
+  });
+
+  it("reopens a tab closed with Mod+W as a Maho tab through the command bar", async () => {
+    while (sharedClosedTabStack().pop()) { /* drain the process-wide stack */ }
+    const store = seed(1);
+    store.touch("tab-0");
+    render(<Shell store={store} />);
+    await act(async () => {});
+    await act(async () => {
+      shortcut("close-tab");
+    });
+    expect(store.getState().tabs["tab-0"]).toBeUndefined();
+    expect(sharedClosedTabStack().size()).toBe(1);
+
+    host.invoke.mockImplementation(async (command, args) => command === "cmd_browser_create"
+      ? { ...(args as { request: { browserId: string } }).request, url: "https://page-0.test", title: "Page 0" }
+      : null);
+    shortcut("command-bar");
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: ">reopen closed" } });
+    await act(async () => {
+      fireEvent.keyDown(input, { key: "Enter" });
+    });
+
+    expect(host.invoke).toHaveBeenCalledWith("cmd_browser_create", expect.objectContaining({
+      request: expect.objectContaining({ url: "https://page-0.test" }),
+    }));
+    await vi.waitFor(() => expect(Object.values(store.getState().tabs).map((tab) => tab.url)).toEqual(["https://page-0.test"]));
+    expect(sharedClosedTabStack().size()).toBe(0);
+  });
+
+  it("does not reopen a Mod+W-closed tab before its close has settled", async () => {
+    while (sharedClosedTabStack().pop()) { /* drain the process-wide stack */ }
+    vi.mocked(toast.info).mockClear();
+    const store = seed(1);
+    store.touch("tab-0");
+    let finishClose: () => void = () => {};
+    host.invoke.mockImplementation((command, args) => {
+      if (command === "cmd_browser_close") return new Promise<null>((resolve) => { finishClose = () => resolve(null); });
+      if (command === "cmd_browser_create") {
+        return Promise.resolve({ ...(args as { request: { browserId: string } }).request, url: "https://page-0.test", title: "Page 0" });
+      }
+      return Promise.resolve(null);
+    });
+    render(<Shell store={store} />);
+    await act(async () => {});
+    await act(async () => {
+      shortcut("close-tab");
+    });
+    expect(host.invoke).toHaveBeenCalledWith("cmd_browser_close", expect.anything());
+
+    const reopen = async () => {
+      shortcut("command-bar");
+      const input = screen.getByRole("combobox");
+      fireEvent.change(input, { target: { value: ">reopen closed" } });
+      await act(async () => {
+        fireEvent.keyDown(input, { key: "Enter" });
+      });
+    };
+    await reopen();
+    await vi.waitFor(() => expect(toast.info).toHaveBeenCalledWith("No closed tab to reopen"));
+    expect(host.invoke).not.toHaveBeenCalledWith("cmd_browser_create", expect.anything());
+
+    await act(async () => finishClose());
+    await reopen();
+    await vi.waitFor(() => expect(Object.values(store.getState().tabs).map((tab) => tab.url)).toEqual(["https://page-0.test"]));
+    expect(host.invoke.mock.calls.filter(([command]) => command === "cmd_browser_create")).toHaveLength(1);
+  });
+
+  /** Holds `cmd_browser_close` open until the test settles it; every command is recorded. */
+  function deferredClose(order: string[] = []) {
+    let finishClose: () => void = () => {};
+    host.invoke.mockImplementation((command) => {
+      order.push(command as string);
+      return command === "cmd_browser_close"
+        ? new Promise<null>((resolve) => { finishClose = () => resolve(null); })
+        : Promise.resolve(null);
+    });
+    return { order, finish: () => finishClose() };
+  }
+
+  it("gives the keyboard to the page that takes the closed tab's place, as Chrome does", async () => {
+    const store = seed(2);
+    store.touch("tab-0");
+    const close = deferredClose();
+    render(<Shell store={store} />);
+    await act(async () => {});
+    await act(async () => {
+      shortcut("close-tab");
+    });
+    // BrowserModeCanvas (mocked here) claims the next most-recently-used tab once the active one goes.
+    act(() => store.touch("tab-1"));
+    await act(async () => close.finish());
+    await vi.waitFor(() => expect(host.invoke).toHaveBeenCalledWith("cmd_browser_focus", { browserId: "tab-1", address: false }));
+    expect(close.order.indexOf("cmd_browser_close")).toBeLessThan(close.order.indexOf("cmd_browser_focus"));
+    expect(close.order).not.toContain("cmd_browser_focus_app");
+  });
+
+  it.each([
+    ["no tab is left", 1, (_store: BrowserStore) => {}],
+    ["the next tab is unloaded", 2, (store: BrowserStore) => { store.setSuspended("tab-1", true); store.touch("tab-1"); }],
+  ])("hands the keyboard back to the app webview when %s", async (_case, count, claimNext) => {
+    const store = seed(count);
+    store.touch("tab-0");
+    const close = deferredClose();
+    render(<Shell store={store} />);
+    await act(async () => {});
+    await act(async () => {
+      shortcut("close-tab");
+    });
+    act(() => claimNext(store));
+    await act(async () => close.finish());
+    await vi.waitFor(() => expect(close.order).toContain("cmd_browser_focus_app"));
+    expect(close.order.indexOf("cmd_browser_close")).toBeLessThan(close.order.indexOf("cmd_browser_focus_app"));
+    expect(close.order).not.toContain("cmd_browser_focus");
+  });
+
+  it.each([
+    ["the window lost focus", () => window.dispatchEvent(new Event("blur"))],
+    ["the person clicked elsewhere", () => window.dispatchEvent(new Event("pointerdown"))],
+  ])("leaves the keyboard alone when %s while the close was pending", async (_case, moveKeyboard) => {
+    const store = seed(2);
+    store.touch("tab-0");
+    const close = deferredClose();
+    render(<Shell store={store} />);
+    await act(async () => {});
+    await act(async () => {
+      shortcut("close-tab");
+    });
+    act(() => store.touch("tab-1"));
+    expect(close.order).toContain("cmd_browser_close");
+    act(() => moveKeyboard());
+    await act(async () => close.finish());
+    expect(close.order).not.toContain("cmd_browser_focus");
+    expect(close.order).not.toContain("cmd_browser_focus_app");
+  });
+
+  it("keeps the keyboard where it is when the close is rejected", async () => {
+    host.invoke.mockImplementation(async (command) => {
+      if (command === "cmd_browser_close") throw { code: "BROWSER_CLOSE_FAILED", message: "busy" };
+      return null;
+    });
+    const store = seed(1);
+    store.touch("tab-0");
+    render(<Shell store={store} />);
+    await act(async () => {});
+    await act(async () => {
+      shortcut("close-tab");
+    });
+    await vi.waitFor(() => expect(host.invoke).toHaveBeenCalledWith("cmd_browser_close", expect.anything()));
+    expect(host.invoke).not.toHaveBeenCalledWith("cmd_browser_focus_app");
+  });
+
+  it("keeps the closed tab and tells the user when reopening it fails", async () => {
+    while (sharedClosedTabStack().pop()) { /* drain the process-wide stack */ }
+    vi.mocked(toast.error).mockClear();
+    sharedClosedTabStack().push({ kind: "browser", url: "https://closed.test/" });
+    host.invoke.mockImplementation(async (command) => {
+      if (command === "cmd_browser_create") throw { code: "BROWSER_LIMIT", message: "too many tabs" };
+      return null;
+    });
+    const store = seed(1);
+    render(<Shell store={store} />);
+    await act(async () => {});
+    shortcut("command-bar");
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: ">reopen closed" } });
+    await act(async () => {
+      fireEvent.keyDown(input, { key: "Enter" });
+    });
+
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith("Reopen closed tab failed", expect.anything()));
+    expect(sharedClosedTabStack().pop()).toEqual({ kind: "browser", url: "https://closed.test/" });
+  });
+
+  it("tells the user when a reload is rejected", async () => {
+    vi.mocked(toast.error).mockClear();
+    host.invoke.mockImplementation(async (command) => {
+      if (command === "cmd_browser_reload") throw { code: "BROWSER_NOT_FOUND", message: "gone" };
+      return null;
+    });
+    const store = seed(1);
+    store.touch("tab-0");
+    render(<Shell store={store} />);
+    await act(async () => {});
+    shortcut("command-bar");
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: ">reload" } });
+    await act(async () => {
+      fireEvent.keyDown(input, { key: "Enter" });
+    });
+    expect(toast.error).toHaveBeenCalledWith("Reload failed", { description: "This tab is no longer open." });
+  });
+
+  it("steps onto and past an errored tab whose session cannot come back, without recreating it", async () => {
+    vi.mocked(toast.error).mockClear();
+    const store = seed(3);
+    store.touch("tab-0");
+    store.setState((prev) => ({ ...prev, tabs: { ...prev.tabs, "tab-1": { ...prev.tabs["tab-1"], hydrationError: "BROWSER_HOST_UNAVAILABLE" } } }));
+    host.invoke.mockImplementation(async (command) => {
+      if (command === "cmd_browser_create" || command === "cmd_browser_get_state") throw { code: "BROWSER_HOST_UNAVAILABLE" };
+      return null;
+    });
+    render(<Shell store={store} />);
+    await act(async () => {});
+
+    await act(async () => { shortcut("cycle-next"); });
+    expect(store.getState().activeBrowserIdBySpace[store.getState().activeSpaceId]).toBe("tab-1");
+    await act(async () => { shortcut("cycle-next"); });
+    expect(store.getState().activeBrowserIdBySpace[store.getState().activeSpaceId]).toBe("tab-2");
+    await act(async () => { shortcut("select-2"); });
+    expect(store.getState().activeBrowserIdBySpace[store.getState().activeSpaceId]).toBe("tab-1");
+
+    // The canvas notice owns the retry; selecting the tab neither recreates it nor toasts.
+    expect(host.invoke).not.toHaveBeenCalledWith("cmd_browser_create", expect.anything());
+    expect(host.invoke).not.toHaveBeenCalledWith("cmd_browser_get_state", expect.anything());
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(store.getState().tabs["tab-1"].hydrationError).toBe("BROWSER_HOST_UNAVAILABLE");
+  });
+
+  it("tells the user when closing the active tab is rejected", async () => {
+    vi.mocked(toast.error).mockClear();
+    host.invoke.mockImplementation(async (command) => {
+      if (command === "cmd_browser_close") throw { code: "BROWSER_CLOSE_FAILED", message: "busy" };
+      return null;
+    });
+    const store = seed(1);
+    store.touch("tab-0");
+    render(<Shell store={store} />);
+    await act(async () => {});
+    await act(async () => {
+      shortcut("close-tab");
+    });
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith("Close tab failed", { description: "BROWSER_CLOSE_FAILED" }));
+    // The session is still running: its row comes back as the page, so Mod+W can close it again.
+    expect(store.getState().tabs["tab-0"]).toBeDefined();
+    expect(store.getState().activeBrowserIdBySpace[store.getState().activeSpaceId]).toBe("tab-0");
+  });
+
+  it("lets Close tab from the command bar give the keyboard to the next page, not back to the closed one", async () => {
+    // The page had the keyboard when the bar opened: the bar's own close would refocus that page.
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const store = seed(2);
+    store.touch("tab-0");
+    const close = deferredClose();
+    render(<Shell store={store} />);
+    await act(async () => {});
+    shortcut("command-bar");
+    await act(async () => {});
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: ">close tab" } });
+    await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+    act(() => store.touch("tab-1"));
+    await act(async () => close.finish());
+    await vi.waitFor(() => expect(host.invoke).toHaveBeenCalledWith("cmd_browser_focus", { browserId: "tab-1", address: false }));
+    expect(host.invoke).not.toHaveBeenCalledWith("cmd_browser_focus", { browserId: "tab-0", address: false });
+    hasFocus.mockRestore();
+  });
+
+  it("leaves the keyboard alone when Ferryx stopped being the focused window during the close", async () => {
+    // The page view held the keyboard, so the document had no focus and saw no blur.
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const windowFocused = vi.spyOn(nativeWindowFocus, "getNativeWindowFocused").mockReturnValue(true);
+    const store = seed(2);
+    store.touch("tab-0");
+    const close = deferredClose();
+    render(<Shell store={store} />);
+    await act(async () => {});
+    await act(async () => { shortcut("close-tab"); });
+    act(() => store.touch("tab-1"));
+    windowFocused.mockReturnValue(false);
+    await act(async () => close.finish());
+    expect(close.order).not.toContain("cmd_browser_focus");
+    expect(close.order).not.toContain("cmd_browser_focus_app");
+    windowFocused.mockRestore();
+    hasFocus.mockRestore();
+  });
+
+  it("gives the keyboard on when the page held it in a window that is not Ferryx's", async () => {
+    // A Chromium engine page on macOS takes the keyboard into the engine app's own window, so
+    // Ferryx's window is unfocused before the close starts and stays so.
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const windowFocused = vi.spyOn(nativeWindowFocus, "getNativeWindowFocused").mockReturnValue(false);
+    const store = seed(2);
+    store.touch("tab-0");
+    const close = deferredClose();
+    render(<Shell store={store} />);
+    await act(async () => {});
+    await act(async () => { shortcut("close-tab"); });
+    act(() => store.touch("tab-1"));
+    await act(async () => close.finish());
+    await vi.waitFor(() => expect(host.invoke).toHaveBeenCalledWith("cmd_browser_focus", { browserId: "tab-1", address: false }));
+    windowFocused.mockRestore();
+    hasFocus.mockRestore();
+  });
+
+  it("still gives the keyboard on when an element inside the app blurs during the close", async () => {
+    // Chromium blurs a focused input that is removed (the command bar's), which a captured
+    // window listener also sees; only the window itself losing focus means the person moved on.
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const store = seed(2);
+    store.touch("tab-0");
+    const close = deferredClose();
+    render(<Shell store={store} />);
+    await act(async () => {});
+    await act(async () => { shortcut("close-tab"); });
+    const stray = document.createElement("input");
+    document.body.append(stray);
+    stray.dispatchEvent(new FocusEvent("blur"));
+    stray.remove();
+    act(() => store.touch("tab-1"));
+    await act(async () => close.finish());
+    await vi.waitFor(() => expect(host.invoke).toHaveBeenCalledWith("cmd_browser_focus", { browserId: "tab-1", address: false }));
+    hasFocus.mockRestore();
+  });
+
+  it("lets Open library keep the keyboard in the library when the drawer was collapsed", async () => {
+    // The library is open but its drawer is hidden: the command shows the drawer again and the
+    // Archive search takes the keyboard, so the bar must not hand it back to the page.
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const store = seed(1);
+    store.touch("tab-0");
+    const { rerender } = render(<Shell store={store} />);
+    await act(async () => {});
+    const runLibrary = async () => {
+      shortcut("command-bar");
+      await act(async () => {});
+      const input = screen.getByRole("combobox");
+      fireEvent.change(input, { target: { value: ">open library" } });
+      await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+    };
+    await runLibrary();
+    rerender(<Shell store={store} drawerOpen={false} />);
+    await act(async () => {});
+    host.invoke.mockClear();
+    await runLibrary();
+    await act(async () => {});
+    expect(host.invoke).not.toHaveBeenCalledWith("cmd_browser_focus", { browserId: "tab-0", address: false });
+    hasFocus.mockRestore();
+  });
+
+  it.each([
+    ["Ask agent on this page", ">ask agent"],
+    ["Open library", ">open library"],
+  ])("lets the command bar give the page its keyboard back when %s finds its panel already open", async (_title, query) => {
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const store = seed(1);
+    store.touch("tab-0");
+    render(<Shell store={store} />);
+    await act(async () => {});
+    const runCommand = async () => {
+      shortcut("command-bar");
+      await act(async () => {});
+      const input = screen.getByRole("combobox");
+      fireEvent.change(input, { target: { value: query } });
+      await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+    };
+    // The first run mounts the panel, which takes the keyboard itself.
+    await runCommand();
+    expect(host.invoke).not.toHaveBeenCalledWith("cmd_browser_focus", { browserId: "tab-0", address: false });
+    // The second mounts nothing, so the page that had the keyboard gets it back.
+    await runCommand();
+    await vi.waitFor(() => expect(host.invoke).toHaveBeenCalledWith("cmd_browser_focus", { browserId: "tab-0", address: false }));
+    hasFocus.mockRestore();
+  });
+
+  it("keeps a private tab's address in the private profile when Show all tabs opens it elsewhere", async () => {
+    const store = seed(9);
+    store.touch("tab-0");
+    store.upsertTab({ browserId: "secret", title: "Secret", url: "https://secret.test/", private: true });
+    host.invoke.mockImplementation(async (command, args) => command === "cmd_browser_create"
+      ? { ...(args as { request: { browserId: string } }).request, url: "https://secret.test/", title: "Secret" }
+      : null);
+    render(<Shell store={store} />);
+    await act(async () => {});
+
+    for (const keys of [{ metaKey: true }, { shiftKey: true }]) {
+      host.invoke.mockClear();
+      shortcut("switcher-next");
+      const slots = screen.getAllByRole("option");
+      fireEvent.click(slots[slots.length - 1]);
+      fireEvent.mouseEnter(screen.getAllByRole("option").find((option) => option.getAttribute("data-browser-id") === "secret")!);
+      await act(async () => {
+        fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter", ...keys });
+      });
+      await vi.waitFor(() => expect(host.invoke).toHaveBeenCalledWith("cmd_browser_create", expect.objectContaining({
+        request: expect.objectContaining({ url: "https://secret.test/", profile: "private" }),
+      })));
+    }
+    await vi.waitFor(() => {
+      const copies = Object.values(store.getState().tabs).filter((tab) => tab.url === "https://secret.test/" && tab.browserId !== "secret");
+      expect(copies).toHaveLength(2);
+      expect(copies.every((tab) => tab.private)).toBe(true);
+    });
+  });
+
+  it("keeps an address typed over a private tab in the private profile in every new tab it opens", async () => {
+    const store = seed(1);
+    store.upsertTab({ browserId: "secret", title: "Secret", url: "https://secret.test/", private: true });
+    store.touch("secret");
+    host.invoke.mockImplementation(async (command, args) => command === "cmd_browser_create"
+      ? { ...(args as { request: { browserId: string } }).request, title: "Typed" }
+      : null);
+    render(<Shell store={store} />);
+    await act(async () => {});
+
+    // Cmd+T then Enter, Cmd+L then Mod+Enter, Cmd+L then Shift+Enter (Mini Pane).
+    for (const [action, keys] of [["new-tab", {}], ["command-bar", { metaKey: true }], ["command-bar", { shiftKey: true }]] as const) {
+      host.invoke.mockClear();
+      shortcut(action);
+      const input = screen.getByRole("combobox");
+      fireEvent.change(input, { target: { value: "example.com" } });
+      await act(async () => {
+        fireEvent.keyDown(input, { key: "Enter", ...keys });
+      });
+      await vi.waitFor(() => expect(host.invoke).toHaveBeenCalledWith("cmd_browser_create", expect.objectContaining({
+        request: expect.objectContaining({ url: "https://example.com", profile: "private" }),
+      })));
+    }
+    await vi.waitFor(() => {
+      const opened = Object.values(store.getState().tabs).filter((tab) => tab.url === "https://example.com");
+      expect(opened).toHaveLength(3);
+      expect(opened.every((tab) => tab.private)).toBe(true);
+    });
+  });
+
+  it("does not report a failed focus step as a failed close", async () => {
+    vi.mocked(toast.error).mockClear();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    host.invoke.mockImplementation(async (command) => {
+      if (command === "cmd_browser_focus_app") throw { code: "BROWSER_NOT_FOUND", message: "gone" };
+      return null;
+    });
+    const store = seed(1);
+    store.touch("tab-0");
+    render(<Shell store={store} />);
+    await act(async () => {});
+    await act(async () => { shortcut("close-tab"); });
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledWith("Giving the keyboard on after closing a tab failed", expect.anything()));
+    expect(toast.error).not.toHaveBeenCalled();
+    warn.mockRestore();
   });
 });

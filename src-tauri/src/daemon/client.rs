@@ -1185,6 +1185,8 @@ const MAIL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// pane to start the turn (up to the 120s turn-start maximum), so the client must outlast it
 /// and let the daemon report the outcome. Matches the CLI's `GOAL_CLI_TIMEOUT`.
 const SUPERVISOR_GOAL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// Setup run: the import turn plus, on the first macOS/Linux run, the agent runtime download.
+const SUPERVISOR_SETUP_RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 const REMOTE_DESKTOP_SET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 /// An owner vault operation blocks on OS presence (the broker's approval and presence budgets
 /// are 120 s), so the default 15 s would abandon a confirmation the owner is still answering.
@@ -1210,6 +1212,13 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
                 | crate::agent_control::AgentControlOp::Spawn { .. },
             ..
         } => DaemonClient::PAIRED_MUTATION_OUTER_TIMEOUT,
+        // A delivery waits for the pane to be ready, the input queue's submit, then the turn
+        // start; the flat 15 s would call a delivery still waiting on its pane outcome-unknown.
+        // The same budget the paired path uses, so the daemon always answers first.
+        DaemonRequest::AgentControl {
+            request: crate::agent_control::AgentControlOp::Deliver { .. },
+            ..
+        } => DaemonClient::outer_deadline_for_request(request),
         // A move waits for the holder's final checkpoint, its transfer and the import.
         DaemonRequest::SupervisorMoveHere { .. } => SUPERVISOR_GOAL_REQUEST_TIMEOUT,
         // Setup run can host the owner-memory import turn in the same exchange (a live Ready
@@ -1219,10 +1228,14 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         // durable ingest session in waiting_human/interrupted_run and every later prompt timed
         // out (todo12 root cause). 180 s is the budget the other long supervisor actions use:
         // ~7x the measured import turn, still under the hub's own 600 s engine turn ceiling
-        // (crates/ferryx-hub/src/meta/mhc_profile.rs, MhcTimeouts::turn).
+        // (crates/ferryx-hub/src/meta/mhc_profile.rs, MhcTimeouts::turn). On macOS and Linux the
+        // first run also downloads the agent runtime (mhc + bun, about 120 MB; mhc_install.rs),
+        // and hanging up cancels that install, so a slow link would never finish it: the run
+        // gets SUPERVISOR_SETUP_RUN_TIMEOUT. A stalled download still fails on its own read
+        // timeout long before that.
         DaemonRequest::SupervisorSetup {
             request: crate::daemon::protocol::SupervisorSetupAction::Run { .. },
-        } => SUPERVISOR_GOAL_REQUEST_TIMEOUT,
+        } => SUPERVISOR_SETUP_RUN_TIMEOUT,
         // Turning the remote desktop host on probes capture and binds; the host bounds that at 30 s.
         DaemonRequest::RemoteDesktopHostSet { .. }
         | DaemonRequest::RemoteDesktopLocalPair { .. } => REMOTE_DESKTOP_SET_TIMEOUT,
@@ -5114,6 +5127,16 @@ impl DaemonClient {
         )
     }
 
+    /// Whether the daemon spawns `TerminalStartup::SetupCommand`. An older daemon cannot decode
+    /// that startup, so callers gate on this instead.
+    pub async fn supports_setup_command(&self) -> bool {
+        matches!(
+            self.send_request(DaemonRequest::GetCapabilities).await,
+            Ok(DaemonResponse::CapabilitiesOk { capabilities })
+                if capabilities.iter().any(|c| c == crate::daemon::protocol::SETUP_COMMAND_CAPABILITY)
+        )
+    }
+
     pub async fn supports_terminal_continue(&self) -> bool {
         matches!(
             self.send_request(DaemonRequest::GetCapabilities).await,
@@ -6618,18 +6641,18 @@ mod tests {
     }
 
     #[test]
-    fn a_supervisor_setup_run_outlasts_the_import_turn_and_status_keeps_fifteen_seconds() {
+    fn a_supervisor_setup_run_outlasts_the_import_turn_and_runtime_download_and_status_keeps_fifteen_seconds() {
         use crate::daemon::protocol::SupervisorSetupAction;
         let run = DaemonRequest::SupervisorSetup {
             request: SupervisorSetupAction::Run { import_memory: true, projects: Vec::new() },
         };
-        assert_eq!(request_timeout(&run), std::time::Duration::from_secs(180));
+        assert_eq!(request_timeout(&run), std::time::Duration::from_secs(1200));
         // The import turn is a whole model turn; the old 15 s default cut it off mid-turn.
         assert!(request_timeout(&run) > std::time::Duration::from_secs(15));
         let projects_only = DaemonRequest::SupervisorSetup {
             request: SupervisorSetupAction::Run { import_memory: false, projects: Vec::new() },
         };
-        assert_eq!(request_timeout(&projects_only), std::time::Duration::from_secs(180));
+        assert_eq!(request_timeout(&projects_only), std::time::Duration::from_secs(1200));
         let status = DaemonRequest::SupervisorSetup { request: SupervisorSetupAction::Status };
         assert_eq!(request_timeout(&status), std::time::Duration::from_secs(15));
         let switches = DaemonRequest::SupervisorSetup { request: SupervisorSetupAction::ProjectMemory };
@@ -6660,6 +6683,30 @@ mod tests {
             supervisor_account: None,
         };
         assert_eq!(request_timeout(&answer), DaemonClient::PAIRED_MUTATION_OUTER_TIMEOUT);
+    }
+
+    #[test]
+    fn a_local_deliver_outlasts_the_ready_wait_the_submit_and_the_turn_start() {
+        use crate::agent_control::{delivery, AgentControlOp};
+        let deliver = |observe_ms: u64| DaemonRequest::AgentControl {
+            request: AgentControlOp::Deliver {
+                session_id: "s".into(),
+                text: "notes".into(),
+                request_id: "r".into(),
+                observe_ms,
+            },
+            host_id: None,
+            supervisor_fence: None,
+            supervisor_account: None,
+        };
+        for observe_ms in [0, delivery::TURN_START_MAX_MS] {
+            let request = deliver(observe_ms);
+            let daemon_side = delivery::PANE_READY_WAIT
+                + std::time::Duration::from_millis(crate::remote::reference_chat::input::REFERENCE_SUBMIT_DEADLINE_MS)
+                + delivery::observe_deadline(observe_ms);
+            assert_eq!(request_timeout(&request), DaemonClient::outer_deadline_for_request(&request));
+            assert!(request_timeout(&request) > daemon_side, "observe_ms {observe_ms}");
+        }
     }
     use crate::daemon::server::DaemonServer;
     use crate::remote::state::RemoteNetworkMode;

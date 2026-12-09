@@ -2,9 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
 
 import { saveBrowserSettings } from "../lib/browserSettings";
-import type { BrowserTab } from "../lib/types";
+import { createBrowserPaneContent, type BrowserTab, type LayoutState, type TerminalTab } from "../lib/types";
+import { browserTabNavigation } from "../lib/browserTabNavigation";
 import { createLayoutState } from "./layout";
-import { hydrateRestoredBrowserSessions, useBrowserSessionHydration } from "./browserSessionHydration";
+import {
+  browserSessionPendingOnShow,
+  ensureBrowserSessionOnShow,
+  hydrateRestoredBrowserSessions,
+  resetGlobalBrowserHydration,
+  useBrowserSessionHydration,
+} from "./browserSessionHydration";
 import type { WorkspaceState } from "./workspaceStore";
 
 const browserMocks = vi.hoisted(() => ({
@@ -45,6 +52,44 @@ function workspaceWithBrowser(tab: BrowserTab): WorkspaceState {
   };
 }
 
+function browserTab(id: string, url = `https://${id}.test/`): BrowserTab {
+  return { kind: "browser", id: `tab-${id}`, label: id, browserId: id, url };
+}
+
+const terminalTab: TerminalTab = { kind: "terminal", id: "tab-term", label: "Terminal", sessionId: "s1" };
+
+/** Adds a browser split leaf to a tab's pane layout. */
+function withBrowserSplit(layout: LayoutState, tabId: string, browserId: string): LayoutState {
+  const tabLayout = layout.layoutsByTabId[tabId];
+  return {
+    ...layout,
+    layoutsByTabId: {
+      ...layout.layoutsByTabId,
+      [tabId]: {
+        ...tabLayout,
+        contentsByLeafId: {
+          ...tabLayout.contentsByLeafId,
+          "leaf-browser": createBrowserPaneContent({ browserId, url: `https://${browserId}.test/` }),
+        },
+      },
+    },
+  };
+}
+
+function workspaceWithLayout(layout: LayoutState): WorkspaceState {
+  return {
+    workspaceId: "workspace-1",
+    worktrees: [],
+    activeWorktreePath: null,
+    sessions: {},
+    layout,
+    worktreeLayouts: {},
+    unreadTabIds: {},
+    unreadWorktreePaths: {},
+    activityBySessionId: {},
+  };
+}
+
 describe("browser session hydration", () => {
   // Vitest globals are disabled, so RTL cannot register global auto-cleanup.
   afterEach(cleanup);
@@ -52,6 +97,74 @@ describe("browser session hydration", () => {
   beforeEach(() => {
     localStorage.clear();
     browserMocks.ensureBrowser.mockClear();
+    resetGlobalBrowserHydration();
+  });
+
+  it("creates no webview at launch for three restored browser tabs that are not on screen", async () => {
+    saveBrowserSettings({ restoreTabsOnLaunch: true });
+    const state = workspaceWithLayout(
+      createLayoutState([terminalTab, browserTab("a"), browserTab("b"), browserTab("c")], terminalTab.id),
+    );
+
+    await hydrateRestoredBrowserSessions(state, "workspace-1");
+
+    expect(browserMocks.ensureBrowser).toHaveBeenCalledTimes(0);
+    for (const id of ["a", "b", "c"]) expect(browserSessionPendingOnShow(id)).toBe(true);
+  });
+
+  it("creates exactly one webview at launch for the tab shown in a visible split", async () => {
+    saveBrowserSettings({ restoreTabsOnLaunch: true });
+    const layout = withBrowserSplit(
+      createLayoutState([terminalTab, browserTab("a"), browserTab("b")], terminalTab.id),
+      terminalTab.id,
+      "split",
+    );
+
+    await hydrateRestoredBrowserSessions(workspaceWithLayout(layout), "workspace-1");
+
+    expect(browserMocks.ensureBrowser).toHaveBeenCalledTimes(1);
+    expect(browserMocks.ensureBrowser).toHaveBeenCalledWith(expect.objectContaining({ browserId: "split" }));
+    expect(browserSessionPendingOnShow("split")).toBe(false);
+  });
+
+  it("runs a deferred tab's restore work once when it is shown twice at the same time", async () => {
+    saveBrowserSettings({ restoreTabsOnLaunch: true });
+    const state = workspaceWithLayout(createLayoutState([terminalTab, browserTab("d")], terminalTab.id));
+    await hydrateRestoredBrowserSessions(state, "workspace-1");
+    const restoreHistory = vi.spyOn(browserTabNavigation, "restore");
+
+    await Promise.all([ensureBrowserSessionOnShow("d"), ensureBrowserSessionOnShow("d")]);
+
+    expect(browserMocks.ensureBrowser).toHaveBeenCalledTimes(1);
+    expect(restoreHistory.mock.calls.filter(([browserId]) => browserId === "d")).toHaveLength(1);
+    expect(browserSessionPendingOnShow("d")).toBe(false);
+    restoreHistory.mockRestore();
+  });
+
+  it("creates a deferred tab's webview once, with its URL and profile, when it is first shown", async () => {
+    saveBrowserSettings({ restoreTabsOnLaunch: true });
+    const hidden: BrowserTab = { ...browserTab("a", "https://a.test/deep"), profileId: "work", zoomFactor: 1.5 };
+    const state = workspaceWithLayout(createLayoutState([terminalTab, hidden], terminalTab.id));
+    const hydratedKeys = new Set<string>();
+    await hydrateRestoredBrowserSessions(state, "workspace-1", hydratedKeys);
+    expect(browserMocks.ensureBrowser).not.toHaveBeenCalled();
+
+    await Promise.all([ensureBrowserSessionOnShow("a"), ensureBrowserSessionOnShow("a")]);
+
+    expect(browserMocks.ensureBrowser).toHaveBeenCalledTimes(1);
+    expect(browserMocks.ensureBrowser).toHaveBeenCalledWith(expect.objectContaining({
+      browserId: "a",
+      workspaceId: "workspace-1",
+      url: "https://a.test/deep",
+      profile: "work",
+      zoomFactor: 1.5,
+      visible: false,
+    }));
+    expect(browserSessionPendingOnShow("a")).toBe(false);
+
+    // A later restore pass over the same layout does not create it again.
+    await hydrateRestoredBrowserSessions(state, "workspace-1", hydratedKeys);
+    expect(browserMocks.ensureBrowser).toHaveBeenCalledTimes(1);
   });
 
   it("recreates persisted native webviews with the stored browser id, URL, profile, zoom, and scroll", async () => {

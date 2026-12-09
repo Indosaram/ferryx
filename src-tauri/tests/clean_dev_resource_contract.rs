@@ -1,6 +1,7 @@
 use serde_json::Value;
 
 const TAURI_CONF: &str = include_str!("../tauri.conf.json");
+const OFFLINE_MHC_CONF: &str = include_str!("../tauri.offline-mhc.conf.json");
 
 #[test]
 fn clean_dev_builds_bundled_remote_assets_before_starting_vite() {
@@ -18,17 +19,30 @@ fn clean_dev_builds_bundled_remote_assets_before_starting_vite() {
 }
 
 #[test]
-fn every_package_bundles_the_fetched_mhc_payload() {
+fn packages_install_mhc_on_demand_and_only_the_offline_config_bundles_it() {
     let config: Value = serde_json::from_str(TAURI_CONF).expect("parse tauri.conf.json");
-
-    assert_eq!(
-        config["bundle"]["resources"]["resources/mhc/payload"], "mhc",
-        "the hub resolves the bundled mhc from the `mhc` resource dir"
+    assert!(
+        config["bundle"]["resources"].get("resources/mhc/payload").is_none(),
+        "default packages ship without mhc; hub setup installs it"
     );
     let before_build = config["build"]["beforeBuildCommand"].as_str().unwrap_or_default();
-    assert!(
-        before_build.starts_with("bun scripts/fetch-mhc.mjs --from-env --prune && "),
-        "release builds fetch and verify the pinned mhc for their target first: {before_build}"
+    assert!(!before_build.contains("fetch-mhc"), "default builds fetch no mhc: {before_build}");
+
+    let offline: Value = serde_json::from_str(OFFLINE_MHC_CONF).expect("parse tauri.offline-mhc.conf.json");
+    assert_eq!(
+        offline["bundle"]["resources"]["resources/mhc/payload"], "mhc",
+        "the hub resolves the bundled mhc from the `mhc` resource dir"
+    );
+    // The overlay names every default resource too, so the offline package is complete whether
+    // the config merge keeps or replaces the resources map.
+    for (source, target) in config["bundle"]["resources"].as_object().expect("resources map") {
+        assert_eq!(&offline["bundle"]["resources"][source], target, "{source}");
+    }
+    let offline_build = offline["build"]["beforeBuildCommand"].as_str().unwrap_or_default();
+    assert_eq!(
+        offline_build,
+        format!("bun scripts/fetch-mhc.mjs --from-env --prune && {before_build}"),
+        "offline builds fetch and verify the pinned mhc first, then run the default steps"
     );
     // The resource dir must exist in a fresh clone, or tauri-build fails before anything is fetched.
     let payload = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/mhc/payload/.gitkeep");

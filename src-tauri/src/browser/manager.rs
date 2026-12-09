@@ -4,8 +4,11 @@ use crate::browser::bridge::TrustedBridgeKind;
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -23,6 +26,12 @@ pub struct ManagedBrowserSession {
     pub can_go_forward: bool,
     pub zoom_factor: f64,
     pub load_error: Option<String>,
+    pub load_error_code: Option<String>,
+    /// The address the engine reported with the tab's current load failure. A load the page
+    /// started (a link, a form, a script redirect) can fail before it commits, and then `url` is
+    /// still the previous document's. Cleared with `load_error_code`.
+    failed_url: Option<String>,
+    pub private_profile_degraded: bool,
     pub visible: bool,
     pub bounds: Option<LogicalRect>,
     pub automation_targets: HashMap<String, String>,
@@ -43,6 +52,15 @@ pub struct ManagedBrowserSession {
     /// `can_go_back`/`can_go_forward` and the vector is only a fallback for
     /// platforms that expose no native flags.
     native_history_flags: bool,
+    /// The engine reported the pending load as committed (`PageLoadEvent::Started`). The load
+    /// watchdog only expires loads that never got this far, so a long-poll or streaming main
+    /// document that committed is never cut off.
+    load_committed: bool,
+    /// The page an engine tab was opened at while a navigation made during the open is now
+    /// loading in its place (see [`BrowserManager::begin_superseding_load`]). Engine load events
+    /// carry no generation, so until the engine reports another address, that page's address
+    /// and its one load end are dropped instead of passing for the queued page's.
+    superseded_url: Option<String>,
 }
 
 fn browser_state(s: &ManagedBrowserSession) -> BrowserState {
@@ -60,9 +78,14 @@ fn browser_state(s: &ManagedBrowserSession) -> BrowserState {
         can_go_forward: s.can_go_forward,
         zoom_factor: s.zoom_factor,
         load_error: s.load_error.clone(),
+        load_error_code: s.load_error_code.clone(),
+        failed_url: s.failed_url.clone(),
+        private_profile_degraded: s.private_profile_degraded,
         visible: s.visible,
         trusted_bridge: s.trusted_bridge,
         engine: s.engine,
+        certificate_overridden: crate::browser::certificate_overrides::covers(s.engine, &s.profile_id, &s.url),
+        session_sequence: s.creation_sequence,
     }
 }
 
@@ -122,6 +145,51 @@ pub const NATIVE_USER_INITIATED_CAP: usize = 16;
 pub const POPUP_RATE_CAP: usize = 5;
 pub const POPUP_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How long a scripted-open note waits for its native new-window request.
+pub const SCRIPTED_OPEN_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The path that claimed a popup click; see [`BrowserManager::claim_broker_popup`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PopupClaimant {
+    /// The broker's admitted popupOpen.
+    Broker,
+    /// The webview's native new-window request, which opens the click as tab `tab`.
+    Native { tab: String },
+}
+
+/// What the broker's popupOpen found when it claimed its click.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrokerPopupClaim {
+    /// No native request opened this click: the broker opens the tab.
+    Claimed,
+    /// The native request already opened this click as tab `tab`.
+    OpenedNatively { tab: String },
+}
+
+struct PopupClaim {
+    claimant: PopupClaimant,
+    url: String,
+    at: Instant,
+}
+
+/// Takes the native (`native`) or broker claim on `url` made within the activation window,
+/// dropping stale claims.
+fn take_popup_claim_in(claims: &mut Vec<PopupClaim>, url: &str, native: bool, now: Instant) -> Option<PopupClaimant> {
+    let window = Duration::from_millis(crate::browser::bridge::ACTIVATION_WINDOW_MS);
+    claims.retain(|claim| now.checked_duration_since(claim.at).is_none_or(|age| age <= window));
+    let index = claims
+        .iter()
+        .position(|claim| matches!(claim.claimant, PopupClaimant::Native { .. }) == native && claim.url == url)?;
+    Some(claims.remove(index).claimant)
+}
+
+fn push_popup_claim(claims: &mut Vec<PopupClaim>, claimant: PopupClaimant, url: &str, now: Instant) {
+    claims.push(PopupClaim { claimant, url: url.to_string(), at: now });
+    if claims.len() > 2 * POPUP_RATE_CAP {
+        claims.remove(0);
+    }
+}
+
 /// Per-tab trusted-bridge bookkeeping that never leaves the host.
 #[derive(Default)]
 struct BridgeRegistry {
@@ -135,6 +203,17 @@ struct BridgeRegistry {
     guest_views: HashMap<String, usize>,
     /// Admitted popup opens per opener within the last POPUP_RATE_WINDOW, oldest first.
     popup_opens: HashMap<String, Vec<Instant>>,
+    /// Popup clicks claimed per tab, newest last. Windows sends one window.open click down both
+    /// paths (broker popupOpen and native new-window); the second arrival finds the first's claim.
+    popup_claims: HashMap<String, Vec<PopupClaim>>,
+    /// The one link each tab offered to open outside it; the offer bar can only confirm that one.
+    pending_offers: HashMap<String, String>,
+    /// URLs the page-world shim is about to pass to the engine's own window.open, newest last;
+    /// see [`BrowserManager::note_scripted_open`].
+    scripted_opens: HashMap<String, Vec<(String, Instant)>>,
+    /// Native new-window tab ids whose page handle was closed before the tab was created; see
+    /// [`BrowserManager::mark_closed_before_create`]. Oldest first, capped.
+    closed_before_create: Vec<String>,
 }
 
 #[derive(Default, Clone)]
@@ -145,7 +224,87 @@ pub struct BrowserManager {
     /// Told about state changes the manager makes on its own, outside any webview callback
     /// (today: the trusted bridge kind, which Windows upgrades from a CDP completion).
     state_listener: Arc<RwLock<Option<BrowserStateListener>>>,
+    /// The app theme web content follows; `None` until the UI first reports it.
+    appearance: Arc<Mutex<Option<BrowserAppearance>>>,
+    /// Native challenge completions waiting for the user's answer, by challenge id.
+    pending_challenges: Arc<Mutex<HashMap<String, PendingChallenge>>>,
+    /// Feeds [`LoadWatchdog`]; started on the first armed load.
+    load_watchdog: Arc<Mutex<Option<mpsc::Sender<WatchedLoad>>>>,
 }
+
+/// How long a load may go without committing before the tab reports a timeout. Only the wait
+/// for the first response is bounded; a committed document may stream for as long as it likes.
+/// Armed by navigations and reloads only: a history move can land on a same-document entry
+/// (`pushState`, a fragment) that never reports a commit.
+pub const LOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// An engine page event that [`BrowserManager::drops_superseded_engine_event`] sorts.
+#[derive(Clone, Copy, Debug)]
+pub enum EngineLoadEvent<'a> {
+    Address(&'a str),
+    Started,
+    /// A load end, with the main-frame URL the engine reported (if any).
+    Finished(Option<&'a str>),
+}
+
+/// One armed load: (deadline, browser id, generation the load started).
+type WatchedLoad = (Instant, String, u64);
+
+type SharedSessions = RwLock<HashMap<String, ManagedBrowserSession>>;
+
+/// Ends a load that never committed: `loading` off, error code `timeout`. Only the load of
+/// `generation` is touched, so a superseded load expires as a no-op without any cancellation
+/// bookkeeping.
+fn expire_stalled_load(sessions: &SharedSessions, browser_id: &str, generation: u64) -> Option<BrowserState> {
+    let mut guard = sessions.write();
+    let s = guard.get_mut(browser_id)?;
+    if !s.loading || s.load_committed || s.generation != generation || s.load_error.is_some() {
+        return None;
+    }
+    let code = crate::browser::load_error::LoadErrorCode::Timeout;
+    s.loading = false;
+    s.load_error = Some(code.message(&s.url));
+    s.load_error_code = Some(code.as_str().to_string());
+    Some(browser_state(s))
+}
+
+/// The thread behind [`BrowserManager::arm_load_watchdog`]. It holds the manager only weakly
+/// and exits once every manager clone (and so the sender) is gone.
+fn run_load_watchdog(
+    receiver: mpsc::Receiver<WatchedLoad>,
+    sessions: std::sync::Weak<SharedSessions>,
+    listener: std::sync::Weak<RwLock<Option<BrowserStateListener>>>,
+) {
+    let mut armed: BinaryHeap<Reverse<WatchedLoad>> = BinaryHeap::new();
+    loop {
+        let next = match armed.peek() {
+            Some(Reverse((deadline, _, _))) => {
+                receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            }
+            None => receiver.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        match next {
+            Ok(load) => armed.push(Reverse(load)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let now = Instant::now();
+        while armed.peek().is_some_and(|Reverse((deadline, _, _))| *deadline <= now) {
+            let Some(Reverse((_, browser_id, generation))) = armed.pop() else { break };
+            let Some(sessions) = sessions.upgrade() else { return };
+            let Some(state) = expire_stalled_load(&sessions, &browser_id, generation) else { continue };
+            drop(sessions);
+            tracing::warn!(browser_id = %browser_id, "browser load got no response in time; reporting a timeout");
+            let current = listener.upgrade().and_then(|listener| listener.read().clone());
+            if let Some(listener) = current {
+                listener(&state);
+            }
+        }
+    }
+}
+
+/// Where a challenge answer goes: the native completion handler waiting for it.
+pub type PendingChallenge = std::sync::mpsc::Sender<BrowserChallengeAnswer>;
 
 /// Receives a tab's state after a manager-originated change. Called without manager locks held.
 pub type BrowserStateListener = Arc<dyn Fn(&BrowserState) + Send + Sync>;
@@ -157,7 +316,206 @@ impl BrowserManager {
             creation_counter: Arc::new(AtomicU64::new(0)),
             bridge: Arc::new(Mutex::new(BridgeRegistry::default())),
             state_listener: Arc::new(RwLock::new(None)),
+            appearance: Arc::new(Mutex::new(None)),
+            pending_challenges: Arc::new(Mutex::new(HashMap::new())),
+            load_watchdog: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Expires the load of `generation` if it has not committed by `deadline`. The expiry
+    /// reaches the UI through the state listener.
+    fn arm_load_watchdog_at(&self, browser_id: &str, generation: u64, deadline: Instant) {
+        let mut slot = self.load_watchdog.lock();
+        let mut load = (deadline, browser_id.to_string(), generation);
+        if let Some(sender) = slot.as_ref() {
+            match sender.send(load) {
+                Ok(()) => return,
+                // The thread is gone; start a new one with this load.
+                Err(mpsc::SendError(unsent)) => load = unsent,
+            }
+        }
+        let (sender, receiver) = mpsc::channel();
+        let sessions = Arc::downgrade(&self.sessions);
+        let listener = Arc::downgrade(&self.state_listener);
+        let spawned = std::thread::Builder::new()
+            .name("browser-load-watchdog".into())
+            .spawn(move || run_load_watchdog(receiver, sessions, listener));
+        match spawned {
+            Ok(_) => {
+                let _ = sender.send(load);
+                *slot = Some(sender);
+            }
+            Err(error) => tracing::warn!(%error, "could not start the browser load watchdog; stalled loads keep spinning"),
+        }
+    }
+
+    fn arm_load_watchdog(&self, browser_id: &str, generation: u64) {
+        self.arm_load_watchdog_at(browser_id, generation, Instant::now() + LOAD_STALL_TIMEOUT);
+    }
+
+    pub fn appearance(&self) -> Option<BrowserAppearance> {
+        self.appearance.lock().clone()
+    }
+
+    pub fn set_appearance(&self, appearance: BrowserAppearance) {
+        *self.appearance.lock() = Some(appearance);
+    }
+
+    /// Holds `sender` until [`Self::take_challenge`] hands it the answer for `challenge_id`.
+    pub fn insert_challenge(&self, challenge_id: String, sender: PendingChallenge) {
+        self.pending_challenges.lock().insert(challenge_id, sender);
+    }
+
+    pub fn take_challenge(&self, challenge_id: &str) -> Option<PendingChallenge> {
+        self.pending_challenges.lock().remove(challenge_id)
+    }
+
+    /// Answers `Cancel` for a challenge the engine dropped (the request ended). Its waiter then
+    /// closes it as for any answer: the pane hears `browser_challenge_closed` from there.
+    pub fn cancel_challenge(&self, challenge_id: &str) {
+        if let Some(sender) = self.take_challenge(challenge_id) {
+            let _ = sender.send(BrowserChallengeAnswer::Cancel);
+        }
+    }
+
+    /// Answers `Cancel` for every challenge of `browser_id`: its load was left (a navigation
+    /// started, or the engine stopped or superseded it), so nothing can answer them any more.
+    pub fn cancel_tab_challenges(&self, browser_id: &str) {
+        let senders: Vec<PendingChallenge> = {
+            let mut pending = self.pending_challenges.lock();
+            let ids: Vec<String> = pending
+                .keys()
+                .filter(|id| crate::browser::load_error::challenge_belongs_to(id, browser_id))
+                .cloned()
+                .collect();
+            ids.iter().filter_map(|id| pending.remove(id)).collect()
+        };
+        for sender in senders {
+            let _ = sender.send(BrowserChallengeAnswer::Cancel);
+        }
+    }
+
+    /// Registers `ask` and hands `answered` the user's answer, or `Cancel` after
+    /// [`crate::browser::load_error::CHALLENGE_TIMEOUT`] (a native request that is never
+    /// answered stalls the tab's networking). `answered` runs on a helper thread, after the
+    /// answer was noted (see [`Self::note_challenge_answer`]).
+    pub fn wait_for_challenge_answer(
+        &self,
+        ask: &BrowserChallenge,
+        answered: impl FnOnce(BrowserChallengeAnswer) + Send + 'static,
+    ) {
+        let challenge_id = ask.challenge_id.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.insert_challenge(challenge_id.clone(), sender);
+        let manager = self.clone();
+        let waiter_id = challenge_id.clone();
+        let asked = ask.clone();
+        let answered = Arc::new(Mutex::new(Some(answered)));
+        let waiter_answered = Arc::clone(&answered);
+        let spawned = std::thread::Builder::new().name("browser-challenge".into()).spawn(move || {
+            let answer = receiver
+                .recv_timeout(crate::browser::load_error::CHALLENGE_TIMEOUT)
+                .unwrap_or(BrowserChallengeAnswer::Cancel);
+            manager.take_challenge(&waiter_id);
+            manager.note_challenge_answer(&asked, &answer);
+            if let Some(answered) = waiter_answered.lock().take() {
+                answered(answer);
+            }
+        });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "could not wait for a browser challenge answer; cancelling it");
+            self.take_challenge(&challenge_id);
+            if let Some(answered) = answered.lock().take() {
+                answered(BrowserChallengeAnswer::Cancel);
+            }
+        }
+    }
+
+    /// Ends the tab's current load with a native failure `code`. The code outlives the
+    /// engine's trailing load-finished event and is cleared by the next load start.
+    /// `failed_url` is the address the engine says failed, when it names one; a load the page
+    /// started that fails before it commits never changes the session's `url`.
+    pub fn fail_load(
+        &self,
+        browser_id: &str,
+        code: crate::browser::load_error::LoadErrorCode,
+        failed_url: Option<&str>,
+    ) -> Result<BrowserState, BrowserError> {
+        let mut guard = self.sessions.write();
+        let s = guard
+            .get_mut(browser_id)
+            .ok_or_else(|| BrowserError::NotFound(browser_id.to_string()))?;
+        s.failed_url = failed_url.map(str::trim).filter(|url| !url.is_empty()).map(str::to_string);
+        s.loading = false;
+        s.load_error = Some(code.message(s.failed_url.as_deref().unwrap_or(&s.url)));
+        s.load_error_code = Some(code.as_str().to_string());
+        Ok(browser_state(s))
+    }
+
+    /// The server answered the pending load with a challenge, so the load now waits for the
+    /// user and the stall watchdog must leave it alone.
+    pub fn mark_load_answered(&self, browser_id: &str) {
+        if let Some(s) = self.sessions.write().get_mut(browser_id) {
+            s.load_committed = true;
+        }
+    }
+
+    /// Tells the state listener about a change made outside any webview callback.
+    pub fn notify_state(&self, state: &BrowserState) {
+        let listener = self.state_listener.read().clone();
+        if let Some(listener) = listener {
+            listener(state);
+        }
+    }
+
+    /// The user's answer to `ask`: a proceed past a certificate makes the tab's engine load the
+    /// host past it from now on (see [`crate::browser::certificate_overrides`]).
+    pub fn note_challenge_answer(&self, ask: &BrowserChallenge, answer: &BrowserChallengeAnswer) {
+        if ask.kind == BrowserChallengeKind::Certificate && *answer == BrowserChallengeAnswer::Proceed {
+            self.accept_certificate(&ask.browser_id, &ask.host);
+        }
+    }
+
+    /// Records that `browser_id`'s engine loads `host` past its certificate error, and reports
+    /// every tab that engine store now shows that host in, so each window drops its lock.
+    pub fn accept_certificate(&self, browser_id: &str, host: &str) {
+        let scope = self.sessions.read().get(browser_id).map(|s| (s.engine, s.profile_id.clone()));
+        let Some((engine, profile)) = scope else { return };
+        let Some(host) = crate::browser::certificate_overrides::record(engine, &profile, host) else { return };
+        let covered: Vec<BrowserState> = self
+            .sessions
+            .read()
+            .values()
+            .filter(|s| crate::browser::certificate_overrides::host_of(&s.url).as_deref() == Some(host.as_str()))
+            .map(browser_state)
+            .filter(|state| state.certificate_overridden)
+            .collect();
+        for state in &covered {
+            self.notify_state(state);
+        }
+    }
+
+    /// Whether `browser_id`'s engine store already proceeded past `host`'s certificate, with
+    /// `host` as the engine names it in a challenge.
+    pub fn accepts_certificate(&self, browser_id: &str, host: &str) -> bool {
+        self.sessions
+            .read()
+            .get(browser_id)
+            .is_some_and(|s| crate::browser::certificate_overrides::accepts(s.engine, &s.profile_id, host))
+    }
+
+    /// Marks a private tab that had to share the default data store.
+    pub fn set_private_profile_degraded(
+        &self,
+        browser_id: &str,
+        degraded: bool,
+    ) -> Result<BrowserState, BrowserError> {
+        let mut guard = self.sessions.write();
+        let s = guard
+            .get_mut(browser_id)
+            .ok_or_else(|| BrowserError::NotFound(browser_id.to_string()))?;
+        s.private_profile_degraded = degraded;
+        Ok(browser_state(s))
     }
 
     /// Installs the receiver for manager-originated state changes, replacing any earlier one.
@@ -215,6 +573,9 @@ impl BrowserManager {
             can_go_forward: false,
             zoom_factor,
             load_error: None,
+            load_error_code: None,
+            failed_url: None,
+            private_profile_degraded: false,
             visible,
             bounds: req.bounds,
             automation_targets: HashMap::new(),
@@ -229,6 +590,8 @@ impl BrowserManager {
             history: vec![valid_url],
             history_index: 0,
             native_history_flags: false,
+            load_committed: false,
+            superseded_url: None,
         };
 
         let state = browser_state(&session);
@@ -321,18 +684,80 @@ impl BrowserManager {
         let s = guard
             .get_mut(browser_id)
             .ok_or_else(|| BrowserError::NotFound(browser_id.to_string()))?;
+        self.begin_url_load(s, browser_id, &valid_url);
+        Ok(valid_url)
+    }
 
+    /// Starts the load of `valid_url` as a new document of its own generation.
+    fn begin_url_load(&self, s: &mut ManagedBrowserSession, browser_id: &str, valid_url: &str) {
         if s.url != valid_url {
-            push_history_url(s, &valid_url);
-            s.url = valid_url.clone();
+            push_history_url(s, valid_url);
+            s.url = valid_url.to_string();
         }
         s.generation += 1;
         s.automation_targets.clear();
         s.remote_targets.clear();
         s.remote_snapshot_id = None;
         s.loading = true;
+        s.load_committed = false;
         s.load_error = None;
-        Ok(valid_url)
+        s.load_error_code = None;
+        s.failed_url = None;
+        s.superseded_url = None;
+        self.arm_load_watchdog(browser_id, s.generation);
+        self.cancel_tab_challenges(browser_id);
+    }
+
+    /// Starts the load of `url` (a navigation queued while the engine opened the tab at
+    /// `superseded_url`) and, under the same lock, marks the opened page's late events as stale
+    /// (see [`Self::drops_superseded_engine_event`]).
+    pub fn begin_superseding_load(
+        &self,
+        browser_id: &str,
+        url: &str,
+        superseded_url: &str,
+    ) -> Result<BrowserState, BrowserError> {
+        let valid_url = crate::browser::security::validate_url_with_context(
+            url,
+            crate::browser::security::BrowserSecurityContext::Local,
+        )?;
+        let mut guard = self.sessions.write();
+        let s = guard
+            .get_mut(browser_id)
+            .ok_or_else(|| BrowserError::NotFound(browser_id.to_string()))?;
+        self.begin_url_load(s, browser_id, &valid_url);
+        s.superseded_url = Some(superseded_url.to_string());
+        Ok(browser_state(s))
+    }
+
+    /// Whether an engine event of a tab belongs to the page a queued navigation replaced, and so
+    /// must be dropped. While the guard is set, that page's address and its load end are dropped:
+    /// a load end whose main-frame URL is that page's, or one with no URL (an engine that predates
+    /// the field sends none). A load end at any other URL is the queued page's and is
+    /// kept. The queued page's first event ends the guard: another address, a load start
+    /// (Chromium keeps a load running through a navigation that interrupts it), or a kept load
+    /// end. The dropped load end ends it too, so at most one is lost.
+    pub fn drops_superseded_engine_event(&self, browser_id: &str, event: EngineLoadEvent<'_>) -> bool {
+        let mut guard = self.sessions.write();
+        let Some(s) = guard.get_mut(browser_id) else { return false };
+        let Some(superseded) = s.superseded_url.as_deref() else { return false };
+        let drop = match event {
+            EngineLoadEvent::Address(address) => address == superseded,
+            EngineLoadEvent::Started => false,
+            EngineLoadEvent::Finished(url) => url.is_none_or(|url| url == superseded),
+        };
+        if !matches!(event, EngineLoadEvent::Address(address) if address == superseded) {
+            s.superseded_url = None;
+        }
+        drop
+    }
+
+    /// Ends the guard [`Self::begin_superseding_load`] set: the queued navigation never reached
+    /// the engine, so the page it would have replaced is still the engine's and its events count.
+    pub fn end_superseding(&self, browser_id: &str) {
+        if let Some(s) = self.sessions.write().get_mut(browser_id) {
+            s.superseded_url = None;
+        }
     }
 
     /// Rolls back a navigation that turned into a download: the engine never committed it, so the
@@ -354,6 +779,20 @@ impl BrowserManager {
         Some(browser_state(s))
     }
 
+    /// The address a Reload must load again when the tab's last load failed, or `None` when a
+    /// plain engine reload is right. A load that fails before it commits (refused, DNS, TLS,
+    /// timeout) leaves the engine on the previous document, so its own reload would load that
+    /// page again instead of the one the error panel names. That is the address the engine
+    /// reported with the failure (a load the page started never changed `url`), else `url`.
+    pub fn failed_load_url(&self, browser_id: &str) -> Result<Option<String>, BrowserError> {
+        let guard = self.sessions.read();
+        let s = guard
+            .get(browser_id)
+            .ok_or_else(|| BrowserError::NotFound(browser_id.to_string()))?;
+        let failed = !s.loading && (s.load_error.is_some() || s.load_error_code.is_some());
+        Ok(failed.then(|| s.failed_url.clone().unwrap_or_else(|| s.url.clone())))
+    }
+
     pub fn begin_reload(&self, browser_id: &str) -> Result<BrowserState, BrowserError> {
         let mut guard = self.sessions.write();
         let s = guard
@@ -364,7 +803,14 @@ impl BrowserManager {
         s.remote_targets.clear();
         s.remote_snapshot_id = None;
         s.loading = true;
+        s.load_committed = false;
         s.load_error = None;
+        s.load_error_code = None;
+        s.failed_url = None;
+        // A new load of its own: a guard over a page a queued navigation replaced no longer holds.
+        s.superseded_url = None;
+        self.arm_load_watchdog(browser_id, s.generation);
+        self.cancel_tab_challenges(browser_id);
         sync_history_flags(s);
         Ok(browser_state(s))
     }
@@ -388,11 +834,16 @@ impl BrowserManager {
         browser_id: &str,
         forward: bool,
     ) -> Result<(BrowserState, bool), BrowserError> {
-        self.begin_history_dispatch_with_engine_fallback(
+        let started = self.begin_history_dispatch_with_engine_fallback(
             browser_id,
             forward,
             cfg!(not(target_os = "macos")),
-        )
+        )?;
+        // A dispatched move leaves the document a challenge was raised for.
+        if started.1 {
+            self.cancel_tab_challenges(browser_id);
+        }
+        Ok(started)
     }
 
     /// `engine_resolves_unrecorded_history`: whether the platform dispatch
@@ -433,7 +884,11 @@ impl BrowserManager {
             s.remote_targets.clear();
             s.remote_snapshot_id = None;
             s.loading = true;
+            s.load_committed = false;
             s.load_error = None;
+            s.load_error_code = None;
+            s.failed_url = None;
+            s.superseded_url = None;
             return Ok((browser_state(s), true));
         }
 
@@ -457,6 +912,7 @@ impl BrowserManager {
             s.automation_targets.clear();
             s.remote_targets.clear();
             s.remote_snapshot_id = None;
+            s.superseded_url = None;
             return Ok((browser_state(s), true));
         };
 
@@ -467,7 +923,11 @@ impl BrowserManager {
         s.remote_targets.clear();
         s.remote_snapshot_id = None;
         s.loading = true;
+        s.load_committed = false;
         s.load_error = None;
+        s.load_error_code = None;
+        s.failed_url = None;
+        s.superseded_url = None;
         sync_history_flags(s);
         Ok((browser_state(s), true))
     }
@@ -523,7 +983,12 @@ impl BrowserManager {
             s.remote_snapshot_id = None;
             s.loading = true;
             s.load_error = None;
+            s.load_error_code = None;
+            s.failed_url = None;
         }
+        // The engine has the load in hand and reports its own network failures and timeouts,
+        // so the watchdog never cuts off a slow Chromium page.
+        s.load_committed = true;
         s.can_go_back = can_go_back;
         s.can_go_forward = can_go_forward;
         s.native_history_flags = true;
@@ -615,6 +1080,11 @@ impl BrowserManager {
             return Err(BrowserError::AutomationSnapshotStale);
         }
         Ok(())
+    }
+
+    /// The registered session's [`BrowserState::session_sequence`], if `browser_id` has one.
+    pub fn session_sequence(&self, browser_id: &str) -> Option<u64> {
+        self.sessions.read().get(browser_id).map(|s| s.creation_sequence)
     }
 
     pub fn get_instance_id(&self, browser_id: &str) -> Result<String, BrowserError> {
@@ -753,6 +1223,8 @@ impl BrowserManager {
                 s.remote_snapshot_id = None;
                 s.map_revision += 1;
                 s.load_error = None;
+                s.load_error_code = None;
+                s.failed_url = None;
             }
         }
         if let Some(t) = title {
@@ -760,10 +1232,19 @@ impl BrowserManager {
         }
         if let Some(l) = loading {
             s.loading = l;
+            if l {
+                // A committed document replaces whatever failed before it.
+                s.load_committed = true;
+                s.load_error = None;
+                s.load_error_code = None;
+                s.failed_url = None;
+            }
         }
         if let Some(error) = error {
             s.load_error = Some(error);
-        } else if loading == Some(false) {
+        } else if loading == Some(false) && s.load_error_code.is_none() {
+            // A native failure report (it carries a code) outlives the load-finished event
+            // WebKitGTK and WebView2 send after it; the next load start clears it.
             s.load_error = None;
         }
         if let Some(value) = can_go_back {
@@ -784,6 +1265,36 @@ impl BrowserManager {
     }
 
     pub fn remove_session(&self, browser_id: &str) -> Option<ManagedBrowserSession> {
+        self.remove_session_unless_newer(browser_id, None).unwrap_or(None)
+    }
+
+    /// Removes `browser_id`'s session unless the one registered now is newer than `sequence`
+    /// (its [`BrowserState::session_sequence`]): a close sent for an older session must not end
+    /// one created again under the same id. `Err` carries the newer session's sequence; `None`
+    /// removes whatever is registered.
+    pub fn remove_session_unless_newer(
+        &self,
+        browser_id: &str,
+        sequence: Option<u64>,
+    ) -> Result<Option<ManagedBrowserSession>, u64> {
+        let removed = {
+            let mut sessions = self.sessions.write();
+            let live = sessions.get(browser_id).map(|s| s.creation_sequence);
+            if let (Some(expected), Some(live)) = (sequence, live) {
+                if live > expected {
+                    return Err(live);
+                }
+            }
+            let removed = sessions.remove(browser_id);
+            if let Some(session) = removed.as_ref() {
+                let store_open =
+                    sessions.values().any(|s| s.engine == session.engine && s.profile_id == session.profile_id);
+                if !store_open {
+                    crate::browser::certificate_overrides::end_session(session.engine, &session.profile_id);
+                }
+            }
+            removed
+        };
         {
             let mut bridge = self.bridge.lock();
             bridge.armed_pick_tokens.remove(browser_id);
@@ -791,13 +1302,15 @@ impl BrowserManager {
             bridge.native_user_initiated.remove(browser_id);
             bridge.guest_views.remove(browser_id);
             bridge.popup_opens.remove(browser_id);
+            bridge.popup_claims.remove(browser_id);
+            bridge.pending_offers.remove(browser_id);
+            bridge.scripted_opens.remove(browser_id);
         }
-        let removed = self.sessions.write().remove(browser_id);
         #[cfg(all(feature = "desktop", target_os = "windows"))]
         if let Some(session) = removed.as_ref() {
             crate::browser::bridge::windows::forget_webview(&session.webview_label);
         }
-        removed
+        Ok(removed)
     }
 
     /// Host-side popup cap: records and admits an open for `opener` at `now` unless it
@@ -814,6 +1327,128 @@ impl BrowserManager {
         }
         opens.push(now);
         true
+    }
+
+    /// Claims the broker's popupOpen click for `url` at `now`. When the native request already
+    /// opened the same URL within the activation window, that claim is taken and its tab is
+    /// returned: this arrival is the duplicate and only binds its handle to that tab. The check
+    /// and the record share one lock, so exactly one of the two arrivals opens the click.
+    pub fn claim_broker_popup(&self, browser_id: &str, url: &str, now: Instant) -> BrokerPopupClaim {
+        let mut bridge = self.bridge.lock();
+        let claims = bridge.popup_claims.entry(browser_id.to_string()).or_default();
+        if let Some(PopupClaimant::Native { tab }) = take_popup_claim_in(claims, url, true, now) {
+            return BrokerPopupClaim::OpenedNatively { tab };
+        }
+        push_popup_claim(claims, PopupClaimant::Broker, url, now);
+        BrokerPopupClaim::Claimed
+    }
+
+    /// Claims the native new-window click for `url` that is about to open as tab `tab`.
+    /// Returns false when the broker claimed the same URL within the activation window: that
+    /// claim is taken and this arrival is the duplicate to drop. One lock, as above.
+    pub fn claim_native_popup(&self, browser_id: &str, url: &str, tab: &str, now: Instant) -> bool {
+        let mut bridge = self.bridge.lock();
+        let claims = bridge.popup_claims.entry(browser_id.to_string()).or_default();
+        if take_popup_claim_in(claims, url, false, now).is_some() {
+            return false;
+        }
+        push_popup_claim(claims, PopupClaimant::Native { tab: tab.to_string() }, url, now);
+        true
+    }
+
+    /// Takes the broker's claim on `url` without recording one, for a native request that
+    /// opens nothing itself. Returns whether the broker already opened this click.
+    pub fn take_broker_popup_claim(&self, browser_id: &str, url: &str, now: Instant) -> bool {
+        self.bridge
+            .lock()
+            .popup_claims
+            .get_mut(browser_id)
+            .is_some_and(|claims| take_popup_claim_in(claims, url, false, now).is_some())
+    }
+
+    /// Drops the native claim for tab `tab` when that tab will not be created after all (the
+    /// popup cap refused it, or no window creates it), so a later broker popupOpen for the
+    /// click opens its own tab instead of binding to one that never exists.
+    pub fn release_native_popup_claim(&self, browser_id: &str, tab: &str) {
+        if let Some(claims) = self.bridge.lock().popup_claims.get_mut(browser_id) {
+            claims.retain(|claim| !matches!(&claim.claimant, PopupClaimant::Native { tab: claimed } if claimed == tab));
+        }
+    }
+
+    /// Records that native new-window tab `tab` must not be created: its page handle closed
+    /// before the UI's create arrived, so the create is refused instead of landing a plain tab.
+    pub fn mark_closed_before_create(&self, tab: &str) {
+        let mut bridge = self.bridge.lock();
+        if bridge.closed_before_create.iter().any(|id| id == tab) {
+            return;
+        }
+        if bridge.closed_before_create.len() >= 4 * POPUP_RATE_CAP {
+            bridge.closed_before_create.remove(0);
+        }
+        bridge.closed_before_create.push(tab.to_string());
+    }
+
+    /// Takes the closed-before-create mark for `tab`; true means its create must be refused.
+    pub fn take_closed_before_create(&self, tab: &str) -> bool {
+        let mut bridge = self.bridge.lock();
+        match bridge.closed_before_create.iter().position(|id| id == tab) {
+            Some(index) => {
+                bridge.closed_before_create.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Records that the tab's page called window.open for `url` and the shim is about to run the
+    /// engine's own open (Windows), so the native new-window request that follows is scripted.
+    pub fn note_scripted_open(&self, browser_id: &str, url: &str, now: Instant) {
+        let mut bridge = self.bridge.lock();
+        let notes = bridge.scripted_opens.entry(browser_id.to_string()).or_default();
+        notes.retain(|(_, at)| now.checked_duration_since(*at).is_none_or(|age| age <= SCRIPTED_OPEN_TTL));
+        notes.push((url.to_string(), now));
+        if notes.len() > 2 * POPUP_RATE_CAP {
+            notes.remove(0);
+        }
+    }
+
+    /// Takes a scripted-open note for `url` recorded within [`SCRIPTED_OPEN_TTL`]. Only a native
+    /// request that takes one is a page's window.open; a context-menu "open in new window",
+    /// shift-click or iframe `_blank` link finds none.
+    pub fn take_scripted_open(&self, browser_id: &str, url: &str, now: Instant) -> bool {
+        let mut bridge = self.bridge.lock();
+        let Some(notes) = bridge.scripted_opens.get_mut(browser_id) else { return false };
+        notes.retain(|(_, at)| now.checked_duration_since(*at).is_none_or(|age| age <= SCRIPTED_OPEN_TTL));
+        match notes.iter().position(|(seen, _)| seen == url) {
+            Some(index) => {
+                notes.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Records `url` as the tab's pending offer unless one is already up. Returns whether it
+    /// was recorded: the UI shows one prompt per tab, so a later offer must not replace the
+    /// link the prompt on screen names.
+    pub fn offer_new_window(&self, browser_id: &str, url: &str) -> bool {
+        let mut bridge = self.bridge.lock();
+        if bridge.pending_offers.contains_key(browser_id) {
+            return false;
+        }
+        bridge.pending_offers.insert(browser_id.to_string(), url.to_string());
+        true
+    }
+
+    /// Takes the tab's pending offer when it is exactly `url`.
+    pub fn take_new_window_offer(&self, browser_id: &str, url: &str) -> bool {
+        let mut bridge = self.bridge.lock();
+        if bridge.pending_offers.get(browser_id).is_some_and(|pending| pending == url) {
+            bridge.pending_offers.remove(browser_id);
+            true
+        } else {
+            false
+        }
     }
 
     /// Records the channel kind the platform install achieved for this tab.
@@ -834,10 +1469,7 @@ impl BrowserManager {
         // The pick capability depends on this kind and it can change long after creation
         // (Windows upgrades it from the async leak probe), so the UI must hear about it.
         if changed {
-            let listener = self.state_listener.read().clone();
-            if let Some(listener) = listener {
-                listener(&state);
-            }
+            self.notify_state(&state);
         }
         Ok(state)
     }
@@ -976,6 +1608,20 @@ pub fn order_sessions_by_creation(
 mod tests {
     use super::*;
 
+    /// A tab created after a theme push gets the last appearance (ipc/browser.rs applies
+    /// `manager.appearance()` at creation), including the system flag.
+    #[test]
+    fn the_last_pushed_appearance_is_kept_for_new_tabs() {
+        let manager = BrowserManager::new();
+        assert_eq!(manager.appearance(), None);
+        let dark = BrowserAppearance { dark: true, system: false, background: Some("#101010".into()) };
+        manager.set_appearance(dark.clone());
+        assert_eq!(manager.appearance(), Some(dark));
+        let system = BrowserAppearance { dark: false, system: true, background: None };
+        manager.set_appearance(system.clone());
+        assert_eq!(manager.appearance(), Some(system));
+    }
+
     #[test]
     fn a_navigation_that_became_a_download_restores_the_page_url() {
         let manager = BrowserManager::new();
@@ -998,6 +1644,25 @@ mod tests {
             vec!["https://example.com/".to_string(), "https://accounts.google.com/".to_string()]
         );
         assert!(manager.history_snapshot("history-missing").is_empty());
+    }
+
+    #[test]
+    fn a_close_for_an_older_session_keeps_the_one_created_again_under_its_id() {
+        let manager = BrowserManager::new();
+        let old = manager.register_session(create_request("reborn-a")).unwrap().session_sequence;
+        manager.remove_session("reborn-a");
+        let new = manager.register_session(create_request("reborn-a")).unwrap().session_sequence;
+        assert!(new > old);
+
+        assert_eq!(manager.remove_session_unless_newer("reborn-a", Some(old)).err(), Some(new));
+        assert_eq!(manager.session_sequence("reborn-a"), Some(new), "the newer session is still live");
+        let removed = manager.remove_session_unless_newer("reborn-a", Some(new)).unwrap();
+        assert_eq!(removed.map(|s| s.creation_sequence), Some(new));
+        assert!(manager.remove_session_unless_newer("reborn-a", Some(new)).unwrap().is_none());
+
+        // A close without a sequence (an older UI) removes whatever is registered.
+        manager.register_session(create_request("reborn-a")).unwrap();
+        assert!(manager.remove_session_unless_newer("reborn-a", None).unwrap().is_some());
     }
 
     #[test]
@@ -1058,6 +1723,62 @@ mod tests {
         for _ in 0..POPUP_RATE_CAP {
             assert!(manager.admit_popup_open("opener-b", start));
         }
+    }
+
+    #[test]
+    fn popup_claims_drop_whichever_side_arrives_second() {
+        use BrokerPopupClaim::{Claimed, OpenedNatively};
+        let manager = BrowserManager::new();
+        let start = Instant::now();
+        let x = "https://a.test/x";
+        let native = |tab: &str| OpenedNatively { tab: tab.to_string() };
+        // Broker first: the native request for the same click is the duplicate.
+        assert_eq!(manager.claim_broker_popup("tab-a", x, start), Claimed);
+        assert!(!manager.claim_native_popup("tab-a", x, "pop-1", start));
+        // That pair is spent; native first makes the broker popupOpen the duplicate, and the
+        // broker learns the native tab so it can bind its handle there.
+        assert!(manager.claim_native_popup("tab-a", x, "pop-2", start));
+        assert_eq!(manager.claim_broker_popup("tab-a", x, start), native("pop-2"));
+        // A native request that opens nothing only takes a broker claim, never records one.
+        assert!(!manager.take_broker_popup_claim("tab-a", x, start));
+        assert_eq!(manager.claim_broker_popup("tab-a", x, start), Claimed);
+        assert!(manager.take_broker_popup_claim("tab-a", x, start));
+        assert_eq!(manager.claim_broker_popup("tab-a", x, start), Claimed, "the take recorded a claim");
+        assert!(manager.take_broker_popup_claim("tab-a", x, start));
+        // A released native claim no longer makes the broker bind to a tab that never opens.
+        assert!(manager.claim_native_popup("tab-a", x, "pop-r", start));
+        manager.release_native_popup_claim("tab-a", "pop-other");
+        manager.release_native_popup_claim("tab-b", "pop-r");
+        manager.release_native_popup_claim("tab-a", "pop-r");
+        assert_eq!(manager.claim_broker_popup("tab-a", x, start), Claimed);
+        assert!(manager.take_broker_popup_claim("tab-a", x, start));
+        // The same side twice is two clicks; another tab or URL never matches.
+        assert_eq!(manager.claim_broker_popup("tab-a", x, start), Claimed);
+        assert_eq!(manager.claim_broker_popup("tab-a", x, start), Claimed);
+        assert!(manager.claim_native_popup("tab-b", x, "pop-3", start));
+        assert!(manager.claim_native_popup("tab-a", "https://a.test/other", "pop-4", start));
+        // A claim older than the activation window no longer matches.
+        let late = start + Duration::from_millis(crate::browser::bridge::ACTIVATION_WINDOW_MS + 1);
+        assert!(manager.claim_native_popup("tab-a", x, "pop-5", late));
+        // Closing the tab drops its claims: the late native claim no longer matches.
+        manager.remove_session("tab-a");
+        assert_eq!(manager.claim_broker_popup("tab-a", x, late), Claimed);
+    }
+
+    #[test]
+    fn the_first_pending_offer_wins_until_taken_or_the_tab_closes() {
+        let manager = BrowserManager::new();
+        assert!(manager.offer_new_window("offer-a", "mailto:a@b.test"));
+        // A second offer while the prompt is up keeps the first link.
+        assert!(!manager.offer_new_window("offer-a", "zoommtg://x"));
+        assert!(!manager.take_new_window_offer("offer-a", "zoommtg://x"));
+        assert!(manager.take_new_window_offer("offer-a", "mailto:a@b.test"));
+        assert!(!manager.take_new_window_offer("offer-a", "mailto:a@b.test"));
+        // Closing the tab clears its slot.
+        assert!(manager.offer_new_window("offer-a", "mailto:a@b.test"));
+        manager.remove_session("offer-a");
+        assert!(!manager.take_new_window_offer("offer-a", "mailto:a@b.test"));
+        assert!(manager.offer_new_window("offer-a", "tel:+1555"));
     }
 
     #[test]
@@ -1393,6 +2114,105 @@ mod tests {
         ));
     }
 
+    /// R5 defect 2: after a queued navigation replaces the page an engine tab was opened at,
+    /// that page's address and its one load end are dropped; the queued page's first event (a
+    /// load start or another address) ends the guard, and a plain navigation clears it.
+    #[test]
+    fn a_superseding_load_drops_the_replaced_page_events_until_the_new_page_reports() {
+        let manager = BrowserManager::new();
+        manager.register_session(create_request("supersede")).expect("register");
+        let state = manager
+            .begin_superseding_load("supersede", "https://example.com/next", "https://example.com/")
+            .expect("queued load");
+        assert!(state.loading);
+        assert_eq!(state.url, "https://example.com/next");
+        let opened_end = EngineLoadEvent::Finished(Some("https://example.com/"));
+        let drops = |event| manager.drops_superseded_engine_event("supersede", event);
+        assert!(drops(EngineLoadEvent::Address("https://example.com/")));
+        assert!(drops(opened_end), "the replaced page's load end");
+        assert!(!drops(opened_end), "one load end at most");
+
+        let supersede = || {
+            manager
+                .begin_superseding_load("supersede", "https://example.com/next", "https://example.com/")
+                .expect("queued load");
+        };
+        supersede();
+        assert!(!drops(EngineLoadEvent::Started), "the queued page's load start");
+        assert!(!drops(opened_end), "a load end after a start is the queued page's");
+
+        supersede();
+        assert!(!drops(EngineLoadEvent::Address("https://example.com/next")));
+        assert!(!drops(EngineLoadEvent::Address("https://example.com/")), "the guard ended");
+
+        // An engine that predates the URL field reports none with a load end; it counts as the old page's.
+        supersede();
+        assert!(drops(EngineLoadEvent::Finished(None)));
+
+        supersede();
+        manager.update_url("supersede", "https://example.com/other").expect("navigate");
+        assert!(!drops(opened_end), "a later navigation clears the guard");
+
+        // R6 item 2: a queued navigation the engine refused leaves the opened page's events alone.
+        supersede();
+        manager.end_superseding("supersede");
+        assert!(!drops(EngineLoadEvent::Address("https://example.com/")));
+    }
+
+    /// R6 item 1: Chromium can merge the queued navigation into the opened page's running load,
+    /// so the queued page reports no load start; if it never commits (a 204), no address comes
+    /// either. Its load end carries its own URL and must end the load, not be dropped and left to
+    /// the stall watchdog's timeout.
+    #[test]
+    fn a_merged_queued_load_end_at_the_queued_url_is_kept() {
+        let manager = BrowserManager::new();
+        manager.register_session(create_request("merged")).expect("register");
+        manager
+            .begin_superseding_load("merged", "https://example.com/next", "https://example.com/")
+            .expect("queued load");
+        assert!(!manager.drops_superseded_engine_event("merged", EngineLoadEvent::Finished(Some("https://example.com/next"))));
+        assert!(
+            !manager.drops_superseded_engine_event("merged", EngineLoadEvent::Address("https://example.com/")),
+            "the kept load end ended the guard"
+        );
+    }
+
+    /// R6 item 3: a reload or a history move is a load of its own, so a guard set by an earlier
+    /// queued navigation does not drop that load's events.
+    #[test]
+    fn a_reload_or_history_move_clears_the_superseding_guard() {
+        let manager = BrowserManager::new();
+        manager.register_session(create_request("guard-reset")).expect("register");
+        let opened_end = EngineLoadEvent::Finished(Some("https://example.com/"));
+        let supersede = || {
+            manager
+                .begin_superseding_load("guard-reset", "https://example.com/next", "https://example.com/")
+                .expect("queued load");
+        };
+
+        supersede();
+        manager.begin_reload("guard-reset").expect("reload");
+        assert!(!manager.drops_superseded_engine_event("guard-reset", opened_end), "after a reload");
+
+        // Shadow-vector history: /next was pushed, so Back has an entry to move to.
+        supersede();
+        manager.begin_history_dispatch("guard-reset", false).expect("back");
+        assert!(!manager.drops_superseded_engine_event("guard-reset", opened_end), "after a recorded move");
+
+        // An unrecorded move the engine resolves (pushState entries).
+        supersede();
+        manager.begin_history_dispatch_with_engine_fallback("guard-reset", true, true).expect("forward");
+        assert!(!manager.drops_superseded_engine_event("guard-reset", opened_end), "after an engine-resolved move");
+
+        // Engine-owned history flags.
+        manager
+            .update_navigation_state("guard-reset", None, None, None, Some(true), Some(false), None)
+            .expect("flags");
+        supersede();
+        manager.begin_history_dispatch("guard-reset", false).expect("back");
+        assert!(!manager.drops_superseded_engine_event("guard-reset", opened_end), "after an engine-owned move");
+    }
+
     #[test]
     fn reload_followed_by_engine_load_start_bumps_generation_once() {
         let manager = BrowserManager::new();
@@ -1416,5 +2236,352 @@ mod tests {
             .begin_engine_load("engine-reload", false, false)
             .expect("next engine load start");
         assert_eq!(next.generation, reloading.generation + 1);
+    }
+
+    fn watchdog_manager(id: &str) -> BrowserManager {
+        let manager = BrowserManager::new();
+        manager
+            .register_session(create_request(id))
+            .expect("register");
+        manager
+    }
+
+    #[test]
+    fn stalled_load_expires_only_for_its_generation() {
+        let manager = watchdog_manager("stall");
+        let old = manager.begin_reload("stall").expect("reload");
+        manager.update_url("stall", "https://example.com/next").expect("navigate");
+        assert!(expire_stalled_load(&manager.sessions, "stall", old.generation).is_none());
+
+        let current = manager.get_state("stall").expect("state").generation;
+        let expired = expire_stalled_load(&manager.sessions, "stall", current).expect("expired");
+        assert!(!expired.loading);
+        assert_eq!(expired.load_error_code.as_deref(), Some("timeout"));
+        assert!(expired.load_error.is_some());
+        // A new load clears the stale code.
+        let next = manager.begin_reload("stall").expect("reload");
+        assert_eq!(next.load_error_code, None);
+    }
+
+    #[test]
+    fn native_failure_code_survives_the_trailing_load_finished_event() {
+        let manager = watchdog_manager("fail");
+        manager.update_url("fail", "https://down.invalid/").expect("navigate");
+        manager
+            .fail_load("fail", crate::browser::load_error::LoadErrorCode::Dns, None)
+            .expect("fail");
+        let finished = manager
+            .update_navigation_state("fail", None, None, Some(false), None, None, None)
+            .expect("finished");
+        assert_eq!(finished.load_error_code.as_deref(), Some("dns"));
+        assert!(finished.load_error.is_some());
+        let retried = manager.begin_reload("fail").expect("retry");
+        assert_eq!(retried.load_error_code, None);
+        assert_eq!(retried.load_error, None);
+    }
+
+    #[test]
+    fn retry_after_a_failed_load_targets_the_failed_url_not_the_previous_page() {
+        let manager = watchdog_manager("retry");
+        manager.update_url("retry", "https://ok.example/").expect("first page");
+        manager
+            .update_navigation_state("retry", None, None, Some(true), None, None, None)
+            .expect("committed");
+        manager
+            .update_navigation_state("retry", None, None, Some(false), None, None, None)
+            .expect("finished");
+        assert_eq!(manager.failed_load_url("retry").expect("state"), None);
+
+        manager.update_url("retry", "http://127.0.0.1:9/").expect("navigate");
+        assert_eq!(manager.failed_load_url("retry").expect("state"), None, "a load in flight is no failure");
+        manager
+            .fail_load("retry", crate::browser::load_error::LoadErrorCode::ConnectionRefused, None)
+            .expect("refused");
+        assert_eq!(manager.failed_load_url("retry").expect("state").as_deref(), Some("http://127.0.0.1:9/"));
+
+        // The retry's own load commits: nothing failed any more.
+        manager.update_url("retry", "http://127.0.0.1:9/").expect("retry");
+        manager
+            .update_navigation_state("retry", None, None, Some(true), None, None, None)
+            .expect("committed");
+        assert_eq!(manager.failed_load_url("retry").expect("state"), None);
+        assert!(manager.failed_load_url("missing").is_err());
+    }
+
+    /// A load the page started (a link, a form, a script redirect) that fails before it commits
+    /// never changes `url` (WebKit reports the address only at commit), so Retry must load the
+    /// address the engine named with the failure, not the page still on screen.
+    #[test]
+    fn retry_after_a_page_started_failure_targets_the_engine_reported_url() {
+        use crate::browser::load_error::LoadErrorCode;
+        let manager = watchdog_manager("page-failed");
+        manager
+            .update_navigation_state("page-failed", None, None, Some(true), None, None, None)
+            .expect("committed");
+        manager
+            .update_navigation_state("page-failed", None, None, Some(false), None, None, None)
+            .expect("finished");
+
+        let failed = manager
+            .fail_load("page-failed", LoadErrorCode::Dns, Some("https://down.invalid/next"))
+            .expect("dns");
+        assert_eq!(failed.url, "https://example.com/", "the previous document is still the tab's");
+        assert!(failed.load_error.as_deref().is_some_and(|message| message.contains("down.invalid")));
+        assert_eq!(
+            manager.failed_load_url("page-failed").expect("state").as_deref(),
+            Some("https://down.invalid/next")
+        );
+
+        // The trailing load-finished event keeps the failure and its address.
+        manager
+            .update_navigation_state("page-failed", None, None, Some(false), None, None, None)
+            .expect("finished");
+        assert_eq!(
+            manager.failed_load_url("page-failed").expect("state").as_deref(),
+            Some("https://down.invalid/next")
+        );
+
+        // An empty address from the engine falls back to the tab's own URL.
+        manager.fail_load("page-failed", LoadErrorCode::Dns, Some("  ")).expect("dns");
+        assert_eq!(manager.failed_load_url("page-failed").expect("state").as_deref(), Some("https://example.com/"));
+    }
+
+    /// The failed address goes with the failure: a commit clears it, so a later failure that
+    /// names no address retries the tab's own URL instead of a stale one.
+    #[test]
+    fn a_commit_clears_the_failed_url() {
+        use crate::browser::load_error::LoadErrorCode;
+        let manager = watchdog_manager("failed-cleared");
+        manager
+            .fail_load("failed-cleared", LoadErrorCode::Timeout, Some("https://slow.invalid/"))
+            .expect("timeout");
+        manager
+            .update_navigation_state("failed-cleared", None, None, Some(true), None, None, None)
+            .expect("committed");
+        assert_eq!(manager.failed_load_url("failed-cleared").expect("state"), None);
+        manager
+            .update_navigation_state("failed-cleared", None, None, Some(false), None, None, None)
+            .expect("finished");
+
+        manager.fail_load("failed-cleared", LoadErrorCode::Offline, None).expect("offline");
+        assert_eq!(
+            manager.failed_load_url("failed-cleared").expect("state").as_deref(),
+            Some("https://example.com/")
+        );
+        // Every load start clears it too.
+        manager
+            .fail_load("failed-cleared", LoadErrorCode::Dns, Some("https://down.invalid/"))
+            .expect("dns");
+        manager.begin_reload("failed-cleared").expect("reload");
+        manager
+            .update_navigation_state("failed-cleared", None, None, Some(false), None, None, Some("stopped".into()))
+            .expect("stopped");
+        assert_eq!(
+            manager.failed_load_url("failed-cleared").expect("state").as_deref(),
+            Some("https://example.com/")
+        );
+    }
+
+    #[test]
+    fn a_challenged_load_is_left_to_the_user() {
+        let manager = watchdog_manager("ask");
+        let load = manager.begin_reload("ask").expect("reload");
+        manager.mark_load_answered("ask");
+        assert!(expire_stalled_load(&manager.sessions, "ask", load.generation).is_none());
+    }
+
+    #[test]
+    fn committed_load_never_expires() {
+        let manager = watchdog_manager("commit");
+        let load = manager.begin_reload("commit").expect("reload");
+        manager
+            .update_navigation_state("commit", None, None, Some(true), None, None, None)
+            .expect("committed");
+        assert!(expire_stalled_load(&manager.sessions, "commit", load.generation).is_none());
+    }
+
+    #[test]
+    fn watchdog_reports_an_expired_load_through_the_state_listener() {
+        let manager = watchdog_manager("listen");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let sender = Mutex::new(sender);
+        manager.set_state_listener(Arc::new(move |state: &BrowserState| {
+            let _ = sender.lock().send(state.clone());
+        }));
+        let load = manager.begin_reload("listen").expect("reload");
+        // Already past its deadline: the watchdog expires it as soon as it is armed.
+        manager.arm_load_watchdog_at("listen", load.generation, Instant::now());
+        let state = receiver.recv_timeout(Duration::from_secs(5)).expect("expiry reported");
+        assert_eq!(state.browser_id, "listen");
+        assert_eq!(state.load_error_code.as_deref(), Some("timeout"));
+        assert!(!manager.get_state("listen").expect("state").loading);
+    }
+
+    /// N1: a navigation or reload leaves the challenged load, so the tab's pending challenges
+    /// are answered `Cancel` at once (the native request is released) and another tab's stay.
+    #[test]
+    fn starting_a_navigation_cancels_only_that_tabs_challenges() {
+        let manager = watchdog_manager("nav");
+        manager.register_session(create_request("nav-other")).expect("register");
+        for start in ["reload", "navigate"] {
+            let (mine, mine_answer) = std::sync::mpsc::channel();
+            let (other, other_answer) = std::sync::mpsc::channel();
+            manager.insert_challenge(crate::browser::load_error::challenge_id("nav"), mine);
+            manager.insert_challenge(crate::browser::load_error::challenge_id("nav-other"), other);
+            match start {
+                "reload" => {
+                    manager.begin_reload("nav").expect("reload");
+                }
+                _ => {
+                    manager.update_url("nav", "https://example.com/elsewhere").expect("navigate");
+                }
+            }
+            assert_eq!(mine_answer.try_recv(), Ok(BrowserChallengeAnswer::Cancel), "{start}");
+            assert_eq!(other_answer.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty), "{start}");
+            assert_eq!(manager.pending_challenges.lock().len(), 1, "{start}");
+            manager.pending_challenges.lock().clear();
+        }
+    }
+
+    /// D5: a challenge the engine dropped is answered `Cancel` through its waiter, which is
+    /// where the bridges emit `browser_challenge_closed`.
+    #[test]
+    fn an_engine_cancelled_challenge_closes_through_its_waiter() {
+        let manager = watchdog_manager("dropped");
+        let id = crate::browser::load_error::challenge_id("dropped");
+        let (closed, answered) = std::sync::mpsc::channel();
+        let ask = BrowserChallenge {
+            browser_id: "dropped".into(),
+            challenge_id: id.clone(),
+            kind: BrowserChallengeKind::Certificate,
+            host: "dropped.test".into(),
+            realm: None,
+            detail: None,
+        };
+        manager.wait_for_challenge_answer(&ask, move |answer| {
+            let _ = closed.send(answer);
+        });
+        manager.cancel_challenge(&id);
+        let answer = answered.recv_timeout(Duration::from_secs(5)).expect("the waiter closes the challenge");
+        assert_eq!(answer, BrowserChallengeAnswer::Cancel);
+        assert!(manager.take_challenge(&id).is_none());
+    }
+
+    fn certificate_ask(browser_id: &str, host: &str) -> BrowserChallenge {
+        BrowserChallenge {
+            browser_id: browser_id.into(),
+            challenge_id: crate::browser::load_error::challenge_id(browser_id),
+            kind: BrowserChallengeKind::Certificate,
+            host: host.into(),
+            realm: None,
+            detail: None,
+        }
+    }
+
+    /// D: proceeding past a certificate marks every tab of that engine store on the host, in
+    /// any window, through the state the UI already receives; going back to safety marks none.
+    #[test]
+    fn a_proceed_past_a_certificate_marks_every_tab_on_the_host() {
+        let manager = watchdog_manager("cert-asker");
+        manager.register_session(create_request("cert-sibling")).expect("register");
+        manager.register_session(create_request("cert-elsewhere")).expect("register");
+        manager.update_url("cert-asker", "https://proceed.cert-manager.test/login").expect("navigate");
+        manager.update_url("cert-sibling", "https://proceed.cert-manager.test/other").expect("navigate");
+        manager.update_url("cert-elsewhere", "https://elsewhere.cert-manager.test/").expect("navigate");
+        let (sender, notified) = std::sync::mpsc::channel();
+        let sender = Mutex::new(sender);
+        manager.set_state_listener(Arc::new(move |state: &BrowserState| {
+            let _ = sender.lock().send(state.clone());
+        }));
+
+        let refused = certificate_ask("cert-asker", "refused.cert-manager.test");
+        manager.note_challenge_answer(&refused, &BrowserChallengeAnswer::Cancel);
+        assert!(!crate::browser::certificate_overrides::covers(
+            BrowserEngine::System,
+            &BrowserProfileId::Default,
+            "https://refused.cert-manager.test/",
+        ));
+        assert!(notified.try_recv().is_err(), "a cancel changes no tab");
+
+        let ask = certificate_ask("cert-asker", "Proceed.cert-manager.test");
+        let (closed, answered) = std::sync::mpsc::channel();
+        manager.wait_for_challenge_answer(&ask, move |answer| {
+            let _ = closed.send(answer);
+        });
+        manager.take_challenge(&ask.challenge_id).expect("registered").send(BrowserChallengeAnswer::Proceed).unwrap();
+        assert_eq!(answered.recv_timeout(Duration::from_secs(5)), Ok(BrowserChallengeAnswer::Proceed));
+
+        let mut marked: Vec<String> = notified.try_iter().map(|state| state.browser_id).collect();
+        marked.sort();
+        assert_eq!(marked, vec!["cert-asker".to_string(), "cert-sibling".to_string()]);
+        assert!(manager.get_state("cert-asker").expect("state").certificate_overridden);
+        assert!(manager.get_state("cert-sibling").expect("state").certificate_overridden);
+        assert!(!manager.get_state("cert-elsewhere").expect("state").certificate_overridden);
+        let payload = serde_json::to_value(BrowserStateChangedPayload::from(&manager.get_state("cert-sibling").unwrap())).unwrap();
+        assert_eq!(payload["certificateOverridden"], true);
+
+        // A tab that navigates onto the host later is marked too.
+        manager.update_url("cert-elsewhere", "https://proceed.cert-manager.test/").expect("navigate");
+        assert!(manager.get_state("cert-elsewhere").expect("state").certificate_overridden);
+        // Accepting it again reports nothing new.
+        manager.accept_certificate("cert-asker", "proceed.cert-manager.test");
+        assert!(notified.try_recv().is_err());
+    }
+
+    fn private_request(browser_id: &str) -> CreateBrowserRequest {
+        CreateBrowserRequest { profile: Some(BrowserProfileId::Private), ..create_request(browser_id) }
+    }
+
+    /// A proceed in a private tab never lets a normal tab load the host silently, nor marks it,
+    /// and a proceed in a normal tab never reaches a private one.
+    #[test]
+    fn a_private_proceed_stays_in_the_private_session() {
+        let _private = crate::browser::certificate_overrides::PRIVATE_SCOPE_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let manager = watchdog_manager("cert-normal");
+        manager.register_session(private_request("cert-private")).expect("register");
+        manager.update_url("cert-normal", "https://split.cert-manager.test/").expect("navigate");
+        manager.update_url("cert-private", "https://split.cert-manager.test/").expect("navigate");
+
+        let proceed = BrowserChallengeAnswer::Proceed;
+        manager.note_challenge_answer(&certificate_ask("cert-private", "split.cert-manager.test"), &proceed);
+        assert!(manager.accepts_certificate("cert-private", "split.cert-manager.test"));
+        assert!(manager.get_state("cert-private").expect("state").certificate_overridden);
+        assert!(!manager.accepts_certificate("cert-normal", "split.cert-manager.test"));
+        assert!(!manager.get_state("cert-normal").expect("state").certificate_overridden);
+
+        manager.update_url("cert-normal", "https://normal-first.cert-manager.test/").expect("navigate");
+        manager.update_url("cert-private", "https://normal-first.cert-manager.test/").expect("navigate");
+        manager.note_challenge_answer(&certificate_ask("cert-normal", "normal-first.cert-manager.test"), &proceed);
+        assert!(manager.get_state("cert-normal").expect("state").certificate_overridden);
+        assert!(!manager.accepts_certificate("cert-private", "normal-first.cert-manager.test"));
+        assert!(!manager.get_state("cert-private").expect("state").certificate_overridden);
+        assert!(!manager.accepts_certificate("cert-gone", "split.cert-manager.test"), "an unknown tab accepts nothing");
+    }
+
+    /// The private session's bridge-held exceptions end with its last tab, not before.
+    #[test]
+    fn closing_the_last_private_tab_ends_its_exceptions_where_the_bridge_holds_them() {
+        let _private = crate::browser::certificate_overrides::PRIVATE_SCOPE_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let manager = watchdog_manager("cert-ending-normal");
+        manager.register_session(private_request("cert-ending-a")).expect("register");
+        manager.register_session(private_request("cert-ending-b")).expect("register");
+        manager.accept_certificate("cert-ending-a", "ending.cert-manager.test");
+        manager.accept_certificate("cert-ending-normal", "ending.cert-manager.test");
+
+        manager.remove_session("cert-ending-a");
+        assert!(manager.accepts_certificate("cert-ending-b", "ending.cert-manager.test"), "a private tab is still open");
+
+        manager.remove_session("cert-ending-b");
+        manager.register_session(private_request("cert-ending-c")).expect("register");
+        // Only the macOS bridge answers from this record; other engines keep theirs.
+        assert_eq!(
+            manager.accepts_certificate("cert-ending-c", "ending.cert-manager.test"),
+            !cfg!(target_os = "macos"),
+        );
+        assert!(manager.accepts_certificate("cert-ending-normal", "ending.cert-manager.test"));
     }
 }

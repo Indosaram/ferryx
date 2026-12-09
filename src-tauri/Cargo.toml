@@ -1,6 +1,6 @@
 [package]
 name = "ferryx"
-version = "2026.1208.1"
+version = "2026.1208.2"
 description = "Ultra-lightweight workspace & AI agent launcher (Tauri v2 + Rust)"
 authors = ["Ferryx Contributors"]
 license-file = "../LICENSE"
@@ -27,12 +27,12 @@ required-features = []
 [[bin]]
 name = "ferryx-account"
 path = "src/bin/account.rs"
-required-features = []
+required-features = ["server"]
 
 [[bin]]
 name = "ferryx-relay"
 path = "src/bin/relay.rs"
-required-features = []
+required-features = ["server"]
 
 [[example]]
 name = "native_terminal_renderer_poc"
@@ -46,6 +46,10 @@ required-features = ["desktop"]
 name = "terminal_attribute_evidence"
 required-features = ["desktop"]
 
+[[example]]
+name = "install_engine_e2e"
+required-features = ["desktop"]
+
 [[test]]
 name = "native_terminal_macos_background"
 harness = false
@@ -56,7 +60,7 @@ required-features = ["desktop"]
 tauri-build = { version = "2", features = ["codegen"] }
 
 [features]
-default = ["desktop", "hub-slack", "hub-discord", "hub-voice", "remote-desktop"]
+default = ["desktop", "hub-slack", "hub-discord", "hub-voice", "hub-telegram", "remote-desktop"]
 # The Tauri GUI stack: tauri and its plugins, rodio playback, and on Linux GTK, WebKitGTK and
 # JavaScriptCore. `ferryx-cli`, `ferryx-relay` and `ferryx-account` build without it
 # (`--no-default-features`), so the Linux CLI links none of the desktop libraries.
@@ -82,6 +86,10 @@ desktop = [
 # classifier headless harness. Compile-time gated; never enabled in release
 # builds. No code outside #[cfg(feature = "local-split-qa")] is reachable.
 local-split-qa = []
+# Gates the relay/account server binaries (`ferryx-relay`, `ferryx-account`). Off by default so
+# tauri-cli, which skips bins whose required features are off, keeps them out of the desktop
+# bundle. Build them with `--no-default-features --features server`.
+server = []
 # Todo 9 QA only: a genuinely incompatible daemon (DAEMON_PROTOCOL_VERSION 6) used as the old owner
 # against a normal build, so the update-pending path is exercised against a real process.
 qa-protocol-bump = ["local-split-qa"]
@@ -105,6 +113,8 @@ native-terminal = [
 hub-slack = ["ferryx-hub/hub-slack"]
 hub-discord = ["ferryx-hub/hub-discord"]
 hub-voice = ["ferryx-hub/hub-voice"]
+# Telegram long polling: idle until a bot token and the owner's numeric user id are set.
+hub-telegram = ["ferryx-hub/hub-telegram"]
 # Remote desktop (ferryx-rd engine): the daemon-owned host, the gateway RD routes and the GUI
 # client. Enabled by default in both desktop `ferryx` and `ferryx-cli` daemon builds. Only the
 # relay/account server binaries (`ferryx-relay`, `ferryx-account`) leave it out. Viewer audio
@@ -176,6 +186,11 @@ sha2 = "0.10"
 # Unpacks the on-demand Chromium engine (browser/engine_install.rs). Same version the
 # updater plugin already builds.
 zip = { version = "4.6", default-features = false, features = ["deflate"] }
+# The on-demand supervisor runtime (mhc_install.rs): mhc ships as .tar.gz with a minisign
+# signature. All three versions are already in the lock file.
+flate2 = "1"
+tar = "0.4"
+minisign-verify = "0.2"
 hmac = "=0.12.1"
 snow = "0.9"
 x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
@@ -246,6 +261,12 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = ["st
 objc2 = { version = "0.6", features = ["exception"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
+    "block2",
+    "NSAlert",
+    "NSButton",
+    "NSCell",
+    "NSControl",
+    "NSTextField",
     "NSEvent",
     "NSScreen",
     "NSApplication",
@@ -263,6 +284,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSWorkspace",
     "NSPrintInfo",
     "NSPrintOperation",
+    "NSAppearance",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",
@@ -280,6 +302,9 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSProcessInfo",
     "NSNotification",
     "NSURLRequest",
+    "NSURLAuthenticationChallenge",
+    "NSURLCredential",
+    "NSURLProtectionSpace",
 ] }
 objc2-authentication-services = { version = "0.3.2", default-features = false, features = [
     "std",
@@ -304,6 +329,7 @@ objc2-web-kit = { version = "0.3", default-features = false, features = [
     "WKUIDelegate",
     "WKDownload",
     "WKDownloadDelegate",
+    "WKNavigationDelegate",
 ] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = [
     "std",
@@ -376,6 +402,9 @@ ferryx-browser-import = { path = "../crates/ferryx-browser-import", features = [
 # host seam; like the importer above it only exists for `cargo test`, never for a
 # release binary.
 ferryx-rd-host = { path = "../crates/ferryx-rd/ferryx-rd-host", features = ["testing"] }
+# The hub runtime's Telegram test polls a Bot API stand-in through the hub crate's
+# `telegram-stub-api` seam; like the two above it only exists for `cargo test`.
+ferryx-hub = { path = "../crates/ferryx-hub", features = ["telegram-stub-api"] }
 
 # tests/wry_delegate_classes_macos.rs builds a wry webview directly; the same wry tauri runs on.
 [target.'cfg(target_os = "macos")'.dev-dependencies]

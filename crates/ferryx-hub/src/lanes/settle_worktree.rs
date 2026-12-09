@@ -46,6 +46,21 @@ async fn git_text(cwd: &std::path::Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// The tracked files with uncommitted changes in `cwd`'s repository, as `git status` names them
+/// (untracked files excluded): what a worker changed in a checkout it does not commit.
+pub(crate) async fn changed_paths(cwd: &str) -> Result<Vec<String>> {
+    let status = git_text(
+        std::path::Path::new(cwd),
+        &["status", "--porcelain", "--untracked-files=no"],
+    )
+    .await?;
+    Ok(status
+        .lines()
+        .filter_map(|line| line.get(3..))
+        .map(str::to_owned)
+        .collect())
+}
+
 /// Uncommitted tracked files and unpushed commits on this lane's worktrees. A directory that is
 /// not a git repository has nothing to settle; one whose git state cannot be read is unsent work.
 pub(crate) async fn worktree_reasons(

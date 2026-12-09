@@ -393,7 +393,9 @@ impl RunState {
 supervisor_enum!(
     /// Channel provider of a binding, and the source adapter of an admitted request. `import`
     /// is only an owner-memory provenance adapter (owner turns imported from earlier agent
-    /// sessions, migration 0045); no binding or request carries it.
+    /// sessions, migration 0045); no binding or request carries it. `system` is the adapter of
+    /// work the hub admits itself (migration 0074); a request or memory source may carry it,
+    /// a binding or clarification never does.
     ChannelProvider, "channel provider", {
         Slack => "slack",
         Discord => "discord",
@@ -402,6 +404,8 @@ supervisor_enum!(
         Cli => "cli",
         Mcp => "mcp",
         Import => "import",
+        Telegram => "telegram",
+        System => "system",
     }
 );
 
@@ -692,6 +696,10 @@ pub struct AdmitTerms {
     /// Handover of an existing agent session: commit the goal as `running`, bound to that pane,
     /// with NO dispatch intent; the dispatcher never transmits for it.
     pub observed: bool,
+    /// The id the new goal gets, chosen before admission so its contract can name it (a cron
+    /// goal's verifier records `verifier:<goal_id>`). `None` draws a fresh one. A replay keeps
+    /// the goal it already admitted.
+    pub goal_id: Option<Uuid>,
 }
 
 /// `(revision, turns_used)` of a legacy lane's `lane_goal`, or `None` when it has none: what
@@ -2151,7 +2159,7 @@ pub async fn admit_request_bound(
         }
     }
 
-    let goal_uuid = Uuid::new_v4();
+    let goal_uuid = terms.goal_id.unwrap_or_else(Uuid::new_v4);
     let goal_id = goal_uuid.to_string();
     let lane_key = lane_key_for(&goal_uuid);
     let now = now_rfc3339();
@@ -4117,6 +4125,9 @@ pub mod rules;
 pub mod session_control;
 pub mod settings;
 pub mod setup;
+pub mod system_work;
+pub mod worker_screen;
 pub mod transcript;
 pub mod undo;
 pub mod wakes;
+pub mod work_list;

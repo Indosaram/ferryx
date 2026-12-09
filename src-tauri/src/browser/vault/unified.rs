@@ -11,6 +11,10 @@ use super::store::{validate, NewLogin, SaveKind, VaultCredential, VaultError, Va
 
 pub(crate) struct UnifiedStore {
     owner: Box<dyn OwnerTransport>,
+    /// Serializes every classify-then-write (save, import, update, delete), so a save and an
+    /// import of one login cannot both add it. Held across the broker's presence check, so only
+    /// writes wait on it, never reads.
+    writes: parking_lot::Mutex<()>,
 }
 
 fn summary(login: &OwnerLogin) -> VaultItemSummary {
@@ -37,7 +41,7 @@ impl UnifiedStore {
     /// reported by `open` (and the IPC status) instead of as an empty vault.
     pub(crate) fn connect(owner: Box<dyn OwnerTransport>) -> Result<Self, VaultError> {
         owner_client::list_logins(owner.as_ref())?;
-        Ok(Self { owner })
+        Ok(Self { owner, writes: parking_lot::Mutex::new(()) })
     }
 
     pub(crate) fn logins(&self) -> Result<Vec<OwnerLogin>, VaultError> {
@@ -143,34 +147,35 @@ impl UnifiedStore {
             .map_or(SaveKind::New, |login| SaveKind::Update { id: login.id }))
     }
 
-    pub(crate) fn save(
-        &mut self,
-        origin: &str,
-        username: &str,
-        password: &str,
-    ) -> Result<VaultItemSummary, VaultError> {
+    /// Adds or updates the login and returns its id; nothing is read back.
+    pub(crate) fn write_login(&self, origin: &str, username: &str, password: &str) -> Result<String, VaultError> {
         validate(username, password)?;
         let origin = canonicalize_origin(origin)
             .map_err(|error| VaultError::InvalidArgument(error.to_string()))?;
         let login = NewLogin { origin: &origin, username, password };
+        let _writing = self.writes.lock();
         match self.classify(&origin, username, password)? {
             SaveKind::Update { id } => {
                 owner_client::update_login(self.owner.as_ref(), &id, login)?;
-                Ok(summary(&self.login(&id)?))
+                Ok(id)
             }
-            SaveKind::Unchanged | SaveKind::New => {
-                let id = owner_client::add_login(self.owner.as_ref(), login)?;
-                Ok(summary(&self.login(&id)?))
-            }
+            SaveKind::Unchanged | SaveKind::New => owner_client::add_login(self.owner.as_ref(), login),
         }
     }
 
+    pub(crate) fn saved_summary(&self, id: &str) -> Result<VaultItemSummary, VaultError> {
+        Ok(summary(&self.login(id)?))
+    }
+
     pub(crate) fn update(
-        &mut self,
+        &self,
         id: &str,
         username: &str,
         password: Option<&str>,
     ) -> Result<VaultItemSummary, VaultError> {
+        // Read under the write lock: a save landing between this read and the rewrite would
+        // otherwise be overwritten with the password read here.
+        let _writing = self.writes.lock();
         let current = self.login(id)?;
         // The owner surface rewrites the whole item, so keeping the password means reading it.
         let kept = match password {
@@ -184,15 +189,39 @@ impl UnifiedStore {
         Ok(summary(&self.login(id)?))
     }
 
-    pub(crate) fn delete(&mut self, id: &str) -> Result<(), VaultError> {
+    /// Whether a write holds [`Self::writes`] right now.
+    #[cfg(test)]
+    pub(crate) fn is_writing(&self) -> bool {
+        self.writes.is_locked()
+    }
+
+    pub(crate) fn delete(&self, id: &str) -> Result<(), VaultError> {
+        let _writing = self.writes.lock();
         self.login(id)?;
         owner_client::delete_login(self.owner.as_ref(), id)
     }
 
-    pub(crate) fn import(&mut self, logins: &[NewLogin<'_>]) -> Result<ImportCounts, VaultError> {
+    /// Imports logins the caller classified as new. They are classified again under the write
+    /// lock, so one a concurrent save just stored is skipped (counted as a duplicate), never
+    /// added a second time.
+    pub(crate) fn import(&self, logins: &[NewLogin<'_>]) -> Result<ImportCounts, VaultError> {
         for login in logins {
             validate(login.username, login.password)?;
         }
-        owner_client::import_logins(self.owner.as_ref(), logins)
+        let _writing = self.writes.lock();
+        let saved = self.logins()?;
+        let new: Vec<NewLogin<'_>> = logins
+            .iter()
+            .copied()
+            .filter(|login| !saved.iter().any(|item| &item.origin == login.origin && item.username == login.username))
+            .collect();
+        let taken = logins.len() - new.len();
+        let mut counts = if new.is_empty() {
+            ImportCounts { imported: 0, skipped_duplicates: 0 }
+        } else {
+            owner_client::import_logins(self.owner.as_ref(), &new)?
+        };
+        counts.skipped_duplicates += taken;
+        Ok(counts)
     }
 }

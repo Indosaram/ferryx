@@ -21,6 +21,7 @@ import {
 } from "../lib/sessionPersistence";
 import {
   createBrowserPaneContent,
+  createDagPaneContent,
   createFilePaneContent,
   type BrowserTab,
   type TerminalSession,
@@ -178,6 +179,116 @@ describe("mixed split tabs: closing a browser tab that hosts a terminal pane", (
 
     expect(browserTauri.closeBrowser).toHaveBeenCalledTimes(1);
     expect(browserTauri.closeBrowser).toHaveBeenCalledWith("browser-1");
+  });
+});
+
+describe("mixed split tabs: a browser session the host ended", () => {
+  function terminalTabWithBrowserLeaf(): WorkspaceState {
+    const terminalTab: TerminalTab = { kind: "terminal", id: "tab-terminal", label: "Main", sessionId: "session-terminal" };
+    return mixedBrowserTabState({
+      layout: normalizeLayout({
+        tabs: [terminalTab],
+        activeTabId: terminalTab.id,
+        layoutsByTabId: {
+          [terminalTab.id]: {
+            root: {
+              type: "split",
+              direction: "horizontal",
+              first: { type: "leaf", leafId: "leaf-terminal" },
+              second: { type: "leaf", leafId: "leaf-browser" },
+              ratio: 0.5,
+            },
+            activeLeafId: "leaf-browser",
+            expandedLeafId: null,
+            sessionIdsByLeafId: { "leaf-terminal": "session-terminal", "leaf-browser": "" },
+            contentsByLeafId: {
+              "leaf-terminal": { kind: "terminal", sessionId: "session-terminal" },
+              "leaf-browser": createBrowserPaneContent({ browserId: "browser-1", url: "https://example.com", profileId: "default" }),
+            },
+          },
+        },
+      }),
+    });
+  }
+
+  it("drops the browser leaf of a terminal tab and keeps the terminal pane and its session", () => {
+    const next = workspaceReducer(terminalTabWithBrowserLeaf(), { type: "BROWSER_SESSION_GONE", browserId: "browser-1" });
+
+    expect(next.layout.tabs.map((tab) => tab.id)).toEqual(["tab-terminal"]);
+    const tabLayout = next.layout.layoutsByTabId["tab-terminal"];
+    expect(tabLayout.root).toEqual({ type: "leaf", leafId: "leaf-terminal" });
+    expect(tabLayout.contentsByLeafId?.["leaf-browser"]).toBeUndefined();
+    expect(next.sessions["session-terminal"]).toBeDefined();
+  });
+
+  it("re-types a browser tab whose own session is gone to its surviving terminal pane", () => {
+    const next = workspaceReducer(mixedBrowserTabState(), { type: "BROWSER_SESSION_GONE", browserId: "browser-1" });
+
+    expect(next.layout.tabs).toHaveLength(1);
+    expect(next.layout.tabs[0]).toMatchObject({ id: "tab-browser", kind: "terminal", sessionId: "session-terminal" });
+    expect(next.sessions["session-terminal"]).toBeDefined();
+  });
+
+  function browserTabWithDagFocused(withTerminal: boolean): WorkspaceState {
+    const base = mixedBrowserTabState();
+    const tabLayout = base.layout.layoutsByTabId["tab-browser"];
+    const dagLeaf = { type: "leaf" as const, leafId: "leaf-dag" };
+    return {
+      ...base,
+      ...(withTerminal ? {} : { sessions: {} }),
+      layout: {
+        ...base.layout,
+        layoutsByTabId: {
+          "tab-browser": {
+            ...tabLayout,
+            root: withTerminal
+              ? { type: "split", direction: "horizontal", first: tabLayout.root, second: dagLeaf, ratio: 0.5 }
+              : { type: "split", direction: "horizontal", first: { type: "leaf", leafId: "leaf-browser" }, second: dagLeaf, ratio: 0.5 },
+            activeLeafId: "leaf-dag",
+            sessionIdsByLeafId: withTerminal
+              ? { ...tabLayout.sessionIdsByLeafId, "leaf-dag": "" }
+              : { "leaf-browser": "", "leaf-dag": "" },
+            contentsByLeafId: {
+              "leaf-browser": tabLayout.contentsByLeafId!["leaf-browser"],
+              ...(withTerminal ? { "leaf-terminal": tabLayout.contentsByLeafId!["leaf-terminal"] } : {}),
+              "leaf-dag": createDagPaneContent({ runId: "run-1" }),
+            },
+          },
+        },
+      },
+    };
+  }
+
+  it("re-types to a surviving terminal pane when the pane left in focus is a DAG run", () => {
+    const next = workspaceReducer(browserTabWithDagFocused(true), { type: "BROWSER_SESSION_GONE", browserId: "browser-1" });
+
+    expect(next.layout.tabs).toHaveLength(1);
+    expect(next.layout.tabs[0]).toMatchObject({ id: "tab-browser", kind: "terminal", sessionId: "session-terminal" });
+    expect(next.layout.layoutsByTabId["tab-browser"].activeLeafId).toBe("leaf-dag");
+    expect(next.sessions["session-terminal"]).toBeDefined();
+  });
+
+  it("clears the dead browser id from a tab left with only a DAG pane", () => {
+    const next = workspaceReducer(browserTabWithDagFocused(false), { type: "BROWSER_SESSION_GONE", browserId: "browser-1" });
+
+    expect(next.layout.tabs).toHaveLength(1);
+    expect(next.layout.tabs[0]).toMatchObject({ id: "tab-browser", kind: "browser", browserId: "" });
+    expect(next.layout.layoutsByTabId["tab-browser"].root).toEqual({ type: "leaf", leafId: "leaf-dag" });
+  });
+
+  it("closes a pinned browser tab and one parked in another worktree's layout", () => {
+    const pinned: BrowserTab = { kind: "browser", id: "tab-pinned", label: "Pinned", browserId: "browser-1", url: "https://example.com", pinned: true };
+    const parked: BrowserTab = { kind: "browser", id: "tab-parked", label: "Parked", browserId: "browser-1", url: "https://example.com" };
+    const base = mixedBrowserTabState({
+      sessions: {},
+      layout: normalizeLayout({ tabs: [pinned], activeTabId: pinned.id, layoutsByTabId: {} }),
+      worktreeLayouts: { "/repo/feature": normalizeLayout({ tabs: [parked], activeTabId: parked.id, layoutsByTabId: {} }) },
+    });
+
+    const next = workspaceReducer(base, { type: "BROWSER_SESSION_GONE", browserId: "browser-1" });
+
+    expect(next.layout.tabs).toHaveLength(0);
+    expect(next.worktreeLayouts?.["/repo/feature"]?.tabs).toHaveLength(0);
   });
 });
 

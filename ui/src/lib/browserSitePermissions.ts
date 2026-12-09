@@ -44,6 +44,17 @@ export const BROWSER_PERMISSION_PROMPT_EVENT = "browser_permission_prompt";
 export const BROWSER_PERMISSION_PROMPT_CLOSED_EVENT = "browser_permission_prompt_closed";
 export const BROWSER_MEDIA_CAPTURE_EVENT = "browser_media_capture_changed";
 export const BROWSER_SITE_PERMISSIONS_CHANGED_EVENT = "browser_site_permissions_changed";
+export const BROWSER_PERMISSION_REFUSED_EVENT = "browser_permission_refused";
+
+/** Why Ferryx refused a permission on its own, without asking. */
+export type BrowserPermissionRefusedCode = "GEOLOCATION_UNAVAILABLE";
+
+export interface BrowserPermissionRefusedPayload {
+  browserId: string;
+  origin: string;
+  kind: string;
+  code: BrowserPermissionRefusedCode;
+}
 
 /** The structured IPC error code ({ code, message, details }) of a failed call. */
 export function sitePermissionErrorCode(error: unknown): string {
@@ -112,6 +123,12 @@ export function onBrowserPermissionPromptClosed(
 
 export function onBrowserMediaCapture(handler: (capture: BrowserMediaCapture) => void): Promise<UnlistenFn> {
   return listen<BrowserMediaCapture>(BROWSER_MEDIA_CAPTURE_EVENT, (event) => handler(event.payload));
+}
+
+export function onBrowserPermissionRefused(
+  handler: (refusal: BrowserPermissionRefusedPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<BrowserPermissionRefusedPayload>(BROWSER_PERMISSION_REFUSED_EVENT, (event) => handler(event.payload));
 }
 
 export function onSitePermissionsChanged(handler: () => void): Promise<UnlistenFn> {

@@ -2721,3 +2721,71 @@ describe("bell unread badge lifecycle", () => {
     expect(next.bellUnreadTabIds?.["tab-primary"]).toBe(true);
   });
 });
+
+describe("ensureTabForNewWorktree", () => {
+  const setup = { command: "bun install", startup: { kind: "agentLaunch" as const, command: "/bin/sh", args: ["-c", "bun install"] } };
+
+  it("spawns the new tab with the setup startup and returns its backend session id through the real store", async () => {
+    const { services } = createServices();
+    const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree, featureWorktree], services }));
+
+    let opened: Awaited<ReturnType<typeof result.current.ensureTabForNewWorktree>> | null = null;
+    await act(async () => {
+      opened = await result.current.ensureTabForNewWorktree(featureWorktree, setup);
+    });
+
+    expect(services.spawnTerminal).toHaveBeenCalledOnce();
+    expect(vi.mocked(services.spawnTerminal).mock.calls[0][0].startup).toEqual(setup.startup);
+    const created = Object.values(result.current.state.sessions).find((session) => session.cwd === featureWorktree.path);
+    expect(opened).toEqual({ tabId: expect.any(String), createdBackendSessionId: created?.backendSessionId, typeSetupCommand: false });
+    expect(created?.backendSessionId).toMatch(/^backend-/);
+    expect(created?.setupCommand).toBe("bun install");
+    expect(result.current.state.layout.tabs.map((tab) => tab.id)).toEqual([opened!.tabId]);
+  });
+
+  it("falls back to a plain shell the caller types into when the daemon refuses the startup", async () => {
+    const { services } = createServices();
+    const spawn = vi.mocked(services.spawnTerminal);
+    const plain = spawn.getMockImplementation()!;
+    spawn.mockImplementation(async (request) => {
+      if (request.startup) throw { code: "UNSUPPORTED", message: "older daemon" };
+      return plain(request);
+    });
+    const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree, featureWorktree], services }));
+
+    let opened: Awaited<ReturnType<typeof result.current.ensureTabForNewWorktree>> | null = null;
+    await act(async () => {
+      opened = await result.current.ensureTabForNewWorktree(featureWorktree, setup);
+    });
+
+    expect(spawn.mock.calls.map(([request]) => request.startup ?? null)).toEqual([setup.startup, null]);
+    expect(opened).toMatchObject({ typeSetupCommand: true, createdBackendSessionId: expect.stringMatching(/^backend-/) });
+  });
+
+  it("runs no setup on a tab that already exists or an adopted session", async () => {
+    const { services } = createServices();
+    const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree, featureWorktree], services }));
+    await act(async () => {
+      await result.current.ensureTabForWorktree(featureWorktree);
+    });
+    vi.mocked(services.spawnTerminal).mockClear();
+
+    let reused: Awaited<ReturnType<typeof result.current.ensureTabForNewWorktree>> | null = null;
+    await act(async () => {
+      reused = await result.current.ensureTabForNewWorktree(featureWorktree, setup);
+    });
+    expect(reused).toMatchObject({ tabId: expect.any(String), createdBackendSessionId: null });
+    expect(services.spawnTerminal).not.toHaveBeenCalled();
+
+    vi.mocked(services.listTerminalSessions!).mockResolvedValue([
+      { sessionId: "backend-orphan", worktreePath: docsWorktree.path, daemonEpoch: "9", incarnation: "life-9", running: true },
+    ]);
+    let adopted: Awaited<ReturnType<typeof result.current.ensureTabForNewWorktree>> | null = null;
+    await act(async () => {
+      adopted = await result.current.ensureTabForNewWorktree(docsWorktree, setup);
+    });
+    expect(adopted).toMatchObject({ tabId: expect.any(String), createdBackendSessionId: null });
+    expect(services.spawnTerminal).not.toHaveBeenCalled();
+    expect(Object.values(result.current.state.sessions).some((session) => session.setupCommand)).toBe(false);
+  });
+});

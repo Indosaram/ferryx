@@ -193,6 +193,8 @@ vi.mock("./lib/tauri", () => ({
   onSelectTabMenu: native.onSelectTabMenu,
   onNextTabMenu: native.onNextTabMenu,
   onPrevTabMenu: native.onPrevTabMenu,
+  onCycleNextTabMenu: async () => () => undefined,
+  onCyclePrevTabMenu: async () => () => undefined,
   onSplitRightMenu: native.onSplitRightMenu,
   onSplitDownMenu: native.onSplitDownMenu,
   onCommandPaletteMenu: native.onCommandPaletteMenu,

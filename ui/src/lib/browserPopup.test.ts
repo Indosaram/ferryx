@@ -4,7 +4,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   browserTabIdForBrowserId,
   createPopupBrowser,
+  isSupersededBrowserClose,
+  noteBrowserSession,
   onBrowserPopupCloseRequested,
+  pendingBrowserCreate,
   popupOpenerLink,
   type BrowserOpenRequestedPayload,
   type BrowserPopupOpenRequestedPayload,
@@ -118,5 +121,22 @@ describe("close request routing", () => {
     expect(eventMocks.captured.event).toBe("browser_close_requested");
     eventMocks.captured.handler?.({ payload: { browserId: "popup-1" } });
     expect(listener).toHaveBeenCalledWith({ browserId: "popup-1" });
+  });
+
+  it("treats a close as stale only when the id has a newer session than the one it names", async () => {
+    // RED when a late close for a re-created id ends the new session.
+    expect(isSupersededBrowserClose({ browserId: "seq-1", sessionSequence: 3 })).toBe(false);
+    vi.mocked(invoke).mockResolvedValueOnce({ browserId: "seq-1", sessionSequence: 5 });
+    const created = createPopupBrowser({ browserId: "seq-1", url: "https://a.test/" }, { browserId: "opener-1", handle: "h" });
+    expect(pendingBrowserCreate("seq-1")).toBeDefined();
+    await created;
+    await pendingBrowserCreate("seq-1");
+    expect(pendingBrowserCreate("seq-1")).toBeUndefined();
+    expect(isSupersededBrowserClose({ browserId: "seq-1", sessionSequence: 3 })).toBe(true);
+    expect(isSupersededBrowserClose({ browserId: "seq-1", sessionSequence: 5 })).toBe(false);
+    // An older host sends no sequence: never stale.
+    expect(isSupersededBrowserClose({ browserId: "seq-1" })).toBe(false);
+    noteBrowserSession({ browserId: "seq-1", sessionSequence: 2 });
+    expect(isSupersededBrowserClose({ browserId: "seq-1", sessionSequence: 4 })).toBe(true);
   });
 });

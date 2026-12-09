@@ -40,6 +40,29 @@ fn tab_schema() -> Value {
     object_schema(json!({ "tab_id": { "type": "string", "description": "Browser tab id from browser_list" } }), &["tab_id"])
 }
 
+/// One end of an act `drag`: an observed element ref or a viewport point in CSS pixels.
+fn drag_end_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "ref": { "type": "string" },
+            "x": { "type": "number" },
+            "y": { "type": "number" },
+        },
+    })
+}
+
+/// A tab chosen by id or by its position in browser_list order (exactly one).
+fn tab_or_index_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "tab_id": { "type": "string", "description": "Browser tab id from browser_list" },
+            "index": { "type": "integer", "minimum": 0, "description": "Position in browser_list order, instead of tab_id" },
+        },
+    })
+}
+
 fn wait_condition_schema() -> Value {
     json!({
         "type": "object",
@@ -67,11 +90,23 @@ fn catalog_tools() -> Vec<CatalogTool> {
                 &["url"],
             ),
         ),
-        (ToolId::Snapshot, "observe", "Observe a tab: interactive elements with refs for browser_act", tab_schema()),
+        (
+            ToolId::Snapshot,
+            "observe",
+            "Observe a tab: interactive elements with refs for browser_act, or with mode \"text\" the page in reading order (headings, landmarks, [ref] role \"name\" lines and visible text; form values are never read)",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["elements", "text"] },
+                    "max_chars": { "type": "integer", "minimum": 1, "maximum": 200000 },
+                }),
+                &["tab_id"],
+            ),
+        ),
         (
             ToolId::Act,
             "act",
-            "Act on an element ref from the latest observe of the same generation",
+            "Act on an element ref from the latest observe of the same generation; BROWSER_DIALOG_BLOCKING (details: type, message) means a page dialog nobody answered blocks the page: set a dialog policy or ask the user",
             object_schema(
                 json!({
                     "tab_id": { "type": "string" },
@@ -81,7 +116,7 @@ fn catalog_tools() -> Vec<CatalogTool> {
                         "properties": {
                             "kind": {
                                 "type": "string",
-                                "enum": ["click", "dblclick", "hover", "focus", "check", "uncheck", "scroll_into_view", "select", "fill", "type", "keypress", "scroll"],
+                                "enum": ["click", "dblclick", "hover", "focus", "check", "uncheck", "scroll_into_view", "select", "fill", "type", "keypress", "scroll", "drag"],
                             },
                             "ref": { "type": "string" },
                             "value": { "type": "string" },
@@ -89,6 +124,8 @@ fn catalog_tools() -> Vec<CatalogTool> {
                             "key": { "type": "string" },
                             "x": { "type": "integer" },
                             "y": { "type": "integer" },
+                            "from": drag_end_schema(),
+                            "to": drag_end_schema(),
                         },
                         "required": ["kind"],
                     },
@@ -106,7 +143,7 @@ fn catalog_tools() -> Vec<CatalogTool> {
         (ToolId::Back, "back", "Go back in a tab's history", tab_schema()),
         (ToolId::Forward, "forward", "Go forward in a tab's history", tab_schema()),
         (ToolId::Reload, "reload", "Reload a tab", tab_schema()),
-        (ToolId::Close, "close", "Close a tab", tab_schema()),
+        (ToolId::Close, "close", "Close a tab, by tab_id or by index", tab_or_index_schema()),
         (
             ToolId::Wait,
             "wait",
@@ -119,7 +156,7 @@ fn catalog_tools() -> Vec<CatalogTool> {
         (
             ToolId::Eval,
             "eval",
-            "Evaluate a script in a tab (needs an eval grant)",
+            "Evaluate a script in a tab (needs an eval grant); BROWSER_DIALOG_BLOCKING (details: type, message) means a page dialog nobody answered blocks the page",
             object_schema(json!({ "tab_id": { "type": "string" }, "script": { "type": "string" } }), &["tab_id", "script"]),
         ),
         (
@@ -139,7 +176,7 @@ fn catalog_tools() -> Vec<CatalogTool> {
         (
             ToolId::NativeInput,
             "native",
-            "Dispatch trusted native input on a desktop Chromium engine tab (needs one-shot native capability)",
+            "Dispatch trusted (isTrusted) native input on a desktop tab of either engine (needs one-shot native capability)",
             object_schema(
                 json!({
                     "tab_id": { "type": "string" },
@@ -171,7 +208,249 @@ fn catalog_tools() -> Vec<CatalogTool> {
                 &["tab_id"],
             ),
         ),
+        (ToolId::GetState, "get_state", "Read a tab's URL, title, engine and visibility", tab_schema()),
+        (
+            ToolId::Console,
+            "console",
+            "Read a tab's console messages (needs a read grant)",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "errors_only": { "type": "boolean" },
+                    "clear": { "type": "boolean" },
+                }),
+                &["tab_id"],
+            ),
+        ),
+        (ToolId::CookiesRead, "cookies", "List a tab's cookies (needs an eval grant)", tab_schema()),
+        (
+            ToolId::StorageRead,
+            "storage",
+            "Read a tab's localStorage or sessionStorage (needs an eval grant); no key reads all",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["local", "session"] },
+                    "key": { "type": "string" },
+                }),
+                &["tab_id"],
+            ),
+        ),
+        (
+            ToolId::DialogList,
+            "dialog_list",
+            "List a tab's recent JavaScript dialogs; until a dialog policy is set the user answers them (handled: false, action: native)",
+            tab_schema(),
+        ),
+        (
+            ToolId::DialogRespond,
+            "dialog_respond",
+            "Accept or dismiss the dialog a tab's dialog policy last answered; with no policy set the user answers dialogs and there is none",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["accept", "dismiss"] },
+                    "prompt_text": { "type": "string" },
+                }),
+                &["tab_id", "action"],
+            ),
+        ),
+        (ToolId::DownloadList, "download_list", "List downloads from tabs this controller may see", object_schema(json!({}), &[])),
+        (
+            ToolId::Focus,
+            "focus",
+            "Bring a tab's window to the front (needs a native capability; a session approval covers later calls)",
+            tab_schema(),
+        ),
+        (
+            ToolId::TabActivate,
+            "tab_activate",
+            "Make a tab the active tab, by tab_id or by index (needs a native capability; a session approval covers later calls)",
+            tab_or_index_schema(),
+        ),
+        (
+            ToolId::Screenshot,
+            "screenshot",
+            "Capture a tab as a PNG image. Without `path` it is saved to the controller's agent screenshot folder with no approval; another path needs a file capability for that path",
+            object_schema(json!({ "tab_id": { "type": "string" }, "path": { "type": "string" } }), &["tab_id"]),
+        ),
+        (
+            ToolId::NetworkList,
+            "network",
+            "List a Chromium tab's recent requests (url, method, status, type, timing, size; credential headers and cookies redacted). Recording starts with the first call; needs a read grant, and a frame's requests its own origin's grant. System webview tabs are refused with reason system_webview",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "clear": { "type": "boolean" },
+                }),
+                &["tab_id"],
+            ),
+        ),
+        (
+            ToolId::NetworkBody,
+            "network_body",
+            "Read one logged response body by request id, capped at max_bytes (default 64 KiB, at most 1 MiB); needs an eval grant",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "request_id": { "type": "string" },
+                    "max_bytes": { "type": "integer", "minimum": 1, "maximum": 1048576 },
+                }),
+                &["tab_id", "request_id"],
+            ),
+        ),
+        (
+            ToolId::ViewportSet,
+            "viewport_set",
+            "Emulate a device in a Chromium tab: viewport size in CSS pixels, pixel ratio, mobile layout, touch input and optionally the user agent, until viewport_reset",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "width": { "type": "integer", "minimum": 1, "maximum": 10000 },
+                    "height": { "type": "integer", "minimum": 1, "maximum": 10000 },
+                    "device_scale_factor": { "type": "number", "exclusiveMinimum": 0, "maximum": 10 },
+                    "mobile": { "type": "boolean" },
+                    "touch": { "type": "boolean" },
+                    "user_agent": { "type": "string" },
+                }),
+                &["tab_id", "width", "height"],
+            ),
+        ),
+        (ToolId::ViewportReset, "viewport_reset", "End a Chromium tab's device emulation", tab_schema()),
+        (
+            ToolId::Identify,
+            "identify",
+            "Identify the tab this agent runs beside (the pane's linked tab), when this controller may see it",
+            object_schema(json!({}), &[]),
+        ),
+        (
+            ToolId::CookiesWrite,
+            "cookies_write",
+            "Set or clear one cookie of a tab's site (needs an eval grant for the tab's exact origin; domain and all-sites grants do not cover cookies)",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["set", "clear"] },
+                    "name": { "type": "string" },
+                    "value": { "type": "string", "description": "Required for set" },
+                    "domain": { "type": "string" },
+                    "path": { "type": "string" },
+                }),
+                &["tab_id", "action", "name"],
+            ),
+        ),
+        (
+            ToolId::StorageWrite,
+            "storage_write",
+            "Set a key, or clear one key or all keys, in a tab's localStorage or sessionStorage (needs an eval grant for the tab's exact origin)",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["local", "session"] },
+                    "action": { "type": "string", "enum": ["set", "clear"] },
+                    "key": { "type": "string" },
+                    "value": { "type": "string", "description": "Required for set" },
+                    "all": { "type": "boolean", "description": "With clear: every key instead of `key`" },
+                    "url": { "type": "string" },
+                    "domain": { "type": "string" },
+                }),
+                &["tab_id", "action"],
+            ),
+        ),
+        (
+            ToolId::DialogPolicy,
+            "dialog_policy",
+            "Answer a tab's future JavaScript dialogs automatically (accept or dismiss) instead of leaving them to the user",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "policy": { "type": "string", "enum": ["auto-accept", "auto-dismiss"] },
+                }),
+                &["tab_id", "policy"],
+            ),
+        ),
+        (
+            ToolId::DownloadStart,
+            "download_start",
+            "Download a URL with a tab's session to a local path (needs a read grant and a one-time file capability for that path)",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "url": { "type": "string" },
+                    "path": { "type": "string" },
+                }),
+                &["tab_id", "url", "path"],
+            ),
+        ),
+        (
+            ToolId::DownloadCancel,
+            "download_cancel",
+            "Cancel a download by its id from browser_download_list",
+            object_schema(json!({ "id": { "type": "string" } }), &["id"]),
+        ),
+        (
+            ToolId::Highlight,
+            "highlight",
+            "Outline the elements matching a CSS selector in a tab for the user to see",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "duration_ms": { "type": "integer", "minimum": 0 },
+                }),
+                &["tab_id", "selector"],
+            ),
+        ),
+        (
+            ToolId::WaitFunction,
+            "wait_function",
+            "Wait until a script returns a truthy value in a tab (needs an eval grant)",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "script": { "type": "string" },
+                    "timeout_ms": { "type": "integer", "minimum": 0 },
+                }),
+                &["tab_id", "script"],
+            ),
+        ),
+        (
+            ToolId::StateExport,
+            "state_export",
+            "Save a tab's cookies and storage to a JSON file (needs an exact-origin eval grant and a one-time file capability for that path)",
+            object_schema(json!({ "tab_id": { "type": "string" }, "path": { "type": "string" } }), &["tab_id", "path"]),
+        ),
+        (
+            ToolId::StateImport,
+            "state_import",
+            "Load cookies and storage saved by browser_state_export into a tab (needs an exact-origin eval grant and a one-time file capability for that path)",
+            object_schema(json!({ "tab_id": { "type": "string" }, "path": { "type": "string" } }), &["tab_id", "path"]),
+        ),
+        (
+            ToolId::ExtensionsRead,
+            "extensions",
+            "List the browser profile's installed extensions",
+            object_schema(json!({ "profile": { "type": "string" } }), &[]),
+        ),
     ]
+}
+
+/// MCP tools named apart from their catalog id (the catalog tool already has the derived name).
+fn alias_tools() -> Vec<McpTool> {
+    vec![McpTool {
+        name: "browser_tab_new".into(),
+        op: "tab_new",
+        description: "Open a new tab, at a URL or blank (the destination needs an interact grant)",
+        schema: object_schema(
+            json!({
+                "url": { "type": "string" },
+                "workspace_id": { "type": "string" },
+                "worktree_path": { "type": "string" },
+            }),
+            &[],
+        ),
+    }]
 }
 
 /// Every tool this server advertises on the running platform.
@@ -187,16 +466,32 @@ fn tools() -> Vec<McpTool> {
             schema,
         })
         .collect();
+    tools.extend(alias_tools());
     tools.push(McpTool {
         name: "browser_request_grant".into(),
         op: "grant",
-        description: "Ask the desktop user for an exact-origin grant; returns a pending approval id",
+        description: "Ask the desktop user for a grant; returns a pending approval id. `origin` is an exact origin (https://docs.example.com), a domain with all its subdomains (*.example.com, https unless http:// is written; never a public suffix like *.com), or * for every site. Domain and all-sites grants never cover vault, cookies, storage or state tools, which need an exact origin",
         schema: object_schema(
             json!({
-                "origin": { "type": "string" },
-                "scopes": { "type": "array", "items": { "type": "string", "enum": ["read", "interact", "eval"] } },
+                "origin": {
+                    "type": "string",
+                    "description": "https://host[:port], *.example.com, http://*.example.com:8080, or * (all sites)",
+                },
+                "scopes": { "type": "array", "items": { "type": "string", "enum": ["read", "interact", "eval"] }, "minItems": 1 },
             }),
             &["origin", "scopes"],
+        ),
+    });
+    tools.push(McpTool {
+        name: "browser_request_capability".into(),
+        op: "request_capability",
+        description: "Ask the desktop user for a one-time file or native capability (screenshot to a path, focus, tab activate, upload, native input); returns a pending approval id",
+        schema: object_schema(
+            json!({
+                "tool": { "type": "string", "description": "Tool name, for example browser_screenshot or browser_focus" },
+                "path": { "type": "string", "description": "The one file a file tool may use" },
+            }),
+            &["tool"],
         ),
     });
     tools.push(McpTool {
@@ -269,7 +564,85 @@ async fn call_tool<T: Transport>(transport: &T, id: Value, params: Option<&Value
         Ok(call) => pipe::execute(transport, call).await,
         Err(error) => Err(error),
     };
+    if tool.op == "screenshot" {
+        return result(id, screenshot_result(outcome).await);
+    }
     result(id, tool_result(outcome))
+}
+
+/// Longest edge and pixel count of a screenshot returned inline.
+const MAX_IMAGE_EDGE: u32 = 2048;
+const MAX_IMAGE_PIXELS: u64 = 4_000_000;
+
+/// An inlined screenshot: base64 PNG plus the captured and the inlined size.
+struct InlinePng {
+    data: String,
+    width: u32,
+    height: u32,
+    original_width: u32,
+    original_height: u32,
+}
+
+/// The saved PNG, scaled down to the inline limits and base64 encoded.
+fn inline_png(path: &str) -> Result<InlinePng, String> {
+    use base64::Engine as _;
+    let image = image::open(path).map_err(|error| format!("cannot read screenshot {path}: {error}"))?;
+    let (width, height) = (image.width().max(1), image.height().max(1));
+    let edge = f64::from(MAX_IMAGE_EDGE) / f64::from(width.max(height));
+    let area = (MAX_IMAGE_PIXELS as f64 / (f64::from(width) * f64::from(height))).sqrt();
+    let scale = edge.min(area).min(1.0);
+    let image = if scale < 1.0 {
+        let fit = |side: u32| ((f64::from(side) * scale).floor() as u32).max(1);
+        image.resize_exact(fit(width), fit(height), image::imageops::FilterType::Triangle)
+    } else {
+        image
+    };
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .map_err(|error| format!("cannot encode screenshot: {error}"))?;
+    Ok(InlinePng {
+        data: base64::engine::general_purpose::STANDARD.encode(bytes.into_inner()),
+        width: image.width(),
+        height: image.height(),
+        original_width: width,
+        original_height: height,
+    })
+}
+
+/// A screenshot tool result: the saved path and image metadata as text and structured content,
+/// plus the image itself. The capture is always written to a file first (the controller's
+/// agent screenshot folder, or a path a file capability approved) and then inlined.
+async fn screenshot_result(outcome: Result<Value, CallError>) -> Value {
+    let Ok(value) = &outcome else { return tool_result(outcome) };
+    let Some(path) = value.get("path").and_then(Value::as_str).map(str::to_string) else {
+        return tool_result(outcome);
+    };
+    let encoded = tokio::task::spawn_blocking(move || inline_png(&path))
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()));
+    match encoded {
+        Ok(png) => {
+            let mut value = value.clone();
+            value["image"] = json!({
+                "mimeType": "image/png",
+                "width": png.width,
+                "height": png.height,
+                "originalWidth": png.original_width,
+                "originalHeight": png.original_height,
+            });
+            let mut answer = tool_result(Ok(value));
+            if let Some(content) = answer["content"].as_array_mut() {
+                content.push(json!({ "type": "image", "data": png.data, "mimeType": "image/png" }));
+            }
+            answer
+        }
+        Err(message) => tool_result(Err(CallError {
+            code: "BROWSER_SCREENSHOT_UNREADABLE".into(),
+            message,
+            details: Some(value.clone()),
+        })),
+    }
 }
 
 /// Answers one JSON-RPC message; notifications get no response.
@@ -331,6 +704,7 @@ pub async fn run_stdio(controller: Option<String>) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::browser::agent::pipe::tests::FakeTransport;
+    use crate::browser::agent::wire::AgentRequest;
 
     async fn exchange(transport: &impl Transport, message: Value) -> Value {
         handle(transport, Ok(message)).await.expect("a request gets a response")
@@ -380,10 +754,212 @@ mod tests {
             "browser_native_input",
             "browser_request_help",
             "browser_request_grant",
+            "browser_request_capability",
+            "browser_get_state",
+            "browser_console",
+            "browser_network_list",
+            "browser_network_body",
+            "browser_viewport_set",
+            "browser_viewport_reset",
+            "browser_cookies_read",
+            "browser_storage_read",
+            "browser_dialog_list",
+            "browser_dialog_respond",
+            "browser_download_list",
+            "browser_focus",
+            "browser_tab_activate",
+            "browser_screenshot",
+            "browser_identify",
+            "browser_cookies_write",
+            "browser_storage_write",
+            "browser_dialog_policy",
+            "browser_download_start",
+            "browser_download_cancel",
+            "browser_highlight",
+            "browser_wait_function",
+            "browser_state_export",
+            "browser_state_import",
+            "browser_extensions_read",
+            "browser_tab_new",
+            "browser_open",
+            "browser_close",
         ] {
             assert!(names.contains(&expected), "{expected} is advertised: {names:?}");
         }
         assert!(tools.iter().all(|tool| tool["inputSchema"]["type"] == "object"));
+    }
+
+    /// Sample arguments that satisfy each advertised tool's schema.
+    fn sample_arguments(name: &str) -> Value {
+        match name {
+            "browser_list" | "browser_download_list" | "browser_identify" | "browser_extensions_read"
+            | "browser_tab_new" => json!({}),
+            "browser_open" => json!({ "url": "https://a.test/" }),
+            "browser_snapshot" => json!({ "tab_id": "t1", "mode": "text", "max_chars": 10 }),
+            "browser_act" => json!({ "tab_id": "t1", "generation": 1, "action": { "kind": "click", "ref": "e1" } }),
+            "browser_navigate" => json!({ "tab_id": "t1", "url": "https://a.test/" }),
+            "browser_wait" => json!({ "tab_id": "t1", "condition": { "text": "done" } }),
+            "browser_eval" => json!({ "tab_id": "t1", "script": "1" }),
+            "browser_upload" => json!({ "tab_id": "t1", "path": "/tmp/f.txt", "ref": "e1", "generation": 1 }),
+            "browser_native_input" => json!({ "tab_id": "t1", "action": { "kind": "key", "key": "Enter" } }),
+            "browser_console" => json!({ "tab_id": "t1", "errors_only": true }),
+            "browser_storage_read" => json!({ "tab_id": "t1", "kind": "session" }),
+            "browser_dialog_respond" => json!({ "tab_id": "t1", "action": "accept" }),
+            "browser_cookies_write" => json!({ "tab_id": "t1", "action": "set", "name": "n", "value": "v" }),
+            "browser_storage_write" => json!({ "tab_id": "t1", "action": "set", "key": "k", "value": "v" }),
+            "browser_dialog_policy" => json!({ "tab_id": "t1", "policy": "auto-dismiss" }),
+            "browser_download_start" => json!({ "tab_id": "t1", "url": "https://a.test/f", "path": "/tmp/f" }),
+            "browser_download_cancel" => json!({ "id": "d1" }),
+            "browser_highlight" => json!({ "tab_id": "t1", "selector": "h1" }),
+            "browser_wait_function" => json!({ "tab_id": "t1", "script": "window.ready", "timeout_ms": 500 }),
+            "browser_state_export" | "browser_state_import" => json!({ "tab_id": "t1", "path": "/tmp/state.json" }),
+            "browser_request_grant" => json!({ "origin": "*.example.com", "scopes": ["read"] }),
+            "browser_request_capability" => json!({ "tool": "browser_focus" }),
+            "browser_await_approval" => json!({ "approval_id": "a1" }),
+            "browser_network_body" => json!({ "tab_id": "t1", "request_id": "9.4" }),
+            "browser_viewport_set" => json!({ "tab_id": "t1", "width": 390, "height": 844 }),
+            _ => json!({ "tab_id": "t1" }),
+        }
+    }
+
+    /// Every advertised catalog tool translates, through the pipe, to a CLI request the app
+    /// classifies as that same catalog tool, so MCP can never reach a tool under another name.
+    #[test]
+    fn every_catalog_tool_translates_to_a_request_classified_as_itself() {
+        use crate::browser::agent::pipe::Call;
+        use crate::browser::agent::classify_cli;
+        for tool in tools() {
+            let arguments = sample_arguments(&tool.name);
+            let call = pipe::translate(tool.op, arguments.as_object().expect("object"))
+                .unwrap_or_else(|error| panic!("{}: {error:?}", tool.name));
+            let expected = ToolId::ALL.iter().find(|id| id.as_str().replace('.', "_") == tool.name);
+            match call {
+                Call::Browser(request) => {
+                    let classified = classify_cli(&request).unwrap_or_else(|error| panic!("{}: {error}", tool.name)).tool;
+                    let expected = match tool.name.as_str() {
+                        "browser_tab_new" => ToolId::Open,
+                        _ => *expected.unwrap_or_else(|| panic!("{} names a catalog tool", tool.name)),
+                    };
+                    assert_eq!(classified, expected, "{}", tool.name);
+                }
+                Call::TabState(_) => assert_eq!(tool.name, "browser_get_state"),
+                Call::Screenshot { .. } => assert_eq!(tool.name, "browser_screenshot"),
+                Call::Agent(_) => assert!(expected.is_none(), "{} is a controller tool", tool.name),
+            }
+        }
+    }
+
+    #[test]
+    fn new_tools_translate_to_the_cli_requests_the_cli_sends() {
+        use crate::browser::agent::pipe::Call;
+        use crate::browser::model::BrowserWaitCondition;
+        use crate::ipc::browser_cli::BrowserCliRequest as R;
+        let translate = |op: &str, args: Value| pipe::translate(op, args.as_object().expect("object"));
+        assert_eq!(
+            translate("cookies_write", json!({ "tab_id": "t1", "action": "clear", "name": "sid" })),
+            Ok(Call::Browser(R::Cookies {
+                browser_id: "t1".into(),
+                action: "clear".into(),
+                name: Some("sid".into()),
+                value: None,
+                domain: None,
+                path: None,
+            }))
+        );
+        assert_eq!(
+            translate("storage_write", json!({ "tab_id": "t1", "kind": "session", "action": "clear", "all": true })),
+            Ok(Call::Browser(R::Storage {
+                browser_id: "t1".into(),
+                kind: "session".into(),
+                action: "clear".into(),
+                key: None,
+                value: None,
+                clear_all: Some(true),
+                url: None,
+                domain: None,
+            }))
+        );
+        assert_eq!(
+            translate("wait_function", json!({ "tab_id": "t1", "script": "ok()", "timeout_ms": 900 })),
+            Ok(Call::Browser(R::Wait {
+                browser_id: "t1".into(),
+                condition: BrowserWaitCondition::WithTimeout {
+                    inner: Box::new(BrowserWaitCondition::Function { script: "ok()".into() }),
+                    timeout_ms: 900,
+                },
+            }))
+        );
+        assert_eq!(
+            translate("state_export", json!({ "tab_id": "t1", "path": "/tmp/s.json" })),
+            Ok(Call::Browser(R::StateSave { browser_id: "t1".into(), out_path: "/tmp/s.json".into() }))
+        );
+        assert_eq!(
+            translate("download_start", json!({ "tab_id": "t1", "url": "https://a.test/f", "path": "/tmp/f" })),
+            Ok(Call::Browser(R::Download {
+                browser_id: Some("t1".into()),
+                url: Some("https://a.test/f".into()),
+                path: Some("/tmp/f".into()),
+                id: None,
+                action: "start".into(),
+            }))
+        );
+        assert_eq!(
+            translate("tab_activate", json!({ "index": 2 })),
+            Ok(Call::Browser(R::TabSwitch { browser_id: None, index: Some(2) }))
+        );
+        assert_eq!(
+            translate("close", json!({ "index": 0 })),
+            Ok(Call::Browser(R::TabClose { browser_id: None, index: Some(0) }))
+        );
+        assert_eq!(translate("close", json!({ "tab_id": "t1" })), Ok(Call::Browser(R::Close { browser_id: "t1".into() })));
+        assert_eq!(
+            translate("tab_new", json!({})),
+            Ok(Call::Browser(R::TabNew { url: None, workspace_id: None, worktree_path: None }))
+        );
+        // Malformed arguments are refused before anything is sent.
+        for (op, args) in [
+            ("cookies_write", json!({ "tab_id": "t1", "action": "set", "name": "n" })),
+            ("cookies_write", json!({ "tab_id": "t1", "action": "list", "name": "n" })),
+            ("storage_write", json!({ "tab_id": "t1", "action": "clear", "key": "k", "all": true })),
+            ("storage_write", json!({ "tab_id": "t1", "action": "clear" })),
+            ("storage_write", json!({ "tab_id": "t1", "kind": "cookie", "action": "set", "key": "k", "value": "v" })),
+            ("dialog_policy", json!({ "tab_id": "t1", "policy": "accept-everything" })),
+            ("download_cancel", json!({})),
+            ("wait_function", json!({ "tab_id": "t1", "script": "x", "timeout_ms": -1 })),
+            ("state_import", json!({ "tab_id": "t1" })),
+            ("close", json!({})),
+            ("close", json!({ "tab_id": "t1", "index": 1 })),
+            ("tab_activate", json!({ "index": -1 })),
+        ] {
+            let error = translate(op, args.clone()).expect_err("refused");
+            assert_eq!(error.code, "BROWSER_CLI_REQUEST_INVALID", "{op} {args}");
+        }
+    }
+
+    #[tokio::test]
+    async fn request_grant_accepts_domain_and_all_sites_forms() {
+        let fake = FakeTransport::default();
+        for origin in ["*.example.com", "*", "https://docs.example.com"] {
+            let pending = exchange(
+                &fake,
+                call(1, "browser_request_grant", json!({ "origin": origin, "scopes": ["read", "eval"] })),
+            )
+            .await;
+            assert_eq!(pending["result"]["isError"], false, "{pending}");
+        }
+        let seen = fake.agent_seen.borrow();
+        assert_eq!(
+            seen[1],
+            AgentRequest::Grant {
+                origin: Some("*".into()),
+                scopes: vec![crate::browser::agent::GrantScope::Read, crate::browser::agent::GrantScope::Eval],
+                tool: None,
+                path: None,
+            }
+        );
+        let listed = list_tools();
+        let grant = listed["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "browser_request_grant").unwrap();
+        assert!(grant["description"].as_str().unwrap().contains("*.example.com"));
     }
 
     #[tokio::test]
@@ -398,6 +974,53 @@ mod tests {
         let invalid = exchange(&fake, call(3, "browser_snapshot", json!({}))).await;
         assert_eq!(invalid["result"]["isError"], true);
         assert_eq!(fake.seen.borrow().len(), 2, "an invalid call is not sent");
+    }
+
+    #[tokio::test]
+    async fn screenshot_returns_a_capped_png_image_block() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake = FakeTransport::default();
+        *fake.screenshot_dir.borrow_mut() = Some(dir.path().to_path_buf());
+        let shot = exchange(&fake, call(1, "browser_screenshot", json!({ "tab_id": "t1" }))).await;
+        assert_eq!(shot["result"]["isError"], false, "{shot}");
+        let content = shot["result"]["content"].as_array().expect("content");
+        let image = content.iter().find(|block| block["type"] == "image").expect("image block");
+        assert_eq!(image["mimeType"], "image/png");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(image["data"].as_str().expect("base64 data"))
+            .expect("valid base64");
+        let decoded = image::load_from_memory(&bytes).expect("a PNG");
+        // 3000x1000 is scaled to the 2048 px edge (and stays under 4 MP).
+        assert_eq!((decoded.width(), decoded.height()), (2048, 682));
+        let metadata = &shot["result"]["structuredContent"]["image"];
+        assert_eq!(metadata["mimeType"], "image/png");
+        assert_eq!((metadata["width"].as_u64(), metadata["height"].as_u64()), (Some(2048), Some(682)));
+        assert_eq!((metadata["originalWidth"].as_u64(), metadata["originalHeight"].as_u64()), (Some(3000), Some(1000)));
+        assert_eq!(
+            shot["result"]["structuredContent"]["path"],
+            dir.path().join("fresh.png").to_string_lossy().as_ref()
+        );
+    }
+
+    #[tokio::test]
+    async fn request_capability_opens_an_approval_for_the_catalog_tool() {
+        let fake = FakeTransport::default();
+        let pending = exchange(
+            &fake,
+            call(1, "browser_request_capability", json!({ "tool": "browser_screenshot", "path": "/tmp/s.png" })),
+        )
+        .await;
+        assert_eq!(pending["result"]["structuredContent"]["approvalId"], "a1", "{pending}");
+        assert_eq!(
+            *fake.agent_seen.borrow(),
+            vec![AgentRequest::Grant {
+                origin: None,
+                scopes: Vec::new(),
+                tool: Some("browser.screenshot".into()),
+                path: Some("/tmp/s.png".into()),
+            }]
+        );
     }
 
     #[tokio::test]
@@ -468,6 +1091,10 @@ mod tests {
 
             async fn agent(&self, _request: AgentRequest) -> Result<AgentResponse, String> {
                 Err("the controller sub-protocol is not exercised here".into())
+            }
+
+            fn screenshot_path(&self) -> Result<String, String> {
+                Err("screenshots are not exercised here".into())
             }
         }
 

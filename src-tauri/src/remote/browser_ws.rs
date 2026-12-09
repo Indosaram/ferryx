@@ -479,6 +479,9 @@ fn browser_error_with_details(
 pub fn remote_browser_error_details(err: &RemoteBrowserError) -> Option<serde_json::Value> {
     match err {
         RemoteBrowserError::InputRefused(explanation) => Some(explanation.to_details()),
+        RemoteBrowserError::DialogBlocking { kind, message } => {
+            Some(serde_json::json!({ "type": kind, "message": message }))
+        }
         _ => None,
     }
 }
@@ -494,9 +497,15 @@ pub fn map_remote_browser_error(err: &RemoteBrowserError) -> (&'static str, bool
         RemoteBrowserError::ExecutionFailed(_) => ("BROWSER_EXECUTION_FAILED", false, None),
         RemoteBrowserError::TargetNotFound(_) => ("BROWSER_TARGET_NOT_FOUND", false, None),
         RemoteBrowserError::StaleFrame(_) => ("BROWSER_STALE_FRAME", false, None),
+        RemoteBrowserError::StaleIdentity(_) => ("BROWSER_STALE_IDENTITY", false, None),
+        RemoteBrowserError::StaleGeneration(_) => ("BROWSER_STALE_GENERATION", false, None),
+        RemoteBrowserError::StaleRef(_) => ("BROWSER_STALE_REF", false, None),
+        RemoteBrowserError::SchemeDenied(_) => ("BROWSER_URL_SCHEME_DENIED", false, None),
         RemoteBrowserError::InputRefused(_) => ("UNSUPPORTED", false, None),
         RemoteBrowserError::DriverBusy(_) => ("BROWSER_DRIVER_BUSY", true, Some(1000)),
         RemoteBrowserError::RateLimited(_) => ("BROWSER_RATE_LIMITED", true, Some(500)),
+        // The page is waiting on the user; the caller sets a dialog policy, then retries.
+        RemoteBrowserError::DialogBlocking { .. } => ("BROWSER_DIALOG_BLOCKING", false, None),
     }
 }
 
@@ -1553,9 +1562,10 @@ impl BrowserWsSession {
                 if document_generation.trim().is_empty()
                     || document_generation != negotiated.document_generation
                 {
+                    // The page navigated since the subscription; the lease still holds.
                     let err = browser_error(
                         Some(request_id),
-                        "BROWSER_STALE_IDENTITY",
+                        "BROWSER_STALE_GENERATION",
                         format!(
                             "Document generation mismatch: expected {}, got {}",
                             negotiated.document_generation, document_generation
@@ -2852,6 +2862,9 @@ pub mod tests {
                 RemoteBrowserError::Unavailable("GUI process exited".into()),
                 "BROWSER_UNAVAILABLE",
             ),
+            // Refusals of one command keep the local CLI's codes, never BROWSER_FORBIDDEN.
+            (RemoteBrowserError::StaleRef("changed".into()), "BROWSER_STALE_REF"),
+            (RemoteBrowserError::SchemeDenied("file:".into()), "BROWSER_URL_SCHEME_DENIED"),
         ] {
             let admission = AdmissionController::new();
             let mut session = BrowserWsSession::new(
@@ -5513,7 +5526,8 @@ pub mod tests {
         );
     }
 
-    /// R4-7 Part B: Command identity fencing rejects stale instance/epoch/generation with BROWSER_STALE_IDENTITY.
+    /// R4-7 Part B: Command identity fencing rejects a stale instance or epoch with
+    /// BROWSER_STALE_IDENTITY and a stale generation with BROWSER_STALE_GENERATION.
     #[tokio::test]
     async fn test_r4_7_part_b_command_identity_fencing() {
         let now = Instant::now();
@@ -5605,7 +5619,8 @@ pub mod tests {
             other => panic!("Expected BROWSER_STALE_IDENTITY error, got: {:?}", other),
         }
 
-        // 5. Mismatched document generation rejected with BROWSER_STALE_IDENTITY
+        // 5. Mismatched document generation: the page navigated, so BROWSER_STALE_GENERATION (the
+        //    lease still holds; BROWSER_STALE_IDENTITY would make a client drop it)
         let cmd_stale_gen = ClientMessage::BrowserCommand {
             request_id: "cmd-3".into(),
             request_seq: "3".into(),
@@ -5625,14 +5640,14 @@ pub mod tests {
         match resp3 {
             ServerMessage::BrowserError { ref code, .. } => {
                 assert_eq!(
-                    code, "BROWSER_STALE_IDENTITY",
-                    "Mismatched documentGeneration must be rejected with BROWSER_STALE_IDENTITY"
+                    code, "BROWSER_STALE_GENERATION",
+                    "Mismatched documentGeneration must be rejected with BROWSER_STALE_GENERATION"
                 );
             }
-            other => panic!("Expected BROWSER_STALE_IDENTITY error, got: {:?}", other),
+            other => panic!("Expected BROWSER_STALE_GENERATION error, got: {:?}", other),
         }
 
-        // 6. Missing document generation (empty string) rejected with BROWSER_STALE_IDENTITY
+        // 6. Missing document generation (empty string) takes the same generation branch
         let cmd_missing_gen = ClientMessage::BrowserCommand {
             request_id: "cmd-4".into(),
             request_seq: "4".into(),
@@ -5652,11 +5667,11 @@ pub mod tests {
         match resp4 {
             ServerMessage::BrowserError { ref code, .. } => {
                 assert_eq!(
-                    code, "BROWSER_STALE_IDENTITY",
-                    "Missing documentGeneration must be rejected with BROWSER_STALE_IDENTITY"
+                    code, "BROWSER_STALE_GENERATION",
+                    "Missing documentGeneration must be rejected with BROWSER_STALE_GENERATION"
                 );
             }
-            other => panic!("Expected BROWSER_STALE_IDENTITY error, got: {:?}", other),
+            other => panic!("Expected BROWSER_STALE_GENERATION error, got: {:?}", other),
         }
 
         // 7. Valid tuple executes successfully
@@ -6545,6 +6560,18 @@ mod hardening_tests {
         assert_eq!(
             map_remote_browser_error(&RemoteBrowserError::RateLimited("x".into())),
             ("BROWSER_RATE_LIMITED", true, Some(500))
+        );
+    }
+
+    /// A blocking dialog reaches the wire under its own code with `{type, message}` details;
+    /// without the arms it has no code and no details.
+    #[test]
+    fn a_blocking_dialog_maps_to_its_code_with_type_and_message() {
+        let blocked = RemoteBrowserError::DialogBlocking { kind: "alert".into(), message: "Hi".into() };
+        assert_eq!(map_remote_browser_error(&blocked), ("BROWSER_DIALOG_BLOCKING", false, None));
+        assert_eq!(
+            remote_browser_error_details(&blocked),
+            Some(serde_json::json!({ "type": "alert", "message": "Hi" }))
         );
     }
 

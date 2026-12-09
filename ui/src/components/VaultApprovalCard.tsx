@@ -103,6 +103,8 @@ export function VaultApprovalCard() {
       aria-labelledby="vault-approval-title"
       aria-describedby="vault-approval-purpose"
       data-testid="vault-approval"
+      // A card above the tab bar, not a modal: the Browser-mode tab chords keep working.
+      data-maho-nonmodal=""
       className="fixed left-1/2 top-2 z-[60] w-[min(520px,calc(100vw-24px))] -translate-x-1/2 rounded-lg border border-border bg-popover p-3 text-popover-foreground shadow-lg"
     >
       <div className="flex items-start gap-2">

@@ -15,7 +15,7 @@ import {
   type BrowserStore,
 } from "../../../state/browserStore";
 import { MahoBrowserTabRow } from "./MahoBrowserTabRow";
-import { mahoDragId } from "./mahoBrowserTabActions";
+import { closeMahoTabFromRow, mahoDragId } from "./mahoBrowserTabActions";
 
 export type MahoTodayListProps = {
   store?: BrowserStore;
@@ -24,9 +24,11 @@ export type MahoTodayListProps = {
   onActivateTab?: (browserId: string) => void;
   /** Absent on a host with no pane system (the remote web client); the row then omits the action. */
   onOpenBesideTerminal?: (browserId: string) => void;
+  /** A row's x ended this tab's session; the host drops any pane that still shows it. */
+  onSessionClosed?: (browserId: string) => void;
 };
 
-export function MahoTodayList({ store = browserStore, spaceId, activeBrowserId, onActivateTab, onOpenBesideTerminal }: MahoTodayListProps) {
+export function MahoTodayList({ store = browserStore, spaceId, activeBrowserId, onActivateTab, onOpenBesideTerminal, onSessionClosed }: MahoTodayListProps) {
   const activeSpaceId = useBrowserStore((state) => state.activeSpaceId, store);
   const targetSpaceId = spaceId ?? activeSpaceId;
   const tabs = useBrowserStore((state) => selectTodayTabs(state, targetSpaceId), store);
@@ -68,7 +70,7 @@ export function MahoTodayList({ store = browserStore, spaceId, activeBrowserId, 
               sectionLabel="Today"
               active={tab.browserId === selectedBrowserId}
               onActivate={activate}
-              onClose={(browserId) => store.closeTab(browserId)}
+              onClose={(browserId) => closeMahoTabFromRow(store, browserId, onSessionClosed)}
               onOpenBesideTerminal={onOpenBesideTerminal}
 
             />

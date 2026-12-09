@@ -43,6 +43,28 @@ struct LastClick {
 #[cfg(target_os = "macos")]
 const CLICK_SLOP: f64 = 4.0;
 
+/// Converts wire wheel pixels (browser `WheelEvent`: +dy scrolls down, +dx
+/// scrolls right) to whole Quartz pixel deltas `(axis1, axis2)`. Quartz is
+/// positive when the wheel moves up or left, so both axes are negated, as the
+/// Windows and uinput hosts do for their own conventions. Quartz carries only
+/// whole pixels, so the sub-pixel remainder is kept for the next event and a
+/// slow trackpad scroll still adds up instead of rounding to nothing.
+#[cfg(target_os = "macos")]
+fn quartz_scroll_pixels(remainder: &mut (f32, f32), dx: f32, dy: f32) -> (i32, i32) {
+    let axis = |carried: &mut f32, pixels: f32| {
+        if !pixels.is_finite() {
+            return 0;
+        }
+        let total = *carried - pixels;
+        let whole = total.trunc();
+        *carried = total - whole;
+        whole as i32
+    };
+    let vertical = axis(&mut remainder.1, dy);
+    let horizontal = axis(&mut remainder.0, dx);
+    (vertical, horizontal)
+}
+
 /// macOS virtual key for a MahoRD extended key, where one exists. Print
 /// Screen, Scroll Lock and Pause sit on F13-F15 on Apple keyboards, and the
 /// Korean Han/Eng and Hanja keys are the Lang1/Lang2 (Kana/Eisu) keys.
@@ -111,6 +133,9 @@ pub struct InputInjector {
     pending_surrogate: std::cell::Cell<Option<u16>>,
     #[cfg(target_os = "macos")]
     last_click: std::cell::Cell<Option<LastClick>>,
+    /// Sub-pixel wheel deltas `(dx, dy)` carried to the next scroll event.
+    #[cfg(target_os = "macos")]
+    wheel_remainder: std::cell::Cell<(f32, f32)>,
 }
 
 impl InputInjector {
@@ -145,6 +170,8 @@ impl InputInjector {
             pending_surrogate: std::cell::Cell::new(None),
             #[cfg(target_os = "macos")]
             last_click: std::cell::Cell::new(None),
+            #[cfg(target_os = "macos")]
+            wheel_remainder: std::cell::Cell::new((0.0, 0.0)),
         }
     }
 
@@ -299,6 +326,7 @@ impl InputInjector {
         // Handle Reset by synthesizing key and button up events for all active state
         if event.event_type == InputEventType::Reset {
             self.pending_surrogate.set(None);
+            self.wheel_remainder.set((0.0, 0.0));
             let buttons = self.active_mouse_buttons.borrow().clone();
             let keys = self.active_keys.borrow().clone();
             // Synthesize releases for held buttons and keys
@@ -388,14 +416,23 @@ impl InputInjector {
                     CGMouseButton::Right,
                 )
             }
-            InputEventType::ScrollWheel => CGEvent::new_scroll_event(
-                source()?,
-                ScrollEventUnit::PIXEL,
-                2,
-                event.scroll_dy.round() as i32,
-                event.scroll_dx.round() as i32,
-                0,
-            ),
+            InputEventType::ScrollWheel => {
+                let mut remainder = self.wheel_remainder.get();
+                let (vertical, horizontal) =
+                    quartz_scroll_pixels(&mut remainder, event.scroll_dx, event.scroll_dy);
+                self.wheel_remainder.set(remainder);
+                if vertical == 0 && horizontal == 0 {
+                    return Ok(None);
+                }
+                CGEvent::new_scroll_event(
+                    source()?,
+                    ScrollEventUnit::PIXEL,
+                    2,
+                    vertical,
+                    horizontal,
+                    0,
+                )
+            }
             InputEventType::KeyDown => {
                 let Some(key_code) = extended_to_macos(event.key_code) else {
                     return Ok(None);
@@ -854,18 +891,18 @@ mod tests {
                                     );
                                 }
                                 InputEventType::ScrollWheel => {
-                                    assert_eq!(
-                                        output.get_integer_value_field(
-                                            EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1
-                                        ),
-                                        4
+                                    // +3.6 px down is 3-4 px wheel-down (negative
+                                    // in Quartz) and -2.6 px left is 2-3 px
+                                    // wheel-left (positive), as the remainder
+                                    // carries between events.
+                                    let vertical = output.get_integer_value_field(
+                                        EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1,
                                     );
-                                    assert_eq!(
-                                        output.get_integer_value_field(
-                                            EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2
-                                        ),
-                                        -3
+                                    let horizontal = output.get_integer_value_field(
+                                        EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2,
                                     );
+                                    assert!((-4..=-3).contains(&vertical), "{vertical}");
+                                    assert!((2..=3).contains(&horizontal), "{horizontal}");
                                 }
                                 InputEventType::MouseMove
                                 | InputEventType::LeftMouseDown
@@ -899,6 +936,61 @@ mod tests {
         );
         assert_eq!(events, 7168);
         assert_eq!(injector.source_creations.get(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wheel_pixels_flip_to_quartz_and_carry_subpixel_remainders() {
+        let mut remainder = (0.0, 0.0);
+        // A browser notch down (+dy) is wheel-down, negative in Quartz; +dx
+        // (scroll right) is negative on Quartz's second axis.
+        assert_eq!(quartz_scroll_pixels(&mut remainder, 0.0, 100.0), (-100, 0));
+        assert_eq!(
+            quartz_scroll_pixels(&mut remainder, 40.0, -100.0),
+            (100, -40)
+        );
+        // Slow trackpad deltas below one pixel accumulate instead of vanishing.
+        let moved: i32 = (0..12)
+            .map(|_| quartz_scroll_pixels(&mut remainder, 0.0, 0.25).0)
+            .sum();
+        assert_eq!(moved, -3);
+        // Non-finite deltas move nothing and keep the carried remainder usable.
+        assert_eq!(
+            quartz_scroll_pixels(&mut remainder, f32::NAN, f32::INFINITY),
+            (0, 0)
+        );
+        assert_eq!(quartz_scroll_pixels(&mut remainder, 0.0, 1.0), (-1, 0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sub_pixel_scroll_posts_nothing_until_a_whole_pixel_accumulates() {
+        use core_graphics::event::EventField;
+
+        let injector = InputInjector::new(1920.0, 1080.0);
+        let scroll = InputEvent {
+            event_type: InputEventType::ScrollWheel,
+            x: 0.5,
+            y: 0.5,
+            key_code: 0,
+            modifiers: Modifiers::empty(),
+            scroll_dx: 0.0,
+            scroll_dy: 0.6,
+        };
+        assert!(injector.create_event(&scroll).unwrap().is_none());
+        let event = injector.create_event(&scroll).unwrap().unwrap();
+        assert_eq!(
+            event.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1),
+            -1
+        );
+        // Reset drops the carried fraction so a new gesture starts clean.
+        injector
+            .create_event(&InputEvent {
+                event_type: InputEventType::Reset,
+                ..scroll
+            })
+            .unwrap();
+        assert!(injector.create_event(&scroll).unwrap().is_none());
     }
 
     #[cfg(target_os = "macos")]

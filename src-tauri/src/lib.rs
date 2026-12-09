@@ -58,6 +58,7 @@ pub mod util;
 pub mod vault;
 #[cfg(feature = "desktop")]
 pub mod window_registry;
+pub mod mhc_install;
 pub mod worktree;
 pub use worktree::naming as worktree_naming;
 #[cfg(feature = "desktop")]
@@ -757,6 +758,14 @@ fn macos_guest_chord_action(
     )
 }
 
+/// Tracks Control across FlagsChanged events: returns the switcher-commit action when this
+/// event releases Control (it was down on the previous FlagsChanged and is not now).
+#[cfg(target_os = "macos")]
+fn macos_control_release(control_was_down: &std::cell::Cell<bool>, control_down: bool) -> Option<&'static str> {
+    let released = control_was_down.replace(control_down) && !control_down;
+    released.then_some(browser::bridge::keys::CONTROL_RELEASED_ACTION)
+}
+
 /// The browser whose guest WKWebView (registered by the platform bridge install) contains
 /// the event window's first responder. None when no guest has focus.
 #[cfg(target_os = "macos")]
@@ -921,6 +930,7 @@ fn install_macos_key_monitor<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::R
         .inner()
         .clone();
     let paste_latch = Cell::new(NativeTerminalPasteLatch::new());
+    let control_was_down = Cell::new(false);
     // TEMPORARY-DIAGNOSTIC: opt-in outside callback; no added locks or file I/O.
     let shortcut_debug = crate::ipc::debug::switch_debug_sink_enabled(
         cfg!(debug_assertions),
@@ -960,6 +970,22 @@ fn install_macos_key_monitor<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::R
         };
         let chars_str = chars.as_deref().map(|s| s.to_string());
         let key_code = event.keyCode();
+        // Releasing Control while a guest owns focus commits the Maho tab switcher: the app
+        // webview's DOM keyup never fires then. The event still goes on to WebKit.
+        if event_type == NSEventType::FlagsChanged {
+            let control_down = flags.contains(objc2_app_kit::NSEventModifierFlags::Control);
+            if let Some(action) = macos_control_release(&control_was_down, control_down) {
+                if let Some(browser_id) = macos_focused_browser_guest(&browser_manager, event) {
+                    let _ = app_handle.emit(
+                        browser::BROWSER_SHORTCUT_REQUESTED_EVENT,
+                        browser::BrowserShortcutRequestedPayload {
+                            browser_id,
+                            action: action.to_string(),
+                        },
+                    );
+                }
+            }
+        }
         // Guest-focused chords come from this native source, which page script cannot
         // synthesize (design 4.2). The main window keeps the menu_* routing below.
         if event_type == NSEventType::KeyDown {
@@ -1770,6 +1796,8 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                 }
                 tauri::WindowEvent::CloseRequested { .. } => {
                     crate::ipc::window::note_window_close_requested(window);
+                    #[cfg(target_os = "macos")]
+                    end_macos_dialog_sheets(window);
                 }
                 _ => {}
             }
@@ -1958,6 +1986,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
             )?;
             ipc::native_menu::register_menu_event_forwarder(app.handle());
             crate::browser::download::register_download_event_forwarder(app.handle());
+            ipc::browser_sync::start_sync_loop(app.handle().clone());
             start_remote_event_bridge(app.handle().clone(), Arc::clone(&bridge_daemon_client));
             // P10/P11: schedule the ambiguous-close and pending-create reapers
             // for the whole app lifetime. Both run their first pass immediately
@@ -2327,6 +2356,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         ipc::supervisor::cmd_supervisor_panel,
         ipc::supervisor::cmd_supervisor_prs,
         ipc::supervisor::cmd_agent_spawn,
+        ipc::supervisor::cmd_agent_deliver,
         ipc::supervisor::cmd_supervisor_move_here,
         ipc::supervisor::cmd_supervisor_setup_status,
         ipc::supervisor::cmd_supervisor_setup_run,
@@ -2358,6 +2388,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         cmd_browser_set_bounds,
         cmd_browser_set_visible,
         cmd_browser_set_zoom,
+        cmd_browser_set_appearance,
         cmd_browser_focus,
         cmd_browser_focus_app,
         cmd_browser_get_state,
@@ -2383,6 +2414,9 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         cmd_browser_engine_remove,
         crate::ipc::browser_engine::cmd_browser_engine_rollback,
         crate::ipc::browser_engine::cmd_browser_engine_take_fallback,
+        crate::ipc::browser_engine::cmd_browser_open_in_system_engine,
+        crate::ipc::browser::cmd_browser_engine_offscreen,
+        crate::ipc::browser_osr::cmd_browser_osr_input,
         crate::ipc::browser_extensions::cmd_browser_extensions_list,
         crate::ipc::browser_extensions::cmd_browser_extensions_open_page,
         crate::ipc::browser_extensions::cmd_browser_extensions_set_enabled,
@@ -2410,6 +2444,10 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         crate::ipc::vault_mcp::cmd_vault_mcp_set,
         crate::ipc::vault_owner::cmd_vault_owner_op,
         cmd_browser_open_external,
+        cmd_browser_open_external_scheme,
+        cmd_browser_dismiss_new_window_offer,
+        cmd_browser_decline_native_popup,
+        cmd_browser_answer_challenge,
         cmd_browser_remote_reclaim,
         cmd_browser_remote_revoke,
         crate::browser::site_permissions::cmd_browser_permission_decide,
@@ -2435,6 +2473,18 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         dag_unwatch_project,
         dag_discover_watch_roots,
         ipc::browser_library::cmd_browser_bookmarks_get,
+        ipc::browser_sync::cmd_browser_sync_status,
+        ipc::browser_sync::cmd_browser_sync_devices,
+        ipc::browser_sync::cmd_browser_sync_enable,
+        ipc::browser_sync::cmd_browser_sync_disable,
+        ipc::browser_sync::cmd_browser_sync_recover,
+        ipc::browser_sync::cmd_browser_sync_reset_key,
+        ipc::browser_sync::cmd_browser_sync_recovery_secret,
+        ipc::browser_sync::cmd_browser_sync_now,
+        ipc::browser_sync::cmd_browser_sync_remove_device,
+        ipc::browser_sync::cmd_browser_sync_publish_tabs,
+        ipc::browser_sync::cmd_browser_sync_publish_settings,
+        ipc::browser_sync::cmd_browser_sync_remote_tabs,
         ipc::browser_library::cmd_browser_bookmark_add,
         ipc::browser_library::cmd_browser_bookmark_folder_create,
         ipc::browser_library::cmd_browser_bookmark_update,
@@ -2455,6 +2505,10 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         crate::browser::agent::service::cmd_browser_agent_revoke,
         crate::browser::agent::service::cmd_browser_agent_reclaim,
         crate::browser::agent::service::cmd_browser_agent_set_settings,
+        crate::browser::agent::mcp_registration::cmd_browser_mcp_list,
+        crate::browser::agent::mcp_registration::cmd_browser_mcp_set,
+        crate::browser::agent::attach::cmd_browser_agent_attach,
+        crate::browser::agent::attach::cmd_browser_page_context,
         cmd_browser_import_sources,
         cmd_browser_import_run,
         cmd_browser_import_cancel,
@@ -2592,10 +2646,12 @@ mod tests {
         if let Some(digit) = ctrl_digit(flags, chars, key_code) {
             return Some(("menu_select_tab", Some(digit)));
         }
-        if let Some(next) =
-            is_ctrl_tab(flags, key_code).or_else(|| is_cmd_shift_bracket(flags, key_code))
-        {
+        if let Some(next) = is_ctrl_tab(flags, key_code) {
             return Some((if next { "menu_next_tab" } else { "menu_prev_tab" }, None));
+        }
+        // Cmd+Shift+] / [ step to the adjacent tab directly instead of opening the switcher.
+        if let Some(next) = is_cmd_shift_bracket(flags, key_code) {
+            return Some((if next { "menu_cycle_next_tab" } else { "menu_cycle_prev_tab" }, None));
         }
         if is_unshifted_cmd_key(flags, key_code, ANSI_KEY_CODE_T) {
             return Some(("menu_new_terminal_tab", None));
@@ -2657,7 +2713,8 @@ mod tests {
                 control: false,
                 alt: false,
                 shift: true,
-            }),
+            }
+            .into()),
         )]
         .into_iter()
         .collect();
@@ -2678,6 +2735,19 @@ mod tests {
             monitor_action_in(Some(&table), &macos_monitor_chords(Flags::Command, Some("q"), q)),
             None
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn control_release_fires_once_on_the_down_to_up_transition() {
+        let was_down = std::cell::Cell::new(false);
+        // Shift alone, then Control down, Shift added and removed while Control is held.
+        assert_eq!(macos_control_release(&was_down, false), None);
+        assert_eq!(macos_control_release(&was_down, true), None);
+        assert_eq!(macos_control_release(&was_down, true), None);
+        assert_eq!(macos_control_release(&was_down, false), Some("control-released"));
+        // A later FlagsChanged without Control (Shift released) does not commit again.
+        assert_eq!(macos_control_release(&was_down, false), None);
     }
 
     #[test]
@@ -3410,12 +3480,28 @@ fn requery_display_refresh<R: tauri::Runtime>(window: &tauri::Window<R>) {
     });
 }
 
+/// Ends the JavaScript dialog sheets on `window`, answering their pages with Cancel. A user
+/// or `close()` close drops tauri's native window before `Destroyed` (tauri-runtime-wry
+/// `on_window_close`), so `ns_window()` answers only up to `CloseRequested`: both hooks call
+/// this. The NSWindow is asked for only while a sheet is open (the mock runtime has none).
+#[cfg(feature = "desktop")]
+#[cfg(target_os = "macos")]
+fn end_macos_dialog_sheets<R: tauri::Runtime>(window: &tauri::Window<R>) {
+    if crate::browser::macos_dialogs::any_sheet_open() {
+        if let Ok(ns_window) = window.ns_window() {
+            crate::browser::macos_dialogs::forget_window(ns_window as usize);
+        }
+    }
+}
+
 #[cfg(feature = "desktop")]
 /// Window-destroy hook. Closing a window releases only GUI-side resources; it never stops,
 /// unloads or signals the daemon, which owns every PTY (pinned by `quit_path_tests`).
 fn handle_window_destroyed<R: tauri::Runtime>(window: &tauri::Window<R>) {
     #[cfg(target_os = "macos")]
     evict_macos_window_number_cache(window.label());
+    #[cfg(target_os = "macos")]
+    end_macos_dialog_sheets(window);
     // Sessions are never killed by closing a window (plan 3.6): ownership is released and the
     // remaining window is told so it can adopt them as background tabs.
     handle_app_window_destroyed(window);

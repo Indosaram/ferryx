@@ -38,8 +38,8 @@ fn stamp(at: DateTime<Utc>) -> String {
 
 fn active_body(subject: &str, cause: &str) -> String {
     crate::locale::text(
-        &format!("{subject}이(가) 실패하고 있습니다. 원인: {cause}. 해결하려면 이 부분을 처리해 주세요. 복구되면 한 번 더 알려드리겠습니다."),
-        &format!("{subject} is failing. Cause: {cause}. Please take care of it; I will tell you once more when it recovers."),
+        &format!("{subject}이(가) 실패하고 있습니다. 원인: {cause}. 복구되면 한 번 더 알려드리겠습니다."),
+        &format!("{subject} is failing. Cause: {cause}. I will tell you once more when it recovers."),
     )
 }
 
@@ -178,6 +178,9 @@ mod tests {
         assert_eq!(first.state, OutageState::Active);
         assert!(first.body.contains("Freelancer"));
         assert!(first.body.contains("로그인"));
+        // The notice states the cause and the recovery promise; it gives the owner no order.
+        assert!(!first.body.contains("처리해 주세요"), "{}", first.body);
+        assert!(first.body.contains("복구되면 한 번 더 알려드리겠습니다"), "{}", first.body);
 
         for hour in 1..5 {
             let repeated = observe(
@@ -243,7 +246,7 @@ mod tests {
                 .expect("reported");
             assert_eq!(
                 first.body,
-                "nightly is failing. Cause: disk full. Please take care of it; I will tell you once more when it recovers."
+                "nightly is failing. Cause: disk full. I will tell you once more when it recovers."
             );
             let recovered = observe(&pool, "nightly", "", false, at("2026-10-28T01:00:00Z"))
                 .await

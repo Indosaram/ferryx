@@ -166,6 +166,16 @@ describe("BrowserToolbar", () => {
     expect(input).toHaveValue("http://localhost:3000");
   });
 
+  it.each([
+    ["http://plain.example.com/", "Not secure"],
+    ["https://tls.example.com/", "Secure connection"],
+    ["about:blank", null],
+  ])("marks the connection of %s in the address bar", (url, marker) => {
+    render(<BrowserToolbar tab={{ ...mockTab, url }} onNavigate={vi.fn()} onReload={vi.fn()} />);
+    const markers = screen.queryAllByRole("img", { name: /secure/i }).map((element) => element.getAttribute("aria-label"));
+    expect(markers).toEqual(marker ? [marker] : []);
+  });
+
   it("submits navigated url on enter", () => {
     const onNavigate = vi.fn();
     render(

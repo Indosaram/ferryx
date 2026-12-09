@@ -51,6 +51,9 @@ pub enum SetupError {
     Standby(ferryx_hub::supervisor::request::RequestFailure),
     #[error("{0}")]
     Supervisor(#[from] SupervisorError),
+    /// The supervisor runtime (mhc) was missing and could not be installed.
+    #[error("the supervisor runtime (mhc) was not installed: {0}")]
+    MhcInstall(String),
 }
 
 /// The wire code of [`SetupError::SlackTeamUnresolved`]: retryable, nothing was provisioned.
@@ -65,6 +68,7 @@ impl SetupError {
             Self::SlackTeamUnresolved(_) => SLACK_TEAM_UNRESOLVED,
             Self::Standby(_) => ferryx_hub::holder::SUPERVISOR_STANDBY,
             Self::Supervisor(error) => error.code(),
+            Self::MhcInstall(_) => setup::MHC_INSTALL_FAILED,
         }
     }
 }
@@ -139,6 +143,12 @@ impl HubEnv {
             #[cfg(test)]
             Self::At { process, .. } => process.clone(),
         }
+    }
+
+    /// Whether setup installs the supervisor runtime into this user's home (never for a test
+    /// env file, which must not download anything).
+    fn installs_runtime(&self) -> bool {
+        matches!(self, Self::Live)
     }
 
     /// Merges ENABLE_KEY=1 into the env file. Blocking.
@@ -340,6 +350,9 @@ pub(crate) async fn run_setup_on(
     .await??;
     setup::set_setup_flags(pool, Some(true), Some(request.import_memory)).await?;
     let projects = map_projects(pool, &identity.supervisor_id, request.projects).await;
+    if env.installs_runtime() {
+        ensure_runtime(pool).await?;
+    }
     // An engine this process turns off never installs: a restart would change nothing.
     let may_restart = restart && engine.is_none() && engine_view(env).await?.enabled;
     let mut restarted = false;
@@ -363,6 +376,68 @@ pub(crate) async fn run_setup_on(
     }
     tracing::info!(restarted, cut_over, "supervisor setup ran");
     Ok(answer)
+}
+
+/// Installs the pinned supervisor runtime when neither `FERRYX_HUB_MHC_BIN`, a bundled mhc nor an
+/// installed one exists, and records the outcome so `hub setup --status` and `hub status` name a
+/// failure as `MHC_INSTALL_FAILED`. A user's own mhc on PATH is left alone and not used by
+/// setup's check: the hub prefers the pinned one it installs.
+async fn ensure_runtime(pool: &ferryx_hub::goals::SqlitePool) -> Result<(), SetupError> {
+    match crate::mhc_install::ensure().await {
+        Ok(ensured) => {
+            tracing::info!(?ensured, "supervisor runtime is in place");
+            setup::record_mhc_install(pool, None).await?;
+            Ok(())
+        }
+        Err(error) => {
+            let reason = error.to_string();
+            tracing::warn!(%reason, "supervisor runtime install failed");
+            setup::record_mhc_install(pool, Some(&reason)).await?;
+            Err(SetupError::MhcInstall(reason))
+        }
+    }
+}
+
+/// The upgrade path at hub start: an installation already cut over to the unified intake (it
+/// ran setup on a build that bundled mhc) whose hub resolves no mhc at all, not even on PATH,
+/// installs the pinned runtime once per process in the background. The engine and per-turn
+/// children resolve mhc at each launch, so it takes effect without a restart. A PATH mhc is
+/// looked up the way the hub launches it (`PATHEXT` on Windows, so `mhc.exe` counts). An attempt
+/// cancelled with its generation (hub stop, handover) does not count as the one try: the
+/// install removes its staging dir and the next generation tries again.
+pub(super) async fn ensure_runtime_on_start(pool: ferryx_hub::goals::SqlitePool) {
+    static TRIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Clears [`TRIED`] unless the attempt ran to the end.
+    struct Attempt(bool);
+    impl Drop for Attempt {
+        fn drop(&mut self) {
+            if !self.0 {
+                TRIED.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+    let unified = match ferryx_hub::supervisor::cutover::installation_intake(&pool).await {
+        Ok(intake) => intake.unified_open,
+        Err(error) => {
+            tracing::warn!(%error, "supervisor intake was not read; the runtime check is skipped");
+            return;
+        }
+    };
+    if !unified {
+        return;
+    }
+    let resolves = tokio::task::spawn_blocking(|| {
+        ferryx_hub::child_env::resolve_executable(&ferryx_hub::meta::supervisor::mhc_bin()).is_some()
+    })
+    .await
+    .unwrap_or(true);
+    if resolves || TRIED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let mut attempt = Attempt(false);
+    // The error is recorded for `hub status`; the hub keeps running without an engine.
+    let _ = ensure_runtime(&pool).await;
+    attempt.0 = true;
 }
 
 /// The generation's automatic setup task: on every engine transition to Ready it runs the
@@ -738,6 +813,9 @@ fn print_human(value: &Value) {
     }
     if let Some(fault) = value["engineFault"].as_object() {
         println!("engine fault     {} {}", fault["code"].as_str().unwrap_or(""), fault["message"].as_str().unwrap_or(""));
+    }
+    if let Some(fault) = value["mhcInstall"].as_object() {
+        println!("mhc install      {} {}", fault["code"].as_str().unwrap_or(""), fault["message"].as_str().unwrap_or(""));
     }
     println!("owner            {}", value["owner"]["ownerPrincipal"].as_str().unwrap_or("(none)"));
     println!("projects         {}", value["projects"]);

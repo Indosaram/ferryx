@@ -27,10 +27,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror.workspace = true
 tracing.workspace = true
+# Every target: direct media path candidates (`direct_path`) and LAN discovery.
+if-addrs = "0.13"
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 mdns-sd = { version = "0.13", optional = true }
-if-addrs = "0.13"
 flume = { version = "0.11", default-features = false, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]

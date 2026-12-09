@@ -50,6 +50,8 @@ pub const AGENT_PROMPT_CAPABILITY: &str = "agentPromptV1";
 pub const AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY: &str = "agentPromptResolveAmbiguousV1";
 /// Advertised in `GetCapabilities` by a daemon that spawns `TerminalStartup::AgentLaunch`.
 pub const AGENT_LAUNCH_CAPABILITY: &str = "agentLaunchV1";
+/// Advertised in `GetCapabilities` by a daemon that spawns `TerminalStartup::SetupCommand`.
+pub const SETUP_COMMAND_CAPABILITY: &str = "setupCommandV1";
 /// Advertised in `GetCapabilities` by a daemon that serves `AgentMemoryBlock`.
 pub const AGENT_MEMORY_BLOCK_CAPABILITY: &str = "agentMemoryBlockV1";
 /// Advertised by a host that accepts `agentContinue` and builds the continuation argv itself.
@@ -408,6 +410,11 @@ pub enum TerminalStartup {
     /// A fresh agent launch: the command and args the desktop agent settings resolved.
     #[serde(rename_all = "camelCase")]
     AgentLaunch { command: String, args: Vec<String> },
+    /// A repository's worktree setup command, typed by the user into its settings. The daemon
+    /// runs it under `/bin/sh -c` on macOS/Linux and under PowerShell on Windows, then leaves
+    /// the pane in the user's shell.
+    #[serde(rename_all = "camelCase")]
+    SetupCommand { command: String },
 }
 
 pub mod base64_serde {

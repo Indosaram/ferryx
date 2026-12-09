@@ -451,7 +451,11 @@ export function TerminalPane({
     return () => clearInterval(timer);
   }, [outageStartedAt, statusBarHidden]);
   const outageElapsed = outageStartedAt === null ? null : formatOutageDuration(now - outageStartedAt);
-  const statusBarShown = (splitStatusShown || isExited || isSuspended) && !statusBarHidden;
+  // The setup command of a new worktree was typed into this shell; nothing reports when it ends,
+  // so the note stays until the user dismisses it or another state takes the bar.
+  const [setupNoteDismissed, setSetupNoteDismissed] = useState(false);
+  const setupNoteShown = Boolean(session.setupCommand) && !setupNoteDismissed && !splitStatusShown && !isExited && !isSuspended;
+  const statusBarShown = (splitStatusShown || isExited || isSuspended || setupNoteShown) && !statusBarHidden;
   useLayoutEffect(() => {
     const bar = statusBarRef.current;
     if (!statusBarShown || !bar) {
@@ -469,7 +473,7 @@ export function TerminalPane({
     return () => {
       observer.disconnect();
     };
-  }, [statusBarShown, splitStatusShown, isExited, isSuspended]);
+  }, [statusBarShown, splitStatusShown, isExited, isSuspended, setupNoteShown]);
 
   const hasOnReconnect = Boolean(onReconnect);
   const hasOnOpenNewShell = Boolean(onOpenNewShell);
@@ -651,6 +655,28 @@ export function TerminalPane({
                 </div>
               </>
             ) : null}
+          </div>
+        </div>
+      ) : null}
+      {setupNoteShown ? (
+        <div
+          role="status"
+          ref={statusBarRef}
+          data-testid="worktree-setup-note"
+          data-pane-status-bar="docked"
+          className="absolute inset-x-0 bottom-0 z-20 border-t border-border bg-card px-3 py-1.5 text-left"
+        >
+          <div className="flex min-w-0 items-center gap-x-2.5">
+            <h2 className="shrink-0 whitespace-nowrap text-[12px] font-medium text-foreground">Setup running</h2>
+            <code className="min-w-0 truncate text-[12px] text-muted-foreground">{session.setupCommand}</code>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="ml-auto h-7 shrink-0 text-[11px]"
+              onClick={() => setSetupNoteDismissed(true)}
+            >
+              Dismiss
+            </Button>
           </div>
         </div>
       ) : null}
