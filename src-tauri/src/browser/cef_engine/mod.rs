@@ -33,6 +33,8 @@ use windows as platform;
 mod linux;
 #[cfg(target_os = "linux")]
 use linux as platform;
+#[cfg(target_os = "linux")]
+pub mod wayland_osr;
 
 pub mod challenges;
 pub mod system;
@@ -43,7 +45,10 @@ pub use windows::grant_sandbox_read;
 #[cfg(target_os = "macos")]
 pub use macos::window_number;
 #[cfg(target_os = "linux")]
-pub use linux::{parent_xid, take_x_focus, WAYLAND_FALLBACK_MESSAGE, WAYLAND_REASON};
+pub use linux::{
+    engine_parent, parent_xid, take_x_focus, OffscreenUnavailable, OFFSCREEN_PARENT, WAYLAND_FALLBACK_MESSAGE,
+    WAYLAND_REASON,
+};
 
 /// A pane rectangle in the units the engine places windows in: pixels relative to the Ferryx
 /// window on Windows, screen points from the top-left on macOS.
@@ -318,6 +323,8 @@ struct Tab {
     session_sequence: Option<u64>,
     /// Tells this open's entry apart from a later one under the same id.
     open_id: u64,
+    /// The device scale last sent to an off-screen tab, in thousandths.
+    scale_permille: Option<u32>,
 }
 
 static NEXT_OPEN_ID: AtomicU64 = AtomicU64::new(1);
@@ -334,6 +341,7 @@ impl Tab {
             created: false,
             session_sequence: None,
             open_id: NEXT_OPEN_ID.fetch_add(1, Ordering::Relaxed),
+            scale_permille: None,
         }
     }
 }
@@ -635,6 +643,7 @@ fn engine_gone(profile: &str, pid: u32) {
         ids.into_iter()
             .filter_map(|id| {
                 let (url, rect, visible, open_id) = if forget {
+                    drop_surface(&id);
                     tabs.remove(&id).map(|tab| (tab.url, tab.rect, tab.visible, tab.open_id))
                 } else {
                     tabs.get(&id).map(|tab| (tab.url.clone(), tab.rect, tab.visible, tab.open_id))
@@ -916,6 +925,7 @@ fn remove_entry(browser_id: &str, open_id: u64) {
     let mut tabs = TABS.lock();
     if tabs.get(browser_id).is_some_and(|tab| tab.open_id == open_id) {
         tabs.remove(browser_id);
+        drop_surface(browser_id);
     }
     #[cfg(test)]
     tests::ENTRY_REMOVED.notify_all();
@@ -1082,6 +1092,33 @@ fn read_events(stdout: std::process::ChildStdout, profile: &str, pid: u32, sink:
                 note_dialog(&event);
                 continue;
             }
+            // Frames of an off-screen tab go to its surface, never through the sink.
+            Event::OsrBuffer { tab, generation, width, height, stride, slots, path } => {
+                #[cfg(target_os = "linux")]
+                match ferryx_browser_engine_protocol::osr::BufferLayout::checked(*width, *height, *stride, *slots) {
+                    Some(layout) => {
+                        wayland_osr::set_buffer(tab, *generation, layout, path);
+                    }
+                    None => tracing::warn!(%tab, "an off-screen tab announced an unusable frame buffer"),
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = (tab, generation, width, height, stride, slots, path);
+                continue;
+            }
+            Event::OsrFrame { tab, generation, slot, damage } => {
+                #[cfg(target_os = "linux")]
+                let shown = wayland_osr::present(tab, *generation, *slot, damage);
+                #[cfg(not(target_os = "linux"))]
+                let shown = {
+                    let _ = damage;
+                    false
+                };
+                // Not shown (hidden, no surface yet): the slot goes straight back.
+                if !shown {
+                    release_offscreen_slot(tab, *generation, *slot);
+                }
+                continue;
+            }
             // A new load clears the old document's dialog; the event still reaches the sink.
             Event::Loading { loading: true, .. } => note_dialog(&event),
             _ => {}
@@ -1196,9 +1233,76 @@ pub fn set_visible(browser_id: &str, visible: bool) -> bool {
     if let Some(tab) = TABS.lock().get_mut(browser_id) {
         tab.visible = visible;
     }
+    // An off-screen tab's surface goes before the engine hears of it (a drag must not see the
+    // page over another pane for a moment), and comes back before the engine repaints it.
+    #[cfg(target_os = "linux")]
+    wayland_osr::set_visible(browser_id, visible);
     let tab = browser_id.to_string();
     let command = if visible { EngineCommand::Show { tab } } else { EngineCommand::Hide { tab } };
     send_to_tab(browser_id, command).is_ok()
+}
+
+/// Removes an off-screen tab's surface, if it has one.
+fn drop_surface(browser_id: &str) {
+    #[cfg(target_os = "linux")]
+    wayland_osr::forget(browser_id);
+    let _ = browser_id;
+}
+
+/// Whether `browser_id` is a tab of an engine painting off screen (a native Wayland session).
+pub fn is_offscreen(browser_id: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(profile) = TABS.lock().get(browser_id).map(|tab| tab.profile.clone()) else {
+            return false;
+        };
+        ENGINES.lock().get(&profile).is_some_and(|engine| engine.parent == OFFSCREEN_PARENT)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = browser_id;
+        false
+    }
+}
+
+/// Hands slot `slot` of an off-screen tab's buffer `generation` back to its engine.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn release_offscreen_slot(browser_id: &str, generation: u32, slot: u32) {
+    let _ = send_to_tab(browser_id, EngineCommand::OsrRelease { tab: browser_id.to_string(), generation, slot });
+}
+
+/// Tells an off-screen tab the device scale of its pane, when that changed.
+pub fn set_offscreen_scale(browser_id: &str, scale: f64) {
+    if !scale.is_finite() || scale <= 0.0 {
+        return;
+    }
+    let permille = ((scale * 1000.0).round() as u32).clamp(100, 8000);
+    {
+        let mut tabs = TABS.lock();
+        let Some(tab) = tabs.get_mut(browser_id) else { return };
+        if tab.scale_permille == Some(permille) {
+            return;
+        }
+        tab.scale_permille = Some(permille);
+    }
+    let _ = send_to_tab(browser_id, EngineCommand::OsrScale { tab: browser_id.to_string(), scale_permille: permille });
+}
+
+/// Sends pointer, wheel, key, input-method or focus input to an off-screen tab. Anything else
+/// is refused, so the input path cannot drive the engine's other commands.
+pub fn offscreen_input(command: EngineCommand) -> Result<(), BrowserError> {
+    let tab = match &command {
+        EngineCommand::OsrMouse { tab, .. }
+        | EngineCommand::OsrWheel { tab, .. }
+        | EngineCommand::OsrKey { tab, .. }
+        | EngineCommand::OsrIme { tab, .. }
+        | EngineCommand::OsrFocus { tab, .. } => tab.clone(),
+        _ => return Err(BrowserError::Internal("not an off-screen input command".into())),
+    };
+    if !is_offscreen(&tab) {
+        return Err(BrowserError::NotFound(tab));
+    }
+    send_to_tab(&tab, command)
 }
 
 /// Closes the tab's window in its engine, and ends the engine when that was its last tab.
@@ -1207,6 +1311,7 @@ pub fn close(browser_id: &str) -> bool {
     let Some(tab) = TABS.lock().remove(browser_id) else {
         return false;
     };
+    drop_surface(browser_id);
     send(&tab.profile, &EngineCommand::Close { tab: browser_id.to_string() });
     end_if_idle(&tab.profile);
     true

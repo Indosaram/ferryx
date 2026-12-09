@@ -2415,6 +2415,8 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         crate::ipc::browser_engine::cmd_browser_engine_rollback,
         crate::ipc::browser_engine::cmd_browser_engine_take_fallback,
         crate::ipc::browser_engine::cmd_browser_open_in_system_engine,
+        crate::ipc::browser::cmd_browser_engine_offscreen,
+        crate::ipc::browser_osr::cmd_browser_osr_input,
         crate::ipc::browser_extensions::cmd_browser_extensions_list,
         crate::ipc::browser_extensions::cmd_browser_extensions_open_page,
         crate::ipc::browser_extensions::cmd_browser_extensions_set_enabled,

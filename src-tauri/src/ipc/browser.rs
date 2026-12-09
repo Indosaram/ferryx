@@ -1007,17 +1007,17 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
     } else {
         None
     };
-    // A native Wayland window has no X window to host the engine's: those tabs stay on the
-    // system webview. Settings > Browser says why, and so does the pane once it is registered.
+    // An X11 window hosts the engine's windows; a native Wayland window shows its tabs painted
+    // off screen. A Wayland compositor without what that needs keeps tabs on the system
+    // webview: Settings > Browser says why, and so does the pane once it is registered.
     #[cfg(target_os = "linux")]
-    let has_x_parent = host_window
+    let has_engine_parent = host_window
         .as_ref()
-        .and_then(crate::browser::cef_engine::parent_xid)
-        .is_some();
+        .is_some_and(|window| crate::browser::cef_engine::engine_parent(window).is_ok());
     #[cfg(target_os = "linux")]
-    let wayland_notice = wayland_engine_notice(cef_engine_dir.is_some(), has_x_parent);
+    let wayland_notice = wayland_engine_notice(cef_engine_dir.is_some(), has_engine_parent);
     #[cfg(target_os = "linux")]
-    let cef_engine_dir = cef_engine_dir.filter(|_| has_x_parent);
+    let cef_engine_dir = cef_engine_dir.filter(|_| has_engine_parent);
     // The Chromium engine keeps a named profile in its own directory; WebKit cannot.
     #[cfg(target_os = "macos")]
     if cef_engine_dir.is_none()
@@ -1671,8 +1671,11 @@ async fn open_cef_tab<R: tauri::Runtime>(
         return Err(fail("app window number unavailable".into()));
     };
     #[cfg(target_os = "linux")]
-    let Some(parent) = cef_engine::parent_xid(&host_window) else {
-        return Err(fail("app window has no X11 window (Wayland session)".into()));
+    let parent = match cef_engine::engine_parent(&host_window) {
+        Ok(parent) => parent,
+        Err(reason) => {
+            return Err(fail(format!("this Wayland window cannot show Chromium tabs ({})", reason.token())));
+        }
     };
     let bounds = manager
         .get_bounds(&browser_id)
@@ -1711,7 +1714,34 @@ async fn open_cef_tab<R: tauri::Runtime>(
     })
     .await?;
     crate::window_registry::record_owner(app, &browser_id, host_window.label());
+    #[cfg(target_os = "linux")]
+    if parent == cef_engine::OFFSCREEN_PARENT {
+        place_offscreen_tab(&host_window, &browser_id, &bounds, visible);
+    }
     Ok(())
+}
+
+/// Gives an off-screen tab its subsurface on `window` and places it over the pane: the
+/// device scale, the frame size the engine paints, and the surface position.
+#[cfg(target_os = "linux")]
+fn place_offscreen_tab<R: tauri::Runtime>(window: &tauri::Window<R>, browser_id: &str, bounds: &LogicalRect, visible: bool) {
+    use crate::browser::cef_engine;
+    let fresh = match cef_engine::wayland_osr::attach(browser_id, window) {
+        Ok(fresh) => fresh,
+        Err(reason) => {
+            tracing::warn!(%browser_id, reason = reason.token(), "no surface for an off-screen Chromium tab");
+            return;
+        }
+    };
+    cef_engine::set_offscreen_scale(browser_id, window.scale_factor().unwrap_or(1.0));
+    cef_engine::wayland_osr::place(browser_id, bounds);
+    if fresh {
+        // A new subsurface shows nothing until the engine paints again: showing the tab makes
+        // it repaint the whole page.
+        cef_engine::set_visible(browser_id, visible);
+    } else {
+        cef_engine::wayland_osr::set_visible(browser_id, visible);
+    }
 }
 
 /// Ends a load the engine refused to start, with `message` as its error.
@@ -1885,8 +1915,9 @@ pub(crate) async fn ensure_cef_engine<R: tauri::Runtime>(
     let parent = cef_engine::window_number(&host_window)
         .ok_or_else(|| BrowserError::CreateFailed("app window number unavailable".into()))?;
     #[cfg(target_os = "linux")]
-    let parent = cef_engine::parent_xid(&host_window)
-        .ok_or_else(|| BrowserError::CreateFailed("app window has no X11 window (Wayland session)".into()))?;
+    let parent = cef_engine::engine_parent(&host_window).map_err(|reason| {
+        BrowserError::CreateFailed(format!("this Wayland window cannot show Chromium tabs ({})", reason.token()))
+    })?;
     let profile_id = profile.as_str().to_string();
     let cache_dir = if profile.is_private() {
         None
@@ -2035,6 +2066,17 @@ fn cef_event_sink<R: tauri::Runtime>(
             }
             Event::MediaAccess { tab, video, audio } => {
                 crate::browser::site_permissions::cef_media_access(&tab, video, audio);
+                return;
+            }
+            Event::OsrCursor { tab, cursor } => {
+                let _ = app.emit(crate::ipc::browser_osr::BROWSER_OSR_CURSOR_EVENT, serde_json::json!({ "browserId": tab, "cursor": cursor }));
+                return;
+            }
+            Event::OsrCaret { tab, rect } => {
+                let _ = app.emit(
+                    crate::ipc::browser_osr::BROWSER_OSR_CARET_EVENT,
+                    serde_json::json!({ "browserId": tab, "x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height }),
+                );
                 return;
             }
             Event::FormSubmitted { tab, payload } => {
@@ -3646,6 +3688,11 @@ pub async fn cmd_browser_set_bounds<R: tauri::Runtime>(
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if crate::browser::cef_engine::is_cef_tab(&browser_id) {
         if let Some(window) = crate::window_registry::window_for_session(&app, &browser_id) {
+            #[cfg(target_os = "linux")]
+            if crate::browser::cef_engine::is_offscreen(&browser_id) {
+                let visible = manager.get_state(&browser_id).map(|state| state.visible).unwrap_or(false);
+                place_offscreen_tab(&window, &browser_id, &bounds, visible);
+            }
             crate::browser::cef_engine::set_bounds(&browser_id, cef_pane_rect(&window, &bounds));
         }
         return Ok(());
@@ -5586,28 +5633,52 @@ pub(crate) const ENGINE_EXECUTABLE: &str = crate::browser::cef_engine::ENGINE_EX
 pub(crate) const ENGINE_EXECUTABLE: &str = "ferryx_engine";
 
 /// Why an installed engine cannot run in this session, if it cannot.
-pub(crate) fn engine_inactive_reason<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<&'static str> {
+pub(crate) fn engine_inactive_reason<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> Option<crate::browser::engine_install::Inactive> {
     #[cfg(target_os = "linux")]
-    if linux_engine_parent(app).is_none() {
-        return Some(crate::browser::cef_engine::WAYLAND_REASON);
+    if let Err(reason) = linux_engine_parent(app) {
+        return Some(crate::browser::engine_install::Inactive {
+            reason: crate::browser::cef_engine::WAYLAND_REASON,
+            detail: reason.map(crate::browser::cef_engine::OffscreenUnavailable::token),
+        });
     }
     let _ = app;
     None
 }
 
-/// The primary app window's X window, which a native Wayland session does not have. X11 or
-/// Wayland is a property of the whole session, so every app window answers the same.
+/// What the primary app window's engine is started with: its X window, or off-screen painting
+/// on a native Wayland window that supports it. X11 or Wayland is a property of the whole
+/// session, so every app window answers the same. The error's cause is `None` without a window.
 #[cfg(target_os = "linux")]
-fn linux_engine_parent<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<isize> {
-    crate::window_registry::primary_window(app)
-        .and_then(|window| crate::browser::cef_engine::parent_xid(&window))
+fn linux_engine_parent<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> Result<isize, Option<crate::browser::cef_engine::OffscreenUnavailable>> {
+    let window = crate::window_registry::primary_window(app).ok_or(None)?;
+    crate::browser::cef_engine::engine_parent(&window).map_err(Some)
+}
+
+/// Whether this session's Chromium tabs paint off screen (a native Wayland window): the pane
+/// then draws Ferryx's own toolbar and forwards input to the page.
+#[tauri::command]
+pub fn cmd_browser_engine_offscreen<R: tauri::Runtime>(app: AppHandle<R>) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux_engine_parent(&app) == Ok(crate::browser::cef_engine::OFFSCREEN_PARENT)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = app;
+        false
+    }
 }
 
 /// The pane notice for a tab that would have used the installed engine but cannot, because the
-/// session has no X window to put it in. Nothing to say when the engine is not installed.
+/// session has neither an X window nor off-screen support to put it in. Nothing to say when
+/// the engine is not installed.
 #[cfg(target_os = "linux")]
-fn wayland_engine_notice(engine_installed: bool, has_x_parent: bool) -> Option<&'static str> {
-    (engine_installed && !has_x_parent).then_some(crate::browser::cef_engine::WAYLAND_FALLBACK_MESSAGE)
+fn wayland_engine_notice(engine_installed: bool, has_engine_parent: bool) -> Option<&'static str> {
+    (engine_installed && !has_engine_parent).then_some(crate::browser::cef_engine::WAYLAND_FALLBACK_MESSAGE)
 }
 
 /// Where a pane's engine window goes, in the units the platform module places it in: pixels

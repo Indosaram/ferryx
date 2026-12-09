@@ -58,6 +58,9 @@ pub fn is_cdp_session_id(session: &str) -> bool {
 }
 
 pub mod cookies;
+pub mod osr;
+
+pub use osr::{ImeAction, KeyAction, MouseAction, MouseButton};
 
 /// What a site asks to use. On the wire a comma-separated list of the names below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -233,6 +236,25 @@ pub enum Command {
     ShowDevTools { tab: String },
     /// Answers [`Event::Challenge`] `request`. An unknown request (already closed) is ignored.
     AnswerChallenge { request: u64, answer: ChallengeAnswer },
+    // --- off-screen tabs (see [`osr`]); an engine started without `--ferryx-osr` ignores them ---
+    /// The device scale of the tab's pane, in thousandths (1500 = 1.5x). The pane rectangle of
+    /// `open`/`bounds` stays in pixels; the page lays out in pixels divided by this.
+    OsrScale { tab: String, scale_permille: u32 },
+    /// Ferryx no longer shows slot `slot` of the tab's buffer `generation`: the engine may
+    /// paint into it again.
+    OsrRelease { tab: String, generation: u32, slot: u32 },
+    /// Pointer input at (`x`, `y`) in page pixels (CSS pixels from the pane's top left).
+    /// `clicks` counts a multi-click for `down`/`up`; `modifiers` are [`osr::modifiers`] flags.
+    OsrMouse { tab: String, action: MouseAction, x: i32, y: i32, button: MouseButton, clicks: u32, modifiers: u32 },
+    /// A wheel or touchpad scroll by (`delta_x`, `delta_y`) page pixels at (`x`, `y`).
+    OsrWheel { tab: String, x: i32, y: i32, delta_x: i32, delta_y: i32, modifiers: u32 },
+    /// A key: `key_code` is the Windows virtual-key code (the DOM `keyCode`), `native_code` the
+    /// platform scan code or 0, `character` the UTF-16 unit it typed or 0.
+    OsrKey { tab: String, action: KeyAction, key_code: i32, native_code: i32, character: u32, modifiers: u32 },
+    /// An input-method composition step.
+    OsrIme { tab: String, action: ImeAction },
+    /// The pane gained or lost keyboard focus.
+    OsrFocus { tab: String, focused: bool },
 }
 
 /// What a page load needs the user to settle before it goes on.
@@ -412,6 +434,19 @@ pub enum Event {
     DialogOpened { tab: String, kind: String, message: String },
     /// The tab's JavaScript dialog closed (`Page.javascriptDialogClosed`).
     DialogClosed { tab: String },
+    // --- off-screen tabs (see [`osr`]) ---
+    /// The tab paints into a new shared buffer file at `path` (under the user's runtime dir),
+    /// laid out as [`osr::BufferLayout`]. Ferryx opens and unlinks it; every slot of an earlier
+    /// generation is free again on both sides.
+    OsrBuffer { tab: String, generation: u32, width: u32, height: u32, stride: u32, slots: u32, path: String },
+    /// Slot `slot` of buffer `generation` holds a new frame; `damage` is what changed since the
+    /// frame shown before it (empty: the whole frame).
+    OsrFrame { tab: String, generation: u32, slot: u32, damage: Vec<Rect> },
+    /// The page's pointer cursor, as a CSS cursor keyword ([`osr::is_cursor_name`]).
+    OsrCursor { tab: String, cursor: String },
+    /// Where the page's text caret (or composition) is, in page pixels: Ferryx places its
+    /// input-method window there.
+    OsrCaret { tab: String, rect: Rect },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -826,6 +861,27 @@ impl Command {
                     format!("challenge {request} creds {} {}", exact_field(user), exact_field(password))
                 }
             },
+            Self::OsrScale { tab, scale_permille } => format!("osr-scale {tab} {scale_permille}"),
+            Self::OsrRelease { tab, generation, slot } => format!("osr-release {tab} {generation} {slot}"),
+            Self::OsrMouse { tab, action, x, y, button, clicks, modifiers } => format!(
+                "osr-mouse {tab} {} {x} {y} {} {clicks} {modifiers}",
+                action.token(),
+                button.token()
+            ),
+            Self::OsrWheel { tab, x, y, delta_x, delta_y, modifiers } => {
+                format!("osr-wheel {tab} {x} {y} {delta_x} {delta_y} {modifiers}")
+            }
+            Self::OsrKey { tab, action, key_code, native_code, character, modifiers } => format!(
+                "osr-key {tab} {} {key_code} {native_code} {character} {modifiers}",
+                action.token()
+            ),
+            Self::OsrIme { tab, action } => match action {
+                ImeAction::Set { text, start, end } => format!("osr-ime {tab} set {start} {end} {}", exact_field(text)),
+                ImeAction::Commit { text } => format!("osr-ime {tab} commit {}", exact_field(text)),
+                ImeAction::Finish => format!("osr-ime {tab} finish"),
+                ImeAction::Cancel => format!("osr-ime {tab} cancel"),
+            },
+            Self::OsrFocus { tab, focused } => format!("osr-focus {tab} {}", flag(*focused)),
         }
     }
 
@@ -983,6 +1039,88 @@ impl Command {
                 };
                 Some(Self::AnswerChallenge { request, answer })
             }
+            "osr-scale" => {
+                let (parts, tail) = fields(rest, 2)?;
+                let scale_permille: u32 = parts[1].parse().ok()?;
+                (tail.is_empty() && (100..=8000).contains(&scale_permille)).then_some(())?;
+                Some(Self::OsrScale { tab: parts[0].to_string(), scale_permille })
+            }
+            "osr-release" => {
+                let (parts, tail) = fields(rest, 3)?;
+                tail.is_empty().then_some(())?;
+                Some(Self::OsrRelease {
+                    tab: parts[0].to_string(),
+                    generation: parts[1].parse().ok()?,
+                    slot: parts[2].parse().ok()?,
+                })
+            }
+            "osr-mouse" => {
+                let (parts, tail) = fields(rest, 7)?;
+                tail.is_empty().then_some(())?;
+                Some(Self::OsrMouse {
+                    tab: parts[0].to_string(),
+                    action: MouseAction::parse(parts[1])?,
+                    x: parts[2].parse().ok()?,
+                    y: parts[3].parse().ok()?,
+                    button: MouseButton::parse(parts[4])?,
+                    clicks: parts[5].parse().ok()?,
+                    modifiers: parts[6].parse::<u32>().ok()? & osr::modifiers::KNOWN,
+                })
+            }
+            "osr-wheel" => {
+                let (parts, tail) = fields(rest, 6)?;
+                tail.is_empty().then_some(())?;
+                Some(Self::OsrWheel {
+                    tab: parts[0].to_string(),
+                    x: parts[1].parse().ok()?,
+                    y: parts[2].parse().ok()?,
+                    delta_x: parts[3].parse().ok()?,
+                    delta_y: parts[4].parse().ok()?,
+                    modifiers: parts[5].parse::<u32>().ok()? & osr::modifiers::KNOWN,
+                })
+            }
+            "osr-key" => {
+                let (parts, tail) = fields(rest, 6)?;
+                tail.is_empty().then_some(())?;
+                let character: u32 = parts[4].parse().ok()?;
+                (character <= 0xFFFF).then_some(())?;
+                Some(Self::OsrKey {
+                    tab: parts[0].to_string(),
+                    action: KeyAction::parse(parts[1])?,
+                    key_code: parts[2].parse().ok()?,
+                    native_code: parts[3].parse().ok()?,
+                    character,
+                    modifiers: parts[5].parse::<u32>().ok()? & osr::modifiers::KNOWN,
+                })
+            }
+            "osr-ime" => {
+                let (parts, tail) = fields(rest, 2)?;
+                let action = match parts[1] {
+                    "set" => {
+                        let (set, rest) = fields(tail, 3)?;
+                        rest.is_empty().then_some(())?;
+                        ImeAction::Set {
+                            start: set[0].parse().ok()?,
+                            end: set[1].parse().ok()?,
+                            text: parse_exact_field(set[2])?,
+                        }
+                    }
+                    "commit" => {
+                        let (commit, rest) = fields(tail, 1)?;
+                        rest.is_empty().then_some(())?;
+                        ImeAction::Commit { text: parse_exact_field(commit[0])? }
+                    }
+                    "finish" if tail.is_empty() => ImeAction::Finish,
+                    "cancel" if tail.is_empty() => ImeAction::Cancel,
+                    _ => return None,
+                };
+                Some(Self::OsrIme { tab: parts[0].to_string(), action })
+            }
+            "osr-focus" => {
+                let (parts, tail) = fields(rest, 2)?;
+                tail.is_empty().then_some(())?;
+                Some(Self::OsrFocus { tab: parts[0].to_string(), focused: parse_flag(parts[1])? })
+            }
             _ => None,
         }
     }
@@ -1082,6 +1220,14 @@ impl Event {
                 format!("dialog {tab} {} {}", exact_field(kind), one_line(message))
             }
             Self::DialogClosed { tab } => format!("dialog-closed {tab}"),
+            Self::OsrBuffer { tab, generation, width, height, stride, slots, path } => {
+                format!("osr-buffer {tab} {generation} {width} {height} {stride} {slots} {}", one_line(path))
+            }
+            Self::OsrFrame { tab, generation, slot, damage } => {
+                format!("osr-frame {tab} {generation} {slot} {}", osr::rects_field(damage))
+            }
+            Self::OsrCursor { tab, cursor } => format!("osr-cursor {tab} {cursor}"),
+            Self::OsrCaret { tab, rect } => format!("osr-caret {tab} {}", rect_fields(rect)),
         };
         format!("{EVENT_PREFIX}{body}")
     }
@@ -1290,6 +1436,42 @@ impl Event {
             "dialog-closed" => {
                 let (parts, _) = fields(rest, 1)?;
                 Some(Self::DialogClosed { tab: parts[0].to_string() })
+            }
+            "osr-buffer" => {
+                let (parts, path) = fields(rest, 6)?;
+                let (width, height, stride, slots) =
+                    (parts[2].parse().ok()?, parts[3].parse().ok()?, parts[4].parse().ok()?, parts[5].parse().ok()?);
+                osr::BufferLayout::checked(width, height, stride, slots)?;
+                (!path.is_empty()).then_some(())?;
+                Some(Self::OsrBuffer {
+                    tab: parts[0].to_string(),
+                    generation: parts[1].parse().ok()?,
+                    width,
+                    height,
+                    stride,
+                    slots,
+                    path: path.to_string(),
+                })
+            }
+            "osr-frame" => {
+                let (parts, tail) = fields(rest, 4)?;
+                tail.is_empty().then_some(())?;
+                Some(Self::OsrFrame {
+                    tab: parts[0].to_string(),
+                    generation: parts[1].parse().ok()?,
+                    slot: parts[2].parse().ok()?,
+                    damage: osr::parse_rects(parts[3])?,
+                })
+            }
+            "osr-cursor" => {
+                let (parts, tail) = fields(rest, 2)?;
+                (tail.is_empty() && osr::is_cursor_name(parts[1])).then_some(())?;
+                Some(Self::OsrCursor { tab: parts[0].to_string(), cursor: parts[1].to_string() })
+            }
+            "osr-caret" => {
+                let (parts, tail) = fields(rest, 5)?;
+                tail.is_empty().then_some(())?;
+                Some(Self::OsrCaret { tab: parts[0].to_string(), rect: parse_rect(&parts[1..5])? })
             }
             _ => None,
         }
@@ -1839,5 +2021,109 @@ mod tests {
         assert_eq!(Command::parse("extensions 1"), None);
         assert_eq!(Event::parse("@ferryx extensions 1 2 []"), None);
         assert_eq!(Event::parse("@ferryx extensions x 1 []"), None);
+    }
+
+    #[test]
+    fn off_screen_commands_survive_a_round_trip() {
+        let tab = "osr-1".to_string();
+        let commands = [
+            Command::OsrScale { tab: tab.clone(), scale_permille: 1250 },
+            Command::OsrRelease { tab: tab.clone(), generation: 3, slot: 2 },
+            Command::OsrMouse {
+                tab: tab.clone(),
+                action: MouseAction::Down,
+                x: -3,
+                y: 40,
+                button: MouseButton::Left,
+                clicks: 2,
+                modifiers: osr::modifiers::SHIFT | osr::modifiers::LEFT_BUTTON,
+            },
+            Command::OsrMouse { tab: tab.clone(), action: MouseAction::Leave, x: 0, y: 0, button: MouseButton::None, clicks: 0, modifiers: 0 },
+            Command::OsrWheel { tab: tab.clone(), x: 10, y: 20, delta_x: 0, delta_y: -120, modifiers: osr::modifiers::CONTROL },
+            Command::OsrKey { tab: tab.clone(), action: KeyAction::Down, key_code: 13, native_code: 36, character: 13, modifiers: 0 },
+            Command::OsrKey { tab: tab.clone(), action: KeyAction::Char, key_code: 0, native_code: 0, character: 0xAC00, modifiers: 0 },
+            Command::OsrIme { tab: tab.clone(), action: ImeAction::Set { text: "한 글 ".into(), start: 1, end: 3 } },
+            Command::OsrIme { tab: tab.clone(), action: ImeAction::Set { text: String::new(), start: 0, end: 0 } },
+            Command::OsrIme { tab: tab.clone(), action: ImeAction::Commit { text: "100% done".into() } },
+            Command::OsrIme { tab: tab.clone(), action: ImeAction::Finish },
+            Command::OsrIme { tab: tab.clone(), action: ImeAction::Cancel },
+            Command::OsrFocus { tab: tab.clone(), focused: true },
+            Command::OsrFocus { tab, focused: false },
+        ];
+        for command in commands {
+            assert_eq!(Command::parse(&command.to_line()), Some(command));
+        }
+    }
+
+    #[test]
+    fn malformed_off_screen_commands_are_refused() {
+        for line in [
+            "osr-scale t 0",
+            "osr-scale t 99999",
+            "osr-scale t 1000 x",
+            "osr-release t 1",
+            "osr-mouse t hover 1 2 left 1 0",
+            "osr-mouse t down 1 2 thumb 1 0",
+            "osr-mouse t down 1 2 left 1",
+            "osr-wheel t 1 2 3 4",
+            "osr-key t press 1 2 3 0",
+            "osr-key t char 0 0 70000 0",
+            "osr-ime t set 1 2",
+            "osr-ime t commit a b",
+            "osr-ime t finish now",
+            "osr-ime t abort",
+            "osr-focus t 2",
+        ] {
+            assert_eq!(Command::parse(line), None, "{line:?}");
+        }
+        // Unknown modifier bits from the wire are dropped, not passed to CEF.
+        assert_eq!(
+            Command::parse("osr-wheel t 1 2 3 4 4294967295"),
+            Some(Command::OsrWheel { tab: "t".into(), x: 1, y: 2, delta_x: 3, delta_y: 4, modifiers: osr::modifiers::KNOWN })
+        );
+    }
+
+    #[test]
+    fn off_screen_events_survive_a_round_trip() {
+        let tab = "osr-1".to_string();
+        let events = [
+            Event::OsrBuffer {
+                tab: tab.clone(),
+                generation: 7,
+                width: 1280,
+                height: 720,
+                stride: 5120,
+                slots: osr::SLOT_COUNT,
+                path: "/run/user/1000/ferryx-osr-41 a".into(),
+            },
+            Event::OsrFrame { tab: tab.clone(), generation: 7, slot: 1, damage: vec![] },
+            Event::OsrFrame {
+                tab: tab.clone(),
+                generation: 7,
+                slot: 0,
+                damage: vec![Rect { x: 0, y: 0, width: 10, height: 10 }, Rect { x: 40, y: 2, width: 1, height: 1 }],
+            },
+            Event::OsrCursor { tab: tab.clone(), cursor: "ew-resize".into() },
+            Event::OsrCaret { tab, rect: Rect { x: 4, y: 90, width: 1, height: 18 } },
+        ];
+        for event in events {
+            assert_eq!(Event::parse(&event.to_line()), Some(event));
+        }
+    }
+
+    #[test]
+    fn malformed_off_screen_events_are_refused() {
+        for line in [
+            // A stride shorter than a row, an empty frame, no path.
+            "@ferryx osr-buffer t 1 100 100 399 3 /run/x",
+            "@ferryx osr-buffer t 1 0 100 400 3 /run/x",
+            "@ferryx osr-buffer t 1 100 100 400 3",
+            "@ferryx osr-frame t 1 0 1,2,3",
+            "@ferryx osr-frame t 1 0 - extra",
+            "@ferryx osr-cursor t url(evil)",
+            "@ferryx osr-caret t 1 2 3",
+        ] {
+            assert_eq!(Event::parse(line), None, "{line:?}");
+        }
     }
 }

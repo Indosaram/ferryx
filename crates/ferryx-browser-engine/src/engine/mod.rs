@@ -23,6 +23,8 @@ mod vault;
 
 #[cfg(target_os = "linux")]
 mod linux_sandbox;
+#[cfg(target_os = "linux")]
+mod osr;
 
 #[cfg(target_os = "windows")]
 mod file_drop;
@@ -81,7 +83,13 @@ pub fn run(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut u8) 
     let sandboxed = cfg!(feature = "sandbox") && linux_sandbox::sandbox_usable();
     #[cfg(not(target_os = "linux"))]
     let sandboxed = cfg!(feature = "sandbox");
+    // A native Wayland Ferryx window cannot hold the engine's windows: tabs paint off screen.
+    #[cfg(target_os = "linux")]
+    let windowless = osr::configure(cmd_line);
+    #[cfg(not(target_os = "linux"))]
+    let windowless = false;
     let settings = Settings {
+        windowless_rendering_enabled: windowless as _,
         no_sandbox: (!sandboxed) as _,
         persist_session_cookies: 1,
         root_cache_path: cache.clone(),
@@ -107,8 +115,41 @@ enum Key {
     Manager,
 }
 
+/// What draws a pane's page.
+#[derive(Clone)]
+enum Surface {
+    /// A Chrome-style Views browser in a window of its own (X11, Windows, macOS).
+    View(BrowserView),
+    /// A windowless browser painting off screen (`osr.rs`, native Wayland).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Offscreen(Browser),
+}
+
+impl Surface {
+    fn browser(&self) -> Option<Browser> {
+        match self {
+            Self::View(view) => view.browser(),
+            Self::Offscreen(browser) => Some(browser.clone()),
+        }
+    }
+
+    fn view(&self) -> Option<&BrowserView> {
+        match self {
+            Self::View(view) => Some(view),
+            Self::Offscreen(_) => None,
+        }
+    }
+
+    fn is(&self, browser: &mut Browser) -> bool {
+        match self {
+            Self::View(view) => same(view, browser),
+            Self::Offscreen(own) => own.is_same(Some(browser)) != 0,
+        }
+    }
+}
+
 struct Pane {
-    view: BrowserView,
+    surface: Surface,
     window: Option<Window>,
     rect: PaneRect,
     visible: bool,
@@ -125,8 +166,12 @@ struct Pane {
 
 impl Pane {
     fn new(view: BrowserView, rect: PaneRect, visible: bool) -> Self {
+        Self::with_surface(Surface::View(view), rect, visible)
+    }
+
+    fn with_surface(surface: Surface, rect: PaneRect, visible: bool) -> Self {
         Self {
-            view,
+            surface,
             window: None,
             rect,
             visible,
@@ -163,6 +208,11 @@ thread_local! {
 
 /// A popup `on_before_popup` let through: its id, disposition token and opener tab.
 type PendingPopup = (i32, Option<&'static str>, Option<String>);
+
+/// The cursor handle `DisplayHandler::on_cursor_change` gets; the bindings name it on Windows
+/// and Linux only.
+#[cfg(target_os = "macos")]
+type CursorHandle = *mut u8;
 
 /// What happens to a popup a page asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,9 +309,9 @@ fn appearance(dark: bool, system: bool, background: Option<&str>) {
     let Some(color) = color else { return };
     BACKGROUND.set(Some(color));
     let views: Vec<BrowserView> = TABS
-        .with_borrow(|tabs| tabs.values().map(|pane| pane.view.clone()).collect::<Vec<_>>())
+        .with_borrow(|tabs| tabs.values().filter_map(|pane| pane.surface.view().cloned()).collect::<Vec<_>>())
         .into_iter()
-        .chain(POPUPS.with_borrow(|popups| popups.values().map(|pane| pane.view.clone()).collect::<Vec<_>>()))
+        .chain(POPUPS.with_borrow(|popups| popups.values().filter_map(|pane| pane.surface.view().cloned()).collect::<Vec<_>>()))
         .collect();
     for view in views {
         View::from(&view).set_background_color(color);
@@ -295,7 +345,7 @@ fn same(view: &BrowserView, browser: &mut Browser) -> bool {
 
 fn key_of(browser: &mut Browser) -> Option<Key> {
     let tab = TABS.with_borrow(|tabs| {
-        tabs.iter().find(|(_, pane)| same(&pane.view, browser)).map(|(tab, _)| tab.clone())
+        tabs.iter().find(|(_, pane)| pane.surface.is(browser)).map(|(tab, _)| tab.clone())
     });
     if let Some(tab) = tab {
         return Some(Key::Tab(tab));
@@ -304,7 +354,7 @@ fn key_of(browser: &mut Browser) -> Option<Key> {
         return Some(Key::Manager);
     }
     POPUPS.with_borrow(|popups| {
-        popups.iter().find(|(_, pane)| same(&pane.view, browser)).map(|(id, _)| Key::Popup(*id))
+        popups.iter().find(|(_, pane)| pane.surface.is(browser)).map(|(id, _)| Key::Popup(*id))
     })
     .or_else(|| DEVTOOLS.with_borrow(|views| views.iter().any(|view| same(view, browser)).then_some(Key::Free)))
 }
@@ -359,11 +409,16 @@ fn place(pane: &Pane) {
 }
 
 fn browser_of(tab: &str) -> Option<Browser> {
-    TABS.with_borrow(|tabs| tabs.get(tab).and_then(|pane| pane.view.browser()))
+    TABS.with_borrow(|tabs| tabs.get(tab).and_then(|pane| pane.surface.browser()))
 }
 
 fn open(tab: String, rect: PaneRect, visible: bool, url: &str) {
     if TABS.with_borrow(|tabs| tabs.contains_key(&tab)) {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if osr::enabled() {
+        osr::open(tab, rect, visible, url);
         return;
     }
     let mut client = EngineClient::new();
@@ -392,6 +447,8 @@ fn adopt(tab: String, popup: u32) {
     let (url, title, loading) = (pane.url.clone(), pane.title.clone(), pane.loading);
     let loading_url = (!url.is_empty()).then(|| url.clone());
     TABS.with_borrow_mut(|tabs| tabs.insert(tab.clone(), pane));
+    #[cfg(target_os = "linux")]
+    osr::adopt_pane(&tab);
     // What the page reported before Ferryx had a tab for it.
     if !url.is_empty() {
         emit(Event::Address { tab: tab.clone(), url });
@@ -410,7 +467,7 @@ fn close(tab: &str) {
     challenges::forget_tab(tab);
     PENDING_FOCUS.with_borrow_mut(|pending| pending.remove(tab));
     if let Some(pane) = TABS.with_borrow_mut(|tabs| tabs.remove(tab))
-        && let Some(browser) = pane.view.browser()
+        && let Some(browser) = pane.surface.browser()
         && let Some(host) = browser.host()
     {
         host.close_browser(1);
@@ -497,22 +554,28 @@ fn execute(command: Command) {
         Command::Open { tab, rect, visible, url } => open(tab, rect, visible, &url),
         Command::Adopt { tab, popup } => adopt(tab, popup),
         Command::Bounds { tab, rect } => {
-            with_pane(&Key::Tab(tab), |pane| {
+            with_pane(&Key::Tab(tab.clone()), |pane| {
                 pane.rect = rect;
                 place(pane);
             });
+            #[cfg(target_os = "linux")]
+            osr::set_bounds(&tab, rect);
         }
         Command::Show { tab } => {
-            with_pane(&Key::Tab(tab), |pane| {
+            with_pane(&Key::Tab(tab.clone()), |pane| {
                 pane.visible = true;
                 place(pane);
             });
+            #[cfg(target_os = "linux")]
+            osr::set_visible(&tab, true);
         }
         Command::Hide { tab } => {
-            with_pane(&Key::Tab(tab), |pane| {
+            with_pane(&Key::Tab(tab.clone()), |pane| {
                 pane.visible = false;
                 place(pane);
             });
+            #[cfg(target_os = "linux")]
+            osr::set_visible(&tab, false);
         }
         Command::Raise => TABS.with_borrow(|tabs| {
             for pane in tabs.values().filter(|pane| pane.visible) {
@@ -571,6 +634,13 @@ fn execute(command: Command) {
             }
         }
         Command::Focus { tab, address } => {
+            // An off-screen tab has no address bar of Chrome's (Ferryx draws its own) and no
+            // window: the page takes the focus.
+            #[cfg(target_os = "linux")]
+            if TABS.with_borrow(|tabs| tabs.get(&tab).is_some_and(osr::is_offscreen)) {
+                osr::focus(&tab, true);
+                return;
+            }
             let window = TABS.with_borrow(|tabs| tabs.get(&tab).and_then(|pane| pane.window.clone()));
             let Some(window) = window else {
                 eprintln!("ferryx-engine: focus {tab}: the tab has no window yet");
@@ -627,6 +697,33 @@ fn execute(command: Command) {
         Command::Appearance { dark, system, background } => appearance(dark, system, background.as_deref()),
         Command::ShowDevTools { tab } => show_devtools(&tab),
         Command::AnswerChallenge { request, answer } => challenges::answer(request, answer),
+        #[cfg(target_os = "linux")]
+        Command::OsrScale { tab, scale_permille } => osr::set_scale(&tab, scale_permille),
+        #[cfg(target_os = "linux")]
+        Command::OsrRelease { tab, generation, slot } => osr::release(&tab, generation, slot),
+        #[cfg(target_os = "linux")]
+        Command::OsrMouse { tab, action, x, y, button, clicks, modifiers } => {
+            osr::mouse(&tab, action, x, y, button, clicks, modifiers)
+        }
+        #[cfg(target_os = "linux")]
+        Command::OsrWheel { tab, x, y, delta_x, delta_y, modifiers } => osr::wheel(&tab, x, y, delta_x, delta_y, modifiers),
+        #[cfg(target_os = "linux")]
+        Command::OsrKey { tab, action, key_code, native_code, character, modifiers } => {
+            osr::key(&tab, action, key_code, native_code, character, modifiers)
+        }
+        #[cfg(target_os = "linux")]
+        Command::OsrIme { tab, action } => osr::ime(&tab, action),
+        #[cfg(target_os = "linux")]
+        Command::OsrFocus { tab, focused } => osr::focus(&tab, focused),
+        // Off-screen tabs exist only on Linux.
+        #[cfg(not(target_os = "linux"))]
+        Command::OsrScale { .. }
+        | Command::OsrRelease { .. }
+        | Command::OsrMouse { .. }
+        | Command::OsrWheel { .. }
+        | Command::OsrKey { .. }
+        | Command::OsrIme { .. }
+        | Command::OsrFocus { .. } => {}
     }
 }
 
@@ -695,7 +792,7 @@ fn omnibox_point(tab: &str) -> Option<(i32, i32)> {
             .as_ref()
             .and_then(|window| window.display())
             .map_or(1.0, |display| display.device_scale_factor());
-        Some((pane.view.chrome_toolbar()?, scale))
+        Some((pane.surface.view()?.chrome_toolbar()?, scale))
     })?;
     let bounds = toolbar.bounds();
     if bounds.height <= 0 {
@@ -799,14 +896,14 @@ mod tests {
 /// Ferryx closed stdin (it quit or dropped this engine): close every browser, then quit.
 fn quit() {
     QUITTING.set(true);
-    let views: Vec<BrowserView> = TABS
-        .with_borrow_mut(|tabs| tabs.drain().map(|(_, pane)| pane.view).collect::<Vec<_>>())
+    let browsers: Vec<Browser> = TABS
+        .with_borrow_mut(|tabs| tabs.drain().filter_map(|(_, pane)| pane.surface.browser()).collect::<Vec<_>>())
         .into_iter()
-        .chain(POPUPS.with_borrow_mut(|popups| popups.drain().map(|(_, pane)| pane.view).collect::<Vec<_>>()))
-        .chain(extensions::take_view())
+        .chain(POPUPS.with_borrow_mut(|popups| popups.drain().filter_map(|(_, pane)| pane.surface.browser()).collect::<Vec<_>>()))
+        .chain(extensions::take_view().and_then(|view| view.browser()))
         .collect();
-    for view in views {
-        if let Some(host) = view.browser().and_then(|browser| browser.host()) {
+    for browser in browsers {
+        if let Some(host) = browser.host() {
             host.close_browser(1);
         }
     }
@@ -908,6 +1005,14 @@ wrap_app! {
                     command_line.append_switch_with_value(
                         Some(&CefString::from("ozone-platform")),
                         Some(&CefString::from("x11")),
+                    );
+                } else if command_line.has_switch(Some(&CefString::from(osr::SWITCH))) == 1 {
+                    // Off screen nothing is shown by Chromium itself. X11 (XWayland) keeps the
+                    // system clipboard, menus' screen and DevTools windows working; without an
+                    // X server the headless platform still paints the tabs.
+                    command_line.append_switch_with_value(
+                        Some(&CefString::from("ozone-platform")),
+                        Some(&CefString::from(osr::ozone_platform())),
                     );
                 }
             }
@@ -1115,6 +1220,14 @@ wrap_client! {
         fn dialog_handler(&self) -> Option<DialogHandler> {
             Some(system::EngineDialogHandler::new())
         }
+
+        fn render_handler(&self) -> Option<RenderHandler> {
+            #[cfg(target_os = "linux")]
+            if osr::enabled() {
+                return Some(osr::OsrRenderHandler::new());
+            }
+            None
+        }
     }
 }
 
@@ -1154,6 +1267,24 @@ wrap_display_handler! {
             with_pane(&key, |pane| pane.title = title.clone());
             if let Key::Tab(tab) = key {
                 emit(Event::Title { tab, title });
+            }
+        }
+
+        fn on_cursor_change(
+            &self,
+            browser: Option<&mut Browser>,
+            _cursor: CursorHandle,
+            type_: CursorType,
+            _custom_cursor_info: Option<&CursorInfo>,
+        ) -> ::std::os::raw::c_int {
+            #[cfg(target_os = "linux")]
+            {
+                browser.is_some_and(|browser| osr::cursor_changed(browser, type_)) as _
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (browser, type_);
+                0
             }
         }
 
@@ -1239,7 +1370,7 @@ wrap_life_span_handler! {
             target_disposition: WindowOpenDisposition,
             user_gesture: ::std::os::raw::c_int,
             _popup_features: Option<&PopupFeatures>,
-            _window_info: Option<&mut WindowInfo>,
+            window_info: Option<&mut WindowInfo>,
             _client: Option<&mut Option<Client>>,
             settings: Option<&mut BrowserSettings>,
             _extra_info: Option<&mut Option<DictionaryValue>>,
@@ -1252,9 +1383,17 @@ wrap_life_span_handler! {
                     1
                 }
                 PopupDecision::Allow(disposition) => {
-                    if let (Some(settings), Some(color)) = (settings, BACKGROUND.get()) {
+                    let mut settings = settings;
+                    if let (Some(settings), Some(color)) = (&mut settings, BACKGROUND.get()) {
                         settings.background_color = color;
                     }
+                    // A windowless tab's popups paint off screen too.
+                    #[cfg(target_os = "linux")]
+                    if osr::enabled() {
+                        osr::prepare_popup(window_info, settings);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = window_info;
                     // Ferryx caps popups per opener tab, so it needs to know which tab asked.
                     let opener = match browser.and_then(key_of) {
                         Some(Key::Tab(tab)) => Some(tab),
@@ -1281,6 +1420,17 @@ wrap_life_span_handler! {
             if key_of(browser).is_some() {
                 return;
             }
+            // Off screen, a page's popup arrives here (no Views delegate sees it), and Chrome's
+            // own UI makes no browsers that would need rehoming.
+            #[cfg(target_os = "linux")]
+            if osr::enabled() {
+                if !osr::is_creating()
+                    && let Some((_, disposition, opener)) = PENDING_POPUPS.with_borrow_mut(VecDeque::pop_front)
+                {
+                    osr::hold_popup(browser, disposition, opener);
+                }
+                return;
+            }
             // An engine view's own browser can arrive here before the view knows it, so the
             // decision waits for the first address (on_address_change).
             STRAYS.with_borrow_mut(|strays| strays.push(browser.clone()));
@@ -1289,6 +1439,8 @@ wrap_life_span_handler! {
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             LIVE_BROWSERS.set(LIVE_BROWSERS.get().saturating_sub(1));
             if let Some(browser) = browser {
+                #[cfg(target_os = "linux")]
+                osr::forget(browser);
                 challenges::forget_browser(browser);
                 vault::detach(browser);
                 STRAYS.with_borrow_mut(|strays| strays.retain(|candidate| candidate.is_same(Some(browser)) == 0));
