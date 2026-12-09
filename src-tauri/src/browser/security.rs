@@ -34,6 +34,10 @@ pub enum BrowserError {
     CloseFailed(String),
     #[error("Platform unsupported: {0}")]
     PlatformUnsupported(String),
+    /// A typed automation limit (`as_token()` is the wire reason): a frame the engine cannot
+    /// enter, a frame origin without a grant, an engine too old for the tool, a system webview.
+    #[error("Unsupported: {0}")]
+    AutomationUnsupported(crate::browser::agent::limits::AutomationLimit),
     #[error("Browser automation snapshot is stale")]
     AutomationSnapshotStale,
     #[error("Browser automation element not found: {0}")]

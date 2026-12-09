@@ -27,7 +27,7 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Ops the pipe understands, named in its protocol errors.
 pub const PIPE_OPS: &str =
-    "list, open, observe, act, navigate, back, forward, reload, close, wait, eval, upload, native, request_help, get_state, console, cookies, storage, dialog_list, dialog_respond, download_list, focus, tab_activate, screenshot, grant, request_capability, await";
+    "list, open, observe, act, navigate, back, forward, reload, close, wait, eval, upload, native, request_help, get_state, console, cookies, storage, dialog_list, dialog_respond, download_list, focus, tab_activate, screenshot, network, network_body, viewport_set, viewport_reset, grant, request_capability, await";
 
 /// A frame that could not be read as a request.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -216,6 +216,17 @@ fn optional_bool(args: &Map<String, Value>, key: &str) -> Result<Option<bool>, C
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(value)) => Ok(Some(*value)),
         Some(_) => Err(invalid(format!("`{key}` must be a boolean"))),
+    }
+}
+
+fn optional_u32(args: &Map<String, Value>, key: &str) -> Result<Option<u32>, CallError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|number| u32::try_from(number).ok())
+            .map(Some)
+            .ok_or_else(|| invalid(format!("`{key}` must be an unsigned integer"))),
     }
 }
 
@@ -415,6 +426,30 @@ pub(crate) fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, Cal
         "screenshot" => {
             return Ok(Call::Screenshot { browser_id: tab_id(args)?, out_path: optional_string(args, "path")? })
         }
+        "network" => R::NetworkList {
+            browser_id: tab_id(args)?,
+            limit: optional_u32(args, "limit")?,
+            clear: optional_bool(args, "clear")?,
+        },
+        "network_body" => R::NetworkBody {
+            browser_id: tab_id(args)?,
+            request_id: required_string(args, "request_id")?,
+            max_bytes: optional_u32(args, "max_bytes")?,
+        },
+        "viewport_set" => R::ViewportSet {
+            browser_id: tab_id(args)?,
+            width: optional_u32(args, "width")?.ok_or_else(|| invalid("missing `width`"))?,
+            height: optional_u32(args, "height")?.ok_or_else(|| invalid("missing `height`"))?,
+            device_scale_factor: match args.get("device_scale_factor") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(scale)) => Some(scale.clone()),
+                Some(_) => return Err(invalid("`device_scale_factor` must be a number")),
+            },
+            mobile: optional_bool(args, "mobile")?,
+            touch: optional_bool(args, "touch")?,
+            user_agent: optional_string(args, "user_agent")?,
+        },
+        "viewport_reset" => R::ViewportReset { browser_id: tab_id(args)? },
         "request_capability" => {
             let tool = required_string(args, "tool")?;
             // The catalog name (`browser.screenshot`) or its MCP spelling (`browser_screenshot`).
@@ -712,6 +747,60 @@ pub(crate) mod tests {
         );
         let missing = translate("act", &args(json!({"tab_id": "t1", "action": {"kind": "click", "ref": "d1"}})));
         assert_eq!(missing.expect_err("generation is required").code, BROWSER_CLI_REQUEST_INVALID);
+    }
+
+    #[test]
+    fn drag_network_and_viewport_ops_translate_to_their_cli_requests() {
+        use crate::browser::model::BrowserDragEnd;
+        let drag = translate(
+            "act",
+            &args(json!({
+                "tab_id": "t1",
+                "generation": 2,
+                "action": {"kind": "drag", "from": {"ref": "f1:d.3"}, "to": {"x": 40, "y": 60.5}}
+            })),
+        )
+        .expect("drag translates");
+        let Call::Browser(BrowserCliRequest::Act { request }) = drag else { panic!("drag is an act") };
+        assert_eq!(
+            request.action,
+            BrowserAutomationAction::Drag {
+                from: BrowserDragEnd::Element { reference: "f1:d.3".into() },
+                to: BrowserDragEnd::Point { x: 40.into(), y: serde_json::Number::from_f64(60.5).unwrap() },
+            }
+        );
+        assert_eq!(
+            translate("network", &args(json!({"tab_id": "t1", "limit": 10}))).expect("network"),
+            Call::Browser(BrowserCliRequest::NetworkList { browser_id: "t1".into(), limit: Some(10), clear: None })
+        );
+        assert_eq!(
+            translate("network_body", &args(json!({"tab_id": "t1", "request_id": "9.4", "max_bytes": 512})))
+                .expect("network body"),
+            Call::Browser(BrowserCliRequest::NetworkBody {
+                browser_id: "t1".into(),
+                request_id: "9.4".into(),
+                max_bytes: Some(512),
+            })
+        );
+        assert_eq!(
+            translate("viewport_set", &args(json!({"tab_id": "t1", "width": 390, "height": 844, "mobile": true})))
+                .expect("viewport"),
+            Call::Browser(BrowserCliRequest::ViewportSet {
+                browser_id: "t1".into(),
+                width: 390,
+                height: 844,
+                device_scale_factor: None,
+                mobile: Some(true),
+                touch: None,
+                user_agent: None,
+            })
+        );
+        let missing = translate("viewport_set", &args(json!({"tab_id": "t1", "width": 390})));
+        assert_eq!(missing.expect_err("height is required").code, BROWSER_CLI_REQUEST_INVALID);
+        assert_eq!(
+            translate("viewport_reset", &args(json!({"tab_id": "t1"}))).expect("reset"),
+            Call::Browser(BrowserCliRequest::ViewportReset { browser_id: "t1".into() })
+        );
     }
 
     #[test]

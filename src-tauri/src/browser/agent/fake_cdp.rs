@@ -22,9 +22,14 @@ pub enum Reply {
     Silent,
     /// The engine exits after reading the call.
     Exit,
+    /// CDP events the engine forwards (session, method, params), then the reply. The events are
+    /// read before the answer, as from a real engine that printed them first.
+    Events(Vec<(Option<String>, String, Value)>, Box<Reply>),
 }
 
-type Calls = Arc<Mutex<Vec<(String, Value)>>>;
+/// One recorded call: the child session it went to (`None` for the tab's own), method, params.
+type Call = (Option<String>, String, Value);
+type Calls = Arc<Mutex<Vec<Call>>>;
 
 /// One stand-in engine serving one tab. Dropping it stops the engine and forgets the tab.
 pub struct FakeCdp {
@@ -36,6 +41,14 @@ pub struct FakeCdp {
 impl FakeCdp {
     /// Starts an engine for the tab `name` (unique per test: engine state is process wide).
     pub fn start(name: &str, respond: impl Fn(&str, &Value) -> Reply + Send + Sync + 'static) -> Self {
+        Self::start_in_sessions(name, move |_, method, params| respond(method, params))
+    }
+
+    /// [`FakeCdp::start`] whose responder also sees the child session a call went to.
+    pub fn start_in_sessions(
+        name: &str,
+        respond: impl Fn(Option<&str>, &str, &Value) -> Reply + Send + Sync + 'static,
+    ) -> Self {
         let tab = format!("fake-cdp-{name}");
         let profile = format!("fake-cdp-profile-{name}");
         let calls: Calls = Arc::default();
@@ -44,19 +57,36 @@ impl FakeCdp {
             &profile,
             &[tab.as_str()],
             Arc::new(move |line: &str| {
-                let Some(EngineCommand::Devtools { tab, id, method, params }) = EngineCommand::parse(line) else {
-                    return Some(Vec::new());
+                let (tab, id, session, method, params) = match EngineCommand::parse(line) {
+                    Some(EngineCommand::Devtools { tab, id, method, params }) => (tab, id, None, method, params),
+                    Some(EngineCommand::SessionDevtools { tab, id, session, method, params }) => {
+                        (tab, id, Some(session), method, params)
+                    }
+                    _ => return Some(Vec::new()),
                 };
                 let params: Value = serde_json::from_str(&params).expect("CDP params are JSON");
-                recorded.lock().push((method.clone(), params.clone()));
-                let (ok, result) = match respond(&method, &params) {
+                recorded.lock().push((session.clone(), method.clone(), params.clone()));
+                let mut lines = Vec::new();
+                let mut reply = respond(session.as_deref(), &method, &params);
+                while let Reply::Events(events, next) = reply {
+                    for (session, method, params) in events {
+                        lines.push(
+                            Event::DevtoolsEvent { tab: tab.clone(), session, method, params: params.to_string() }
+                                .to_line(),
+                        );
+                    }
+                    reply = *next;
+                }
+                let (ok, result) = match reply {
                     Reply::Ok(result) => (true, result.to_string()),
                     Reply::Fail(message) => (false, json!({ "code": -32000, "message": message }).to_string()),
                     Reply::Raw(text) => (true, text.to_string()),
-                    Reply::Silent => return Some(Vec::new()),
+                    Reply::Silent => return Some(lines),
                     Reply::Exit => return None,
+                    Reply::Events(..) => unreachable!("unwrapped above"),
                 };
-                Some(vec![Event::Devtools { tab, id, ok, result }.to_line()])
+                lines.push(Event::Devtools { tab, id, ok, result }.to_line());
+                Some(lines)
             }),
         );
         Self { tab, profile, calls }
@@ -64,12 +94,22 @@ impl FakeCdp {
 
     /// Every call so far: method and params.
     pub fn calls(&self) -> Vec<(String, Value)> {
+        self.calls.lock().iter().map(|(_, method, params)| (method.clone(), params.clone())).collect()
+    }
+
+    /// Every call so far with the child session it went to.
+    pub fn calls_in_sessions(&self) -> Vec<(Option<String>, String, Value)> {
         self.calls.lock().clone()
     }
 
     /// The methods called so far, in order.
     pub fn methods(&self) -> Vec<String> {
-        self.calls.lock().iter().map(|(method, _)| method.clone()).collect()
+        self.calls.lock().iter().map(|(_, method, _)| method.clone()).collect()
+    }
+
+    /// Makes this stand-in announce `features` only, as an engine build that predates the rest.
+    pub fn set_features(&self, features: &[&str]) {
+        cef_engine::fake::set_features(&self.profile, features);
     }
 
     /// The `Runtime.evaluate` expressions sent so far, in order.
@@ -77,8 +117,8 @@ impl FakeCdp {
         self.calls
             .lock()
             .iter()
-            .filter(|(method, _)| method == "Runtime.evaluate")
-            .map(|(_, params)| params["expression"].as_str().unwrap_or_default().to_string())
+            .filter(|(_, method, _)| method == "Runtime.evaluate")
+            .map(|(_, _, params)| params["expression"].as_str().unwrap_or_default().to_string())
             .collect()
     }
 }

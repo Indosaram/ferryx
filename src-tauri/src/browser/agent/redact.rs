@@ -77,6 +77,38 @@ fn secret_parameter(name: &str) -> bool {
     .any(|needle| name.contains(needle))
 }
 
+/// Header names whose values are credentials or session state, never shown to an agent.
+const SECRET_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "x-auth-token",
+    "x-csrf-token",
+    "x-xsrf-token",
+];
+
+/// Request or response headers as an agent may see them: credential and cookie headers
+/// (any case) replaced by [`REDACTED`], every other value passed through [`redact_text`].
+pub fn redact_headers(headers: &serde_json::Map<String, serde_json::Value>) -> serde_json::Map<String, serde_json::Value> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let lower = name.to_ascii_lowercase();
+            let value = if SECRET_HEADERS.contains(&lower.as_str()) {
+                serde_json::Value::String(REDACTED.into())
+            } else {
+                match value {
+                    serde_json::Value::String(text) => serde_json::Value::String(redact_text(text).into_owned()),
+                    other => other.clone(),
+                }
+            };
+            (name.clone(), value)
+        })
+        .collect()
+}
+
 /// Redacts URL userinfo, secret-named query/fragment parameters and token-shaped text.
 pub fn redact_url(raw: &str) -> String {
     let Ok(mut url) = url::Url::parse(raw) else {
@@ -114,6 +146,21 @@ pub fn redact_url(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_and_cookie_headers_are_redacted_in_any_case() {
+        let headers: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
+            r#"{"Authorization":"Basic dXNlcjpwYXNz","cookie":"sid=abc","Set-Cookie":"sid=abc; HttpOnly",
+                "X-Api-Key":"k","Accept":"text/html","X-Trace":"Bearer abcdefghijklmnopqrstuv"}"#,
+        )
+        .unwrap();
+        let redacted = redact_headers(&headers);
+        for name in ["Authorization", "cookie", "Set-Cookie", "X-Api-Key"] {
+            assert_eq!(redacted[name], REDACTED, "{name}");
+        }
+        assert_eq!(redacted["Accept"], "text/html");
+        assert!(!redacted["X-Trace"].as_str().unwrap().contains("abcdefghijklmnop"));
+    }
 
     #[test]
     fn token_shaped_text_is_redacted_and_prose_is_kept() {

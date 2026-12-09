@@ -91,8 +91,14 @@ pub async fn eval_isolated(browser_id: &str, script: &str) -> Result<String, Bro
     }
 }
 
+/// A CDP event the tab's engine forwarded (child sessions, network log, drag data).
+pub fn on_devtools_event(browser_id: &str, session: Option<&str>, method: &str, params: &Value) {
+    super::cdp_automation::on_devtools_event(browser_id, session, method, params);
+}
+
 /// Drops the tab's cached world and capture records (tab closed).
 pub fn forget(browser_id: &str) {
+    super::cdp_automation::forget(browser_id);
     WORLDS.lock().remove(browser_id);
     ARMED.lock().retain(|(tab, _)| tab != browser_id);
     ARM_BACKOFF.lock().remove(browser_id);
@@ -353,6 +359,10 @@ pub async fn act_element(
     action: &BrowserAutomationAction,
     expect: &str,
 ) -> Result<(), BrowserError> {
+    // A ref of a cross-origin frame the host entered runs in that frame's own world.
+    if let Some((Some(key), inner)) = observe::action_reference(action).map(observe::split_frame_ref) {
+        return super::cdp_automation::act_in_frame(browser_id, key, inner, action, expect).await;
+    }
     let clicks = match action {
         BrowserAutomationAction::Click { .. } => Some(1),
         BrowserAutomationAction::Dblclick { .. } => Some(2),
@@ -428,6 +438,9 @@ pub async fn upload_file(
     expect: &str,
     staged_path: &str,
 ) -> Result<(), BrowserError> {
+    if observe::split_frame_ref(reference).0.is_some() {
+        return Err(BrowserError::AutomationUnsupported(super::limits::AutomationLimit::FrameUnsupported));
+    }
     let script = observe::resolve_file_input_script(reference, expect);
     let mut attempt = 0;
     let object_id = loop {

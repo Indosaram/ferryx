@@ -238,6 +238,10 @@ pub struct Admitted {
     pub fence: Option<ActFence>,
     /// A `tab close --index` resolved once at admission; see [`with_resolved_tab`].
     pub resolved_tab: Option<String>,
+    /// The paired local controller the request was admitted for. Its dispatch runs inside
+    /// [`ADMITTED_CONTROLLER`], so a request that reaches into an embedded frame checks that
+    /// frame's own origin grant ([`frame_origin_granted`]).
+    pub controller: Option<ControllerId>,
 }
 
 /// The controller session and tab lease an act was admitted under.
@@ -252,6 +256,30 @@ tokio::task_local! {
     /// Set while an admitted controller request runs, so every input it dispatches is
     /// rechecked against the authority it was admitted under.
     pub static ACT_FENCE: ActFence;
+}
+
+tokio::task_local! {
+    /// The paired local controller an admitted request runs for (see [`Admitted::controller`]).
+    pub static ADMITTED_CONTROLLER: ControllerId;
+}
+
+/// Whether the running request may reach a frame whose document is `url` with `scope`.
+///
+/// The tab's origin grant was checked at admission through the policy; an embedded frame of
+/// another origin needs its own grant on that origin, looked up here in the same registry. A
+/// desktop or token-only caller has no controller and was admitted with full authority, so it
+/// passes. An `about:blank` frame inherits its embedder and is admitted like a blank tab (any
+/// scope but eval).
+pub fn frame_origin_granted(url: &str, scope: GrantScope) -> bool {
+    let controller = ADMITTED_CONTROLLER
+        .try_with(|id| *id)
+        .ok()
+        .or_else(|| ACT_FENCE.try_with(|fence| fence.controller).ok());
+    let Some(controller) = controller else { return true };
+    if url.trim().eq_ignore_ascii_case("about:blank") && scope != GrantScope::Eval {
+        return true;
+    }
+    SERVICE.lock().state.has_grant(&controller, url, scope)
 }
 
 /// Rechecks, just before an act's side effect, that the controller it was admitted for is
@@ -401,6 +429,7 @@ fn decide(
         listing: authorization.obligations.contains(&Obligation::FilterToGranted).then_some(*id),
         fence: act_fence(state, principal, &authorization, tab.as_ref().map(|(browser_id, _)| browser_id.as_str())),
         resolved_tab: None,
+        controller: Some(*id),
     })
 }
 
@@ -1237,12 +1266,12 @@ mod tests {
         let attach = BrowserCliRequest::RemoteAttach { protocol_version: None };
         assert!(matches!(
             token_only_admission(&on, &attach),
-            Some(Admission::Allowed(Admitted { listing: None, fence: None, resolved_tab: None }))
+            Some(Admission::Allowed(Admitted { listing: None, fence: None, resolved_tab: None, controller: None }))
         ));
         let off = AgentSettings { require_pairing: false };
         assert!(matches!(
             token_only_admission(&off, &BrowserCliRequest::List),
-            Some(Admission::Allowed(Admitted { listing: None, fence: None, resolved_tab: None }))
+            Some(Admission::Allowed(Admitted { listing: None, fence: None, resolved_tab: None, controller: None }))
         ));
     }
 

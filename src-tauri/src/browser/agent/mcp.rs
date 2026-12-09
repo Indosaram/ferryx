@@ -40,6 +40,18 @@ fn tab_schema() -> Value {
     object_schema(json!({ "tab_id": { "type": "string", "description": "Browser tab id from browser_list" } }), &["tab_id"])
 }
 
+/// One end of an act `drag`: an observed element ref or a viewport point in CSS pixels.
+fn drag_end_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "ref": { "type": "string" },
+            "x": { "type": "number" },
+            "y": { "type": "number" },
+        },
+    })
+}
+
 fn wait_condition_schema() -> Value {
     json!({
         "type": "object",
@@ -93,7 +105,7 @@ fn catalog_tools() -> Vec<CatalogTool> {
                         "properties": {
                             "kind": {
                                 "type": "string",
-                                "enum": ["click", "dblclick", "hover", "focus", "check", "uncheck", "scroll_into_view", "select", "fill", "type", "keypress", "scroll"],
+                                "enum": ["click", "dblclick", "hover", "focus", "check", "uncheck", "scroll_into_view", "select", "fill", "type", "keypress", "scroll", "drag"],
                             },
                             "ref": { "type": "string" },
                             "value": { "type": "string" },
@@ -101,6 +113,8 @@ fn catalog_tools() -> Vec<CatalogTool> {
                             "key": { "type": "string" },
                             "x": { "type": "integer" },
                             "y": { "type": "integer" },
+                            "from": drag_end_schema(),
+                            "to": drag_end_schema(),
                         },
                         "required": ["kind"],
                     },
@@ -249,6 +263,50 @@ fn catalog_tools() -> Vec<CatalogTool> {
             "Capture a tab as a PNG image. Without `path` it is saved to the controller's agent screenshot folder with no approval; another path needs a file capability for that path",
             object_schema(json!({ "tab_id": { "type": "string" }, "path": { "type": "string" } }), &["tab_id"]),
         ),
+        (
+            ToolId::NetworkList,
+            "network",
+            "List a Chromium tab's recent requests (url, method, status, type, timing, size; credential headers and cookies redacted). Recording starts with the first call; needs a read grant, and a frame's requests its own origin's grant. System webview tabs are refused with reason system_webview",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "clear": { "type": "boolean" },
+                }),
+                &["tab_id"],
+            ),
+        ),
+        (
+            ToolId::NetworkBody,
+            "network_body",
+            "Read one logged response body by request id, capped at max_bytes (default 64 KiB, at most 1 MiB); needs an eval grant",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "request_id": { "type": "string" },
+                    "max_bytes": { "type": "integer", "minimum": 1, "maximum": 1048576 },
+                }),
+                &["tab_id", "request_id"],
+            ),
+        ),
+        (
+            ToolId::ViewportSet,
+            "viewport_set",
+            "Emulate a device in a Chromium tab: viewport size in CSS pixels, pixel ratio, mobile layout, touch input and optionally the user agent, until viewport_reset",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "width": { "type": "integer", "minimum": 1, "maximum": 10000 },
+                    "height": { "type": "integer", "minimum": 1, "maximum": 10000 },
+                    "device_scale_factor": { "type": "number", "exclusiveMinimum": 0, "maximum": 10 },
+                    "mobile": { "type": "boolean" },
+                    "touch": { "type": "boolean" },
+                    "user_agent": { "type": "string" },
+                }),
+                &["tab_id", "width", "height"],
+            ),
+        ),
+        (ToolId::ViewportReset, "viewport_reset", "End a Chromium tab's device emulation", tab_schema()),
     ]
 }
 
@@ -527,6 +585,10 @@ mod tests {
             "browser_request_capability",
             "browser_get_state",
             "browser_console",
+            "browser_network_list",
+            "browser_network_body",
+            "browser_viewport_set",
+            "browser_viewport_reset",
             "browser_cookies_read",
             "browser_storage_read",
             "browser_dialog_list",

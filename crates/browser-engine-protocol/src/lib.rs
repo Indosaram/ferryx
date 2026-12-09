@@ -11,6 +11,52 @@
 /// Marks an engine stdout line as a protocol event.
 pub const EVENT_PREFIX: &str = "@ferryx ";
 
+/// [`Event::Features`]: the engine runs [`Command::SessionDevtools`].
+pub const FEATURE_CDP_SESSIONS: &str = "cdp-sessions";
+/// [`Event::Features`]: the engine forwards [`FORWARDED_CDP_EVENTS`] as [`Event::DevtoolsEvent`].
+pub const FEATURE_CDP_EVENTS: &str = "cdp-events";
+/// Every feature this protocol version defines, in the order an engine announces them.
+pub const ENGINE_FEATURES: &[&str] = &[FEATURE_CDP_SESSIONS, FEATURE_CDP_EVENTS];
+
+/// The CDP events the engine forwards: child-session attach and detach (frames in other
+/// processes), the request lifecycle the agent's network log keeps, the drag data an agent drag
+/// intercepts, and calls of [`MEDIA_FALLBACK_BINDING`] (see [`is_forwarded_binding`]). Anything
+/// else stays in the engine, so a busy page cannot flood the pipe with events nobody reads.
+pub const FORWARDED_CDP_EVENTS: &[&str] = &[
+    "Target.attachedToTarget",
+    "Target.detachedFromTarget",
+    "Input.dragIntercepted",
+    "Network.requestWillBeSent",
+    "Network.responseReceived",
+    "Network.loadingFinished",
+    "Network.loadingFailed",
+    "Runtime.bindingCalled",
+];
+
+/// The page binding Ferryx's media probe calls when a Chromium tab cannot play a page's media
+/// (a codec this engine build lacks, or a refused DRM key system). The payload is the kind.
+pub const MEDIA_FALLBACK_BINDING: &str = "ferryxMediaUnsupported";
+
+/// Whether `method` is a CDP event the engine forwards ([`FORWARDED_CDP_EVENTS`]).
+pub fn is_forwarded_cdp_event(method: &str) -> bool {
+    FORWARDED_CDP_EVENTS.contains(&method)
+}
+
+/// Whether a `Runtime.bindingCalled` for the binding `name` is forwarded: only
+/// [`MEDIA_FALLBACK_BINDING`]. Every other binding (the vault's capture binding above all,
+/// whose payload carries a submitted password) stays in the engine.
+pub fn is_forwarded_binding(name: &str) -> bool {
+    name == MEDIA_FALLBACK_BINDING
+}
+
+/// A CDP session id as Chromium writes them (hex, upper case) or any other plain token: ASCII
+/// letters, digits, `-` and `_`, at most 128 bytes.
+pub fn is_cdp_session_id(session: &str) -> bool {
+    !session.is_empty()
+        && session.len() <= 128
+        && session.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 pub mod cookies;
 
 /// What a site asks to use. On the wire a comma-separated list of the names below.
@@ -164,6 +210,11 @@ pub enum Command {
     /// DevTools message API (no TCP port). `params` is a JSON object on one line; the answer
     /// is [`Event::Devtools`] with the same `id`.
     Devtools { tab: String, id: u32, method: String, params: String },
+    /// [`Command::Devtools`] sent to a flattened CDP child session of the tab (an out-of-process
+    /// iframe attached through `Target.setAutoAttach {flatten: true}`). Only an engine that
+    /// announced [`FEATURE_CDP_SESSIONS`] understands it; an older engine drops the line, so
+    /// Ferryx never sends it there. The answer is [`Event::Devtools`] with the same `id`.
+    SessionDevtools { tab: String, id: u32, session: String, method: String, params: String },
     /// Applies (then deletes) a staged cookie file, see [`cookies`]. Not tab scoped.
     ImportCookies { path: String },
     /// Password autofill: runs `script` in the tab's [`VAULT_WORLD_NAME`] isolated world of its
@@ -327,6 +378,13 @@ pub enum Event {
     /// The answer to [`Command::Devtools`]: `result` is the CDP result object on success, the
     /// CDP error object (or `{"message":...}` when the call could not be sent) otherwise.
     Devtools { tab: String, id: u32, ok: bool, result: String },
+    /// A CDP event from the tab's DevTools session (`session` `None`) or one of its flattened
+    /// child sessions. Only the methods in [`FORWARDED_CDP_EVENTS`] are forwarded, and only by an
+    /// engine that announced [`FEATURE_CDP_EVENTS`].
+    DevtoolsEvent { tab: String, session: Option<String>, method: String, params: String },
+    /// What this engine build supports beyond the base protocol, printed once before any other
+    /// event. An engine that predates it prints none, which reads as no features.
+    Features { names: Vec<String> },
     /// A login form was submitted in the tab's top frame: `payload` is the JSON that
     /// [`VAULT_CAPTURE_SCRIPT`] posted from its isolated world (`v`, `kind`, `origin`,
     /// `username`, `password`). Page script cannot reach that world's binding.
@@ -747,6 +805,9 @@ impl Command {
             Self::Devtools { tab, id, method, params } => {
                 format!("devtools {tab} {id} {method} {}", one_line(params))
             }
+            Self::SessionDevtools { tab, id, session, method, params } => {
+                format!("sdevtools {tab} {id} {session} {method} {}", one_line(params))
+            }
             Self::ImportCookies { path } => format!("import-cookies {}", one_line(path)),
             Self::Fill { tab, script } => format!("fill {tab} {}", one_line(script)),
             Self::Focus { tab, address } => format!("focus {tab} {}", flag(*address)),
@@ -861,6 +922,19 @@ impl Command {
                     tab: parts[0].to_string(),
                     id: parts[1].parse().ok()?,
                     method: parts[2].to_string(),
+                    params: if params.is_empty() { "{}".to_string() } else { params.to_string() },
+                })
+            }
+            "sdevtools" => {
+                let (parts, params) = fields(rest, 4)?;
+                if !is_cdp_session_id(parts[2]) {
+                    return None;
+                }
+                Some(Self::SessionDevtools {
+                    tab: parts[0].to_string(),
+                    id: parts[1].parse().ok()?,
+                    session: parts[2].to_string(),
+                    method: parts[3].to_string(),
                     params: if params.is_empty() { "{}".to_string() } else { params.to_string() },
                 })
             }
@@ -988,6 +1062,12 @@ impl Event {
             Self::Devtools { tab, id, ok, result } => {
                 format!("devtools {tab} {id} {} {}", flag(*ok), one_line(result))
             }
+            Self::DevtoolsEvent { tab, session, method, params } => format!(
+                "devtools-event {tab} {} {method} {}",
+                session.as_deref().unwrap_or("-"),
+                one_line(params)
+            ),
+            Self::Features { names } => format!("features {}", names.join(",")),
             Self::FormSubmitted { tab, payload } => format!("form {tab} {}", one_line(payload)),
             Self::Extensions { id, ok, result } => format!("extensions {id} {} {}", flag(*ok), one_line(result)),
             Self::Challenge { tab, request, kind, host, realm, detail } => format!(
@@ -1154,6 +1234,23 @@ impl Event {
                     result: result.to_string(),
                 })
             }
+            "devtools-event" => {
+                let (parts, params) = fields(rest, 3)?;
+                let session = match parts[1] {
+                    "-" => None,
+                    session if is_cdp_session_id(session) => Some(session.to_string()),
+                    _ => return None,
+                };
+                Some(Self::DevtoolsEvent {
+                    tab: parts[0].to_string(),
+                    session,
+                    method: parts[2].to_string(),
+                    params: if params.is_empty() { "{}".to_string() } else { params.to_string() },
+                })
+            }
+            "features" => Some(Self::Features {
+                names: rest.split(',').filter(|name| !name.is_empty()).map(str::to_string).collect(),
+            }),
             "form" => {
                 let (parts, payload) = fields(rest, 1)?;
                 Some(Self::FormSubmitted { tab: parts[0].to_string(), payload: payload.to_string() })
@@ -1235,6 +1332,13 @@ mod tests {
                 id: 42,
                 method: "Runtime.evaluate".into(),
                 params: r#"{"expression":"document.title + ' x'","returnByValue":true}"#.into(),
+            },
+            Command::SessionDevtools {
+                tab: tab.clone(),
+                id: 43,
+                session: "8E3C0D4F9A2B".into(),
+                method: "Runtime.evaluate".into(),
+                params: r#"{"expression":"1","contextId":7}"#.into(),
             },
             Command::ImportCookies { path: "/data/browser-cef/default/ferryx import.tsv".into() },
             Command::Focus { tab: tab.clone(), address: true },
@@ -1369,6 +1473,20 @@ mod tests {
                 result: r#"{"result":{"type":"string","value":"a b"}}"#.into(),
             },
             Event::Devtools { tab: tab.clone(), id: 10, ok: false, result: r#"{"message":"no browser"}"#.into() },
+            Event::DevtoolsEvent {
+                tab: tab.clone(),
+                session: None,
+                method: "Network.requestWillBeSent".into(),
+                params: r#"{"requestId":"1.2","request":{"url":"https://a.test/x y"}}"#.into(),
+            },
+            Event::DevtoolsEvent {
+                tab: tab.clone(),
+                session: Some("A1B2C3".into()),
+                method: "Target.attachedToTarget".into(),
+                params: r#"{"sessionId":"D4","targetInfo":{"type":"iframe"}}"#.into(),
+            },
+            Event::Features { names: ENGINE_FEATURES.iter().map(|name| name.to_string()).collect() },
+            Event::Features { names: Vec::new() },
             Event::Challenge {
                 tab: tab.clone(),
                 request: 5,
@@ -1617,6 +1735,30 @@ mod tests {
         );
         assert_eq!(Command::parse("devtools b1 x Page.enable {}"), None);
         assert_eq!(Event::parse("@ferryx devtools b1 3 2 {}"), None);
+    }
+
+    #[test]
+    fn session_calls_and_events_refuse_a_session_id_that_is_not_a_plain_token() {
+        assert_eq!(
+            Command::parse("sdevtools b1 3 S-1 Page.getFrameTree"),
+            Some(Command::SessionDevtools {
+                tab: "b1".into(),
+                id: 3,
+                session: "S-1".into(),
+                method: "Page.getFrameTree".into(),
+                params: "{}".into(),
+            })
+        );
+        assert_eq!(Command::parse(r#"sdevtools b1 3 a"b Page.enable {}"#), None);
+        assert_eq!(Event::parse(r#"@ferryx devtools-event b1 {x} Network.loadingFinished {}"#), None);
+        assert!(!is_cdp_session_id(&"a".repeat(129)));
+        assert!(is_forwarded_cdp_event("Network.responseReceived"));
+        assert!(!is_forwarded_cdp_event("Network.dataReceived"));
+        assert!(!is_forwarded_cdp_event("Runtime.consoleAPICalled"));
+        assert!(is_forwarded_binding(MEDIA_FALLBACK_BINDING));
+        assert!(!is_forwarded_binding(VAULT_BINDING_NAME));
+        // An engine that predates features prints none; an empty line is no features.
+        assert_eq!(Event::parse("@ferryx features"), Some(Event::Features { names: Vec::new() }));
     }
 
     #[test]

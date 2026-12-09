@@ -1146,8 +1146,14 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
         .filter(|window| crate::window_registry::is_app_window_label(window.label()))
         .or_else(|| crate::window_registry::focused_window(app));
 
+    // A site the user moved to the system engine (it needs codecs Chromium lacks) stays there; a
+    // named profile on macOS exists only in Chromium, so it keeps the engine.
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    let cef_engine_dir = if !is_popup {
+    let site_on_system = !(cfg!(target_os = "macos") && request.profile.as_ref().is_some_and(BrowserProfileId::is_named))
+        && crate::browser::codec_fallback::site_engine(app, &request.url).await
+            == Some(crate::browser::BrowserEngine::System);
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    let cef_engine_dir = if !is_popup && !site_on_system {
         engine_data_dir(app)
             .ok()
             .and_then(|data| crate::browser::cef_engine::engine_dir(&data))
@@ -2079,6 +2085,9 @@ fn cef_event_sink<R: tauri::Runtime>(
         let (browser_id, update) = match event {
             Event::Created { tab, .. } => {
                 cef_engine::repaint(&tab);
+                // Every new engine browser (an open, a reopen, a restarted engine) gets the probe
+                // that offers the system engine when its media cannot play.
+                tauri::async_runtime::spawn(async move { crate::browser::codec_fallback::arm_engine_tab(&tab).await });
                 return;
             }
             Event::Address { tab, url } => {
@@ -2183,6 +2192,18 @@ fn cef_event_sink<R: tauri::Runtime>(
             }
             Event::FormSubmitted { tab, payload } => {
                 crate::ipc::browser_vault::handle_form_submitted(&app, &manager, &tab, &payload);
+                return;
+            }
+            Event::DevtoolsEvent { tab, method, params, .. } if method == "Runtime.bindingCalled" => {
+                let kind = serde_json::from_str(&params)
+                    .ok()
+                    .and_then(|params| crate::browser::codec_fallback::parse_binding_call(&params));
+                if let Some(kind) = kind {
+                    let _ = app.emit(
+                        crate::browser::codec_fallback::BROWSER_MEDIA_UNSUPPORTED_EVENT,
+                        crate::browser::codec_fallback::BrowserMediaUnsupported { browser_id: tab, kind },
+                    );
+                }
                 return;
             }
             _ => return,
@@ -4996,7 +5017,8 @@ pub async fn browser_automation_snapshot<R: tauri::Runtime>(
     // DevTools API, a system webview tab directly.
     let isolated = page::agent_world_isolated(&browser_id);
     let raw = page::eval_agent(&app, manager, &browser_id, observe::observe_script(isolated)).await?;
-    let observation = observe::parse_observation(&raw)?;
+    let mut observation = observe::parse_observation(&raw)?;
+    let frames = page::complete_frames(&browser_id, &mut observation, None).await;
     // The record is bound to the generation read before the observe: a navigation in between
     // makes it stale instead of pairing refs with the next document.
     manager.record_observed_refs(
@@ -5025,8 +5047,7 @@ pub async fn browser_automation_snapshot<R: tauri::Runtime>(
             })
             .collect(),
         truncated: observation.truncated,
-        frames: observation
-            .frames
+        frames: frames
             .into_iter()
             .map(|mut frame| {
                 frame.title = redact::redact_text(&frame.title).into_owned();
@@ -5121,6 +5142,26 @@ pub async fn browser_automation_act<R: tauri::Runtime>(
     let expect = observe::action_reference(&request.action)
         .map(|reference| manager.observed_ref(&request.browser_id, request.generation, reference))
         .transpose()?;
+    // A drag names up to two refs, each held to this generation's observe like any other.
+    let drag = match &request.action {
+        BrowserAutomationAction::Drag { from, to } => {
+            manager.assert_automation_generation(&request.browser_id, request.generation)?;
+            let end = |end: &crate::browser::model::BrowserDragEnd| -> Result<page::DragEnd, IpcError> {
+                Ok(match end {
+                    crate::browser::model::BrowserDragEnd::Element { reference } => page::DragEnd::Element {
+                        expect: manager.observed_ref(&request.browser_id, request.generation, reference)?,
+                        reference: reference.clone(),
+                    },
+                    crate::browser::model::BrowserDragEnd::Point { x, y } => page::DragEnd::Point {
+                        x: x.as_f64().unwrap_or(f64::NAN),
+                        y: y.as_f64().unwrap_or(f64::NAN),
+                    },
+                })
+            };
+            Some((end(from)?, end(to)?))
+        }
+        _ => None,
+    };
     // A postcondition the page already shows says nothing about this act: it is sampled
     // first, and such an act reports no `applied` at all instead of a false success.
     let already = match &postcondition {
@@ -5130,9 +5171,10 @@ pub async fn browser_automation_act<R: tauri::Runtime>(
         }
         None => false,
     };
-    match expect {
-        Some(expect) => page::act_element(&app, manager, &request.browser_id, &request.action, &expect).await?,
-        None => dispatch_untargeted_act(&app, manager, &request).await?,
+    match (expect, drag) {
+        (Some(expect), _) => page::act_element(&app, manager, &request.browser_id, &request.action, &expect).await?,
+        (None, Some((from, to))) => page::drag(&request.browser_id, &from, &to).await?,
+        (None, None) => dispatch_untargeted_act(&app, manager, &request).await?,
     }
     let applied = match postcondition {
         Some(_) if already => None,
