@@ -4,6 +4,11 @@
 //! the backup on the next load. All functions do blocking file I/O: call them through
 //! `crate::ipc::run_blocking`.
 //!
+//! Sync: every bookmark and folder keeps a GUID (`id`), `updatedAt` and the writing `deviceId`
+//! (empty = written on this device), and a delete leaves a [`BookmarkTombstone`], so
+//! `browser::sync` can merge per record with last-writer-wins. Store version 2 added these
+//! fields; a version-1 file loads unchanged and gets `updatedAt = createdAt`.
+//!
 //! Import lane contract: [`BookmarkStore::import`] takes plain [`ImportedBookmark`] values (title,
 //! url, folder path) and creates the folders by name under the chosen root.
 
@@ -16,7 +21,10 @@ pub const BAR_ROOT: &str = "bar";
 /// The "Other bookmarks" root.
 pub const OTHER_ROOT: &str = "other";
 
-const STORE_VERSION: u32 = 1;
+const STORE_VERSION: u32 = 2;
+/// Tombstones older than this are dropped on save. A device offline for longer can bring a
+/// deleted bookmark back; see `docs/browser/SYNC.md`.
+pub const TOMBSTONE_RETENTION_MS: i64 = 90 * 86_400_000;
 const FILE_NAME: &str = "bookmarks.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +35,12 @@ pub struct BookmarkFolder {
     pub parent_id: String,
     pub position: u32,
     pub created_at: i64,
+    /// Last change in ms; 0 only in a version-1 file before migration.
+    #[serde(default)]
+    pub updated_at: i64,
+    /// Device that made the last change; empty when it was this device.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +52,20 @@ pub struct Bookmark {
     pub parent_id: String,
     pub position: u32,
     pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device_id: String,
+}
+
+/// A deleted bookmark or folder, kept so the delete reaches other devices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookmarkTombstone {
+    pub id: String,
+    pub deleted_at: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device_id: String,
 }
 
 /// The whole store as the UI reads it.
@@ -50,6 +78,29 @@ pub struct BookmarkTree {
     pub folders: Vec<BookmarkFolder>,
     #[serde(default)]
     pub bookmarks: Vec<Bookmark>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tombstones: Vec<BookmarkTombstone>,
+}
+
+impl BookmarkTree {
+    /// Brings a version-1 tree up to version 2 in memory: every record gets `updatedAt` from
+    /// its `createdAt`. Nothing is dropped. Returns whether anything changed.
+    pub fn migrate(&mut self) -> bool {
+        let mut changed = false;
+        for folder in &mut self.folders {
+            if folder.updated_at == 0 {
+                folder.updated_at = folder.created_at;
+                changed = true;
+            }
+        }
+        for mark in &mut self.bookmarks {
+            if mark.updated_at == 0 {
+                mark.updated_at = mark.created_at;
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
 /// One bookmark handed over by an importer: `folder_path` names nested folders under the root
@@ -152,7 +203,14 @@ impl BookmarkStore {
             }
             (BookmarkTree::default(), LoadOutcome::ResetCorrupt)
         };
+        let mut tree = tree;
+        tree.migrate();
         (Self { path, tree }, outcome)
+    }
+
+    /// Replaces the whole tree (sync applies a merged tree this way). Call [`Self::save`] after.
+    pub fn replace_tree(&mut self, tree: BookmarkTree) {
+        self.tree = tree;
     }
 
     pub fn tree(&self) -> &BookmarkTree {
@@ -162,6 +220,8 @@ impl BookmarkStore {
     /// Atomic save: temp file + rename, with the previous good file kept as the backup.
     pub fn save(&mut self) -> Result<(), BookmarkError> {
         self.tree.version = STORE_VERSION;
+        let cutoff = now_ms().saturating_sub(TOMBSTONE_RETENTION_MS);
+        self.tree.tombstones.retain(|tombstone| tombstone.deleted_at >= cutoff);
         let parent = self.path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
         std::fs::create_dir_all(&parent)?;
         let bytes = serde_json::to_vec_pretty(&self.tree)?;
@@ -201,19 +261,31 @@ impl BookmarkStore {
                     .map(|b| (b.position, b.id.clone(), false)),
             )
             .collect();
-        items.sort_by_key(|(position, ..)| *position);
+        // Ties (two devices inserting at one position) break by id, so every device agrees.
+        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         items.into_iter().map(|(_, id, folder)| (id, folder)).collect()
     }
 
+    /// Writes `order` as the children of `parent_id`. Only records whose parent or position
+    /// actually changes are stamped, so a move syncs as the few records it touched.
     fn renumber(&mut self, parent_id: &str, order: &[String]) {
+        let now = now_ms();
         for (index, id) in order.iter().enumerate() {
             let position = u32::try_from(index).unwrap_or(u32::MAX);
             if let Some(folder) = self.tree.folders.iter_mut().find(|f| &f.id == id) {
-                folder.parent_id = parent_id.to_string();
-                folder.position = position;
+                if folder.parent_id != parent_id || folder.position != position {
+                    folder.parent_id = parent_id.to_string();
+                    folder.position = position;
+                    folder.updated_at = now;
+                    folder.device_id.clear();
+                }
             } else if let Some(mark) = self.tree.bookmarks.iter_mut().find(|b| &b.id == id) {
-                mark.parent_id = parent_id.to_string();
-                mark.position = position;
+                if mark.parent_id != parent_id || mark.position != position {
+                    mark.parent_id = parent_id.to_string();
+                    mark.position = position;
+                    mark.updated_at = now;
+                    mark.device_id.clear();
+                }
             }
         }
     }
@@ -224,13 +296,16 @@ impl BookmarkStore {
             return Err(BookmarkError::NotFound(parent_id.to_string()));
         }
         let title = title.trim();
+        let now = now_ms();
         let bookmark = Bookmark {
             id: uuid::Uuid::new_v4().to_string(),
             title: if title.is_empty() { url.clone() } else { title.to_string() },
             url,
             parent_id: parent_id.to_string(),
             position: self.next_position(parent_id),
-            created_at: now_ms(),
+            created_at: now,
+            updated_at: now,
+            device_id: String::new(),
         };
         self.tree.bookmarks.push(bookmark.clone());
         Ok(bookmark)
@@ -244,12 +319,15 @@ impl BookmarkStore {
         if !self.parent_exists(parent_id) {
             return Err(BookmarkError::NotFound(parent_id.to_string()));
         }
+        let now = now_ms();
         let folder = BookmarkFolder {
             id: uuid::Uuid::new_v4().to_string(),
             name: name.to_string(),
             parent_id: parent_id.to_string(),
             position: self.next_position(parent_id),
-            created_at: now_ms(),
+            created_at: now,
+            updated_at: now,
+            device_id: String::new(),
         };
         self.tree.folders.push(folder.clone());
         Ok(folder)
@@ -257,9 +335,14 @@ impl BookmarkStore {
 
     /// Renames a folder or edits a bookmark's title and/or url.
     pub fn update(&mut self, id: &str, title: Option<&str>, url: Option<&str>) -> Result<(), BookmarkError> {
+        let now = now_ms();
         if let Some(folder) = self.tree.folders.iter_mut().find(|f| f.id == id) {
             if let Some(name) = title.map(str::trim).filter(|name| !name.is_empty()) {
-                folder.name = name.to_string();
+                if folder.name != name {
+                    folder.name = name.to_string();
+                    folder.updated_at = now;
+                    folder.device_id.clear();
+                }
             }
             return Ok(());
         }
@@ -270,11 +353,16 @@ impl BookmarkStore {
             .iter_mut()
             .find(|b| b.id == id)
             .ok_or_else(|| BookmarkError::NotFound(id.to_string()))?;
+        let before = (mark.title.clone(), mark.url.clone());
         if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
             mark.title = title.to_string();
         }
         if let Some(url) = url {
             mark.url = url;
+        }
+        if (mark.title.clone(), mark.url.clone()) != before {
+            mark.updated_at = now;
+            mark.device_id.clear();
         }
         Ok(())
     }
@@ -324,8 +412,10 @@ impl BookmarkStore {
 
     /// Deletes a bookmark, or a folder with everything inside it.
     pub fn delete(&mut self, id: &str) -> Result<(), BookmarkError> {
+        let now = now_ms();
         if let Some(index) = self.tree.bookmarks.iter().position(|b| b.id == id) {
             self.tree.bookmarks.remove(index);
+            self.bury(id, now);
             return Ok(());
         }
         if !self.tree.folders.iter().any(|f| f.id == id) {
@@ -338,9 +428,24 @@ impl BookmarkStore {
             .filter(|f| self.is_descendant_or_self(&f.id, id))
             .map(|f| f.id.clone())
             .collect();
+        let doomed_marks: Vec<String> = self
+            .tree
+            .bookmarks
+            .iter()
+            .filter(|b| doomed.contains(&b.parent_id))
+            .map(|b| b.id.clone())
+            .collect();
         self.tree.folders.retain(|f| !doomed.contains(&f.id));
         self.tree.bookmarks.retain(|b| !doomed.contains(&b.parent_id));
+        for gone in doomed.iter().chain(&doomed_marks) {
+            self.bury(gone, now);
+        }
         Ok(())
+    }
+
+    fn bury(&mut self, id: &str, now: i64) {
+        self.tree.tombstones.retain(|tombstone| tombstone.id != id);
+        self.tree.tombstones.push(BookmarkTombstone { id: id.to_string(), deleted_at: now, device_id: String::new() });
     }
 
     /// Bookmarks whose title or url contains every whitespace-separated term (case-insensitive).

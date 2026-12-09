@@ -1986,6 +1986,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
             )?;
             ipc::native_menu::register_menu_event_forwarder(app.handle());
             crate::browser::download::register_download_event_forwarder(app.handle());
+            ipc::browser_sync::start_sync_loop(app.handle().clone());
             start_remote_event_bridge(app.handle().clone(), Arc::clone(&bridge_daemon_client));
             // P10/P11: schedule the ambiguous-close and pending-create reapers
             // for the whole app lifetime. Both run their first pass immediately
@@ -2469,6 +2470,18 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         dag_unwatch_project,
         dag_discover_watch_roots,
         ipc::browser_library::cmd_browser_bookmarks_get,
+        ipc::browser_sync::cmd_browser_sync_status,
+        ipc::browser_sync::cmd_browser_sync_devices,
+        ipc::browser_sync::cmd_browser_sync_enable,
+        ipc::browser_sync::cmd_browser_sync_disable,
+        ipc::browser_sync::cmd_browser_sync_recover,
+        ipc::browser_sync::cmd_browser_sync_reset_key,
+        ipc::browser_sync::cmd_browser_sync_recovery_secret,
+        ipc::browser_sync::cmd_browser_sync_now,
+        ipc::browser_sync::cmd_browser_sync_remove_device,
+        ipc::browser_sync::cmd_browser_sync_publish_tabs,
+        ipc::browser_sync::cmd_browser_sync_publish_settings,
+        ipc::browser_sync::cmd_browser_sync_remote_tabs,
         ipc::browser_library::cmd_browser_bookmark_add,
         ipc::browser_library::cmd_browser_bookmark_folder_create,
         ipc::browser_library::cmd_browser_bookmark_update,

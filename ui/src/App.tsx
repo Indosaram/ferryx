@@ -53,6 +53,7 @@ import { loadBrowserSettings, newBrowserTabUrl } from "./lib/browserSettings";
 import { BROWSER_SHORTCUT_EVENT, browserActivityModeIndex, browserTabIdForBrowserId, closeBrowser, declineNativePopup, isSupersededBrowserClose, pendingBrowserCreate, navigateBrowser, onBrowserLinkClicked, onBrowserNewWindowOffer, onBrowserOpenRequested, onBrowserPopupCloseRequested, onBrowserSessionCreated, onBrowserShortcutRequested, onBrowserTabSwitch, dismissNewWindowOffer, openExternalScheme, openExternalUrl, popupOpenerLink, reportBrowserAdoption, browserTabSelectIndex, browserWorkspaceSelectIndex, type BrowserCloseRequestedPayload, type BrowserReloadOptions, type BrowserShortcutAction, type BrowserShortcutDomEvent } from "./lib/browserTauri";
 import { startInboundUrlDelivery } from "./lib/inboundUrls";
 import { printBrowser, stepBrowserZoom } from "./lib/browserSystem";
+import { startBrowserSyncBridge } from "./lib/browserSync";
 import { browserTabNavigation } from "./lib/browserTabNavigation";
 import { useBrowserLibrarySync } from "./lib/browserLibrarySync";
 import { listen } from "@tauri-apps/api/event";
@@ -743,6 +744,12 @@ export function App() {
 
   useEffect(() => {
     if (isNativeRuntime && isPrimary) void maybeShowWindowsStoreMigrationNotice();
+  }, [isNativeRuntime, isPrimary]);
+
+  useEffect(() => {
+    if (isNativeRuntime && isPrimary) {
+      return startBrowserSyncBridge((error) => console.warn("browser sync bridge", error));
+    }
   }, [isNativeRuntime, isPrimary]);
 
   useEffect(() => {

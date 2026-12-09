@@ -43,6 +43,8 @@ pub mod snapshot_source;
 #[cfg(test)]
 mod snapshot_source_tests;
 pub mod state_cookies;
+// End-to-end encrypted sync of bookmarks, history, open tabs and settings.
+pub mod sync;
 // Downloads, print, find, zoom, file chooser and page notifications (both engines).
 pub mod system;
 #[cfg(all(test, feature = "desktop"))]

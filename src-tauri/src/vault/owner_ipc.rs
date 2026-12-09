@@ -631,6 +631,8 @@ fn is_device_sync_method(method: &str) -> bool {
             | "devices.remove"
             | "device.sync_snapshot"
             | "device.sync_apply"
+            | "browser_sync.seal_key"
+            | "browser_sync.unseal_key"
     )
 }
 
@@ -780,8 +782,51 @@ fn dispatch_device_sync(
             serde_json::to_value(merged)
                 .map_err(|_| VaultBrokerError::DeviceSync(DeviceSyncError::InvalidRecord).into())
         }
+        "browser_sync.seal_key" | "browser_sync.unseal_key" => {
+            let devices = store
+                .list_devices()
+                .map_err(|_| VaultBrokerError::DeviceSync(DeviceSyncError::Store))?;
+            dispatch_browser_sync_key(&identity, &devices, method, params)
+        }
         _ => Err(VaultBrokerError::Unavailable.into()),
     }
+}
+
+/// Seals the browser sync key to the approved vault devices, or opens a copy sealed to this
+/// one. See `vault::browser_sync_keys` for why the vault device trust is the transport.
+fn dispatch_browser_sync_key(
+    identity: &Identity,
+    devices: &[keyferryx_core::store::Device],
+    method: &str,
+    params: &Value,
+) -> OwnerResult {
+    use super::browser_sync_keys::{seal_for_devices, unseal, SealedSyncKey, SYNC_KEY_LEN};
+    let invalid = || VaultBrokerError::DeviceSync(DeviceSyncError::InvalidRecord);
+    let account_id = string_param(params, "accountId", "account_id")?;
+    let refusal = |error: super::browser_sync_keys::SealedKeyError| {
+        OwnerError::Ipc(
+            IpcError::new(IpcErrorCode::InvalidArgument, error.to_string())
+                .with_details(json!({ "reason": error.code() })),
+        )
+    };
+    if method == "browser_sync.seal_key" {
+        let key_id = string_param(params, "keyId", "key_id")?;
+        let raw = zeroize::Zeroizing::new(
+            BASE64
+                .decode(string_param(params, "keyB64", "key_b64")?)
+                .map_err(|_| invalid())?,
+        );
+        let key: &[u8; SYNC_KEY_LEN] = raw.as_slice().try_into().map_err(|_| invalid())?;
+        let sealed = seal_for_devices(identity, devices, account_id, key_id, key).map_err(refusal)?;
+        return Ok(json!({ "sealed": sealed }));
+    }
+    let sealed: SealedSyncKey = params
+        .get("sealed")
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .ok_or_else(invalid)?;
+    let key = unseal(identity, devices, account_id, &sealed).map_err(refusal)?;
+    Ok(json!({ "keyB64": BASE64.encode(*key), "keyId": sealed.key_id }))
 }
 
 fn settings_join_row(pending: PendingDeviceJoin) -> Value {
