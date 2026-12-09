@@ -10,7 +10,7 @@ use crate::ipc::browser::{
     browser_get_dialogs, browser_handle_dialog, browser_set_dialog_policy, close_browser_session,
     create_browser_session, focus_browser_session, highlight_browser_session,
     highlight_browser_session_with_duration, identify_browser_session, navigate_browser_session,
-    navigate_browser_session_with_context,
+    navigate_browser_session_with_context, present_browser_session_window,
 };
 use crate::ipc::error::{IpcError, IpcErrorCode};
 use serde::{Deserialize, Serialize};
@@ -3288,7 +3288,10 @@ async fn execute_request<R: tauri::Runtime>(
                 }
             };
 
-            if let Err(error) = focus_browser_session(app, manager, &session.browser_id, false) {
+            // Which page view is on screen is the GUI's call: it shows this tab and hides the one
+            // it was showing in one handoff. Revealing the tab here as well left both on screen
+            // whenever the GUI drew the tab somewhere else (or could not draw it at all).
+            if let Err(error) = present_browser_session_window(app, manager, &session.browser_id) {
                 return error_response(error);
             }
 
@@ -7118,7 +7121,8 @@ mod tests {
     #[tokio::test]
     async fn tab_switch_reports_a_failed_focus_instead_of_a_silent_success() {
         // Given a registered tab whose webview does not exist, when the CLI switches to it, then
-        // the focus failure reaches the caller as a structured error, not as a successful switch.
+        // the failure to raise its window reaches the caller as a structured error, not as a
+        // successful switch.
         let app = tauri::test::mock_builder()
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("mock app");
@@ -7199,6 +7203,49 @@ mod tests {
         assert!(calls[0].1["source"].as_str().unwrap_or_default().contains("__ferryxDialogCapture"));
         crate::browser::cef_engine::fake::remove("cli-arms-profile");
         crate::browser::agent::cef_backend::forget("cli-arms");
+    }
+
+    #[tokio::test]
+    async fn tab_switch_leaves_showing_the_page_view_to_the_gui() {
+        // Given a background tab whose page view is hidden, when the CLI switches to it, then the
+        // switch succeeds without revealing that page view itself: the GUI shows it in the same
+        // handoff that hides the page it was showing, so both are never on screen together.
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        let state = manager
+            .register_session(CreateBrowserRequest {
+                browser_id: Some("tab-switch-background".into()),
+                workspace_id: None,
+                worktree_path: None,
+                url: "https://example.com/".into(),
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(false),
+            })
+            .expect("register session");
+        let _webview =
+            tauri::WebviewWindowBuilder::new(&app, &state.webview_label, Default::default())
+                .build()
+                .expect("mock webview");
+
+        let response = execute_request(
+            app.handle(),
+            &manager,
+            BrowserCliRequest::TabSwitch {
+                browser_id: Some("tab-switch-background".into()),
+                index: None,
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(response, BrowserCliResponse::TabSwitched { .. }),
+            "expected a switch, got {response:?}"
+        );
+        assert!(!manager
+            .is_visible("tab-switch-background")
+            .expect("session stays registered"));
     }
 
     #[tokio::test]
