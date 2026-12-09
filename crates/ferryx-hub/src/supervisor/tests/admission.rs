@@ -28,7 +28,7 @@ use crate::lanes::state::{set_pane, transition, LaneStatus};
 use crate::supervisor::admission::{
     adopt_work, handle_message, is_ordinary_question, submit_work, ActorContext, AdmittedWork,
     AdoptWork, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork, LEGACY_GOAL_OFF,
-    LEGACY_LANE_LIVE, LEGACY_TERMS_CHANGED, SCOPE_NEEDS_OWNER, WORKER_CONTRACT,
+    LEGACY_LANE_LIVE, LEGACY_TERMS_CHANGED, SCOPE_NEEDS_OWNER, SUPERVISOR_GOAL_LIVE, WORKER_CONTRACT,
 };
 use crate::supervisor::dispatcher::{
     DispatchResult, Dispatcher, DISPATCH_FAILED, GRANT_REVOKED, OWNER_APPROVAL_REQUIRED,
@@ -2215,4 +2215,71 @@ async fn an_adopted_lanes_worktree_is_never_removed_by_a_legacy_close() {
     );
     assert_eq!(tree_state().await, "registered");
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// One Slack-style binding of the owner's supervisor; `thread` empty binds the whole channel.
+async fn bound_actor_factory(pool: &SqlitePool, channel: &str, thread: &str) -> String {
+    let identity = identity_of(pool, OWNER).await.unwrap().unwrap();
+    let address = crate::supervisor::ChannelAddress {
+        provider: ChannelProvider::Slack,
+        workspace_id: "T1".into(),
+        account_id: "UBOT".into(),
+        channel_id: channel.into(),
+        thread_id: thread.into(),
+        owner_principal: OWNER.into(),
+    };
+    crate::supervisor::bind_channel(pool, &identity.supervisor_id, &address, None, None)
+        .await
+        .unwrap()
+        .binding_id
+}
+
+fn bound(binding_id: &str, message_id: &str, body: &str) -> ActorContext {
+    ActorContext {
+        channel_binding_id: Some(binding_id.to_owned()),
+        ..actor(message_id, body)
+    }
+}
+
+/// Plan todo 15: a second submit in a bound thread whose goal still runs is refused
+/// `SUPERVISOR_GOAL_LIVE` with that goal's id (the engine sends it as a correction instead);
+/// the first message's replay still answers its goal; a thread-less binding never refuses; and
+/// once the thread's goal is completed, a new submit there is admitted as new work.
+#[tokio::test]
+async fn a_second_submit_in_a_bound_thread_with_live_work_names_the_running_goal() {
+    let pool = owner_pool().await;
+    let thread = bound_actor_factory(&pool, "C1", "1700.000001").await;
+    let first = admitted(submit_work(&pool, &bound(&thread, "C1/1", BODY), &work()).await.unwrap());
+    let goal_id = first.receipt.goal_id.clone();
+
+    let refused = submit_work(&pool, &bound(&thread, "C1/2", "Also log the result."), &work())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), SUPERVISOR_GOAL_LIVE, "{refused}");
+    assert!(refused.to_string().contains(&goal_id), "{refused}");
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 1);
+
+    let replay = admitted(submit_work(&pool, &bound(&thread, "C1/1", BODY), &work()).await.unwrap());
+    assert_eq!(replay.receipt.goal_id, goal_id, "a replay is unaffected");
+    assert!(replay.duplicate);
+
+    // A whole-channel binding (thread-less, like a Telegram chat) carries unrelated requests.
+    let channel = bound_actor_factory(&pool, "C2", "").await;
+    admitted(submit_work(&pool, &bound(&channel, "C2/1", BODY), &work()).await.unwrap());
+    admitted(submit_work(&pool, &bound(&channel, "C2/2", "Write notes.txt."), &work()).await.unwrap());
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 3);
+
+    // QA failure scenario: the thread's goal completed, so the next submit is new work.
+    sqlx::query("UPDATE supervisor_goals SET run_state = 'verifying' WHERE goal_id = ?")
+        .bind(&goal_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
+    transition_goal(&pool, &goal_id, goal.revision, RunState::Verifying, RunState::Completed, Some("verified"))
+        .await
+        .unwrap();
+    let next = admitted(submit_work(&pool, &bound(&thread, "C1/3", "Now add a README line."), &work()).await.unwrap());
+    assert_ne!(next.receipt.goal_id, goal_id);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 4);
 }

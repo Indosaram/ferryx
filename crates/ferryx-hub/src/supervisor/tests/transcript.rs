@@ -708,3 +708,29 @@ async fn without_a_learning_context_nothing_is_learned() {
     assert!(done.get("learning").is_none());
     assert!(memory.ingests().is_empty());
 }
+
+/// Plan todo 15: a `NO_REPLY` answer in the app stores the owner's message and no reply row,
+/// returns no reply, and a retry of the same request answers from that silence instead of
+/// running a second turn.
+#[tokio::test]
+async fn a_no_reply_answer_stores_and_shows_nothing_and_a_retry_runs_no_second_turn() {
+    let pool = crate::storage::memory().await.unwrap();
+    let engine = FakeEngine::replying("NO_REPLY");
+    let done = converse_at(&pool, &engine, &input("thanks", "req-silent"), 7)
+        .await
+        .unwrap();
+    assert_eq!(done["silent"], true);
+    assert!(done["reply"].is_null(), "{done}");
+    assert_eq!(done["owner"]["text"], "thanks");
+    let messages = page(&pool, 0, 10).await.unwrap()["messages"].as_array().unwrap().clone();
+    assert_eq!(messages.len(), 1, "only the owner's row: {messages:?}");
+    assert_eq!(messages[0]["role"], "owner");
+
+    let again = converse_at(&pool, &engine, &input("thanks", "req-silent"), 8)
+        .await
+        .unwrap();
+    assert_eq!(again["replayed"], true);
+    assert!(again["reply"].is_null(), "{again}");
+    assert_eq!(engine.turns().len(), 1, "a retry never runs the turn again");
+    assert_eq!(page(&pool, 0, 10).await.unwrap()["messages"].as_array().unwrap().len(), 1);
+}

@@ -419,6 +419,13 @@ pub enum WorkToolCall {
     Status {
         goal_id: Option<String>,
     },
+    /// The owner's follow-up to a goal that is still open: an owner goal correction of
+    /// `goal_id` at its current revision ([`crate::supervisor::request`] `correct`), never a
+    /// second goal. `text` is the correction as the worker should read it.
+    Correct {
+        goal_id: String,
+        text: String,
+    },
     /// Every session of the fleet.
     ListSessions,
     ReadSession {
@@ -507,6 +514,13 @@ struct StatusPayload {
     goal_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CorrectPayload {
+    goal_id: String,
+    text: String,
+}
+
 /// Lines `read_session` returns when the call names none.
 pub const DEFAULT_READ_LINES: usize = 40;
 /// Most lines one `read_session` call may return.
@@ -563,6 +577,19 @@ pub(crate) fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolReje
             let payload: StatusPayload = serde_json::from_value(payload).map_err(invalid)?;
             Ok(WorkToolCall::Status {
                 goal_id: payload.goal_id,
+            })
+        }
+        Some("correct") => {
+            let payload: CorrectPayload = serde_json::from_value(payload).map_err(invalid)?;
+            if payload.goal_id.trim().is_empty() || payload.text.trim().is_empty() {
+                return Err(WorkToolRejection::new(
+                    "SUPERVISOR_WORK_INVALID",
+                    "correct needs a goalId and a non-empty text",
+                ));
+            }
+            Ok(WorkToolCall::Correct {
+                goal_id: payload.goal_id.trim().to_owned(),
+                text: payload.text,
             })
         }
         Some("list_sessions") => Ok(WorkToolCall::ListSessions),
@@ -734,7 +761,9 @@ impl SessionTools {
                 self.control.stop(&session_ref).await.map_err(failed)?;
                 Ok(json!({ "ok": true, "sessionRef": session_ref }))
             }
-            WorkToolCall::Submit { .. } | WorkToolCall::Status { .. } => Err(
+            WorkToolCall::Submit { .. }
+            | WorkToolCall::Status { .. }
+            | WorkToolCall::Correct { .. } => Err(
                 WorkToolRejection::new("SUPERVISOR_WORK_INVALID", "not a session tool"),
             ),
         }

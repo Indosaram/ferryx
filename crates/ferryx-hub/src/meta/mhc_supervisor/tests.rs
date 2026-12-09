@@ -328,6 +328,12 @@ impl Peer {
                     self.assistant(&handle, "answered by another model");
                 } else if message.contains("SAY_NOTHING") {
                     self.assistant(&handle, "NO_REPLY");
+                } else if let Some((_, goal_id)) = message.split_once("CORRECT ") {
+                    let durable = self.handles.lock().unwrap()[&handle].clone();
+                    self.emit(json!({"type": "extension_event", "sessionId": handle,
+                        "name": "supervisor.work_request", "data": {
+                            "requestId": "correct-1", "sessionId": durable, "action": "correct",
+                            "payload": {"goalId": goal_id.split_whitespace().next().unwrap_or(""), "text": "Use DONE instead of READY"}}}));
                 } else if message.contains("APP_SESSIONS") {
                     let durable = self.handles.lock().unwrap()[&handle].clone();
                     self.emit(json!({"type": "extension_event", "sessionId": handle,
@@ -2889,6 +2895,30 @@ async fn a_supervisor_answer_passes_the_installed_gate_and_is_refused_by_default
     assert_eq!(missing.code, "SUPERVISOR_PROMPT_NOT_FOUND");
 }
 
+/// Plan todo 15: `correct` is a typed work action with a goal id and a non-empty text; nothing
+/// else rides on it.
+#[test]
+fn a_correct_call_is_parsed_and_its_payload_is_closed() {
+    assert_eq!(
+        session_call("correct", json!({"goalId": " g-1 ", "text": "use DONE"})),
+        WorkToolCall::Correct {
+            goal_id: "g-1".into(),
+            text: "use DONE".into()
+        }
+    );
+    for payload in [
+        json!({"goalId": "g-1", "text": "  "}),
+        json!({"goalId": "", "text": "x"}),
+        json!({"text": "x"}),
+        json!({"goalId": "g-1", "text": "x", "requirements": []}),
+        json!({"goalId": "g-1", "text": "x", "expectedRevision": 1}),
+    ] {
+        let rejection =
+            parse_work_call(&json!({"action": "correct", "payload": payload})).unwrap_err();
+        assert_eq!(rejection.code, "SUPERVISOR_WORK_INVALID", "{payload}");
+    }
+}
+
 #[test]
 fn an_invalid_session_ref_is_rejected_when_parsing() {
     let rejection = parse_work_call(&json!({
@@ -2942,6 +2972,33 @@ async fn an_app_turn_reaches_submit_and_the_session_tools_through_the_engine() {
     .unwrap();
     assert_eq!(listed["ok"], true, "{listed}");
     assert_eq!(listed["result"], json!({ "sessions": fleet }));
+
+    // Plan todo 15: the engine's `correct` of the admitted goal reaches the owner correction
+    // (`correct_goal`): the revision moves and no second goal is admitted.
+    let goal_id: String = sqlx::query_scalar("SELECT goal_id FROM supervisor_goals")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let corrected: Value = serde_json::from_str(
+        &app_work::converse(
+            &supervisor,
+            "app-req-3",
+            "Use DONE instead of READY",
+            &format!("CORRECT {goal_id}"),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(corrected["ok"], true, "{corrected}");
+    assert_eq!(corrected["result"]["action"], "correct", "{corrected}");
+    assert_eq!(corrected["result"]["revision"], 2, "{corrected}");
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM supervisor_goals WHERE goal_id = ?")
+        .bind(&goal_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(revision, 2);
 
     // The same engine call outside a registered app turn (an untracked converse) cannot submit.
     let untracked: Value = serde_json::from_str(

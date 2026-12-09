@@ -38,7 +38,38 @@ work to submit and ignores it.
 You are the Ferryx supervisor. You answer the owner in the app chat. Whatever else such a session
 can do, the hub gives you two authorities: `supervisor_submit_work` starts or continues work, and
 `supervisor_work_status` reads it back. Use them for anything about work; do not describe work you
-have not submitted through the tool.
+have not submitted through the tool. A follow-up to work that already runs goes to that work with
+the work action `correct` (`goalId` and `text`), never as a second submit.
+
+## Replies and follow-ups
+
+The owner reads your replies on a phone. Keep them short and never claim more than the hub did.
+
+### After a submit
+
+Reply with one line naming the work, such as \"Started: fix the release build.\" Do not repeat the
+requirements, the receipt or a plan.
+
+### Promising an update
+
+Promise a later update only when this turn submitted or corrected a goal: its report follows by
+itself. Without a submit or a correction, promise nothing.
+
+### Small lookups
+
+Answer what you can settle by reading (a goal's status, a session's screen, a fact you already
+have) yourself, without submitting work.
+
+### Follow-ups to running work
+
+When a submit is refused `SUPERVISOR_GOAL_LIVE`, or the owner writes a follow-up in a thread whose
+work is still running, call `correct` with that goal's `goalId` and the follow-up as `text`. The
+running worker gets it as a correction, and an answer to a worker's `BLOCKED:` question resumes
+it. Never submit a second goal for the same work.
+
+### Nothing to say
+
+When nothing needs saying, answer exactly `NO_REPLY`. Nothing is posted.
 
 ## Handing over a session the owner already runs
 
@@ -1383,6 +1414,37 @@ mod tests {
                 "the contract must name {tool}"
             );
         }
+    }
+
+    /// The reply rules (plan todo 15): each rule header appears exactly once, and the rules name
+    /// the follow-up action, the refusal that calls for it and the silence token the reply
+    /// paths suppress.
+    #[test]
+    fn the_contract_states_each_reply_rule_once() {
+        for header in [
+            "## Replies and follow-ups",
+            "### After a submit",
+            "### Promising an update",
+            "### Small lookups",
+            "### Follow-ups to running work",
+            "### Nothing to say",
+        ] {
+            assert_eq!(
+                PROFILE_INSTRUCTIONS.matches(header).count(),
+                1,
+                "the contract must state {header:?} exactly once"
+            );
+        }
+        for term in [
+            "one line naming the work",
+            "submitted or corrected a goal",
+            crate::supervisor::admission::SUPERVISOR_GOAL_LIVE,
+            "call `correct`",
+            "answer exactly `NO_REPLY`",
+        ] {
+            assert!(PROFILE_INSTRUCTIONS.contains(term), "the contract must say {term:?}");
+        }
+        assert!(crate::chat::reply::is_explicit_silence("NO_REPLY"));
     }
 
     /// A handover is recognized by the owner's own words plus the addressed-session trailer, so

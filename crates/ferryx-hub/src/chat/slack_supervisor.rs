@@ -143,6 +143,10 @@ pub struct TurnRecord {
     pub rejected: Vec<String>,
     /// The turn read an existing goal of this owner through the Status tool.
     pub status_used: bool,
+    /// Goals this turn's follow-up corrected, with the revision each correction made: the
+    /// owner's message reached work that already runs, so nothing new was registered and
+    /// nothing has to be.
+    pub corrected: Vec<(String, i64)>,
     /// The reply names an existing goal of this owner.
     pub cites_owned_goal: bool,
     /// A goal the reply names or the thread is bound to is held `degraded`, so it is not
@@ -565,6 +569,20 @@ impl WorkToolHandler for SlackWorkTools {
                     )),
                 }
             }
+            WorkToolCall::Correct { goal_id, text } => {
+                let corrected = crate::supervisor::app_work::correct_for_actor(
+                    &self.pool, &actor, &goal_id, &text,
+                )
+                .await?;
+                let revision = corrected
+                    .get("revision")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default();
+                update_record(&request.scope, turn, |record| {
+                    record.corrected.push((goal_id.clone(), revision));
+                });
+                Ok(corrected)
+            }
             call => match &self.sessions {
                 Some(sessions) => sessions.execute(call).await,
                 None => Err(WorkToolRejection::new(
@@ -671,6 +689,13 @@ pub fn claims_acceptance(text: &str) -> bool {
 ///   its failure and retry status are appended, and unless this turn persisted a goal a body
 ///   claiming acceptance or progress is replaced by that note.
 pub fn render_reply(model: &str, record: &TurnRecord) -> String {
+    // An explicit silence (`NO_REPLY`) is no body: only what the record must say is shown, and
+    // with nothing to say the reply is empty and nothing is posted.
+    let model = if super::reply::is_explicit_silence(model) {
+        ""
+    } else {
+        model
+    };
     let mut persisted = false;
     let mut notes = Vec::new();
     for outcome in &record.outcomes {
@@ -688,7 +713,13 @@ pub fn render_reply(model: &str, record: &TurnRecord) -> String {
     for code in &record.rejected {
         notes.push(format!("The work submission was refused ({code})."));
     }
-    let status_answer = record.status_used || record.cites_owned_goal;
+    for (goal_id, revision) in &record.corrected {
+        notes.push(format!(
+            "Sent to goal {goal_id} as a correction (revision {revision})."
+        ));
+    }
+    let status_answer =
+        record.status_used || record.cites_owned_goal || !record.corrected.is_empty();
     let claims = claims_acceptance(model);
     // A degraded goal exists, so the "nothing was registered" notice would be wrong; its own
     // note takes the claim's place.
@@ -1338,6 +1369,18 @@ pub async fn try_handle(
     )
     .await;
     let text = render_reply(&model, &record);
+    if text.trim().is_empty() {
+        // The supervisor chose silence and the turn left nothing the owner must read: no post.
+        // The owner was answered by it, so the obligation closes as a suppressed silence does.
+        if let Err(error) =
+            crate::supervisor::obligations::mark_answered(pool, "slack", &routed.source_message_id).await
+        {
+            tracing::error!(%error, "silent owner answer was not marked answered");
+        }
+        super::slack_turn::react(&admitted.channel, &admitted.message_ts, "eyes", false).await;
+        super::slack_turn::react(&admitted.channel, &admitted.message_ts, "white_check_mark", true).await;
+        return Some(String::new());
+    }
     let answer = OwnerAnswer {
         channel: &admitted.channel,
         thread: admitted.reply_thread.as_deref(),
@@ -3423,5 +3466,105 @@ mod tests {
             text.contains("엔진이 재시작되어 작업이 중단됐습니다: process terminated by SIGKILL"),
             "posted reply must contain the interruption notice and restart reason, got: {text}"
         );
+    }
+
+
+    /// Plan todo 15: `NO_REPLY` from the supervisor posts nothing in Slack, and a turn that
+    /// must still report something (a refused submit) shows that note without the token.
+    #[tokio::test]
+    async fn a_no_reply_turn_posts_nothing_in_slack() {
+        let (pool, _, _) = owner_pool().await;
+        let config = slack_config(false);
+        let fake = FakeConversation::new(&pool, false, "NO_REPLY");
+        let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+        let admitted = admit(&config, &dm("UOWNER", "D15", "7115.000001", "ok thanks"), "UBOT", false)
+            .expect("the owner DM is admitted");
+        let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
+        let handled = with_test_api(base, "xoxb-test".into(), async {
+            TEST_CONVERSATION
+                .scope(conversation, async { handle(&config, &pool, admitted.clone()).await })
+                .await
+        })
+        .await;
+        assert!(handled, "the supervisor owned the message");
+        assert_eq!(fake.turns(), 1);
+        assert!(posted(&calls).is_empty(), "{:?}", posted(&calls));
+        let unanswered: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM owner_answer_obligations WHERE answered_at IS NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(unanswered, 0, "a silence answers the owner");
+
+        assert_eq!(render_reply("NO_REPLY", &TurnRecord::default()), "");
+        let refused = TurnRecord {
+            rejected: vec!["SUPERVISOR_GOAL_LIVE".into()],
+            ..TurnRecord::default()
+        };
+        let shown = render_reply("NO_REPLY", &refused);
+        assert!(!shown.contains("NO_REPLY"), "{shown}");
+        assert!(shown.contains("refused (SUPERVISOR_GOAL_LIVE)"), "{shown}");
+    }
+
+    /// Plan todo 15: the owner's follow-up in a Slack thread corrects the running goal through
+    /// the same request service as the app (`correct_goal`): the revision moves, the record
+    /// names the correction, and the reply says where it went instead of claiming nothing ran.
+    #[tokio::test]
+    async fn a_slack_follow_up_corrects_the_running_goal() {
+        let (pool, _, _) = owner_pool().await;
+        let tools = SlackWorkTools::new(pool.clone());
+        let scope = ConversationScope {
+            project_id: None,
+            channel_key: "slack:T1:UBOT:D16:".into(),
+        };
+        let actor = |id: &str, body: &str| ActorContext {
+            principal: OWNER.into(),
+            source_adapter: ChannelProvider::Slack,
+            source_message_id: id.into(),
+            source_body: body.into(),
+            original_body: None,
+            channel_binding_id: None,
+            choices: OwnerChoices::default(),
+        };
+        let first = TurnGuard::register(&scope, actor("D16/1.1", WORK), None);
+        let submitted = tools
+            .handle(WorkToolRequest {
+                request_id: "req-w".into(),
+                scope: scope.clone(),
+                turn: Some(first.generation),
+                call: WorkToolCall::Submit {
+                    title: "Write result.txt".into(),
+                    requirements: vec!["result.txt contains READY".into()],
+                    worker: WorkerPreference::Any,
+                    project: None,
+                    cwd: None,
+                },
+            })
+            .await
+            .unwrap();
+        drop(first);
+        let goal_id = submitted["receipt"]["goal_id"].as_str().unwrap().to_owned();
+        let follow = TurnGuard::register(&scope, actor("D16/1.2", "Use DONE instead of READY"), None);
+        let corrected = tools
+            .handle(WorkToolRequest {
+                request_id: "req-c".into(),
+                scope: scope.clone(),
+                turn: Some(follow.generation),
+                call: WorkToolCall::Correct {
+                    goal_id: goal_id.clone(),
+                    text: "Use DONE instead of READY".into(),
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(corrected["revision"], 2);
+        let record = follow.record();
+        assert_eq!(record.corrected, vec![(goal_id.clone(), 2)]);
+        assert_eq!(goals(&pool).await, 1);
+        let shown = render_reply("Passed it on.", &record);
+        assert!(shown.starts_with("Passed it on."), "{shown}");
+        assert!(shown.contains(&format!("Sent to goal {goal_id} as a correction (revision 2).")), "{shown}");
+        assert!(!shown.contains(NO_GOAL_NOTICE), "{shown}");
     }
 }

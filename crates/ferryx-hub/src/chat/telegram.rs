@@ -20,7 +20,11 @@
 //!   act through the same scope-to-actor path as the app and the hub's own events
 //!   ([`crate::supervisor::app_work::AppWorkTools`]), as the installation owner with adapter
 //!   `telegram`. A goal admitted there reports back in the chat
-//!   ([`crate::supervisor::goal_report`]). A silence token posts nothing.
+//!   ([`crate::supervisor::goal_report`]). A silence token posts nothing. A project or host
+//!   question a submit asks is the chat's (adapter `telegram`, the chat as `channel_id`); the
+//!   owner's next message that names its id, or is a bare option number while it is the chat's
+//!   only open question, carries that question id ([`answered_question`]) and answers it here.
+//!   A follow-up to running work is the owner's `correct`, never a quoted turn's.
 //! - **Delivery.** Replies go through `chat_outbox` with `platform = 'telegram'` and are posted
 //!   at once; [`drain_outbox`] posts every other due Telegram row (system-turn reports, digests,
 //!   rows a failed post left behind) every few seconds instead of waiting for the two-minute
@@ -1011,7 +1015,19 @@ impl Telegram {
             quoted_channel(chat)
         };
         let scope = channel.scope();
-        let guard = AppTurnGuard::begin_bound(channel, &message_id.to_string(), text, binding);
+        // The owner's answer to a question this chat asked carries its id, so the turn's submit
+        // answers it here instead of in the app. Quoted text answers nothing.
+        let question = match owner_authored {
+            true => answered_question(&self.pool, &owner, chat, text).await,
+            false => None,
+        };
+        let guard = AppTurnGuard::begin_bound_for_question(
+            channel,
+            &message_id.to_string(),
+            text,
+            binding,
+            question,
+        );
         let cause = crate::usage::CallCause::new("owner_message:telegram")
             .events([format!("telegram:{chat}/{message_id}")]);
         let reply =
@@ -1071,6 +1087,37 @@ impl Telegram {
                 Ok(Handled::Refused)
             }
         }
+    }
+}
+
+/// The open question of `chat` that the owner's `text` answers: the one whose id the text names
+/// (the question tells the owner to name it), or, when the chat has exactly one open question,
+/// a bare option number. Anything else answers no question and is an ordinary message.
+pub(crate) async fn answered_question(
+    pool: &SqlitePool,
+    owner: &str,
+    chat: &str,
+    text: &str,
+) -> Option<String> {
+    let open: Vec<String> = sqlx::query_scalar(
+        "SELECT question_id FROM supervisor_questions
+         WHERE owner_principal = ? AND adapter = 'telegram' AND channel_id = ? AND status = 'open'
+         ORDER BY created_at DESC",
+    )
+    .bind(owner)
+    .bind(chat)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| tracing::warn!(%error, "open Telegram questions were not read"))
+    .ok()?;
+    if let Some(named) = open.iter().find(|id| text.contains(id.as_str())) {
+        return Some(named.clone());
+    }
+    let number = text.trim().trim_end_matches('.');
+    let bare_number = !number.is_empty() && number.len() <= 3 && number.bytes().all(|b| b.is_ascii_digit());
+    match open.as_slice() {
+        [only] if bare_number => Some(only.clone()),
+        _ => None,
     }
 }
 

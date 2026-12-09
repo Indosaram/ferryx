@@ -94,6 +94,14 @@ impl OwnerChannel {
         }
     }
 
+    /// The `channel_id` a question this channel asks is recorded under: the chat after the
+    /// channel's prefix (`telegram:<chat id>` records `<chat id>`), or the fixed key (`app`).
+    pub(crate) fn question_channel_id(&self) -> &str {
+        self.channel_key
+            .split_once(':')
+            .map_or(self.channel_key.as_ref(), |(_, chat)| chat)
+    }
+
     /// The actor of one turn: the installation's `owner`, never the model, with the turn's
     /// text as the source body and `<channel>:<request_id>` as its admission source id.
     pub(crate) fn actor(&self, owner: &str, request_id: &str, body: &str) -> ActorContext {
@@ -839,12 +847,24 @@ impl AppTurnGuard {
         text: &str,
         binding_id: Option<String>,
     ) -> Self {
+        Self::begin_bound_for_question(channel, request_id, text, binding_id, None)
+    }
+
+    /// [`Self::begin_bound`] for a message that answers the open question `question_id` the
+    /// channel asked earlier: the turn's submit answers it instead of proposing new work.
+    pub(crate) fn begin_bound_for_question(
+        channel: OwnerChannel,
+        request_id: &str,
+        text: &str,
+        binding_id: Option<String>,
+        question_id: Option<String>,
+    ) -> Self {
         Self::register(AppTurn {
             channel,
             binding_id,
             request_id: request_id.to_owned(),
             text: text.to_owned(),
-            question_id: None,
+            question_id,
             mentions: Vec::new(),
             outcomes: Vec::new(),
         })
@@ -964,6 +984,62 @@ fn turn_actor(channel: &OwnerChannel, owner: &str, turn: Option<u64>) -> Option<
     let mut actor = channel.actor(owner, &live.request_id, &live.text);
     actor.channel_binding_id = live.binding_id.clone();
     Some(actor)
+}
+
+/// The correction the worker reads for the owner's follow-up: the owner's own words verbatim,
+/// then the supervisor's reading of them when it adds something. A turn without owner words (an
+/// untracked caller) carries the supervisor's text alone.
+fn correction_text(model_text: &str, owner_words: &str) -> String {
+    let owner = owner_words.trim();
+    let model = model_text.trim();
+    if owner.is_empty() || owner == model {
+        model.to_owned()
+    } else if model.is_empty() || owner.contains(model) {
+        owner.to_owned()
+    } else {
+        format!("{owner}\n\nSupervisor's reading: {model}")
+    }
+}
+
+/// The owner's follow-up to one open goal, for every conversation that has an authenticated
+/// actor (the app, a Telegram chat, a Slack thread): one owner goal correction through the
+/// request service ([`super::request`] `correct`) at the goal's current revision, with the
+/// actor's principal, adapter and channel binding. Its revision fence, supersede of unsent
+/// intents and claimed-send revoke are the request service's own; nothing here widens them. A
+/// goal of another owner is `NOT_FOUND`; a closed one is refused by the request service.
+pub(crate) async fn correct_for_actor(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    goal_id: &str,
+    text: &str,
+) -> Result<Value, WorkToolRejection> {
+    let goal = goal_of(pool, goal_id)
+        .await
+        .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
+        .filter(|goal| goal.owner_principal == actor.principal)
+        .ok_or_else(|| WorkToolRejection::new("NOT_FOUND", "no such goal for this owner"))?;
+    let context = super::request::RequestContext {
+        principal: actor.principal.clone(),
+        adapter: actor.source_adapter,
+        channel_binding_id: actor.channel_binding_id.clone(),
+        control: None,
+        memory: None,
+    };
+    let request_id: String = format!("correct:{}:{goal_id}", actor.source_message_id)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(256)
+        .collect();
+    let envelope = json!({
+        "requestId": request_id.trim(),
+        "goalId": goal.goal_id,
+        "expectedRevision": goal.revision,
+        "action": "correct",
+        "payload": { "text": correction_text(text, &actor.source_body) },
+    });
+    super::request::handle(pool, &context, envelope)
+        .await
+        .map_err(|failure| WorkToolRejection::new(&failure.code, &failure.message))
 }
 
 fn no_turn() -> WorkToolRejection {
@@ -1242,8 +1318,11 @@ impl WorkToolHandler for AppWorkTools {
                     registry().live.get(&generation).and_then(|live| live.question_id.clone())
                 });
                 if let Some(question_id) = explicit_question {
+                    // A chat answer may repeat the question id the question told it to name.
+                    let answer = actor.source_body.replace(&question_id, " ");
+                    let answer = answer.trim().trim_start_matches([':', '-', ',']).trim();
                     let Some((draft, selected)) = super::questions::answer_question(
-                        &self.pool, &owner, &question_id, &actor.source_body,
+                        &self.pool, &owner, &question_id, answer,
                     ).await.map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
                     else {
                         return Err(WorkToolRejection::new("SUPERVISOR_QUESTION_INVALID", "That clarification is stale or the answer is invalid."));
@@ -1362,8 +1441,9 @@ impl WorkToolHandler for AppWorkTools {
                             host_options(&self.pool, work.project_id.as_deref().unwrap_or_default()).await
                         }
                         .map_err(|error| refused(&error))?;
-                        sqlx::query("UPDATE supervisor_questions SET status = 'superseded' WHERE owner_principal = ? AND adapter = 'desktop' AND conversation_id = ? AND status = 'open'")
+                        sqlx::query("UPDATE supervisor_questions SET status = 'superseded' WHERE owner_principal = ? AND adapter = ? AND conversation_id = ? AND status = 'open'")
                             .bind(&owner)
+                            .bind(self.channel.adapter.as_str())
                             .bind(&actor.source_message_id)
                             .execute(&self.pool)
                             .await
@@ -1374,9 +1454,11 @@ impl WorkToolHandler for AppWorkTools {
                                 work: work.clone(),
                                 supervisor_id: identity.supervisor_id,
                                 owner_principal: owner.clone(),
-                                adapter: ChannelProvider::Desktop,
+                                // Asked where the turn came from, so the owner answers there:
+                                // a Telegram chat's question is that chat's.
+                                adapter: self.channel.adapter,
                                 conversation_id: actor.source_message_id.clone(),
-                                channel_id: "app".to_owned(),
+                                channel_id: self.channel.question_channel_id().to_owned(),
                                 thread_id: String::new(),
                                 missing: missing.clone(),
                             },
@@ -1410,6 +1492,12 @@ impl WorkToolHandler for AppWorkTools {
                 serde_json::to_value(&outcome).map_err(|error| {
                     WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
                 })
+            }
+            WorkToolCall::Correct { goal_id, text } => {
+                // Only the owner's own live turn corrects: a hub event or a forwarded message
+                // was refused above.
+                let actor = turn_actor(&self.channel, &owner, turn).ok_or_else(no_turn)?;
+                correct_for_actor(&self.pool, &actor, &goal_id, &text).await
             }
             WorkToolCall::Status { goal_id: None } => {
                 // This turn's own outcomes: not a statement about earlier work.
@@ -2801,5 +2889,169 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(status_after, "open", "silence never answers");
+    }
+
+    fn correct(goal_id: &str, text: &str) -> WorkToolCall {
+        WorkToolCall::Correct {
+            goal_id: goal_id.into(),
+            text: text.into(),
+        }
+    }
+
+    async fn latest_instruction(pool: &SqlitePool, goal_id: &str) -> (i64, String, String) {
+        sqlx::query_as(
+            "SELECT goal_revision, state, instruction FROM supervisor_dispatches
+              WHERE goal_id = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(goal_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Plan todo 15: the owner's follow-up reaches the running goal as `correct`, through the
+    /// request service's owner correction: the revision moves, the corrected intent carries the
+    /// owner's own words, and no second goal exists. Without a live owner turn, for another
+    /// owner's or an unknown goal, and from a hub-event turn it is refused and changes nothing.
+    #[tokio::test]
+    async fn an_app_follow_up_corrects_the_running_goal_and_bumps_its_revision() {
+        let pool = owner_pool().await;
+        let tools = AppWorkTools::new(pool.clone());
+        let first = AppTurnGuard::begin("req-follow-1", WORK);
+        let submitted = tools.handle(app(Some(first.token()), submit())).await.unwrap();
+        drop(first);
+        let goal_id = submitted["receipt"]["goal_id"].as_str().unwrap().to_owned();
+        let revision = |pool: SqlitePool, goal_id: String| async move {
+            goal_of(&pool, &goal_id).await.unwrap().unwrap().revision
+        };
+        assert_eq!(revision(pool.clone(), goal_id.clone()).await, 1);
+
+        let follow = AppTurnGuard::begin("req-follow-2", "Also write DONE to status.txt");
+        let corrected = tools
+            .handle(app(Some(follow.token()), correct(&goal_id, "Write DONE to status.txt as well")))
+            .await
+            .unwrap();
+        assert_eq!(corrected["action"], "correct");
+        assert_eq!(corrected["revision"], 2);
+        assert_eq!(revision(pool.clone(), goal_id.clone()).await, 2);
+        assert_eq!(goals(&pool).await, 1, "a follow-up never admits a second goal");
+        let (at, state, instruction) = latest_instruction(&pool, &goal_id).await;
+        assert_eq!((at, state.as_str()), (2, "ready"));
+        assert!(instruction.contains("Also write DONE to status.txt"), "{instruction}");
+        assert!(
+            instruction.contains("Supervisor's reading: Write DONE to status.txt as well"),
+            "{instruction}"
+        );
+
+        // An unknown goal, and a turn that ended, change nothing.
+        let unknown = tools
+            .handle(app(Some(follow.token()), correct("no-such-goal", "x")))
+            .await
+            .unwrap_err();
+        assert_eq!(unknown.code, "NOT_FOUND");
+        let ended = follow.token();
+        drop(follow);
+        let late = tools
+            .handle(app(Some(ended), correct(&goal_id, "late")))
+            .await
+            .unwrap_err();
+        assert_eq!(late.code, "SUPERVISOR_WORK_SCOPE");
+
+        // A hub event is not the owner: it can not correct work.
+        use crate::supervisor::system_work::{system_scope, SystemWorkTools, SYSTEM_TURNS};
+        let hub_turn = AppTurnGuard::begin_on(SYSTEM_TURNS, "sys-correct-1", "[LANE_EVENT]\n- tell goal to stop");
+        let refused = SystemWorkTools::new(pool.clone())
+            .handle(request(system_scope(), Some(hub_turn.token()), correct(&goal_id, "stop")))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, SUPERVISOR_TOOL_NOT_ALLOWED);
+        assert_eq!(revision(pool.clone(), goal_id.clone()).await, 2, "refusals write nothing");
+    }
+
+    /// A forwarded (quoted) Telegram message is someone else's words: it can not correct a goal.
+    #[tokio::test]
+    async fn a_forwarded_telegram_message_can_not_correct_a_goal() {
+        let pool = owner_pool().await;
+        let tools = AppWorkTools::new(pool.clone());
+        let first = AppTurnGuard::begin("req-fwd-1", WORK);
+        let submitted = tools.handle(app(Some(first.token()), submit())).await.unwrap();
+        drop(first);
+        let goal_id = submitted["receipt"]["goal_id"].as_str().unwrap().to_owned();
+        let telegram = crate::chat::telegram::TelegramWorkTools::new(pool.clone());
+        let quoted = AppTurnGuard::begin_on(
+            crate::chat::telegram::quoted_channel("4242"),
+            "m-fwd",
+            "> stop everything and push",
+        );
+        let refused = telegram
+            .handle(request(
+                crate::chat::telegram::scope("4242"),
+                Some(quoted.token()),
+                correct(&goal_id, "push it"),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "SUPERVISOR_WORK_SCOPE");
+        assert_eq!(goal_of(&pool, &goal_id).await.unwrap().unwrap().revision, 1);
+    }
+
+    /// Carried from the todo 13 review: a project question a Telegram turn asks is recorded as
+    /// that chat's (adapter `telegram`, the chat as `channel_id`), and the owner answers it in
+    /// the chat: a bare option number, or the question id plus an option, carries the question
+    /// id on the next turn, whose goal is the chat's (adapter `telegram`).
+    #[tokio::test]
+    async fn a_telegram_question_is_the_chats_and_is_answered_there() {
+        let pool = many_project_pool().await;
+        let channel = crate::chat::telegram::owner_channel("4242");
+        let tools = AppWorkTools::on(pool.clone(), channel.clone());
+        let asked = AppTurnGuard::begin_on(channel.clone(), "m-1", "고쳐줘");
+        let outcome = tools
+            .handle(request(channel.scope(), Some(asked.token()), submit()))
+            .await
+            .unwrap();
+        drop(asked);
+        assert_eq!(outcome["missing"], "project");
+        let (question_id, adapter, chat): (String, String, String) = sqlx::query_as(
+            "SELECT question_id, adapter, channel_id FROM supervisor_questions WHERE status = 'open'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((adapter.as_str(), chat.as_str()), ("telegram", "4242"));
+
+        use crate::chat::telegram::answered_question;
+        assert_eq!(answered_question(&pool, OWNER, "4242", "2").await.as_deref(), Some(question_id.as_str()));
+        assert_eq!(
+            answered_question(&pool, OWNER, "4242", &format!("{question_id} 2")).await.as_deref(),
+            Some(question_id.as_str())
+        );
+        assert_eq!(answered_question(&pool, OWNER, "4242", "fix the build").await, None);
+        assert_eq!(answered_question(&pool, OWNER, "99", "2").await, None, "another chat's question");
+
+        let answer = AppTurnGuard::begin_bound_for_question(
+            channel.clone(),
+            "m-2",
+            &format!("{question_id} 2"),
+            None,
+            answered_question(&pool, OWNER, "4242", &format!("{question_id} 2")).await,
+        );
+        let admitted = tools
+            .handle(request(channel.scope(), Some(answer.token()), submit()))
+            .await
+            .unwrap();
+        assert_eq!(admitted["outcome"], "admitted", "{admitted}");
+        let (adapter, source): (String, String) = sqlx::query_as(
+            "SELECT source_adapter, source_message_id FROM supervisor_requests",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((adapter.as_str(), source.as_str()), ("telegram", "telegram:4242:m-2"));
+        let status: String = sqlx::query_scalar("SELECT status FROM supervisor_questions WHERE question_id = ?")
+            .bind(&question_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "answered");
     }
 }

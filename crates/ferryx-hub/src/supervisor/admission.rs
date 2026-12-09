@@ -49,6 +49,9 @@ pub const LEGACY_LANE_LIVE: &str = "LEGACY_LANE_LIVE";
 pub const LEGACY_TERMS_CHANGED: &str = "LEGACY_TERMS_CHANGED";
 /// Adoption refused: the legacy lane's goal loop is off, so it carries no autonomy to keep.
 pub const LEGACY_GOAL_OFF: &str = "LEGACY_GOAL_OFF";
+/// Submit refused: the owner's thread already has a goal that is not completed or cancelled.
+/// The follow-up belongs to that goal as a correction; the message names its id.
+pub const SUPERVISOR_GOAL_LIVE: &str = "SUPERVISOR_GOAL_LIVE";
 
 /// What a worker may do under a grant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -429,7 +432,46 @@ async fn submit_scoped(
         message_id: actor.source_message_id.clone(),
         body: &actor.source_body,
     };
+    // A replay answers from its dedupe row first, so the goal it admitted never refuses it.
+    if let Some(outcome) = replay(pool, &identity, &source).await? {
+        return Ok(outcome);
+    }
+    if let Some((goal_id, state)) = live_thread_goal(pool, actor).await? {
+        return Err(AdmissionError::Refused {
+            code: SUPERVISOR_GOAL_LIVE,
+            message: format!(
+                "goal {goal_id} of this thread is still {state}; send the follow-up to it with \
+                 correct (goalId {goal_id}) instead of submitting new work"
+            ),
+        });
+    }
     admit_scoped(pool, &identity, actor, &source, work, owner_hold, None).await
+}
+
+/// The newest goal of the actor's thread binding that is not `completed` or `cancelled`: one
+/// the thread's requests admitted, or the goal the binding names. Only a thread-scoped binding
+/// (a Slack thread) counts; a thread-less binding (a whole Telegram chat, a channel) holds many
+/// unrelated requests, so it never refuses a submit. Adoptions do not come through here.
+async fn live_thread_goal(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+) -> Result<Option<(String, String)>, AdmissionError> {
+    let Some(binding_id) = actor.channel_binding_id.as_deref() else {
+        return Ok(None);
+    };
+    let live: Option<(String, String)> = sqlx::query_as(
+        "SELECT g.goal_id, g.run_state FROM supervisor_goals g
+         JOIN supervisor_channel_bindings b ON b.binding_id = ? AND b.thread_id <> ''
+         WHERE g.run_state NOT IN ('completed', 'cancelled')
+           AND (g.goal_id = b.goal_id
+                OR g.goal_id IN (SELECT r.goal_id FROM supervisor_requests r
+                                 WHERE r.channel_binding_id = b.binding_id))
+         ORDER BY g.updated_at DESC, g.goal_id LIMIT 1",
+    )
+    .bind(binding_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(live)
 }
 
 /// Explicitly adopts one legacy lane as a new supervisor goal. The legacy lane itself is left
