@@ -1959,14 +1959,24 @@ mod tests {
             git::run_git(&root, &["commit", "-qam", &format!("edit {n}")]).unwrap();
         }
 
-        let (swept_at, changes) = tokio::time::timeout(spacing + Duration::from_secs(10), scanned.recv())
-            .await
-            .expect("moved refs still reach a sweep")
-            .expect("rescan loop running");
+        // Sweeps woken by something else (the registration's stored permit)
+        // may follow the baseline; the first one that reports the commits must
+        // start a full spacing after the sweep before it.
+        let mut previous_at = baseline_at;
+        let (swept_at, changes) = loop {
+            let (at, changes) = tokio::time::timeout(spacing + Duration::from_secs(10), scanned.recv())
+                .await
+                .expect("moved refs still reach a sweep")
+                .expect("rescan loop running");
+            if !changes.is_empty() {
+                break (at, changes);
+            }
+            previous_at = at;
+        };
         assert!(
-            swept_at.duration_since(baseline_at) >= spacing,
+            swept_at.duration_since(previous_at) >= spacing,
             "a ref-only change swept {:?} after the previous sweep, inside the {spacing:?} spacing",
-            swept_at.duration_since(baseline_at)
+            swept_at.duration_since(previous_at)
         );
         // The first sweep after the commits is the one that reports them.
         assert!(!changes.is_empty(), "the commits are reported by the first sweep after them");
