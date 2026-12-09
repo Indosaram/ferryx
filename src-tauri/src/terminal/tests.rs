@@ -344,9 +344,9 @@ async fn test_session_lifecycle_and_errors() {
 #[tokio::test]
 async fn test_lifecycle_poll_interval_is_relaxed_and_event_driven() {
     assert!(
-        LIFECYCLE_POLL_INTERVAL >= Duration::from_millis(250),
+        EXIT_FALLBACK_POLL_INTERVAL >= Duration::from_millis(250),
         "Lifecycle watcher poll interval must be relaxed (>= 250ms), got {:?}",
-        LIFECYCLE_POLL_INTERVAL
+        EXIT_FALLBACK_POLL_INTERVAL
     );
 
     let manager = PtyManager::new();

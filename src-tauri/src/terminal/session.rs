@@ -251,6 +251,17 @@ fn all_process_ids() -> Vec<libc::pid_t> {
     Vec::new()
 }
 
+/// How a session learns that its child exited.
+#[derive(Clone)]
+pub(crate) enum ChildExitWatch {
+    /// The OS signals the exit (pidfd, kqueue `NOTE_EXIT`, a registered process-handle wait).
+    Event(Arc<crate::util::process_exit::ExitWatch>),
+    /// The child was already exiting when the watch was armed; only its reap is outstanding.
+    Exited,
+    /// No event source: poll.
+    Poll,
+}
+
 pub(crate) enum ProcessHandle {
     Spawned(Box<dyn Child + Send + Sync>),
     #[cfg(unix)]
@@ -620,6 +631,8 @@ pub struct PtySession {
     /// reaches the park point. Also read by tests and failure messages.
     reader_phase: Arc<AtomicU64>,
     reaped: Arc<AtomicBool>,
+    /// How the child's exit is observed, registered on first use.
+    exit_watch: Mutex<Option<ChildExitWatch>>,
     /// Epoch millis of the last PTY output chunk read from the child (0 = none).
     last_output_at: Arc<AtomicU64>,
     state: Arc<Mutex<PtySessionState>>,
@@ -1132,6 +1145,7 @@ impl PtySession {
             reader_phase,
             last_output_at,
             reaped: Arc::new(AtomicBool::new(false)),
+            exit_watch: Mutex::new(None),
             state: Arc::new(Mutex::new(PtySessionState::Starting)),
             cols: Arc::new(Mutex::new(config.cols)),
             rows: Arc::new(Mutex::new(config.rows)),
@@ -2252,6 +2266,37 @@ impl PtySession {
         matches!(self.poll_exit_code(), Ok(None)) && !self.is_reaped()
     }
 
+    /// The exit observation for this session's child, registered once and shared by every waiter.
+    /// Registered under the child lock while the child is unreaped, so its PID cannot be reused.
+    pub(crate) fn child_exit_watch(&self) -> ChildExitWatch {
+        use crate::util::process_exit::{ExitObservation, ExitWatch};
+        let mut slot = self.exit_watch.lock();
+        if let Some(watch) = slot.as_ref() {
+            return watch.clone();
+        }
+        let child = self.child.lock();
+        let watch = match child.as_ref().and_then(ProcessHandle::pid) {
+            None => ChildExitWatch::Poll,
+            Some(pid) => match ExitWatch::observe(pid) {
+                Ok(ExitObservation::Watch(watch)) => ChildExitWatch::Event(Arc::new(watch)),
+                Ok(ExitObservation::Exited) => ChildExitWatch::Exited,
+                Ok(ExitObservation::Unsupported) => ChildExitWatch::Poll,
+                Err(error) => {
+                    tracing::warn!(session_id = %self.id, pid, %error, "PTY child exit watch unavailable; polling");
+                    ChildExitWatch::Poll
+                }
+            },
+        };
+        drop(child);
+        *slot = Some(watch.clone());
+        watch
+    }
+
+    /// A sender on this session's output channel, for awaiting `closed()`; `None` once closed.
+    pub(crate) fn output_sender(&self) -> Option<mpsc::Sender<Vec<u8>>> {
+        self.output_tx.lock().clone()
+    }
+
     pub fn is_reaped(&self) -> bool {
         self.reaped.load(Ordering::Acquire)
     }
@@ -2707,6 +2752,7 @@ impl PtySession {
             reader_phase,
             last_output_at,
             reaped: Arc::new(AtomicBool::new(false)),
+            exit_watch: Mutex::new(None),
             state: Arc::new(Mutex::new(snapshot.state)),
             cols: Arc::new(Mutex::new(snapshot.cols)),
             rows: Arc::new(Mutex::new(snapshot.rows)),
