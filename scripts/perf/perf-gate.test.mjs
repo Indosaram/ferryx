@@ -6,7 +6,9 @@ import path from 'node:path';
 import { GuardError } from '../lib/perf-fixture.mjs';
 import {
   defaultBin,
+  guiPanesHeld,
   guiRestoreProven,
+  liveSessionCount,
   main,
   guiSessionState,
   parseGateArgs,
@@ -14,6 +16,7 @@ import {
   windowsSurvivors,
   windowsCounterScript,
   windowsSamplerScript,
+  workloadShortfall,
 } from './perf-gate.mjs';
 
 function fakeBins() {
@@ -51,6 +54,14 @@ describe('parseGateArgs', () => {
     expect(parseGateArgs(base, {}, 'linux').gates).toBe('none');
     expect(parseGateArgs([...base, '--settle-s', '0'], {}, 'linux').settleS).toBe(0);
     expect(() => parseGateArgs([...base, '--settle-s', '-1'], {}, 'linux')).toThrow(GuardError);
+  });
+
+  test('the measured binaries\' commit comes from --bin-git-sha or FERRYX_PERF_BIN_GIT_SHA', () => {
+    const base = ['idle', '--daemon-bin', daemon, '--out', '/tmp/o'];
+    expect(parseGateArgs(base, {}, 'linux').binGitSha).toBeNull();
+    expect(parseGateArgs([...base, '--bin-git-sha', 'abc1234'], {}, 'linux').binGitSha).toBe('abc1234');
+    expect(parseGateArgs(base, { FERRYX_PERF_BIN_GIT_SHA: '2399406fd27bf809cabb3b45b08fb96d4bd6500e' }, 'linux').binGitSha).toHaveLength(40);
+    expect(() => parseGateArgs([...base, '--bin-git-sha', 'HEAD'], {}, 'linux')).toThrow(GuardError);
   });
 
   test('refuses what cannot be measured honestly', () => {
@@ -104,10 +115,10 @@ describe('runCommand', () => {
 });
 
 describe('windows sampler scripts', () => {
-  test('pids are embedded as integers and the loop polls children at 4 Hz', () => {
+  test('pids are embedded as integers and the loop samples once a second', () => {
     const script = windowsSamplerScript([10, '20; Remove-Item x']);
     expect(script).toContain('$targets=@(10,NaN)');
-    expect(script).toContain('Start-Sleep -Milliseconds 250');
+    expect(script).toContain('Start-Sleep -Milliseconds 1000');
     expect(script).not.toContain('$pid=');
   });
 
@@ -144,5 +155,35 @@ describe('gui seeding', () => {
     expect(guiRestoreProven(JSON.stringify(resaved), ['b1', 'b2'], 'SEED1')).toBe(true);
     expect(guiRestoreProven(JSON.stringify(resaved), ['b1', 'b3'], 'SEED1')).toBe(false);
     expect(guiRestoreProven(null, ['b1'], 'SEED1')).toBe(false);
+  });
+});
+
+describe('end-of-window workload check', () => {
+  const described = {
+    sessions: [
+      { backendId: 'a', localChildPid: 11, readerOpen: true },
+      { backendId: 'b', localChildPid: 12, readerOpen: false },
+      { backendId: 'c', localChildPid: 13, readerOpen: true },
+      { backendId: 'd', localChildPid: null, readerOpen: true },
+      { backendId: 'zz', localChildPid: 14, readerOpen: true },
+    ],
+  };
+
+  test('a session counts only while listed, its reader is open and its shell is alive', () => {
+    expect(liveSessionCount(described, ['a', 'b', 'c', 'd'])).toBe(3);
+    expect(liveSessionCount(described, ['a', 'b', 'c', 'd'], (pid) => pid !== 13)).toBe(2);
+    expect(liveSessionCount(null, ['a'])).toBe(0);
+  });
+
+  test('GUI panes still held in session_state.json', () => {
+    expect(guiPanesHeld('{"x":"a","y":"c"}', ['a', 'b', 'c'])).toBe(2);
+    expect(guiPanesHeld(null, ['a'])).toBe(0);
+  });
+
+  test('anything short of what was set up is named; a full workload is empty', () => {
+    const expected = { liveSessions: 4, keeperOwned: 4, guiPanes: 4 };
+    expect(workloadShortfall(expected, { liveSessions: 4, keeperOwned: 4, guiPanes: 4 })).toEqual([]);
+    expect(workloadShortfall(expected, { liveSessions: 3, keeperOwned: 4 })).toEqual(['liveSessions 3/4', 'guiPanes unknown/4']);
+    expect(workloadShortfall({ helperPtys: 4 }, { helperPtys: 0 })).toEqual(['helperPtys 0/4']);
   });
 });

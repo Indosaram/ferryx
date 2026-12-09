@@ -16,6 +16,7 @@ export const METRICS = Object.freeze([
   'footprintMiBMax',
   'wakeupsPerSec',
   'childForks',
+  'childSpawnsLongLived',
 ]);
 export const DEFAULT_MAX_REGRESS_PCT = 5;
 /**
@@ -27,6 +28,7 @@ export const DEFAULT_MAX_REGRESS_PCT = 5;
  */
 export const REGRESS_FLOORS = Object.freeze({
   childForks: 2,
+  childSpawnsLongLived: 2,
   tunnelSidecarWrites: 2,
   threadsMax: 2,
   wakeupsPerSec: 2,
@@ -63,17 +65,6 @@ export function parsePsThreadCount(stdout) {
   return lines.length - 1;
 }
 
-/** `ps -A -o pid=,ppid=` (optionally `,comm=`) as rows; lines that do not parse are skipped. */
-export function parsePsTable(stdout) {
-  const rows = [];
-  for (const line of String(stdout ?? '').split('\n')) {
-    const match = /^\s*(\d+)\s+(\d+)(?:\s+(.*))?$/.exec(line);
-    if (!match) continue;
-    rows.push({ pid: Number(match[1]), ppid: Number(match[2]), comm: (match[3] ?? '').trim() });
-  }
-  return rows;
-}
-
 // ---------------------------------------------------------------------------------------------
 // macOS: footprint, top
 // ---------------------------------------------------------------------------------------------
@@ -108,7 +99,8 @@ export function parseTopStream(text, pid) {
 
 /**
  * `/proc/<pid>/stat`. The comm field is parenthesised and may itself contain spaces and `)`, so the
- * fields are counted from the LAST `)`. Returns utime/stime in clock ticks, ppid and num_threads.
+ * fields are counted from the LAST `)`. Returns utime/stime in clock ticks, cutime+cstime (cpu of
+ * reaped children) as childTicks, ppid and num_threads.
  */
 export function parseProcStat(text) {
   const raw = String(text ?? '');
@@ -118,7 +110,7 @@ export function parseProcStat(text) {
   const fields = raw.slice(close + 1).trim().split(/\s+/);
   if (fields.length < 18) return null;
   const at = (field) => Number(fields[field - 3]);
-  const parsed = { ppid: at(4), utimeTicks: at(14), stimeTicks: at(15), threads: at(20) };
+  const parsed = { ppid: at(4), utimeTicks: at(14), stimeTicks: at(15), childTicks: at(16) + at(17), threads: at(20) };
   return Object.values(parsed).every(Number.isFinite) ? parsed : null;
 }
 
@@ -178,9 +170,8 @@ export function parseSmapsRollupPss(text) {
 
 /**
  * One JSON line from the persistent PowerShell sampler (see `windowsSamplerScript` in
- * perf-gate.mjs). Kinds: `s` = per-process sample `{ p: [{ Id, Cpu, Th, Priv }] }`, `c` = child
- * pids `{ p: <parent>, kids: [...] }`. ConvertTo-Json collapses a one-element array to an object,
- * so both shapes are accepted. Returns null for anything else.
+ * perf-gate.mjs): `{ k: 's', p: [{ Id, Cpu, Th, Priv }] }`. ConvertTo-Json collapses a one-element
+ * array to an object, so both shapes are accepted. Returns null for anything else.
  */
 export function parsePowershellLine(line) {
   let value;
@@ -203,9 +194,6 @@ export function parsePowershellLine(line) {
           privateBytes: Number.isFinite(entry.Priv) ? entry.Priv : null,
         })),
     };
-  }
-  if (value.k === 'c' && Number.isInteger(value.p)) {
-    return { kind: 'children', parent: value.p, children: list(value.kids).filter(Number.isInteger) };
   }
   return null;
 }
@@ -298,13 +286,14 @@ const round = (value, digits = 4) => (value === null ? null : Number(value.toFix
  *
  *   samples: [{ at, cpuSec, threads, footprintBytes }]   (1 Hz; any field may be null)
  *   wakeups: { kind: 'cumulative', points: [{ at, count }] } | { kind: 'rate', points: [{ at, rate }] }
- *   childForks: integer | null
+ *   childForks: integer | null          (children born and exited in the window)
+ *   childSpawnsLongLived: integer | null (children born in the window, still running at its end)
  *   outBytes: bytes the workload made the session children print during the window (0 = idle)
  *
  * A metric with fewer observations than it needs is null, never a guess: cpu and cumulative
  * wakeups need two points, the rest one.
  */
-export function summarizeRole({ samples = [], wakeups = null, childForks = null, outBytes = 0 }) {
+export function summarizeRole({ samples = [], wakeups = null, childForks = null, childSpawnsLongLived = null, outBytes = 0 }) {
   const cpu = samples.filter((sample) => Number.isFinite(sample.cpuSec) && Number.isFinite(sample.at));
   let cpuPctAvg = null;
   let cpuDelta = null;
@@ -336,6 +325,7 @@ export function summarizeRole({ samples = [], wakeups = null, childForks = null,
     footprintMiBMax: footprint.length > 0 ? round(Math.max(...footprint) / MIB, 2) : null,
     wakeupsPerSec: round(wakeupsPerSec, 3),
     childForks: Number.isInteger(childForks) ? childForks : null,
+    childSpawnsLongLived: Number.isInteger(childSpawnsLongLived) ? childSpawnsLongLived : null,
   };
 }
 
@@ -462,7 +452,8 @@ const sumRoles = (result, roles, metric) => {
  *               tunnelSidecarWrites == 0                       (row run: --sessions 20 --minutes 10)
  *   IS-1/IS-7 helper: helper cpuPctAvg <= 0.05 (idle only); helper threadsMax <= 12 on unix
  *               (row run: 40 PTYs, 4 DAG subscriptions, 10 minutes)
- *   IS-2 busy:  daemon+keeper+gui cpuSecPerMiBOut <= 60% of baseline      (--sessions 50, baseline)
+ *   IS-2 busy:  daemon+keeper cpuSecPerMiBOut <= 60% of baseline           (--sessions 50, baseline)
+ *   IS-2 gui:   daemon+keeper+gui cpuSecPerMiBOut <= 60% of baseline       (gui --bytes-per-tick, --sessions 50, baseline)
  *   IS-3 busy:  daemon+keeper footprintMiBMax <= 70% of baseline          (--sessions 50 --minutes 10)
  *   IS-8 gui:   per-pane footprint delta needs two pane counts; never evaluable from one run
  * Status: `pass`/`fail`; `skipped` when the row does not apply to this run (no keeper, no
@@ -473,6 +464,7 @@ export const GATE_ROWS = Object.freeze({
   idle: { sessions: 20, minutes: 10 },
   helper: { ptys: 40, dagSubs: 4, minutes: 10 },
   busy: { sessions: 50, minutes: 10 },
+  gui: { sessions: 50 },
 });
 
 /** The row parameters `params` falls short of, as `key >= need (got n)` strings. */
@@ -524,10 +516,11 @@ export function evaluateIsGates(result, baseline = null, platform = result.platf
       skip('IS-2 cpuSecPerMiBOut <= 60% of baseline', 'needs --compare <baseline.json>');
       skip('IS-3 footprintMiBMax <= 70% of baseline', 'needs --compare <baseline.json>');
     } else {
-      const cpuRoles = ['daemon', 'keeper', 'gui'];
+      // busy launches no GUI; the GUI's share of IS-2 is judged by a busy gui run (below).
+      const cpuRoles = ['daemon', 'keeper'];
       const now = sumRoles(result, cpuRoles, 'cpuSecPerMiBOut');
       const before = sumRoles(baseline, cpuRoles, 'cpuSecPerMiBOut');
-      add('IS-2 daemon+keeper+gui cpuSecPerMiBOut <= 60% of baseline',
+      add('IS-2 daemon+keeper cpuSecPerMiBOut <= 60% of baseline',
         now !== null && before !== null && now <= before * 0.6, `${now} vs baseline ${before}`, { sessions: rows.sessions });
       const memRoles = ['daemon', 'keeper'];
       const mem = sumRoles(result, memRoles, 'footprintMiBMax');
@@ -536,6 +529,17 @@ export function evaluateIsGates(result, baseline = null, platform = result.platf
         mem !== null && memBefore !== null && mem <= memBefore * 0.7, `${mem} vs baseline ${memBefore}`);
     }
   } else if (result.scenario === 'gui') {
+    const gate = 'IS-2 daemon+keeper+gui cpuSecPerMiBOut <= 60% of baseline';
+    if (!((params.bytesPerTick ?? 0) > 0)) skip(gate, 'idle gui run (needs --bytes-per-tick)');
+    else if (!baseline) skip(gate, 'needs --compare <gui baseline.json>');
+    else {
+      const cpuRoles = ['daemon', 'keeper', 'gui'];
+      const now = sumRoles(result, cpuRoles, 'cpuSecPerMiBOut');
+      const before = sumRoles(baseline, cpuRoles, 'cpuSecPerMiBOut');
+      const guiMissing = result.processes?.gui?.cpuSecPerMiBOut == null || baseline.processes?.gui?.cpuSecPerMiBOut == null;
+      add(gate, !guiMissing && now !== null && before !== null && now <= before * 0.6,
+        guiMissing ? 'gui cpuSecPerMiBOut missing in the run or the baseline' : `${now} vs baseline ${before}`, GATE_ROWS.gui);
+    }
     skip('IS-8 per-pane footprint delta <= baseline - 6 MiB', 'needs two gui runs with different pane counts');
   }
   return gates;

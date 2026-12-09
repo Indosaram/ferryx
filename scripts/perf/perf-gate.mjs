@@ -27,18 +27,24 @@
 //              Get-Process TotalProcessorTime (persistent `powershell -NoProfile` loop).
 //   threads    macOS `ps -M` line count; Linux /proc/<pid>/stat num_threads; Windows .Threads.Count.
 //   footprint  macOS `footprint -p` phys_footprint; Linux smaps_rollup Pss; Windows PrivateMemorySize64.
-//   wakeups    macOS `top -l 0 -s 1 -pid <pid> -stats pid,idlew,csw` idle-wakeup delta over top's own
-//              timestamps (idlew counts package idle exits, so a fully loaded host under-reports it;
-//              csw is recorded next to it as ctxSwitchesPerSec); Linux voluntary+nonvoluntary
+//   wakeups    context switches per second on every platform. macOS `top -l 0 -s 1 -pid <pid>
+//              -stats pid,idlew,csw` csw delta over top's own timestamps (idlew, package idle exits,
+//              reads 0 on a daemon with a 250 ms timer whenever the host is busy, so it is only kept
+//              as idleWakeupsPerSec); Linux voluntary+nonvoluntary
 //              context switches of /proc/<pid>/task/*/status, tracked per thread so a thread that
 //              exits keeps its count (trackTaskSwitches); Windows mean of
 //              `\Thread(<name>*)\Context Switches/sec` from `Get-Counter -Continuous`, summed over
 //              the instances whose `ID Process` is the pid (daemon and GUI share a process name).
-//   childForks new direct children of the pid that also exited inside the window, polled at 4 Hz
-//              (unix `ps -A -o pid=,ppid=,comm=`, Windows Win32_Process ParentProcessId in the same
-//              PowerShell loop). Children alive when sampling starts (the session shells) are the
-//              baseline; children born in the window and still alive at its end (a helper started
-//              once, e.g. Xvfb) are listed in notes, not counted.
+//   childForks direct children of the pid born and exited inside the window, counted by a watcher
+//              thread that lists the pid's children every 2-5 ms without spawning anything
+//              (child-watch.mjs: Linux /proc task children, macOS proc_listchildpids, Windows
+//              Toolhelp32), so a 5 ms `ps` is seen. Children alive when sampling starts (session
+//              shells) are the baseline. Children born in the window and still running at its end
+//              (a helper started once, e.g. Xvfb) are childSpawnsLongLived, a metric of its own.
+//              On Linux a role whose cutime+cstime grew while no fork was seen is unverified.
+//   workload   at the end of the window every session is still live (describeLiveSessions, reader
+//              open, shell alive), the keeper still owns all of them, the helper still lists every
+//              PTY and the GUI session_state.json still holds every pane; anything less is exit 4.
 //   output     busy/gui with --bytes-per-tick: bytes of the `output` frames the daemon streams to
 //              one subscriber connection per session (an attach owns its connection), or of the chunks per-PTY `pty.read` long-polls
 //              return from the helper - never write acks. Fewer than 90% of the requested bytes is
@@ -48,9 +54,12 @@
 // Every sampler subprocess has a deadline (--sampler-timeout-ms, 3000): a hung `ps`/`footprint`
 // yields a null observation and is counted in `samplerTimeouts`, it never stalls the run.
 //
-// Output: <out>/result.json `{scenario, platform, gitSha, params, processes: {<role>: {cpuPctAvg,
-//   cpuSecPerMiBOut, threadsMax, footprintMiBP50, footprintMiBMax, wakeupsPerSec, childForks}},
+// Output: <out>/result.json `{scenario, platform, gitSha, harnessGitSha, params (bins: {<role>:
+//   {path, sha256}}), processes: {<role>: {cpuPctAvg, cpuSecPerMiBOut, threadsMax, footprintMiBP50,
+//   footprintMiBMax, wakeupsPerSec, childForks, childSpawnsLongLived}}, childWatch,
 //   tunnelSidecarWrites}` (plus verdict/exitCode/errors/notes/coverage) and <out>/summary.md.
+//   gitSha is the commit the measured binaries were built from (--bin-git-sha <sha> or
+//   FERRYX_PERF_BIN_GIT_SHA; null when not given), harnessGitSha the checkout running this script.
 //
 // --compare: refused (exit 2) unless the baseline has this run's platform, scenario and workload
 //   params. Exit 1 when any metric of any role in the baseline is worse than the baseline by more
@@ -139,7 +148,6 @@ import {
   parseProcStat,
   parseProcStatus,
   parsePsCpuTime,
-  parsePsTable,
   parsePsThreadCount,
   parseSmapsRollupPss,
   parseTopStream,
@@ -151,6 +159,7 @@ import {
   trackTaskSwitches,
   validateResult,
 } from './perf-metrics.mjs';
+import { forkSummary, startChildWatch } from './child-watch.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const EXE = process.platform === 'win32' ? '.exe' : '';
@@ -192,6 +201,7 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
     samplerTimeoutMs: 3000,
     guiRestoreTimeoutS: 120,
     guiServeDist: null,
+    binGitSha: env.FERRYX_PERF_BIN_GIT_SHA ?? null,
     help: false,
   };
   const take = (index, flag) => {
@@ -227,6 +237,7 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
       case '--sample-ms': options.sampleMs = number(take(++i, flag), flag, { integer: true, min: 250 }); break;
       case '--sampler-timeout-ms': options.samplerTimeoutMs = number(take(++i, flag), flag, { integer: true, min: 100 }); break;
       case '--gui-serve-dist': options.guiServeDist = path.resolve(take(++i, flag)); break;
+      case '--bin-git-sha': options.binGitSha = take(++i, flag); break;
       case '--gui-restore-timeout-s': options.guiRestoreTimeoutS = number(take(++i, flag), flag, { min: 1 }); break;
       case '--help': case '-h': options.help = true; break;
       default:
@@ -235,6 +246,9 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
     }
   }
   if (options.help) return options;
+  if (options.binGitSha !== null && !/^[0-9a-f]{7,40}$/.test(options.binGitSha)) {
+    throw new GuardError(`--bin-git-sha must be a git commit id, got ${options.binGitSha}`);
+  }
   if (!SCENARIOS.includes(options.scenario)) {
     throw new GuardError(`scenario must be one of ${SCENARIOS.join('|')}, got ${options.scenario}`);
   }
@@ -328,25 +342,17 @@ function startStream(argv, onText, env = process.env) {
   };
 }
 
-/** The persistent Windows sampler: child pids every 250 ms, one process sample every 4th tick. */
+/** The persistent Windows sampler: one cpu/threads/private-bytes sample of every pid per second. */
 export function windowsSamplerScript(pids) {
   const list = pids.map((pid) => String(Number(pid))).join(',');
   return [
     "$ErrorActionPreference='SilentlyContinue'",
     `$targets=@(${list})`,
-    '$tick=0',
     'while ($true) {',
-    '  foreach ($t in $targets) {',
-    '    $kids=@(Get-CimInstance Win32_Process -Filter "ParentProcessId=$t" | ForEach-Object { [int]$_.ProcessId })',
-    "    [Console]::Out.WriteLine((@{k='c';p=[int]$t;kids=$kids} | ConvertTo-Json -Compress))",
-    '  }',
-    '  if ($tick % 4 -eq 0) {',
-    '    $rows=@(foreach ($t in $targets) { $g=Get-Process -Id $t; if ($g) { [pscustomobject]@{Id=[int]$g.Id;Cpu=[double]$g.TotalProcessorTime.TotalSeconds;Th=[int]$g.Threads.Count;Priv=[double]$g.PrivateMemorySize64} } })',
-    "    [Console]::Out.WriteLine((@{k='s';p=$rows} | ConvertTo-Json -Compress -Depth 3))",
-    '  }',
+    '  $rows=@(foreach ($t in $targets) { $g=Get-Process -Id $t; if ($g) { [pscustomobject]@{Id=[int]$g.Id;Cpu=[double]$g.TotalProcessorTime.TotalSeconds;Th=[int]$g.Threads.Count;Priv=[double]$g.PrivateMemorySize64} } })',
+    "  [Console]::Out.WriteLine((@{k='s';p=$rows} | ConvertTo-Json -Compress -Depth 3))",
     '  [Console]::Out.Flush()',
-    '  $tick++',
-    '  Start-Sleep -Milliseconds 250',
+    '  Start-Sleep -Milliseconds 1000',
     '}',
   ].join('\n');
 }
@@ -388,15 +394,14 @@ export function windowsCounterScript(processName) {
  * Samples every role on one platform. `roles` is a Map role -> { pid, name }. Observations are
  * pushed into each role's state object; nothing here decides a verdict.
  */
-class Sampler {
+export class Sampler {
   constructor({ platform, roles, timeoutMs, env }) {
     this.platform = platform;
     this.roles = roles;
     this.timeoutMs = timeoutMs;
     this.env = env;
     this.streams = [];
-    this.childPollBusy = false;
-    this.childTimer = null;
+    this.watch = null;
     this.windowsLatest = new Map();
     this.clkTck = 100;
     for (const state of roles.values()) {
@@ -404,19 +409,19 @@ class Sampler {
         samples: [],
         wake: { kind: platform === 'win32' ? 'rate' : 'cumulative', points: [] },
         topText: '',
-        childBaseline: null,
-        childSeen: new Set(),
-        lastKids: new Set(),
         switches: createSwitchTracker(),
         children: new Map(),
-        forks: 0,
-        childPolls: 0,
+        forkResult: null,
+        childTicks: [],
         samplerTimeouts: 0,
       });
     }
   }
 
   async start() {
+    // Children that exist now (session shells, helper PTYs) are the baseline, never forks.
+    this.watch = startChildWatch([...this.roles.values()].map((state) => state.pid), { platform: this.platform });
+    await this.watch.ready;
     if (this.platform === 'linux') {
       const tick = await runCommand(['getconf', 'CLK_TCK'], { timeoutMs: this.timeoutMs, env: this.env });
       const value = Number(tick.stdout.trim());
@@ -467,71 +472,23 @@ class Sampler {
           this.env,
         ));
       }
-    } else {
-      this.childTimer = setInterval(() => { this.pollChildren(); }, 250);
     }
   }
 
   onWindowsLine(line) {
     const parsed = parsePowershellLine(line);
-    if (!parsed) return;
-    if (parsed.kind === 'sample') {
+    if (parsed?.kind === 'sample') {
       for (const entry of parsed.processes) this.windowsLatest.set(entry.pid, { ...entry, at: Date.now() });
-      return;
     }
-    for (const state of this.roles.values()) {
-      if (state.pid === parsed.parent) this.recordChildren(state, parsed.children.map((pid) => ({ pid, comm: '' })));
-    }
-  }
-
-  recordChildren(state, kids) {
-    state.childPolls += 1;
-    if (state.childBaseline === null) {
-      state.childBaseline = new Set(kids.map((kid) => kid.pid));
-    } else {
-      for (const kid of kids) {
-        if (state.childBaseline.has(kid.pid) || state.childSeen.has(kid.pid)) continue;
-        state.childSeen.add(kid.pid);
-        state.forks += 1;
-      }
-    }
-    for (const kid of kids) state.children.set(kid.pid, kid.comm);
-    state.lastKids = new Set(kids.map((kid) => kid.pid));
   }
 
   /**
-   * Children born during the window, split by whether they were still alive at the last poll.
-   * `childForks` counts only the ones that came and went: a fork per timer tick (a `ps`, a `git`)
-   * exits, while a long-lived helper the process starts once (the Linux daemon's remote-desktop
-   * probe launches Xvfb/openbox at a moment that varies run to run) is reported as `persistent`
-   * next to the metric, so its timing cannot make the gate flap and it is still visible.
+   * The role's children over the window (see child-watch.mjs): `forks` born and exited,
+   * `longLived` born and still running at the end, `byName` births per executable, plus how the
+   * watcher listed them. Null until stop().
    */
   childSummary(state) {
-    const persistent = [];
-    let forks = 0;
-    for (const pid of state.childSeen) {
-      if (state.lastKids.has(pid)) persistent.push(`${state.children.get(pid) || 'pid'}(${pid})`);
-      else forks += 1;
-    }
-    return { forks, persistent };
-  }
-
-  async pollChildren() {
-    if (this.childPollBusy) return;
-    this.childPollBusy = true;
-    try {
-      const result = await runCommand(['ps', '-A', '-o', 'pid=,ppid=,comm='], { timeoutMs: this.timeoutMs, env: this.env });
-      if (result.timedOut || result.status !== 0) {
-        for (const state of this.roles.values()) state.samplerTimeouts += result.timedOut ? 1 : 0;
-        return;
-      }
-      const rows = parsePsTable(result.stdout);
-      for (const state of this.roles.values()) {
-        this.recordChildren(state, rows.filter((row) => row.ppid === state.pid));
-      }
-    } finally {
-      this.childPollBusy = false;
-    }
+    return state.forkResult;
   }
 
   async sampleAll() {
@@ -564,6 +521,7 @@ class Sampler {
       if (parsed) {
         sample.cpuSec = (parsed.utimeTicks + parsed.stimeTicks) / this.clkTck;
         sample.threads = parsed.threads;
+        state.childTicks.push(parsed.childTicks);
       }
       sample.footprintBytes = rollup === null ? null : parseSmapsRollupPss(rollup);
       const tasks = await readdir(`${base}/task`).catch(() => null);
@@ -592,13 +550,27 @@ class Sampler {
   }
 
   async stop() {
-    if (this.childTimer) clearInterval(this.childTimer);
-    await Promise.all(this.streams.map((stream) => stream.stop()));
+    const watch = this.watch;
+    this.watch = null;
+    const [watched] = await Promise.all([
+      watch ? watch.stop() : null,
+      ...this.streams.map((stream) => stream.stop()),
+    ]);
+    for (const state of this.roles.values()) {
+      const entry = watched?.get(state.pid);
+      if (!entry) continue;
+      state.forkResult = { ...forkSummary(entry.tracker), scans: entry.scans, maxGapMs: entry.maxGapMs, method: entry.method };
+      for (const pid of entry.tracker.baseline ?? []) state.children.set(pid, entry.tracker.comms.get(pid) ?? '');
+      for (const birth of entry.tracker.births) state.children.set(birth.pid, entry.tracker.comms.get(birth.pid) ?? '');
+    }
     if (this.platform === 'darwin') {
+      // wakeupsPerSec is the context-switch rate on every platform (Linux task switches, Windows
+      // Context Switches/sec, macOS top csw): top's idlew counts package idle exits, which read 0 on
+      // a daemon with a 250 ms timer whenever the host is busy, so it is kept only as a side metric.
       for (const state of this.roles.values()) {
         const rows = parseTopStream(state.topText, state.pid);
-        state.wake.points = rows.map((row) => ({ at: row.at, count: row.idlew }));
-        state.cswPoints = rows.map((row) => ({ at: row.at, count: row.csw }));
+        state.wake.points = rows.map((row) => ({ at: row.at, count: row.csw }));
+        state.idlewPoints = rows.map((row) => ({ at: row.at, count: row.idlew }));
         state.topText = '';
       }
     }
@@ -741,9 +713,55 @@ function tunnelSidecarKey(file) {
   }
 }
 
-async function gitSha() {
+async function harnessGitSha() {
   const result = await runCommand(['git', '-C', REPO_ROOT, 'rev-parse', 'HEAD'], { timeoutMs: 5000 });
   return result.status === 0 ? result.stdout.trim() : null;
+}
+
+/** The measured binary as `{ path, sha256 }`: identifies exactly what a baseline measured. */
+async function binInfo(file) {
+  const hasher = new Bun.CryptoHasher('sha256');
+  for await (const chunk of Bun.file(file).stream()) hasher.update(chunk);
+  return { path: file, sha256: hasher.digest('hex') };
+}
+
+/**
+ * Sessions of `ids` that are still a running PTY: listed by describeLiveSessions, reader open, and
+ * (where it can be probed) the child shell alive. A session whose shell died costs nothing, so an
+ * idle run that lost it would look cheaper than the workload it claims.
+ */
+export function liveSessionCount(described, ids, isAlive = () => true) {
+  return (described?.sessions ?? []).filter((session) => ids.includes(session.backendId)
+    && session.readerOpen !== false
+    && (session.localChildPid === null || session.localChildPid === undefined || isAlive(session.localChildPid))).length;
+}
+
+/** Backend ids of `ids` that a GUI session_state.json still holds as panes. */
+export function guiPanesHeld(text, ids) {
+  return typeof text === 'string' ? ids.filter((id) => text.includes(id)).length : 0;
+}
+
+/**
+ * What the workload lost between setup and the end of the window, as readable strings (empty = all
+ * there). `expected` and `got` share keys: liveSessions, keeperOwned, helperPtys, guiPanes; a key
+ * missing from `expected` is not part of this scenario.
+ */
+export function workloadShortfall(expected, got) {
+  const short = [];
+  for (const [key, want] of Object.entries(expected)) {
+    const have = got?.[key];
+    if (!(Number.isInteger(have) && have >= want)) short.push(`${key} ${have ?? 'unknown'}/${want}`);
+  }
+  return short;
+}
+
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
 }
 
 async function main(argv = process.argv.slice(2)) {
@@ -792,7 +810,10 @@ async function main(argv = process.argv.slice(2)) {
     schemaVersion: RESULT_SCHEMA_VERSION,
     scenario: options.scenario,
     platform: `${platform}-${process.arch}`,
-    gitSha: await gitSha(),
+    // The commit the measured binaries were built from (--bin-git-sha); the harness checkout is
+    // recorded separately, and params.bins carries each binary's sha256.
+    gitSha: options.binGitSha,
+    harnessGitSha: await harnessGitSha(),
     params: {
       sessions: options.sessions,
       minutes: options.minutes,
@@ -971,6 +992,9 @@ async function main(argv = process.argv.slice(2)) {
   let sessionIds = [];
   let data = null;
   let helper = null;
+  let guiSessionFile = null;
+  // Windows has no signal-0 probe for a ConPTY child; there the reader state is the liveness proof.
+  const sessionPidProbe = platform === 'win32' ? () => true : pidAlive;
   // Output the workload really produced, counted where a GUI would see it: bytes of every
   // `output` frame a daemon subscriber receives, or of every chunk the helper's `pty.read`
   // returns. Write acknowledgements prove only that a command was typed.
@@ -978,7 +1002,7 @@ async function main(argv = process.argv.slice(2)) {
   try {
     // ---- processes -------------------------------------------------------------------------
     if (options.scenario === 'helper') {
-      result.params.bins.helper = options.helperBin;
+      result.params.bins.helper = await binInfo(options.helperBin);
       const helperRoot = path.join(layout.root, 'helper');
       const entry = spawnRole('helper', options.helperBin, ['daemon', '--root', helperRoot, '--host-id', 'perf-gate'], { captureStdout: true });
       const deadline = Date.now() + 30_000;
@@ -1047,10 +1071,10 @@ async function main(argv = process.argv.slice(2)) {
       result.params.helperDagSubs = options.dagSubs;
       roles.set('helper', { pid: entry.child.pid, name: path.basename(options.helperBin, EXE), entry });
     } else {
-      result.params.bins.daemon = options.daemonBin;
+      result.params.bins.daemon = await binInfo(options.daemonBin);
       let daemonBin = options.daemonBin;
       if (options.keeper === 'on') {
-        result.params.bins.keeper = options.keeperBin;
+        result.params.bins.keeper = await binInfo(options.keeperBin);
         const keeperEntry = spawnRole('keeper', options.keeperBin, keeperArgv(layout.keeperSocket));
         const deadline = Date.now() + 15_000;
         while (Date.now() < deadline && !keeperProof) {
@@ -1086,11 +1110,10 @@ async function main(argv = process.argv.slice(2)) {
           clientRequestId: `${runId}-spawn-${index}`, workspaceId: WORKSPACE_ID, cwd: layout.project, label: `${index + 1}/${options.sessions}`,
         }));
       }
-      const described = await data.call({ type: 'describeLiveSessions' });
-      const live = (described?.sessions ?? []).filter((session) => sessionIds.includes(session.backendId));
-      result.params.liveSessions = live.length;
-      if (live.length !== options.sessions) {
-        throw new UnverifiedError('SESSIONS_NOT_LIVE', `${live.length}/${options.sessions} spawned sessions are live`);
+      const live = liveSessionCount(await data.call({ type: 'describeLiveSessions' }), sessionIds, sessionPidProbe);
+      result.params.liveSessions = live;
+      if (live !== options.sessions) {
+        throw new UnverifiedError('SESSIONS_NOT_LIVE', `${live}/${options.sessions} spawned sessions are live`);
       }
       if (keeperConnection) {
         const owned = (await keeperOwnership(keeperConnection)).length;
@@ -1119,9 +1142,10 @@ async function main(argv = process.argv.slice(2)) {
       }
 
       if (options.scenario === 'gui') {
-        result.params.bins.gui = options.guiBin;
+        result.params.bins.gui = await binInfo(options.guiBin);
         const seed = `PERFGATESEED${Date.now().toString(36)}`;
         const sessionFile = path.join(layout.sessions, 'session_state.json');
+        guiSessionFile = sessionFile;
         writeFileSync(sessionFile, JSON.stringify(guiSessionState({
           workspaceId: WORKSPACE_ID, repoRoot: layout.project, backendIds: sessionIds, daemonEpoch: connected.handshake.epoch, seed, now: Date.now(),
         })));
@@ -1211,6 +1235,34 @@ async function main(argv = process.argv.slice(2)) {
     for (const state of roles.values()) {
       if (state.entry.exited) throw new ProcessGoneError(`${state.entry.role} exited mid-run (${state.entry.exitCode})`);
     }
+    // ---- the workload is still all there at the end of the window ----------------------------
+    // Live processes are not enough: shells that died, PTYs that exited or panes the GUI closed
+    // make the run cheaper than the workload it reports, so anything short is unverified.
+    const expected = {};
+    const atEnd = {};
+    if (helper) {
+      expected.helperPtys = helper.targets.length;
+      const listed = await helperCall(helper.control, helper.token, 'pty.list');
+      atEnd.helperPtys = (Array.isArray(listed) ? listed : []).filter((pty) => helper.targets.includes(pty.target) && pty.exited !== true).length;
+    } else {
+      expected.liveSessions = options.sessions;
+      atEnd.liveSessions = liveSessionCount(await data.call({ type: 'describeLiveSessions' }), sessionIds, sessionPidProbe);
+      if (keeperConnection) {
+        expected.keeperOwned = options.sessions;
+        atEnd.keeperOwned = (await keeperOwnership(keeperConnection)).length;
+      }
+      if (guiSessionFile) {
+        expected.guiPanes = sessionIds.length;
+        let text = null;
+        try { text = readFileSync(guiSessionFile, 'utf8'); } catch { /* unreadable is a shortfall */ }
+        atEnd.guiPanes = guiPanesHeld(text, sessionIds);
+      }
+    }
+    result.params.workloadAtEnd = atEnd;
+    const shortfall = workloadShortfall(expected, atEnd);
+    if (shortfall.length > 0) {
+      throw new UnverifiedError('WORKLOAD_SHRANK', `at the end of the window: ${shortfall.join(', ')}`);
+    }
     await sampler.stop();
     result.tunnelSidecarWrites = options.scenario === 'helper' ? null : sidecarWrites;
     if (writeFailures > 0) result.errors.push(`${writeFailures} workload writes failed`);
@@ -1222,19 +1274,30 @@ async function main(argv = process.argv.slice(2)) {
       gaps: windowEnd.gaps - windowStart.gaps,
       readerErrors: observed.readerErrors,
     };
+    result.childWatch = {};
     for (const [role, state] of roles) {
       const children = sampler.childSummary(state);
       result.processes[role] = summarizeRole({
-        samples: state.samples, wakeups: state.wake, childForks: state.childPolls > 1 ? children.forks : null, outBytes: result.outBytes,
+        samples: state.samples,
+        wakeups: state.wake,
+        childForks: children ? children.forks : null,
+        childSpawnsLongLived: children ? children.longLived.length : null,
+        outBytes: result.outBytes,
       });
-      if (children.persistent.length > 0) {
-        result.notes.push(`${role} started long-lived children during the window (not counted in childForks): ${children.persistent.join(', ')}`);
-      }
-      if (state.cswPoints?.length >= 2) {
-        const first = state.cswPoints[0];
-        const last = state.cswPoints[state.cswPoints.length - 1];
+      if (children) result.childWatch[role] = children;
+      if (state.idlewPoints?.length >= 2) {
+        const first = state.idlewPoints[0];
+        const last = state.idlewPoints[state.idlewPoints.length - 1];
         const seconds = (last.at - first.at) / 1000;
-        result.processes[role].ctxSwitchesPerSec = seconds > 0 ? Number(((last.count - first.count) / seconds).toFixed(3)) : null;
+        result.processes[role].idleWakeupsPerSec = seconds > 0 ? Number(((last.count - first.count) / seconds).toFixed(3)) : null;
+      }
+      // Cross-check (Linux): the kernel adds every reaped child's cpu to cutime+cstime. Child cpu
+      // with no fork seen means the watcher missed forks, and a 0 would be a lie.
+      const ticks = state.childTicks.filter(Number.isFinite);
+      const childTicks = ticks.length >= 2 ? ticks[ticks.length - 1] - ticks[0] : null;
+      if (children && childTicks !== null) children.reapedChildCpuTicks = childTicks;
+      if (children && children.forks === 0 && childTicks > 0) {
+        throw new UnverifiedError('FORK_WATCH_MISSED', `${role} reaped children worth ${childTicks} cpu ticks but the watcher saw no fork`);
       }
       result.processes[role].pid = state.pid;
       result.coverage[role] = {
@@ -1242,7 +1305,8 @@ async function main(argv = process.argv.slice(2)) {
         cpuObservations: state.samples.filter((sample) => sample.cpuSec !== null).length,
         footprintObservations: state.samples.filter((sample) => sample.footprintBytes !== null).length,
         wakeupObservations: state.wake.points.length,
-        childPolls: state.childPolls,
+        forkWatchScans: children?.scans ?? 0,
+        forkWatchMaxGapMs: children?.maxGapMs ?? null,
         samplerTimeouts: state.samplerTimeouts,
       };
     }
@@ -1257,7 +1321,6 @@ async function main(argv = process.argv.slice(2)) {
         `observed ${result.outBytes} output bytes, requested ${requestedBytes} (${writesOk} writes x ${options.bytesPerTick})`,
       );
     }
-    if (platform === 'darwin') result.notes.push('macOS wakeupsPerSec is top idlew (package idle exits); it reads low on a fully loaded host, see ctxSwitchesPerSec');
   } catch (error) {
     if (stopping) return finishing ?? 0; // an interrupt already owns teardown and the exit code
     result.errors.push(String(error?.message ?? error));

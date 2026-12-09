@@ -20,7 +20,6 @@ import {
   parseProcStat,
   parseProcStatus,
   parsePsCpuTime,
-  parsePsTable,
   parsePsThreadCount,
   parseSmapsRollupPss,
   parseTopStream,
@@ -56,15 +55,6 @@ describe('unix ps parsers', () => {
     expect(parsePsThreadCount(out)).toBe(3);
     expect(parsePsThreadCount('')).toBeNull();
     expect(parsePsThreadCount('garbage\nline')).toBeNull();
-  });
-
-  test('ps -A table with and without comm', () => {
-    const rows = parsePsTable('  10     1 /bin/zsh\n  11    10 -zsh\nbad line\n  12 11\n');
-    expect(rows).toEqual([
-      { pid: 10, ppid: 1, comm: '/bin/zsh' },
-      { pid: 11, ppid: 10, comm: '-zsh' },
-      { pid: 12, ppid: 11, comm: '' },
-    ]);
   });
 });
 
@@ -128,9 +118,7 @@ describe('windows parsers', () => {
       kind: 'sample', processes: [{ pid: 10, cpuSec: 1.5, threads: 12, privateBytes: 1048576 }],
     });
     expect(parsePowershellLine('{"k":"s","p":{"Id":10,"Cpu":2,"Th":3,"Priv":4}}').processes).toHaveLength(1);
-    expect(parsePowershellLine('{"k":"c","p":10,"kids":[11,12]}')).toEqual({ kind: 'children', parent: 10, children: [11, 12] });
-    expect(parsePowershellLine('{"k":"c","p":10,"kids":11}').children).toEqual([11]);
-    expect(parsePowershellLine('{"k":"c","p":10,"kids":null}').children).toEqual([]);
+    expect(parsePowershellLine('{"k":"c","p":10,"kids":[11,12]}')).toBeNull();
     expect(parsePowershellLine('not json')).toBeNull();
     expect(parsePowershellLine('{"k":"x"}')).toBeNull();
   });
@@ -163,6 +151,7 @@ describe('metrics', () => {
       samples,
       wakeups: { kind: 'cumulative', points: [{ at: 0, count: 100 }, { at: 4000, count: 140 }] },
       childForks: 0,
+      childSpawnsLongLived: 1,
       outBytes: 0,
     });
     expect(metrics).toEqual({
@@ -173,6 +162,7 @@ describe('metrics', () => {
       footprintMiBMax: 120,
       wakeupsPerSec: 10,
       childForks: 0,
+      childSpawnsLongLived: 1,
     });
   });
 
@@ -193,6 +183,7 @@ describe('metrics', () => {
     expect(metrics.cpuPctAvg).toBeNull();
     expect(metrics.wakeupsPerSec).toBeNull();
     expect(metrics.childForks).toBeNull();
+    expect(metrics.childSpawnsLongLived).toBeNull();
     expect(summarizeRole({}).footprintMiBP50).toBeNull();
   });
 
@@ -205,7 +196,7 @@ describe('metrics', () => {
 
 function result(overrides = {}) {
   const role = {
-    cpuPctAvg: 1, cpuSecPerMiBOut: null, threadsMax: 30, footprintMiBP50: 50, footprintMiBMax: 60, wakeupsPerSec: 8, childForks: 0,
+    cpuPctAvg: 1, cpuSecPerMiBOut: null, threadsMax: 30, footprintMiBP50: 50, footprintMiBMax: 60, wakeupsPerSec: 8, childForks: 0, childSpawnsLongLived: 0,
   };
   return {
     scenario: 'idle',
@@ -311,7 +302,24 @@ describe('--gates is', () => {
     expect(evaluateIsGates(busy, baseline).map((gate) => gate.status)).toEqual(['pass', 'pass']);
     baseline.processes.daemon.footprintMiBMax = 80;
     expect(evaluateIsGates(busy, baseline).map((gate) => gate.status)).toEqual(['pass', 'fail']);
-    expect(statuses(evaluateIsGates(result({ scenario: 'gui' })))).toEqual({ 'IS-8 per-pane': 'skipped' });
+  });
+
+  test('gui: IS-2 judges daemon+keeper+gui cpu per MiB of a busy gui run against a gui baseline', () => {
+    expect(statuses(evaluateIsGates(result({ scenario: 'gui' })))).toEqual({ 'IS-2 daemon+keeper+gui': 'skipped', 'IS-8 per-pane': 'skipped' });
+    const role = (cpuSecPerMiBOut) => ({ ...result().processes.daemon, cpuSecPerMiBOut });
+    const busyGui = (daemon, gui, params = {}) => result({
+      scenario: 'gui', outBytes: MIB, params: { sessions: 50, minutes: 2, bytesPerTick: 12288, keeper: 'off', ...params },
+      processes: { daemon: role(daemon), gui: role(gui) },
+    });
+    const is2 = (run, baseline) => evaluateIsGates(run, baseline).find((gate) => gate.gate.startsWith('IS-2'));
+    expect(is2(busyGui(0.1, 0.4), null).status).toBe('skipped');
+    // the daemon alone got cheaper, the GUI did not: 0.1 + 0.9 = 1.0 > 0.6 * (0.5 + 0.9)
+    expect(is2(busyGui(0.1, 0.9), busyGui(0.5, 0.9))).toMatchObject({ status: 'fail', detail: '1 vs baseline 1.4' });
+    expect(is2(busyGui(0.1, 0.4), busyGui(0.5, 0.9)).status).toBe('pass');
+    const noGui = busyGui(0.1, 0.4);
+    noGui.processes.gui.cpuSecPerMiBOut = null;
+    expect(is2(noGui, busyGui(0.5, 0.9)).status).toBe('fail');
+    expect(is2(busyGui(0.1, 0.4, { sessions: 4 }), busyGui(0.5, 0.9, { sessions: 4 })).status).toBe('unverified');
   });
 });
 
@@ -380,6 +388,7 @@ describe('Success-criteria gate preconditions', () => {
       idle: { sessions: 20, minutes: 10 },
       helper: { ptys: 40, dagSubs: 4, minutes: 10 },
       busy: { sessions: 50, minutes: 10 },
+      gui: { sessions: 50 },
     });
     const busy = result({ scenario: 'busy', outBytes: MIB, params: { sessions: 50, minutes: 2, bytesPerTick: 12288, keeper: 'off' } });
     busy.processes.daemon.cpuSecPerMiBOut = 0.5;
@@ -459,15 +468,15 @@ describe('windows process tree', () => {
 });
 
 // Captured on a real Linux host (omarchy, x86_64) by the remote gate payload: /proc of a running
-// `bun` process, its `ps -o time=` and the full `ps -A -o pid=,ppid=,comm=` table.
+// `bun` process and its `ps -o time=`.
 describe('captured linux sampler output', () => {
   const fixture = (name) => readFileSync(path.join(import.meta.dir, 'fixtures', name), 'utf8');
   const meta = JSON.parse(fixture('linux-meta.json'));
 
   test('/proc/<pid>/stat: ppid, cpu ticks and thread count', () => {
     const stat = parseProcStat(fixture('linux-proc-stat.txt'));
-    expect(stat).toMatchObject({ ppid: meta.ppid, threads: meta.tasks });
-    expect(Number.isInteger(stat.utimeTicks) && Number.isInteger(stat.stimeTicks)).toBe(true);
+    // Fields 14-17 of the captured line are `0 0 0 0`: a 2 s old idle bun has no cpu ticks yet.
+    expect(stat).toEqual({ ppid: meta.ppid, utimeTicks: 0, stimeTicks: 0, childTicks: 0, threads: meta.tasks });
   });
 
   test('/proc/<pid>/status and a task status carry Threads and both switch counters', () => {
@@ -480,18 +489,11 @@ describe('captured linux sampler output', () => {
     expect(trackTaskSwitches(tracker, [[String(meta.tid), task.voluntary + task.nonvoluntary + 3]])).toBe(3);
   });
 
-  test('smaps_rollup Pss in bytes', () => {
-    const text = fixture('linux-proc-smaps_rollup.txt');
-    const kb = Number(/^Pss:\s+(\d+) kB/m.exec(text)[1]);
-    expect(parseSmapsRollupPss(text)).toBe(kb * 1024);
-    expect(kb).toBeGreaterThan(0);
+  test('smaps_rollup Pss in bytes (the captured file says Rss 22120 kB, Pss 6678 kB)', () => {
+    expect(parseSmapsRollupPss(fixture('linux-proc-smaps_rollup.txt'))).toBe(6678 * 1024);
   });
 
-  test('ps time and the process table', () => {
+  test('ps time', () => {
     expect(parsePsCpuTime(fixture('linux-ps-time.txt'))).toBe(0);
-    const rows = parsePsTable(fixture('linux-ps-table.txt'));
-    expect(rows.find((row) => row.pid === meta.pid)).toEqual({ pid: meta.pid, ppid: meta.ppid, comm: 'bun' });
-    expect(rows.find((row) => row.pid === 1)?.ppid).toBe(0);
-    expect(rows.length).toBeGreaterThan(100);
   });
 });
