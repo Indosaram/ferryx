@@ -85,11 +85,22 @@ function downloadComplete(progress: InstallProgress | null): boolean {
   return progress != null && progress.totalBytes != null && progress.totalBytes > 0 && progress.receivedBytes >= progress.totalBytes;
 }
 
+/** What each typed cause of an unusable Wayland session means. */
+const WAYLAND_DETAIL_TEXT: Record<string, string> = {
+  "osr-disabled": "FERRYX_DISABLE_BROWSER_OSR=1 turned off-screen Chromium tabs off",
+  "no-wayland-surface": "the Ferryx window has no Wayland surface",
+  "no-wl-subcompositor": "the compositor does not offer wl_subcompositor",
+  "no-wl-shm": "the compositor does not offer wl_shm",
+  "no-wp-viewporter": "the compositor does not offer wp_viewporter",
+  "engine-too-old": "the installed Chromium engine predates Wayland support; update it in Settings > Browser",
+};
+
 /** The Chromium engine is installed but this session cannot run it (a native Wayland window). */
 function inactiveText(status: BrowserEngineStatus | null): string | null {
   if (status?.state !== "installed" || !status.inactive) return null;
   if (status.inactive === "wayland-session") {
-    return "Not used in this Wayland session: Chromium tabs need an X11 window. Start Ferryx with GDK_BACKEND=x11 to use it; until then browser tabs use the system webview.";
+    const cause = status.inactiveDetail ? WAYLAND_DETAIL_TEXT[status.inactiveDetail] ?? status.inactiveDetail : null;
+    return `Not used in this Wayland session${cause ? `: ${cause}` : ""}. Start Ferryx with GDK_BACKEND=x11 to use Chromium; until then browser tabs use the system webview.`;
   }
   return "Not used in this session; browser tabs use the system webview.";
 }

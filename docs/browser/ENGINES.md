@@ -9,7 +9,7 @@ Ferryx browser tabs run on one of two engines. The system webview is the default
 | What it is | The OS webview, driven through wry | CEF 156.2.0 (Chrome style, via cef-rs), a separate process |
 | macOS | WKWebView | Engine app in a frameless window placed over the pane |
 | Windows | WebView2 | Engine as a child window of the Ferryx window |
-| Linux | WebKitGTK | Engine window reparented into the Ferryx X11 window (X11 or XWayland); native Wayland falls back to the system webview |
+| Linux | WebKitGTK | Engine window reparented into the Ferryx X11 window (X11 or XWayland); on native Wayland, tabs painted off screen and shown on a subsurface over the pane |
 | Ships with Ferryx | Yes | No, downloaded on demand |
 | Process model | Inside the Ferryx process | One engine process per browser profile, shared by all tabs of that profile |
 
@@ -105,9 +105,17 @@ Limits of the re-fetch: it is a second request, so a one-time URL or a POST-only
 
 The Chromium engine runs on Linux. `platform_key()` in `src-tauri/src/browser/engine_install.rs` returns `linux-x86_64` or `linux-aarch64`, so Linux installs the same way as the other OSes from Settings > Browser > Chromium Engine. `scripts/browser-engine/release-engine.mjs` bundles `engine-linux-<arch>.zip` with `ferryx_engine` at its root.
 
-Placement (`src-tauri/src/browser/cef_engine/linux.rs`): the engine reparents each tab's window into the Ferryx toplevel X window and places it in pixels, as on Windows. That needs an X window id, so it works on X11 and on XWayland (Ferryx started with `GDK_BACKEND=x11`).
+Placement (`src-tauri/src/browser/cef_engine/linux.rs`): on X11 and XWayland (Ferryx started with `GDK_BACKEND=x11`) the engine reparents each tab's window into the Ferryx toplevel X window and places it in pixels, as on Windows.
 
-Native Wayland fallback: a native Wayland Ferryx window has no X window id (`parent_xid` returns `None`), and another client's surface can't be placed inside it. In that session an installed engine reports `Installed` with `inactive: "wayland-session"` (`WAYLAND_REASON`), Settings says Chromium tabs need an X11 window and to start Ferryx with `GDK_BACKEND=x11`, and every browser tab uses WebKitGTK. A tab that asked for Chromium shows the fallback notice in the pane.
+Native Wayland (off-screen tabs): a native Wayland Ferryx window has no X window id, and another client's surface can't be placed inside it. There Ferryx starts the engine with `--ferryx-osr` (`engine_parent` returns `OFFSCREEN_PARENT`) and every tab is a windowless CEF browser:
+
+- Painting (`crates/ferryx-browser-engine/src/engine/osr.rs`): CEF's software `OnPaint` (BGRA with dirty rectangles) is copied, damage only, into a shared-memory file the engine creates under `$XDG_RUNTIME_DIR` (mode 0600, random name). The file holds three frame slots (`crates/browser-engine-protocol/src/osr.rs`: `BufferLayout`, `SlotDamage`). The engine announces it with `osr-buffer` and each frame with one `osr-frame <tab> <generation> <slot> <damage>` line, so no pixel crosses the pipe. A `<select>` list or other popup widget (`OnPopupShow`/`OnPopupSize`, `PET_POPUP`) is composited over the page in the slot. `OnAcceleratedPaint` (dmabuf) is not used: a dmabuf frame would need a `zwp_linux_dmabuf_v1` import in Ferryx and is left for later. The engine's Ozone platform is X11 when `DISPLAY` is set (XWayland; system clipboard and DevTools windows work), otherwise headless.
+- Showing (`src-tauri/src/browser/cef_engine/wayland_osr.rs`): Ferryx opens and unlinks the file, makes it a `wl_shm` pool whose slots are `wl_buffer`s, and attaches them to a desynchronized `wl_subsurface` of the window over the pane, with a `wp_viewport` mapping the device-pixel frame onto the pane. The compositor reads the engine's pages directly. As with the native terminal's subsurface, the objects live on a private event queue of GTK's `wl_display`, and the subsurface has an empty input region. A released `wl_buffer` hands its slot back to the engine (`osr-release`). Hiding the tab (inactive tab, drag, overlay) unmaps the subsurface before the engine hears of it, so a drag never shows the page over another pane.
+- Input (`ui/src/components/browser/BrowserOffscreenInput.tsx`, `src-tauri/src/ipc/browser_osr.rs`): the pane's element under the subsurface takes pointer, wheel and key events and a hidden textarea at the page's caret takes input-method composition; they go to the engine as `osr-mouse`, `osr-wheel`, `osr-key`, `osr-ime` and `osr-focus` (CEF `Send*Event` and `Ime*`). The page's cursor (`OnCursorChange`) and caret (`OnImeCompositionRangeChanged`) come back as `browser_osr_cursor` and `browser_osr_caret`. Chords Ferryx claims (its capture-phase shortcuts) don't reach the page. The tab has no Chrome toolbar, so the pane shows Ferryx's own toolbar, as for the system webview.
+- Device scale: the pane rectangle stays in pixels and `osr-scale` sends the window's scale, so the page lays out in CSS pixels and paints at device resolution.
+- Agent automation (CDP) is unchanged: it talks to the engine's DevTools endpoint, which windowless browsers have too.
+
+Fallback: when the compositor lacks `wl_subcompositor`, `wl_shm` or `wp_viewporter`, or `FERRYX_DISABLE_BROWSER_OSR=1` is set, an installed engine reports `Installed` with `inactive: "wayland-session"` (`WAYLAND_REASON`) and `inactiveDetail` naming the cause (`no-wl-subcompositor`, `no-wl-shm`, `no-wp-viewporter`, `no-wayland-surface`, `osr-disabled`; `OffscreenUnavailable`). Settings names the cause and says to start Ferryx with `GDK_BACKEND=x11`, every browser tab uses WebKitGTK, and a tab that asked for Chromium shows the fallback notice in the pane.
 
 Sandbox (`crates/ferryx-browser-engine/src/engine/linux_sandbox.rs`): the engine lives in the user's data dir, where `chrome-sandbox` can never be setuid root, so the setuid sandbox isn't shipped. Chromium's namespace sandbox is used when unprivileged user namespaces are allowed. Where the kernel or its policy denies them (for example Ubuntu's AppArmor restriction), the engine runs without the sandbox and says so on stderr. Not yet checked on a real GPU desktop.
 
@@ -168,13 +176,13 @@ engine is their in-app path. Cancelling any handoff leaves the original tab as i
 | --- | --- |
 | Engine not installed | New tabs use the system webview |
 | Platform without an engine build (any OS/arch `platform_key()` doesn't name) | Tabs use the system webview, status is `Unsupported` |
-| Linux on a native Wayland session | Tabs use WebKitGTK, status is `Installed` with `inactive: "wayland-session"` |
+| Linux on a native Wayland session whose compositor lacks `wl_subcompositor`, `wl_shm` or `wp_viewporter`, or with engine `156.2.0-ferryx.1` | Tabs use WebKitGTK, status is `Installed` with `inactive: "wayland-session"` and the cause in `inactiveDetail` |
 | Engine process exits or refuses a command | Ferryx closes that profile's Chromium tabs |
 | Engine window closed inside the engine | Ferryx reaps the engine and closes the Ferryx tab |
 
 ## Known gaps
 
-- Linux on native Wayland: no in-pane Chromium (see Linux).
+- Linux on native Wayland: off-screen tabs paint in software (no dmabuf `OnAcceleratedPaint`), drag-and-drop of files into the page isn't forwarded, and the input-method window follows the caret only as far as CEF reports it.
 - Chromium tabs: no typed load-error codes. Certificate and HTTP/proxy auth challenges need engine `156.2.0-ferryx.2`; a tab on an installed `ferryx.1` gets Chromium's defaults.
 - Developer ID signing of the downloaded macOS engine.
 - The release manifest asset: `MANIFEST_URL` points at the `browser-engine-156.2.0-ferryx.2` GitHub release, which isn't published yet.

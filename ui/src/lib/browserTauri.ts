@@ -735,12 +735,14 @@ export async function listBrowsers(): Promise<BrowserSessionSummary[]> {
 /**
  * The on-demand Chromium engine: "unsupported" on platforms without a build. `inactive` names
  * why an installed engine cannot run in this session ("wayland-session": a native Wayland
- * window cannot host it), in which case tabs stay on the system webview.
+ * compositor cannot show its off-screen tabs), in which case tabs stay on the system webview;
+ * `inactiveDetail` is the typed cause (`no-wp-viewporter`, `no-wl-shm`, `no-wl-subcompositor`,
+ * `no-wayland-surface`, `osr-disabled`).
  */
 export type BrowserEngineStatus =
   | { state: "unsupported" }
   | { state: "notInstalled" }
-  | { state: "installed"; version: string; previous?: string | null; inactive?: string };
+  | { state: "installed"; version: string; previous?: string | null; inactive?: string; inactiveDetail?: string };
 
 export async function getBrowserEngineStatus(): Promise<BrowserEngineStatus> {
   return invoke<BrowserEngineStatus>("cmd_browser_engine_status");

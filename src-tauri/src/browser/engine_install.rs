@@ -104,7 +104,25 @@ pub enum EngineStatus {
         /// (a native Wayland window cannot host it); tabs then stay on the system webview.
         #[serde(skip_serializing_if = "Option::is_none")]
         inactive: Option<String>,
+        /// Why, more precisely, when known: on Linux the typed reason a native Wayland
+        /// window cannot show off-screen Chromium tabs (`OffscreenUnavailable::token`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inactive_detail: Option<String>,
     },
+}
+
+/// Why an installed engine cannot run in this session: a token the UI branches on, and an
+/// optional finer cause for logs and Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Inactive {
+    pub reason: &'static str,
+    pub detail: Option<&'static str>,
+}
+
+impl Inactive {
+    pub const fn new(reason: &'static str) -> Self {
+        Self { reason, detail: None }
+    }
 }
 
 /// Why an install, rollback or removal failed. Serialized (tag `reason`) into the IPC error's
@@ -216,16 +234,19 @@ pub fn status(data_dir: &Path, executable: &str) -> EngineStatus {
         version: dir_version(&active),
         previous: rollback_target(data_dir, executable).map(|dir| dir_version(&dir)),
         inactive: None,
+        inactive_detail: None,
     }
 }
 
-/// Marks an installed engine that this session cannot run (`reason`, e.g. `"wayland-session"`).
-pub fn mark_inactive(status: EngineStatus, reason: Option<&str>) -> EngineStatus {
-    match (status, reason) {
-        (EngineStatus::Installed { version, previous, .. }, Some(reason)) => EngineStatus::Installed {
+/// Marks an installed engine that this session cannot run (`inactive.reason`, e.g.
+/// `"wayland-session"`).
+pub fn mark_inactive(status: EngineStatus, inactive: Option<Inactive>) -> EngineStatus {
+    match (status, inactive) {
+        (EngineStatus::Installed { version, previous, .. }, Some(inactive)) => EngineStatus::Installed {
             version,
             previous,
-            inactive: Some(reason.to_string()),
+            inactive: Some(inactive.reason.to_string()),
+            inactive_detail: inactive.detail.map(str::to_string),
         },
         (status, _) => status,
     }
@@ -234,6 +255,15 @@ pub fn mark_inactive(status: EngineStatus, reason: Option<&str>) -> EngineStatus
 fn dir_version(dir: &Path) -> String {
     let name = dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     version_of(&name).to_string()
+}
+
+/// Installed engine versions that predate off-screen tabs: they ignore `--ferryx-osr`.
+const PRE_OFFSCREEN_ENGINE_VERSIONS: &[&str] = &["156.2.0-ferryx.1"];
+
+/// Whether the engine in `engine_dir` can paint its tabs off screen (a native Wayland session).
+/// A dev engine (`FERRYX_CEF_ENGINE_DIR`, no version in its name) is taken to be current.
+pub fn supports_offscreen(engine_dir: &Path) -> bool {
+    !PRE_OFFSCREEN_ENGINE_VERSIONS.contains(&dir_version(engine_dir).as_str())
 }
 
 /// `156.2.0-ferryx.1_0123456789ab` -> `156.2.0-ferryx.1`; a pre-pointer dir is just the version.
@@ -956,19 +986,46 @@ mod tests {
     }
 
     #[test]
+    fn only_engines_since_ferryx_2_paint_off_screen() {
+        assert!(!supports_offscreen(Path::new("/data/browser-engine/156.2.0-ferryx.1_0123456789ab")));
+        assert!(!supports_offscreen(Path::new("/data/browser-engine/156.2.0-ferryx.1")));
+        assert!(supports_offscreen(Path::new("/data/browser-engine/156.2.0-ferryx.2_0123456789ab")));
+        assert!(supports_offscreen(Path::new("/home/dev/ferryx/target/engine")));
+    }
+
+    #[test]
     fn an_engine_this_session_cannot_run_is_reported_inactive() {
-        let installed = EngineStatus::Installed { version: ENGINE_VERSION.into(), previous: None, inactive: None };
+        let installed =
+            EngineStatus::Installed { version: ENGINE_VERSION.into(), previous: None, inactive: None, inactive_detail: None };
         assert_eq!(
             serde_json::to_value(&installed).expect("json"),
             serde_json::json!({ "state": "installed", "version": ENGINE_VERSION, "previous": null })
         );
-        let inactive = mark_inactive(installed.clone(), Some("wayland-session"));
+        let inactive = mark_inactive(installed.clone(), Some(Inactive::new("wayland-session")));
         assert_eq!(
             serde_json::to_value(&inactive).expect("json"),
             serde_json::json!({ "state": "installed", "version": ENGINE_VERSION, "previous": null, "inactive": "wayland-session" })
         );
+        // A typed cause rides along without changing the token the UI branches on.
+        let detailed = mark_inactive(
+            installed.clone(),
+            Some(Inactive { reason: "wayland-session", detail: Some("no-wp-viewporter") }),
+        );
+        assert_eq!(
+            serde_json::to_value(&detailed).expect("json"),
+            serde_json::json!({
+                "state": "installed",
+                "version": ENGINE_VERSION,
+                "previous": null,
+                "inactive": "wayland-session",
+                "inactiveDetail": "no-wp-viewporter"
+            })
+        );
         assert_eq!(mark_inactive(installed.clone(), None), installed);
-        assert_eq!(mark_inactive(EngineStatus::NotInstalled, Some("wayland-session")), EngineStatus::NotInstalled);
+        assert_eq!(
+            mark_inactive(EngineStatus::NotInstalled, Some(Inactive::new("wayland-session"))),
+            EngineStatus::NotInstalled
+        );
     }
 
     #[test]

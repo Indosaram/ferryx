@@ -6,6 +6,8 @@ import { isMacHost } from "../lib/platform";
 import { isMacShortcutPlatform } from "../lib/shortcuts";
 import { save } from "@tauri-apps/plugin-dialog";
 import { ArrowLeft, ArrowRight, ChevronDown, ChevronUp, CircleAlert, Download, ExternalLink, RefreshCw, X } from "lucide-react";
+import { BrowserOffscreenInput } from "./browser/BrowserOffscreenInput";
+import { isOffscreenSession } from "../lib/browserOffscreen";
 
 import {
   BROWSER_SHORTCUT_EVENT,
@@ -186,10 +188,15 @@ export function BrowserPane({
   // place in the layout and offers to recreate the session instead of driving a dead surface.
   const sessionFailure = useBrowserSessionFailure(tab.browserId);
   const pageFailed = Boolean(liveTab.loadError || loadErrorCode || sessionFailure);
+  // A Chromium tab painted off screen (a native Wayland session) has no toolbar of Chrome's:
+  // the pane draws Ferryx's and forwards input to the page, as for the system webview.
+  const offscreenSession = useOffscreenSession(liveTab.engine === "chromium");
+  const offscreen = liveTab.engine === "chromium" && offscreenSession;
+  const chromiumDrawsChrome = liveTab.engine === "chromium" && !offscreen;
   // Mod+L reaches Ferryx while Ferryx has keyboard focus; a Chromium tab draws its own address
   // bar, so the engine focuses that one.
-  const isChromiumRef = useRef(liveTab.engine === "chromium");
-  isChromiumRef.current = liveTab.engine === "chromium";
+  const isChromiumRef = useRef(chromiumDrawsChrome);
+  isChromiumRef.current = chromiumDrawsChrome;
   // Parents rebuild `tab` from store state that never sees `browser_state_changed`, so a new
   // object with unchanged values must not roll the live url/title/navigation state back.
   const previousTabRef = useRef<BrowserTab>(tab);
@@ -263,7 +270,7 @@ export function BrowserPane({
   // A Chromium tab draws its own toolbar, whose back/forward only knows the engine's history.
   // After a restart that history is empty, so the tab's saved stack is offered here and the
   // back/forward shortcuts (which the hidden Ferryx toolbar would handle) are served by the pane.
-  const chromiumEngine = liveTab.engine === "chromium";
+  const chromiumEngine = chromiumDrawsChrome;
   const chromiumEngineRef = useRef(chromiumEngine);
   chromiumEngineRef.current = chromiumEngine;
   const navigation = useBrowserTabNavigation(tab.browserId, Boolean(liveTab.canGoBack), Boolean(liveTab.canGoForward));
@@ -880,7 +887,7 @@ export function BrowserPane({
   return (
     <div className="flex flex-col w-full h-full bg-background overflow-hidden">
       <div ref={toolbarRef} className="relative">
-        {liveTab.loading && liveTab.engine !== "chromium" ? (
+        {liveTab.loading && !chromiumDrawsChrome ? (
           <div
             role="progressbar"
             aria-label="Loading page"
@@ -893,10 +900,10 @@ export function BrowserPane({
         ) : null}
         {/* A Chromium tab draws its own toolbar (address bar, extensions, menu) inside the pane;
             a minimal-chrome host draws its own chrome around it. */}
-        {liveTab.engine === "chromium" || !showBrandedChrome ? null : (
+        {chromiumDrawsChrome || !showBrandedChrome ? null : (
           <BrowserToolbar tab={liveTab} onNavigate={onNavigate} onReload={onReload} designFeedbackTargets={designFeedbackTargets} openTabs={openTabs} />
         )}
-        {liveTab.engine === "chromium" || !showBrandedChrome || !browserSettings.showBookmarkBar ? null : (
+        {chromiumDrawsChrome || !showBrandedChrome || !browserSettings.showBookmarkBar ? null : (
           <BrowserBookmarkBar tree={bookmarkTree} onOpen={onNavigate} />
         )}
         {chromiumEngine && (navigation.restoredBack || navigation.restoredForward) ? (
@@ -1093,6 +1100,7 @@ export function BrowserPane({
           onNavigate(url);
         }}
       >
+        {offscreen ? <BrowserOffscreenInput browserId={tab.browserId} /> : null}
         {libraryView ? (
           <BrowserLibraryPanel
             view={libraryView}
@@ -1160,4 +1168,20 @@ export function BrowserPane({
       </div>
     </div>
   );
+}
+
+/** Whether Chromium tabs paint off screen in this session; asked only once a Chromium tab shows. */
+function useOffscreenSession(chromium: boolean): boolean {
+  const [offscreen, setOffscreen] = useState(false);
+  useEffect(() => {
+    if (!chromium || !isTauri()) return;
+    let disposed = false;
+    void isOffscreenSession().then((value) => {
+      if (!disposed) setOffscreen(value);
+    });
+    return () => {
+      disposed = true;
+    };
+  }, [chromium]);
+  return offscreen;
 }

@@ -1,12 +1,19 @@
-//! Linux (X11, and XWayland when Ferryx runs with `GDK_BACKEND=x11`): the engine reparents each
+//! Linux. X11, and XWayland when Ferryx runs with `GDK_BACKEND=x11`: the engine reparents each
 //! tab's window into the Ferryx toplevel X window and places it there in pixels, as on Windows.
 //! A native Wayland Ferryx window has no X window id and another client's surface cannot be
-//! placed inside it, so those sessions keep browser tabs on the system webview
-//! (see [`parent_xid`] and `EngineStatus::Inactive`).
+//! placed inside it, so there the engine paints its tabs off screen and Ferryx shows the frames
+//! on a `wl_subsurface` over each pane (`wayland_osr.rs`). Only when the compositor lacks what
+//! that needs do those sessions keep browser tabs on the system webview (see [`engine_parent`]
+//! and `EngineStatus::Installed::inactive`).
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+pub use super::wayland_osr::OffscreenUnavailable;
+
 pub const ENGINE_EXE: &str = "ferryx_engine";
+
+/// The engine "parent" of a native Wayland session: no window, tabs paint off screen.
+pub const OFFSCREEN_PARENT: isize = 0;
 
 /// Why an installed engine cannot run in this session, shown in Settings.
 pub const WAYLAND_REASON: &str = "wayland-session";
@@ -14,10 +21,32 @@ pub const WAYLAND_REASON: &str = "wayland-session";
 /// What the pane says when a tab falls back to the system webview because of Wayland. The UI
 /// prefixes it with "Chromium could not open this tab, so it uses the system browser engine: ".
 pub const WAYLAND_FALLBACK_MESSAGE: &str =
-    "this Wayland session has no X11 window to hold Chromium tabs. Start Ferryx with GDK_BACKEND=x11 to use Chromium.";
+    "this Wayland compositor cannot show off-screen Chromium tabs (see Settings > Browser). Start Ferryx with GDK_BACKEND=x11 to use Chromium.";
 
 pub fn configure(command: &mut std::process::Command, parent: isize) {
-    command.arg(format!("--ferryx-parent-xid={parent}"));
+    if parent == OFFSCREEN_PARENT {
+        command.arg("--ferryx-osr");
+    } else {
+        command.arg(format!("--ferryx-parent-xid={parent}"));
+    }
+}
+
+/// What the engine of `window` is started with: its X window id, or [`OFFSCREEN_PARENT`] on a
+/// native Wayland window that can show off-screen tabs. The error says why neither works.
+pub fn engine_parent<R: tauri::Runtime>(window: &tauri::Window<R>) -> Result<isize, OffscreenUnavailable> {
+    if let Some(xid) = parent_xid(window) {
+        return Ok(xid);
+    }
+    // An engine installed before off-screen tabs ignores `--ferryx-osr`.
+    use tauri::Manager as _;
+    let engine_too_old = crate::ipc::browser::engine_data_dir(window.app_handle())
+        .ok()
+        .and_then(|data| super::engine_dir(&data))
+        .is_some_and(|dir| !crate::browser::engine_install::supports_offscreen(&dir));
+    if engine_too_old {
+        return Err(OffscreenUnavailable::EngineTooOld);
+    }
+    super::wayland_osr::support(window).map(|()| OFFSCREEN_PARENT)
 }
 
 /// The X window id of a Ferryx window, or `None` on a native Wayland window.
