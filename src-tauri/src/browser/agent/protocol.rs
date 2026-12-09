@@ -207,7 +207,10 @@ pub enum ApprovalKind {
     },
     OriginGrant {
         controller: ControllerId,
+        /// Canonical grant target: an exact origin, `https://*.<domain>:<port>` or `*`.
         origin: String,
+        /// How wide `origin` is; the approval card warns for domain and all-sites grants.
+        breadth: super::grants::GrantBreadth,
         scopes: Vec<super::catalog::GrantScope>,
     },
     FileCapability {
