@@ -26,6 +26,9 @@ pub enum AgentResumeError {
     InvalidTranscriptPath(String),
     #[error("Agent launch command is empty")]
     EmptyLaunchCommand,
+    /// Refused with `WORKTREE_SETUP_COMMAND_INVALID`: the daemon re-checks the settings rule.
+    #[error("{0}")]
+    InvalidSetupCommand(String),
     #[error("AGENT_CONTINUE_UNSUPPORTED")]
     ContinueUnsupported(String),
 }
@@ -650,9 +653,8 @@ where
             })
         }
         Some(TerminalStartup::SetupCommand { command }) => {
-            if command.trim().is_empty() {
-                return Err(AgentResumeError::EmptyLaunchCommand);
-            }
+            crate::worktree::naming::validate_setup_command(command)
+                .map_err(|error| AgentResumeError::InvalidSetupCommand(error.reason))?;
             let shell =
                 resolve_shell_command_pure(preference, platform, &is_executable_on_path, &get_env);
             Ok(setup_command_plan(command, shell, platform, &is_executable_on_path))
@@ -718,12 +720,19 @@ pub fn resolve_startup_command(
 ///
 /// macOS/Linux: `/bin/sh -c <command>`, wrapped exactly like an agent launch.
 ///
-/// Windows: the PowerShell the default-shell logic prefers (pwsh.exe when installed, else
-/// powershell.exe) runs the command, handed over with `-EncodedCommand` so no quote or `&&` is
-/// ever re-parsed by the Windows command-line builder. The command is parsed only when it runs,
-/// so a parse error is printed instead of ending the pane. When the user's shell is that same
-/// PowerShell the process stays open (`-NoExit`); any other shell (cmd.exe, wsl.exe, a custom one)
-/// is started once the command ends.
+/// Windows: the setup always runs in its own child PowerShell (`-NoProfile -NoLogo
+/// -EncodedCommand`), so `exit N`, `Set-Location` or `$env:` changes end with that child and never
+/// reach the user's shell, which starts in the spawn directory with the daemon's environment, as
+/// on Unix. The command travels as base64 and is parsed only when it runs, so no quote or `&&` is
+/// re-parsed by the Windows command-line builder and a parse error is printed, not fatal.
+///
+/// - The user's shell is a PowerShell (by name or path): that exact program, with its args, is
+///   the pane's shell (`-NoExit`) and the setup child runs the same executable.
+/// - Any other shell (cmd.exe, wsl.exe, a custom one): the PowerShell the default-shell logic
+///   prefers (pwsh.exe when installed, else powershell.exe) launches the child and then the
+///   user's shell. It runs with `-NoExit` and a `prompt` that starts the user's shell if the
+///   script did not, so a Ctrl+C that stops the launcher script still ends in the user's shell;
+///   the launcher exits with that shell's exit code.
 pub fn setup_command_plan<P>(
     command: &str,
     shell: ShellCommandPlan,
@@ -745,40 +754,90 @@ where
             |_| true,
         ),
         TargetPlatform::Windows => {
-            use base64::{engine::general_purpose::STANDARD, Engine as _};
-            let setup_shell = resolve_shell_command_pure(
-                None,
-                TargetPlatform::Windows,
-                is_executable_on_path,
-                |_| None,
-            )
-            .program;
-            let mut script = format!(
-                "try {{ . ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')))) }} catch {{ $_ | Out-Host }}",
-                STANDARD.encode(command.as_bytes())
+            let user_shell_is_powershell = matches!(
+                windows_executable_name(&shell.program).as_str(),
+                "pwsh" | "powershell"
             );
-            let stays_open = windows_executable_name(&shell.program)
-                == windows_executable_name(&setup_shell);
-            let (program, mut args) = if stays_open {
-                (shell.program, shell.args)
+            let (program, mut args) = if user_shell_is_powershell {
+                (shell.program.clone(), shell.args.clone())
             } else {
-                script.push_str("\n& ");
-                script.push_str(&powershell_single_quote(&shell.program));
-                for arg in &shell.args {
-                    script.push(' ');
-                    script.push_str(&powershell_single_quote(arg));
-                }
-                (setup_shell, Vec::new())
+                let launcher = resolve_shell_command_pure(
+                    None,
+                    TargetPlatform::Windows,
+                    is_executable_on_path,
+                    |_| None,
+                )
+                .program;
+                (launcher, vec!["-NoProfile".to_string()])
             };
-            args.push("-NoLogo".to_string());
-            if stays_open {
-                args.push("-NoExit".to_string());
-            }
-            args.push("-EncodedCommand".to_string());
-            args.push(powershell_encoded_command(&script));
+            let child = format!(
+                "& {} -NoProfile -NoLogo -EncodedCommand {}",
+                powershell_single_quote(&program),
+                powershell_encoded_command(&setup_child_script(command))
+            );
+            let script = if user_shell_is_powershell {
+                child
+            } else {
+                let arguments: Vec<String> = shell.args.iter().map(|arg| windows_quote_arg(arg)).collect();
+                // The shell is started with Process.Start, not `&`: inside `prompt` a native
+                // command's output would be captured as the prompt text, and a blocking
+                // WaitForExit cannot be cut short by a Ctrl+C meant for the user's shell.
+                format!(
+                    "$global:ferryxShellStarted = $false\n\
+                     function global:ferryxStartShell {{ $global:ferryxShellStarted = $true; $info = [Diagnostics.ProcessStartInfo]::new({}, {}); $info.UseShellExecute = $false; $shell = [Diagnostics.Process]::Start($info); $shell.WaitForExit(); [Environment]::Exit($shell.ExitCode) }}\n\
+                     function global:prompt {{ if (-not $global:ferryxShellStarted) {{ ferryxStartShell }}; [Environment]::Exit(0) }}\n\
+                     {child}\n\
+                     ferryxStartShell",
+                    powershell_single_quote(&shell.program),
+                    powershell_single_quote(&arguments.join(" ")),
+                )
+            };
+            args.extend([
+                "-NoLogo".to_string(),
+                "-NoExit".to_string(),
+                "-EncodedCommand".to_string(),
+                powershell_encoded_command(&script),
+            ]);
             ShellCommandPlan { program, args }
         }
     }
+}
+
+/// The script of the setup's own PowerShell process: the user's command, carried as UTF-8 base64
+/// and parsed when it runs, so a parse error is printed like any other error.
+fn setup_child_script(command: &str) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    format!(
+        "try {{ . ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')))) }} catch {{ $_ | Out-Host; exit 1 }}",
+        STANDARD.encode(command.as_bytes())
+    )
+}
+
+/// One argument quoted for a Windows command line the way `CommandLineToArgvW` splits it.
+fn windows_quote_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\x0b', '"']) {
+        return arg.to_string();
+    }
+    let mut quoted = String::from('"');
+    let mut backslashes = 0;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                quoted.push_str(&"\\".repeat(backslashes * 2 + 1));
+                quoted.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                quoted.push_str(&"\\".repeat(backslashes));
+                quoted.push(ch);
+                backslashes = 0;
+            }
+        }
+    }
+    quoted.push_str(&"\\".repeat(backslashes * 2));
+    quoted.push('"');
+    quoted
 }
 
 /// `-EncodedCommand` takes base64 of the script's UTF-16LE bytes.
@@ -1934,23 +1993,34 @@ mod tests {
         );
     }
 
-    /// The script inside `-EncodedCommand`, and the setup command embedded in it.
-    fn decode_setup(plan: &ShellCommandPlan) -> (String, String) {
+    fn decode_powershell(encoded: &str) -> String {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let bytes = STANDARD.decode(encoded).expect("base64 script");
+        let units: Vec<u16> = bytes.chunks(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        String::from_utf16(&units).expect("utf-16 script")
+    }
+
+    /// The pane's script, the setup child's launch line, and the setup command inside the child.
+    fn decode_setup(plan: &ShellCommandPlan) -> (String, String, String) {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         let at = plan.args.iter().position(|arg| arg == "-EncodedCommand").expect("-EncodedCommand");
-        let bytes = STANDARD.decode(&plan.args[at + 1]).expect("base64 script");
-        let units: Vec<u16> = bytes.chunks(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
-        let script = String::from_utf16(&units).expect("utf-16 script");
-        let start = script.find("FromBase64String('").expect("embedded command") + "FromBase64String('".len();
-        let end = start + script[start..].find('\'').expect("end of embedded command");
-        let command = String::from_utf8(STANDARD.decode(&script[start..end]).unwrap()).unwrap();
-        (script, command)
+        let script = decode_powershell(&plan.args[at + 1]);
+        let child_line = script
+            .lines()
+            .find(|line| line.contains(" -NoProfile -NoLogo -EncodedCommand "))
+            .expect("setup child launch")
+            .to_string();
+        let child = decode_powershell(child_line.rsplit(' ').next().unwrap());
+        let start = child.find("FromBase64String('").expect("embedded command") + "FromBase64String('".len();
+        let end = start + child[start..].find('\'').expect("end of embedded command");
+        let command = String::from_utf8(STANDARD.decode(&child[start..end]).unwrap()).unwrap();
+        (script, child_line, command)
     }
 
     const SETUP: &str = r#"bun install && bun run build && echo "it's ready""#;
 
     #[test]
-    fn windows_setup_runs_in_pwsh_when_installed_and_stays_in_it() {
+    fn windows_setup_runs_in_a_pwsh_child_and_the_pane_stays_in_pwsh() {
         let shell = resolve_shell_command_pure(None, TargetPlatform::Windows, |exe| exe == "pwsh.exe", |_| None);
         let plan = setup_command_plan(SETUP, shell, TargetPlatform::Windows, |exe| exe == "pwsh.exe");
         assert_eq!(plan.program, "pwsh.exe");
@@ -1958,9 +2028,11 @@ mod tests {
         assert_eq!(plan.args.len(), 4);
         // Nothing the Windows command-line builder would re-escape reaches the argv.
         assert!(plan.args.iter().all(|arg| !arg.contains('"') && !arg.contains(' ')));
-        let (script, command) = decode_setup(&plan);
+        let (script, child, command) = decode_setup(&plan);
         assert_eq!(command, SETUP);
-        assert!(!script.contains("& '"), "the pane stays in this PowerShell: {script}");
+        // The setup is its own process: `exit`, cwd and env changes end with it.
+        assert_eq!(script, child);
+        assert!(child.starts_with("& 'pwsh.exe' -NoProfile -NoLogo -EncodedCommand "), "{child}");
     }
 
     #[test]
@@ -1969,35 +2041,69 @@ mod tests {
         let plan = setup_command_plan(SETUP, shell, TargetPlatform::Windows, |_| false);
         assert_eq!(plan.program, "powershell.exe");
         assert_eq!(plan.args[..3], ["-NoLogo", "-NoExit", "-EncodedCommand"]);
-        assert_eq!(decode_setup(&plan).1, SETUP);
+        let (_, child, command) = decode_setup(&plan);
+        assert_eq!(command, SETUP);
+        assert!(child.starts_with("& 'powershell.exe' -NoProfile"), "{child}");
     }
 
     #[test]
-    fn windows_setup_in_a_custom_pwsh_path_keeps_that_program_and_its_args() {
-        let shell = plan(r"C:\Program Files\PowerShell\7\pwsh.exe", &["-NoProfile"]);
-        let wrapped = setup_command_plan("echo hi", shell, TargetPlatform::Windows, |exe| exe == "pwsh");
-        assert_eq!(wrapped.program, r"C:\Program Files\PowerShell\7\pwsh.exe");
-        assert_eq!(wrapped.args[..4], ["-NoProfile", "-NoLogo", "-NoExit", "-EncodedCommand"]);
+    fn windows_setup_uses_the_users_exact_powershell_even_off_path() {
+        for (program, args) in [
+            (r"D:\portable\PowerShell\pwsh.exe", vec!["-NoProfile"]),
+            (r"C:\Program Files\PowerShell\7\PWSH", vec![]),
+            ("powershell.exe", vec![]),
+        ] {
+            // pwsh.exe on PATH must not replace the user's own choice.
+            let wrapped = setup_command_plan(SETUP, plan(program, &args), TargetPlatform::Windows, |exe| exe == "pwsh.exe");
+            assert_eq!(wrapped.program, program);
+            let mut expected: Vec<&str> = args.clone();
+            expected.extend(["-NoLogo", "-NoExit", "-EncodedCommand"]);
+            assert_eq!(wrapped.args[..expected.len()], expected[..]);
+            let (_, child, command) = decode_setup(&wrapped);
+            assert_eq!(command, SETUP);
+            assert!(child.starts_with(&format!("& '{program}' -NoProfile -NoLogo -EncodedCommand ")), "{child}");
+        }
     }
 
     #[test]
     fn windows_setup_returns_to_cmd_or_another_shell_after_the_command() {
-        for (shell, installed, setup_shell, tail) in [
-            (plan("cmd.exe", &[]), true, "pwsh.exe", "\n& 'cmd.exe'"),
-            (plan("cmd.exe", &[]), false, "powershell.exe", "\n& 'cmd.exe'"),
-            (plan("powershell.exe", &[]), true, "pwsh.exe", "\n& 'powershell.exe'"),
-            (plan(r"C:\it's\my shell.exe", &["/k", "‘x’"]), true, "pwsh.exe", "\n& 'C:\\it''s\\my shell.exe' '/k' '‘‘x’’'"),
+        for (shell, installed, launcher, program, arguments) in [
+            (plan("cmd.exe", &[]), true, "pwsh.exe", "'cmd.exe'", "''"),
+            (plan("cmd.exe", &[]), false, "powershell.exe", "'cmd.exe'", "''"),
+            (plan("wsl.exe", &["-d", "Ubuntu 24"]), true, "pwsh.exe", "'wsl.exe'", "'-d \"Ubuntu 24\"'"),
+            (plan(r"C:\it's\my shell.exe", &["/k", "‘x’"]), true, "pwsh.exe", "'C:\\it''s\\my shell.exe'", "'/k ‘‘x’’'"),
         ] {
             let wrapped = setup_command_plan(SETUP, shell, TargetPlatform::Windows, |exe| installed && exe == "pwsh.exe");
-            assert_eq!(wrapped.program, setup_shell);
-            assert_eq!(wrapped.args[..2], ["-NoLogo", "-EncodedCommand"], "no -NoExit: the return shell follows");
-            let (script, command) = decode_setup(&wrapped);
+            assert_eq!(wrapped.program, launcher);
+            assert_eq!(wrapped.args[..4], ["-NoProfile", "-NoLogo", "-NoExit", "-EncodedCommand"]);
+            let (script, child, command) = decode_setup(&wrapped);
             assert_eq!(command, SETUP);
-            assert!(script.ends_with(tail), "{script:?} should end with {tail:?}");
-            // A failing or unparsable command is caught, so the return shell still starts.
-            assert!(script.starts_with("try { . ([scriptblock]::Create("), "{script}");
-            assert!(script.contains("catch { $_ | Out-Host }"), "{script}");
+            assert!(child.starts_with(&format!("& '{launcher}' -NoProfile -NoLogo -EncodedCommand ")), "{child}");
+            let lines: Vec<&str> = script.lines().collect();
+            assert_eq!(lines.len(), 5, "{script}");
+            assert_eq!(lines[0], "$global:ferryxShellStarted = $false");
+            assert_eq!(
+                lines[1],
+                format!("function global:ferryxStartShell {{ $global:ferryxShellStarted = $true; $info = [Diagnostics.ProcessStartInfo]::new({program}, {arguments}); $info.UseShellExecute = $false; $shell = [Diagnostics.Process]::Start($info); $shell.WaitForExit(); [Environment]::Exit($shell.ExitCode) }}")
+            );
+            // A stopped script (Ctrl+C) lands at the prompt, which starts the user's shell once.
+            assert_eq!(
+                lines[2],
+                "function global:prompt { if (-not $global:ferryxShellStarted) { ferryxStartShell }; [Environment]::Exit(0) }"
+            );
+            assert_eq!(lines[3], child);
+            assert_eq!(lines[4], "ferryxStartShell");
         }
+    }
+
+    #[test]
+    fn windows_quote_arg_follows_command_line_to_argv_rules() {
+        assert_eq!(windows_quote_arg("plain"), "plain");
+        assert_eq!(windows_quote_arg(""), "\"\"");
+        assert_eq!(windows_quote_arg("a b"), "\"a b\"");
+        assert_eq!(windows_quote_arg(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(windows_quote_arg(r"C:\dir with space\"), r#""C:\dir with space\\""#);
+        assert_eq!(windows_quote_arg(r"C:\no\space"), r"C:\no\space");
     }
 
     #[test]
@@ -2012,43 +2118,207 @@ mod tests {
     }
 
     #[test]
-    fn setup_startup_resolves_through_the_users_shell_preference() {
+    fn setup_startup_resolves_through_the_users_shell_preference_and_is_revalidated() {
         let startup = TerminalStartup::SetupCommand { command: SETUP.to_string() };
         let resolved = resolve_startup_command_pure(Some("cmd"), Some(&startup), TargetPlatform::Windows, |exe| exe == "pwsh.exe", |_| None).unwrap();
         assert_eq!(resolved.program, "pwsh.exe");
-        assert!(decode_setup(&resolved).0.ends_with("\n& 'cmd.exe'"));
+        assert!(decode_setup(&resolved).0.contains("::new('cmd.exe', '')"));
         let resolved = resolve_startup_command_pure(None, Some(&startup), TargetPlatform::Linux, |_| true, |_| Some("/bin/bash".into())).unwrap();
         assert_eq!(resolved.program, "/bin/sh");
         assert!(resolved.args.contains(&SETUP.to_string()));
-        assert!(matches!(
-            resolve_startup_command_pure(None, Some(&TerminalStartup::SetupCommand { command: "  ".into() }), TargetPlatform::Windows, |_| true, |_| None),
-            Err(AgentResumeError::EmptyLaunchCommand)
-        ));
+        for invalid in ["  ".to_string(), "a\nb".into(), "a\rb".into(), "a\0b".into(), "x".repeat(1025)] {
+            for platform in [TargetPlatform::Windows, TargetPlatform::Linux] {
+                assert!(matches!(
+                    resolve_startup_command_pure(None, Some(&TerminalStartup::SetupCommand { command: invalid.clone() }), platform, |_| true, |_| None),
+                    Err(AgentResumeError::InvalidSetupCommand(_))
+                ));
+            }
+        }
+        assert!(resolve_startup_command_pure(None, Some(&TerminalStartup::SetupCommand { command: "x".repeat(1024) }), TargetPlatform::Windows, |_| true, |_| None).is_ok());
         let wire = serde_json::to_value(&startup).unwrap();
         assert_eq!(wire, serde_json::json!({ "kind": "setupCommand", "command": SETUP }));
     }
 
-    /// Runs the real PowerShell: quotes survive, the command runs, and the return shell starts.
+    #[cfg(windows)]
+    fn installed_powershell() -> &'static str {
+        if is_on_path("pwsh.exe") || is_on_path("pwsh") { "pwsh.exe" } else { "powershell.exe" }
+    }
+
+    /// Runs a plan with piped stdio in `cwd`, feeding `stdin`; returns stdout+stderr.
+    #[cfg(windows)]
+    fn run_setup(plan: &ShellCommandPlan, cwd: &std::path::Path, stdin: &str) -> String {
+        use std::io::Write as _;
+        let mut child = std::process::Command::new(&plan.program)
+            .args(&plan.args)
+            .current_dir(cwd)
+            .env_remove("FX_LEAK")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run PowerShell");
+        child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))
+    }
+
+    const LEAKY_EXIT: &str = r#"Write-Output "setup ""quoted"" ran"; Set-Location C:\Windows; $env:FX_LEAK = 'leaked'; exit 3"#;
+
+    /// Real PowerShell, user shell cmd.exe: quotes and `&&` work, and `exit N`, a parse error or a
+    /// killed setup all still start the user's shell, in the spawn directory without the setup's env.
     #[cfg(windows)]
     #[test]
-    fn windows_setup_runs_in_powershell_then_starts_the_return_shell() {
-        let pwsh = is_on_path("pwsh.exe") || is_on_path("pwsh");
-        let command = if pwsh {
-            r#"Write-Output "setup ""quoted"" ok" && Write-Output 'it''s'"#
-        } else {
-            r#"Write-Output "setup ""quoted"" ok"; Write-Output 'it''s'"#
+    fn windows_setup_child_exit_kill_and_parse_error_still_start_cmd_without_leaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = plan("cmd.exe", &["/c", "echo returned-to-shell cwd=%CD% leak=%FX_LEAK%"]);
+        let and = if installed_powershell() == "pwsh.exe" { "&&" } else { ";" };
+        for (command, setup_marker) in [
+            (format!(r#"Write-Output "setup ""quoted"" ok" {and} Write-Output 'it''s'"#), "setup \"quoted\" ok"),
+            (LEAKY_EXIT.to_string(), "setup \"quoted\" ran"),
+            ("Write-Output before-kill; Stop-Process -Id $PID -Force".to_string(), "before-kill"),
+            ("Write-Output (".to_string(), "Create"),
+        ] {
+            let wrapped = setup_command_plan(&command, cmd.clone(), TargetPlatform::Windows, is_on_path);
+            assert_eq!(wrapped.program, installed_powershell());
+            let output = run_setup(&wrapped, dir.path(), "");
+            assert!(output.contains(setup_marker), "{command}: {output}");
+            assert!(output.contains("returned-to-shell"), "{command}: {output}");
+            assert!(output.contains("leak=%FX_LEAK%"), "env leaked for {command}: {output}");
+            assert!(!output.to_ascii_lowercase().contains("cwd=c:\\windows"), "cwd leaked for {command}: {output}");
+        }
+    }
+
+    /// Real PowerShell, user shell PowerShell: `exit N` ends only the setup child, the pane's own
+    /// PowerShell keeps reading commands, in the spawn directory and without the setup's env.
+    #[cfg(windows)]
+    #[test]
+    fn windows_setup_exit_leaves_the_users_powershell_running_without_leaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapped = setup_command_plan(LEAKY_EXIT, plan(installed_powershell(), &["-NoProfile"]), TargetPlatform::Windows, is_on_path);
+        let output = run_setup(
+            &wrapped,
+            dir.path(),
+            "Write-Output (\"still-in-shell cwd=\" + (Get-Location).Path + \" leak=[\" + $env:FX_LEAK + \"]\")\nexit\n",
+        );
+        assert!(output.contains("setup \"quoted\" ran"), "{output}");
+        assert!(output.contains("still-in-shell cwd="), "{output}");
+        assert!(output.contains("leak=[]"), "{output}");
+        assert!(!output.to_ascii_lowercase().contains("cwd=c:\\windows"), "{output}");
+    }
+
+    /// Strips VT escape sequences from ConPTY output so markers can be matched as plain text.
+    #[cfg(windows)]
+    fn strip_vt(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch != '\x1b' {
+                out.push(ch);
+                continue;
+            }
+            match chars.next() {
+                Some('[') => {
+                    while let Some(c) = chars.next() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Real ConPTY, as the daemon spawns panes: Ctrl+C during the setup still starts the user's
+    /// cmd.exe, Ctrl+C inside cmd.exe keeps it, and leaving cmd.exe ends the pane.
+    #[cfg(windows)]
+    #[test]
+    fn windows_setup_interrupted_by_ctrl_c_still_starts_the_users_shell() {
+        use portable_pty::{native_pty_system, PtySize};
+        use std::io::{Read as _, Write as _};
+        use std::time::{Duration, Instant};
+        // A process started under sshd or a service inherits "ignore Ctrl+C"; clear it so the
+        // ConPTY children see Ctrl+C the way a desktop-launched daemon's panes do.
+        extern "system" {
+            fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+        }
+        assert_ne!(unsafe { SetConsoleCtrlHandler(None, 0) }, 0);
+        let dir = tempfile::tempdir().unwrap();
+        let wrapped = setup_command_plan(
+            "Write-Output fx-setup-started; Start-Sleep -Seconds 120; Write-Output fx-setup-finished",
+            plan("cmd.exe", &[]),
+            TargetPlatform::Windows,
+            is_on_path,
+        );
+        let pair = native_pty_system()
+            .openpty(PtySize { rows: 40, cols: 200, pixel_width: 0, pixel_height: 0 })
+            .expect("open ConPTY");
+        let mut command = CommandBuilder::new(&wrapped.program);
+        command.args(&wrapped.args);
+        command.cwd(dir.path());
+        let mut child = pair.slave.spawn_command(command).expect("spawn in ConPTY");
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let mut writer = pair.master.take_writer().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut raw = String::new();
+        let mut answered_dsr = 0;
+        let mut wait_for = |needle: &str, writer: &mut Box<dyn std::io::Write + Send>| -> String {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let dsr = raw.matches("\x1b[6n").count();
+                while answered_dsr < dsr {
+                    writer.write_all(b"\x1b[1;1R").unwrap();
+                    answered_dsr += 1;
+                }
+                let text = strip_vt(&raw);
+                if text.contains(needle) {
+                    return text;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for {needle:?}; saw:\n{text}");
+                if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(200)) {
+                    raw.push_str(&String::from_utf8_lossy(&chunk));
+                }
+            }
         };
-        let wrapped = setup_command_plan(command, plan("cmd.exe", &["/c", "echo returned-to-shell"]), TargetPlatform::Windows, is_on_path);
-        assert_eq!(wrapped.program, if pwsh { "pwsh.exe" } else { "powershell.exe" });
-        let output = std::process::Command::new(&wrapped.program).args(&wrapped.args).output().expect("run PowerShell");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("setup \"quoted\" ok"), "{stdout} / {}", String::from_utf8_lossy(&output.stderr));
-        assert!(stdout.contains("it's"), "{stdout}");
-        assert!(stdout.contains("returned-to-shell"), "{stdout}");
-        // An unparsable command prints its error and the return shell still starts.
-        let broken = setup_command_plan("Write-Output (", plan("cmd.exe", &["/c", "echo returned-to-shell"]), TargetPlatform::Windows, is_on_path);
-        let output = std::process::Command::new(&broken.program).args(&broken.args).output().expect("run PowerShell");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("returned-to-shell"));
+        wait_for("fx-setup-started", &mut writer);
+        std::thread::sleep(Duration::from_millis(500));
+        writer.write_all(b"\x03").unwrap();
+        wait_for("Microsoft Windows", &mut writer);
+        std::thread::sleep(Duration::from_millis(500));
+        writer.write_all(b"echo fx-after-%OS%\r").unwrap();
+        let text = wait_for("fx-after-Windows_NT", &mut writer);
+        assert!(!text.contains("fx-setup-finished"), "{text}");
+        // Ctrl+C at cmd's own prompt keeps the pane in cmd.
+        writer.write_all(b"\x03").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        writer.write_all(b"echo fx-still-%OS%\r").unwrap();
+        wait_for("fx-still-Windows_NT", &mut writer);
+        writer.write_all(b"exit\r").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the pane did not end after cmd.exe exited");
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     #[cfg(unix)]
