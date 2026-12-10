@@ -336,9 +336,67 @@ fn is_clock(word: &str) -> bool {
     })
 }
 
+/// The five labels of a worker's final report, in order: what the run achieved, what it changed,
+/// the checks it actually ran with their results, the checks it did not run and why, and what
+/// the next person needs to know.
+pub const REPORT_LABELS: [&str; 5] = ["Result", "Changes", "Checks run", "Checks not run", "Handoff"];
+
+/// The labels missing from the final report on a pane read (`session.screen.text`): each must
+/// start a line of the reply below the last submitted-prompt echo, followed by a colon (list
+/// marks and markdown emphasis before it are ignored). An unreadable screen misses all of them.
+pub fn report_gaps(read: &serde_json::Value) -> Vec<&'static str> {
+    match read.pointer("/session/screen/text").and_then(|text| text.as_str()) {
+        Some(screen) => report_gaps_on_screen(screen),
+        None => REPORT_LABELS.to_vec(),
+    }
+}
+
+/// [`report_gaps`] of one screen's text.
+pub fn report_gaps_on_screen(screen: &str) -> Vec<&'static str> {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    // The reply ends above the composer and its chrome, and starts below the last prompt echo
+    // above it, as for a `BLOCKED:` question: a composer's placeholder is not an echo.
+    let edge = lines.iter().map(|line| columns(line)).max().unwrap_or(0);
+    let bottom = composer_at(&lines).unwrap_or(lines.len());
+    let end = last_reply_line(&lines, bottom, edge).map_or(lines.len(), |last| last + 1);
+    let start = echo_end(&lines[..end]).min(end);
+    let labelled: Vec<String> = lines[start..end]
+        .iter()
+        .map(|line| {
+            line.trim_start()
+                .trim_start_matches(|ch: char| ITEM_MARKS.contains(&ch) || ch == '#' || ch.is_whitespace())
+                .trim_start_matches(['*', '_', '`'])
+                .to_lowercase()
+        })
+        .collect();
+    REPORT_LABELS
+        .into_iter()
+        .filter(|label| {
+            let label = label.to_lowercase();
+            !labelled.iter().any(|line| {
+                line.strip_prefix(label.as_str())
+                    .map(|rest| rest.trim_start_matches(['*', '_', '`']))
+                    .is_some_and(|rest| rest.starts_with(':'))
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_final_report_needs_all_five_labelled_parts_below_the_prompt() {
+        let full = "❯ fix the build\n\n⏺ Result: the build passes\n- **Changes:** src/lib.rs\n  Checks run: cargo test (ok)\n  Checks not run: none\n  Handoff: nothing open\n";
+        assert!(report_gaps_on_screen(full).is_empty(), "{:?}", report_gaps_on_screen(full));
+        let partial = "❯ fix the build\n\nResult: done\nChecks run: cargo test\n";
+        assert_eq!(report_gaps_on_screen(partial), vec!["Changes", "Checks not run", "Handoff"]);
+        // Labels inside the echoed instruction are not the worker's report.
+        let echoed = "❯ Result: x\n  Changes: y\n  Checks run: z\n  Checks not run: w\n  Handoff: v\n\nall done";
+        assert_eq!(report_gaps_on_screen(echoed).len(), 5);
+        assert_eq!(report_gaps(&serde_json::json!({})).len(), 5);
+    }
 
     macro_rules! screen {
         ($name:literal) => {

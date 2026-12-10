@@ -34,8 +34,9 @@ use crate::supervisor::answers::{
     PromptSource, WorkerPrompt,
 };
 use crate::supervisor::completion::{
-    CompletionDriver, CompletionHandler, Verification, GRANT_EXCEEDED, JUDGE_UNAVAILABLE,
-    PANE_NOT_IDLE, REMOTE_CHECK_UNAVAILABLE, RETRY_NOT_DUE, REVISION_CONFLICT, SETTLE_REFUSED,
+    CompletionDriver, CompletionHandler, RunEvidence, Verification, GRANT_EXCEEDED,
+    JUDGE_UNAVAILABLE, OWNER_CONFIRMS, PANE_NOT_IDLE, REMOTE_CHECK_UNAVAILABLE,
+    REPORT_INCOMPLETE, RETRY_NOT_DUE, REVISION_CONFLICT, SETTLE_PENDING, SETTLE_REFUSED,
     VERIFIED, VERIFIER_FAILED, VERIFIER_NOT_RUNNABLE, WORKER_BLOCKED,
 };
 use crate::supervisor::delivery::check_before_typing;
@@ -319,7 +320,7 @@ pub(super) fn idle_control() -> Arc<RecordingControl> {
             "stateSource": "provider",
             "tier": "provider",
             "pending": null,
-            "screen": {"revision": "r1", "text": "$ sh verify.sh\nall checks passed, READY"}
+            "screen": {"revision": "r1", "text": REPORTED_SCREEN}
         }
     });
     Arc::new(control)
@@ -358,6 +359,55 @@ pub(super) fn sends_text(control: &RecordingControl) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// The five-part final report every worker run ends with.
+pub(super) const REPORT_ROWS: [&str; 5] = [
+    "Result: result.txt contains READY",
+    "Changes: result.txt",
+    "Checks run: sh verify.sh (exit 0)",
+    "Checks not run: none",
+    "Handoff: nothing open",
+];
+
+/// A worker screen whose (worker-controlled) text claims success and ends with the report.
+pub(super) const REPORTED_SCREEN: &str = "$ sh verify.sh\nall checks passed, READY\nResult: result.txt contains READY\nChanges: result.txt\nChecks run: sh verify.sh (exit 0)\nChecks not run: none\nHandoff: nothing open";
+
+/// Closes every open done claim as its objection window would: the settlement re-checks each
+/// claimed lane live, one window after now. Returns the settlements, in lane order.
+pub(super) async fn close_claims(pool: &SqlitePool) -> Vec<crate::lanes::settle::Settlement> {
+    let lanes: Vec<(String, String)> = sqlx::query_as(
+        "SELECT key, cwd FROM lanes WHERE status = 'done_claimed' ORDER BY key",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let after = Utc::now()
+        + chrono::Duration::seconds(crate::lanes::settle::OBJECTION_WINDOW_SECS + 1);
+    let mut settled = Vec::new();
+    for (key, cwd) in lanes {
+        settled.push(
+            crate::lanes::settle::settle_claim(
+                pool,
+                crate::lanes::settle::SettleTarget { key: &key, cwd: &cwd },
+                after,
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    settled
+}
+
+/// The newest instruction queued for `goal`.
+pub(super) async fn latest_instruction(pool: &SqlitePool, goal: &str) -> String {
+    sqlx::query_scalar(
+        "SELECT instruction FROM supervisor_dispatches WHERE goal_id = ? ORDER BY id DESC LIMIT 1",
+    )
+    .bind(goal)
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 /// The hub observer's idle reading of `pane` that ends its live run.
@@ -950,6 +1000,13 @@ async fn a_goal_the_verifier_completes_is_reported_once() {
         .tick(epoch())
         .await
         .unwrap();
+    // Graded converged: a done claim waits out its window; nothing is completed or reported.
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert_eq!(state, RunState::Verifying, "{detail}");
+    assert!(detail.starts_with(SETTLE_PENDING), "{detail}");
+    assert_eq!(reports_of(&pool, &goal).await, Vec::<String>::new());
+    let settled = close_claims(&pool).await;
+    assert!(settled.iter().all(|settlement| settlement.passed()), "{settled:?}");
     let (state, detail) = goal_state(&pool, &goal).await;
     assert_eq!(state, RunState::Completed, "{detail}");
 
@@ -978,12 +1035,25 @@ async fn an_uncommitted_edit_in_an_ordinary_goals_worktree_is_still_refused() {
         .tick(epoch())
         .await
         .unwrap();
-    let (state, detail) = goal_state(&pool, &goal).await;
-    assert_eq!(state, RunState::AwaitingOwner, "{detail}");
+    assert_eq!(goal_state(&pool, &goal).await.0, RunState::Verifying);
+    let settled = close_claims(&pool).await;
     assert!(
-        detail.starts_with(SETTLE_REFUSED) && detail.contains("uncommitted"),
-        "{detail}"
+        matches!(settled.as_slice(), [crate::lanes::settle::Settlement::Objected { reasons }]
+            if reasons.iter().any(|reason| reason.contains("uncommitted"))),
+        "{settled:?}"
     );
+    // The refused claim goes back to the worker with the reason, not to the owner.
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert_eq!(state, RunState::Ready, "{detail}");
+    assert!(detail.starts_with(SETTLE_REFUSED), "{detail}");
+    assert!(latest_instruction(&pool, &goal).await.contains("uncommitted"));
+    let posted: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM supervisor_app_transcript WHERE text LIKE 'SETTLE_REFUSED%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(posted, 1, "the refusal is posted to the goal's conversation once");
 }
 
 /// A verify-time hold that commits inside the verifier's transaction is reported once too: the
@@ -1062,7 +1132,8 @@ async fn a_run_that_outlived_a_pause_is_still_graded() {
     .unwrap();
     let driver = CompletionDriver::new(pool.clone(), judge(&pool, model.clone()), control, HOST);
     let graded = driver.verify(&goal).await.unwrap();
-    assert!(matches!(graded, Verification::Completed(_)), "{graded:?}");
+    assert!(matches!(graded, Verification::Claimed { .. }), "{graded:?}");
+    close_claims(&pool).await;
     let (state, detail) = goal_state(&pool, &goal).await;
     assert_eq!(state, RunState::Completed, "{detail}");
     assert_eq!(model.prompts().len(), 2, "graded, not redone");
@@ -1127,12 +1198,15 @@ async fn an_approved_verify_time_hold_grades_the_settled_run() {
         HOST,
     );
     let graded = driver.verify(&goal).await.unwrap();
-    let Verification::Completed(record) = &graded else {
-        panic!("the settled run was not graded: {graded:?}");
-    };
+    assert!(matches!(graded, Verification::Claimed { .. }), "the settled run was not graded: {graded:?}");
+    close_claims(&pool).await;
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert_eq!(state, RunState::Completed, "{detail}");
+    let record: RunEvidence =
+        serde_json::from_str(detail.strip_prefix(VERIFIED).unwrap().trim_start_matches(": "))
+            .unwrap();
     assert_eq!(record.goal_revision, held.revision);
     assert_eq!(record.request_id, sends(&control)[0]);
-    assert_eq!(goal_state(&pool, &goal).await.0, RunState::Completed);
     assert_eq!(model.prompts().len(), 2, "graded, not redone");
     assert_eq!(sends(&control).len(), 1, "no new run");
     assert_eq!(turns_used(&pool, &lane).await, 0);
@@ -1596,6 +1670,14 @@ const AGENT_SCREENS: [(&str, &str, &str, &str, &str); 7] = [
     ),
 ];
 
+/// A blank row, the five report rows, then `rows`: a reply that ends with `rows`.
+fn reported(rows: &[String]) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    lines.extend(REPORT_ROWS.iter().map(|row| format!("  {row}")));
+    lines.extend(rows.iter().cloned());
+    lines
+}
+
 /// `screen` with `rows` inserted after the last line containing `anchor`.
 fn insert_after(screen: &str, anchor: &str, rows: &[String]) -> String {
     let mut lines: Vec<String> = screen.lines().map(str::to_owned).collect();
@@ -1625,6 +1707,7 @@ async fn settle_with_screen(screen: &str) -> (SqlitePool, String, RunState, Stri
         .tick(epoch())
         .await
         .unwrap();
+    close_claims(&pool).await;
     drop(repo);
     let (state, detail) = goal_state(&pool, &goal).await;
     let prompts = model.prompts().len();
@@ -1662,14 +1745,14 @@ async fn a_mention_or_the_echoed_contract_on_agent_chrome_is_graded_normally() {
     for (name, screen, anchor, prefix, _) in AGENT_SCREENS {
         screens.push((
             format!("{name} + NOT BLOCKED"),
-            insert_after(screen, anchor, &[String::new(), format!("{prefix}NOT BLOCKED: fine")]),
+            insert_after(screen, anchor, &reported(&[format!("{prefix}NOT BLOCKED: fine")])),
         ));
     }
     for (name, screen, anchor, prefix, _) in &AGENT_SCREENS[..2] {
         for answer in ["BLOCKED: none", "BLOCKED: N/A.", "BLOCKED:"] {
             screens.push((
                 format!("{name} + {answer}"),
-                insert_after(screen, anchor, &[String::new(), format!("{prefix}{answer}")]),
+                insert_after(screen, anchor, &reported(&[format!("{prefix}{answer}")])),
             ));
         }
     }
@@ -1683,14 +1766,12 @@ async fn a_mention_or_the_echoed_contract_on_agent_chrome_is_graded_normally() {
             "  BLOCKED:` followed by the question, then stop. After you finish, stay idle: do not poll or start other work.".to_owned(),
         ],
     );
+    let echoed = insert_after(&echoed, "It doesn't affect this ls command.", &reported(&[]));
     screens.push(("claude/done + wrapped echoed instruction".into(), echoed));
     let bare = insert_after(
         claude_done,
         "It doesn't affect this ls command.",
-        &[
-            String::new(),
-            "BLOCKED:` followed by the question, then stop. After you finish, stay idle: do not poll or start other work.".to_owned(),
-        ],
+        &reported(&["BLOCKED:` followed by the question, then stop. After you finish, stay idle: do not poll or start other work.".to_owned()]),
     );
     screens.push(("claude/done + contract row above the chrome".into(), bare));
     for (name, screen) in screens {
@@ -1847,6 +1928,7 @@ async fn independent_goals_complete_independently_with_attached_evidence() {
     let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
     let scheduler = completion_scheduler(&pool, model, control.clone());
     scheduler.tick(epoch()).await.unwrap();
+    close_claims(&pool).await;
 
     let (state, detail) = goal_state(&pool, &first).await;
     assert_eq!(state, RunState::Completed, "{detail}");
@@ -2278,6 +2360,7 @@ async fn assert_settling_turn_outcome(completed: bool) {
         .tick(epoch() + chrono::Duration::seconds(1))
         .await
         .unwrap();
+    close_claims(&pool).await;
     let expected = if completed { "helped" } else { "hurt" };
     assert_eq!(
         goal_state(&pool, &goal).await.0,
@@ -2377,12 +2460,16 @@ async fn a_converged_goal_with_a_failing_check_is_not_verified_done() {
         .expect("the tick finishes")
         .expect("the tick does not fail")
         .unwrap();
+    // The grading converged on the check it saw pass: a claim, not a completion.
+    assert_eq!(goal_state(&pool, &goal).await.0, RunState::Verifying);
+    close_claims(&pool).await;
     let (state, detail) = goal_state(&pool, &goal).await;
-    assert_eq!(state, RunState::AwaitingOwner, "{detail}");
+    assert_eq!(state, RunState::Ready, "{detail}");
     assert!(detail.starts_with(SETTLE_REFUSED), "{detail}");
+    let instruction = latest_instruction(&pool, &goal).await;
     assert!(
-        detail.contains("done signal failed now"),
-        "the failing live check is named: {detail}"
+        instruction.contains("done signal failed now"),
+        "the failing live check is named to the worker: {instruction}"
     );
     let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
         .bind(&lane)

@@ -440,8 +440,9 @@ impl WorkToolHandler for SlackWorkTools {
                 worker,
                 project,
                 cwd,
+                checks,
             } => {
-                let mut work = submit_from_call(&title, &requirements, worker, &actor);
+                let mut work = submit_from_call(&title, &requirements, &checks, worker, &actor)?;
                 if let Some(identity) = crate::supervisor::identity_of(&self.pool, &actor.principal)
                     .await
                     .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
@@ -1806,10 +1807,11 @@ mod tests {
                 turn: Some(guard.generation),
                 call: WorkToolCall::Submit {
                     title: "Write result.txt".into(),
-                    requirements: vec!["result.txt contains READY".into()],
+                    requirements: vec!["result.txt contains READY | check: command [\"cargo\",\"test\"]".into()],
                     worker: WorkerPreference::Any,
                     project: None,
                     cwd: None,
+                    checks: Vec::new(),
                 },
             })
             .await
@@ -2031,10 +2033,11 @@ mod tests {
                         turn: Some(turn),
                         call: WorkToolCall::Submit {
                             title: "Write result.txt".into(),
-                            requirements: vec!["result.txt contains READY".into()],
+                            requirements: vec!["result.txt contains READY | check: command [\"cargo\",\"test\"]".into()],
                             worker: WorkerPreference::Any,
                             project: None,
                             cwd: None,
+                            checks: Vec::new(),
                         },
                     })
                     .await
@@ -2244,10 +2247,11 @@ mod tests {
                 turn: None,
                 call: WorkToolCall::Submit {
                     title: "x".into(),
-                    requirements: vec!["y".into()],
+                    requirements: vec!["y | check: command [\"cargo\",\"test\"]".into()],
                     worker: WorkerPreference::Any,
                     project: None,
                     cwd: None,
+                    checks: Vec::new(),
                 },
             })
             .await
@@ -3482,7 +3486,7 @@ mod tests {
             choices: OwnerChoices::default(),
         };
         let draft = crate::supervisor::questions::QuestionDraft {
-            work: crate::supervisor::app_work::submit_from_call("t", &[], WorkerPreference::Any, &actor),
+            work: crate::supervisor::app_work::submit_from_call("t", &[], &[], WorkerPreference::Any, &actor).unwrap(),
             supervisor_id,
             owner_principal: OWNER.into(),
             adapter: ChannelProvider::Slack,
@@ -3629,10 +3633,11 @@ mod tests {
                 turn: Some(first.generation),
                 call: WorkToolCall::Submit {
                     title: "Write result.txt".into(),
-                    requirements: vec!["result.txt contains READY".into()],
+                    requirements: vec!["result.txt contains READY | check: command [\"cargo\",\"test\"]".into()],
                     worker: WorkerPreference::Any,
                     project: None,
                     cwd: None,
+                    checks: Vec::new(),
                 },
             })
             .await

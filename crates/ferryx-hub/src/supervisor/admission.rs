@@ -1312,7 +1312,24 @@ fn worker_instruction(
     text
 }
 
+/// The final report every worker run ends with; its five labels are
+/// [`super::worker_screen::REPORT_LABELS`], and a run whose instruction carried it is graded only
+/// with all five on screen ([`super::worker_screen::report_gaps`]). A corrective instruction
+/// carries it too.
+macro_rules! report_contract {
+    () => {
+        "When you finish, end with a final report of five lines labelled Result, Changes, Checks run, Checks not run and Handoff, each label at the start of its own line and followed by a colon: what the work achieved, what you changed, the exact checks you ran with their results, the checks you did not run and why, and what the next person needs to know. Leave no uncommitted work behind: Ferryx re-runs every done check and checks the worktree before it accepts the work."
+    };
+}
+
+/// The report part of [`WORKER_CONTRACT`]: its presence in a run's instruction is what makes the
+/// report required for that run.
+pub const REPORT_CONTRACT: &str = report_contract!();
+
 /// How a worker finishes and how it asks, appended to every first instruction after the
 /// `Done when:` list. A final reply that ends with a [`super::completion::BLOCKED_LINE`] line
 /// holds the goal for the owner instead of grading the run.
-pub const WORKER_CONTRACT: &str = "When you finish, end with a summary of at most three sentences naming what changed and the exact commands you ran with their results. If you need the owner, write one line starting with `BLOCKED:` followed by the question, then stop. After you finish, stay idle: do not poll or start other work.";
+pub const WORKER_CONTRACT: &str = concat!(
+    report_contract!(),
+    " If you need the owner, write one line starting with `BLOCKED:` followed by the question, then stop. After you finish, stay idle: do not poll or start other work."
+);

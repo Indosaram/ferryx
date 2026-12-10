@@ -82,9 +82,11 @@ pub async fn hand_to_supervisor(
 }
 
 /// The contract of a handed-over goal: one requirement, the owner's instruction, built the way
-/// the app chat builds the requirements of a `submit`. Admission refuses a contract with no
-/// requirement (`GoalError::EmptyContract`), so a handover with nothing to grade is refused here
-/// instead of being admitted empty.
+/// the app chat builds the requirements of a `submit`. Its check is the one the owner states
+/// inline (`<text> | check: <spec>`), or else an explicit owner confirmation; never a prose
+/// verifier nothing runs. Admission refuses a contract with no requirement
+/// (`GoalError::EmptyContract`), so a handover with nothing to grade is refused here instead of
+/// being admitted empty.
 pub(crate) fn handover_requirements(
     instruction: &str,
 ) -> Result<Vec<ferryx_hub::goals::contract::RequirementSpec>, ferryx_hub::supervisor::admission::AdmissionError>
@@ -96,10 +98,13 @@ pub(crate) fn handover_requirements(
             message: "a handover needs the owner's instruction: it is the requirement the goal is graded against".into(),
         });
     }
-    Ok(vec![ferryx_hub::supervisor::app_work::requirement_spec(
-        0,
-        instruction,
-    )])
+    let requirement = ferryx_hub::supervisor::app_work::handover_requirement(instruction).map_err(
+        |rejection| AdmissionError::Refused {
+            code: ferryx_hub::supervisor::app_work::SUPERVISOR_CHECK_INVALID,
+            message: rejection.message,
+        },
+    )?;
+    Ok(vec![requirement])
 }
 
 async fn hand_over(
@@ -1181,10 +1186,14 @@ pub(crate) mod tests {
         let requirement = &contract.requirements[0];
         assert_eq!(requirement.id, "r1");
         assert_eq!(requirement.text, instruction.trim());
+        // Nothing in the instruction is a check Ferryx runs: the owner confirms it, explicitly.
         assert_eq!(
-            requirement.verifier,
-            format!("independent verification that: {}", instruction.trim())
+            ferryx_hub::lanes::checks::stored_check(&requirement.verifier),
+            Some(ferryx_hub::lanes::signals::DoneSignal::OwnerConfirms {
+                question: format!("Is this done: {}?", instruction.trim()),
+            })
         );
+        assert!(!requirement.verifier.contains("independent verification"));
         // The pane is observed, not typed into: no dispatch is left to send.
         let ready = ferryx_hub::supervisor::dispatches_of(&pool, &admission.receipt.goal_id)
             .await

@@ -783,10 +783,11 @@ mod slack {
             };
             let submit = WorkToolCall::Submit {
                 title: "Write result.txt".into(),
-                requirements: vec!["result.txt contains READY".into()],
+                requirements: vec!["result.txt contains READY | check: command [\"cargo\",\"test\"]".into()],
                 worker: WorkerPreference::Any,
                 project: None,
                 cwd: None,
+                checks: Vec::new(),
             };
             match self.tools.handle(request(submit)).await {
                 Ok(_) => Ok("On it.".into()),
@@ -1143,6 +1144,7 @@ async fn s17_a_system_submit_with_push_waits_for_the_owner() {
         requirements: vec![crate::supervisor::app_work::requirement_spec(
             0,
             "the build passes on main",
+            &crate::lanes::signals::DoneSignal::command(vec!["cargo".into(), "build".into()]),
         )],
         cwd: None,
         operations: vec![OperationClass::Edit, OperationClass::Push],

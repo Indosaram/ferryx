@@ -262,22 +262,36 @@ pub fn requirement_check_ref(req_id: &str) -> String {
 }
 
 /// The check Ferryx itself can run for a requirement's verifier, when it names one:
-/// - a done-signal `command [...]` or `file <path> [sha256=...]`;
+/// - a typed check as admission stores it (a JSON object, [`crate::lanes::checks::canonical`]),
+///   including `owner_confirms`, which the completion path holds for the owner;
+/// - a done-signal `command [...]` or `file <path> sha256=...`;
 /// - the shorthand `<script>.sh exits 0` (one relative path, no spaces), run as `sh <script>`.
 ///
+/// A bare `file <path>` is not a check: the worker can create the file itself. The one exception
+/// is the hub's own cron staging marker ([`crate::cron_remediate`]'s `.omo/cron-fix/<goal>.ready`),
+/// which never proves anything alone: the owner's approved rerun completes that goal.
 /// Anything else (prose, a remote check, a network signal) is not a Ferryx-run check, so the
 /// requirement can only be proven by an explicit owner waiver.
 pub fn verifier_signal(verifier: &str) -> Option<DoneSignal> {
+    if let Some(signal) = crate::lanes::checks::stored_check(verifier) {
+        return match &signal {
+            DoneSignal::File { sha256: None, path } if !is_cron_staging_marker(path) => None,
+            DoneSignal::Closed { .. } | DoneSignal::Published { .. } => None,
+            _ => Some(signal),
+        };
+    }
     if let Ok(mut signals) = parse_signals(verifier) {
-        if signals.len() == 1
-            && matches!(
-                signals[0],
-                DoneSignal::Command { .. } | DoneSignal::File { .. }
-            )
-        {
-            return signals.pop();
+        if signals.len() != 1 {
+            return None;
         }
-        return None;
+        return match &signals[0] {
+            DoneSignal::Command { .. } => signals.pop(),
+            DoneSignal::File { sha256: Some(_), .. } => signals.pop(),
+            DoneSignal::File { path, sha256: None } if is_cron_staging_marker(path) => {
+                signals.pop()
+            }
+            _ => None,
+        };
     }
     let script = verifier.trim().strip_suffix("exits 0")?.trim();
     let plain = !script.is_empty()
@@ -286,10 +300,14 @@ pub fn verifier_signal(verifier: &str) -> Option<DoneSignal> {
         && !script.starts_with('/')
         && !script.contains(char::is_whitespace)
         && !script.split('/').any(|part| part == "..");
-    plain.then(|| DoneSignal::Command {
-        argv: vec!["sh".to_owned(), script.to_owned()],
-        stdout_regex: None,
-    })
+    plain.then(|| DoneSignal::command(vec!["sh".to_owned(), script.to_owned()]))
+}
+
+/// The cron remediation's staged-fix marker, `.omo/cron-fix/<goal>.ready`: written by the hub's
+/// own contract and followed by the owner's approved rerun, never a proof by itself.
+fn is_cron_staging_marker(path: &std::path::Path) -> bool {
+    let text = path.to_string_lossy();
+    text.starts_with(".omo/cron-fix/") && text.ends_with(".ready") && !text.contains("..")
 }
 
 /// Index of the argv element naming the verifier's script: a relative path run directly
@@ -336,12 +354,25 @@ async fn pin_signal(
     admitted: Option<&str>,
     signal: DoneSignal,
 ) -> Result<(DoneSignal, Option<PinnedScript>), String> {
-    let (mut argv, stdout_regex) = match signal {
-        DoneSignal::Command { argv, stdout_regex } => (argv, stdout_regex),
+    let (mut argv, stdout_regex, subdir, timeout_secs) = match signal {
+        DoneSignal::Command {
+            argv,
+            stdout_regex,
+            cwd,
+            timeout_secs,
+        } => (argv, stdout_regex, cwd, timeout_secs),
         other => return Ok((other, None)),
     };
     let Some(index) = script_index(&argv) else {
-        return Ok((DoneSignal::Command { argv, stdout_regex }, None));
+        return Ok((
+            DoneSignal::Command {
+                argv,
+                stdout_regex,
+                cwd: subdir,
+                timeout_secs,
+            },
+            None,
+        ));
     };
     let script = argv[index].trim_start_matches("./").to_owned();
     if script.is_empty() || script.split('/').any(|part| part == "..") {
@@ -389,7 +420,15 @@ async fn pin_signal(
     written
         .map_err(|error| format!("{VERIFIER_UNPINNED}: {script} was not materialized: {error}"))?;
     argv[index] = path.to_string_lossy().into_owned();
-    Ok((DoneSignal::Command { argv, stdout_regex }, Some(pinned)))
+    Ok((
+        DoneSignal::Command {
+            argv,
+            stdout_regex,
+            cwd: subdir,
+            timeout_secs,
+        },
+        Some(pinned),
+    ))
 }
 
 /// The [`VERIFIER_UNPINNED`] details of the lane's non-waived requirements whose verifier
@@ -691,20 +730,36 @@ mod tests {
     }
 
     #[test]
-    fn only_a_command_file_or_script_verifier_is_a_ferryx_check() {
+    fn only_a_command_hashed_file_or_script_verifier_is_a_ferryx_check() {
         assert_eq!(
             verifier_signal("verify.sh exits 0"),
-            Some(DoneSignal::Command {
-                argv: vec!["sh".into(), "verify.sh".into()],
-                stdout_regex: None,
-            })
+            Some(DoneSignal::command(vec!["sh".into(), "verify.sh".into()]))
         );
+        // A bare file existence is something the worker can create itself.
+        assert_eq!(verifier_signal("file ok.txt"), None);
+        assert_eq!(verifier_signal(r#"{"kind":"file","path":"ok.txt"}"#), None);
+        let hashed = format!("file ok.txt sha256={}", "c".repeat(64));
         assert!(matches!(
-            verifier_signal("file ok.txt"),
+            verifier_signal(&hashed),
+            Some(DoneSignal::File { sha256: Some(_), .. })
+        ));
+        // The hub's own cron staging marker is the one bare file it reads.
+        assert!(matches!(
+            verifier_signal("file \".omo/cron-fix/g1.ready\""),
             Some(DoneSignal::File { .. })
+        ));
+        // Typed checks as admission stores them.
+        assert!(matches!(
+            verifier_signal(r#"{"kind":"merged","owner_repo":"acme/app","pr_number":3}"#),
+            Some(DoneSignal::Merged { .. })
+        ));
+        assert!(matches!(
+            verifier_signal(r#"{"kind":"owner_confirms","question":"Looks right?"}"#),
+            Some(DoneSignal::OwnerConfirms { .. })
         ));
         for prose in [
             "the output looks right",
+            "independent verification that: the output looks right",
             "/etc/verify.sh exits 0",
             "../verify.sh exits 0",
             "my verify.sh exits 0",

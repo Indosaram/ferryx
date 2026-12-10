@@ -693,8 +693,8 @@ async fn the_first_instruction_carries_the_worker_contract_once() {
         "{instruction}"
     );
     for part in [
-        "at most three sentences",
-        "exact commands you ran with their results",
+        "final report of five lines labelled Result, Changes, Checks run, Checks not run and Handoff",
+        "the exact checks you ran with their results",
         "one line starting with `BLOCKED:` followed by the question, then stop",
         "stay idle: do not poll or start other work",
     ] {

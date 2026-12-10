@@ -1252,6 +1252,7 @@ async fn work_tool_requests_reach_the_typed_handler_with_the_hub_scope() {
                 worker: WorkerPreference::Pty,
                 project: None,
                 cwd: None,
+                checks: Vec::new(),
             }
         );
     }
@@ -3101,6 +3102,7 @@ fn a_submit_with_project_and_cwd_hints_is_parsed() {
             worker: WorkerPreference::Any,
             project: Some("ferryx".to_owned()),
             cwd: Some("/home/owner/code/ferryx".to_owned()),
+            checks: Vec::new(),
         }
     );
     let rejection = parse_work_call(&json!({
