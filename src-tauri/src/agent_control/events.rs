@@ -495,6 +495,9 @@ pub struct AgentEventBus {
     machine_events: Mutex<Option<Arc<crate::remote::machine_events::MachineEvents>>>,
     local_sequence: Mutex<u64>,
     inputs: Mutex<InputLedger>,
+    /// How often the per-session readers (`latest`, `state_of`) took the log lock.
+    #[cfg(test)]
+    reader_locks: std::sync::atomic::AtomicU64,
     /// This bus's observer epoch. Sequences restart with the daemon, so a sequence is only
     /// comparable with others of the same epoch; run ids and wait replies carry it. Every run
     /// mints a fresh one on first use, including a run that adopts the durable journal: the
@@ -661,6 +664,8 @@ impl AgentEventBus {
             machine_events: Mutex::new(None),
             local_sequence: Mutex::new(0),
             inputs: Mutex::new(InputLedger::default()),
+            #[cfg(test)]
+            reader_locks: std::sync::atomic::AtomicU64::new(0),
             instance: OnceLock::new(),
             now_ms,
             leases: Mutex::new(HashMap::new()),
@@ -822,7 +827,24 @@ impl AgentEventBus {
     }
 
     pub fn latest(&self, session_id: &str) -> Option<AgentObservation> {
-        self.log.lock().latest.get(session_id).cloned()
+        self.reader_log().latest.get(session_id).cloned()
+    }
+
+    /// The session's current state, without copying its reading.
+    pub fn state_of(&self, session_id: &str) -> Option<AgentControlState> {
+        self.reader_log().latest.get(session_id).map(|reading| reading.state)
+    }
+
+    fn reader_log(&self) -> parking_lot::MutexGuard<'_, Log> {
+        #[cfg(test)]
+        self.reader_locks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.log.lock()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reader_lock_count(&self) -> u64 {
+        self.reader_locks.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The completion episode of the session's last turn: `Some(state_since)` of the reading

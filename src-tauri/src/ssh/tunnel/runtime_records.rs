@@ -40,7 +40,7 @@ use super::registry::{Signal, TunnelSpawner};
 use super::TunnelRuntimeId;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Write as _},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
@@ -97,6 +97,16 @@ pub struct SweptRecord {
     pub local_port: u16,
     /// False for an intent record: the claim was released, nothing was signalled.
     pub killed: bool,
+}
+
+/// What one sweep did, and whether it left records of other instances behind.
+#[derive(Debug, Default)]
+pub struct SweepOutcome {
+    pub swept: Vec<SweptRecord>,
+    /// Records of other instances are still on file (a live predecessor's, or a
+    /// pass that could not take the sidecar lock). Their owner can die later, so
+    /// the caller keeps sweeping while this is true.
+    pub foreign_remaining: bool,
 }
 
 /// Identity of a process, by start time. Never by name, pattern or port bind.
@@ -309,8 +319,9 @@ impl RuntimeRecords {
     }
 
     /// The single reap rule. Returns what it processed, then drops those records.
-    pub fn sweep(&self, spawner: &dyn TunnelSpawner) -> Vec<SweptRecord> {
+    pub fn sweep(&self, spawner: &dyn TunnelSpawner) -> SweepOutcome {
         let mut swept = Vec::new();
+        let mut foreign_remaining = false;
         let result = self.mutate(|records| {
             let mut remove = Vec::new();
             for record in records.values() {
@@ -321,6 +332,7 @@ impl RuntimeRecords {
                     continue;
                 }
                 if !self.owner_provably_free(&record.owner) {
+                    foreign_remaining = true;
                     continue;
                 }
                 let killed = match (record.pid, record.pgid, record.process_start_time.as_deref()) {
@@ -349,6 +361,8 @@ impl RuntimeRecords {
         });
         if let Err(error) = result {
             tracing::warn!("Cannot sweep tunnel runtime records: {error}");
+            // Nothing was judged, so nothing may be called settled.
+            foreign_remaining = true;
         }
         if !swept.is_empty() {
             tracing::warn!(
@@ -356,30 +370,78 @@ impl RuntimeRecords {
                 "Reclaimed tunnel runtime records of dead daemon instances"
             );
         }
-        swept
+        SweepOutcome { swept, foreign_remaining }
+    }
+
+    /// Boot-time cleanup of instance lock files that no record names and no
+    /// process holds. A lock a record names is left to the reap rule, so a record
+    /// whose owner cannot be proven dead by identity never loses the lock half.
+    pub fn reap_stale_instance_locks(&self) -> usize {
+        let named: HashSet<String> = match self.load() {
+            Ok(records) => records
+                .into_values()
+                .map(|record| record.owner.owner_instance_id)
+                .collect(),
+            Err(error) => {
+                tracing::warn!("Cannot read tunnel runtime records to reap stale locks: {error}");
+                return 0;
+            }
+        };
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!("Cannot list tunnel instance locks in {:?}: {error}", self.dir);
+                return 0;
+            }
+        };
+        let mut reaped = 0;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(instance) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(INSTANCE_LOCK_PREFIX))
+                .and_then(|name| name.strip_suffix(".lock"))
+            else {
+                continue;
+            };
+            if instance == self.owner.owner_instance_id || named.contains(instance) {
+                continue;
+            }
+            match remove_if_free(&entry.path()) {
+                Ok(true) => reaped += 1,
+                Ok(false) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => tracing::warn!("Cannot inspect tunnel instance lock {name:?}: {error}"),
+            }
+        }
+        if reaped > 0 {
+            tracing::info!(locks = reaped, "Removed stale tunnel instance locks");
+        }
+        reaped
+    }
+
+    /// Clean exit: once none of this instance's records remain, its lock file
+    /// protects nothing. With a record left behind the file stays, so a successor
+    /// still decides by the lock rather than by an identity read. True when the
+    /// file is gone.
+    pub fn retire(&self) -> io::Result<bool> {
+        let own = self.owner.owner_instance_id.as_str();
+        if self.load()?.values().any(|record| record.owner.owner_instance_id == own) {
+            return Ok(false);
+        }
+        match fs::remove_file(instance_lock_path(&self.dir, own)) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error),
+        }
     }
 
     /// Shared half of the disjunction, split out so both locks are taken the
     /// same way: no `O_CREAT`, so a vanished lock file is never read as free.
     fn owner_provably_free(&self, owner: &OwnerIdentity) -> bool {
         let lock = instance_lock_path(&self.dir, &owner.owner_instance_id);
-        match fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_CLOEXEC)
-            .open(&lock)
-        {
-            Ok(file) => {
-                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-                    // Names are instance-unique, so nobody else can be waiting on
-                    // this inode; otherwise one stale file accumulates per boot.
-                    let _ = fs::remove_file(&lock);
-                    true
-                } else {
-                    false
-                }
-            }
+        match remove_if_free(&lock) {
+            Ok(free) => free,
             // `ENOENT` is decided by the owner-identity half, never by a fresh
             // inode that `O_CREAT` would have handed us.
             Err(error) if error.kind() == io::ErrorKind::NotFound => provably_dead(owner, &*self.source),
@@ -420,8 +482,11 @@ impl RuntimeRecords {
             ));
         }
         let mut records = self.read()?;
+        let before = records.clone();
         let out = f(&mut records);
-        let written = self.write(&records);
+        // A write is a temp file, an fsync and a rename; the sweep mutates on
+        // every pass, and a pass that changed nothing must not touch the disk.
+        let written = if records == before { Ok(()) } else { self.write(&records) };
         unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
         written?;
         Ok(out)
@@ -474,6 +539,23 @@ impl Drop for RuntimeRecords {
         let instance = instance_lock_path(&self.dir, &self.owner.owner_instance_id);
         let _ = fs::remove_file(instance);
     }
+}
+
+/// Takes an instance lock without `O_CREAT` and removes it when free; `Ok(false)`
+/// while a process holds it. Names are instance-unique, so nobody else can be
+/// waiting on the inode; otherwise one stale file accumulates per boot.
+fn remove_if_free(lock: &Path) -> io::Result<bool> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(lock)?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Ok(false);
+    }
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+    let _ = fs::remove_file(lock);
+    Ok(true)
 }
 
 fn instance_lock_path(dir: &Path, instance_id: &str) -> PathBuf {

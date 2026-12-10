@@ -95,8 +95,9 @@ pub(crate) struct SlackOwner {
 
 /// The hub pool, and whether it is this daemon's live hub (whose generation setup may restart).
 /// A standby is refused (SUPERVISOR_STANDBY naming the holder): its local hub is not the
-/// supervisor, so setup, cutover, adoption and memory seeding happen on the holder only.
-pub(super) fn hub_pool(state: &RemoteGatewayState) -> Result<(ferryx_hub::goals::SqlitePool, bool), SetupError> {
+/// supervisor, so setup, cutover, adoption and memory seeding happen on the holder only. A
+/// parked hub is opened first.
+pub(super) async fn hub_pool(state: &RemoteGatewayState) -> Result<(ferryx_hub::goals::SqlitePool, bool), SetupError> {
     if let Some(refusal) = super::standby_refusal() {
         return Err(SetupError::Standby(refusal));
     }
@@ -105,6 +106,7 @@ pub(super) fn hub_pool(state: &RemoteGatewayState) -> Result<(ferryx_hub::goals:
         return Ok((pool, false));
     }
     let _ = state;
+    super::ensure_open().await;
     let (hub, _) = supervisor_view().ok_or(SetupError::Unavailable)?;
     Ok((hub.pool.clone(), true))
 }
@@ -554,7 +556,7 @@ pub async fn supervisor_adopt_all(
     state: &RemoteGatewayState,
     caller: super::SupervisorCaller,
 ) -> Result<Value, SetupError> {
-    let (pool, _) = hub_pool(state)?;
+    let (pool, _) = hub_pool(state).await?;
     let lanes = setup::adoptable_lane_keys(&pool).await?;
     let mut adopted = Vec::new();
     let mut refused = Vec::new();
@@ -587,7 +589,7 @@ pub async fn supervisor_setup(
         SupervisorSetupAction::AdoptAll => supervisor_adopt_all(state, super::SupervisorCaller::Desktop).await,
         SupervisorSetupAction::ProjectMemory => project_memory_switches(state).await,
         SupervisorSetupAction::SetProjectMemory { repo_identity, enabled } => {
-            let (pool, _) = hub_pool(state)?;
+            let (pool, _) = hub_pool(state).await?;
             let known = ferryx_hub::supervisor::project_memory::project_switches(&pool)
                 .await
                 .map_err(SupervisorError::from)?
@@ -611,7 +613,7 @@ pub async fn supervisor_setup(
 /// `{projects: [{projectId, name, repoIdentity, enabled, items}]}`: every supervised project
 /// with its "give my project decisions to agents" switch (off until the owner turns it on).
 async fn project_memory_switches(state: &RemoteGatewayState) -> Result<Value, SetupError> {
-    let (pool, _) = hub_pool(state)?;
+    let (pool, _) = hub_pool(state).await?;
     let switches = ferryx_hub::supervisor::project_memory::project_switches(&pool)
         .await
         .map_err(SupervisorError::from)?;
@@ -642,13 +644,25 @@ fn repo_identity_of_dir(cwd: &str) -> Option<String> {
 /// The owner-notes block for a new agent session in `cwd`, or None: no hub open here (standby
 /// or none), not a git checkout, the project's switch off, nothing taught, or any failure.
 pub async fn agent_memory_block(state: &RemoteGatewayState, cwd: String) -> Option<String> {
-    let (pool, _) = hub_pool(state).ok()?;
+    // A parked hub is read on a short-lived connection: a session start never opens it.
+    if super::hub_parked() {
+        let pool = super::existing_pool(&super::parked_database()).await?;
+        let block = memory_block_on(&pool, cwd).await;
+        ferryx_hub::storage::close_fully(&pool).await;
+        return block;
+    }
+    let (pool, _) = hub_pool(state).await.ok()?;
+    memory_block_on(&pool, cwd).await
+}
+
+/// [`agent_memory_block`] read from `pool`.
+async fn memory_block_on(pool: &ferryx_hub::goals::SqlitePool, cwd: String) -> Option<String> {
     // Nothing is switched on (the default): no git call per session start.
-    if !ferryx_hub::supervisor::project_memory::any_injection_enabled(&pool).await.unwrap_or(false) {
+    if !ferryx_hub::supervisor::project_memory::any_injection_enabled(pool).await.unwrap_or(false) {
         return None;
     }
     let identity = crate::ipc::run_blocking(move || Ok(repo_identity_of_dir(&cwd))).await.ok()??;
-    match ferryx_hub::supervisor::project_memory::agent_memory_block(&pool, &identity).await {
+    match ferryx_hub::supervisor::project_memory::agent_memory_block(pool, &identity).await {
         Ok(block) => block,
         Err(error) => {
             tracing::warn!(%error, "project memory block was not read");
@@ -677,7 +691,7 @@ pub(super) async fn snapshot_setup(pool: &ferryx_hub::goals::SqlitePool) -> Valu
 
 /// The shared SetupStatus of this installation. Reads only.
 pub async fn supervisor_setup_status(state: &RemoteGatewayState) -> Result<Value, SetupError> {
-    let (pool, _) = hub_pool(state)?;
+    let (pool, _) = hub_pool(state).await?;
     let status = setup::setup_status(&pool, engine_view(&HubEnv::Live).await?).await?;
     Ok(serde_json::to_value(status).unwrap_or(Value::Null))
 }
@@ -688,7 +702,7 @@ pub async fn supervisor_setup_run(
     state: &std::sync::Arc<RemoteGatewayState>,
     request: SetupRunRequest,
 ) -> Result<Value, SetupError> {
-    let (pool, live) = hub_pool(state)?;
+    let (pool, live) = hub_pool(state).await?;
     let slack = if live { slack_owner(&pool).await } else { SlackOwner::default() };
     let installed = if live { ferryx_hub::meta::mhc_supervisor::installed() } else { None };
     let health = installed.as_ref().map(|engine| engine.health());

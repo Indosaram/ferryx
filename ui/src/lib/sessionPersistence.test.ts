@@ -8,6 +8,7 @@ import { resetSessionLifecycleForTests, restoreSessionRecentScrollback } from ".
 import {
   deserializeWorkspaceState,
   migrateLegacyAgentType,
+  persistedSessionFingerprint,
   serializeWorkspaceState,
   sessionPersistenceKey,
   WORKSPACE_SESSION_VERSION,
@@ -1950,6 +1951,33 @@ describe("future session versions", () => {
       /Refusing to overwrite/,
     );
     expect(JSON.stringify(future)).toBe(before);
+  });
+});
+
+describe("persistedSessionFingerprint", () => {
+  it("ignores the save-time stamps and changes with any persisted field", () => {
+    const first = serializeWorkspaceState("default", "/workspace/main", workspaceState());
+    const restamped = {
+      ...first,
+      timestamp: first.timestamp + 1_000,
+      workspaces: {
+        default: {
+          ...first.workspaces.default,
+          terminalSessions: Object.fromEntries(
+            Object.entries(first.workspaces.default.terminalSessions).map(([id, session]) => [
+              id,
+              { ...session, createdAt: session.createdAt + 1_000 },
+            ]),
+          ),
+        },
+      },
+    };
+    expect(persistedSessionFingerprint(restamped)).toBe(persistedSessionFingerprint(first));
+
+    const state = workspaceState();
+    state.layout.tabs[1] = { ...state.layout.tabs[1], label: "renamed" };
+    const relabelled = serializeWorkspaceState("default", "/workspace/main", state);
+    expect(persistedSessionFingerprint(relabelled)).not.toBe(persistedSessionFingerprint(first));
   });
 });
 
