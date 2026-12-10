@@ -97,6 +97,7 @@ enum Command {
         runtime: Weak<Runtime>,
         journal: Journal,
     },
+    #[cfg(test)]
     Adopt {
         stream: IpcStream,
         runtime: Weak<Runtime>,
@@ -167,6 +168,7 @@ impl Reactor {
     }
 
     /// Serves one already accepted connection; `closed` fires when the loop lets it go.
+    #[cfg(test)]
     pub(crate) fn adopt(
         &self,
         stream: IpcStream,
@@ -712,6 +714,7 @@ impl Loop {
                         eprintln!("SSH_HELPER_REACTOR: cannot watch listener: {error}");
                     }
                 }
+                #[cfg(test)]
                 Command::Adopt {
                     stream,
                     runtime,
