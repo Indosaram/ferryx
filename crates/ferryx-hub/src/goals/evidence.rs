@@ -1,6 +1,7 @@
 //! Evidence the goal evaluators may use, each item tagged by where it came from. Ferryx
-//! attests the observer state, the screen, the done-signal checks and git; an agent's own
-//! claim is carried for context but can never satisfy a requirement alone.
+//! attests the observer state, the done-signal checks and git. A screen excerpt and an agent's
+//! own claim are carried as unattested context: screen text is never evidence, so neither can
+//! satisfy a requirement.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -24,9 +25,10 @@ const SCRIPT_INTERPRETERS: &[&str] = &[
     "sh", "bash", "zsh", "dash", "python", "python3", "node", "bun", "ruby", "perl",
 ];
 
-const ATTESTED_PREFIXES: [&str; 4] = ["sig:", "git:", "screen:", "observer:"];
+const ATTESTED_PREFIXES: [&str; 3] = ["sig:", "git:", "observer:"];
 
-/// True for a ref id Ferryx produced itself. Agent claims and unknown prefixes are not.
+/// True for a ref id Ferryx produced itself and attests. Agent claims, screen excerpts
+/// (`screen:<rev>`, worker-controlled text) and unknown prefixes are not.
 pub fn is_attested_ref(reference: &str) -> bool {
     ATTESTED_PREFIXES
         .iter()
@@ -59,11 +61,11 @@ impl EvidenceBundle {
             .collect()
     }
 
-    /// Every ref Ferryx attests; `agent_claim` items are excluded.
+    /// Every ref Ferryx attests; `agent_claim` items and screen excerpts are excluded.
     pub fn attested_refs(&self) -> Vec<String> {
         self.items
             .iter()
-            .filter(|item| item.source != EvidenceSource::AgentClaim)
+            .filter(|item| item.source != EvidenceSource::AgentClaim && is_attested_ref(&item.reference))
             .map(|item| item.reference.clone())
             .collect()
     }
@@ -582,7 +584,7 @@ mod tests {
     fn only_ferryx_refs_are_attested() {
         assert!(is_attested_ref("sig:0"));
         assert!(is_attested_ref("git:clean"));
-        assert!(is_attested_ref("screen:r7"));
+        assert!(!is_attested_ref("screen:r7"), "screen text is never evidence");
         assert!(is_attested_ref("observer:state"));
         assert!(!is_attested_ref(CLAIM_REF));
         assert!(!is_attested_ref("sig:"));
@@ -617,6 +619,7 @@ mod tests {
         assert!(attested.contains(&"sig:0".to_owned()));
         assert!(attested.contains(&"git:clean".to_owned()));
         assert!(!attested.contains(&CLAIM_REF.to_owned()));
+        assert!(!attested.contains(&"screen:r7".to_owned()), "screen text is never evidence");
         assert!(matches!(
             control.ops().as_slice(),
             [(None, AgentOp::Read { session_id })] if session_id == "pane-1"

@@ -5724,19 +5724,10 @@ fn spawn_supervisor_recovery(launch: &HubLaunch) -> tokio::task::JoinHandle<()> 
     })
 }
 
-/// The supervisor's ownership loop: every running goal it owns (launched by it or handed over)
-/// is read from its bound pane, and a session silent past `FERRYX_HUB_NUDGE_AFTER_MIN` gets one
-/// progress request. A machine that is not the lease holder types nothing: its sends are refused
-/// by the daemon's fence before the first byte, the same guard every supervisor send passes.
-fn spawn_supervisor_ownership(launch: &HubLaunch) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(ferryx_hub::supervisor::ownership::serve(
-        launch.hub.pool.clone(),
-    ))
-}
-
-/// Lane oversight: reminders at 10 and 20 quiet minutes, one stall alert at 40, and ceiling
-/// holds, for lanes whose backend reports idle/working and can be held. Quiet is measured from
-/// the last new evidence a worker reported through `lane_report`.
+/// Lane oversight, the one silence system of every supervised lane (dispatched or handed
+/// over): reminders at 10 and 20 quiet minutes while the agent is idle, one stall alert at 40,
+/// the stuck rule and ceiling holds, for lanes whose backend has typed agent events and can be
+/// held. Quiet is measured from the last new evidence a worker reported through `lane_report`.
 fn spawn_lane_oversight(launch: &HubLaunch) -> tokio::task::JoinHandle<()> {
     let control: Arc<dyn ferryx_hub::agent_control::AgentControl> = launch.bridge.clone();
     tokio::spawn(ferryx_hub::lanes::oversight::serve(launch.hub.pool.clone(), control))
@@ -5845,7 +5836,6 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
     tasks.push(spawn_supervisor_wakes(launch));
     tasks.push(spawn_claim_due_driver(launch));
     tasks.push(spawn_supervisor_recovery(launch));
-    tasks.push(spawn_supervisor_ownership(launch));
     tasks.push(spawn_lane_oversight(launch));
     tasks.push(spawn_supervisor_obligation_recovery(launch));
     let addr = launch.config.tracker_addr.clone().unwrap_or_else(|| "127.0.0.1:9119".into());

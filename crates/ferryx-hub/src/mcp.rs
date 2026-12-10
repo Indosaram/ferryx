@@ -196,6 +196,14 @@ pub(crate) fn tool_list() -> Vec<Value> {
             ),
         ),
         (
+            "lane_ask",
+            "Ask the owner a question about your own lane (worker panes only), then stop and wait. This is the only way to ask: a question written on the screen is never read. The lane waits on the owner until your next lane_report.",
+            schema(
+                json!({"key": {"type": "string"}, "question": {"type": "string"}}),
+                &["key", "question"],
+            ),
+        ),
+        (
             "lane_status",
             "A lane's oversight status: backend, active or observe-only, last progress, next deadline and ceilings (unknown usage is shown as unknown).",
             schema(json!({"key": {"type": "string"}}), &["key"]),
@@ -511,7 +519,6 @@ async fn call_tool(
                 pool: context.pool.clone(),
                 control: Arc::clone(&context.control),
                 launcher: Arc::clone(&context.launcher),
-                judge: crate::judge::Judge::from_config(crate::judge::typesafe_from_env()),
                 load: crate::lanes::guard::HostLoad::sample(
                     state::local_active_lanes(&context.pool)
                         .await
@@ -526,6 +533,7 @@ async fn call_tool(
             Ok(json!({"sessionId": report.session_id, "status": report.status.as_str()}))
         }
         "lane_report" => lane_report(context, args).await,
+        "lane_ask" => lane_ask(context, args).await,
         "lane_status" => {
             let key = required(args, "key")?;
             let now = chrono::Utc::now().timestamp_millis();
@@ -763,6 +771,20 @@ async fn lane_report(context: &McpContext, args: &Value) -> std::result::Result<
         .await
         .map_err(|error| error.to_string())?;
     Ok(json!({"key": key, "report": outcome}))
+}
+
+/// `lane_ask`: like [`lane_report`], the asker is this MCP process's own pane, never an argument.
+async fn lane_ask(context: &McpContext, args: &Value) -> std::result::Result<Value, String> {
+    use crate::lanes::evidence::{GitRemote, Reporter};
+    let key = required(args, "key")?;
+    let question = required(args, "question")?;
+    let session_id = std::env::var("FERRYX_SESSION_ID").unwrap_or_default();
+    let reporter = Reporter { host_id: crate::agent_control::LOCAL_HOST_ID.to_owned(), session_id };
+    let now = chrono::Utc::now().timestamp_millis();
+    let outcome = crate::lanes::ask::ask(&context.pool, &reporter, &GitRemote, &key, &question, now)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(json!({"key": key, "asked": true, "run": outcome.run}))
 }
 
 fn required(args: &Value, key: &str) -> std::result::Result<String, String> {

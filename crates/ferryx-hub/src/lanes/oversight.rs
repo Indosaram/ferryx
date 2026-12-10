@@ -1,19 +1,28 @@
-//! Quiet-lane oversight (todo 7): per-backend capabilities, one deadline per lane, reminders at
-//! 10 and 20 quiet minutes, one stall alert to the lead at 40, and per-run ceilings that post an
-//! obstacle report and hold the lane through [`crate::supervisor::hold::hold_lane`].
+//! Quiet-lane oversight (todo 7), the one silence system of every lane the hub drives or was
+//! handed: per-backend capabilities, one deadline per lane, reminders at 10 and 20 quiet minutes
+//! while the agent is idle (at most two), one stall alert to the lead at 40, the stuck rule (20
+//! minutes busy, 20 minutes without new evidence and an unchanged worktree fingerprint: one
+//! alert to the lead), and per-run ceilings that post an obstacle report and hold the lane
+//! through [`crate::supervisor::hold::hold_lane`]. Exhausted quota suppresses all of it.
 //!
 //! "Quiet" is measured from the run's last new evidence ([`super::evidence`]), never from report
-//! text or screen output. A backend whose idle/working state or hold is unknown is observe-only:
-//! it gets no reminder, alert or hold, and its lane status says so.
+//! text or screen output. The agent's idle/working state comes from typed agent events only; a
+//! backend without them, or a stream in a sequence gap, is observe-only (or unknown) and gets no
+//! reminder, alert, stuck verdict or hold, and its lane status says so. Ceilings are fed from
+//! typed usage ([`record_usage_total`]); usage the hub cannot read is shown as unknown, never as
+//! under the ceiling.
 use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
 mod store;
 mod tick;
-pub use store::{ensure_run_in, note_report_in, record_usage, start_run, status, totals, Row};
+pub use store::{
+    ensure_run_in, note_report_in, record_usage, record_usage_total, start_run, status, totals, Row,
+};
 pub use tick::{
-    serve, FleetLaneStates, LaneRef, LaneStates, Oversight, OversightEffects, PaneEffects,
+    serve, FleetLaneStates, LaneReading, LaneRef, LaneStates, Oversight, OversightEffects,
+    PaneEffects,
 };
 
 #[cfg(test)]
@@ -24,11 +33,15 @@ const MINUTE_MS: i64 = 60_000;
 pub const REMINDER_MINUTES: [i64; 2] = [10, 20];
 /// Quiet minutes of the single stall alert to the lead.
 pub const STALL_MINUTES: i64 = 40;
+/// The stuck rule's three windows: busy this long, no new evidence this long, and an unchanged
+/// worktree fingerprint this long.
+pub const STUCK_MINUTES: i64 = 20;
 /// Wall ceiling of a run when none is set at open.
 pub const DEFAULT_WALL_MINUTES: i64 = 240;
 /// `lane_events` kinds this module writes for the lead.
 pub const STALL_EVENT: &str = "lane_stall";
 pub const OBSTACLE_EVENT: &str = "lane_obstacle";
+pub const STUCK_EVENT: &str = "lane_stuck";
 
 static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
@@ -371,6 +384,10 @@ pub struct Snapshot {
     pub ceiling_reported: bool,
     pub waiting_on_owner: bool,
     pub ceilings: Ceilings,
+    /// The stuck alert of this quiet stretch was sent.
+    pub stuck_alerted: bool,
+    /// When the worktree fingerprint last changed (or was first read); `None` is unknown.
+    pub fingerprint_at_ms: Option<i64>,
 }
 
 /// One thing that is due now.
@@ -381,6 +398,8 @@ pub enum Due {
     StallAlert,
     /// The named ceiling was reached.
     Ceiling(String),
+    /// The stuck rule matched: one alert to the lead.
+    Stuck,
 }
 
 /// What is due for a lane at `now`. Pure: no IO, no clock. A quota-blocked lane gets no
@@ -407,6 +426,21 @@ pub fn decide(s: &Snapshot, backend: Backend, state: AgentState, totals: &Totals
         due.push(Due::StallAlert);
     }
     due
+}
+
+/// The stuck rule (Cataly): the agent has been busy (typed `working`) for [`STUCK_MINUTES`], the
+/// run has had no new evidence for as long, and the worktree fingerprint has not changed for as
+/// long. Pure. An unknown busy time or fingerprint is never stuck, and the lead hears it once per
+/// quiet stretch.
+pub fn stuck(s: &Snapshot, backend: Backend, state: AgentState, working_since_ms: Option<i64>, now: i64) -> bool {
+    let window = STUCK_MINUTES * MINUTE_MS;
+    backend.active()
+        && !s.stuck_alerted
+        && !s.waiting_on_owner
+        && state == AgentState::Working
+        && working_since_ms.is_some_and(|since| now.saturating_sub(since) >= window)
+        && now.saturating_sub(s.last_progress_at_ms) >= window
+        && s.fingerprint_at_ms.is_some_and(|at| now.saturating_sub(at) >= window)
 }
 
 fn ceiling_hit(s: &Snapshot, totals: &Totals, now: i64) -> Option<String> {
@@ -444,6 +478,14 @@ pub fn deadline(s: &Snapshot, backend: Backend, now: i64) -> Option<i64> {
         at.push(s.run_started_at_ms + wall * MINUTE_MS);
     }
     at.into_iter().filter(|at| *at > now).min()
+}
+
+/// The alert the lead gets when the stuck rule matches.
+pub fn stuck_text(lane: &str) -> String {
+    format!(
+        "Lane {lane} looks stuck: its agent has been busy for {STUCK_MINUTES} minutes with no new evidence \
+         and no change to its worktree in that time. Look at it; reports without evidence do not count."
+    )
 }
 
 /// The reminder sent to an idle worker.
@@ -491,14 +533,29 @@ fn view(limit: Option<i64>, total: Total) -> CeilingView {
 /// Builds the status from a persisted row.
 pub fn status_of(row: &Row, totals: &Totals, now: i64) -> OversightStatus {
     let backend = row.backend;
-    let (mode, note) = if backend.active() {
-        ("active", "reminders, stall alert and ceiling hold apply".to_owned())
+    let (mode, mut note) = if backend.active() {
+        ("active", "reminders, stall alert, stuck alert and ceiling hold apply".to_owned())
     } else {
         ("observe_only", format!(
             "observe-only: backend {} has no typed agent events, confirmed idle/working state and hold; no reminders, alerts or holds",
             backend.as_str()
         ))
     };
+    let ceilings = row.snapshot.ceilings;
+    let unknown = [
+        (ceilings.tokens, totals.tokens, "tokens"),
+        (ceilings.cost_micros, totals.cost_micros, "cost"),
+    ]
+    .into_iter()
+    .filter(|(limit, total, _)| limit.is_some() && *total == Total::Unknown)
+    .map(|(_, _, name)| name)
+    .collect::<Vec<_>>();
+    if !unknown.is_empty() {
+        note.push_str(&format!(
+            "; warning: {} usage unknown, so its ceiling cannot be checked (never read as under it)",
+            unknown.join(" and ")
+        ));
+    }
     let used_minutes = now.saturating_sub(row.snapshot.run_started_at_ms) / MINUTE_MS;
     OversightStatus {
         backend,

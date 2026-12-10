@@ -67,7 +67,7 @@ pub(super) const CONVERGED: &str =
 /// The worker's own claim and a check Ferryx never ran.
 const FABRICATED: &str =
     r#"{"requirements":[{"req_id":"r1","met":true,"evidence_refs":["claim:latest","sig:7"]}]}"#;
-/// Only worker-controlled screen text and the observer state: attested prefixes, no check.
+/// Only worker-controlled screen text (never evidence) and the observer state: no check.
 const SCREEN_ONLY: &str = r#"{"requirements":[{"req_id":"r1","met":true,"evidence_refs":["observer:state","screen:r1"]}]}"#;
 
 /// Answers judge turns from a script, recording every prompt. When `gate` is set, the first
@@ -1474,7 +1474,22 @@ pub(super) fn show_screen(control: &RecordingControl, text: &str) {
     });
 }
 
-/// A worker that ends its run with a `BLOCKED:` line asked the owner a question: the run is not
+/// The worker's typed `lane_ask` during its run, as its own bound session.
+pub(super) async fn worker_asks(pool: &SqlitePool, lane: &str, question: &str) {
+    let reporter = crate::lanes::evidence::Reporter { host_id: HOST.into(), session_id: PANE.into() };
+    crate::lanes::ask::ask(
+        pool,
+        &reporter,
+        &crate::lanes::evidence::GitRemote,
+        lane,
+        question,
+        chrono::Utc::now().timestamp_millis() + 1,
+    )
+    .await
+    .unwrap();
+}
+
+/// A worker that asked the owner a question through the typed `lane_ask`: the run is not
 /// graded (the judge is never asked), the goal waits for the owner with the question, and the
 /// question reaches the goal's origin in one report. A retried wake and a repeated settle hook
 /// for the same revision post nothing more.
@@ -1485,10 +1500,7 @@ async fn a_blocked_worker_waits_for_the_owner_and_is_reported_once() {
     let control = idle_control();
     dispatcher(&pool, control.clone(), PANE).drain().await;
     let _repo = use_clean_repo(&pool, &lane, "READY").await;
-    show_screen(
-        &control,
-        "$ sh verify.sh\nverify.sh: needs a staging token\n\n⏺ BLOCKED: Which staging token should the verifier use?\n\n",
-    );
+    worker_asks(&pool, &lane, "Which staging token should the verifier use?").await;
     settle(&pool, PANE, 1_000).await;
 
     let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
@@ -1631,10 +1643,10 @@ async fn settle_with_screen(screen: &str) -> (SqlitePool, String, RunState, Stri
     (pool, goal, state, detail, prompts)
 }
 
-/// Each real agent screen with a `BLOCKED:` reply above its chrome holds the goal for the owner
-/// with the question and reports it once; the run is never graded.
+/// Screen text is never evidence and never asks: a `BLOCKED:` reply above each real agent
+/// screen's chrome holds nothing. The run is graded and completes like any other.
 #[tokio::test]
-async fn a_blocked_reply_above_each_agents_screen_chrome_waits_for_the_owner() {
+async fn a_blocked_line_on_each_agents_screen_never_holds_the_goal() {
     let question = "Which staging token should the verifier use?";
     for (name, screen, anchor, prefix, _) in AGENT_SCREENS {
         let screen = insert_after(
@@ -1642,15 +1654,30 @@ async fn a_blocked_reply_above_each_agents_screen_chrome_waits_for_the_owner() {
             anchor,
             &[String::new(), format!("{prefix}BLOCKED: {question}")],
         );
-        let (pool, goal, state, detail, prompts) = settle_with_screen(&screen).await;
-        assert_eq!(state, RunState::AwaitingOwner, "{name}: {detail}");
-        assert_eq!(detail, format!("{WORKER_BLOCKED}: {question}"), "{name}");
-        assert_eq!(prompts, 0, "{name}: a blocked run is never graded");
-        let reports = reports_of(&pool, &goal).await;
-        assert_eq!(reports.len(), 1, "{name}: {reports:?}");
-        assert!(reports[0].starts_with("needs owner: Write result.txt\n"), "{name}: {reports:?}");
-        assert!(reports[0].contains(question), "{name}: {reports:?}");
+        let (_, _, state, detail, prompts) = settle_with_screen(&screen).await;
+        assert_eq!(state, RunState::Completed, "{name}: {detail}");
+        assert!(!detail.starts_with(WORKER_BLOCKED), "{name}: {detail}");
+        assert_eq!(prompts, 2, "{name}: graded");
     }
+}
+
+/// A question the worker asked during an earlier run is not this run's question.
+#[tokio::test]
+async fn an_ask_from_before_the_run_does_not_hold_it() {
+    let pool = owner_pool().await;
+    let (goal, lane) = admit(&pool, "m-1", None).await;
+    let control = idle_control();
+    dispatcher(&pool, control.clone(), PANE).drain().await;
+    let _repo = use_clean_repo(&pool, &lane, "READY").await;
+    let reporter = crate::lanes::evidence::Reporter { host_id: HOST.into(), session_id: PANE.into() };
+    crate::lanes::ask::ask(&pool, &reporter, &crate::lanes::evidence::GitRemote, &lane, "An old question?", 1)
+        .await
+        .unwrap();
+    settle(&pool, PANE, 1_000).await;
+    let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
+    completion_scheduler(&pool, model.clone(), control).tick(epoch()).await.unwrap();
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert_eq!(state, RunState::Completed, "{detail}");
 }
 
 /// On the same chrome, a mention (`NOT BLOCKED: fine`), a template answer (`BLOCKED: none`, a bare

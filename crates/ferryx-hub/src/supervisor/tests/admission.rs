@@ -1551,7 +1551,6 @@ async fn an_adoption_during_a_legacy_launch_wins_and_the_legacy_drive_sends_noth
         pool: pool.clone(),
         control: control.clone(),
         launcher: launcher.clone(),
-        judge: crate::judge::Judge::fallback_yes(),
         load: HostLoad {
             load: 0.1,
             mem_free_pct: 50,

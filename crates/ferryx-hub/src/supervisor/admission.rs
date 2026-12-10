@@ -1313,6 +1313,6 @@ fn worker_instruction(
 }
 
 /// How a worker finishes and how it asks, appended to every first instruction after the
-/// `Done when:` list. A final reply that ends with a [`super::completion::BLOCKED_LINE`] line
-/// holds the goal for the owner instead of grading the run.
-pub const WORKER_CONTRACT: &str = "When you finish, end with a summary of at most three sentences naming what changed and the exact commands you ran with their results. If you need the owner, write one line starting with `BLOCKED:` followed by the question, then stop. After you finish, stay idle: do not poll or start other work.";
+/// `Done when:` list. A question asked through the typed `lane_ask` tool holds the goal for the
+/// owner instead of grading the run; a question written on the screen is never read.
+pub const WORKER_CONTRACT: &str = "When you finish, end with a summary of at most three sentences naming what changed and the exact commands you ran with their results. If you need the owner, call the hub tool lane_ask with your lane key and the question, then stop; a question only written in your reply is not seen. After you finish, stay idle: do not poll or start other work.";

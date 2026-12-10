@@ -12,11 +12,10 @@
 //!   or the requirement set) makes it stale ([`STALE_SETTLE`]): that instruction goes out, or a
 //!   fresh run against the current requirements is started within the turn budget.
 //! - Before grading, the bound pane is re-read: a pane that is not idle (a quiet-timer idle
-//!   that settled a run early) is not graded and the settle waits. A run whose final reply ends
-//!   with a [`BLOCKED_LINE`] question (the worker contract's way to ask; found above the agent's
-//!   screen chrome by [`super::worker_screen`]) is not graded either: the goal is held
-//!   `awaiting_owner` with [`WORKER_BLOCKED`] and the question, and the settle report carries it
-//!   to the goal's origin once per revision.
+//!   that settled a run early) is not graded and the settle waits. A run during which the worker
+//!   asked the owner through the typed `lane_ask` tool ([`crate::lanes::ask`]) is not graded
+//!   either: the goal is held `awaiting_owner` with [`WORKER_BLOCKED`] and the question, and the
+//!   settle report carries it to the goal's origin once per revision. Screen text never asks.
 //! - Evidence is collected fresh from the bound worker session on its host, never from the
 //!   lane's legacy pane, and the existing gap assessment grades it. `complete` is checked by the
 //!   blind convergence evaluation, which gets the contract and attested evidence only (a fresh
@@ -92,9 +91,8 @@ pub const GRANT_EXCEEDED: &str = "GRANT_EXCEEDED";
 /// Hold code: the run is on another host, where Ferryx cannot run the requirement checks from
 /// this hub (its checkout at the same path is not that host's), so only the owner can accept it.
 pub const REMOTE_CHECK_UNAVAILABLE: &str = "REMOTE_CHECK_UNAVAILABLE";
-/// Hold code: the worker ended its run with a question for the owner ([`BLOCKED_LINE`]).
+/// Hold code: the worker asked the owner a question during its run (the typed `lane_ask`).
 pub const WORKER_BLOCKED: &str = "WORKER_BLOCKED";
-pub use super::worker_screen::{blocked_question, BLOCKED_LINE};
 /// First judge retry delay after a failure; doubled per consecutive failure up to
 /// [`JUDGE_RETRY_MAX`].
 pub const JUDGE_RETRY: Duration = Duration::from_secs(30);
@@ -286,20 +284,20 @@ impl CompletionDriver {
             return self.stale(&goal, &contract).await;
         };
         let host = (binding.host_id != self.local_host_id).then_some(binding.host_id.as_str());
-        // The bound pane, read once before any hold or grading. A worker that ended with a
-        // question is the owner's to answer: its run is never graded and no other hold hides it.
-        let pane = match run.provider_session_id.as_deref() {
-            Some(session_id) => Some(self.read_pane(host, session_id).await),
-            None => None,
-        };
-        if let Some(question) = pane
-            .as_ref()
-            .and_then(|read| read.as_ref())
-            .and_then(blocked_question)
+        // A worker that asked the owner a question during this run (the typed `lane_ask`, or a
+        // `waiting` lane report) is the owner's to answer: its run is never graded and no other
+        // hold hides it. Screen text never asks: a `BLOCKED:` line on the pane is not read.
+        if let Some(question) =
+            crate::lanes::ask::open_question(&self.pool, &goal.lane_key, self.run_started_ms(&run).await?).await?
         {
             let detail = format!("{WORKER_BLOCKED}: {question}");
             return self.hold(&goal, RunState::AwaitingOwner, detail).await;
         }
+        // The bound pane's agent-control read (its observer state), for the idle check below.
+        let pane = match run.provider_session_id.as_deref() {
+            Some(session_id) => Some(self.read_pane(host, session_id).await),
+            None => None,
+        };
         // Every requirement that is not waived needs a check Ferryx itself can run.
         let unrunnable: Vec<&str> = contract
             .requirements
@@ -437,6 +435,19 @@ impl CompletionDriver {
         .bind(run.goal_revision)
         .fetch_one(&self.pool)
         .await?)
+    }
+
+    /// When the settled run's dispatch was created, in epoch ms: a question asked before it
+    /// belongs to an earlier run. An unparsable time counts from the epoch (every question).
+    async fn run_started_ms(&self, run: &SettledRun) -> Result<i64, SupervisorError> {
+        let created: Option<String> =
+            sqlx::query_scalar("SELECT created_at FROM supervisor_dispatches WHERE id = ?")
+                .bind(run.id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(created
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
+            .map_or(0, |at| at.timestamp_millis()))
     }
 
     /// The bound pane's agent-control read, or `None` when it could not be read.

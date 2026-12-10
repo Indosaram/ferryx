@@ -1,60 +1,40 @@
-//! Pure session health classification (plan task 3, G3, D4).
+//! Pure session health classification (plan task 3, G3, D4) from typed agent events only.
 //!
-//! No IO and no clock: the caller passes the session, the terminal tail, the standing rules
-//! and `now_ms`. Only the last [`TAIL_LINES`] lines of the tail are inspected, so an error
-//! the agent already scrolled past never keeps a session unhealthy.
+//! No IO and no clock: the caller passes the session, its [`TypedReading`], the standing rules
+//! and `now_ms`. Screen text is never an input ("screen text is never evidence"): a 429 or 502
+//! printed in a pane is not a fault until the agent itself reports it as a typed event (a
+//! Claude `StopFailure` hook, an agent-state error report), which the daemon carries in the
+//! session's `health` as `quota` or `upstreamError`.
 //!
-//! Precedence: quota (429 / rate or usage limit), then upstream 5xx, then stalled, then
-//! failed. A stall is a judgment, not a state (D4): provider-reported `working` whose screen
-//! has not changed for the `stallRestart` threshold. A screen-sourced `working` is never
-//! stalled, because the observer already turns it idle when the screen goes quiet.
+//! A session without typed provenance (no `eventSequence`, or a `screen`/`none` state source)
+//! is observe-only: the recovery scheduler never calls this for it.
 //!
-//! A quota message without a reset time yields `Quota { reset_at_ms: None }`; the recovery
-//! scheduler applies the `quotaResume` fallback, not the classifier. A wall-clock reset such as
-//! "resets at 14:05" carries no zone in the tail and is read as the next such time in UTC.
+//! Precedence: a fresh typed fault (quota, then upstream), then stalled, then failed. A stall is
+//! a judgment, not a state (D4): provider-reported `working` whose typed event sequence has not
+//! moved for the `stallRestart` threshold.
+//!
+//! A quota fault without a reset time yields `Quota { reset_at_ms: None }`; the recovery
+//! scheduler applies the `quotaResume` fallback, not the classifier.
 use std::sync::OnceLock;
 
 use regex::Regex;
 
-use super::panel_contract::{FleetSession, HealthClassifier, HealthKind, RuleKind, StandingRule};
+use super::panel_contract::{
+    FleetSession, HealthClassifier, HealthKind, RuleKind, StandingRule, TypedReading,
+};
 
-/// How many trailing lines of the terminal tail are inspected.
+/// How many trailing lines of a supervisor error text [`reset_at_from_text`] inspects.
 const TAIL_LINES: usize = 40;
 /// `stallRestart` threshold when no rule sets one (D2 default, seconds).
 pub const DEFAULT_STALL_SECS: i64 = 300;
 const DAY_MS: i64 = 86_400_000;
 
-const QUOTA_MARKERS: [&str; 6] = [
-    "rate limit",
-    "rate_limit",
-    "ratelimit",
-    "usage limit",
-    "quota",
-    "too many requests",
-];
+/// Whether `session` carries typed agent-event provenance a supervisor decision may act on.
+pub fn typed_provenance(session: &FleetSession) -> bool {
+    session.event_sequence.is_some() && session.state_source == "provider"
+}
 
-const UPSTREAM_MARKERS: [&str; 7] = [
-    "bad gateway",
-    "service unavailable",
-    "gateway timeout",
-    "gateway time-out",
-    "internal server error",
-    "overloaded",
-    "connection error",
-];
-
-const CRASH_MARKERS: [&str; 8] = [
-    "panicked at",
-    "segmentation fault",
-    "core dumped",
-    "fatal error",
-    "traceback (most recent call last)",
-    "unhandled exception",
-    "unhandledrejection",
-    "abort trap",
-];
-
-/// Classifies sessions from their state, screen timestamps and terminal tail.
+/// Classifies typed sessions from their typed fault and typed event clock.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SessionHealthClassifier;
 
@@ -62,37 +42,31 @@ impl HealthClassifier for SessionHealthClassifier {
     fn classify(
         &self,
         session: &FleetSession,
-        tail: &str,
+        typed: &TypedReading,
         rules: &[StandingRule],
         now_ms: i64,
     ) -> HealthKind {
-        let raw: Vec<&str> = tail.lines().rev().take(TAIL_LINES).collect();
-        let lines: Vec<String> = raw.iter().map(|line| line.to_ascii_lowercase()).collect();
-        if let Some(line) = lines.iter().find(|line| is_quota(line)) {
-            return HealthKind::Quota {
-                reset_at_ms: reset_at_ms(&lines, line, now_ms),
-            };
+        if !typed_provenance(session) {
+            return HealthKind::Healthy;
         }
-        if let Some(status) = lines.iter().find_map(|line| upstream_error(line)) {
-            return HealthKind::UpstreamError { status };
+        if typed.fresh_fault {
+            match &session.health {
+                Some(fault @ (HealthKind::Quota { .. } | HealthKind::UpstreamError { .. })) => {
+                    return fault.clone();
+                }
+                _ => {}
+            }
         }
-        if session.state == "working" && session.state_source == "provider" {
-            if let Some(changed_at) = session.screen_changed_at_ms {
+        if session.state == "working" {
+            if let Some(since) = typed.quiet_since_ms {
                 let threshold_ms = stall_threshold_secs(rules).saturating_mul(1000);
-                if now_ms.saturating_sub(changed_at) >= threshold_ms {
-                    return HealthKind::Stalled { since_ms: changed_at };
+                if now_ms.saturating_sub(since) >= threshold_ms {
+                    return HealthKind::Stalled { since_ms: since };
                 }
             }
         }
-        if session.state == "unknown" {
-            if let Some(at) = lines
-                .iter()
-                .position(|line| CRASH_MARKERS.iter().any(|marker| line.contains(marker)))
-            {
-                return HealthKind::Failed {
-                    reason: raw[at].trim().chars().take(200).collect(),
-                };
-            }
+        if let Some(failed @ HealthKind::Failed { .. }) = &session.health {
+            return failed.clone();
         }
         HealthKind::Healthy
     }
@@ -112,52 +86,9 @@ fn cached(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("health regex is valid"))
 }
 
-fn is_quota(line: &str) -> bool {
-    static HTTP_429: OnceLock<Regex> = OnceLock::new();
-    QUOTA_MARKERS.iter().any(|marker| line.contains(marker))
-        || cached(&HTTP_429, r"\b429\b").is_match(line)
-}
-
-/// `Some(status)` when the line is a proxy/upstream failure; the inner option is the 5xx code
-/// when the line names one.
-fn upstream_error(line: &str) -> Option<Option<u16>> {
-    static API_ERROR: OnceLock<Regex> = OnceLock::new();
-    static STATUS: OnceLock<Regex> = OnceLock::new();
-    static CODED: OnceLock<Regex> = OnceLock::new();
-    static UPSTREAM: OnceLock<Regex> = OnceLock::new();
-    let status_in = |text: &str| {
-        cached(&STATUS, r"\b(5\d\d)\b")
-            .captures(text)
-            .and_then(|caps| caps[1].parse::<u16>().ok())
-    };
-    if let Some(caps) = cached(&API_ERROR, r"api error:?\s*(5\d\d)\b").captures(line) {
-        return Some(caps[1].parse::<u16>().ok());
-    }
-    let marked = UPSTREAM_MARKERS.iter().any(|marker| line.contains(marker))
-        || cached(
-            &UPSTREAM,
-            r"no healthy upstream|upstream (?:connect |request )?(?:error|timeout|failure|unavailable)",
-        )
-        .is_match(line);
-    if marked {
-        return Some(status_in(line));
-    }
-    cached(&CODED, r"(?:http|status|error|code)[ :=]*(5\d\d)\b")
-        .captures(line)
-        .map(|caps| caps[1].parse::<u16>().ok())
-}
-
-/// Reset instant of the quota message: looked up on the quota line first, then the other
-/// recent lines (newest first), so "429" on one line and "try again in 3 minutes" on the next
-/// still pair up.
-fn reset_at_ms(lines: &[String], quota_line: &str, now_ms: i64) -> Option<i64> {
-    std::iter::once(quota_line)
-        .chain(lines.iter().map(String::as_str))
-        .find_map(|line| parse_reset(line, now_ms))
-}
-
 /// Reset instant named anywhere in the last [`TAIL_LINES`] lines of `text` (newest line
-/// first), or `None`. The same readings as the classifier's quota path.
+/// first), or `None`. Only for the supervisor's own model-call error text (a goal pass deferred
+/// by its usage limit), never for a worker's screen.
 pub fn reset_at_from_text(text: &str, now_ms: i64) -> Option<i64> {
     text.lines()
         .rev()
@@ -226,10 +157,8 @@ mod tests {
 
     /// 2023-11-14 22:13:20 UTC.
     const NOW: i64 = 1_700_000_000_000;
-    /// 2023-11-14 00:00:00 UTC.
-    const DAY_START: i64 = 1_699_920_000_000;
 
-    fn session(state: &str, source: &str, screen_changed_ago_secs: Option<i64>) -> FleetSession {
+    fn session(state: &str, source: &str, typed: bool) -> FleetSession {
         FleetSession {
             session_ref: SessionRef::new("mac", "s1"),
             host_id: "mac".into(),
@@ -240,17 +169,17 @@ mod tests {
             state: state.into(),
             state_source: source.into(),
             screen_readable: true,
-            event_sequence: None,
-            event_is_snapshot: false,
+            event_sequence: typed.then_some(7),
+            event_is_snapshot: typed,
             state_since_ms: None,
-            screen_changed_at_ms: screen_changed_ago_secs.map(|secs| NOW - secs * 1000),
+            screen_changed_at_ms: Some(NOW - 3_600_000),
             pending_prompt: None,
-            last_assistant_line: None,
+            last_assistant_line: Some("API Error: 429 rate limit exceeded".into()),
             updated_at_ms: NOW,
             stale: false,
             health: None,
             attention: None,
-            reason: None,
+            reason: Some("502 Bad Gateway".into()),
             branch: None,
             episode_id: None,
             completed_at_ms: None,
@@ -261,34 +190,38 @@ mod tests {
         }
     }
 
-    fn classify(session: &FleetSession, tail: &str) -> HealthKind {
-        SessionHealthClassifier.classify(session, tail, &default_rules(), NOW)
+    fn quiet(ago_secs: i64) -> TypedReading {
+        TypedReading { fresh_fault: false, quiet_since_ms: Some(NOW - ago_secs * 1000) }
+    }
+
+    fn classify(session: &FleetSession, typed: TypedReading) -> HealthKind {
+        SessionHealthClassifier.classify(session, &typed, &default_rules(), NOW)
     }
 
     #[test]
-    fn stall_needs_provider_working_and_the_threshold() {
+    fn stall_needs_typed_provider_working_and_the_threshold() {
         let cases = [
-            ("working", "provider", 300, true),
-            ("working", "provider", 301, true),
-            ("working", "provider", 240, false),
-            ("working", "screen", 3600, false),
-            ("idle", "provider", 3600, false),
-            ("blocked", "provider", 3600, false),
+            ("working", "provider", true, 300, true),
+            ("working", "provider", true, 301, true),
+            ("working", "provider", true, 240, false),
+            ("working", "screen", true, 3600, false),
+            ("working", "provider", false, 3600, false),
+            ("idle", "provider", true, 3600, false),
+            ("blocked", "provider", true, 3600, false),
         ];
-        for (state, source, ago, stalled) in cases {
-            let got = classify(&session(state, source, Some(ago)), "thinking...\n");
+        for (state, source, typed, ago, stalled) in cases {
+            let got = classify(&session(state, source, typed), quiet(ago));
             let want = if stalled {
-                HealthKind::Stalled {
-                    since_ms: NOW - ago * 1000,
-                }
+                HealthKind::Stalled { since_ms: NOW - ago * 1000 }
             } else {
                 HealthKind::Healthy
             };
-            assert_eq!(got, want, "{state}/{source}/{ago}s");
+            assert_eq!(got, want, "{state}/{source}/{typed}/{ago}s");
         }
         assert_eq!(
-            classify(&session("working", "provider", None), ""),
-            HealthKind::Healthy
+            classify(&session("working", "provider", true), TypedReading::default()),
+            HealthKind::Healthy,
+            "no typed clock yet"
         );
     }
 
@@ -300,48 +233,58 @@ mod tests {
             .find(|rule| rule.kind == RuleKind::StallRestart)
             .unwrap();
         rule.params = serde_json::json!({ "thresholdSecs": 60, "maxRestarts": 1 });
-        let working = session("working", "provider", Some(90));
+        let working = session("working", "provider", true);
         assert_eq!(
-            SessionHealthClassifier.classify(&working, "", &rules, NOW),
-            HealthKind::Stalled {
-                since_ms: NOW - 90_000
-            }
+            SessionHealthClassifier.classify(&working, &quiet(90), &rules, NOW),
+            HealthKind::Stalled { since_ms: NOW - 90_000 }
         );
         assert_eq!(
-            SessionHealthClassifier.classify(&working, "", &[], NOW),
+            SessionHealthClassifier.classify(&working, &quiet(90), &[], NOW),
             HealthKind::Healthy
         );
     }
 
     #[test]
-    fn quota_reads_the_reset_time_when_present() {
-        let idle = session("idle", "provider", None);
-        let cases = [
-            (
-                "API Error: 429 rate limit exceeded, try again in 3 minutes",
-                Some(NOW + 180_000),
-            ),
-            ("429 Too Many Requests\nretry-after: 120", Some(NOW + 120_000)),
-            ("Claude usage limit reached. Retry in 30 seconds", Some(NOW + 30_000)),
-            ("rate limit hit, try again in 2 hours", Some(NOW + 7_200_000)),
-            (
-                "Usage limit reached, resets at 14:05",
-                Some(DAY_START + DAY_MS + 50_700_000),
-            ),
-            (
-                "Usage limit reached, resets at 11pm",
-                Some(DAY_START + 23 * 3_600_000),
-            ),
-            ("API Error: 429 rate limit exceeded", None),
-            ("You exceeded your current quota", None),
-        ];
-        for (tail, reset_at_ms) in cases {
-            assert_eq!(
-                classify(&idle, tail),
-                HealthKind::Quota { reset_at_ms },
-                "{tail}"
-            );
+    fn only_a_fresh_typed_fault_is_a_fault() {
+        let fresh = TypedReading { fresh_fault: true, quiet_since_ms: Some(NOW) };
+        for fault in [
+            HealthKind::Quota { reset_at_ms: Some(NOW + 180_000) },
+            HealthKind::Quota { reset_at_ms: None },
+            HealthKind::UpstreamError { status: Some(502) },
+            HealthKind::UpstreamError { status: None },
+        ] {
+            let mut typed = session("idle", "provider", true);
+            typed.health = Some(fault.clone());
+            assert_eq!(classify(&typed, fresh), fault, "{fault:?}");
+            // An already-consumed fault is not news.
+            assert_eq!(classify(&typed, TypedReading::default()), HealthKind::Healthy);
+            // The same report without typed provenance is observe-only.
+            let mut blind = typed.clone();
+            blind.event_sequence = None;
+            assert_eq!(classify(&blind, fresh), HealthKind::Healthy, "{fault:?}");
+            let mut screen = typed.clone();
+            screen.state_source = "screen".into();
+            assert_eq!(classify(&screen, fresh), HealthKind::Healthy, "{fault:?}");
         }
+    }
+
+    #[test]
+    fn screen_text_alone_is_never_a_fault() {
+        // The session's screen-derived lines name a 429 and a 502; nothing typed reported one.
+        let typed = session("idle", "provider", true);
+        let fresh = TypedReading { fresh_fault: true, quiet_since_ms: Some(NOW) };
+        assert_eq!(classify(&typed, fresh), HealthKind::Healthy);
+        assert_eq!(classify(&session("idle", "screen", false), fresh), HealthKind::Healthy);
+    }
+
+    #[test]
+    fn failed_comes_from_daemon_telemetry() {
+        let mut failed = session("unknown", "provider", true);
+        failed.health = Some(HealthKind::Failed { reason: "the agent exited".into() });
+        assert_eq!(
+            classify(&failed, TypedReading::default()),
+            HealthKind::Failed { reason: "the agent exited".into() }
+        );
     }
 
     #[test]
@@ -356,60 +299,10 @@ mod tests {
         );
         assert_eq!(reset_at_from_text("quota exceeded\nno time given", NOW), None);
         assert_eq!(reset_at_from_text("", NOW), None);
-    }
-
-    #[test]
-    fn upstream_errors_carry_the_status() {
-        let idle = session("idle", "provider", None);
-        let cases = [
-            ("502 Bad Gateway", Some(502)),
-            ("API Error: 503 {\"error\":\"overloaded\"}", Some(503)),
-            ("<html>503 Service Unavailable</html>", Some(503)),
-            ("HTTP 504 gateway timeout from proxy", Some(504)),
-            ("Overloaded, please retry", None),
-            ("API Error: Connection error.", None),
-            ("upstream connect error or disconnect/reset before headers", None),
-            ("request failed with status 500", Some(500)),
-        ];
-        for (tail, status) in cases {
-            assert_eq!(
-                classify(&idle, tail),
-                HealthKind::UpstreamError { status },
-                "{tail}"
-            );
-        }
-    }
-
-    #[test]
-    fn quota_wins_over_upstream_and_only_the_recent_tail_counts() {
-        let idle = session("idle", "provider", None);
+        // A wall-clock reset is the next such time in UTC.
         assert_eq!(
-            classify(&idle, "502 Bad Gateway\n429 rate limit"),
-            HealthKind::Quota { reset_at_ms: None }
-        );
-        let mut old_error = String::from("502 Bad Gateway\n");
-        old_error.push_str(&"working on it\n".repeat(40));
-        assert_eq!(classify(&idle, &old_error), HealthKind::Healthy);
-        assert_eq!(classify(&idle, "ran 500 tests, all ok"), HealthKind::Healthy);
-        assert_eq!(classify(&idle, "git push upstream main"), HealthKind::Healthy);
-    }
-
-    #[test]
-    fn failed_only_for_unknown_state_with_a_crash_marker() {
-        let crash = "thread 'main' panicked at src/lib.rs:1:1";
-        assert_eq!(
-            classify(&session("unknown", "screen", None), crash),
-            HealthKind::Failed {
-                reason: crash.into()
-            }
-        );
-        assert_eq!(
-            classify(&session("unknown", "screen", None), "$ "),
-            HealthKind::Healthy
-        );
-        assert_eq!(
-            classify(&session("idle", "screen", None), crash),
-            HealthKind::Healthy
+            reset_at_from_text("Usage limit reached, resets at 11pm", NOW),
+            Some(1_699_920_000_000 + 23 * 3_600_000)
         );
     }
 }

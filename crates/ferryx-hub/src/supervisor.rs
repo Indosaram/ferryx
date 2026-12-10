@@ -2268,7 +2268,8 @@ pub async fn admit_request_bound(
     }
     if terms.observed {
         // A handed-over session already runs: the goal is running and nothing is ever typed
-        // into its pane.
+        // into its pane. Its lane is working in the same transaction, so lane oversight (the
+        // reminders, stall and stuck alerts and ceilings) covers it like a dispatched lane.
         sqlx::query(
             "UPDATE supervisor_goals SET run_state = ?, revision = 2, updated_at = ?
              WHERE goal_id = ?",
@@ -2278,6 +2279,9 @@ pub async fn admit_request_bound(
         .bind(&goal_id)
         .execute(&mut *tx)
         .await?;
+        crate::lanes::state::project_working_in(&mut tx, &lane_key, "handed over")
+            .await
+            .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
         sqlx::query(
             "UPDATE supervisor_dispatches SET state = 'superseded', updated_at = ?
              WHERE goal_id = ? AND state = 'ready'",
@@ -3671,6 +3675,11 @@ pub async fn record_start(
         )
         .await?;
     }
+    // The causal start and the lane's move to working commit together: a started run's lane is
+    // never left `queued`, out of lane oversight's sight.
+    crate::lanes::state::project_working_in(&mut tx, &goal.lane_key, "supervisor dispatch")
+        .await
+        .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
     tx.commit().await?;
     changes::announce(&dispatch.goal_id);
     wakes::poke();
