@@ -354,7 +354,9 @@ export class RecoveryScheduler<T = unknown> {
   private readonly attemptDeadlineMs: number;
   private readonly clock: RecoveryClock;
   private readonly visibility: PageVisibility;
-  private unsubscribeVisible: (() => void) | null = null;: number = 1;
+  private unsubscribeVisible: (() => void) | null = null;
+
+  private ownershipToken: number = 1;
   private attemptToken: number = 0;
   private attemptCount: number = 0;
   private currentOutcome: RecoveryOutcome;
