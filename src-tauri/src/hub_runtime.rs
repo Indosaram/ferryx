@@ -8669,11 +8669,14 @@ mod tests {
 
     /// A parked hub whose open failed is not reopened by every GUI poll: surfaces wait out
     /// [`OPEN_RETRY_AFTER`], while `hub start` retries at once.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_failed_open_is_retried_by_surfaces_only_after_the_backoff() {
+        // The pool is opened on the real clock: with time paused from the start, the pool's
+        // acquire timeout auto-advances and fires before the in-memory database connects.
         let pool = ferryx_hub::storage::memory().await.unwrap();
         let effects = CountingEffects::new();
         let (launch, _control) = test_launch(pool, HubConfig::default(), &effects);
+        tokio::time::pause();
         let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         slot_set(&HUB_INPUTS, Some(inputs_of(&launch)));
         let count = || opens.load(std::sync::atomic::Ordering::SeqCst);
