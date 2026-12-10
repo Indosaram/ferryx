@@ -6,6 +6,15 @@
 	<string>Websites you open in Ferryx's built-in browser can use the camera after you allow them, for example for video calls.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Ferryx's built-in browser can use the microphone for websites you allow, and the supervisor voice call uses it to hear what you say.</string>
+  <!-- The built-in browser is a WKWebView, so App Transport Security applies to every page it
+       loads: without this key a plain http:// site fails with NSURLErrorDomain -1022 before DNS
+       or the connection is even tried. The exception covers web views only; the app's own
+       URLSession traffic keeps full ATS. -->
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoadsInWebContent</key>
+    <true/>
+  </dict>
   <!-- Lets Launch Services offer Ferryx as the default web browser (Settings > Browser). -->
   <key>CFBundleURLTypes</key>
   <array>

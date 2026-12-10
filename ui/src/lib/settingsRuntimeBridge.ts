@@ -22,7 +22,9 @@ import {
   setTerminalAppearance,
   setTerminalThemePalette,
 } from "./tauri";
+import { setBrowserAppearance } from "./browserTauri";
 import { syncTerminalBackground } from "./terminalSettings";
+import { themeColorToHex } from "./themePalettes";
 import { parseAnyThemeImport } from "./vscodeThemeImport";
 
 let installed = false;
@@ -31,6 +33,8 @@ let lastPushedAppearance: "light" | "dark" | null = null;
 let lastPushedPaletteKey = "null";
 let lastAppliedEnvRevision: number | null = null;
 let lastBackgroundKey: string | null = null;
+let browserPushRequest = 0;
+let lastPushedBrowserAppearanceKey: string | null = null;
 let uninstallListeners: (() => void) | null = null;
 
 export function _resetSettingsRuntimeBridgeForTest() {
@@ -42,6 +46,8 @@ export function _resetSettingsRuntimeBridgeForTest() {
   lastPushedPaletteKey = "null";
   lastAppliedEnvRevision = null;
   lastBackgroundKey = null;
+  browserPushRequest = 0;
+  lastPushedBrowserAppearanceKey = null;
 }
 
 function isDesktopShell() {
@@ -82,6 +88,33 @@ function pushTerminalAppearance(settings: AppearanceSettingsState) {
       },
     );
   }
+}
+
+/**
+ * Web content follows the app theme, not the OS: pages get the resolved light/dark scheme and
+ * the app's `--background` as the colour painted before a page draws. Deduplicated on its own
+ * key (the terminal push can change without this one), and a failed push is retried on the
+ * next change. The "system" theme is sent as `system: true` so engines follow the OS instead of
+ * pinning the scheme resolved now (WebView2's scheme is profile-wide and would otherwise stick
+ * to the app webview's own `prefers-color-scheme`). The background goes as `#rrggbb`, the one
+ * form every engine parses; custom themes may use rgb()/hsl()/oklch().
+ */
+function pushBrowserAppearance(settings: AppearanceSettingsState) {
+  if (!isDesktopShell()) return;
+  const root = document.documentElement;
+  const theme = root.dataset.theme as Exclude<AppearanceTheme, "system">;
+  const dark = resolveTerminalAppearance(theme, prefersLightColorScheme()) === "dark";
+  const system = settings.theme === "system";
+  const raw = getComputedStyle(root).getPropertyValue("--background").trim();
+  const background = raw ? themeColorToHex(raw) : null;
+  const key = `${dark ? "dark" : "light"}|${system ? "system" : ""}|${background ?? ""}`;
+  if (key === lastPushedBrowserAppearanceKey) return;
+  lastPushedBrowserAppearanceKey = key;
+  const request = ++browserPushRequest;
+  void setBrowserAppearance({ dark, system, background }).catch((error: unknown) => {
+    if (request === browserPushRequest) lastPushedBrowserAppearanceKey = null;
+    console.warn("Ferryx could not push the app appearance to browser pages", error);
+  });
 }
 
 function syncThemeBackground(settings: AppearanceSettingsState) {
@@ -166,6 +199,7 @@ export function installSettingsRuntimeBridge() {
   const initial = loadAppearanceSettings();
   applyAppearanceSettings(initial);
   pushTerminalAppearance(initial);
+  pushBrowserAppearance(initial);
   syncThemeBackground(initial);
   refreshEnvironmentThemes();
 
@@ -174,6 +208,7 @@ export function installSettingsRuntimeBridge() {
     if (settings.theme !== "system") return;
     applyAppearanceSettings(settings);
     pushTerminalAppearance(settings);
+    pushBrowserAppearance(settings);
   };
   const unsubscribeSystemTheme = subscribeSystemColorScheme(handleSystemThemeChange);
 
@@ -182,6 +217,7 @@ export function installSettingsRuntimeBridge() {
     const current = detail ?? loadAppearanceSettings();
     applyAppearanceSettings(current);
     pushTerminalAppearance(current);
+    pushBrowserAppearance(current);
     syncThemeBackground(current);
   };
   window.addEventListener(APPEARANCE_SETTINGS_EVENT, handleAppearanceSettingChange);

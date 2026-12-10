@@ -4,6 +4,7 @@ import {
   type ClosedBrowserTab,
   type ClosedFileTab,
 } from "./closedTabStack";
+import { BROWSER_CLOSED_TABS_STORAGE_KEY } from "./storageKeys";
 
 describe("createClosedTabStack", () => {
   it("mixed order browser, file, browser pops in reverse", () => {
@@ -50,6 +51,23 @@ describe("createClosedTabStack", () => {
     const stack = createClosedTabStack();
     expect(stack.size()).toBe(0);
     expect(stack.pop()).toBeNull();
+  });
+
+  it("holds an entry whose close has not settled", async () => {
+    const stack = createClosedTabStack();
+    const older: ClosedBrowserTab = { kind: "browser", url: "https://example.com/older" };
+    const closing: ClosedBrowserTab = { kind: "browser", url: "https://example.com/closing" };
+    let settle!: () => void;
+    const settled = new Promise<void>((resolve) => { settle = resolve; });
+    stack.push(older);
+    stack.push(closing, settled);
+
+    expect(stack.pop()).toBeNull();
+    expect(stack.size()).toBe(2);
+    settle();
+    await settled;
+    expect(stack.pop()).toEqual(closing);
+    expect(stack.pop()).toEqual(older);
   });
 
   it("empty-url browser entry is skipped", () => {
@@ -144,5 +162,54 @@ describe("createClosedTabStack", () => {
       expect(popped.request.line).toBe(123);
       expect(popped.request.col).toBe(45);
     }
+  });
+});
+
+describe("createClosedTabStack with storage", () => {
+  function memoryStorage(): Pick<Storage, "getItem" | "setItem"> & { data: Map<string, string> } {
+    const data = new Map<string, string>();
+    return {
+      data,
+      getItem: (key) => data.get(key) ?? null,
+      setItem: (key, value) => { data.set(key, value); },
+    };
+  }
+
+  it("restores browser entries in a new stack (persistence round-trip)", () => {
+    const storage = memoryStorage();
+    const first = createClosedTabStack(50, storage);
+    const tab: ClosedBrowserTab = { kind: "browser", url: "https://example.com/a", profileId: "default", worktreePath: "/repo" };
+    first.push(tab);
+    first.push({ kind: "browser", url: "https://example.com/b" });
+
+    const second = createClosedTabStack(50, storage);
+    expect(second.size()).toBe(2);
+    expect(second.pop()).toEqual({ kind: "browser", url: "https://example.com/b" });
+    expect(createClosedTabStack(50, storage).pop()).toEqual(tab);
+  });
+
+  it("never writes private-profile tabs to storage but still reopens them in-session", () => {
+    const storage = memoryStorage();
+    const stack = createClosedTabStack(50, storage);
+    const privateTab: ClosedBrowserTab = { kind: "browser", url: "https://secret.test", profileId: "private" };
+    stack.push(privateTab);
+    stack.push({ kind: "browser", url: "https://remote.test", profileId: "remote" });
+    expect(storage.data.get(BROWSER_CLOSED_TABS_STORAGE_KEY)).toBe("[]");
+    expect(createClosedTabStack(50, storage).size()).toBe(0);
+    expect(stack.pop()?.kind).toBe("browser");
+    expect(stack.pop()).toEqual(privateTab);
+  });
+
+  it("drops malformed and private persisted entries on load", () => {
+    const storage = memoryStorage();
+    storage.setItem(BROWSER_CLOSED_TABS_STORAGE_KEY, JSON.stringify([
+      { kind: "browser", url: "https://ok.test" },
+      { kind: "browser", url: 42 },
+      { kind: "browser", url: "https://private.test", profileId: "private" },
+      { kind: "file" },
+    ]));
+    const stack = createClosedTabStack(50, storage);
+    expect(stack.size()).toBe(1);
+    expect(stack.pop()).toEqual({ kind: "browser", url: "https://ok.test" });
   });
 });

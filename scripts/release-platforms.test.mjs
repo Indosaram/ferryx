@@ -560,11 +560,15 @@ test("remote builders: generated scripts enforce exact isolated build and artifa
   assert.match(windows, /--bundles nsis -c \$nsisConfigPath; if \(\$LASTEXITCODE -ne 0\) \{ exit \$LASTEXITCODE \}/);
   assert.doesNotMatch(windows, /signer sign/);
   assert.doesNotMatch(windows, /signer --help/);
-  // Every package carries the pinned, verified mhc + bun for its target before bundling.
-  assert.match(linux, /bun "\$source_dir\/scripts\/fetch-mhc\.mjs" --target x86_64-unknown-linux-gnu --prune\n/);
-  assert.ok(linux.indexOf("fetch-mhc.mjs") < linux.indexOf("bun tauri build"), "linux fetch precedes the bundle");
-  assert.match(windows, /bun \(Join-Path \$sourceDir 'scripts\/fetch-mhc\.mjs'\) --target x86_64-pc-windows-msvc --prune; if \(\$LASTEXITCODE -ne 0\)/);
-  assert.ok(windows.indexOf("fetch-mhc.mjs") < windows.indexOf("build-msix.ps1"), "windows fetch precedes MSIX and NSIS");
+  // Linux packages ship without the supervisor runtime (hub setup installs it on demand). Windows
+  // packages bundle the verified mhc + bun, since the Microsoft Store forbids downloading
+  // executables: fetched before the build, merged into the NSIS overlay and staged into the MSIX.
+  assert.doesNotMatch(linux, /fetch-mhc/);
+  assert.doesNotMatch(linux, /tauri\.offline-mhc\.conf\.json/);
+  assert.match(windows, /bun \(Join-Path \$sourceDir 'scripts\/fetch-mhc\.mjs'\) --target x86_64-pc-windows-msvc --prune; if \(\$LASTEXITCODE -ne 0\) \{ exit \$LASTEXITCODE \}/);
+  assert.ok(windows.indexOf("fetch-mhc.mjs") < windows.indexOf("bun tauri build"), "windows fetch precedes the build");
+  assert.match(windows, /\$nsisConfig\.bundle\.resources \| Add-Member -NotePropertyName 'resources\/mhc\/payload' -NotePropertyValue 'mhc' -Force/);
+  assert.match(windows, /build-msix\.ps1'\) -ExePath .* -BundleMhc\n/);
 });
 
 test("buildHost: fails closed when a custom runner returns no result", async () => {

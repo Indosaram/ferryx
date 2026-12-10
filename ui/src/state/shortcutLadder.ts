@@ -1,14 +1,20 @@
 import { groupProjects } from "../lib/projectGrouping";
 import { projectRootWorktree } from "../lib/projectIdentity";
+import type { WorktreeOrder } from "../lib/sidebarPersistence";
 import { getCachedSshHosts } from "../lib/sshHosts";
 import type { RegisteredProject, Worktree } from "../lib/types";
 import { resolveWorktreeOwnerId } from "../lib/worktreeOwnership";
+import { orderSidebarRows } from "../components/sidebar/sidebarModel";
 
 export type ShortcutLadderInput = {
   projects: RegisteredProject[];
   activeProjectId: string;
   activeWorktrees: Worktree[];
   inactiveProjectWorktrees?: Record<string, Worktree[]>;
+  /** The sidebar's local drag order; digits follow the rendered row order, not arrival order. */
+  worktreeOrder?: WorktreeOrder;
+  /** The server lane order, which wins over `worktreeOrder` for a workspace it covers. */
+  laneOrder?: Readonly<Record<string, readonly string[]>>;
 };
 
 const LADDER_SIZE = 9;
@@ -41,8 +47,10 @@ function isRemoteProject(project: RegisteredProject): boolean {
  * sidebar renders, but they must not renumber navigation — a ladder that shifts under the
  * user is indistinguishable from a broken shortcut. Selecting a tabless row opens a tab.
  *
- * Project order matches the sidebar so the displayed shortcut hints and the actual digits
- * agree.
+ * Project order and the row order inside each project match the sidebar (drag order, server
+ * lane order, else a stable path order), so the displayed hints, the sidebar and the digits
+ * agree. Rows are never taken in arrival order: git, the inactive-project cache and each refresh
+ * return them in different orders, which renumbered the digits on every refresh or project switch.
  *
  * Grouping is host-agnostic: two projects that share a git remote merge into one group even
  * when they live on different machines. Each remote (SSH or paired) member therefore keeps its
@@ -54,6 +62,8 @@ export function listShortcutWorktrees({
   activeProjectId,
   activeWorktrees,
   inactiveProjectWorktrees = {},
+  worktreeOrder,
+  laneOrder,
 }: ShortcutLadderInput): Worktree[] {
   const selected: Array<{ row: Worktree; pinned: boolean }> = [];
   const groups = groupProjects(projects);
@@ -74,6 +84,8 @@ export function listShortcutWorktrees({
       ? [...(owned.length > 0 ? owned : cached)]
       : [...cached, ...owned];
     const pinned = new Set<string>();
+    // A re-owned root sorts as the row the sidebar renders, not as the copy the ladder made.
+    const sortAs = new Map<Worktree, Worktree>();
 
     /**
      * A remote (SSH or paired) member always contributes its root row first, so it survives
@@ -91,6 +103,7 @@ export function listShortcutWorktrees({
         : ownRows[index].workspaceId === member.workspaceId
           ? ownRows[index]
           : { ...ownRows[index], workspaceId: member.workspaceId };
+      if (index >= 0 && root !== ownRows[index]) sortAs.set(root, ownRows[index]);
       pinned.add(rowKey(root));
       return [root, ...ownRows.filter((row) => row !== ownRows[index])];
     };
@@ -115,10 +128,18 @@ export function listShortcutWorktrees({
       rows.push(...rootFirst(member, ownedRows));
     }
 
+    // The same row can arrive from both the cache and the active store; counting it twice would
+    // spend two of the project's digits on one worktree.
+    const unique = rows.filter((row, index) =>
+      rows.findIndex((other) => other.path === row.path && other.workspaceId === row.workspaceId) === index);
+    const sortedBy = new Map(unique.map((row) => [sortAs.get(row) ?? row, row] as const));
+    const ordered = orderSidebarRows([...sortedBy.keys()], project.workspaceId, { worktreeOrder, laneOrder })
+      .map((row) => sortedBy.get(row) ?? row);
+
     // The cap shares the nine digits between projects so no single project takes every slot,
     // but a pinned remote root is never the row it gives up: reachability beats the budget.
     let taken = 0;
-    for (const row of rows) {
+    for (const row of ordered) {
       if (pinned.has(rowKey(row))) {
         selected.push({ row, pinned: true });
         continue;

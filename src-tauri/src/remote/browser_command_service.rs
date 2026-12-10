@@ -26,13 +26,18 @@ pub(crate) fn browser_error_response(
         E::WaitTimeout => "BROWSER_WAIT_TIMEOUT",
         E::TargetNotFound(_) => "BROWSER_TARGET_NOT_FOUND",
         E::StaleFrame(_) => "BROWSER_STALE_FRAME",
+        E::StaleIdentity(_) => "BROWSER_STALE_IDENTITY",
+        E::StaleGeneration(_) => "BROWSER_STALE_GENERATION",
+        E::StaleRef(_) => "BROWSER_STALE_REF",
+        E::SchemeDenied(_) => "BROWSER_URL_SCHEME_DENIED",
         E::ExecutionFailed(_) => "BROWSER_EXECUTION_FAILED",
+        E::DialogBlocking { .. } => "BROWSER_DIALOG_BLOCKING",
         _ => "BROWSER_FAILED",
     };
     DaemonResponse::Error {
         message: error.to_string(),
         code: Some(code.into()),
-        details: None,
+        details: crate::remote::browser_ws::remote_browser_error_details(&error),
     }
 }
 
@@ -40,6 +45,14 @@ pub(crate) fn browser_error_response(
 /// `OPERATION_OUTCOME_UNKNOWN` and is not sent again, because a mutation may have applied.
 pub(crate) async fn forward_browser(
     _state: &Arc<RemoteGatewayState>,
+    hosts: &crate::paired_host::service::PairedHostService,
+    host_id: String,
+    ctx: BrowserCommandContext,
+) -> DaemonResponse {
+    forward_browser_context(hosts, host_id, ctx).await
+}
+
+async fn forward_browser_context(
     hosts: &crate::paired_host::service::PairedHostService,
     host_id: String,
     ctx: BrowserCommandContext,
@@ -67,11 +80,7 @@ pub(crate) async fn forward_browser(
     let request = crate::paired_host::client::OperationRequest {
         host_id: host.host_id,
         generation: host.generation,
-        operation: crate::paired_host::client::Operation::Browser {
-            browser_id: ctx.browser_id,
-            command: ctx.command,
-            params: ctx.params,
-        },
+        operation: browser_operation(ctx),
     };
     match crate::paired_host::client::MachineClient::new()
         .execute(hosts, request)
@@ -110,14 +119,95 @@ pub(crate) async fn forward_browser(
                     .as_ref()
                     .map(|machine| machine.message.clone())
                     .unwrap_or_else(|| error.code.clone()),
-                details: None,
+                // A blocking dialog keeps its type: the paired client drops all remote prose,
+                // so the dialog's text does not cross the relay.
+                details: error
+                    .machine_error
+                    .as_ref()
+                    .filter(|_| code == "BROWSER_DIALOG_BLOCKING")
+                    .and_then(|machine| machine.details.get("type").cloned())
+                    .map(|kind| serde_json::json!({ "type": kind })),
             }
         }
     }
 }
 
+/// Claims the driver lease of `browser_id` on a paired host. The host keys the lease to the
+/// caller's paired device and answers with the full fencing tuple (`leaseEpoch`, `deviceId`,
+/// `connectionId`, `browserInstanceId`, `desktopEpoch`, `documentGeneration`) plus
+/// `expiresInMs`; the caller sends that tuple with every later command, release and heartbeat.
+pub(crate) async fn claim_driver(
+    hosts: &crate::paired_host::service::PairedHostService,
+    host_id: String,
+    browser_id: String,
+) -> DaemonResponse {
+    let ctx = BrowserCommandContext {
+        browser_id,
+        command: "driverClaim".into(),
+        ..BrowserCommandContext::default()
+    };
+    forward_browser_context(hosts, host_id, ctx).await
+}
+
+/// Releases the driver lease `lease` names on a paired host.
+pub(crate) async fn release_driver(
+    hosts: &crate::paired_host::service::PairedHostService,
+    host_id: String,
+    browser_id: String,
+    lease: crate::daemon::browser_command::BrowserLeaseFields,
+) -> DaemonResponse {
+    forward_browser_context(hosts, host_id, driver_context(browser_id, "driverRelease", lease))
+        .await
+}
+
+/// Keeps the driver lease `lease` names alive on a paired host (15 s TTL per beat).
+pub(crate) async fn heartbeat_driver(
+    hosts: &crate::paired_host::service::PairedHostService,
+    host_id: String,
+    browser_id: String,
+    lease: crate::daemon::browser_command::BrowserLeaseFields,
+) -> DaemonResponse {
+    forward_browser_context(hosts, host_id, driver_context(browser_id, "driverHeartbeat", lease))
+        .await
+}
+
+/// A lease call on the browser channel: the command names the action, the lease fields name
+/// the lease, in the decimal-string form the host reads.
+fn driver_context(
+    browser_id: String,
+    command: &str,
+    lease: crate::daemon::browser_command::BrowserLeaseFields,
+) -> BrowserCommandContext {
+    BrowserCommandContext {
+        browser_id,
+        command: command.into(),
+        params: None,
+        document_generation: lease.document_generation.map(|value| value.to_string()),
+        browser_instance_id: lease.browser_instance_id,
+        desktop_epoch: lease.desktop_epoch.map(|value| value.to_string()),
+        lease_epoch: lease.lease_epoch.map(|value| value.to_string()),
+        device_id: lease.device_id,
+        connection_id: lease.connection_id,
+    }
+}
+
 /// The capability a peer must advertise before a browser command is written to it.
 pub(crate) const REQUIRED_CAPABILITY: &str = BROWSER_REMOTE_CAPABILITY;
+
+/// The machine operation one browser command travels as, the full fencing tuple included.
+fn browser_operation(ctx: BrowserCommandContext) -> crate::paired_host::client::Operation {
+    crate::paired_host::client::Operation::Browser {
+        browser_id: ctx.browser_id,
+        command: ctx.command,
+        params: ctx.params,
+        lease_epoch: ctx.lease_epoch,
+        device_id: ctx.device_id,
+        connection_id: ctx.connection_id,
+        browser_instance_id: ctx.browser_instance_id,
+        desktop_epoch: ctx.desktop_epoch,
+        document_generation: ctx.document_generation,
+    }
+}
 
 /// Reads one paired host's advertised capabilities.
 ///
@@ -188,5 +278,54 @@ pub(crate) async fn forward_capabilities(
                 .unwrap_or_else(|| error.code.clone()),
             details: None,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A blocking dialog travels the daemon socket under its own code with `{type, message}`;
+    /// without the arm it is BROWSER_FAILED with no details.
+    #[test]
+    fn a_blocking_dialog_keeps_its_code_and_details_on_the_daemon_socket() {
+        let response = browser_error_response(
+            crate::remote::browser_backend::RemoteBrowserError::DialogBlocking {
+                kind: "prompt".into(),
+                message: "Name?".into(),
+            },
+        );
+        let DaemonResponse::Error { code, details, .. } = response else {
+            panic!("expected an error response");
+        };
+        assert_eq!(code.as_deref(), Some("BROWSER_DIALOG_BLOCKING"));
+        assert_eq!(details, Some(serde_json::json!({ "type": "prompt", "message": "Name?" })));
+    }
+
+    /// 26b: a forwarded command serializes the whole fencing tuple onto the machine operation.
+    #[test]
+    fn forward_serializes_all_lease_fields() {
+        let ctx = driver_context(
+            "b1".into(),
+            "driverHeartbeat",
+            crate::daemon::browser_command::BrowserLeaseFields {
+                lease_epoch: Some(7),
+                device_id: Some("dev".into()),
+                connection_id: Some("conn".into()),
+                browser_instance_id: Some("inst".into()),
+                desktop_epoch: Some(3),
+                document_generation: Some(9),
+            },
+        );
+        let wire = serde_json::to_value(browser_operation(ctx)).unwrap();
+        assert_eq!(wire["kind"], "browser");
+        assert_eq!(wire["browserId"], "b1");
+        assert_eq!(wire["command"], "driverHeartbeat");
+        assert_eq!(wire["leaseEpoch"], "7");
+        assert_eq!(wire["deviceId"], "dev");
+        assert_eq!(wire["connectionId"], "conn");
+        assert_eq!(wire["browserInstanceId"], "inst");
+        assert_eq!(wire["desktopEpoch"], "3");
+        assert_eq!(wire["documentGeneration"], "9");
     }
 }

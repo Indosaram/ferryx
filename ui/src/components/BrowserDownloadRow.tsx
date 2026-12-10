@@ -76,9 +76,9 @@ export function BrowserDownloadRow({
     >
       <div className="shrink-0">
         {isCompleted && !isMissing ? (
-          <CheckCircle2 className="size-3.5 text-emerald-500" />
+          <CheckCircle2 className="size-3.5 text-status-success" />
         ) : isMissing ? (
-          <AlertCircle className="size-3.5 text-amber-500" />
+          <AlertCircle className="size-3.5 text-status-warning" />
         ) : isFailed ? (
           <XCircle className="size-3.5 text-destructive" />
         ) : isCancelled ? (
@@ -96,7 +96,7 @@ export function BrowserDownloadRow({
             {name}
           </span>
           {isMissing ? (
-            <span className="rounded bg-amber-500/10 px-1 py-0.2 text-[10px] text-amber-600 dark:text-amber-400">
+            <span className="rounded bg-status-warning-container px-1 py-0.2 text-[10px] text-status-warning-on">
               Deleted on disk
             </span>
           ) : isFailed ? (

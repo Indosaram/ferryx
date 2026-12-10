@@ -35,7 +35,7 @@ struct ExpectedLogin {
 }
 
 fn seed_fifty_legacy_logins(dir: &Path, keystore: &MemoryKeyStore) -> Vec<ExpectedLogin> {
-    let mut legacy = VaultStore::open(dir, keystore).expect("legacy store opens");
+    let legacy = VaultStore::open(dir, keystore).expect("legacy store opens");
     let mut expected = Vec::with_capacity(50);
     for idx in 0..50usize {
         let origin = if idx % 5 == 0 {
@@ -227,7 +227,7 @@ fn denied_presence_keeps_the_legacy_store_and_a_retry_imports_without_duplicates
 fn broker_store_supports_crud_exact_origin_matching_and_needs_no_key_in_this_process() {
     let home = tempfile::tempdir().unwrap();
     let broker = TestBroker::start(home.path());
-    let mut store = broker.store();
+    let store = broker.store();
     assert!(store.is_unified());
     let origin = canonicalize_origin("https://example.com").unwrap();
     assert_eq!(store.classify(&origin, "alice", "pw-1").unwrap(), SaveKind::New);
@@ -261,7 +261,7 @@ fn broker_store_supports_crud_exact_origin_matching_and_needs_no_key_in_this_pro
 fn broker_store_rejects_unknown_ids_invalid_origins_and_refused_presence() {
     let home = tempfile::tempdir().unwrap();
     let broker = TestBroker::start(home.path());
-    let mut store = broker.store();
+    let store = broker.store();
     let missing_uuid = uuid::Uuid::new_v4().to_string();
     for unknown_id in [missing_uuid.as_str(), "not-a-valid-uuid"] {
         assert!(matches!(store.credential(unknown_id), Err(VaultError::NotFound(_))));
@@ -280,7 +280,7 @@ fn broker_store_rejects_unknown_ids_invalid_origins_and_refused_presence() {
     // A declined broker presence check surfaces as PresenceRefused and writes nothing.
     let other = tempfile::tempdir().unwrap();
     let denying = TestBroker::start_with(other.path(), vec![Err(PresenceError::Denied)]);
-    let mut refused = denying.store();
+    let refused = denying.store();
     assert!(matches!(
         refused.save("https://example.com", "alice", "pw"),
         Err(VaultError::PresenceRefused(_))
@@ -292,7 +292,7 @@ fn broker_store_rejects_unknown_ids_invalid_origins_and_refused_presence() {
 fn browser_fill_login_succeeds_on_exact_origin_and_rejects_mismatch_and_eval() {
     // Given: a login stored in the unified vault and a signed Purpose::BrowserFill lease
     let home = tempfile::tempdir().unwrap();
-    let mut store = TestBroker::start(home.path()).store();
+    let store = TestBroker::start(home.path()).store();
     // Lease state is the broker's; the test signs leases with its own identity in its own dir.
     let dir = tempfile::tempdir().unwrap();
     let (mem_store, device_id) = test_identity();
@@ -441,7 +441,7 @@ fn browser_fill_login_succeeds_on_exact_origin_and_rejects_mismatch_and_eval() {
 fn verified_lease_binds_strictly_to_signed_token_payload_and_blocks_substitution() {
     // Given: two logins in the unified vault for distinct origins A and B
     let home = tempfile::tempdir().unwrap();
-    let mut store = TestBroker::start(home.path()).store();
+    let store = TestBroker::start(home.path()).store();
     // Lease state is the broker's; the test signs leases with its own identity in its own dir.
     let dir = tempfile::tempdir().unwrap();
     let (mem_store, device_id) = test_identity();

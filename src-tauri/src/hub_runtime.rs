@@ -612,6 +612,7 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
             };
         }
         Some("env") => return hub_env_cli(&args[3.min(args.len())..]),
+        Some("telegram") => return hub_telegram_cli(&args[3.min(args.len())..]),
         Some("setup") => return setup::hub_setup_cli(&args[3.min(args.len())..]),
         Some("cron") => return hub_cron_cli(&args[3.min(args.len())..]),
         Some("lease") => return hub_lease_cli(&args[3.min(args.len())..]),
@@ -622,11 +623,12 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
             eprintln!("usage: ferryx hub migrate [--from-omo <db>] [--cwd <dir>] [--imported-from <db>] [--dry-run]");
             eprintln!("       ferryx hub stop | start | status [--check]");
             eprintln!("       ferryx hub cutover | rollback | intake");
+            eprintln!("       {HUB_TELEGRAM_USAGE}");
             eprintln!("       {}", setup::HUB_SETUP_USAGE);
             eprintln!(
                 "       ferryx hub env import [--from-plist <omo plist>] | ferryx hub env keys"
             );
-            eprintln!("       ferryx hub cron list | ferryx hub cron model <job-id> <provider/model | --clear> | ferryx hub cron approve-rerun <problem-id>");
+            eprintln!("       ferryx hub cron list | ferryx hub cron model <job-id> <provider/model | --clear> | ferryx hub cron approve-rerun <problem-id> | ferryx hub cron run-now <job-id> [--json] [--started-by <caller>]");
             eprintln!("       ferryx hub lease reset-capability");
             eprintln!("       ferryx hub move-here [--force [--confirm]] [--replace-local]");
             eprintln!("       ferryx hub adopt-archived [--goal <id> | --all]");
@@ -720,10 +722,20 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
 /// model. Edits go to the hub database directly, so the daemon does not need a restart: the
 /// scheduler reads the payload at every run. `ferryx hub cron approve-rerun <problem-id>`
 /// approves one more verified rerun of a cron problem waiting on the owner, over the owner-only
-/// hub control socket.
+/// hub control socket. `ferryx hub cron run-now <job-id> [--json] [--started-by <caller>]` runs
+/// one job now and waits for its receipt ([`hub_cron_run_now`]).
 fn hub_cron_cli(args: &[String]) -> i32 {
     const USAGE: &str =
-        "usage: ferryx hub cron list | ferryx hub cron model <job-id> <provider/model | --clear> | ferryx hub cron approve-rerun <problem-id>";
+        "usage: ferryx hub cron list | ferryx hub cron model <job-id> <provider/model | --clear> | ferryx hub cron approve-rerun <problem-id> | ferryx hub cron run-now <job-id> [--json] [--started-by <caller>]";
+    if args.first().map(String::as_str) == Some("run-now") {
+        return match RunNow::parse(&args[1..]) {
+            Some(request) => hub_cron_run_now(&request),
+            None => {
+                eprintln!("{USAGE}");
+                2
+            }
+        };
+    }
     enum Op {
         List,
         Model(String, Option<String>),
@@ -805,6 +817,158 @@ fn hub_cron_cli(args: &[String]) -> i32 {
     })
 }
 
+/// One `ferryx hub cron run-now` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunNow {
+    job: String,
+    json: bool,
+    /// Recorded on the run's `cron_runs.started_by`: `run-now` unless the caller names itself
+    /// (a cron goal's verifier passes `verifier:<goal_id>`).
+    started_by: String,
+}
+
+impl RunNow {
+    fn parse(args: &[String]) -> Option<Self> {
+        let mut job = None;
+        let mut json = false;
+        let mut started_by = None;
+        let mut rest = args.iter();
+        while let Some(arg) = rest.next() {
+            match arg.as_str() {
+                "--json" => json = true,
+                "--started-by" => {
+                    let caller = rest.next()?;
+                    if caller.trim().is_empty() || caller.trim() != caller || started_by.is_some() {
+                        return None;
+                    }
+                    started_by = Some(caller.clone());
+                }
+                other if !other.starts_with('-') && job.is_none() && !other.is_empty() => {
+                    job = Some(other.to_owned());
+                }
+                _ => return None,
+            }
+        }
+        Some(Self {
+            job: job?,
+            json,
+            started_by: started_by
+                .unwrap_or_else(|| ferryx_hub::schedule::STARTED_BY_RUN_NOW.to_owned()),
+        })
+    }
+
+    /// The `cron-run-now.sock` line: `{"id":"<job>","startedBy":"<caller>"}`.
+    fn line(&self) -> String {
+        format!(
+            "{}\n",
+            json!({ "id": self.job, "startedBy": self.started_by })
+        )
+    }
+}
+
+/// Longest wait for a run-now receipt. A cron goal's verifier is itself bounded at 120 s.
+#[cfg(unix)]
+const RUN_NOW_RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Prints the outcome of one run-now receipt line and returns the exit code: 0 only when the
+/// run succeeded (and delivered, when it delivers), 1 otherwise. `--json` prints
+/// `{"runId", "status"}` (plus `error` when there is one).
+fn report_run_now(request: &RunNow, receipt: &str) -> i32 {
+    let receipt: Value = match serde_json::from_str(receipt.trim()) {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            eprintln!("cron run-now: unreadable receipt: {error}");
+            return 1;
+        }
+    };
+    let status = receipt["status"].as_str().unwrap_or("failed");
+    let error = receipt["error"]
+        .as_str()
+        .or_else(|| receipt["last_delivery_error"].as_str());
+    let succeeded = status == "succeeded" && receipt["last_delivery_error"].is_null();
+    let run_id = receipt["run_id"].as_str().unwrap_or("");
+    if request.json {
+        let mut out = json!({ "runId": run_id, "status": status });
+        if let Some(error) = error {
+            out["error"] = json!(error);
+        }
+        println!("{out}");
+    } else {
+        println!("{} {run_id} {status}", request.job);
+        if let Some(error) = error {
+            eprintln!("{error}");
+        }
+    }
+    i32::from(!succeeded)
+}
+
+/// `ferryx hub cron run-now`: on unix over the hub's `cron-run-now.sock`, so the run happens in
+/// the hub that owns the schedule; elsewhere (no socket) in this process on the hub database.
+fn hub_cron_run_now(request: &RunNow) -> i32 {
+    #[cfg(unix)]
+    let receipt = {
+        let (_, socket) = ferryx_hub::schedule::socket_paths(&home_dir());
+        run_now_over_socket(&socket, request)
+    };
+    #[cfg(not(unix))]
+    let receipt = {
+        let config = HubConfig::load().unwrap_or_default();
+        let path = config
+            .database_path
+            .clone()
+            .unwrap_or_else(ferryx_hub::hub::default_database_path);
+        run_now_in_process(&path, request)
+    };
+    match receipt {
+        Ok(receipt) => report_run_now(request, &receipt),
+        Err(error) => {
+            eprintln!("cron run-now: {error}");
+            1
+        }
+    }
+}
+
+/// Sends `request` to the run-now socket at `socket` and reads the one receipt line the hub
+/// writes once the run finished.
+#[cfg(unix)]
+fn run_now_over_socket(socket: &std::path::Path, request: &RunNow) -> Result<String, String> {
+    use std::io::{BufRead, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(socket)
+        .map_err(|error| format!("the hub is not reachable at {}: {error}", socket.display()))?;
+    stream
+        .set_read_timeout(Some(RUN_NOW_RECEIPT_WAIT))
+        .map_err(|error| error.to_string())?;
+    stream
+        .write_all(request.line().as_bytes())
+        .map_err(|error| error.to_string())?;
+    let mut line = String::new();
+    std::io::BufReader::new(stream)
+        .read_line(&mut line)
+        .map_err(|error| format!("no receipt: {error}"))?;
+    if line.trim().is_empty() {
+        return Err("the hub closed the socket without a receipt".into());
+    }
+    Ok(line)
+}
+
+/// Runs the job in this process on the hub database at `database` (targets without the unix
+/// socket), recording `started_by` like the socket does, and returns the receipt line.
+#[cfg_attr(unix, allow(dead_code))]
+fn run_now_in_process(database: &std::path::Path, request: &RunNow) -> Result<String, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let receipt = runtime
+        .block_on(ferryx_hub::schedule::run_now_in_process(
+            database,
+            &request.job,
+            &request.started_by,
+        ))
+        .map_err(|error| error.to_string())?;
+    serde_json::to_string(&receipt).map_err(|error| error.to_string())
+}
+
 fn omo_plist_path() -> std::path::PathBuf {
     home_dir().join("Library/LaunchAgents/ai.omon.gateway.plist")
 }
@@ -813,13 +977,17 @@ fn omo_plist_path() -> std::path::PathBuf {
 /// depend on the daemon's launchd environment. Prints key names only, never values.
 ///
 /// `DISCORD_*` keys are skipped (their names go to stderr): Discord stays off unless
-/// `FERRYX_HUB_DISCORD=1` is set by hand.
+/// `FERRYX_HUB_DISCORD=1` is set by hand. Telegram keys are skipped the same way: Telegram runs
+/// only after the owner stores a token with `ferryx hub telegram set-token`.
 fn import_omo_env(plist: &std::path::Path) -> Result<Vec<String>, String> {
     let dest = ferryx_hub::hub_env::env_file_path().ok_or("HOME is not set")?;
     let mut incoming =
         ferryx_hub::hub_env::plist_environment(plist).map_err(|error| error.to_string())?;
     for key in ferryx_hub::hub_env::drop_discord_keys(&mut incoming) {
         eprintln!("skipped {key} (Discord is enabled only by FERRYX_HUB_DISCORD=1)");
+    }
+    for key in ferryx_hub::hub_env::drop_telegram_keys(&mut incoming) {
+        eprintln!("skipped {key} (Telegram is enabled only by ferryx hub telegram set-token and set-owner)");
     }
     ferryx_hub::hub_env::write_merged(&dest, &incoming).map_err(|error| error.to_string())?;
     Ok(incoming.keys().cloned().collect())
@@ -990,6 +1158,120 @@ fn hub_env_cli(args: &[String]) -> i32 {
             2
         }
     }
+}
+
+const HUB_TELEGRAM_USAGE: &str = "ferryx hub telegram set-token (reads the bot token from stdin) | clear-token | set-owner <numeric user id> [--home]";
+
+/// `ferryx hub telegram ...`: the owner's Telegram setup. The bot token goes to the hub secret
+/// file (`~/.ferryx/hub/secrets/telegram-bot-token`, mode 0600), read from stdin so it never
+/// reaches the argument list, shell history or a log; it is never printed back. The owner id
+/// (and `--home`, which makes Telegram the home platform) go to the hub env file. Refused
+/// inside a Ferryx pane: an agent never sets up the owner's chat.
+fn hub_telegram_cli(args: &[String]) -> i32 {
+    if std::env::var_os("FERRYX_SESSION_ID").is_some_and(|session| !session.is_empty()) {
+        eprintln!("hub telegram setup is the owner's act and is refused inside a Ferryx pane (FERRYX_SESSION_ID is set)");
+        return crate::agent_control::EXIT_REFUSED;
+    }
+    let Some(home) = ferryx_hub::config::secret_home() else {
+        eprintln!("neither HOME nor USERPROFILE is set");
+        return 1;
+    };
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["set-token"] => {
+            use std::io::{BufRead as _, IsTerminal as _};
+            if std::io::stdin().is_terminal() {
+                eprintln!("paste the bot token from @BotFather and press Enter (or pipe it in: ferryx hub telegram set-token < token-file)");
+            }
+            let mut line = String::new();
+            if let Err(error) = std::io::stdin().lock().read_line(&mut line) {
+                eprintln!("stdin: {error}");
+                return 1;
+            }
+            match store_telegram_token(&line, &home) {
+                Ok(path) => {
+                    println!("stored the Telegram bot token in {}", path.display());
+                    println!("{TELEGRAM_RESTART_NOTE}");
+                    0
+                }
+                Err(message) => {
+                    eprintln!("{message}");
+                    2
+                }
+            }
+        }
+        ["clear-token"] => match ferryx_hub::config::remove_secret_at(ferryx_hub::chat::telegram::TOKEN_KEY, &home) {
+            Ok(removed) => {
+                println!("{}", if removed { "removed the Telegram bot token" } else { "no stored Telegram bot token" });
+                if ferryx_hub::hub_env::var(ferryx_hub::chat::telegram::TOKEN_KEY).is_ok()
+                    || ferryx_hub::hub_env::var(&format!("{}_FILE", ferryx_hub::chat::telegram::TOKEN_KEY)).is_ok()
+                {
+                    println!("{} is still set in the environment or the hub env file", ferryx_hub::chat::telegram::TOKEN_KEY);
+                }
+                println!("{TELEGRAM_RESTART_NOTE}");
+                0
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                1
+            }
+        },
+        ["set-owner", id, rest @ ..] if rest.is_empty() || rest == ["--home"] => {
+            let entries = match telegram_owner_entries(id, rest == ["--home"]) {
+                Ok(entries) => entries,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return 2;
+                }
+            };
+            match ferryx_hub::hub_env::set_file_entries(&entries) {
+                Ok(_) => {
+                    for key in entries.keys() {
+                        println!("set {key}");
+                    }
+                    println!("{TELEGRAM_RESTART_NOTE}");
+                    0
+                }
+                Err(error) => {
+                    eprintln!("hub env file: {error}");
+                    1
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: {HUB_TELEGRAM_USAGE}");
+            2
+        }
+    }
+}
+
+const TELEGRAM_RESTART_NOTE: &str = "apply it with `ferryx hub stop` and `ferryx hub start` (terminals keep running), then check `ferryx hub status`; a home platform change (--home) applies when the Ferryx daemon next starts";
+
+/// Checks a pasted bot token's shape and stores it as the hub secret. The error never quotes
+/// the value.
+fn store_telegram_token(raw: &str, home: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let token = raw.trim();
+    if token.is_empty() {
+        return Err("no token on stdin; nothing was stored".to_owned());
+    }
+    if !ferryx_hub::chat::telegram::plausible_token(token) {
+        return Err("that is not a Telegram bot token (<bot id>:<secret> from @BotFather); nothing was stored".to_owned());
+    }
+    ferryx_hub::config::store_secret_at(ferryx_hub::chat::telegram::TOKEN_KEY, token, home)
+        .map_err(|error| error.to_string())
+}
+
+/// The hub env entries `set-owner` writes: the owner's numeric id, and with `home` the home
+/// platform.
+fn telegram_owner_entries(id: &str, home: bool) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let Some(id) = ferryx_hub::config::telegram_owner_from(id) else {
+        return Err("the owner is a numeric Telegram user id (ask @userinfobot); nothing was set".to_owned());
+    };
+    let mut entries = std::collections::BTreeMap::from([("FERRYX_HUB_TELEGRAM_OWNER".to_owned(), id)]);
+    if home {
+        entries.insert("OMON_HOME_PLATFORM".to_owned(), "telegram".to_owned());
+    }
+    Ok(entries)
 }
 
 /// Exit code for a control reply. A `"status":"failed"` reply is a failure, so the cutover
@@ -1226,6 +1508,168 @@ fn publish_hub(launch: &HubLaunch, running: &Arc<tokio::sync::Mutex<Option<Gener
     slot_set(&SUPERVISOR_LAUNCH, Some(launch.clone()));
 }
 
+/// What opening a parked hub needs: the daemon and the hub config `start` read.
+#[derive(Clone)]
+struct HubInputs {
+    server: Arc<DaemonServer>,
+    config: HubConfig,
+}
+
+hub_slot! {
+    /// Set once `start` ran: from then on a hub that is not open is parked (see [`ensure_open`]).
+    HUB_INPUTS: HubInputs
+}
+
+/// The tasks an open hub runs besides its generation and the control listener: the checkpoint
+/// publisher and the lease client with its followers. Aborted when the hub parks again.
+static BOOT_TASKS: ferryx_hub::lifecycle::TaskRegistry = ferryx_hub::lifecycle::TaskRegistry::new();
+
+/// Serializes opening and parking the hub.
+static HUB_TRANSITION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Whether the hub is parked: `start` ran, but nothing (login PATH, database, publisher, lease
+/// client) is open until `hub start` or a supervisor surface needs it.
+fn hub_parked() -> bool {
+    supervisor_view().is_none() && slot_get(&HUB_INPUTS).is_some() && !HUB_TASKS.is_retired()
+}
+
+/// How long a parked hub whose open failed is left alone before a supervisor surface (a GUI
+/// poll) tries to open it again. An explicit `hub start` retries at once.
+const OPEN_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+hub_slot! {
+    /// When the last attempt to open the hub failed; cleared by an open that succeeded.
+    OPEN_FAILED_AT: tokio::time::Instant
+}
+
+/// Opens a parked hub the way a daemon start opens it (still stopped), for a supervisor
+/// surface. A no-op when the hub is open, was handed over, or `start` never ran, and within
+/// [`OPEN_RETRY_AFTER`] of a failed open.
+async fn ensure_open() {
+    ensure_open_with(false, open_hub).await;
+}
+
+/// [`ensure_open`] for `hub start`: a failed open is retried at once.
+#[cfg(unix)]
+async fn ensure_open_now() {
+    ensure_open_with(true, open_hub).await;
+}
+
+/// [`ensure_open`] through `open`. The parked check is repeated under [`HUB_TRANSITION`], so a
+/// caller that waited behind the boot decision or another open finds the hub open and opens
+/// nothing.
+async fn ensure_open_with<O, F>(retry_now: bool, open: O)
+where
+    O: FnOnce(Arc<DaemonServer>, HubConfig) -> F,
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    if !hub_parked() {
+        return;
+    }
+    if !retry_now && slot_get(&OPEN_FAILED_AT).is_some_and(|at| at.elapsed() < OPEN_RETRY_AFTER) {
+        return;
+    }
+    let _transition = HUB_TRANSITION.lock().await;
+    let Some(inputs) = slot_get(&HUB_INPUTS).filter(|_| hub_parked()) else {
+        return;
+    };
+    let _ = note_open(open(inputs.server, inputs.config).await);
+}
+
+/// Records how an open of the hub ended (see [`OPEN_FAILED_AT`]) and passes the result on.
+fn note_open(opened: Result<(), String>) -> Result<(), String> {
+    match &opened {
+        Ok(()) => slot_set(&OPEN_FAILED_AT, None),
+        Err(error) => {
+            tracing::warn!(%error, "the hub did not open; it stays parked");
+            slot_set(&OPEN_FAILED_AT, Some(tokio::time::Instant::now()));
+        }
+    }
+    opened
+}
+
+/// Parks the hub after `hub stop`: the lease client, its followers and the checkpoint
+/// publisher end and the database closes, so only the control listener stays. The hub stays
+/// open under FERRYX_HUB=on, while a generation runs (a start won the race), and on a machine
+/// that may follow another holder (see [`follows_holder`]).
+#[cfg(unix)]
+async fn park() {
+    if std::env::var("FERRYX_HUB").ok().as_deref() == Some("on") {
+        return;
+    }
+    let _transition = HUB_TRANSITION.lock().await;
+    let (Some((hub, running)), Some(inputs)) = (supervisor_view(), slot_get(&HUB_INPUTS)) else {
+        return;
+    };
+    if HUB_TASKS.is_retired() || running.lock().await.is_some() || follows_holder(&boot_lease_facts().await) {
+        return;
+    }
+    BOOT_TASKS.abort_all();
+    *LEASE_HANDLE.write().unwrap_or_else(|e| e.into_inner()) = None;
+    install_lease_stop(None);
+    set_lease_gate(None);
+    install_holder_gate(None);
+    crate::agent_control::fence::install_source(None);
+    inputs.server.handover_manager.set_supervisor_lease(None);
+    panel_autonomy::uninstall();
+    slot_set(&SUPERVISOR_VIEW, None);
+    slot_set(&SUPERVISOR_LAUNCH, None);
+    ferryx_hub::storage::close_fully(&hub.pool).await;
+    tracing::info!("ferryx hub is parked until hub start");
+}
+
+/// Whether a machine with a stopped hub may still follow another machine's supervisor lease:
+/// enrolled, and not known to be its account's only lease machine. Its stopped hub stays open
+/// so the lease client keeps naming the holder that pane observations are forwarded to.
+fn follows_holder(facts: &BootLeaseFacts) -> bool {
+    facts.enrolled && facts.persisted.as_ref().is_none_or(|lease| lease.account_machine_count != Some(1))
+}
+
+/// The hub database `config` names (else the default).
+fn hub_database(config: &HubConfig) -> std::path::PathBuf {
+    config.database_path.clone().unwrap_or_else(ferryx_hub::hub::default_database_path)
+}
+
+/// The database of the hub `start` parked.
+fn parked_database() -> std::path::PathBuf {
+    hub_database(&slot_get(&HUB_INPUTS).map(|inputs| inputs.config).unwrap_or_default())
+}
+
+/// The existing hub database on a short-lived connection without migrations, `None` when there
+/// is none or it cannot be opened. The caller closes it with [`ferryx_hub::storage::close_fully`].
+async fn existing_pool(database: &std::path::Path) -> Option<ferryx_hub::goals::SqlitePool> {
+    match ferryx_hub::storage::connect_existing(database).await {
+        Ok(pool) => Some(pool),
+        Err(error) => {
+            tracing::debug!(%error, path = %database.display(), "hub database was not opened");
+            None
+        }
+    }
+}
+
+/// The persisted `hub_stopped` flag, read without opening the hub. A missing or unreadable
+/// database counts as stopped, as [`ferryx_hub::control::is_stopped`] fails closed.
+async fn stored_stop(database: &std::path::Path) -> bool {
+    let Some(pool) = existing_pool(database).await else {
+        return true;
+    };
+    let stopped = ferryx_hub::control::is_stopped(&pool).await.unwrap_or(true);
+    ferryx_hub::storage::close_fully(&pool).await;
+    stopped
+}
+
+/// Puts back `hub_stopped=0` after stopping a predecessor's hub persisted a stop.
+#[cfg(unix)]
+async fn restore_running(database: &std::path::Path) {
+    let Some(pool) = existing_pool(database).await else {
+        return;
+    };
+    if let Err(error) = ferryx_hub::control::clear_stopped(&pool).await {
+        tracing::warn!(%error, "hub_stopped was not restored after stopping the previous hub");
+    }
+    ferryx_hub::storage::close_fully(&pool).await;
+}
+
 /// Supervisor input lines the snapshot carries, newest first.
 const SUPERVISOR_ACTIONS_MAX: usize = 50;
 
@@ -1234,6 +1678,7 @@ const SUPERVISOR_ACTIONS_MAX: usize = 50;
 /// counts: the hub and agents on this machine's control socket. A phone or browser device
 /// typing over the gateway is a person, not the supervisor.
 pub async fn supervisor_snapshot(state: &RemoteGatewayState) -> Value {
+    ensure_open().await;
     let actions: Vec<_> = state
         .agent_control_audit
         .recent()
@@ -1263,13 +1708,39 @@ pub async fn supervisor_snapshot(state: &RemoteGatewayState) -> Value {
     let watched = ferryx_hub::lanes::supervised::watched_local_sessions(&hub.pool).await;
     let error = lanes.as_ref().err().or(watched.as_ref().err()).map(ToString::to_string);
     let lease = live_lease(Some(&hub.pool)).await;
+    let config_owner = supervisor_launch().and_then(|launch| launch.config.owner_telegram_id.clone());
+    let telegram = snapshot_telegram(&hub.pool, &telegram_setup(config_owner).await).await;
     json!({
-        "hub": snapshot_hub(json!({ "available": true, "running": running, "error": error }), &lease),
+        "hub": snapshot_hub(json!({ "available": true, "running": running, "error": error, "telegram": telegram }), &lease),
         "lanes": lanes.unwrap_or_default(),
         "watched": watched.unwrap_or_default(),
         "actions": actions,
         "supervisor": unified_snapshot(&hub.pool).await,
         "setup": snapshot_setup_unless_standby(&hub.pool).await,
+    })
+}
+
+/// The snapshot's `hub.telegram` object (camelCase), null when no Telegram bot token is set:
+/// whether the owner id is set, whether the connector runs and polls, the HTTP 409 hint and
+/// how many Telegram messages are held as uncertain. No token and no message text.
+async fn snapshot_telegram(pool: &ferryx_hub::goals::SqlitePool, setup: &TelegramSetup) -> Value {
+    if !setup.token {
+        return Value::Null;
+    }
+    let owner = setup.owner.is_some();
+    #[cfg(feature = "hub-telegram")]
+    let status = ferryx_hub::chat::telegram::connector_status();
+    #[cfg(not(feature = "hub-telegram"))]
+    let status = ferryx_hub::chat::telegram::ConnectorStatus::default();
+    let held = ferryx_hub::chat::telegram::uncertain_rows(pool).await.unwrap_or(0);
+    json!({
+        "configured": true,
+        "owner": owner,
+        "running": status.running,
+        "polling": status.polling,
+        "conflict": status.conflict,
+        "lastError": status.last_error,
+        "uncertainOutbox": held,
     })
 }
 
@@ -1497,6 +1968,7 @@ pub async fn supervisor_worker_report((session_id, event_id, body): (String, Str
             }
         };
     }
+    ensure_open().await;
     let Some((hub, _)) = supervisor_view() else {
         return json!({"ok": false, "code": "SUPERVISOR_UNAVAILABLE", "message": "the supervisor hub is not open in this daemon"});
     };
@@ -1530,9 +2002,10 @@ pub async fn supervisor_worker_report((session_id, event_id, body): (String, Str
     }
 }
 
-/// True once this daemon opened the hub, so the Supervisor view has lanes to show.
+/// True once this daemon opened the hub, or parked it until a surface needs it, so the
+/// Supervisor view has lanes to show.
 pub fn supervisor_available() -> bool {
-    supervisor_view().is_some()
+    supervisor_view().is_some() || hub_parked()
 }
 
 /// Tells every Supervisor view to read again after a worker report was accepted and stored.
@@ -1949,7 +2422,7 @@ fn takeover_wait() -> std::time::Duration {
 /// Spawns `future` once the previous holder's lease deadline (+5s) has passed on this
 /// machine's monotonic clock, so the Slack socket and backfill and the Discord gateway of a new
 /// holder never overlap the old holder's. The wait is read from the lease now, at spawn.
-#[cfg(any(feature = "hub-slack", feature = "hub-discord", test))]
+#[cfg(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-telegram", test))]
 fn spawn_after_takeover<F>(future: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: std::future::Future + Send + 'static,
@@ -1967,6 +2440,101 @@ where
     F::Output: Send + 'static,
 {
     spawn_after_takeover(future)
+}
+
+/// The Telegram connector's spawn: like Discord's, a new holder polls only after the previous
+/// holder's lease deadline (+5s), so two pollers of one bot never run at once (Telegram would
+/// answer one of them with HTTP 409). One per hub generation; the generation's end aborts it.
+#[cfg(any(feature = "hub-telegram", test))]
+fn spawn_telegram_poller<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    spawn_after_takeover(future)
+}
+
+/// The owner a hub generation runs the Telegram connector for: only with a bot token and the
+/// owner's numeric user id. Without a token Telegram is simply off (nothing is logged); a
+/// token without an owner is reported by `hub status`.
+#[cfg(any(feature = "hub-telegram", test))]
+fn telegram_owner_to_serve(token_present: bool, owner: Option<&str>) -> Option<String> {
+    if !token_present {
+        return None;
+    }
+    owner.and_then(ferryx_hub::config::telegram_owner_from)
+}
+
+/// What the Telegram connector would run with now: whether a bot token resolves, and the
+/// owner's numeric id. Both are read fresh, off the runtime threads, so `ferryx hub telegram
+/// set-token` and `set-owner` apply at the next `ferryx hub start` without a daemon restart.
+/// Always empty in a build without `hub-telegram`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TelegramSetup {
+    token: bool,
+    owner: Option<String>,
+}
+
+#[cfg(any(feature = "hub-telegram", test))]
+const TELEGRAM_OWNER_KEY: &str = "FERRYX_HUB_TELEGRAM_OWNER";
+
+/// `config_owner` is the hub config's owner as the daemon opened it.
+async fn telegram_setup(config_owner: Option<String>) -> TelegramSetup {
+    #[cfg(feature = "hub-telegram")]
+    {
+        tokio::task::spawn_blocking(move || TelegramSetup {
+            token: ferryx_hub::chat::telegram::bot_token().is_some(),
+            owner: telegram_owner_now(
+                std::env::var(TELEGRAM_OWNER_KEY).ok(),
+                &ferryx_hub::hub_env::read_file_env(),
+                config_owner.as_deref(),
+            ),
+        })
+        .await
+        .unwrap_or_default()
+    }
+    #[cfg(not(feature = "hub-telegram"))]
+    {
+        let _ = config_owner;
+        TelegramSetup::default()
+    }
+}
+
+/// The owner id in the order the hub config reads it: the daemon environment, then the hub env
+/// file as it is on disk now, then the config the daemon opened with. Only a numeric id counts.
+#[cfg(any(feature = "hub-telegram", test))]
+fn telegram_owner_now(
+    process: Option<String>,
+    file: &std::collections::BTreeMap<String, String>,
+    config: Option<&str>,
+) -> Option<String> {
+    process
+        .as_deref()
+        .and_then(ferryx_hub::config::telegram_owner_from)
+        .or_else(|| file.get(TELEGRAM_OWNER_KEY).and_then(|id| ferryx_hub::config::telegram_owner_from(id)))
+        .or_else(|| config.and_then(ferryx_hub::config::telegram_owner_from))
+}
+
+/// The Telegram connector a hub generation serves with `setup`, or none: without a token
+/// nothing is built and nothing is logged; a token without an owner is warned about once per
+/// generation (and reported by `hub status`).
+#[cfg(feature = "hub-telegram")]
+fn telegram_connector(launch: &HubLaunch, setup: &TelegramSetup) -> Option<ferryx_hub::chat::telegram::Telegram> {
+    let Some(owner) = telegram_owner_to_serve(setup.token, setup.owner.as_deref()) else {
+        if setup.token {
+            tracing::warn!(
+                "a Telegram bot token is set but FERRYX_HUB_TELEGRAM_OWNER is not; the Telegram connector stays off"
+            );
+        }
+        return None;
+    };
+    let control: Arc<dyn ferryx_hub::agent_control::AgentControl> = launch.bridge.clone();
+    Some(ferryx_hub::chat::telegram::Telegram::new(
+        launch.hub.pool.clone(),
+        control,
+        &owner,
+        ferryx_hub::chat::telegram::Engine::Installed,
+    ))
 }
 
 /// Installs the lease as the hub crate's holder predicate (chat sends, goal settles), or
@@ -2186,6 +2754,7 @@ pub async fn apply_observation(
     if let Some(refusal) = standby_refusal() {
         return Err(refusal);
     }
+    ensure_open().await;
     let Some((hub, _)) = supervisor_view() else {
         return Err(RequestFailure::new("SUPERVISOR_UNAVAILABLE", "the supervisor hub is not open in this daemon"));
     };
@@ -2373,7 +2942,11 @@ async fn open_generation(launch: &HubLaunch) -> Generation {
             launch.effects.launch_pane(launch, &preset.cwd.to_string_lossy(), &preset.command).await;
         }
     }
-    launch.effects.spawn(launch).await
+    let generation = launch.effects.spawn(launch).await;
+    // A start or promotion puts it in the slot while holding the slot lock, so a woken reader
+    // of the slot sees it.
+    PANEL_CONSUMERS_CHANGED.notify_waiters();
+    generation
 }
 
 /// The generation a booting hub runs: none while the owner stopped it, none on a standby.
@@ -2395,6 +2968,7 @@ async fn boot_hub(
     let generation = boot_generation(launch, stopped, lease).await;
     let running = Arc::new(tokio::sync::Mutex::new(generation));
     publish_hub(launch, &running);
+    PANEL_CONSUMERS_CHANGED.notify_waiters();
     running
 }
 
@@ -2586,6 +3160,7 @@ async fn spawn_lease_client(
     crate::agent_control::fence::install_source(Some(source));
     // A move drives this client; a rebound client replaces the previous client's handle.
     *LEASE_HANDLE.write().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
+    LEASE_INSTALLED.notify_waiters();
     let roles = handle.subscribe();
     let handle_roles = handle.subscribe();
     let gate: Arc<dyn LeaseGate> = Arc::new(handle);
@@ -2593,9 +3168,9 @@ async fn spawn_lease_client(
     // rebound client replaces the previous client's gate.
     install_holder_gate(Some(Arc::clone(&gate)));
     let pairing = tokio::spawn(follow_holder_pairing(handle_roles, own_machine_id.clone()));
-    HUB_TASKS.track(&pairing);
+    BOOT_TASKS.track(&pairing);
     let archiving = tokio::spawn(archive_on_first_standby(roles, own_machine_id));
-    HUB_TASKS.track(&archiving);
+    BOOT_TASKS.track(&archiving);
     (gate, task)
 }
 
@@ -2951,6 +3526,9 @@ fn lease_client_config(
 static LEASE_HANDLE: std::sync::RwLock<Option<crate::daemon::supervisor_lease_client::SupervisorLeaseHandle>> =
     std::sync::RwLock::new(None);
 
+/// Wakes the checkpoint publisher when a lease client is installed.
+static LEASE_INSTALLED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 pub(crate) fn lease_handle() -> Option<crate::daemon::supervisor_lease_client::SupervisorLeaseHandle> {
     LEASE_HANDLE.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
@@ -3049,6 +3627,7 @@ pub(crate) async fn lease_machine_id() -> String {
 /// unanswered release restarts the generation, and the lease client keeps holding (role,
 /// renewals and auto-acquire untouched). Returns the final checkpoint id.
 pub async fn release_supervisor_to(target: &str) -> Result<Option<String>, crate::supervisor_checkpoint::MoveError> {
+    ensure_open().await;
     use crate::supervisor_checkpoint::MoveError;
     let (Some(handle), Some(launch), Some((_, running))) = (lease_handle(), supervisor_launch(), supervisor_view()) else {
         return Err(MoveError::new(503, "SUPERVISOR_UNAVAILABLE", "the supervisor hub is not open in this daemon"));
@@ -3177,6 +3756,10 @@ fn spawn_checkpoint_publisher() -> tokio::task::JoinHandle<()> {
         // Publish attempts of this hold that named no identity (or failed) while it was true.
         let mut unnamed_publishes = 0u32;
         loop {
+            // Armed before the handle is read, so a client installed from here on wakes the loop.
+            let installed = LEASE_INSTALLED.notified();
+            tokio::pin!(installed);
+            installed.as_mut().enable();
             let handle = lease_handle();
             // Subscribed before the role is read, so a grant from here on wakes the loop.
             let mut roles = handle.as_ref().map(|handle| handle.subscribe());
@@ -3196,8 +3779,8 @@ fn spawn_checkpoint_publisher() -> tokio::task::JoinHandle<()> {
                     None => false,
                 };
                 if !alive {
-                    // No client, or it ended (a rebind replaces it): look again shortly.
-                    tokio::time::sleep(FIRST_PUBLISH_RETRY).await;
+                    // No client, or it ended: parked until a client (a rebind) is installed.
+                    installed.as_mut().await;
                 }
             };
             // Until this hold's first checkpoint naming its identity is out, the loop also
@@ -3228,6 +3811,7 @@ fn spawn_checkpoint_publisher() -> tokio::task::JoinHandle<()> {
 /// A person starts the stopped hub from another surface. `by` names who, as for a lane pause.
 /// Like `ferryx hub start`, it never restarts the daemon, so live PTY sessions stay up.
 pub async fn start_supervisor(state: &RemoteGatewayState, by: &str) -> Result<bool, HubStartError> {
+    ensure_open().await;
     let (Some((_, running)), Some(launch)) = (supervisor_view(), supervisor_launch()) else {
         return Err(HubStartError::Unavailable);
     };
@@ -3501,6 +4085,7 @@ pub async fn undo_supervisor_action(
     use ferryx_hub::supervisor::panel_contract::ActionLog;
     use ferryx_hub::supervisor::undo::{ActionUndo, LoggedUndo};
     use ferryx_hub::supervisor::{activity::SqliteActionLog, rules::SqliteRuleStore};
+    ensure_open().await;
     let (pool, autonomy) = undo_hub(state)?;
     let log = SqliteActionLog::new(pool.clone());
     let decision = log
@@ -3705,6 +4290,7 @@ pub async fn supervisor_engine(
     state: &RemoteGatewayState,
     action: crate::daemon::protocol::SupervisorEngineAction,
 ) -> Result<Value, SupervisorEngineError> {
+    ensure_open().await;
     let pool = supervisor_view().map(|(hub, _)| hub.pool.clone());
     let control = supervisor_view().map(|(hub, _)| Arc::clone(&hub.control));
     let hub_open = pool.is_some();
@@ -3745,6 +4331,7 @@ async fn supervisor_service(
     ferryx_hub::supervisor::request::RequestFailure,
 > {
     use ferryx_hub::supervisor::request::RequestFailure;
+    ensure_open().await;
     // A standby never serves supervisor state: requests, conversation, memory and pause go
     // to the holder, named in the refusal (409 SUPERVISOR_STANDBY). Checked first, so the
     // routes' test hub below answers the same refusal on standby.
@@ -4025,6 +4612,7 @@ pub async fn lane_lifecycle_local(
     operation: &str,
     body: Value,
 ) -> Result<(u16, Value), ferryx_hub::supervisor::request::RequestFailure> {
+    ensure_open().await;
     if let Some(refusal) = standby_refusal() {
         return Err(refusal);
     }
@@ -4262,7 +4850,18 @@ static PANEL_EVENTS: std::sync::LazyLock<tokio::sync::broadcast::Sender<Value>> 
 
 /// A receiver of the owner panel frames published from now on.
 pub fn subscribe_panel_events() -> tokio::sync::broadcast::Receiver<Value> {
-    PANEL_EVENTS.subscribe()
+    let receiver = PANEL_EVENTS.subscribe();
+    PANEL_CONSUMERS_CHANGED.notify_waiters();
+    receiver
+}
+
+/// Wakes work parked until a panel consumer subscribes or a generation starts (the paired-host
+/// fleet sync).
+static PANEL_CONSUMERS_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Whether an owner panel channel is subscribed now.
+fn panel_watched() -> bool {
+    PANEL_EVENTS.receiver_count() > 0
 }
 
 /// An escalation appeared (`Some`) or was resolved (`None`) for `session_ref`.
@@ -4382,11 +4981,15 @@ async fn hub_running(state: &RemoteGatewayState) -> bool {
 pub async fn supervisor_panel(state: &Arc<RemoteGatewayState>) -> ferryx_hub::supervisor::panel_contract::PanelSnapshot {
     let sessions = panel_autonomy::fleet_sessions(state).await;
     // What the panel reads besides the fleet: the current hub's stores, or empty sections.
-    let sources = panel_autonomy::panel_sources();
+    let mut sources = panel_autonomy::panel_sources();
     // The pause the owner set is the hub's persisted flag; the in-process one only covers a
-    // daemon whose hub is not open.
+    // daemon whose hub is not open. The work list is that same hub's supervisor goals.
     let paused = match supervisor_service(state).await {
-        Ok((pool, _, _)) => ferryx_hub::control::is_paused(&pool).await.unwrap_or(false),
+        Ok((pool, _, _)) => {
+            let paused = ferryx_hub::control::is_paused(&pool).await.unwrap_or(false);
+            sources.work = Some(Arc::new(ferryx_hub::supervisor::work_list::SqliteWorkList::new(pool)));
+            paused
+        }
         Err(_) => PANEL_PAUSED.load(std::sync::atomic::Ordering::Acquire),
     };
     ferryx_hub::fleet::assemble_panel(
@@ -4584,6 +5187,7 @@ pub async fn supervisor_goal(
     state: &RemoteGatewayState,
     action: crate::daemon::protocol::SupervisorGoalAction,
 ) -> Result<Value, SupervisorGoalError> {
+    ensure_open().await;
     let Some((hub, _)) = supervisor_view() else {
         return Err(SupervisorGoalError::Unavailable);
     };
@@ -4648,6 +5252,7 @@ pub async fn supervisor_dispatch(
     state: &RemoteGatewayState,
     action: crate::daemon::protocol::SupervisorDispatchAction,
 ) -> Result<Value, SupervisorDispatchError> {
+    ensure_open().await;
     let Some((hub, _)) = supervisor_view() else {
         return Err(SupervisorDispatchError::Unavailable);
     };
@@ -4839,23 +5444,83 @@ async fn apply_goal_action(
 pub fn retire_for_handover() {
     // The lease client is aborted with the other hub tasks, without a release: the handover
     // (plan todo 9) freezes the lease and hands it to the successor on commit.
-    if let Some(aborted) = HUB_TASKS.retire() {
+    let boot = BOOT_TASKS.retire().unwrap_or(0);
+    if let Some(aborted) = HUB_TASKS.retire().map(|aborted| aborted + boot) {
         tracing::info!(aborted, "hub stopped at handover commit; the successor owns Slack, cron, :9119 and control.sock");
     }
 }
 
 /// Opens the hub after the daemon has announced ready. Failures are returned to the caller,
-/// which logs them and leaves the daemon up.
+/// which logs them and leaves the daemon up. A hub the owner stopped is parked: only the
+/// control listener runs, and nothing else (login PATH, database, checkpoint publisher, lease
+/// client) starts until `hub start` or a supervisor surface opens it (see [`ensure_open`]).
 pub async fn start(server: Arc<DaemonServer>) -> Result<(), String> {
     if std::env::var("FERRYX_HUB").ok().as_deref() == Some("off") {
         return Ok(());
     }
+    let config = HubConfig::load().map_err(|error| error.to_string())?;
+    if let Some(dir) = crate::supervisor_checkpoint::checkpoint_dir() {
+        let store = crate::supervisor_checkpoint::CheckpointStore::new(dir);
+        let newest = tokio::task::spawn_blocking(move || store.newest()).await.ok().flatten();
+        crate::supervisor_checkpoint::shared().set_local(newest);
+    }
+    // This daemon owns the hub from here; a later handover commit ends it again.
+    server.handover_manager.on_commit(retire_for_handover);
+    let database = hub_database(&config);
+    // Read before a predecessor's hub is stopped below: that stop persists hub_stopped=1.
+    let persisted_stop = stored_stop(&database).await;
+    // A predecessor from before 2026.1022.7 keeps its hub through the drain. Stop it over
+    // control.sock; its stop persists hub_stopped=1, so the value read above is put back.
+    #[cfg(unix)]
+    if ferryx_hub::lifecycle::preempt_foreign_hub(&ferryx_hub::control::control_socket(&home_dir()))
+        .await
+        .is_some()
+        && !persisted_stop
+    {
+        restore_running(&database).await;
+    }
+    // A checkpoint import staged a database that replaces this one: its stop flag is read once
+    // the open swapped it in, so such a boot opens the hub.
+    let staged = match staged_database(&database) {
+        Some(incoming) => tokio::fs::try_exists(&incoming).await.unwrap_or(false),
+        None => false,
+    };
+    boot(HubInputs { server, config }, persisted_stop && !staged, boot_lease_facts, open_hub).await
+}
+
+/// The boot decision of [`start`]: park the hub (only the control listener) or open it through
+/// `open`. Everything from publishing [`HUB_INPUTS`] to the end of the open runs under
+/// [`HUB_TRANSITION`]: a supervisor surface that sees the hub parked meanwhile waits behind it
+/// and then finds it open, so the hub is never opened twice (two publishers, two lease clients).
+async fn boot<FF, FFut, O, OF>(inputs: HubInputs, stopped: bool, facts: FF, open: O) -> Result<(), String>
+where
+    FF: FnOnce() -> FFut,
+    FFut: std::future::Future<Output = BootLeaseFacts>,
+    O: FnOnce(Arc<DaemonServer>, HubConfig) -> OF,
+    OF: std::future::Future<Output = Result<(), String>>,
+{
+    let _transition = HUB_TRANSITION.lock().await;
+    slot_set(&HUB_INPUTS, Some(inputs.clone()));
+    let forced_on = std::env::var("FERRYX_HUB").ok().as_deref() == Some("on");
+    if !forced_on && stopped && !follows_holder(&facts().await) {
+        // Only machines whose owner has not stopped the hub take part in auto-promotion.
+        crate::supervisor_checkpoint::shared().set_hub_stopped(true);
+        serve_control();
+        tracing::info!("ferryx hub is parked until hub start (or FERRYX_HUB=on)");
+        return Ok(());
+    }
+    note_open(open(inputs.server, inputs.config).await)
+}
+
+/// Opens the hub: the hub children's login PATH, the database, the checkpoint publisher, the
+/// lease client with its followers, and the boot generation unless the owner stopped the hub.
+/// Called under [`HUB_TRANSITION`], at daemon start or when a parked hub is needed.
+async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Result<(), String> {
     // launchd gives the daemon a minimal PATH; resolve the login-shell PATH once so inbox
     // watchers, cron scripts, and every other hub child find imsg, zele, bun, and friends.
     if let Err(error) = tokio::task::spawn_blocking(ferryx_hub::child_env::init).await {
         tracing::warn!(%error, "hub child PATH was not resolved at start");
     }
-    let config = HubConfig::load().map_err(|error| error.to_string())?;
     #[cfg(any(feature = "hub-slack", feature = "hub-discord"))]
     let profiles = ferryx_hub::chat::router::ProfileRouter::new(config.profile_routes.clone());
     #[cfg(any(feature = "hub-slack", feature = "hub-discord"))]
@@ -4876,29 +5541,10 @@ pub async fn start(server: Arc<DaemonServer>) -> Result<(), String> {
     let stopped = !forced_on && persisted_stop;
     // Only machines whose owner has not stopped the hub take part in auto-promotion.
     crate::supervisor_checkpoint::shared().set_hub_stopped(persisted_stop);
-    if let Some(dir) = crate::supervisor_checkpoint::checkpoint_dir() {
-        let store = crate::supervisor_checkpoint::CheckpointStore::new(dir);
-        let newest = tokio::task::spawn_blocking(move || store.newest()).await.ok().flatten();
-        crate::supervisor_checkpoint::shared().set_local(newest);
-    }
-    // This daemon owns the hub from here; a later handover commit ends it again.
-    server.handover_manager.on_commit(retire_for_handover);
     // A move reaches the holder over the paired encrypted channel; the publisher checkpoints
     // while this machine holds the lease and pulls the holder's checkpoint while it stands by.
     crate::supervisor_move::install_hosts(server.paired_hosts().clone());
-    HUB_TASKS.track(&spawn_checkpoint_publisher());
-    // A predecessor from before 2026.1022.7 keeps its hub through the drain. Stop it over
-    // control.sock; its stop persists hub_stopped=1, so the value read above is put back.
-    #[cfg(unix)]
-    if ferryx_hub::lifecycle::preempt_foreign_hub(&ferryx_hub::control::control_socket(&home_dir()))
-        .await
-        .is_some()
-        && !persisted_stop
-    {
-        if let Err(error) = ferryx_hub::control::clear_stopped(&hub.pool).await {
-            tracing::warn!(%error, "hub_stopped was not restored after stopping the previous hub");
-        }
-    }
+    BOOT_TASKS.track(&spawn_checkpoint_publisher());
     let remote = Arc::clone(server.remote_state());
     let handover = Arc::clone(&server.handover_manager);
     let facts = boot_lease_facts().await;
@@ -4923,15 +5569,15 @@ pub async fn start(server: Arc<DaemonServer>) -> Result<(), String> {
             let handover_manager = Arc::clone(&handover);
             async move {
                 let (gate, task) = spawn_lease_client(relay, wanted, handover_manager, carried).await;
-                HUB_TASKS.track(&task);
+                BOOT_TASKS.track(&task);
                 (gate, task)
             }
         },
-        serve_control,
+        |_running, _launch| serve_control(),
     )
     .await;
     for task in &followers {
-        HUB_TASKS.track(task);
+        BOOT_TASKS.track(task);
     }
     Ok(())
 }
@@ -5065,7 +5711,12 @@ impl Drop for HttpBound {
 }
 
 #[cfg(unix)]
-fn live_hub(running: bool, config: &HubConfig, lease: ferryx_hub::control::LiveLease) -> ferryx_hub::control::LiveHub {
+fn live_hub(
+    running: bool,
+    config: &HubConfig,
+    lease: ferryx_hub::control::LiveLease,
+    telegram_setup: &TelegramSetup,
+) -> ferryx_hub::control::LiveHub {
     ferryx_hub::control::LiveHub {
         running,
         http_addr: config.tracker_addr.clone().unwrap_or_else(|| "127.0.0.1:9119".into()),
@@ -5082,6 +5733,12 @@ fn live_hub(running: bool, config: &HubConfig, lease: ferryx_hub::control::LiveL
         discord_configured: ferryx_hub::chat::discord::active_bot_token().is_some(),
         #[cfg(not(feature = "hub-discord"))]
         discord_configured: false,
+        telegram_configured: cfg!(feature = "hub-telegram") && telegram_setup.token,
+        telegram_owner: telegram_setup.owner.is_some(),
+        #[cfg(feature = "hub-telegram")]
+        telegram: Some(ferryx_hub::chat::telegram::connector_status()),
+        #[cfg(not(feature = "hub-telegram"))]
+        telegram: None,
         version: env!("CARGO_PKG_VERSION").to_owned(),
         lease: Some(lease),
     }
@@ -5496,6 +6153,9 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
     // each generation supervises it (launch, owned-exit watch, 5s..300s relaunch backoff).
     // Aborting the generation's tasks (hub stop, handover retirement) closes the engine's stdin
     // and kills it after a short grace; the next generation's supervise call re-enables it.
+    // Upgrade path: an installation on the unified intake that resolves no mhc installs the
+    // pinned runtime once in the background (never on a fresh install; that is setup's job).
+    tasks.push(tokio::spawn(setup::ensure_runtime_on_start(launch.hub.pool.clone())));
     // from_env reads the hub env file: off the async runtime threads.
     let mhc_config = match tokio::task::spawn_blocking(ferryx_hub::meta::mhc_profile::MhcProfileConfig::from_env).await {
         Ok(config) => config,
@@ -5520,12 +6180,18 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         // cause and usage in this hub's `supervisor_model_calls`.
         runtime.set_usage_sink(launch.hub.pool.clone()).await;
         // The app conversation calls the typed work tools as the installation's owner
-        // (`AppWorkTools`, independent of Slack); Slack owner conversations go to the Slack
-        // handler, which acts only for the authenticated Slack turn in flight.
+        // (`AppWorkTools`, independent of Slack), and so do the hub's own events in the system
+        // scope (`SystemWorkTools`) and the owner's Telegram chats (`TelegramWorkTools`, the
+        // same path per chat scope); Slack owner conversations go to the Slack handler, which
+        // acts only for the authenticated Slack turn in flight.
         let sessions = panel_autonomy::session_tools();
         let mut work_tools = ferryx_hub::supervisor::app_work::AppWorkTools::new(launch.hub.pool.clone());
+        let mut system_tools = ferryx_hub::supervisor::system_work::SystemWorkTools::new(launch.hub.pool.clone());
+        let mut telegram_tools = ferryx_hub::chat::telegram::TelegramWorkTools::new(launch.hub.pool.clone());
         if let Some(sessions) = &sessions {
             work_tools = work_tools.with_sessions(sessions.clone());
+            system_tools = system_tools.with_sessions(sessions.clone());
+            telegram_tools = telegram_tools.with_sessions(sessions.clone());
         }
         #[cfg(feature = "hub-slack")]
         {
@@ -5533,8 +6199,10 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
             if let Some(sessions) = sessions {
                 slack = slack.with_sessions(sessions);
             }
-            work_tools = work_tools.with_fallback(std::sync::Arc::new(slack));
+            telegram_tools = telegram_tools.with_fallback(std::sync::Arc::new(slack));
         }
+        system_tools = system_tools.with_fallback(std::sync::Arc::new(telegram_tools));
+        work_tools = work_tools.with_fallback(std::sync::Arc::new(system_tools));
         runtime.set_work_handler(std::sync::Arc::new(work_tools));
         // What keeps the lead awake: an open lane, an open owner question, a waking message
         // nobody consumed. With nothing outstanding the lead sleeps after five idle minutes and
@@ -5675,6 +6343,12 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
             }
         }));
     }
+    #[cfg(feature = "hub-telegram")]
+    if let Some(telegram) =
+        telegram_connector(launch, &telegram_setup(launch.config.owner_telegram_id.clone()).await)
+    {
+        tasks.push(spawn_telegram_poller(telegram.serve()));
+    }
     if ferryx_hub::inbox_watch::inbox_enabled() {
         // The inbox reads mail from this daemon's mail backend.
         ferryx_hub::inbox_mail::install(Box::new(crate::daemon::mail_service::HubMailSource));
@@ -5696,16 +6370,21 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         .unwrap_or_else(|| "meta".into());
     // The lead is the owner DM on the home platform: a Discord owner DMs by user id exactly as a
     // Slack owner does, and passing the Slack id on a Discord hub would address nobody.
-    let lead_owner = if ferryx_hub::config::home_platform(
-        launch.config.home_platform.as_deref(),
-    ) == "discord"
-    {
-        launch.config.owner_discord_id.clone()
-    } else {
-        launch.config.owner_slack_id.clone()
+    let home_platform = ferryx_hub::config::home_platform(launch.config.home_platform.as_deref());
+    let lead_owner = match home_platform {
+        "discord" => launch.config.owner_discord_id.clone(),
+        "telegram" => launch.config.owner_telegram_id.clone(),
+        _ => launch.config.owner_slack_id.clone(),
     }
     .filter(|owner| !owner.trim().is_empty())
     .unwrap_or_default();
+    // A Telegram hub has no Slack DM to find: its lead is the owner's private chat, so lane
+    // events and system-turn reports are queued as Telegram rows the connector posts.
+    let lead_fallback = if home_platform == "telegram" && !lead_owner.is_empty() {
+        launch.hub.owner_session().storage_key()
+    } else {
+        lead_fallback
+    };
     if ferryx_hub::autonomy::action_loop_enabled() {
         let action_pool = launch.hub.pool.clone();
         let (owner, fallback) = (lead_owner.clone(), lead_fallback.clone());
@@ -5743,13 +6422,33 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
             }
         }));
     }
+    // After the cutover (and on a fresh install) lane events run in the supervisor engine with
+    // its work tools, whatever chat platform is configured; before it the Slack loop below runs
+    // them. `system_work::lane_event_brain` picks exactly one per tick; with no engine (a hub
+    // without `FERRYX_HUB_MHC_SUPERVISOR`) it is always the Slack loop, and with no Slack loop
+    // it is always the engine.
     #[cfg(feature = "hub-slack")]
-    if let Some(config) = ferryx_hub::chat::slack_turn::installed() {
+    let slack_lanes = ferryx_hub::chat::slack_turn::installed();
+    #[cfg(not(feature = "hub-slack"))]
+    let slack_lanes: Option<()> = None;
+    let lanes = ferryx_hub::supervisor::system_work::LaneDispatch::new(mhc_supervisor.is_some())
+        .with_legacy_loop(slack_lanes.is_some());
+    if let Some(engine) = mhc_supervisor.clone() {
+        let pool = launch.hub.pool.clone();
+        let lanes = lanes.clone();
+        let (owner, fallback) = (lead_owner.clone(), lead_fallback.clone());
+        tasks.push(tokio::spawn(async move {
+            let lead = ferryx_hub::lanes::lead::resolve(&pool, &owner, &fallback).await;
+            ferryx_hub::supervisor::system_work::serve(pool, engine, lead, lanes).await;
+        }));
+    }
+    #[cfg(feature = "hub-slack")]
+    if let Some(config) = slack_lanes {
         let pool = launch.hub.pool.clone();
         let (owner, fallback) = (lead_owner, lead_fallback);
         tasks.push(tokio::spawn(async move {
             let lead = ferryx_hub::lanes::lead::resolve(&pool, &owner, &fallback).await;
-            ferryx_hub::chat::slack_turn::serve_lane_events(config, pool, lead).await;
+            ferryx_hub::chat::slack_turn::serve_lane_events(config, pool, lead, lanes).await;
         }));
     }
     tasks.push(tokio::spawn(ferryx_hub::owner_alert::serve_delivery(
@@ -5787,11 +6486,8 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         ferryx_hub::lane_pr_sync::SYNC_EVERY,
         publish_panel_lanes,
     )));
-    // omo's judge breaker alert reaches the owner through the owner alert sweep.
-    ferryx_hub::judge::install_alerts(
-        launch.hub.pool.clone(),
-        launch.hub.owner_session().storage_key(),
-    );
+    // The judge records its calls and breakers in the hub store; breakers never message the owner.
+    ferryx_hub::judge::install_pool(launch.hub.pool.clone());
     // omo's Full Disk Access owner DM, once per hub binary.
     {
         let pool = launch.hub.pool.clone();
@@ -5898,9 +6594,18 @@ fn home_dir() -> std::path::PathBuf {
     ferryx_hub::hub_env::home().unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
-fn serve_control(running: Arc<tokio::sync::Mutex<Option<Generation>>>, launch: HubLaunch) {
+/// Whether this daemon's hub control listener was started; it runs once and outlives a parked hub.
+#[cfg(unix)]
+static CONTROL_SERVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Serves `control.sock` for the hub, open or parked: `hub start` opens a parked hub first.
+/// Started once per daemon; a handover commit aborts it with the other hub tasks.
+fn serve_control() {
     #[cfg(unix)]
     {
+        if CONTROL_SERVED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let path = ferryx_hub::control::control_socket(&home_dir());
         let control = tokio::spawn(async move {
             let mut backoff = ferryx_hub::lifecycle::BindBackoff::default();
@@ -5922,9 +6627,6 @@ fn serve_control(running: Arc<tokio::sync::Mutex<Option<Generation>>>, launch: H
                         continue;
                     }
                 };
-                let running = Arc::clone(&running);
-                // A promotion may have reopened the hub on an imported database since bind.
-                let launch = supervisor_launch().unwrap_or_else(|| launch.clone());
                 tokio::spawn(async move {
                     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
                     let mut reader = tokio::io::BufReader::new(stream);
@@ -5934,122 +6636,9 @@ fn serve_control(running: Arc<tokio::sync::Mutex<Option<Generation>>>, launch: H
                     }
                     let parsed = ferryx_hub::control::parse_control(&line);
                     // Holder-only ops are refused on a standby before anything runs.
-                    if let Some(refusal) = parsed.as_ref().ok().and_then(standby_control_refusal) {
-                        let mut stream = reader.into_inner();
-                        let _ = stream.write_all(format!("{refusal}\n").as_bytes()).await;
-                        return;
-                    }
-                    let reply = match parsed {
-                        Ok(ferryx_hub::control::ControlOp::Stop) => {
-                            let persisted = ferryx_hub::control::mark_stopped(&launch.hub.pool).await;
-                            if persisted.is_ok() {
-                                crate::supervisor_checkpoint::shared().set_hub_stopped(true);
-                            }
-                            let previous = running.lock().await.take();
-                            if let Some(generation) = previous {
-                                generation.end().await;
-                            }
-                            // A holder's clean stop hands the supervisor on: the final
-                            // checkpoint first (the release records it), then the lease.
-                            let holder = lease_handle().filter(|handle| handle.current_fence() != 0 && handle.is_holder_now());
-                            if let (Ok(()), Some(handle)) = (&persisted, holder) {
-                                crate::supervisor_checkpoint::publish_then_release(
-                                    || publish_checkpoint(&launch),
-                                    || async move { handle.release().await.is_some_and(|role| !role.runs_hub()) },
-                                )
-                                .await;
-                            }
-                            match persisted {
-                                Ok(()) => "{\"status\":\"ok\",\"op\":\"stop\"}\n",
-                                Err(error) => {
-                                    tracing::warn!(%error, "hub stop was not persisted");
-                                    "{\"status\":\"failed\",\"error\":\"hub stop was not persisted\"}\n"
-                                }
-                            }
-                        }
-                        Ok(ferryx_hub::control::ControlOp::Start) if HUB_TASKS.is_retired() => {
-                            "{\"status\":\"failed\",\"error\":\"this daemon handed the hub over to its successor\"}\n"
-                        }
-                        Ok(ferryx_hub::control::ControlOp::Start) => match start_generation(&running, &launch).await {
-                            Ok(_) => "{\"status\":\"ok\",\"op\":\"start\"}\n",
-                            Err(HubStartError::HandedOver) => {
-                                "{\"status\":\"failed\",\"error\":\"this daemon handed the hub over to its successor\"}\n"
-                            }
-                            Err(error @ HubStartError::Standby { .. }) => {
-                                let mut stream = reader.into_inner();
-                                let _ = stream.write_all(format!("{}\n", standby_reply(&error)).as_bytes()).await;
-                                return;
-                            }
-                            Err(_) => "{\"status\":\"failed\",\"error\":\"hub start was not persisted\"}\n",
-                        },
-                        Ok(op @ (ferryx_hub::control::ControlOp::Cutover
-                        | ferryx_hub::control::ControlOp::Rollback
-                        | ferryx_hub::control::ControlOp::Intake)) => {
-                            use ferryx_hub::control::ControlOp;
-                            use ferryx_hub::supervisor::cutover;
-                            let pool = &launch.hub.pool;
-                            // The installed engine's health is the only capability evidence;
-                            // without an engine a cutover is refused (MHC_NOT_RUNNING).
-                            let health = ferryx_hub::meta::mhc_supervisor::installed().map(|engine| engine.health());
-                            let (name, result) = match op {
-                                ControlOp::Cutover => ("cutover", cutover::cutover(pool, health.as_ref()).await),
-                                ControlOp::Rollback => ("rollback", cutover::rollback(pool).await),
-                                _ => (
-                                    "intake",
-                                    cutover::installation_intake(pool)
-                                        .await
-                                        .map(|intake| cutover::Transition { intake, steps: Vec::new() })
-                                        .map_err(ferryx_hub::supervisor::SupervisorError::from),
-                                ),
-                            };
-                            let mut reply = ferryx_hub::control::intake_reply(name, result);
-                            if let (Some(fields), Some(health)) = (reply.as_object_mut(), health) {
-                                fields.insert("engine".into(), serde_json::to_value(health).unwrap_or(Value::Null));
-                            }
-                            if name != "intake" && reply["status"] == "ok" {
-                                crate::remote::server::agent_control_service::publish_supervisor_changed(
-                                    launch.server.remote_state(),
-                                    json!({ "intake": reply["intake"].clone() }),
-                                );
-                            }
-                            let mut stream = reader.into_inner();
-                            let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
-                            return;
-                        }
-                        Ok(ferryx_hub::control::ControlOp::Status) => {
-                            let running_now = running.lock().await.is_some();
-                            let lease = live_lease(Some(&launch.hub.pool)).await;
-                            let report = ferryx_hub::control::status_report(
-                                &launch.hub.pool,
-                                &live_hub(running_now, &launch.config, lease),
-                            )
-                            .await;
-                            let report = with_holder_pairing(report, holder_pairing_state(), holder_pairing_reason());
-                            let mut stream = reader.into_inner();
-                            let _ = stream.write_all(format!("{report}\n").as_bytes()).await;
-                            return;
-                        }
-                        Ok(ferryx_hub::control::ControlOp::ApproveRerun(problem)) => {
-                            let reply = ferryx_hub::control::approve_rerun_reply(problem).await;
-                            let mut stream = reader.into_inner();
-                            let _ = stream.write_all(reply.as_bytes()).await;
-                            return;
-                        }
-                        Ok(ferryx_hub::control::ControlOp::ReportStatus(id)) => {
-                            let reply = ferryx_hub::control::report_status_reply(&launch.hub.pool, id).await;
-                            let mut stream = reader.into_inner();
-                            let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
-                            return;
-                        }
-                        Ok(op @ (ferryx_hub::control::ControlOp::ReportAdopt(_)
-                        | ferryx_hub::control::ControlOp::ReportMutate(_)
-                        | ferryx_hub::control::ControlOp::Report(_))) => {
-                            let reply = report_control_reply(&launch, &op).await.unwrap_or(Value::Null);
-                            let mut stream = reader.into_inner();
-                            let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
-                            return;
-                        }
-                        Err(_) => "{\"status\":\"failed\",\"error\":\"expected stop, start, status, approve_rerun, cutover, rollback, or intake\"}\n",
+                    let reply = match parsed.as_ref().ok().and_then(standby_control_refusal) {
+                        Some(refusal) => format!("{refusal}\n"),
+                        None => control_reply(parsed).await,
                     };
                     let mut stream = reader.into_inner();
                     let _ = stream.write_all(reply.as_bytes()).await;
@@ -6058,10 +6647,155 @@ fn serve_control(running: Arc<tokio::sync::Mutex<Option<Generation>>>, launch: H
         });
         HUB_TASKS.track(&control);
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (running, launch);
+}
+
+/// The reply to a control line that names no known op.
+#[cfg(unix)]
+const CONTROL_USAGE: &str =
+    "{\"status\":\"failed\",\"error\":\"expected stop, start, status, approve_rerun, cutover, rollback, or intake\"}\n";
+
+/// The answer to one control line. A parked hub answers `stop` (it is stopped) and `status`
+/// without opening; every other op opens it first.
+#[cfg(unix)]
+async fn control_reply(
+    parsed: Result<ferryx_hub::control::ControlOp, ferryx_hub::error::HubError>,
+) -> String {
+    if hub_parked() {
+        match &parsed {
+            Ok(ferryx_hub::control::ControlOp::Stop) => return "{\"status\":\"ok\",\"op\":\"stop\"}\n".to_owned(),
+            Ok(ferryx_hub::control::ControlOp::Status) => return format!("{}\n", parked_status().await),
+            Ok(_) => ensure_open_now().await,
+            Err(_) => return CONTROL_USAGE.to_owned(),
+        }
     }
+    // A promotion may have reopened the hub on an imported database since the last line.
+    let (Some((_, running)), Some(launch)) = (supervisor_view(), supervisor_launch()) else {
+        return "{\"status\":\"failed\",\"error\":\"the hub is not open in this daemon\"}\n".to_owned();
+    };
+    let reply = match parsed {
+        Ok(ferryx_hub::control::ControlOp::Stop) => {
+            let persisted = ferryx_hub::control::mark_stopped(&launch.hub.pool).await;
+            if persisted.is_ok() {
+                crate::supervisor_checkpoint::shared().set_hub_stopped(true);
+            }
+            let previous = running.lock().await.take();
+            if let Some(generation) = previous {
+                generation.end().await;
+            }
+            // A holder's clean stop hands the supervisor on: the final
+            // checkpoint first (the release records it), then the lease.
+            let holder = lease_handle().filter(|handle| handle.current_fence() != 0 && handle.is_holder_now());
+            if let (Ok(()), Some(handle)) = (&persisted, holder) {
+                crate::supervisor_checkpoint::publish_then_release(
+                    || publish_checkpoint(&launch),
+                    || async move { handle.release().await.is_some_and(|role| !role.runs_hub()) },
+                )
+                .await;
+            }
+            match persisted {
+                Ok(()) => {
+                    // A stopped hub parks again: nothing but this listener stays open.
+                    park().await;
+                    "{\"status\":\"ok\",\"op\":\"stop\"}\n"
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "hub stop was not persisted");
+                    "{\"status\":\"failed\",\"error\":\"hub stop was not persisted\"}\n"
+                }
+            }
+        }
+        Ok(ferryx_hub::control::ControlOp::Start) if HUB_TASKS.is_retired() => {
+            "{\"status\":\"failed\",\"error\":\"this daemon handed the hub over to its successor\"}\n"
+        }
+        Ok(ferryx_hub::control::ControlOp::Start) => match start_generation(&running, &launch).await {
+            Ok(_) => "{\"status\":\"ok\",\"op\":\"start\"}\n",
+            Err(HubStartError::HandedOver) => {
+                "{\"status\":\"failed\",\"error\":\"this daemon handed the hub over to its successor\"}\n"
+            }
+            Err(error @ HubStartError::Standby { .. }) => {
+                return format!("{}\n", standby_reply(&error));
+            }
+            Err(_) => "{\"status\":\"failed\",\"error\":\"hub start was not persisted\"}\n",
+        },
+        Ok(op @ (ferryx_hub::control::ControlOp::Cutover
+        | ferryx_hub::control::ControlOp::Rollback
+        | ferryx_hub::control::ControlOp::Intake)) => {
+            use ferryx_hub::control::ControlOp;
+            use ferryx_hub::supervisor::cutover;
+            let pool = &launch.hub.pool;
+            // The installed engine's health is the only capability evidence;
+            // without an engine a cutover is refused (MHC_NOT_RUNNING).
+            let health = ferryx_hub::meta::mhc_supervisor::installed().map(|engine| engine.health());
+            let (name, result) = match op {
+                ControlOp::Cutover => ("cutover", cutover::cutover(pool, health.as_ref()).await),
+                ControlOp::Rollback => ("rollback", cutover::rollback(pool).await),
+                _ => (
+                    "intake",
+                    cutover::installation_intake(pool)
+                        .await
+                        .map(|intake| cutover::Transition { intake, steps: Vec::new() })
+                        .map_err(ferryx_hub::supervisor::SupervisorError::from),
+                ),
+            };
+            let mut reply = ferryx_hub::control::intake_reply(name, result);
+            if let (Some(fields), Some(health)) = (reply.as_object_mut(), health) {
+                fields.insert("engine".into(), serde_json::to_value(health).unwrap_or(Value::Null));
+            }
+            if name != "intake" && reply["status"] == "ok" {
+                crate::remote::server::agent_control_service::publish_supervisor_changed(
+                    launch.server.remote_state(),
+                    json!({ "intake": reply["intake"].clone() }),
+                );
+            }
+            return format!("{reply}\n");
+        }
+        Ok(ferryx_hub::control::ControlOp::Status) => {
+            let running_now = running.lock().await.is_some();
+            let lease = live_lease(Some(&launch.hub.pool)).await;
+            let telegram = telegram_setup(launch.config.owner_telegram_id.clone()).await;
+            let report = ferryx_hub::control::status_report(
+                &launch.hub.pool,
+                &live_hub(running_now, &launch.config, lease, &telegram),
+            )
+            .await;
+            let report = with_holder_pairing(report, holder_pairing_state(), holder_pairing_reason());
+            return format!("{report}\n");
+        }
+        Ok(ferryx_hub::control::ControlOp::ApproveRerun(problem)) => {
+            return ferryx_hub::control::approve_rerun_reply(problem).await;
+        }
+        Ok(ferryx_hub::control::ControlOp::ReportStatus(id)) => {
+            let reply = ferryx_hub::control::report_status_reply(&launch.hub.pool, id).await;
+            return format!("{reply}\n");
+        }
+        Ok(op @ (ferryx_hub::control::ControlOp::ReportAdopt(_)
+        | ferryx_hub::control::ControlOp::ReportMutate(_)
+        | ferryx_hub::control::ControlOp::Report(_))) => {
+            let reply = report_control_reply(&launch, &op).await.unwrap_or(Value::Null);
+            return format!("{reply}\n");
+        }
+        Err(_) => CONTROL_USAGE,
+    };
+    reply.to_owned()
+}
+
+/// `hub status` of a parked hub: the persisted state read on a connection closed again at
+/// once (a fresh install's empty state when there is no database), with no hub tasks running.
+#[cfg(unix)]
+async fn parked_status() -> Value {
+    let config = slot_get(&HUB_INPUTS).map(|inputs| inputs.config).unwrap_or_default();
+    let pool = match existing_pool(&hub_database(&config)).await {
+        Some(pool) => pool,
+        None => match ferryx_hub::storage::memory().await {
+            Ok(pool) => pool,
+            Err(error) => return json!({ "status": "failed", "error": format!("hub status was not read: {error}") }),
+        },
+    };
+    let lease = live_lease(Some(&pool)).await;
+    let telegram = telegram_setup(config.owner_telegram_id.clone()).await;
+    let report = ferryx_hub::control::status_report(&pool, &live_hub(false, &config, lease, &telegram)).await;
+    ferryx_hub::storage::close_fully(&pool).await;
+    with_holder_pairing(report, holder_pairing_state(), holder_pairing_reason())
 }
 
 /// A lane pane went Idle after a Working run: one turn settled. Lanes with a goal contract get
@@ -6890,6 +7624,85 @@ mod tests {
     }
 
     #[test]
+    fn run_now_parses_its_flags() {
+        let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            RunNow::parse(&args(&["nightly", "--json", "--started-by", "verifier:g1"])),
+            Some(RunNow { job: "nightly".into(), json: true, started_by: "verifier:g1".into() })
+        );
+        let plain = RunNow::parse(&args(&["nightly"])).unwrap();
+        assert_eq!(plain.started_by, "run-now");
+        assert!(!plain.json);
+        let line: Value = serde_json::from_str(plain.line().trim()).unwrap();
+        assert_eq!(line, json!({"id": "nightly", "startedBy": "run-now"}));
+        for bad in [&[][..], &["--json"][..], &["a", "b"][..], &["a", "--started-by"][..], &["a", "--force"][..]] {
+            assert_eq!(RunNow::parse(&args(bad)), None, "{bad:?}");
+        }
+        assert_eq!(hub_cron_cli(&args(&["run-now"])), 2);
+    }
+
+    #[test]
+    fn run_now_exits_zero_only_for_a_successful_receipt() {
+        let request = RunNow { job: "nightly".into(), json: true, started_by: "run-now".into() };
+        let receipt = |status: &str, error: Option<&str>, delivery: Option<&str>| {
+            json!({"job_id": "nightly", "run_id": "r1", "status": status, "output": "ok",
+                   "last_delivery_error": delivery, "error": error})
+            .to_string()
+        };
+        assert_eq!(report_run_now(&request, &receipt("succeeded", None, None)), 0);
+        assert_eq!(report_run_now(&request, &receipt("failed", Some("boom"), None)), 1);
+        assert_eq!(report_run_now(&request, &receipt("succeeded", None, Some("slack down"))), 1);
+        assert_eq!(report_run_now(&request, "not json"), 1);
+    }
+
+    /// A stub hub on a real run-now socket: it records the request line and answers `receipt`.
+    #[cfg(unix)]
+    fn stub_run_now_socket(receipt: &'static str) -> (tempfile::TempDir, std::path::PathBuf, std::thread::JoinHandle<String>) {
+        use std::io::{BufRead, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("cron-run-now.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let served = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            reader.get_mut().write_all(format!("{receipt}\n").as_bytes()).unwrap();
+            line
+        });
+        (dir, socket, served)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_now_over_the_socket_exits_by_the_receipt() {
+        let request = RunNow { job: "nightly".into(), json: true, started_by: "verifier:g1".into() };
+        let (_dir, socket, served) = stub_run_now_socket(
+            r#"{"job_id":"nightly","run_id":"r1","status":"succeeded","output":"ok","last_delivery_error":null,"error":null}"#,
+        );
+        let receipt = run_now_over_socket(&socket, &request).unwrap();
+        assert_eq!(report_run_now(&request, &receipt), 0);
+        let sent: Value = serde_json::from_str(served.join().unwrap().trim()).unwrap();
+        assert_eq!(sent, json!({"id": "nightly", "startedBy": "verifier:g1"}));
+        let (_dir, socket, served) = stub_run_now_socket(
+            r#"{"job_id":"nightly","run_id":"r2","status":"failed","output":null,"last_delivery_error":null,"error":"exit 3"}"#,
+        );
+        let receipt = run_now_over_socket(&socket, &request).unwrap();
+        assert_eq!(report_run_now(&request, &receipt), 1);
+        served.join().unwrap();
+    }
+
+    /// Without the unix socket the CLI runs the job in-process (its recorded caller is tested
+    /// in `ferryx_hub::schedule`); a missing database is a failure, never a silent success.
+    #[cfg(not(unix))]
+    #[test]
+    fn run_now_without_a_socket_needs_the_hub_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = RunNow { job: "nightly".into(), json: true, started_by: "verifier:g1".into() };
+        assert!(run_now_in_process(&dir.path().join("missing.sqlite"), &request).is_err());
+    }
+
+    #[test]
     fn approve_rerun_needs_a_numeric_problem_id() {
         assert_eq!(hub_cron_cli(&["approve-rerun".into(), "abc".into()]), 2);
         assert_eq!(hub_cron_cli(&["approve-rerun".into()]), 2);
@@ -7368,6 +8181,100 @@ mod tests {
         assert!(hint.contains("ferryx account login"), "{hint}");
     }
 
+    /// Telegram starts only with a bot token and the owner's numeric id; without a token it is
+    /// off whatever else is set.
+    #[test]
+    fn the_telegram_connector_starts_only_with_a_token_and_an_owner() {
+        assert_eq!(telegram_owner_to_serve(false, Some("42")), None);
+        assert_eq!(telegram_owner_to_serve(false, None), None);
+        assert_eq!(telegram_owner_to_serve(true, None), None);
+        assert_eq!(telegram_owner_to_serve(true, Some("@owner")), None);
+        assert_eq!(telegram_owner_to_serve(true, Some(" 42 ")).as_deref(), Some("42"));
+    }
+
+    /// `set-owner` writes the hub env file; the next generation reads it from disk, after the
+    /// daemon environment and before the config the daemon opened with.
+    #[test]
+    fn the_telegram_owner_is_read_fresh_in_the_hub_config_order() {
+        let file = std::collections::BTreeMap::from([(TELEGRAM_OWNER_KEY.to_owned(), "7".to_owned())]);
+        let empty = std::collections::BTreeMap::new();
+        assert_eq!(telegram_owner_now(Some("5".into()), &file, Some("9")).as_deref(), Some("5"));
+        assert_eq!(telegram_owner_now(None, &file, Some("9")).as_deref(), Some("7"));
+        assert_eq!(telegram_owner_now(Some("@me".into()), &empty, Some("9")).as_deref(), Some("9"));
+        assert_eq!(telegram_owner_now(None, &empty, None), None);
+    }
+
+    /// `hub status` reports Telegram as not configured without a token, and raises no Telegram
+    /// problem for it; a configured token is reported only by a build with the connector.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hub_status_reports_telegram_unconfigured_without_a_token() {
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let config = HubConfig::default();
+        let setup = TelegramSetup { token: false, owner: Some("42".into()) };
+        let live = live_hub(true, &config, ferryx_hub::control::LiveLease::default(), &setup);
+        assert!(!live.telegram_configured);
+        assert!(live.telegram_owner);
+        let report = ferryx_hub::control::status_report(&pool, &live).await;
+        assert_eq!(report["telegram"]["configured"], false, "{report}");
+        assert_eq!(report["telegram"]["uncertain_outbox"], 0);
+        assert!(!report["problems"].to_string().to_lowercase().contains("telegram"), "{report}");
+        let with_token = live_hub(
+            true,
+            &HubConfig::default(),
+            ferryx_hub::control::LiveLease::default(),
+            &TelegramSetup { token: true, owner: None },
+        );
+        assert_eq!(with_token.telegram_configured, cfg!(feature = "hub-telegram"));
+        assert!(!with_token.telegram_owner);
+        assert_eq!(with_token.telegram.is_some(), cfg!(feature = "hub-telegram"));
+    }
+
+    /// The app's snapshot carries no Telegram object without a token; with one it shows the
+    /// connector state and the held-row count (counted by the hub crate's tests).
+    #[tokio::test]
+    async fn the_snapshot_shows_telegram_only_when_a_token_is_set() {
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let off = TelegramSetup { token: false, owner: Some("42".into()) };
+        assert!(snapshot_telegram(&pool, &off).await.is_null());
+        let shown = snapshot_telegram(&pool, &TelegramSetup { token: true, owner: None }).await;
+        assert_eq!(shown["configured"], true);
+        assert_eq!(shown["owner"], false);
+        assert_eq!(shown["uncertainOutbox"], 0);
+        assert!(shown["running"].is_boolean() && shown["owner"].is_boolean(), "{shown}");
+        assert!(shown["conflict"].is_null() || shown["conflict"].is_string());
+    }
+
+    /// `ferryx hub telegram set-token` stores only a bot-token-shaped value, in the private hub
+    /// secret file, and never quotes it in an error; `set-owner` takes only a numeric id.
+    #[test]
+    fn telegram_setup_stores_the_token_as_a_hub_secret_and_the_owner_in_the_env_file() {
+        let home = tempfile::tempdir().unwrap();
+        let fake = "123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        for bad in ["", "   ", "4242", "123:short-secret-value!"] {
+            let error = store_telegram_token(bad, home.path()).unwrap_err();
+            if !bad.trim().is_empty() {
+                assert!(!error.contains(bad.trim()), "the error quotes the value: {error}");
+            }
+        }
+        assert!(!home.path().join(".ferryx/hub/secrets/telegram-bot-token").exists());
+        let path = store_telegram_token(&format!(" {fake}\n"), home.path()).unwrap();
+        assert_eq!(path, home.path().join(".ferryx/hub/secrets/telegram-bot-token"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), fake);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(telegram_owner_entries("@owner", false).is_err());
+        assert_eq!(
+            telegram_owner_entries(" 42 ", false).unwrap(),
+            std::collections::BTreeMap::from([("FERRYX_HUB_TELEGRAM_OWNER".to_owned(), "42".to_owned())])
+        );
+        let home_entries = telegram_owner_entries("42", true).unwrap();
+        assert_eq!(home_entries["OMON_HOME_PLATFORM"], "telegram");
+    }
+
     /// The production Slack and Discord spawns wait out the lease's takeover wait before their
     /// task runs.
     #[tokio::test(start_paused = true)]
@@ -7401,11 +8308,18 @@ mod tests {
             discord_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             tokio::time::Instant::now()
         });
+        let telegram = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let telegram_flag = Arc::clone(&telegram);
+        let telegram_task = spawn_telegram_poller(async move {
+            telegram_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::Instant::now()
+        });
         set_lease_gate(None);
         tokio::time::sleep(std::time::Duration::from_secs(94)).await;
         assert!(!slack.load(std::sync::atomic::Ordering::SeqCst), "slack connected before the old deadline");
         assert!(!discord.load(std::sync::atomic::Ordering::SeqCst), "discord connected before the old deadline");
-        for (name, task) in [("slack", slack_task), ("discord", discord_task)] {
+        assert!(!telegram.load(std::sync::atomic::Ordering::SeqCst), "telegram polled before the old deadline");
+        for (name, task) in [("slack", slack_task), ("discord", discord_task), ("telegram", telegram_task)] {
             let at = task.await.unwrap();
             assert!(at - started >= std::time::Duration::from_secs(95), "{name} connected after {:?}", at - started);
         }
@@ -7667,6 +8581,126 @@ mod tests {
             tasks: Vec::new(),
             mhc_supervisor: None,
         }
+    }
+
+    /// A parked daemon reads the persisted stop on a connection it closes again, and never
+    /// creates a hub database to do it.
+    #[tokio::test]
+    async fn the_stored_stop_is_read_without_opening_the_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("hub.sqlite");
+        assert!(stored_stop(&database).await, "no database is a fresh install, stopped");
+        assert!(!database.exists(), "reading the flag created no database");
+        let pool = ferryx_hub::storage::connect(&database).await.unwrap();
+        ferryx_hub::control::clear_stopped(&pool).await.unwrap();
+        assert!(!stored_stop(&database).await, "hub start persisted");
+        ferryx_hub::control::mark_stopped(&pool).await.unwrap();
+        assert!(stored_stop(&database).await, "hub stop persisted");
+        ferryx_hub::storage::close_fully(&pool).await;
+    }
+
+    #[test]
+    fn only_an_enrolled_machine_that_may_share_its_account_follows_a_holder() {
+        use crate::daemon::supervisor_lease_role::PersistedLease;
+        let alone = PersistedLease { account_machine_count: Some(1), ..PersistedLease::default() };
+        let shared = PersistedLease { account_machine_count: Some(2), ..PersistedLease::default() };
+        assert!(!follows_holder(&BootLeaseFacts { enrolled: false, persisted: Some(shared.clone()) }));
+        assert!(!follows_holder(&BootLeaseFacts { enrolled: true, persisted: Some(alone) }));
+        assert!(follows_holder(&BootLeaseFacts { enrolled: true, persisted: Some(shared) }));
+        assert!(follows_holder(&BootLeaseFacts { enrolled: true, persisted: None }), "unknown account size");
+    }
+
+    /// An opener that counts its calls and publishes `launch` as the open hub.
+    fn counting_open(
+        launch: &HubLaunch,
+        opens: &Arc<std::sync::atomic::AtomicUsize>,
+        result: Result<(), String>,
+    ) -> impl FnOnce(Arc<DaemonServer>, HubConfig) -> std::future::Ready<Result<(), String>> {
+        let (launch, opens) = (launch.clone(), Arc::clone(opens));
+        move |_server, _config| {
+            opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if result.is_ok() {
+                publish_hub(&launch, &Arc::new(tokio::sync::Mutex::new(None)));
+            }
+            std::future::ready(result)
+        }
+    }
+
+    fn inputs_of(launch: &HubLaunch) -> HubInputs {
+        HubInputs { server: Arc::clone(&launch.server), config: launch.config.clone() }
+    }
+
+    /// The boot race: a supervisor surface that arrives while the boot still reads its lease
+    /// facts sees the hub parked, but waits behind the boot decision and finds the hub open, so
+    /// the hub (its publisher and lease client) is opened exactly once.
+    #[tokio::test]
+    async fn a_surface_during_the_boot_decision_never_opens_the_hub_a_second_time() {
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let effects = CountingEffects::new();
+        let (launch, _control) = test_launch(pool, HubConfig::default(), &effects);
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reading = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        // A stopped hub on an enrolled machine that may share its account opens at boot.
+        let facts = {
+            let (reading, release) = (Arc::clone(&reading), Arc::clone(&release));
+            move || async move {
+                reading.notify_one();
+                release.notified().await;
+                BootLeaseFacts { enrolled: true, persisted: None }
+            }
+        };
+        let booting = tokio::spawn(boot(inputs_of(&launch), true, facts, counting_open(&launch, &opens, Ok(()))));
+        reading.notified().await;
+        assert!(hub_parked(), "the window: the inputs are published and no hub is open yet");
+        let surface = tokio::spawn(ensure_open_with(false, counting_open(&launch, &opens, Ok(()))));
+        // One turn of this (current-thread) runtime lets the surface reach the transition lock.
+        tokio::task::yield_now().await;
+        assert!(!surface.is_finished(), "the surface waits for the boot decision");
+        release.notify_one();
+        booting.await.unwrap().unwrap();
+        surface.await.unwrap();
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1, "the hub was opened once");
+        assert!(supervisor_view().is_some() && !hub_parked());
+        slot_set(&SUPERVISOR_VIEW, None);
+        slot_set(&SUPERVISOR_LAUNCH, None);
+        slot_set(&HUB_INPUTS, None);
+    }
+
+    /// A parked hub whose open failed is not reopened by every GUI poll: surfaces wait out
+    /// [`OPEN_RETRY_AFTER`], while `hub start` retries at once. The clock stays real (a paused
+    /// clock times out the in-memory pool's acquire); the backoff is passed by backdating the
+    /// recorded failure.
+    #[tokio::test]
+    async fn a_failed_open_is_retried_by_surfaces_only_after_the_backoff() {
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let effects = CountingEffects::new();
+        let (launch, _control) = test_launch(pool, HubConfig::default(), &effects);
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        slot_set(&HUB_INPUTS, Some(inputs_of(&launch)));
+        let count = || opens.load(std::sync::atomic::Ordering::SeqCst);
+        ensure_open_with(false, counting_open(&launch, &opens, Err("broken".into()))).await;
+        assert_eq!(count(), 1);
+        ensure_open_with(false, counting_open(&launch, &opens, Err("broken".into()))).await;
+        assert_eq!(count(), 1, "a poll right after the failure does not open again");
+        ensure_open_with(true, counting_open(&launch, &opens, Err("broken".into()))).await;
+        assert_eq!(count(), 2, "hub start retries at once");
+        slot_set(&OPEN_FAILED_AT, Some(tokio::time::Instant::now() - OPEN_RETRY_AFTER));
+        ensure_open_with(false, counting_open(&launch, &opens, Ok(()))).await;
+        assert_eq!(count(), 3, "after the backoff a surface opens it");
+        assert!(slot_get(&OPEN_FAILED_AT).is_none() && !hub_parked());
+        slot_set(&SUPERVISOR_VIEW, None);
+        slot_set(&SUPERVISOR_LAUNCH, None);
+        slot_set(&HUB_INPUTS, None);
+    }
+
+    /// Without a `start`, nothing is parked: the surfaces answer as before (no hub here).
+    #[tokio::test]
+    async fn a_daemon_that_never_started_the_hub_parks_nothing() {
+        assert!(!hub_parked());
+        ensure_open().await;
+        assert!(supervisor_view().is_none());
+        assert!(!supervisor_available());
     }
 
     #[tokio::test]
@@ -8143,6 +9177,66 @@ mod tests {
             effects: effects.clone(),
         };
         (launch, control)
+    }
+
+    /// A hub generation polls Telegram with one connector only when a token and the owner are
+    /// set; its end stops that poller before the next generation starts the next one. The Bot
+    /// API stand-in holds every `getUpdates` open, so each live poller has exactly one call in
+    /// flight and a second poller would show as a second call.
+    #[cfg(feature = "hub-telegram")]
+    #[tokio::test]
+    async fn one_telegram_poller_runs_per_generation_and_none_without_a_token() {
+        const TOKEN: &str = "123456:stub-token";
+        let (polls, mut polled) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let app = axum::Router::new().route(
+            "/{bot}/{method}",
+            axum::routing::post(
+                move |axum::extract::Path((bot, method)): axum::extract::Path<(String, String)>| {
+                    let polls = polls.clone();
+                    async move {
+                        if method == "getUpdates" {
+                            let _ = polls.send(bot);
+                            std::future::pending::<()>().await;
+                        }
+                        axum::Json(json!({ "ok": true, "result": true }))
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let (launch, _) = test_launch(pool, HubConfig::default(), &CountingEffects::new());
+        let no_token = TelegramSetup { token: false, owner: Some("4242".into()) };
+        assert!(telegram_connector(&launch, &no_token).is_none(), "no token, no poller");
+        let no_owner = TelegramSetup { token: true, owner: None };
+        assert!(telegram_connector(&launch, &no_owner).is_none(), "no owner, no poller");
+
+        let setup = TelegramSetup { token: true, owner: Some("4242".into()) };
+        for generation in 1..=2 {
+            let telegram = telegram_connector(&launch, &setup).expect("a token and an owner start Telegram");
+            let poller = spawn_telegram_poller(ferryx_hub::chat::telegram::with_test_api(
+                base.clone(),
+                TOKEN.to_owned(),
+                telegram.serve(),
+            ));
+            let running = Generation { tasks: vec![poller], mhc_supervisor: None };
+            let bot = tokio::time::timeout(std::time::Duration::from_secs(30), polled.recv())
+                .await
+                .unwrap_or_else(|_| panic!("generation {generation} never polled"))
+                .expect("the stand-in is serving");
+            assert_eq!(bot, format!("bot{TOKEN}"));
+            assert!(polled.try_recv().is_err(), "generation {generation} polls with more than one poller");
+            assert!(ferryx_hub::chat::telegram::connector_status().running);
+            running.end().await;
+            assert!(
+                !ferryx_hub::chat::telegram::connector_status().running,
+                "generation {generation}'s end left its poller running"
+            );
+        }
+        assert!(polled.try_recv().is_err(), "a poller outlived its generation");
     }
 
     /// A config that arms the supervisor pane, so a start that got past the gate would launch it.

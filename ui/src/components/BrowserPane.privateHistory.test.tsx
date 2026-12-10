@@ -41,6 +41,10 @@ const browserMocks = vi.hoisted(() => ({
   setBrowserVisible: vi.fn(async () => undefined),
   onBrowserShortcutRequested: vi.fn(async () => () => undefined),
   onBrowserDownloadRequested: vi.fn(async () => () => undefined),
+  onBrowserChallenge: vi.fn(async () => () => undefined),
+  onBrowserChallengeClosed: vi.fn(async () => () => undefined),
+  onBrowserStateChanged: vi.fn(async () => () => undefined),
+  onBrowserEngineCrashed: vi.fn(async () => () => undefined),
   onBrowserDownloadUpdated: vi.fn(async () => () => undefined),
   extractBrowserErrorCode: vi.fn((err: unknown) => String((err as { code?: unknown })?.code ?? "UNKNOWN_ERROR")),
   findBrowser: vi.fn(),
@@ -48,13 +52,25 @@ const browserMocks = vi.hoisted(() => ({
   downloadBrowserUrl: vi.fn(),
   focusBrowser: vi.fn(async () => undefined),
   openExternalUrl: vi.fn(),
+  listBrowsers: vi.fn(async () => [
+    { browserId: "browser-1", url: "https://example.com/start", title: null, profileId: "default" },
+    { browserId: "browser-remote", url: "https://remote.example/", title: "Remote", profileId: "remote" },
+    { browserId: "browser-private", url: "https://private.example/", title: "Private", profileId: "private" },
+  ]),
 }));
+
+const toolbarState = vi.hoisted(() => ({ openTabs: null as null | Array<{ browserId: string }> }));
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: eventMocks.listen }));
 vi.mock("./BrowserPermissionPrompt", () => ({ BrowserPermissionPrompts: () => null, BrowserMediaCaptureIndicator: () => null }));
 vi.mock("./BrowserVaultBar", () => ({ BrowserVaultBar: () => null }));
 vi.mock("../lib/browserTauri", () => browserMocks);
-vi.mock("./BrowserToolbar", () => ({ BrowserToolbar: () => <div data-testid="browser-toolbar" /> }));
+vi.mock("./BrowserToolbar", () => ({
+  BrowserToolbar: ({ openTabs }: { openTabs?: Array<{ browserId: string }> }) => {
+    toolbarState.openTabs = openTabs ?? null;
+    return <div data-testid="browser-toolbar" />;
+  },
+}));
 
 const tab: BrowserTab = {
   kind: "browser",
@@ -128,5 +144,25 @@ describe("BrowserPane history privacy", () => {
     emitSettledLoad("https://example.com/public-page");
 
     expect(loadBrowserHistory()).toEqual([]);
+  });
+});
+
+// Remote-host tabs are private like the private profile: they are never offered as
+// "switch to tab" rows in another pane, and a remote pane sees every open tab.
+describe("BrowserPane open-tab suggestions", () => {
+  it("hides remote and private tabs from a default-profile pane", async () => {
+    toolbarState.openTabs = null;
+    render(<BrowserPane tab={{ ...tab, profileId: DEFAULT_BROWSER_PROFILE.id }} onNavigate={() => undefined} onReload={() => undefined} />);
+    await waitFor(() => expect(toolbarState.openTabs?.map((row) => row.browserId)).toEqual(["browser-1"]));
+  });
+
+  it("treats a profileId remote pane as private and offers it every open tab", async () => {
+    toolbarState.openTabs = null;
+    render(<BrowserPane tab={{ ...tab, profileId: "remote" }} onNavigate={() => undefined} onReload={() => undefined} />);
+    await waitFor(() => expect(toolbarState.openTabs?.map((row) => row.browserId)).toEqual([
+      "browser-1",
+      "browser-remote",
+      "browser-private",
+    ]));
   });
 });

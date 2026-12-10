@@ -3,7 +3,10 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   SHORTCUTS,
+  isBrowserModeBlockedByModal,
   isMacShortcutPlatform,
+  routeNativeBrowserModeShortcut,
+  NATIVE_BROWSER_MODE_SWALLOW,
   shortcutAliasesLabels,
   shortcutLabel,
   useShortcuts,
@@ -413,6 +416,69 @@ describe("shortcut registry", () => {
     input.remove();
   });
 
+  // F_theme r8 new 2 / r9: in Browser mode Ctrl+T/W reach Maho from the omnibox or Command Bar
+  // (marked `data-maho-tab-chords`), as in a browser. Any other app field types the chord, and
+  // Worktrees mode keeps skipping both.
+  it("lets Ctrl+T and Ctrl+W through only from a tab-chord field in Browser mode", () => {
+    const surface = document.createElement("div");
+    surface.setAttribute("data-maho-tab-chords", "");
+    const omnibox = document.createElement("input");
+    surface.appendChild(omnibox);
+    const settingsField = document.createElement("input");
+    document.body.append(surface, settingsField);
+    try {
+      for (const browserMode of [true, false]) {
+        const handlers = { "tab.newTerminal": vi.fn(), "tab.close": vi.fn(), "tab.newBrowser": vi.fn() };
+        const { unmount } = renderHook(() => useShortcuts(handlers, { isMac: false, browserMode }));
+        const t = new KeyboardEvent("keydown", { key: "t", ctrlKey: true, bubbles: true, cancelable: true });
+        omnibox.dispatchEvent(t);
+        fireEvent.keyDown(omnibox, { key: "w", ctrlKey: true });
+        fireEvent.keyDown(omnibox, { key: "b", ctrlKey: true, shiftKey: true });
+        const calls = browserMode ? 1 : 0;
+        expect(handlers["tab.newTerminal"]).toHaveBeenCalledTimes(calls);
+        expect(handlers["tab.close"]).toHaveBeenCalledTimes(calls);
+        expect(t.defaultPrevented).toBe(browserMode);
+        // Only the two Browser-mode tab chords are exempt.
+        expect(handlers["tab.newBrowser"]).not.toHaveBeenCalled();
+
+        // An unmarked app field (Settings, Create Space, Space rename) keeps the chord.
+        const typed = new KeyboardEvent("keydown", { key: "w", ctrlKey: true, bubbles: true, cancelable: true });
+        settingsField.dispatchEvent(typed);
+        fireEvent.keyDown(settingsField, { key: "t", ctrlKey: true });
+        expect(handlers["tab.close"]).toHaveBeenCalledTimes(calls);
+        expect(handlers["tab.newTerminal"]).toHaveBeenCalledTimes(calls);
+        expect(typed.defaultPrevented).toBe(false);
+        unmount();
+      }
+    } finally {
+      surface.remove();
+      settingsField.remove();
+    }
+  });
+
+  it("treats any visible dialog except a tab-chord surface as a modal over Browser mode", () => {
+    expect(isBrowserModeBlockedByModal()).toBe(false);
+    const commandBar = document.createElement("div");
+    commandBar.setAttribute("role", "dialog");
+    commandBar.setAttribute("data-maho-tab-chords", "");
+    document.body.appendChild(commandBar);
+    try {
+      expect(isBrowserModeBlockedByModal()).toBe(false);
+      const settings = document.createElement("div");
+      settings.setAttribute("role", "dialog");
+      document.body.appendChild(settings);
+      expect(isBrowserModeBlockedByModal()).toBe(true);
+      settings.setAttribute("aria-hidden", "true");
+      expect(isBrowserModeBlockedByModal()).toBe(false);
+      settings.removeAttribute("aria-hidden");
+      settings.setAttribute("role", "alertdialog");
+      expect(isBrowserModeBlockedByModal()).toBe(true);
+      settings.remove();
+    } finally {
+      commandBar.remove();
+    }
+  });
+
   it("ignores chords typed into the shortcut recorder", () => {
     const handlers = { "settings.toggle": vi.fn() };
     renderHook(() => useShortcuts(handlers, { isMac: false }));
@@ -809,5 +875,41 @@ describe("macOS platform detection", () => {
     expect(
       withPlatformSignals(MAC_PLATFORM, MAC_USER_AGENT, undefined, () => shortcutLabel("tab.newTerminal")),
     ).toBe("⌘T");
+  });
+});
+
+describe("routeNativeBrowserModeShortcut", () => {
+  it("maps page-focused tab chords to Maho actions in Browser mode", () => {
+    expect(routeNativeBrowserModeShortcut("tab-close", "browser")).toBe("close-tab");
+    expect(routeNativeBrowserModeShortcut("tab-new-browser", "browser")).toBe("new-tab");
+    expect(routeNativeBrowserModeShortcut("tab-next", "browser")).toBe("switcher-next");
+    expect(routeNativeBrowserModeShortcut("tab-previous", "browser")).toBe("switcher-prev");
+    expect(routeNativeBrowserModeShortcut("tab-cycle-next", "browser")).toBe("cycle-next");
+    expect(routeNativeBrowserModeShortcut("tab-cycle-previous", "browser")).toBe("cycle-prev");
+    expect(routeNativeBrowserModeShortcut("tab-cycle-next", "worktrees")).toBeNull();
+    expect(routeNativeBrowserModeShortcut("focus-address", "browser")).toBe("command-bar");
+  });
+
+  it("swallows worktree-layout actions in Browser mode so the hidden layout never changes", () => {
+    for (const action of ["split-right", "split-down", "tab-new-terminal"]) {
+      expect(routeNativeBrowserModeShortcut(action, "browser")).toBe(NATIVE_BROWSER_MODE_SWALLOW);
+      expect(routeNativeBrowserModeShortcut(action, "worktrees")).toBeNull();
+    }
+    expect(routeNativeBrowserModeShortcut("tab-select-0", "browser")).toBeNull();
+  });
+
+  // F_theme r7 cell 4: tab.select N in Browser mode activates Maho tab N.
+  it("maps page-focused tab-select-N to the Maho select-N action in Browser mode", () => {
+    expect(routeNativeBrowserModeShortcut("tab-select-1", "browser")).toBe("select-1");
+    expect(routeNativeBrowserModeShortcut("tab-select-9", "browser")).toBe("select-9");
+    expect(routeNativeBrowserModeShortcut("tab-select-2", "worktrees")).toBeNull();
+  });
+
+  it("leaves other actions and other modes to the worktree handlers", () => {
+    expect(routeNativeBrowserModeShortcut("reload", "browser")).toBeNull();
+    expect(routeNativeBrowserModeShortcut("toString", "browser")).toBeNull();
+    for (const mode of ["worktrees", "supervisor", "remoteDesktop"] as const) {
+      expect(routeNativeBrowserModeShortcut("tab-close", mode)).toBeNull();
+    }
   });
 });

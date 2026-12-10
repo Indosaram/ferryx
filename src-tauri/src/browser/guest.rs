@@ -309,13 +309,57 @@ const BRIDGE_SCRIPT_TEMPLATE: &str = r#"
     return false;
   };
 
-  // Host-controlled JS Dialog interception (alert, confirm, prompt)
+  // Host-controlled JS Dialog interception (alert, confirm, prompt). Until an agent sets a
+  // policy or arms a next action, the default `passthrough` policy calls the page's own dialog
+  // so the person answers it, and only records what they chose (handled: false, action:
+  // 'native'). This script runs at document start, so these originals are still pristine.
   const dialogHistory = (window.__FERRYX_BROWSER_DIALOGS__ = window.__FERRYX_BROWSER_DIALOGS__ || []);
   const dialogState = (window.__FERRYX_DIALOG_STATE__ = window.__FERRYX_DIALOG_STATE__ || {
-    policy: 'auto-dismiss',
+    policy: 'passthrough',
     pending: null,
     nextAction: null,
   });
+  // Tauri's dialog plugin injects an init script into every webview, ahead of this one, that
+  // replaces window.alert and window.confirm with `plugin:dialog` IPC calls a guest page may not
+  // make: they would show nothing and block nothing. Then the engine's own function comes from a
+  // fresh about:blank frame. It is called while that frame is still attached (a detached frame's
+  // dialog may do nothing) and with this window as receiver, so the dialog belongs to the page.
+  // On Windows plugin scripts also run in subframes, so the frame's function is checked too.
+  const isEngineDialog = (fn) => {
+    if (typeof fn !== 'function') return false;
+    try {
+      const source = Function.prototype.toString.call(fn);
+      return !source.includes('plugin:dialog|') && !source.includes('recordDialog(');
+    } catch (_) {
+      return false;
+    }
+  };
+  // Returns { shown, answer }: shown is false when no engine dialog could be reached at all.
+  const viaFreshFrame = (name, args) => {
+    const root = document.documentElement;
+    if (!root) return { shown: false, answer: undefined };
+    const frame = document.createElement('iframe');
+    frame.style.display = 'none';
+    try {
+      root.appendChild(frame);
+      const fn = frame.contentWindow && frame.contentWindow[name];
+      return isEngineDialog(fn) ? { shown: true, answer: fn.apply(window, args) } : { shown: false, answer: undefined };
+    } finally {
+      frame.remove();
+    }
+  };
+  const pageDialogs = {
+    alert: isEngineDialog(window.alert) ? window.alert.bind(window) : null,
+    confirm: isEngineDialog(window.confirm) ? window.confirm.bind(window) : null,
+    prompt: isEngineDialog(window.prompt) ? window.prompt.bind(window) : null,
+  };
+  const nativeDialog = (name, args) =>
+    pageDialogs[name] ? { shown: true, answer: pageDialogs[name](...args) } : viaFreshFrame(name, args);
+  const nativeDialogs = {
+    alert: (message) => nativeDialog('alert', [message]),
+    confirm: (message) => nativeDialog('confirm', [message]),
+    prompt: (message, defaultValue) => nativeDialog('prompt', [message, defaultValue]),
+  };
 
   const recordDialog = (type, message, defaultValue) => {
     const entry = {
@@ -330,6 +374,30 @@ const BRIDGE_SCRIPT_TEMPLATE: &str = r#"
     };
 
     const next = dialogState.nextAction;
+    if (!(next && next.action) && dialogState.policy === 'passthrough') {
+      const original = nativeDialogs[type];
+      // The native dialog blocks this page's script until the person answers it, so the host
+      // hears about it first: an agent call that times out meanwhile can say why.
+      postDialogReport({ open: true, type: entry.type, message: entry.message.slice(0, 1024) });
+      let outcome = { shown: false, answer: undefined };
+      try {
+        if (original) outcome = type === 'prompt' ? original(message, defaultValue) : original(message);
+      } finally {
+        postDialogReport({ open: false });
+      }
+      const answer = outcome.answer;
+      // No engine dialog reachable: say so instead of recording an answer nobody gave.
+      entry.handled = !outcome.shown;
+      entry.action = outcome.shown ? 'native' : 'unavailable';
+      entry.result = answer === undefined || answer === null ? null : String(answer);
+      dialogHistory.push(entry);
+      if (dialogHistory.length > 100) dialogHistory.shift();
+      if (outcome.shown) pushConsoleEntry('info', '[dialog:' + type + '] ' + entry.message + ' -> native');
+      else pushConsoleEntry('warn', '[dialog:' + type + '] ' + entry.message + ' -> not shown: the engine dialog is unreachable');
+      if (type === 'confirm') return answer === true;
+      if (type === 'prompt') return answer === undefined ? null : answer;
+      return undefined;
+    }
     dialogState.nextAction = null;
 
     if (next && next.action) {
@@ -349,7 +417,7 @@ const BRIDGE_SCRIPT_TEMPLATE: &str = r#"
       else if (type === 'prompt') entry.result = defaultValue ? String(defaultValue) : '';
       else entry.result = 'ok';
     } else {
-      // default: auto-dismiss policy
+      // auto-dismiss policy
       entry.action = 'dismiss';
       if (type === 'confirm') entry.result = 'false';
       else if (type === 'prompt') entry.result = null;
@@ -443,6 +511,34 @@ const BRIDGE_SCRIPT_TEMPLATE: &str = r#"
   const postMedia = (report) => {
     postIntent({ op: 'media', report });
   };
+  // Dialog reports are signed with one-time tokens, because page script sees every intent's
+  // text and could otherwise forge one. The tokens reach the broker in one hello sent while
+  // the document is still starting, before any page script can listen. Both scripts run at
+  // document start in either order: a broker installed first answers this script's hello
+  // with `ferryx-dialog-bound`; a broker installed second asks with
+  // `ferryx-dialog-hello-request`. Either way the hello has gone out before page script runs,
+  // and it is never sent again, so a page that dispatches either event learns nothing. A
+  // report spends the next token, so the page only ever sees spent ones.
+  const dialogTokens = [];
+  try {
+    const words = new Uint32Array(512);
+    crypto.getRandomValues(words);
+    for (let i = 0; i < words.length; i += 2) dialogTokens.push(words[i].toString(36) + '.' + words[i + 1].toString(36));
+  } catch (error) {
+    reportBridgeFailure('could not create the dialog report tokens', error);
+  }
+  let dialogHelloDone = false;
+  addDocumentListener('ferryx-dialog-bound', () => { dialogHelloDone = true; });
+  addDocumentListener('ferryx-dialog-hello-request', () => {
+    if (dialogHelloDone) return;
+    dialogHelloDone = true;
+    if (dialogTokens.length) postIntent({ op: 'dialogHello', tokens: dialogTokens.slice() });
+  });
+  if (dialogTokens.length) postIntent({ op: 'dialogHello', tokens: dialogTokens.slice() });
+  const postDialogReport = (report) => {
+    const token = dialogTokens.shift();
+    if (token) postIntent({ op: 'dialog', token, ...report });
+  };
   // The route must never be reachable from page script; it is kept in this closure.
 
   // OAuth popups are host-created browser tabs, so a popup's callback has to travel
@@ -500,6 +596,9 @@ __FERRYX_WINDOW_CLOSE_BODY__
   const requestOpen = (url, handleId, name) => {
     postIntent({ op: 'open', url, handle: handleId });
     if (nativeOpenAlongsideIntent) {
+      // Tells the host the native new-window request that follows is this page's window.open,
+      // so only that tab gets a window.opener (a context-menu or iframe _blank tab gets none).
+      postIntent({ op: 'scriptedOpen', url });
       try {
         originalOpen(url, typeof name === 'string' ? name : '_blank');
       } catch (error) {
@@ -667,6 +766,33 @@ __FERRYX_WINDOW_CLOSE_BODY__
   // Now Playing: the page's own media-session metadata and its dominant <audio>/<video>, pushed
   // at most twice a second and only on change. A page with no media sends nothing at all.
   __FERRYX_MEDIA_REPORTER__
+
+  // A page's geolocation PERMISSION_DENIED error goes to the host as a data-free intent, so a
+  // refusal the OS made without asking (macOS WKWebView has no location delegate) is explained
+  // to the user. The host decides whether the denial means that; the page's callback still runs.
+  // A watchPosition keeps failing on every update, so one refusal is reported per page load.
+  try {
+    const geolocation = typeof navigator !== 'undefined' ? navigator.geolocation : null;
+    if (geolocation) {
+      let deniedReported = false;
+      const reportDenied = (onError) => function (error) {
+        if (error && error.code === 1 && !deniedReported) {
+          deniedReported = true;
+          postIntent({ op: 'geolocationDenied' });
+        }
+        if (typeof onError === 'function') return onError.call(this, error);
+      };
+      ['getCurrentPosition', 'watchPosition'].forEach((name) => {
+        const original = geolocation[name];
+        if (typeof original !== 'function') return;
+        geolocation[name] = function (onSuccess, onError, options) {
+          return original.call(this, onSuccess, reportDenied(onError), options);
+        };
+      });
+    }
+  } catch (error) {
+    reportBridgeFailure('could not watch geolocation refusals', error);
+  }
 })();
 "#;
 
@@ -724,7 +850,7 @@ pub fn build_dialog_arm_script(action: &str, prompt_text: Option<&str>) -> Strin
     let prompt_json = serde_json::to_string(&prompt_text).unwrap_or_else(|_| "null".into());
     format!(
         r#"(() => {{
-  const state = (window.__FERRYX_DIALOG_STATE__ = window.__FERRYX_DIALOG_STATE__ || {{ policy: 'auto-dismiss', pending: null, nextAction: null }});
+  const state = (window.__FERRYX_DIALOG_STATE__ = window.__FERRYX_DIALOG_STATE__ || {{ policy: 'passthrough', pending: null, nextAction: null }});
   state.nextAction = {{ action: {action_json}, promptText: {prompt_json} }};
   return JSON.stringify({{ ok: true }});
 }})()"#
@@ -735,7 +861,7 @@ pub fn build_dialog_policy_script(policy: &str) -> String {
     let policy_json = serde_json::to_string(policy).unwrap_or_else(|_| "\"auto-dismiss\"".into());
     format!(
         r#"(() => {{
-  const state = (window.__FERRYX_DIALOG_STATE__ = window.__FERRYX_DIALOG_STATE__ || {{ policy: 'auto-dismiss', pending: null, nextAction: null }});
+  const state = (window.__FERRYX_DIALOG_STATE__ = window.__FERRYX_DIALOG_STATE__ || {{ policy: 'passthrough', pending: null, nextAction: null }});
   state.policy = {policy_json};
   return JSON.stringify({{ ok: true, policy: state.policy }});
 }})()"#
@@ -748,6 +874,38 @@ pub fn build_dialog_drain_script() -> String {
   return JSON.stringify(dialogs);
 })()"#
         .into()
+}
+
+/// The broker's report of the page's JavaScript dialog: `{"v":1,"kind":"dialog","open":true,
+/// "type":...,"message":...}` when it opened, `"open":false` when it closed.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DialogEnvelope {
+    v: u32,
+    kind: String,
+    open: bool,
+    #[serde(default, rename = "type")]
+    dialog_type: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// Parses a dialog envelope: `Some(Some((type, message)))` for an opened dialog, `Some(None)`
+/// for a closed one, `None` for any other envelope. Bounded like every broker message.
+pub fn parse_dialog_envelope(raw: &str) -> Option<Option<(String, String)>> {
+    if raw.len() > crate::browser::bridge::MAX_ENVELOPE_BYTES || !raw.contains("\"dialog\"") {
+        return None;
+    }
+    let envelope: DialogEnvelope = serde_json::from_str(raw).ok()?;
+    if envelope.v != 1 || envelope.kind != "dialog" {
+        return None;
+    }
+    if !envelope.open {
+        return Some(None);
+    }
+    let kind = envelope.dialog_type.filter(|kind| matches!(kind.as_str(), "alert" | "confirm" | "prompt"))?;
+    let message: String = envelope.message.unwrap_or_default().chars().take(1024).collect();
+    Some(Some((kind, message)))
 }
 
 pub fn parse_dialog_entry(raw_json: &str) -> Result<crate::browser::model::BrowserDialogEntry, String> {
@@ -859,9 +1017,9 @@ mod tests {
         let script = browser_guest_bridge_script(TEST_NONCE, false);
         assert!(script.contains("action = 'reload-hard'"));
         assert!(!script.contains(BRIDGE_HARD_RELOAD_PLACEHOLDER));
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         assert!(script.contains("const hardReloadSupported = true;"));
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         assert!(script.contains("const hardReloadSupported = false;"));
 
         assert_eq!(
@@ -971,6 +1129,9 @@ mod tests {
         assert!(bridge.contains("window.alert = function"));
         assert!(bridge.contains("window.confirm = function"));
         assert!(bridge.contains("window.prompt = function"));
+        // Until an agent sets a policy, the person answers the page's dialogs.
+        assert!(bridge.contains("policy: 'passthrough'"));
+        assert!(!bridge.contains("policy: 'auto-dismiss'"));
     }
 
     #[test]

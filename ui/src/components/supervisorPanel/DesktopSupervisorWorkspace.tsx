@@ -5,10 +5,10 @@ import { cn } from "../../lib/cn";
 import type { ProjectMemoryActions } from "../../lib/projectMemory";
 import type { PanelActionResult, PanelActions } from "../../lib/supervisorPanel/actions";
 import { buildAllSessionsList, type SessionFilter } from "../../lib/supervisorPanel/allSessions";
-import type { PanelSnapshot, PrLane } from "../../lib/supervisorPanel/contract";
+import type { PanelSnapshot, PrLane, WorkOrigin } from "../../lib/supervisorPanel/contract";
 import { buildPanelView } from "../../lib/supervisorPanel/model";
 import { buildPrLaneView, type WorktreeOnBranch } from "../../lib/supervisorPanel/prLane";
-import type { UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
+import type { SupervisorRunState, UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { ProjectMemorySwitches } from "../supervisor/ProjectMemorySwitches";
 import { SupervisorCallButton } from "../supervisor/SupervisorCallButton";
@@ -19,6 +19,43 @@ import { PrSection } from "./PrSection";
 import { SetupCard } from "./SetupCard";
 import { StatusGlyph } from "./StatusGlyph";
 import { activeRuleCount, SupervisorRulesList } from "./SupervisorRulesList";
+import type { GlyphState } from "./types";
+
+const WORK_GLYPH: Record<SupervisorRunState, GlyphState> = {
+  ready: "working",
+  dispatching: "working",
+  running: "working",
+  waiting_children: "working",
+  waiting_event: "working",
+  verifying: "working",
+  awaiting_owner: "needs",
+  delivery_uncertain: "needs",
+  paused: "idle",
+  degraded: "failed",
+  completed: "done",
+  cancelled: "idle",
+};
+
+const WORK_STATE_LABEL: Record<SupervisorRunState, string> = {
+  ready: "Queued",
+  dispatching: "Starting",
+  running: "Running",
+  waiting_children: "Waiting on child goals",
+  waiting_event: "Waiting on an event",
+  verifying: "Checking",
+  awaiting_owner: "Needs you",
+  delivery_uncertain: "Delivery uncertain",
+  paused: "Paused",
+  degraded: "Degraded",
+  completed: "Done",
+  cancelled: "Cancelled",
+};
+
+const WORK_ORIGIN_LABEL: Record<WorkOrigin, string> = {
+  owner: "You",
+  cron: "Cron",
+  system: "Hub",
+};
 
 export interface DesktopSupervisorWorkspaceProps {
   readonly snapshot: PanelSnapshot | null;
@@ -154,6 +191,8 @@ export function DesktopSupervisorWorkspace({
   const runningSessions = allSessions.filter((s) => s.bucket === "running");
   const finishedSessions = allSessions.filter((s) => s.bucket === "finished");
   const rulesOnCount = snapshot ? activeRuleCount(snapshot.rules) : 0;
+  // An older hub sends no work list: the section stays out.
+  const work = snapshot?.work ?? [];
 
   const summaryLine = (() => {
     if (!view) return "Loading supervisor…";
@@ -404,6 +443,45 @@ export function DesktopSupervisorWorkspace({
                   </div>
                 )}
               </section>
+
+              {work.length > 0 ? (
+                <section aria-label="Work" className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between px-0.5 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                    <span>Work</span>
+                    <span className="tabular-nums">{work.length}</span>
+                  </div>
+                  {work.map((item) => (
+                    <div
+                      key={item.goalId}
+                      data-testid="work-row"
+                      data-origin={item.origin}
+                      className="flex items-start gap-2.5 rounded-[10px] border border-border bg-card px-3 py-2.5"
+                    >
+                      <StatusGlyph state={WORK_GLYPH[item.runState] ?? "idle"} className="mt-0.5" />
+                      <div className="min-w-0 flex-1">
+                        <span className="block truncate text-[13px] font-medium text-foreground">{item.title}</span>
+                        <span className="block truncate text-xs text-muted-foreground">
+                          {WORK_ORIGIN_LABEL[item.origin] ?? item.origin} ·{" "}
+                          {WORK_STATE_LABEL[item.runState] ?? item.runState.replace(/_/g, " ")}
+                        </span>
+                        {item.detail ? (
+                          <span className="block truncate text-[11.5px] text-muted-foreground">{item.detail}</span>
+                        ) : null}
+                        {item.doneMeans.length > 0 ? (
+                          <ul
+                            aria-label={`Done means for ${item.title}`}
+                            className="mt-1.5 flex list-disc flex-col gap-0.5 pl-4 text-[11.5px] leading-snug text-muted-foreground"
+                          >
+                            {item.doneMeans.map((text, index) => (
+                              <li key={index}>{text}</li>
+                            ))}
+                          </ul>
+                        ) : null}
+                      </div>
+                    </div>
+                  ))}
+                </section>
+              ) : null}
 
               {view.handling.length > 0 ? (
                 <section aria-label="In progress" className="flex flex-col gap-2">

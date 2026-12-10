@@ -50,6 +50,7 @@ import { BrowserExtensionsGroup } from "./BrowserExtensionsGroup";
 import { BrowserAgentAccessGroup } from "./BrowserAgentAccessGroup";
 import { DefaultBrowserGroup } from "./DefaultBrowserGroup";
 import { BrowserPasswordsGroup } from "./BrowserPasswordsGroup";
+import { BrowserSyncGroup } from "./BrowserSyncGroup";
 import { SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
 import { ImportBrowserDataDialog } from "./ImportBrowserDataDialog";
 
@@ -382,6 +383,7 @@ export function BrowserSection() {
 
       <BrowserAgentAccessGroup />
       <BrowserPasswordsGroup />
+      <BrowserSyncGroup />
 
       <SettingsGroup title="Link Routing">
         <div className="border-b border-border">
@@ -405,7 +407,7 @@ export function BrowserSection() {
               </SelectContent>
             </Select>
           </SettingRow>
-          <SettingRow label="Command/Ctrl-click a link" description="On macOS this is Command-click. On Windows and Linux it is Ctrl-click.">
+          <SettingRow label="Command/Ctrl-click or middle-click a link" description="On macOS this is Command-click. On Windows and Linux it is Ctrl-click. Links that open a new window follow this setting too.">
             <Select
               value={settings.modifierClickTarget}
               onValueChange={(value) => void update({ modifierClickTarget: value === "builtin" ? "builtin" : "external" })}

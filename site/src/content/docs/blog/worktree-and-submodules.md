@@ -13,7 +13,7 @@ The manual workaround for parallel agents is cloning the repository once per age
 
 ## Pointer commit risks
 
-A Git worktree is a second working directory attached to the same repository. Ferryx manages them under `.orca-worktrees/wt-<slug>` with branches named `orca/<workspace-id>/<slug>` and jails every path to the repository root. Applied to “git submodules worktrees”, that context matters because the failure modes people search for are almost always failures of ownership or visibility rather than of raw rendering. When the process outlives the window, when the buffer can prove what it missed, and when each agent's files live in a jailed worktree, the same task that used to require three clones and a spreadsheet becomes a pane layout you can read at a glance.
+A Git worktree is a second working directory attached to the same repository. Ferryx manages them under `.ferryx-worktrees/<workspace-id>/<slug>` with branches named `ferryx/<workspace-id>/<slug>` and jails every path to the repository root. Applied to “git submodules worktrees”, that context matters because the failure modes people search for are almost always failures of ownership or visibility rather than of raw rendering. When the process outlives the window, when the buffer can prove what it missed, and when each agent's files live in a jailed worktree, the same task that used to require three clones and a spreadsheet becomes a pane layout you can read at a glance.
 
 ## Practical steps
 
@@ -48,7 +48,7 @@ A clone copies the whole repository. A worktree adds a working directory that sh
 
 ### Where does Ferryx put managed worktrees?
 
-Inside the repository under `.orca-worktrees/wt-<slug>`, jailed to the repository root so paths cannot escape the project.
+Inside the repository under `.ferryx-worktrees/<workspace-id>/<slug>`, jailed to the repository root so paths cannot escape the project.
 
 ### How do I clean one up safely?
 

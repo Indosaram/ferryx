@@ -35,6 +35,22 @@ impl Presence for CountedPresence {
     }
 }
 
+struct BlockingPresence {
+    entered: parking_lot::Mutex<std::sync::mpsc::Sender<()>>,
+    release: parking_lot::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Presence for BlockingPresence {
+    fn confirm(&self, _reason: &str, _timeout: Duration) -> Result<PresenceMethod, PresenceError> {
+        let _ = self.entered.lock().send(());
+        self.release
+            .lock()
+            .recv_timeout(Duration::from_secs(10))
+            .map(|()| PresenceMethod::Scripted)
+            .map_err(|_| PresenceError::Timeout)
+    }
+}
+
 impl TestBroker {
     /// A broker over `home` whose presence check approves every owner operation.
     pub(crate) fn start(home: &Path) -> Arc<Self> {
@@ -57,6 +73,23 @@ impl TestBroker {
         Arc::new(Self { broker, presence_calls })
     }
 
+    /// A broker whose presence check announces itself on `entered`, then waits for `release`
+    /// (like a user looking at the OS sheet) and approves.
+    pub(crate) fn start_blocking(
+        home: &Path,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) -> Arc<Self> {
+        let config =
+            BrokerConfig::new(home.to_path_buf(), DeviceId::new(), Arc::new(MemoryStore::default()));
+        let presence = BlockingPresence {
+            entered: parking_lot::Mutex::new(entered),
+            release: parking_lot::Mutex::new(release),
+        };
+        let broker = Broker::start(config, Arc::new(presence)).expect("test broker starts");
+        Arc::new(Self { broker, presence_calls: Arc::new(AtomicUsize::new(0)) })
+    }
+
     /// A browser vault store backed by this broker.
     pub(crate) fn store(self: &Arc<Self>) -> VaultStore {
         VaultStore::connect(Box::new(Arc::clone(self))).expect("broker store opens")
@@ -75,7 +108,7 @@ fn leased_fill_consumes_once_without_extra_presence_and_manual_reveal_still_prom
         Ok(PresenceMethod::Scripted), // approve one fill lease
         Err(PresenceError::Denied), // manual reveal must ask again
     ]);
-    let mut store = broker.store();
+    let store = broker.store();
     let item = store.save("https://example.test", "alice", "lease-secret").expect("save");
     let lease = store.request_fill_lease(&item.id, &item.origin, "agent").expect("approve");
     let approved_calls = broker.presence_calls();
@@ -93,6 +126,77 @@ fn leased_fill_consumes_once_without_extra_presence_and_manual_reveal_still_prom
     assert_eq!(broker.presence_calls(), approved_calls);
     assert!(matches!(store.credential(&item.id), Err(VaultError::PresenceRefused(_))));
     assert_eq!(broker.presence_calls(), approved_calls + 1);
+}
+
+#[test]
+fn an_import_skips_a_login_a_save_stored_after_it_was_classified() {
+    use super::origin::canonicalize_origin;
+    use super::store::NewLogin;
+
+    let home = tempfile::tempdir().expect("home");
+    let broker = TestBroker::start(home.path());
+    let store = broker.store();
+    let origin = canonicalize_origin("https://example.test").expect("origin");
+    // The import classified alice as new; a Save stores her before the import writes.
+    store.write_login(origin.as_str(), "alice", "saved-pw").expect("save");
+    let calls = broker.presence_calls();
+    let stale = [NewLogin { origin: &origin, username: "alice", password: "imported-pw" }];
+    let counts = store.save_new_logins(&stale).expect("import");
+    assert_eq!((counts.imported, counts.skipped_duplicates), (0, 1));
+    assert_eq!(broker.presence_calls(), calls, "nothing left to import asks for no presence");
+    assert_eq!(store.list(None).len(), 1);
+}
+
+/// The broker of [`an_update_does_not_write_back_a_password_a_save_stored_meanwhile`]: the
+/// update's first `reveal` (reading the password it keeps) answers, then a Save of a new
+/// password starts on another thread. A Save the update's write lock does not hold off finishes
+/// before the update writes, which then rewrites the item with the old password it read.
+struct SaveDuringReveal {
+    broker: Arc<TestBroker>,
+    store: std::sync::OnceLock<std::sync::Weak<super::unified::UnifiedStore>>,
+    raced: std::sync::atomic::AtomicBool,
+    saver: parking_lot::Mutex<Option<std::thread::JoinHandle<Result<String, VaultError>>>>,
+}
+
+impl OwnerTransport for Arc<SaveDuringReveal> {
+    fn call(&self, method: &str, params: Value) -> Result<Value, VaultError> {
+        let reply = self.broker.call(method, params);
+        if method == "reveal" && !self.raced.swap(true, Ordering::SeqCst) {
+            let store = self.store.get().and_then(std::sync::Weak::upgrade).expect("store");
+            let writing = store.is_writing();
+            let saver = std::thread::spawn(move || store.write_login("https://example.test", "alice", "new-pw"));
+            if writing {
+                // Held off by the update: it runs once the update is done.
+                *self.saver.lock() = Some(saver);
+            } else {
+                saver.join().expect("saver").expect("save");
+            }
+        }
+        reply
+    }
+}
+
+#[test]
+fn an_update_does_not_write_back_a_password_a_save_stored_meanwhile() {
+    let home = tempfile::tempdir().expect("home");
+    let racing = Arc::new(SaveDuringReveal {
+        broker: TestBroker::start(home.path()),
+        store: std::sync::OnceLock::new(),
+        raced: std::sync::atomic::AtomicBool::new(true),
+        saver: parking_lot::Mutex::new(None),
+    });
+    let store = Arc::new(super::unified::UnifiedStore::connect(Box::new(Arc::clone(&racing))).expect("store"));
+    racing.store.set(Arc::downgrade(&store)).expect("store set once");
+    let id = store.write_login("https://example.test", "alice", "old-pw").expect("save");
+    racing.raced.store(false, Ordering::SeqCst);
+    // A rename that keeps the password reads it, then rewrites the whole item.
+    store.update(&id, "alice", None).expect("update");
+    if let Some(saver) = racing.saver.lock().take() {
+        saver.join().expect("saver").expect("save");
+    }
+    assert!(racing.raced.load(Ordering::SeqCst), "the update revealed the kept password");
+    let password = store.credential(&id).expect("credential").password;
+    assert_eq!(password.as_str(), "new-pw", "the newer save survives the update");
 }
 
 impl OwnerTransport for Arc<TestBroker> {

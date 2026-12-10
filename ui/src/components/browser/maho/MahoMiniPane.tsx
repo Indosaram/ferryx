@@ -29,7 +29,7 @@ import {
   type BrowserStore,
   type BrowserStoreTab,
 } from "../../../state/browserStore";
-import { focusBrowser, navigateBrowser, reloadBrowser } from "../../../lib/browserTauri";
+import { focusAppWebview, focusBrowser, navigateBrowser, onBrowserShortcutRequested, reloadBrowser } from "../../../lib/browserTauri";
 import { normalizeBrowserAddress, type BrowserSettingsState, loadBrowserSettings } from "../../../lib/browserSettings";
 import {
   MINI_PANE_VIEWPORT_MARGIN,
@@ -44,7 +44,8 @@ import { isMacShortcutPlatform } from "../../../lib/shortcuts";
 import type { BrowserTab } from "../../../lib/types";
 import { BrowserPane } from "../../BrowserPane";
 import { displayHost } from "./mahoBrowserTabActions";
-import { spacePaletteStyle } from "./mahoSpacePalette";
+import { spacePaletteStyle, type MahoScheme } from "./mahoSpacePalette";
+import { reportMahoActionFailure } from "./browserModeShortcutEvent";
 import "./maho.css";
 
 /** Gap the docked card keeps below the window's titlebar/toolbar row. */
@@ -52,6 +53,8 @@ const DOCKED_TOP_INSET = 64;
 
 export type MahoMiniPaneProps = {
   store?: BrowserStore;
+  /** The app's resolved light/dark scheme; the card's Space palette follows it. */
+  scheme: MahoScheme;
   /** Host visibility; a hidden host keeps the session alive but hides the native page. */
   visible?: boolean;
   /** Space the promote button targets. The dropdown overrides it until the user picks again. */
@@ -71,6 +74,9 @@ export type MahoMiniPaneProps = {
   initialGeometry?: MahoMiniPaneGeometry;
   /** Called after the slot was cleared, so the host can collapse its split. */
   onClose?: () => void;
+  /** A page-focused Cmd/Ctrl+L on this mini focuses its Address field. Only the host outside
+   * Browser mode sets it: Browser mode routes that chord to the Command Bar itself. */
+  answersAddressShortcut?: boolean;
 };
 
 function miniTabFor(tab: BrowserStoreTab): BrowserTab {
@@ -92,6 +98,7 @@ function miniTabFor(tab: BrowserStoreTab): BrowserTab {
 
 export function MahoMiniPane({
   store = browserStore,
+  scheme,
   visible = true,
   targetSpaceId,
   onPromoted,
@@ -102,6 +109,7 @@ export function MahoMiniPane({
   onFocusPage,
   initialGeometry,
   onClose,
+  answersAddressShortcut = false,
 }: MahoMiniPaneProps) {
   const state = useBrowserStore((snapshot) => snapshot, store);
   const miniBrowserId = state.miniBrowserId;
@@ -259,6 +267,35 @@ export function MahoMiniPane({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [close, miniBrowserId, promote, visible]);
 
+  const addressRef = useRef<HTMLInputElement>(null);
+  // The minimal chrome has no Ferryx toolbar to take the page's Cmd/Ctrl+L, so the card does:
+  // the page holds OS focus, so the app webview takes it back before the field is focused, and
+  // the field is focused again once the native focus moved.
+  useEffect(() => {
+    if (!answersAddressShortcut || !visible || !miniBrowserId) return;
+    const focusAddress = () => {
+      const nativeFocus = focusAppWebview();
+      addressRef.current?.focus();
+      addressRef.current?.select();
+      void nativeFocus.catch(() => undefined).then(() => {
+        addressRef.current?.focus();
+        addressRef.current?.select();
+      });
+    };
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void onBrowserShortcutRequested((payload) => {
+      if (payload.browserId === miniBrowserId && payload.action === "focus-address") focusAddress();
+    }).then((cleanup) => {
+      if (disposed) cleanup();
+      else unlisten = cleanup;
+    }).catch(reportMahoActionFailure("Shortcut listener"));
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [answersAddressShortcut, miniBrowserId, visible]);
+
   const navigateTo = useCallback(
     (browserId: string, input: string) => {
       const url = normalizeBrowserAddress(input, settingsRef.current);
@@ -267,7 +304,7 @@ export function MahoMiniPane({
         onNavigate(browserId, url);
         return;
       }
-      void navigateBrowser(browserId, url).catch(() => undefined);
+      void navigateBrowser(browserId, url).catch(reportMahoActionFailure("Navigate"));
     },
     [onNavigate],
   );
@@ -278,7 +315,7 @@ export function MahoMiniPane({
         onReload(browserId);
         return;
       }
-      void reloadBrowser(browserId).catch(() => undefined);
+      void reloadBrowser(browserId).catch(reportMahoActionFailure("Reload"));
     },
     [onReload],
   );
@@ -295,14 +332,14 @@ export function MahoMiniPane({
     if (!clipboard) return;
     void clipboard.writeText(url).then(
       () => setCopied(true),
-      () => undefined,
+      reportMahoActionFailure("Copy link"),
     );
   }, [miniTab?.url, onCopyUrl]);
 
   if (!miniBrowserId || !miniTab) return null;
 
   const host = shortHost(miniTab.url, displayHost(miniTab.url));
-  const paletteStyle = spacePaletteStyle((chosenSpace ?? spaces[0])?.color ?? "#6C8CFF", "dark");
+  const paletteStyle = spacePaletteStyle((chosenSpace ?? spaces[0])?.color ?? "#6C8CFF", scheme);
   // Peek's card presentation: docked to the canvas edge until the user drags it elsewhere. The
   // dock offsets are inline (not CSS) so the card's place is readable from the DOM, which is what
   // the card's own tests and the floating-overlay host both rely on. Physical `right`/`left` are
@@ -352,7 +389,9 @@ export function MahoMiniPane({
           <span className="truncate">{chosenSpace?.name ?? "Space"}</span>
         </span>
         <input
+          ref={addressRef}
           className="maho-mini-address"
+          data-maho-tab-chords=""
           aria-label="Address"
           value={draftUrl}
           placeholder="Search or enter address"

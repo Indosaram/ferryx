@@ -7058,6 +7058,45 @@ fn browser_http_error(err: RemoteBrowserError) -> (StatusCode, String) {
                 sanitize_public_string(&explanation.reason)
             ),
         ),
+        // Both are retryable refusals of the driver lease, never server faults.
+        RemoteBrowserError::DriverBusy(msg) => (
+            StatusCode::CONFLICT,
+            format!("BROWSER_DRIVER_BUSY: {}", sanitize_public_string(&msg)),
+        ),
+        // The caller's lease names a recreated tab or an old document: a conflict, not a fault.
+        RemoteBrowserError::StaleIdentity(msg) => (
+            StatusCode::CONFLICT,
+            format!("BROWSER_STALE_IDENTITY: {}", sanitize_public_string(&msg)),
+        ),
+        // The page navigated since the caller read its generation; the lease still holds.
+        RemoteBrowserError::StaleGeneration(msg) => (
+            StatusCode::CONFLICT,
+            format!("BROWSER_STALE_GENERATION: {}", sanitize_public_string(&msg)),
+        ),
+        // The page changed after the caller's snapshot; the lease still holds.
+        RemoteBrowserError::StaleRef(msg) => (
+            StatusCode::CONFLICT,
+            format!("BROWSER_STALE_REF: {}", sanitize_public_string(&msg)),
+        ),
+        // A URL policy refusal of one command, not of the lease.
+        RemoteBrowserError::SchemeDenied(msg) => (
+            StatusCode::FORBIDDEN,
+            format!("BROWSER_URL_SCHEME_DENIED: {}", sanitize_public_string(&msg)),
+        ),
+        RemoteBrowserError::RateLimited(msg) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("RATE_LIMITED: {}", sanitize_public_string(&msg)),
+        ),
+        // A native dialog holds the page: the caller sets a dialog policy, then retries. The
+        // second segment is the dialog type, so a paired client can keep it without the text.
+        RemoteBrowserError::DialogBlocking { kind, message } => (
+            StatusCode::CONFLICT,
+            format!(
+                "BROWSER_DIALOG_BLOCKING: {}: {}",
+                sanitize_public_string(&kind),
+                sanitize_public_string(&message)
+            ),
+        ),
         other => (
             StatusCode::INTERNAL_SERVER_ERROR,
             sanitize_public_string(&other.to_string()),
@@ -7079,15 +7118,15 @@ async fn browser_command(
 ) -> Result<Response, (StatusCode, String)> {
     let token =
         extract_token(&headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
-    let _device = state
+    let device = state
         .auth_manager
         .validate_token(&token)
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
 
     // A command acts on one browser inside the desktop's published scope, so an absent scope
-    // is refused rather than defaulted: no scope means nothing is shared right now. The scope
-    // value itself is not passed on: the backend re-derives the desktop epoch and the driver
-    // lease, which are the gates that actually guard a mutation.
+    // is refused rather than defaulted: no scope means nothing is shared right now. The browser
+    // must also be in that scope's inventory, as a socket attachment must, so a claim cannot
+    // reach a tab in another workspace or one that does not exist.
     if derive_desktop_scope(&state).is_none() {
         return Err((
             StatusCode::CONFLICT,
@@ -7100,8 +7139,17 @@ async fn browser_command(
             "BROWSER_INVALID_REQUEST: browserId and command are required".to_string(),
         ));
     }
+    let (_, inventory) = authorized_browser_inventory(&state)
+        .await
+        .map_err(browser_http_error)?;
+    if !inventory.iter().any(|session| session.browser_id == body.browser_id) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "BROWSER_NOT_FOUND: browser is not in the shared desktop inventory".to_string(),
+        ));
+    }
 
-    let ctx = super::browser_backend::BrowserCommandContext {
+    let mut ctx = super::browser_backend::BrowserCommandContext {
         browser_id: body.browser_id,
         command: body.command,
         params: body.params,
@@ -7112,9 +7160,196 @@ async fn browser_command(
         device_id: body.device_id,
         connection_id: body.connection_id,
     };
+    // Agent access is decided as agent control decides it: a same-account machine peer is
+    // refused only by an explicit exclusion, any other device needs the switch.
+    let agent_permits = paired_agent_permits(&state.agent_control_policy, &device);
+    admit_paired_browser_command(&device, agent_permits, &mut ctx)?;
     match state.browser_backend().execute_command(ctx).await {
         Ok(result) => Ok(Json(result).into_response()),
         Err(e) => Err(browser_http_error(e)),
+    }
+}
+
+/// Whether Agent access lets `device` make driver lease calls, decided exactly as agent
+/// control's `http_machine_peer` decides it: a same-account machine peer is refused only by an
+/// explicit exclusion, any other device needs the switch (and its allowlist).
+fn paired_agent_permits(
+    policy: &crate::agent_control::policy::AgentControlPolicy,
+    device: &DeviceInfo,
+) -> bool {
+    if device.account_machine_id.is_some() {
+        !policy.excludes(&device.id)
+    } else {
+        policy.permits(&device.id)
+    }
+}
+
+/// The device gate of [`browser_command`]. A driver lease call (`driverClaim`,
+/// `driverRelease`, `driverHeartbeat`) needs a Control device that Agent access permits
+/// (`agent_permits`); every command then runs as the authenticated device, whatever device id
+/// the body named, so a lease is always keyed to, and checked against, the real caller.
+fn admit_paired_browser_command(
+    device: &DeviceInfo,
+    agent_permits: bool,
+    ctx: &mut super::browser_backend::BrowserCommandContext,
+) -> Result<(), (StatusCode, String)> {
+    if super::browser_backend::PairedDriverAction::parse(&ctx.command).is_some()
+        && (device.permission != DevicePermission::Control || !agent_permits)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "BROWSER_FORBIDDEN: driver lease calls need a Control device with Agent access"
+                .to_string(),
+        ));
+    }
+    ctx.device_id = Some(device.id.clone());
+    Ok(())
+}
+
+#[cfg(test)]
+mod paired_browser_command_tests {
+    use super::*;
+    use crate::remote::browser_backend::BrowserCommandContext;
+
+    fn device(permission: DevicePermission) -> DeviceInfo {
+        DeviceInfo {
+            id: "dev-real".into(),
+            name: "paired".into(),
+            permission,
+            access_scope: DeviceAccessScope::Machine,
+            created_at: 0,
+            last_seen_at: 0,
+            revoked: false,
+            installation_id: None,
+            attach_public_key: None,
+            account_machine_id: None,
+        }
+    }
+
+    fn ctx(command: &str) -> BrowserCommandContext {
+        BrowserCommandContext {
+            browser_id: "b1".into(),
+            command: command.into(),
+            device_id: Some("dev-spoofed".into()),
+            ..BrowserCommandContext::default()
+        }
+    }
+
+    #[test]
+    fn a_view_device_cannot_make_driver_lease_calls() {
+        for command in ["driverClaim", "driverRelease", "driverHeartbeat"] {
+            let refused =
+                admit_paired_browser_command(&device(DevicePermission::View), true, &mut ctx(command));
+            assert_eq!(refused.unwrap_err().0, StatusCode::FORBIDDEN, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_device_without_agent_access_cannot_claim() {
+        let refused =
+            admit_paired_browser_command(&device(DevicePermission::Control), false, &mut ctx("driverClaim"));
+        let (status, message) = refused.unwrap_err();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(message.starts_with("BROWSER_FORBIDDEN"));
+    }
+
+    #[test]
+    fn a_same_account_machine_peer_is_refused_only_by_an_exclusion() {
+        let policy = crate::agent_control::policy::AgentControlPolicy::default();
+        let mut peer = device(DevicePermission::Control);
+        peer.account_machine_id = Some("machine-1".into());
+        // The switch is off: a plain grant is refused, a same-account peer is not.
+        assert!(!paired_agent_permits(&policy, &device(DevicePermission::Control)));
+        assert!(paired_agent_permits(&policy, &peer));
+        policy.exclude(["dev-real"]);
+        assert!(!paired_agent_permits(&policy, &peer));
+    }
+
+    #[test]
+    fn a_busy_or_rate_limited_lease_is_a_typed_retryable_status() {
+        let (status, body) = browser_http_error(RemoteBrowserError::DriverBusy("held".into()));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body.starts_with("BROWSER_DRIVER_BUSY:"), "{body}");
+        let (status, body) = browser_http_error(RemoteBrowserError::RateLimited("slow".into()));
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(body.starts_with("RATE_LIMITED:"), "{body}");
+        let (status, body) = browser_http_error(RemoteBrowserError::StaleIdentity("recreated".into()));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body.starts_with("BROWSER_STALE_IDENTITY:"), "{body}");
+        let (status, body) = browser_http_error(RemoteBrowserError::StaleGeneration("navigated".into()));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body.starts_with("BROWSER_STALE_GENERATION:"), "{body}");
+        let (status, body) = browser_http_error(RemoteBrowserError::StaleRef("changed".into()));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body.starts_with("BROWSER_STALE_REF:"), "{body}");
+        let (status, body) = browser_http_error(RemoteBrowserError::SchemeDenied("file:".into()));
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.starts_with("BROWSER_URL_SCHEME_DENIED:"), "{body}");
+        let (status, body) = browser_http_error(RemoteBrowserError::DialogBlocking {
+            kind: "confirm".into(),
+            message: "Leave?".into(),
+        });
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body, "BROWSER_DIALOG_BLOCKING: confirm: Leave?");
+    }
+
+    /// A paired command may only reach a browser in the desktop's shared inventory: a claim on
+    /// a tab outside it (another workspace, a private tab, a made-up id) is refused before the
+    /// backend runs it.
+    #[tokio::test]
+    async fn a_command_outside_the_shared_inventory_is_refused() {
+        let state = Arc::new(RemoteGatewayState::new(
+            Arc::new(crate::terminal::TerminalService::default()),
+            crate::worktree::WorkspaceRegistry::new(),
+        ));
+        let pin = state.auth_manager.create_pairing_code(DevicePermission::Control);
+        let (token, _) = state.auth_manager.exchange_pairing_code(&pin, "peer").unwrap();
+        let backend = Arc::new(crate::remote::browser_backend::InProcessTestBackend::new());
+        backend.sessions.lock().await.push(
+            crate::remote::browser_backend::RemoteBrowserSessionSummary {
+                browser_id: "b-shared".into(),
+                title: None,
+                url: None,
+                visible: true,
+            },
+        );
+        state.set_browser_backend(backend);
+        state.set_active_selection(RemoteActiveDesktopSelection {
+            workspace_id: Some("ws-1".into()),
+            worktree_slug: Some("main".into()),
+            ..Default::default()
+        });
+        let call = |browser_id: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+            let body = BrowserCommandBody {
+                browser_id: browser_id.into(),
+                command: "getState".into(),
+                params: None,
+                document_generation: None,
+                browser_instance_id: None,
+                desktop_epoch: None,
+                lease_epoch: None,
+                device_id: None,
+                connection_id: None,
+            };
+            browser_command(State(Arc::clone(&state)), headers, Json(body))
+        };
+        let (status, message) = call("b-other").await.unwrap_err();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(message.starts_with("BROWSER_NOT_FOUND"), "{message}");
+        assert!(call("b-shared").await.is_ok());
+    }
+
+    #[test]
+    fn the_body_device_id_is_replaced_by_the_authenticated_device() {
+        let mut claim = ctx("driverClaim");
+        admit_paired_browser_command(&device(DevicePermission::Control), true, &mut claim).unwrap();
+        assert_eq!(claim.device_id.as_deref(), Some("dev-real"));
+        // Ordinary commands keep their own gates but also run as the real device.
+        let mut reload = ctx("reload");
+        admit_paired_browser_command(&device(DevicePermission::View), false, &mut reload).unwrap();
+        assert_eq!(reload.device_id.as_deref(), Some("dev-real"));
     }
 }
 

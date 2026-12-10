@@ -85,7 +85,7 @@ Build the release binaries from the project root:
 
 ```bash
 # Build the unified relay binary
-cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --bin ferryx-relay
+cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features server --bin ferryx-relay
 
 # Build the headless client CLI if needed (from the same checkout)
 cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --bin ferryx-cli

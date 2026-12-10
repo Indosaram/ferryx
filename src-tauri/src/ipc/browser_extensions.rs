@@ -368,6 +368,7 @@ async fn open_page<R: tauri::Runtime>(
         crate::browser::model::BrowserSessionCreatedPayload {
             browser: state.clone(),
             workspace_id: None,
+            background: false,
         },
     );
     Ok(state)

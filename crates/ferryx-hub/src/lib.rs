@@ -55,6 +55,7 @@ pub mod mcp;
 pub mod memory;
 pub mod meta;
 pub mod mirror;
+pub mod model_health;
 pub mod model_policy;
 pub mod outages;
 pub mod owner_alert;

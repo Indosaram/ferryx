@@ -25,7 +25,7 @@ import {
 } from "../../../state/browserStore";
 import { MahoBrowserTabRow } from "./MahoBrowserTabRow";
 import { MahoSpaceIdentity } from "./MahoSpaceIdentity";
-import { mahoDragId } from "./mahoBrowserTabActions";
+import { closeMahoTabFromRow, mahoDragId } from "./mahoBrowserTabActions";
 import { SPACE_PRESETS } from "./mahoSpacePalette";
 
 export type MahoPinnedSectionProps = {
@@ -35,6 +35,8 @@ export type MahoPinnedSectionProps = {
   onActivateTab?: (browserId: string) => void;
   /** Absent on a host with no pane system (the remote web client); rows then omit the action. */
   onOpenBesideTerminal?: (browserId: string) => void;
+  /** A row's x ended this tab's session; the host drops any pane that still shows it. */
+  onSessionClosed?: (browserId: string) => void;
   showSpaceHeader?: boolean;
 };
 
@@ -116,7 +118,7 @@ export function MahoSpaceHeader({ store = browserStore, space }: { store?: Brows
         <Palette aria-hidden="true" />
       </button>
       {editing ? (
-        <div className="maho-space-popover" role="dialog" aria-label={`Edit Space ${space.name}`}>
+        <div className="maho-space-popover" role="dialog" aria-label={`Edit Space ${space.name}`} data-maho-nonmodal="">
           <span className="maho-space-popover__label">Color</span>
           <SpaceColorSwatches space={space} store={store} />
           <div className="maho-create-space-pane__icons" role="group" aria-label="Space identity icon">
@@ -138,6 +140,7 @@ function FolderRow({
   selectedBrowserId,
   onActivateTab,
   onOpenBesideTerminal,
+  onSessionClosed,
 }: {
   folder: BrowserFolder;
   store: BrowserStore;
@@ -147,6 +150,7 @@ function FolderRow({
   selectedBrowserId: string | null;
   onActivateTab: (browserId: string) => void;
   onOpenBesideTerminal?: (browserId: string) => void;
+  onSessionClosed?: (browserId: string) => void;
 }) {
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState(folder.name);
@@ -233,7 +237,7 @@ function FolderRow({
                   sectionLabel={`Pinned folder ${folder.name}`}
                   active={tab.browserId === selectedBrowserId}
                   onActivate={onActivateTab}
-                  onClose={(browserId) => store.closeTab(browserId)}
+                  onClose={(browserId) => closeMahoTabFromRow(store, browserId, onSessionClosed)}
                   onOpenBesideTerminal={onOpenBesideTerminal}
                 />
               ))}
@@ -245,7 +249,7 @@ function FolderRow({
   );
 }
 
-export function MahoPinnedSection({ store = browserStore, spaceId, activeBrowserId, onActivateTab, onOpenBesideTerminal, showSpaceHeader = true }: MahoPinnedSectionProps) {
+export function MahoPinnedSection({ store = browserStore, spaceId, activeBrowserId, onActivateTab, onOpenBesideTerminal, onSessionClosed, showSpaceHeader = true }: MahoPinnedSectionProps) {
   const state = useBrowserStore((snapshot) => snapshot, store);
   const targetSpaceId = spaceId ?? state.activeSpaceId;
   const space = useMemo(
@@ -331,7 +335,7 @@ export function MahoPinnedSection({ store = browserStore, spaceId, activeBrowser
               sectionLabel="Pinned"
               active={tab.browserId === selectedBrowserId}
               onActivate={activate}
-              onClose={(browserId) => store.closeTab(browserId)}
+              onClose={(browserId) => closeMahoTabFromRow(store, browserId, onSessionClosed)}
               onOpenBesideTerminal={onOpenBesideTerminal}
             />
           ))}
@@ -349,6 +353,7 @@ export function MahoPinnedSection({ store = browserStore, spaceId, activeBrowser
             selectedBrowserId={selectedBrowserId}
             onActivateTab={activate}
             onOpenBesideTerminal={onOpenBesideTerminal}
+            onSessionClosed={onSessionClosed}
           />
         ))}
       </div>

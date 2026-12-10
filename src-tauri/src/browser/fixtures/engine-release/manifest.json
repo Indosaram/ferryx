@@ -1,15 +1,20 @@
 {
-  "version": "156.2.0-ferryx.1",
+  "version": "156.2.0-ferryx.2",
   "platforms": {
+    "linux-x86_64": {
+      "url": "https://github.com/Indosaram/ferryx/releases/download/browser-engine-156.2.0-ferryx.2/engine-linux-x86_64.zip",
+      "sha256": "1f464f3384a65c7bf2d1f478207790884c8747c74138b5b3feeacb0811fe876b",
+      "size": 375503335
+    },
     "macos-aarch64": {
-      "url": "https://github.com/Indosaram/ferryx/releases/download/browser-engine-156.2.0-ferryx.1/engine-macos-aarch64.zip",
-      "sha256": "b17d6143bab9db8ecb152139882730caa10bc2f39c0bb3287f108f6665975b04",
-      "size": 150855055
+      "url": "https://github.com/Indosaram/ferryx/releases/download/browser-engine-156.2.0-ferryx.2/engine-macos-aarch64.zip",
+      "sha256": "46503950f7304d83628d120cadbcdc9a24c37f5b5f0adf454e8b10f8116b097c",
+      "size": 149561974
     },
     "windows-x86_64": {
-      "url": "https://github.com/Indosaram/ferryx/releases/download/browser-engine-156.2.0-ferryx.1/engine-windows-x86_64.zip",
-      "sha256": "a9ece565c21f148b85c3466118a60129075b4e1037eef62041abce1f3fce7691",
-      "size": 189244449
+      "url": "https://github.com/Indosaram/ferryx/releases/download/browser-engine-156.2.0-ferryx.2/engine-windows-x86_64.zip",
+      "sha256": "1a7c3446bd5306a395bf30fb3282fbbdbd333fade3791bdb3a5e39864b8c636f",
+      "size": 189664701
     }
   }
 }

@@ -146,6 +146,20 @@ pub enum Operation {
         command: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         params: Option<serde_json::Value>,
+        /// The driver lease the caller holds (claimed with `command: "driverClaim"`); the host
+        /// refuses a mutation without it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_epoch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connection_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        browser_instance_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        desktop_epoch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        document_generation: Option<String>,
     },
     /// A new supervisor lease holder raises the host's fence for its account
     /// (`POST supervisor/fence`, `supervisorFenceV1`).
@@ -582,6 +596,12 @@ impl Operation {
                 browser_id,
                 command,
                 params,
+                lease_epoch,
+                device_id,
+                connection_id,
+                browser_instance_id,
+                desktop_epoch,
+                document_generation,
             } => {
                 path = "browser/command";
                 r.method = Method::POST;
@@ -594,6 +614,12 @@ impl Operation {
                         "browserId": browser_id,
                         "command": command,
                         "params": params,
+                        "leaseEpoch": lease_epoch,
+                        "deviceId": device_id,
+                        "connectionId": connection_id,
+                        "browserInstanceId": browser_instance_id,
+                        "desktopEpoch": desktop_epoch,
+                        "documentGeneration": document_generation,
                     }))
                     .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
@@ -1193,6 +1219,39 @@ fn sanitize_relay_stage(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// The typed code of a `browser/command` plain-text refusal (`CODE: detail`), when it is one
+/// the browser route answers with.
+fn browser_command_refusal_code(bytes: &[u8]) -> Option<&'static str> {
+    const CODES: [&str; 12] = [
+        "BROWSER_FORBIDDEN",
+        "BROWSER_NOT_FOUND",
+        "BROWSER_DRIVER_BUSY",
+        "BROWSER_INVALID_REQUEST",
+        "BROWSER_NO_ACTIVE_SCOPE",
+        "BROWSER_STALE_IDENTITY",
+        "BROWSER_STALE_GENERATION",
+        "BROWSER_STALE_REF",
+        "BROWSER_URL_SCHEME_DENIED",
+        "BROWSER_DIALOG_BLOCKING",
+        "BROWSER_UNAVAILABLE",
+        "RATE_LIMITED",
+    ];
+    let text = std::str::from_utf8(bytes).ok()?;
+    let (code, _) = text.split_once(':')?;
+    CODES.into_iter().find(|known| *known == code)
+}
+
+/// The dialog type of a `BROWSER_DIALOG_BLOCKING: <type>: <text>` refusal. Only the closed set
+/// of native dialog types is kept; the page's text is remote prose and stays behind.
+fn blocking_dialog_type(bytes: &[u8]) -> Option<&'static str> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let rest = text.strip_prefix("BROWSER_DIALOG_BLOCKING: ")?;
+    let kind = rest.split_once(':').map_or(rest, |(kind, _)| kind);
+    ["alert", "confirm", "prompt", "beforeunload"]
+        .into_iter()
+        .find(|known| *known == kind)
+}
+
 pub(crate) fn map_operation_http_error(
     status: reqwest::StatusCode,
     content_type: Option<&reqwest::header::HeaderValue>,
@@ -1231,7 +1290,10 @@ pub(crate) fn map_operation_http_error(
         && serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|body| {
             body.get("code").and_then(serde_json::Value::as_str) == Some("MACHINE_OFFLINE")
         });
-    let code = match status.as_u16() {
+    // `browser/command` answers `CODE: detail` in plain text; its typed codes are kept (the
+    // detail is not: no remote prose is carried) so a caller can tell a busy lease from a
+    // missing browser.
+    let code = browser_command_refusal_code(bytes).unwrap_or(match status.as_u16() {
         409 if machine_offline => "HOST_UNAVAILABLE",
         401 => "UNAUTHORIZED",
         403 => "PERMISSION_DENIED",
@@ -1244,7 +1306,7 @@ pub(crate) fn map_operation_http_error(
         504 => "TIMEOUT",
         400 => "INVALID_REQUEST",
         _ => "PAIRED_HOST_REMOTE_ERROR",
-    };
+    });
     let message = format!(
         "The paired host operation failed with HTTP status {}",
         status.as_u16()
@@ -1260,6 +1322,9 @@ pub(crate) fn map_operation_http_error(
         if let Some(stage) = relay_stage {
             details.insert("relayStage".into(), serde_json::json!(stage));
         }
+    }
+    if let Some(kind) = blocking_dialog_type(bytes) {
+        details.insert("type".into(), serde_json::json!(kind));
     }
     let retryable = machine_offline || matches!(status.as_u16(), 429 | 503 | 504);
     let machine_error = m::MachineError {
@@ -2488,6 +2553,25 @@ impl MachineClient {
                     .await;
             }
         }
+        // An SSH forward that won a handshake bound to this machine proves the saved SSH host and
+        // the paired machine are one box; store that so it outlives the daemon.
+        if let Ok(caps) = &result {
+            if caps.machine_id == host.machine_id {
+                if let Some(ssh_host_id) = super::ssh_forward::verified_link_to_adopt(
+                    &host.machine_id,
+                    host.ssh_host_id.as_deref(),
+                )
+                .await
+                {
+                    if let Err(error) = service
+                        .adopt_verified_ssh_link(host.host_id.clone(), host.generation, ssh_host_id)
+                        .await
+                    {
+                        tracing::debug!(host_id = %host.host_id, "verified SSH link not stored: {error:?}");
+                    }
+                }
+            }
+        }
         match probe_outcome(&result, &host) {
             ProbeOutcome::Unauthorized => {
                 let code = result.err().map(|error| error.code).unwrap_or_default();
@@ -2752,8 +2836,31 @@ impl MachineClient {
         })
     }
 }
+/// How often the daemon probe loop checks paired hosts.
+#[derive(Clone, Copy, Debug)]
+pub struct ProbeCadence {
+    /// While a client watches the inventory or a paired session is live.
+    pub watched: Duration,
+    /// While nobody would see the result.
+    pub idle: Duration,
+}
 /// Daemon probe cadence for paired hosts.
-pub const PROBE_INTERVAL: Duration = Duration::from_secs(30);
+pub const PROBE_CADENCE: ProbeCadence = ProbeCadence {
+    watched: Duration::from_secs(30),
+    idle: Duration::from_secs(5 * 60),
+};
+/// Floor between two probe passes started by a wake rather than the cadence, so a burst of
+/// wakes (route flaps, clients reconnecting) costs one pass per second at most.
+const WAKE_PROBE_GAP: Duration = Duration::from_secs(1);
+/// Wakes the daemon probe loop for an immediate pass: an inventory watcher arrived, a client
+/// asked for reachability, or the relay control link came back.
+pub static PROBE_WAKE: std::sync::LazyLock<std::sync::Arc<tokio::sync::Notify>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Notify::new()));
+
+/// Asks the daemon probe loop for a pass now instead of at its next tick.
+pub fn request_probe() {
+    PROBE_WAKE.notify_one();
+}
 /// At most this many host probes run at once.
 pub const PROBE_CONCURRENCY: usize = 4;
 
@@ -2777,22 +2884,73 @@ pub async fn probe_paired_hosts(client: &MachineClient, service: &PairedHostServ
         .await;
 }
 
-/// Probes immediately, then on every `interval` tick (missed ticks are skipped), until
-/// `alive` reports false. The daemon passes [`PROBE_INTERVAL`]; tests inject a short one.
+/// Probes paired hosts on demand until `alive` reports false. While `watched` holds (a client
+/// subscribed to the inventory, or a paired session is live) a pass runs at start and then every
+/// `cadence.watched`; otherwise every `cadence.idle`. `wake` and a direct route coming up or
+/// going down start a pass at once, at most one per [`WAKE_PROBE_GAP`]. `watched` is re-read
+/// after every pass and wake, so whoever starts watching must also notify `wake`. The daemon
+/// passes [`PROBE_CADENCE`], [`PROBE_WAKE`] and the global route events; tests inject their own.
 pub async fn run_probe_loop(
     service: PairedHostService,
-    interval: Duration,
+    cadence: ProbeCadence,
+    wake: std::sync::Arc<tokio::sync::Notify>,
+    routes: tokio::sync::broadcast::Receiver<super::direct_route::RouteEvent>,
+    watched: impl Fn() -> bool,
     alive: impl Fn() -> bool,
 ) {
     let client = MachineClient::new();
-    let mut ticks = tokio::time::interval(interval);
-    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut routes = Some(routes);
+    let mut last_pass: Option<tokio::time::Instant> = None;
+    let mut due = watched();
     loop {
-        ticks.tick().await;
+        if !due {
+            let interval = if watched() { cadence.watched } else { cadence.idle };
+            let since = last_pass.unwrap_or_else(tokio::time::Instant::now);
+            let woken = tokio::select! {
+                _ = tokio::time::sleep_until(since + interval) => false,
+                _ = wake.notified() => true,
+                _ = next_route_change(&mut routes) => true,
+            };
+            if !alive() {
+                break;
+            }
+            if woken {
+                if let Some(last) = last_pass {
+                    tokio::time::sleep_until(last + WAKE_PROBE_GAP).await;
+                }
+            }
+        }
+        due = false;
         if !alive() {
             break;
         }
         probe_paired_hosts(&client, &service).await;
+        last_pass = Some(tokio::time::Instant::now());
+    }
+}
+
+/// Resolves on the next direct route that came up or went away. Attempts and relay fallbacks
+/// are skipped: a probe can start an attempt itself, and waking on that would loop. A closed
+/// channel never resolves again.
+async fn next_route_change(
+    routes: &mut Option<tokio::sync::broadcast::Receiver<super::direct_route::RouteEvent>>,
+) {
+    use super::direct_route::RouteState;
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        let Some(receiver) = routes.as_mut() else {
+            return std::future::pending().await;
+        };
+        match receiver.recv().await {
+            Ok(event)
+                if matches!(event.state, RouteState::Direct { .. } | RouteState::Disconnected) =>
+            {
+                return
+            }
+            Ok(_) => {}
+            Err(RecvError::Lagged(_)) => return,
+            Err(RecvError::Closed) => *routes = None,
+        }
     }
 }
 
@@ -3212,6 +3370,49 @@ pub async fn host_secure_request(
 /// Budget for one vault sync exchange. A snapshot of a full vault is up to
 /// `MAX_SYNC_ITEMS` records across several batches, so this is wider than the supervisor budget.
 pub const VAULT_SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[cfg(test)]
+mod browser_command_refusal_tests {
+    use super::map_operation_http_error;
+
+    /// D6: the host's plain-text `CODE: detail` refusals keep their typed code across the
+    /// relay, so a busy lease reaches the CLI as busy, not as a generic remote error.
+    #[test]
+    fn a_browser_command_plain_text_refusal_keeps_its_code() {
+        for (status, body, code) in [
+            (reqwest::StatusCode::CONFLICT, "BROWSER_DRIVER_BUSY: held", "BROWSER_DRIVER_BUSY"),
+            (reqwest::StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED: slow down", "RATE_LIMITED"),
+            (reqwest::StatusCode::FORBIDDEN, "BROWSER_FORBIDDEN: stale lease", "BROWSER_FORBIDDEN"),
+            (reqwest::StatusCode::NOT_FOUND, "BROWSER_NOT_FOUND: gone", "BROWSER_NOT_FOUND"),
+            (reqwest::StatusCode::CONFLICT, "BROWSER_STALE_IDENTITY: recreated", "BROWSER_STALE_IDENTITY"),
+            (reqwest::StatusCode::CONFLICT, "BROWSER_STALE_GENERATION: navigated", "BROWSER_STALE_GENERATION"),
+            (reqwest::StatusCode::CONFLICT, "BROWSER_STALE_REF: changed", "BROWSER_STALE_REF"),
+            (reqwest::StatusCode::FORBIDDEN, "BROWSER_URL_SCHEME_DENIED: file", "BROWSER_URL_SCHEME_DENIED"),
+            (reqwest::StatusCode::CONFLICT, "BROWSER_DIALOG_BLOCKING: confirm: held", "BROWSER_DIALOG_BLOCKING"),
+            (reqwest::StatusCode::CONFLICT, "SOMETHING_ELSE: x", "PAIRED_HOST_REMOTE_ERROR"),
+        ] {
+            let error = map_operation_http_error(status, None, None, body.as_bytes());
+            assert_eq!(error.code, code, "{body}");
+            assert!(!format!("{error:?}").contains("held"), "no remote prose is carried");
+        }
+        // A blocking dialog keeps its type (a closed set), never the page's text.
+        let error = map_operation_http_error(
+            reqwest::StatusCode::CONFLICT,
+            None,
+            None,
+            b"BROWSER_DIALOG_BLOCKING: confirm: held",
+        );
+        let machine = error.machine_error.expect("machine error");
+        assert_eq!(machine.details.get("type"), Some(&serde_json::json!("confirm")));
+        let spoofed = map_operation_http_error(
+            reqwest::StatusCode::CONFLICT,
+            None,
+            None,
+            b"BROWSER_DIALOG_BLOCKING: <script>: x",
+        );
+        assert!(spoofed.machine_error.expect("machine error").details.get("type").is_none());
+    }
+}
 
 #[cfg(test)]
 mod rd_dgram_header_tests {

@@ -52,6 +52,9 @@ pub const OWNER_PAUSED: &str = "OWNER_PAUSED";
 pub const OWNER_CANCELLED: &str = "OWNER_CANCELLED";
 /// `state_detail` prefix of an owner approval releasing a hold.
 pub const OWNER_APPROVED: &str = "OWNER_APPROVED";
+/// `state_detail` prefix of a goal whose worker asked a `BLOCKED:` question and the owner's
+/// correction answered it: the goal is `ready` again and the answer goes to the worker.
+pub const OWNER_ANSWERED: &str = "OWNER_ANSWERED";
 /// `state_detail` prefix of a goal a resume held because nothing could follow without the
 /// owner (no unsent instruction, no settled run to verify).
 pub const OWNER_DECISION_NEEDED: &str = "OWNER_DECISION_NEEDED";
@@ -734,7 +737,10 @@ async fn admit(
             if let Some(work) = message.work.as_mut() {
                 with_project(&mut work.project_id, project)?;
             }
-            admission::handle_message(pool, &actor(message.text), message.work.as_ref()).await?
+            // Not an engine turn: a caller here sends `correct` itself, so its follow-up is
+            // admitted as it asks.
+            admission::handle_message(pool, &actor(message.text), message.work.as_ref(), false)
+                .await?
         }
         // One owner action adopts one old channel session (`sessionKey`) or one old lane
         // (`laneKey`) as one new goal contract.
@@ -891,27 +897,8 @@ async fn goal_action(
                 Some(reason) => format!("{OWNER_CANCELLED}: {reason} (by {by})"),
                 None => format!("{OWNER_CANCELLED}: by {by}"),
             };
-            let live = live_run(pool, goal_id).await?;
-            let mut tx = pool.begin_write().await?;
-            let cancelled = super::transition_goal_in(
-                &mut tx,
-                goal_id,
-                expected,
-                goal.run_state,
-                RunState::Cancelled,
-                Some(&detail),
-            )
-            .await?;
-            sqlx::query("UPDATE supervisor_goals SET held_from = NULL, held_detail = NULL WHERE goal_id = ?")
-                .bind(goal_id)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            wakes::poke();
-            extra.insert(
-                "workerStop".into(),
-                stop_worker(context, live, goal_id, cancelled.revision).await,
-            );
+            let stop = cancel_goal(pool, &goal, expected, &detail, context.control.as_ref()).await?;
+            extra.insert("workerStop".into(), stop);
         }
         GoalPayload::Empty if action == Action::Resume => {
             let restored = resume(pool, &goal, expected, &format!("resumed by {by}")).await?;
@@ -945,6 +932,50 @@ async fn goal_action(
         fields.extend(extra);
     }
     Ok(receipt)
+}
+
+/// Cancels `goal` at revision `expected` with `detail`, then stops its live run once through
+/// `control` (`None` reports `not_available`). The goal-control `cancel` action and the hub's
+/// own cancels (a cron goal whose job recovered by itself, `CRON_RECOVERED`) share this one
+/// path. Returns the worker stop's receipt.
+pub async fn cancel_goal(
+    pool: &SqlitePool,
+    goal: &SupervisorGoal,
+    expected: i64,
+    detail: &str,
+    control: Option<&Arc<dyn AgentControl>>,
+) -> Result<Value, RequestFailure> {
+    let goal_id = goal.goal_id.as_str();
+    let live = live_run(pool, goal_id).await?;
+    let mut tx = pool.begin_write().await?;
+    let cancelled = super::transition_goal_in(
+        &mut tx,
+        goal_id,
+        expected,
+        goal.run_state,
+        RunState::Cancelled,
+        Some(detail),
+    )
+    .await?;
+    sqlx::query("UPDATE supervisor_goals SET held_from = NULL, held_detail = NULL WHERE goal_id = ?")
+        .bind(goal_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    wakes::poke();
+    Ok(stop_worker(control, live, goal_id, cancelled.revision).await)
+}
+
+/// The owner's approval of a goal held in `awaiting_owner`, as the goal-control `approve`
+/// action runs it, for an approval the owner gave through another owner-only surface (`ferryx
+/// hub cron approve-rerun`, whose verified rerun releases a cron goal's publish hold). `by`
+/// names that surface.
+pub async fn approve_goal(
+    pool: &SqlitePool,
+    goal: &SupervisorGoal,
+    by: &str,
+) -> Result<(), RequestFailure> {
+    approve(pool, goal, goal.revision, by).await.map(|_| ())
 }
 
 /// Owner resume of a paused goal, in one write transaction under the revision
@@ -1492,7 +1523,9 @@ struct Corrected {
 /// corrected intent at the new revision. When the goal's latest intent was never transmitted
 /// (ready, superseded by a hold, or released), the corrected instruction carries it, so the
 /// worker gets the task and the correction together. An instruction over the body limit is
-/// refused before any write.
+/// refused before any write. A correction of a goal held `awaiting_owner` by its worker's
+/// `BLOCKED:` question answers that question: in the same transaction the goal becomes `ready`
+/// ([`OWNER_ANSWERED`]) so the answer is dispatched; every other hold is left as it is.
 async fn correct_goal(
     pool: &SqlitePool,
     goal: &SupervisorGoal,
@@ -1541,6 +1574,28 @@ async fn correct_goal(
     let generation = super::require_binding(&mut tx, goal_id).await?.generation;
     let dispatch =
         super::insert_dispatch(&mut tx, goal_id, revision, generation, &instruction, &now).await?;
+    // A worker that ended with a `BLOCKED:` question waits for exactly this: the owner's
+    // answer. The goal leaves that hold for `ready` at the corrected revision, so the answer goes
+    // out to the worker. Any other hold stays the owner's to release; a run still in flight or a
+    // hub that is not the holder leaves the hold too (the answer stays queued).
+    let answers_blocked = current.run_state == RunState::AwaitingOwner
+        && current
+            .state_detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with(super::completion::WORKER_BLOCKED))
+        && crate::holder::is_holder_now()
+        && super::in_flight_dispatch(&mut tx, goal_id).await?.is_none();
+    if answers_blocked {
+        super::transition_goal_in(
+            &mut tx,
+            goal_id,
+            revision,
+            RunState::AwaitingOwner,
+            RunState::Ready,
+            Some(&format!("{OWNER_ANSWERED}: the owner answered the worker's question")),
+        )
+        .await?;
+    }
     tx.commit().await?;
     wakes::poke();
     super::dispatcher::poke();
@@ -1619,7 +1674,7 @@ async fn live_run(
 
 /// Stops a cancelled goal's live run once, after the cancel committed.
 async fn stop_worker(
-    context: &RequestContext,
+    control: Option<&Arc<dyn AgentControl>>,
     live: Option<(Option<String>, String)>,
     goal_id: &str,
     revision: i64,
@@ -1627,7 +1682,7 @@ async fn stop_worker(
     let Some((host, session)) = live else {
         return json!({"state": "no_live_run"});
     };
-    let Some(control) = &context.control else {
+    let Some(control) = control else {
         return json!({"state": "not_available", "sessionId": session,
             "detail": "this process does not reach agent control; stop the worker explicitly"});
     };

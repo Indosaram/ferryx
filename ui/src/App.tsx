@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from "react";
 
 import { STARTUP_TIMEOUT_MS } from "./lib/startupTimeout";
 import { OPEN_SETTINGS_EVENT, type OpenSettingsDetail } from "./lib/browserExtensions";
@@ -19,7 +19,7 @@ import { useExternalWorktreePrompt } from "./state/useExternalWorktreePrompt";
 import { Sidebar } from "./components/Sidebar";
 import { SupervisorPanelHost } from "./components/supervisorPanel/SupervisorPanelHost";
 import { ShortcutHints } from "./components/ShortcutHints";
-import { TerminalSplitView } from "./components/TerminalSplitView";
+import { TerminalSplitView, type RenderChatPane } from "./components/TerminalSplitView";
 import { LocalChatPane } from "./components/LocalChatPane";
 import { RestartPaneDialog } from "./components/RestartPaneDialog";
 import { agentDisplayNameForType } from "./lib/agentTitle";
@@ -40,6 +40,7 @@ import { Toaster, toast } from "./components/ui/sonner";
 import { cn } from "./lib/cn";
 import {
   loadActivityMode,
+  loadWorktreeOrder,
   saveActivityMode,
   type ActivityMode,
 } from "./lib/sidebarPersistence";
@@ -50,9 +51,10 @@ import { useAppearanceSettings, useApplyAppearanceSettings } from "./lib/appeara
 import { workspaceName } from "./lib/branchFilter";
 import { collectDagWatchRoots, isLocalDagProject, remoteProjectsWatchKey } from "./lib/dagWatchRoots";
 import { loadBrowserSettings, newBrowserTabUrl } from "./lib/browserSettings";
-import { BROWSER_SHORTCUT_EVENT, browserActivityModeIndex, browserTabIdForBrowserId, closeBrowser, ensureBrowser, navigateBrowser, onBrowserLinkClicked, onBrowserOpenRequested, onBrowserPopupCloseRequested, onBrowserSessionCreated, onBrowserShortcutRequested, onBrowserTabSwitch, openExternalUrl, popupOpenerLink, reportBrowserAdoption, browserTabSelectIndex, browserWorkspaceSelectIndex, type BrowserReloadOptions, type BrowserShortcutAction, type BrowserShortcutDomEvent } from "./lib/browserTauri";
+import { BROWSER_SHORTCUT_EVENT, browserActivityModeIndex, browserTabIdForBrowserId, closeBrowser, declineNativePopup, isSupersededBrowserClose, pendingBrowserCreate, navigateBrowser, onBrowserLinkClicked, onBrowserNewWindowOffer, onBrowserOpenRequested, onBrowserPopupCloseRequested, onBrowserSessionCreated, onBrowserShortcutRequested, onBrowserTabSwitch, dismissNewWindowOffer, openExternalScheme, openExternalUrl, popupOpenerLink, reportBrowserAdoption, browserTabSelectIndex, browserWorkspaceSelectIndex, type BrowserCloseRequestedPayload, type BrowserReloadOptions, type BrowserShortcutAction, type BrowserShortcutDomEvent } from "./lib/browserTauri";
 import { startInboundUrlDelivery } from "./lib/inboundUrls";
 import { printBrowser, stepBrowserZoom } from "./lib/browserSystem";
+import { startBrowserSyncBridge } from "./lib/browserSync";
 import { browserTabNavigation } from "./lib/browserTabNavigation";
 import { useBrowserLibrarySync } from "./lib/browserLibrarySync";
 import { listen } from "@tauri-apps/api/event";
@@ -62,6 +64,7 @@ import {
   adoptCliBrowserSession,
   closeBrowserSessionFromSplit,
   detachBrowserFromWorktreeSplit,
+  releaseHostClosedBrowserSession,
   focusAdoptedBrowser,
   handleWorktreeDeletedForBrowsers,
   openBrowserInWorktreeSplit,
@@ -71,20 +74,26 @@ import { browserStore, selectActiveBrowserId, useBrowserStore } from "./state/br
 import {
   BROWSER_MODE_SHORTCUT_EVENT,
   MahoBrowserMiniPane,
+  reopenClosedTabInBrowserMode,
   useMahoBrowserRuntime,
   useMahoBrowserShell,
   type BrowserModeShortcutDetail,
 } from "./components/browser/maho/MahoBrowserShell";
 import { useBrowserAgentActivity } from "./components/browser/maho/MahoAgentControl";
+import { registerBrowserAgentAttachHost } from "./lib/browserAgentAttach";
+import { findBrowserLeaf, planAttachedAgentSplit } from "./state/browserAgentPlacement";
+import { safeRandomUUID } from "./lib/uuid";
+import { activateMahoTab } from "./components/browser/maho/mahoBrowserTabActions";
 import { loadRevealOnWorktreeCreate, useGeneralSettings } from "./lib/generalSettings";
 import { NotificationCoordinator, isWindowForegroundFocused } from "./lib/notificationCoordinator";
 import { startSupervisorFeed } from "./lib/supervisor";
 import { startDaemonAttentionFeed } from "./lib/attentionFeed";
 import { selectUnifiedAttentionCounts, selectUnifiedInboxItems, type UnifiedInboxItem, type UnifiedWorkspaceAttention } from "./lib/attentionProjection";
-import { getSessionStatusSnapshot, recordOptimisticAck, useSessionStatusSnapshot } from "./lib/sessionStatusStore";
+import { getSessionStatusSnapshot, recordOptimisticAck } from "./lib/sessionStatusStore";
 import { getSetupStatus, setupFinished, setupProjectsFrom } from "./lib/supervisorSetup";
 import { DesktopSupervisorSetupBanner } from "./components/supervisor/DesktopSupervisorSetupBanner";
 import { getNativeWindowFocused, startNativeWindowFocusTracking } from "./lib/nativeWindowFocus";
+import { NativeTerminalVisibilityProvider } from "./lib/nativeTerminalVisibility";
 import { PRIMARY_WINDOW_LABEL, currentWindowLabel, isPrimaryWindow, windowScopedStorageKey } from "./lib/windowIdentity";
 import {
   forwardNotificationTarget,
@@ -103,9 +112,9 @@ import {
 } from "./lib/notificationLeader";
 import { planOrphanAdoption } from "./state/orphanAdoption";
 import { movedEverySession, planTabMove } from "./state/windowMove";
-import { serializeWorkspaceState, sessionPersistenceKey } from "./lib/sessionPersistence";
+import { persistedSessionFingerprint, serializeWorkspaceState, sessionPersistenceKey } from "./lib/sessionPersistence";
 import { setLocalSplitPersistence } from "./lib/localSplitLifecycle";
-import { isMacShortcutPlatform, resolvedShortcuts, routeBrowserModeShortcut, shortcutLabel, useShortcuts } from "./lib/shortcuts";
+import { isBrowserModeBlockedByModal, isBrowserModeLayoutAction, isMacShortcutPlatform, NATIVE_BROWSER_MODE_SWALLOW, resolvedShortcuts, routeBrowserModeShortcut, routeNativeBrowserModeShortcut, shortcutLabel, useShortcuts } from "./lib/shortcuts";
 import { useShortcutOverrides, useShortcutPreset } from "./lib/shortcutOverrides";
 import { initUpdateToasts } from "./lib/updateToast";
 // Wave 3a cross-platform onboarding, release notes, and getting started checklist
@@ -186,6 +195,8 @@ import {
   onSelectTabMenu,
   onNextTabMenu,
   onPrevTabMenu,
+  onCycleNextTabMenu,
+  onCyclePrevTabMenu,
   onSplitRightMenu,
   onSplitDownMenu,
   onCommandPaletteMenu,
@@ -261,11 +272,12 @@ import {
   type SystemPermissionsStatus,
 } from "./lib/types";
 import { staticTabLabel } from "./lib/tabTitle";
+import type { TerminalActivity } from "./lib/activity";
 import { subscribeNotificationActivations } from "./lib/notificationActivation";
 import { ensureTerminalEvents } from "./lib/terminalEvents";
 import { useTerminalSettings } from "./lib/terminalSettings";
 import { resolveWorktreeOwnerId } from "./lib/worktreeOwnership";
-import { createClosedTabStack } from "./lib/closedTabStack";
+import { sharedClosedTabStack } from "./lib/closedTabStack";
 import { assessClose, reassessConfirmedClose, type CloseTarget } from "./lib/closeGuard";
 import { switchDebug } from "./lib/switchDebug";
 import { useInactiveProjectWorktrees } from "./state/inactiveProjectWorktrees";
@@ -284,8 +296,10 @@ import { registerWindowCloseGuard, startUpdatePolling } from "./lib/updater";
 import { maybeShowWindowsStoreMigrationNotice } from "./lib/windowsStoreMigration";
 import { collectLeafIds, type PaneDirection, type PaneView } from "./state/paneTree";
 import { usePendingWorktree } from "./state/pendingWorktree";
+import { openCreatedWorktree, type WorktreeSetupIo } from "./lib/worktreeSetup";
 import { findDirectionalLeafId, type PaneFocusDirection } from "./state/paneGeometry";
-import { useBrowserSessionHydration } from "./state/browserSessionHydration";
+import { ensureBrowserSessionOnShow, useBrowserSessionHydration } from "./state/browserSessionHydration";
+import { markBrowserSessionFailure } from "./state/browserSessionFailures";
 import { preloadWorkspaceSnapshots, useWorkspaceRestore } from "./state/workspaceRestore";
 import { clearHmrWorkspaceState, getHmrWorkspaceState } from "./state/hmrWorkspaceState";
 import { clearWorkspaceSnapshot, getWorkspaceSnapshot, listWorkspaceSnapshots, subscribeWorkspaceSnapshots } from "./state/workspaceSnapshotCache";
@@ -297,13 +311,16 @@ import { layoutSyncHostTransport, useLayoutSync, usePairedLayoutAdapter } from "
 import { publishPersistedLayouts } from "./state/layoutSync";
 import { listPairedProjectWorktrees } from "./state/pairedProjectWorktrees";
 import { useMailUnreadCount } from "./mail/unreadStore";
-import { getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectNotificationWorkspaceLabel, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, LANE_LIFECYCLE_UNDO_MS, pendingLaneLifecycleState, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceState } from "./state/workspaceStore";
+import { getCloseBatchTabIds, getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectNotificationWorkspaceLabel, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, useWorkspaceActivity, LANE_LIFECYCLE_UNDO_MS, pendingLaneLifecycleState, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceActivitySource, type WorkspaceActivityViews, type WorkspaceState } from "./state/workspaceStore";
+import { useExternalSelector } from "./state/workspaceStateStore";
 import { activityStateOfGroup, groupOf, type AttentionBySessionId } from "./lib/attentionGroup";
 
 export { ACTIVE_PROJECT_STORAGE_KEY, PROJECTS_STORAGE_KEY, SIDEBAR_OPEN_STORAGE_KEY };
 const DEFAULT_PROJECT: RegisteredProject = { workspaceId: DEFAULT_WORKSPACE_ID, repoRoot: ".", gitRoot: null };
+// One shared load: the preload and React.lazy must resolve the same module, not import it twice.
+let settingsDialogLoad: Promise<{ default: typeof import("./components/SettingsDialog").SettingsDialog }> | null = null;
 const loadSettingsDialog = () =>
-  import("./components/SettingsDialog").then((m) => ({ default: m.SettingsDialog }));
+  (settingsDialogLoad ??= import("./components/SettingsDialog").then((m) => ({ default: m.SettingsDialog })));
 const SettingsDialog = lazy(loadSettingsDialog);
 const SystemResourcesDialog = lazy(() =>
   import("./components/SystemResourcesDialog").then((m) => ({ default: m.SystemResourcesDialog }))
@@ -736,6 +753,12 @@ export function App() {
   }, [isNativeRuntime, isPrimary]);
 
   useEffect(() => {
+    if (isNativeRuntime && isPrimary) {
+      return startBrowserSyncBridge((error) => console.warn("browser sync bridge", error));
+    }
+  }, [isNativeRuntime, isPrimary]);
+
+  useEffect(() => {
     if (!isNativeRuntime) {
       return;
     }
@@ -1027,12 +1050,430 @@ export function deriveFocusedTerminal(
 }
 
 /** No daemon judgment yet (or a store double without one): every pane uses groupOf's state mapping. */
-const NO_ATTENTION: AttentionBySessionId = {};
+// Module-level so the split view's memoized panes see one identity across App renders.
+const renderLocalChatPane: RenderChatPane = (args) => <LocalChatPane {...args} />;
+
+/*
+ * WorkspaceApp subscribes to the workspace's structure only. Everything a title, activity or
+ * agent-state report changes is drawn by the small components below, each subscribed to the
+ * selection it shows, so a report re-renders the tab strip and badges that display it and never
+ * the app shell or the panes beside the reporting one.
+ */
+
+function sameShallow<T extends object>(a: T, b: T): boolean {
+  if (a === b) return true;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length && keys.every((key) => Object.is(left[key], right[key]));
+}
+
+function sameStrings(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
+function sameJson(a: unknown, b: unknown): boolean {
+  return a === b || JSON.stringify(a) === JSON.stringify(b);
+}
+
+/** The live state when it is the rendered workspace's, else the rendered state of a switch in flight. */
+function liveStateOf(views: WorkspaceActivityViews, rendered: WorkspaceState): WorkspaceState {
+  return views.state.workspaceId === rendered.workspaceId ? views.state : rendered;
+}
+
+const focusedTerminalCache = new WeakMap<WorkspaceActivityViews, {
+  workspaceId: string;
+  rendered: WorkspaceState;
+  payload: FocusedTerminalPayload | null;
+}>();
+
+function focusedTerminalOf(views: WorkspaceActivityViews, workspaceId: string, rendered: WorkspaceState): FocusedTerminalPayload | null {
+  const cached = focusedTerminalCache.get(views);
+  if (cached && cached.workspaceId === workspaceId && cached.rendered === rendered) return cached.payload;
+  const payload = deriveFocusedTerminal(workspaceId, liveStateOf(views, rendered), views.parkedSnapshots, views.attentionBySessionId);
+  focusedTerminalCache.set(views, { workspaceId, rendered, payload });
+  return payload;
+}
+
+function ownedBackendSessionKeyOf(views: WorkspaceActivityViews): string {
+  return [...collectBackendSessionIds([views.state, ...views.parkedSnapshots.map(([, snapshot]) => snapshot)])].sort().join("\u0000");
+}
+
+type BellEpisodes = { byTab: Map<string, { episodeId: string; bellAtMs: number }>; seq: number };
+
+function selectLocalWorkspacesAttention(
+  views: WorkspaceActivityViews,
+  projects: readonly RegisteredProject[],
+  activeWorkspaceId: string,
+  bells: BellEpisodes,
+): UnifiedWorkspaceAttention[] {
+  const live = views.state;
+  const workspaceEntries: Array<readonly [string, WorkspaceState]> = [
+    [activeWorkspaceId, live],
+    ...views.parkedSnapshots.filter(([id]) => id !== activeWorkspaceId),
+  ];
+  return workspaceEntries.map(([workspaceId, wsState]) => {
+    const project = projects.find((candidate) => candidate.workspaceId === workspaceId);
+    const hostId = hostIdForProject(project);
+    const hostLabel = project?.hostLabel ?? undefined;
+    const locationLabel = selectNotificationWorkspaceLabel(wsState)
+      || project?.repoRoot.split(/[\\/]/).filter(Boolean).pop()
+      || workspaceId;
+    const worktreesByPath = new Map((wsState.worktrees ?? []).map((wt) => [wt.path, wt]));
+    const tabBySessionId = new Map<string, WorkspaceTab>();
+    const allTabs: WorkspaceTab[] = [];
+    const tabsWithActivity = new Set<string>();
+    for (const ownerLayout of [wsState.layout, ...Object.values(wsState.worktreeLayouts ?? {})]) {
+      if (!ownerLayout) continue;
+      for (const tab of ownerLayout.tabs ?? []) {
+        allTabs.push(tab);
+        const tabLayout = ownerLayout.layoutsByTabId?.[tab.id];
+        const leafSessionIds = tabLayout ? Object.values(tabLayout.sessionIdsByLeafId ?? {}) : [];
+        for (const sid of leafSessionIds) {
+          if (sid && !tabBySessionId.has(sid)) tabBySessionId.set(sid, tab);
+          if (sid) {
+            const backendId = publishableBackendSessionId(wsState.sessions?.[sid]?.backendSessionId);
+            const hasDaemonStatus = Boolean(backendId && views.sessionStatus.sessionsByRef.has(`${hostId}:${backendId}`));
+            if (wsState.activityBySessionId?.[sid] || hasDaemonStatus) tabsWithActivity.add(tab.id);
+          }
+        }
+        if ("sessionId" in tab && tab.sessionId) {
+          if (!tabBySessionId.has(tab.sessionId)) tabBySessionId.set(tab.sessionId, tab);
+          const backendId = publishableBackendSessionId(wsState.sessions?.[tab.sessionId]?.backendSessionId);
+          const hasDaemonStatus = Boolean(backendId && views.sessionStatus.sessionsByRef.has(`${hostId}:${backendId}`));
+          if (wsState.activityBySessionId?.[tab.sessionId] || hasDaemonStatus) tabsWithActivity.add(tab.id);
+        }
+      }
+    }
+    const seenSessionIds = new Set<string>();
+    const sessions: UnifiedWorkspaceAttention["sessions"][number][] = [];
+    for (const [sessionId, session] of Object.entries(wsState.sessions ?? {})) {
+      seenSessionIds.add(sessionId);
+      const tab = tabBySessionId.get(sessionId);
+      const worktreePath = session.worktreePath ?? session.cwd ?? null;
+      const worktree = worktreePath ? worktreesByPath.get(worktreePath) : undefined;
+      const backendSessionId = publishableBackendSessionId(session.backendSessionId) ?? null;
+      const sessionRef = backendSessionId ? `${hostId}:${backendSessionId}` : null;
+      const daemonTitle = sessionRef ? views.sessionStatus.sessionsByRef.get(sessionRef)?.title?.trim() || undefined : undefined;
+      const title = (wsState.activityBySessionId?.[sessionId]?.title?.trim() || undefined)
+        ?? daemonTitle
+        ?? (tab?.label ? staticTabLabel(tab) : undefined)
+        ?? worktree?.branch?.replace(/^refs\/heads\//, "")
+        ?? "Session";
+      sessions.push({
+        sessionId,
+        sessionRef,
+        backendSessionId,
+        tabId: tab?.id ?? null,
+        worktreePath,
+        title,
+      });
+    }
+    for (const sessionId of Object.keys(wsState.activityBySessionId ?? {})) {
+      if (seenSessionIds.has(sessionId)) continue;
+      const tab = tabBySessionId.get(sessionId);
+      sessions.push({
+        sessionId,
+        sessionRef: null,
+        backendSessionId: null,
+        tabId: tab?.id ?? null,
+        worktreePath: null,
+        title: tab?.label ? staticTabLabel(tab) : undefined,
+      });
+    }
+    const tabs = allTabs.map((tab) => {
+      const unread = Boolean(wsState.bellUnreadTabIds?.[tab.id] || (!tabsWithActivity.has(tab.id) && wsState.unreadTabIds?.[tab.id]));
+      const bellKey = `${workspaceId}:${tab.id}`;
+      let bellEntry = bells.byTab.get(bellKey);
+      if (unread && !bellEntry) {
+        bellEntry = {
+          episodeId: `bell:${workspaceId}:${tab.id}:${++bells.seq}`,
+          bellAtMs: Date.now(),
+        };
+        bells.byTab.set(bellKey, bellEntry);
+      }
+      return {
+        id: tab.id,
+        sessionId: "sessionId" in tab ? tab.sessionId : undefined,
+        title: tab.label ? staticTabLabel(tab) : "Terminal bell",
+        worktreePath: "worktreePath" in tab ? tab.worktreePath : undefined,
+        unread,
+        bellEpisodeId: unread ? bellEntry?.episodeId ?? null : null,
+        bellAtMs: unread ? bellEntry?.bellAtMs : undefined,
+      };
+    });
+    return {
+      workspaceId,
+      locationLabel,
+      hostId,
+      ...(hostLabel ? { hostLabel } : {}),
+      sessions,
+      activityBySessionId: wsState.activityBySessionId,
+      attentionBySessionId: workspaceId === activeWorkspaceId ? views.attentionBySessionId : undefined,
+      tabs,
+    };
+  });
+}
+
+type UnifiedAttention = {
+  localItems: readonly UnifiedInboxItem[];
+  items: readonly UnifiedInboxItem[];
+  counts: ReturnType<typeof selectUnifiedAttentionCounts>;
+};
+
+/** The unified inbox of this window and its peers, derived once per change for every reader. */
+type UnifiedAttentionSource = {
+  get: (projects: readonly RegisteredProject[], activeWorkspaceId: string) => UnifiedAttention;
+  subscribe: (listener: () => void) => () => void;
+};
+
+function createUnifiedAttentionSource(activity: WorkspaceActivitySource): UnifiedAttentionSource {
+  const bells: BellEpisodes = { byTab: new Map(), seq: 0 };
+  let local: { deps: readonly unknown[]; workspaces: UnifiedWorkspaceAttention[]; items: readonly UnifiedInboxItem[] } | null = null;
+  let all: { deps: readonly unknown[]; value: UnifiedAttention } | null = null;
+  const same = (a: readonly unknown[], b: readonly unknown[]) => a.every((value, index) => Object.is(value, b[index]));
+  return {
+    subscribe: (listener) => {
+      const unsubscribeActivity = activity.subscribe(listener);
+      const unsubscribePeers = subscribePeerWindowAttentionItems(listener);
+      return () => {
+        unsubscribeActivity();
+        unsubscribePeers();
+      };
+    },
+    get: (projects, activeWorkspaceId) => {
+      const views = activity.getViews();
+      const localDeps = [views.state, views.parkedSnapshots, views.sessionStatus, views.attentionBySessionId, projects, activeWorkspaceId];
+      if (!local || !same(localDeps, local.deps)) {
+        const workspaces = selectLocalWorkspacesAttention(views, projects, activeWorkspaceId, bells);
+        const activeBellKeys = new Set<string>();
+        for (const ws of workspaces) {
+          for (const tab of ws.tabs ?? []) {
+            if (tab.unread) activeBellKeys.add(`${ws.workspaceId}:${tab.id}`);
+          }
+        }
+        for (const key of [...bells.byTab.keys()]) {
+          if (!activeBellKeys.has(key)) bells.byTab.delete(key);
+        }
+        local = { deps: localDeps, workspaces, items: selectUnifiedInboxItems({ snapshot: views.sessionStatus, workspaces }) };
+      }
+      const deps = [local, getPeerWindowAttentionVersion()];
+      if (!all || !same(deps, all.deps)) {
+        const unifiedInboxItems = selectUnifiedInboxItems({
+          snapshot: views.sessionStatus,
+          workspaces: local.workspaces,
+          peerWindowItems: readPeerWindowAttentionItems(),
+        });
+        all = {
+          deps,
+          value: { localItems: local.items, items: unifiedInboxItems, counts: selectUnifiedAttentionCounts(unifiedInboxItems) },
+        };
+      }
+      return all.value;
+    },
+  };
+}
+
+function useUnifiedAttention<T>(
+  source: UnifiedAttentionSource,
+  projects: readonly RegisteredProject[],
+  activeWorkspaceId: string,
+  selector: (attention: UnifiedAttention) => T,
+  isEqual?: (a: T, b: T) => boolean,
+): T {
+  return useExternalSelector(source.subscribe, () => source.get(projects, activeWorkspaceId), selector, isEqual);
+}
+
+type AttentionScope = {
+  attention: UnifiedAttentionSource;
+  projects: readonly RegisteredProject[];
+  activeWorkspaceId: string;
+};
+
+const selectLocalInboxItems = (attention: UnifiedAttention) => attention.localItems;
+const selectUnifiedCounts = (attention: UnifiedAttention) => attention.counts;
+const selectUnifiedView = (attention: UnifiedAttention) => ({
+  unifiedCounts: attention.counts,
+  unifiedInboxItems: attention.items,
+});
+const selectSidebarActivity = (views: WorkspaceActivityViews) => ({
+  agents: views.agents,
+  unreadWorktreePaths: views.state.unreadWorktreePaths,
+  activityByWorktreePath: views.worktreeActivity,
+  activityByWorktreeKey: views.worktreeActivityByKey,
+});
+const selectSplitViewActivity = (views: WorkspaceActivityViews) => ({
+  unreadTabIds: views.state.unreadTabIds,
+  activityByTabId: views.tabActivity,
+  activityBySessionId: views.paneActivityBySessionId,
+});
+const NO_PANE_ACTIVITY: Record<string, TerminalActivity> = {};
+const selectPaneActivity = (views: WorkspaceActivityViews) => views.paneActivityBySessionId ?? NO_PANE_ACTIVITY;
+
+/** Publishes this window's inbox to its peers and, from the badge leader, the dock badge. */
+function UnifiedAttentionEffects({
+  attention,
+  projects,
+  activeWorkspaceId,
+  isAppStateLeader,
+  windowStateVersion,
+  reportRuntimeErrorRef,
+}: AttentionScope & {
+  isAppStateLeader: () => boolean;
+  windowStateVersion: number;
+  reportRuntimeErrorRef: { current: (error: unknown) => void };
+}): null {
+  const localItems = useUnifiedAttention(attention, projects, activeWorkspaceId, selectLocalInboxItems);
+  const unifiedCounts = useUnifiedAttention(attention, projects, activeWorkspaceId, selectUnifiedCounts);
+  useEffect(() => {
+    publishWindowAttentionItems(localItems);
+  }, [localItems]);
+  // Every window publishes its local unacknowledged UnifiedInboxItem[] and unions peer items
+  // by canonical item.key. Only the badge leader (focused window, else primary) writes the dock.
+  useEffect(() => {
+    if (!isAppStateLeader()) return;
+    void setBadgeCount(unifiedCounts.dockBadge).catch((error) => reportRuntimeErrorRef.current(error));
+  }, [isAppStateLeader, unifiedCounts.dockBadge, windowStateVersion, reportRuntimeErrorRef]);
+  return null;
+}
+
+/** Publishes the focused terminal and the host's attention inventory for remote clients. */
+function FocusedTerminalPublisher({
+  activity,
+  workspaceId,
+  state,
+  isAppStateLeader,
+  windowStateVersion,
+  reportRuntimeError,
+}: {
+  activity: WorkspaceActivitySource;
+  workspaceId: string;
+  state: WorkspaceState;
+  isAppStateLeader: () => boolean;
+  windowStateVersion: number;
+  reportRuntimeError: (error: unknown) => void;
+}): null {
+  const focusedTerminalPayload = useWorkspaceActivity(activity, (views) => focusedTerminalOf(views, workspaceId, state), sameJson);
+  const publishedTerminalPayloadKey = useRef<string | null>(null);
+  const [focusedTerminalRetry, setFocusedTerminalRetry] = useState(0);
+
+  useEffect(() => {
+    // One active-desktop selection per app: the focused window publishes it, else the primary.
+    if (!isAppStateLeader()) {
+      publishedTerminalPayloadKey.current = null;
+      return;
+    }
+    const key = JSON.stringify(focusedTerminalPayload);
+    if (publishedTerminalPayloadKey.current === key) return;
+    publishedTerminalPayloadKey.current = key;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
+    void Promise.resolve(publishFocusedTerminal(focusedTerminalPayload)).catch((error: unknown) => {
+      // An unpublished selection must not count as published, or the remote view keeps the old
+      // one until the focus moves again.
+      if (publishedTerminalPayloadKey.current === key) publishedTerminalPayloadKey.current = null;
+      const code = toIpcError(error).code;
+      // A daemon handing over to its successor answers busy for a moment; the selection is
+      // published again once it settles instead of surfacing an error.
+      if (code === "DAEMON_BUSY" || code === "HANDOVER_BUSY") {
+        if (!settled) retry = setTimeout(() => setFocusedTerminalRetry((value) => value + 1), 1000);
+        return;
+      }
+      reportRuntimeError(error);
+    });
+    return () => {
+      settled = true;
+      clearTimeout(retry);
+    };
+  }, [focusedTerminalPayload, focusedTerminalRetry, isAppStateLeader, reportRuntimeError, windowStateVersion]);
+  return null;
+}
+
+function DesktopSidebarPublisher({
+  activity,
+  state,
+  input,
+}: {
+  activity: WorkspaceActivitySource;
+  state: WorkspaceState;
+  input: Omit<Parameters<typeof useDesktopSidebarPublisher>[0],
+    "agents" | "unreadWorktreePaths" | "activityByWorktreePath" | "activityByWorktreeKey" | "emptyWorkspaceIds">;
+}): null {
+  const { activityByWorktreeKey, ...live } = useWorkspaceActivity(activity, selectSidebarActivity, sameShallow);
+  const emptyWorkspaceIds = useWorkspaceActivity(
+    activity,
+    (views) => emptySidebarWorkspaceIds(input.projects, input.activeProjectId, liveStateOf(views, state), views.parkedSnapshots),
+    sameStrings,
+  );
+  useDesktopSidebarPublisher({ ...input, emptyWorkspaceIds, ...live, ...(activityByWorktreeKey ? { activityByWorktreeKey } : {}) });
+  return null;
+}
+
+/** Renders `children` with the unified inbox; only this subtree re-renders when it changes. */
+function UnifiedAttentionView({
+  attention,
+  projects,
+  activeWorkspaceId,
+  children,
+}: AttentionScope & {
+  children: (unifiedCounts: UnifiedAttention["counts"], unifiedInboxItems: UnifiedAttention["items"]) => ReactNode;
+}) {
+  const { unifiedCounts, unifiedInboxItems } = useUnifiedAttention(attention, projects, activeWorkspaceId, selectUnifiedView, sameShallow);
+  return <>{children(unifiedCounts, unifiedInboxItems)}</>;
+}
+
+function ActivityTerminalSplitView({
+  activity,
+  ...props
+}: { activity: WorkspaceActivitySource }
+  & Omit<ComponentProps<typeof TerminalSplitView>, "unreadTabIds" | "activityByTabId" | "activityBySessionId">) {
+  const live = useWorkspaceActivity(activity, selectSplitViewActivity, sameShallow);
+  return <TerminalSplitView {...props} {...live} />;
+}
+
+function ActivityValueMomentObserver({
+  activity,
+  ...props
+}: { activity: WorkspaceActivitySource } & Omit<ComponentProps<typeof AgentValueMomentObserver>, "activityBySession">) {
+  return <AgentValueMomentObserver {...props} activityBySession={useWorkspaceActivity(activity, selectPaneActivity)} />;
+}
+
+/**
+ * Browser mode's answer to a native shortcut or menu action (by its native action id): a tab
+ * action goes to the Maho shell, a worktree-layout action is dropped. Returns true when Browser
+ * mode took the action, so the caller must not run its handler on the hidden worktree layout.
+ */
+function routeActionToBrowserMode(action: string, mode: ActivityMode): boolean {
+  const mahoAction = routeNativeBrowserModeShortcut(action, mode);
+  if (!mahoAction) return false;
+  // A modal over Browser mode owns the chord: the hidden Maho tab must not close or change.
+  if (mahoAction !== NATIVE_BROWSER_MODE_SWALLOW && !isBrowserModeBlockedByModal()) {
+    window.dispatchEvent(new CustomEvent<BrowserModeShortcutDetail>(BROWSER_MODE_SHORTCUT_EVENT, {
+      detail: { action: mahoAction },
+    }));
+  }
+  return true;
+}
+
+/** App-focused Cmd/Ctrl+D in Browser mode bookmarks the Maho tab on screen, the same as the
+ * page-focused chord; the Maho pane (minimal chrome) answers the bookmark event itself. */
+function bookmarkActiveMahoTab(): void {
+  const browserId = selectActiveBrowserId(browserStore.getState());
+  if (!browserId) return;
+  window.dispatchEvent(new CustomEvent(BROWSER_SHORTCUT_EVENT, {
+    detail: { browserId, action: "bookmark-page" },
+  }) satisfies BrowserShortcutDomEvent);
+}
 
 function publishableBackendSessionId(id: string | null | undefined): string | undefined {
   if (!id || isStandbyBackendSessionId(id)) return undefined;
   return id;
 }
+
+const worktreeSetupIo: WorktreeSetupIo = {
+  getWorktreeSettings: (workspaceId) => tauriApi.getWorktreeSettings(workspaceId),
+  writeTerminal: (request) => tauriApi.writeTerminal(request),
+};
 
 /** Live backend id, or the retained real id of an exited agent pane. Never a standby id. */
 function publishedPaneSessionId(session: TerminalSession | undefined, exited: boolean): string | undefined {
@@ -1045,6 +1486,9 @@ function publishedPaneSessionId(session: TerminalSession | undefined, exited: bo
 
 /** Remote entries address a pane, not just a tab, so a split tab exposes each PTY separately. */
 const REMOTE_PANE_SEPARATOR = "::";
+
+/** How long a host close waits for a create of the same id before it is handled anyway. */
+const PENDING_CREATE_CLOSE_WAIT_MS = 10_000;
 
 export function remotePaneId(tabId: string, leafId: string | null): string {
   return leafId ? `${tabId}${REMOTE_PANE_SEPARATOR}${leafId}` : tabId;
@@ -1284,12 +1728,7 @@ function WorkspaceApp({
   const {
     state,
     recoveredFromHmr,
-    agents,
-    tabActivity,
-    worktreeActivity = {},
-    worktreeActivityByKey,
-    attentionBySessionId = NO_ATTENTION,
-    activityNotificationTargets,
+    activity,
     markTabUnread,
     markTabAgentUnread,
     markWorktreeUnread,
@@ -1297,7 +1736,6 @@ function WorkspaceApp({
     subscribeActivityNotification,
     subscribeSessionActivitySeen,
     markSessionActivitySeen,
-    parkedActivityVersion,
     openTab,
     createBrowserTab,
     openFilePreviewTab,
@@ -1310,6 +1748,7 @@ function WorkspaceApp({
     navigateBrowserTab,
     reloadBrowserTab,
     ensureTabForWorktree,
+    ensureTabForNewWorktree,
     closeTab,
     closeOtherTabs,
     closeTabsToRight,
@@ -1346,13 +1785,24 @@ function WorkspaceApp({
     workspaceId: activeProject.workspaceId,
     registeredProjects: projects,
     inactiveProjectWorktrees: rawInactiveProjectWorktrees,
+    subscription: "structure",
   });
   const { laneOrder, laneLifecycles } = useLaneLifecycleModel(state.laneOrder, state.laneLifecycle, state.lanePinnedTabs, state.lanePullRequests, state.lanePending);
+  const laneOrderRef = useRef(laneOrder);
+  laneOrderRef.current = laneOrder;
   const handleLaneAction = useLaneActionHandler(activeProject.workspaceId, beginLaneLifecycle, cancelLaneLifecycle);
   useBrowserSessionHydration(state, activeProject.workspaceId);
 
-  const stateRef = useRef(state);
-  stateRef.current = state;
+  // WorkspaceApp renders on structural changes only, so the volatile fields of `state` can be
+  // stale; handlers read the live state through this ref instead.
+  const renderedStateRef = useRef(state);
+  renderedStateRef.current = state;
+  const stateRef = useMemo(() => ({
+    get current(): WorkspaceState {
+      const live = activity.getState();
+      return live.workspaceId === renderedStateRef.current.workspaceId ? live : renderedStateRef.current;
+    },
+  }), [activity]);
 
   const markTabUnreadRef = useRef(markTabUnread);
   markTabUnreadRef.current = markTabUnread;
@@ -1384,14 +1834,12 @@ function WorkspaceApp({
     });
   }
 
-  const activityNotificationTargetsRef = useRef(activityNotificationTargets);
-  activityNotificationTargetsRef.current = activityNotificationTargets;
-
   const handleResetTabAgentState = useCallback(
     async (tabId: string) => {
-      const tab = state.layout.tabs.find((t) => t.id === tabId);
+      const current = stateRef.current;
+      const tab = current.layout.tabs.find((t) => t.id === tabId);
       if (!tab || tab.kind === "browser") return;
-      const sessionIds = getTabSessionIds(state, tab.id);
+      const sessionIds = getTabSessionIds(current, tab.id);
       const results = await Promise.allSettled([...sessionIds].map(resetAgentState));
       const failures = results.filter((result) => result.status === "rejected");
       if (failures.length > 0) {
@@ -1400,7 +1848,14 @@ function WorkspaceApp({
         toast.success("Agent state reset");
       }
     },
-    [state, resetAgentState],
+    [resetAgentState],
+  );
+  // The split view's panes report a lost backend with exactly these four fields.
+  const handleBackendSessionUnavailable = useCallback(
+    (sessionId: string, backendSessionId: string, reason: string, bindingKey?: string | null) => {
+      markBackendSessionUnavailable(sessionId, backendSessionId, reason, bindingKey);
+    },
+    [markBackendSessionUnavailable],
   );
 
   const handleResetWorktreeAgentState = useCallback(
@@ -1546,7 +2001,7 @@ function WorkspaceApp({
   useEffect(() => { void startDaemonAttentionFeed(); }, []);
 
   const handleTerminalBell = useCallback((sessionId: string, tabId: string, eventTarget: import("./state/workspaceStore").ActivityNotificationTarget | undefined) => {
-    const targets = activityNotificationTargetsRef.current ?? [];
+    const targets = activity.getViews().activityNotificationTargets;
     const target = eventTarget ?? targets.find(
       (candidate) => candidate.sessionId === sessionId,
     );
@@ -1999,10 +2454,14 @@ function WorkspaceApp({
       let hasResumableAgents = false;
       for (const session of deadSessions) {
         const isAgent = Boolean(session.agentType || session.providerSession || session.agentSessionId);
+        // `idle` is what every restored session carries (`deserializeWorkspaceState` writes it
+        // unconditionally), so counting it as recovery history made this always true and the
+        // eager and activeOnly policies never respawned a shell after a reboot: the panes stayed
+        // exited with no process and no sleeping flag for the lazy path to wake.
         const hasRetainedRecoveryProvenance = Boolean(
           session.recoveryKey ||
           session.remoteConnectionState === "reconnecting" ||
-          session.reconnectLifecycle != null ||
+          (session.reconnectLifecycle != null && session.reconnectLifecycle !== "idle") ||
           session.recoveryToken != null ||
           session.backendUnavailableReason != null
         );
@@ -2059,6 +2518,8 @@ function WorkspaceApp({
 
   const saveChainRef = useRef<Promise<void>>(Promise.resolve());
   const cachedLoadedSessionRef = useRef<PersistedWorkspaceSession | null>(null);
+  // Fingerprint of the last document that reached disk; an identical save is skipped.
+  const lastSavedSessionFingerprintRef = useRef<string | null>(null);
   const persistSessionStrict = useCallback((workspaceId: string, repoRoot: string, currentState: WorkspaceState, current?: () => boolean) => {
     return enqueueStrictPersistence(saveChainRef, async () => {
         if (current && !current()) throw new Error("Recovery admission cancelled");
@@ -2075,7 +2536,10 @@ function WorkspaceApp({
         );
         if (current && !current()) throw new Error("Recovery admission cancelled");
         cachedLoadedSessionRef.current = session;
+        const fingerprint = persistedSessionFingerprint(session);
+        if (fingerprint === lastSavedSessionFingerprintRef.current) return;
         await saveSession(session);
+        lastSavedSessionFingerprintRef.current = fingerprint;
         // Layout sync: workspaces this window is not showing still have to reach the daemon, or
         // a paired client could never sync them (it never publishes over revision 0).
         if (isNativeRuntime && isPrimary) {
@@ -2107,6 +2571,7 @@ function WorkspaceApp({
   useLayoutSync({
     project: activeProject,
     state,
+    getState: () => stateRef.current,
     dispatch: dispatchWorkspaceAction,
     adapter: pairedLayoutAdapterForSync,
     enabled: isNativeRuntime
@@ -2969,7 +3434,7 @@ function WorkspaceApp({
     // discarding the newest state of the project being left.
     if (owner !== activeProject.workspaceId) {
       const outgoing = projectsRef.current.find((project) => project.workspaceId === owner);
-      if (outgoing) void persistSession(owner, outgoing.repoRoot, state);
+      if (outgoing) void persistSession(owner, outgoing.repoRoot, stateRef.current);
       return;
     }
     const timer = setTimeout(() => {
@@ -3037,6 +3502,9 @@ function WorkspaceApp({
   // The Activity Bar's mode: the rail is always visible, so this (not the drawer width) decides what
   // the main area shows. Persisted per window under `ferryx.activity.mode`.
   const [activityMode, setActivityMode] = useState<ActivityMode>(loadActivityMode);
+  // Read by the long-lived native shortcut subscription, which must not resubscribe per mode.
+  const activityModeRef = useRef(activityMode);
+  activityModeRef.current = activityMode;
   // Each mode's drawer remembers its own width. The Browser and Remote Desktop drawers own their
   // resize handles; these read the same keys so their width survives that work.
 
@@ -3075,182 +3543,7 @@ function WorkspaceApp({
   const deleteOwnerProject = projects.find((p) => p.workspaceId === deleteOwnerId);
   const [diskManageProject, setDiskManageProject] = useState<RegisteredProject | null>(null);
   const [historyProject, setHistoryProject] = useState<RegisteredProject | null>(null);
-  const sessionStatusSnapshot = useSessionStatusSnapshot();
-  const peerWindowAttentionVersion = useSyncExternalStore(
-    subscribePeerWindowAttentionItems,
-    getPeerWindowAttentionVersion,
-    getPeerWindowAttentionVersion,
-  );
-  const bellEpisodeByTabRef = useRef(new Map<string, { episodeId: string; bellAtMs: number }>());
-  const bellEpisodeSeqRef = useRef(0);
-
-  const localWorkspacesAttention = useMemo<UnifiedWorkspaceAttention[]>(() => {
-    const workspaceEntries: Array<readonly [string, WorkspaceState]> = [
-      [activeProject.workspaceId, state],
-      ...listWorkspaceSnapshots().filter(([id]) => id !== activeProject.workspaceId),
-    ];
-    return workspaceEntries.map(([workspaceId, wsState]) => {
-      const project = projects.find((candidate) => candidate.workspaceId === workspaceId);
-      const hostId = hostIdForProject(project);
-      const hostLabel = project?.hostLabel ?? undefined;
-      const locationLabel = selectNotificationWorkspaceLabel(wsState)
-        || project?.repoRoot.split(/[\\/]/).filter(Boolean).pop()
-        || workspaceId;
-      const worktreesByPath = new Map((wsState.worktrees ?? []).map((wt) => [wt.path, wt]));
-      const tabBySessionId = new Map<string, WorkspaceTab>();
-      const allTabs: WorkspaceTab[] = [];
-      const tabsWithActivity = new Set<string>();
-      for (const ownerLayout of [wsState.layout, ...Object.values(wsState.worktreeLayouts ?? {})]) {
-        if (!ownerLayout) continue;
-        for (const tab of ownerLayout.tabs ?? []) {
-          allTabs.push(tab);
-          const tabLayout = ownerLayout.layoutsByTabId?.[tab.id];
-          const leafSessionIds = tabLayout ? Object.values(tabLayout.sessionIdsByLeafId ?? {}) : [];
-          for (const sid of leafSessionIds) {
-            if (sid && !tabBySessionId.has(sid)) tabBySessionId.set(sid, tab);
-            if (sid) {
-              const backendId = publishableBackendSessionId(wsState.sessions?.[sid]?.backendSessionId);
-              const hasDaemonStatus = Boolean(backendId && sessionStatusSnapshot.sessionsByRef.has(`${hostId}:${backendId}`));
-              if (wsState.activityBySessionId?.[sid] || hasDaemonStatus) tabsWithActivity.add(tab.id);
-            }
-          }
-          if ("sessionId" in tab && tab.sessionId) {
-            if (!tabBySessionId.has(tab.sessionId)) tabBySessionId.set(tab.sessionId, tab);
-            const backendId = publishableBackendSessionId(wsState.sessions?.[tab.sessionId]?.backendSessionId);
-            const hasDaemonStatus = Boolean(backendId && sessionStatusSnapshot.sessionsByRef.has(`${hostId}:${backendId}`));
-            if (wsState.activityBySessionId?.[tab.sessionId] || hasDaemonStatus) tabsWithActivity.add(tab.id);
-          }
-        }
-      }
-      const seenSessionIds = new Set<string>();
-      const sessions: UnifiedWorkspaceAttention["sessions"][number][] = [];
-      for (const [sessionId, session] of Object.entries(wsState.sessions ?? {})) {
-        seenSessionIds.add(sessionId);
-        const tab = tabBySessionId.get(sessionId);
-        const worktreePath = session.worktreePath ?? session.cwd ?? null;
-        const worktree = worktreePath ? worktreesByPath.get(worktreePath) : undefined;
-        const backendSessionId = publishableBackendSessionId(session.backendSessionId) ?? null;
-        const sessionRef = backendSessionId ? `${hostId}:${backendSessionId}` : null;
-        const daemonTitle = sessionRef ? sessionStatusSnapshot.sessionsByRef.get(sessionRef)?.title?.trim() || undefined : undefined;
-        const title = (wsState.activityBySessionId?.[sessionId]?.title?.trim() || undefined)
-          ?? daemonTitle
-          ?? (tab?.label ? staticTabLabel(tab) : undefined)
-          ?? worktree?.branch?.replace(/^refs\/heads\//, "")
-          ?? "Session";
-        sessions.push({
-          sessionId,
-          sessionRef,
-          backendSessionId,
-          tabId: tab?.id ?? null,
-          worktreePath,
-          title,
-        });
-      }
-      for (const sessionId of Object.keys(wsState.activityBySessionId ?? {})) {
-        if (seenSessionIds.has(sessionId)) continue;
-        const tab = tabBySessionId.get(sessionId);
-        sessions.push({
-          sessionId,
-          sessionRef: null,
-          backendSessionId: null,
-          tabId: tab?.id ?? null,
-          worktreePath: null,
-          title: tab?.label ? staticTabLabel(tab) : undefined,
-        });
-      }
-      const tabs = allTabs.map((tab) => {
-        const unread = Boolean(wsState.bellUnreadTabIds?.[tab.id] || (!tabsWithActivity.has(tab.id) && wsState.unreadTabIds?.[tab.id]));
-        const bellKey = `${workspaceId}:${tab.id}`;
-        let bellEntry = bellEpisodeByTabRef.current.get(bellKey);
-        if (unread && !bellEntry) {
-          bellEntry = {
-            episodeId: `bell:${workspaceId}:${tab.id}:${++bellEpisodeSeqRef.current}`,
-            bellAtMs: Date.now(),
-          };
-          bellEpisodeByTabRef.current.set(bellKey, bellEntry);
-        }
-        return {
-          id: tab.id,
-          sessionId: "sessionId" in tab ? tab.sessionId : undefined,
-          title: tab.label ? staticTabLabel(tab) : "Terminal bell",
-          worktreePath: "worktreePath" in tab ? tab.worktreePath : undefined,
-          unread,
-          bellEpisodeId: unread ? bellEntry?.episodeId ?? null : null,
-          bellAtMs: unread ? bellEntry?.bellAtMs : undefined,
-        };
-      });
-      return {
-        workspaceId,
-        locationLabel,
-        hostId,
-        ...(hostLabel ? { hostLabel } : {}),
-        sessions,
-        activityBySessionId: wsState.activityBySessionId,
-        attentionBySessionId: workspaceId === activeProject.workspaceId ? attentionBySessionId : undefined,
-        tabs,
-      };
-    });
-  }, [activeProject.workspaceId, attentionBySessionId, parkedActivityVersion, projects, sessionStatusSnapshot, state]);
-
-  useEffect(() => {
-    const activeBellKeys = new Set<string>();
-    for (const ws of localWorkspacesAttention) {
-      for (const tab of ws.tabs ?? []) {
-        if (tab.unread) activeBellKeys.add(`${ws.workspaceId}:${tab.id}`);
-      }
-    }
-    for (const key of [...bellEpisodeByTabRef.current.keys()]) {
-      if (!activeBellKeys.has(key)) bellEpisodeByTabRef.current.delete(key);
-    }
-  }, [localWorkspacesAttention]);
-
-  const localUnifiedInboxItems = useMemo(
-    () => selectUnifiedInboxItems({
-      snapshot: sessionStatusSnapshot,
-      workspaces: localWorkspacesAttention,
-    }),
-    [sessionStatusSnapshot, localWorkspacesAttention],
-  );
-
-  useEffect(() => {
-    publishWindowAttentionItems(localUnifiedInboxItems);
-  }, [localUnifiedInboxItems]);
-
-  const peerWindowItems = useMemo(
-    () => readPeerWindowAttentionItems(),
-    [peerWindowAttentionVersion],
-  );
-
-  const unifiedInboxItems = useMemo(
-    () => selectUnifiedInboxItems({
-      snapshot: sessionStatusSnapshot,
-      workspaces: localWorkspacesAttention,
-      peerWindowItems,
-    }),
-    [sessionStatusSnapshot, localWorkspacesAttention, peerWindowItems],
-  );
-  const unifiedInboxItemsRef = useRef<readonly UnifiedInboxItem[]>([]);
-  unifiedInboxItemsRef.current = unifiedInboxItems;
-
-  const unifiedCounts = useMemo(
-    () => selectUnifiedAttentionCounts(unifiedInboxItems),
-    [unifiedInboxItems],
-  );
-  useDesktopSidebarPublisher({
-    // One desktop sidebar model per app (consumed by remote clients): the primary publishes it.
-    enabled: isNativeRuntime && isPrimary,
-    projects,
-    activeProjectId: activeProject.workspaceId,
-    worktrees: state.worktrees,
-    inactiveProjectWorktrees,
-    emptyWorkspaceIds: emptySidebarWorkspaceIds(projects, activeProject.workspaceId, state, listWorkspaceSnapshots()),
-    activityByWorktreePath: worktreeActivity,
-    ...(worktreeActivityByKey ? { activityByWorktreeKey: worktreeActivityByKey } : {}),
-    unreadWorktreePaths: state.unreadWorktreePaths,
-    agents,
-    ...(laneOrder ? { laneOrder } : {}),
-    ...(laneLifecycles ? { laneLifecycles } : {}),
-  });
+  const unifiedAttention = useMemo(() => createUnifiedAttentionSource(activity), [activity]);
   const [pendingClose, setPendingClose] = useState<{
     target: CloseTarget;
     label: string;
@@ -3277,13 +3570,12 @@ function WorkspaceApp({
   } | null>(null);
   const [pendingNotificationTarget, setPendingNotificationTarget] = useState<NotificationTarget | null>(null);
 
-  const focusedTerminalPayload = useMemo(
-    () => deriveFocusedTerminal(activeProject.workspaceId, state, listWorkspaceSnapshots(), attentionBySessionId),
-    [activeProject.workspaceId, state, parkedActivityVersion, attentionBySessionId],
-  );
-  const continuitySelection = useMemo(
-    () => deriveContinuitySelection(state, activeProject, focusedTerminalPayload),
-    [activeProject, state, focusedTerminalPayload],
+  // Only the focused worktree's slug comes from the payload, so an activity report that leaves the
+  // selection as it was does not render the app.
+  const continuitySelection = useWorkspaceActivity(
+    activity,
+    (views) => deriveContinuitySelection(state, activeProject, focusedTerminalOf(views, activeProject.workspaceId, state)),
+    sameShallow,
   );
   // Read by the focus handler, which must compare against the committed selection without
   // re-creating itself on every selection change.
@@ -3319,63 +3611,10 @@ function WorkspaceApp({
     },
     [togglePaneExpanded],
   );
-  // Pane frames and tab dots draw the daemon's group for each pane's session (groupOf).
-  const paneActivityBySessionId = useMemo(
-    () => Object.keys(attentionBySessionId).length === 0
-      ? state.activityBySessionId
-      : Object.fromEntries(Object.keys(state.sessions).flatMap((sessionId) => {
-          const activity = selectSessionActivity(state, sessionId, attentionBySessionId);
-          return activity ? [[sessionId, activity] as const] : [];
-        })),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- reads only sessions and activity.
-    [state.sessions, state.activityBySessionId, attentionBySessionId],
-  );
-  const publishedTerminalPayloadKey = useRef<string | null>(null);
-  const [focusedTerminalRetry, setFocusedTerminalRetry] = useState(0);
-
-  useEffect(() => {
-    // One active-desktop selection per app: the focused window publishes it, else the primary.
-    if (!isAppStateLeader()) {
-      publishedTerminalPayloadKey.current = null;
-      return;
-    }
-    const key = JSON.stringify(focusedTerminalPayload);
-    if (publishedTerminalPayloadKey.current === key) return;
-    publishedTerminalPayloadKey.current = key;
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    let settled = false;
-    void Promise.resolve(publishFocusedTerminal(focusedTerminalPayload)).catch((error: unknown) => {
-      // An unpublished selection must not count as published, or the remote view keeps the old
-      // one until the focus moves again.
-      if (publishedTerminalPayloadKey.current === key) publishedTerminalPayloadKey.current = null;
-      const code = toIpcError(error).code;
-      // A daemon handing over to its successor answers busy for a moment; the selection is
-      // published again once it settles instead of surfacing an error.
-      if (code === "DAEMON_BUSY" || code === "HANDOVER_BUSY") {
-        if (!settled) retry = setTimeout(() => setFocusedTerminalRetry((value) => value + 1), 1000);
-        return;
-      }
-      reportRuntimeError(error);
-    });
-    return () => {
-      settled = true;
-      clearTimeout(retry);
-    };
-  }, [focusedTerminalPayload, focusedTerminalRetry, isAppStateLeader, reportRuntimeError, windowStateVersion]);
-
-  // Every window publishes its local unacknowledged UnifiedInboxItem[] and unions peer items
-  // by canonical item.key. Only the badge leader (focused window, else primary) writes the dock.
-  useEffect(() => {
-    if (!isAppStateLeader()) return;
-    void setBadgeCount(unifiedCounts.dockBadge).catch((error) => reportRuntimeErrorRef.current(error));
-  }, [isAppStateLeader, unifiedCounts.dockBadge, windowStateVersion]);
 
   // Announce the backend sessions this window holds so a broadcast event for one of them is
   // notified only here (see notificationLeader.ts).
-  const ownedBackendSessionKey = useMemo(
-    () => [...collectBackendSessionIds([state, ...listWorkspaceSnapshots().map(([, snapshot]) => snapshot)])].sort().join("\u0000"),
-    [state, parkedActivityVersion],
-  );
+  const ownedBackendSessionKey = useWorkspaceActivity(activity, ownedBackendSessionKeyOf);
   useEffect(() => {
     publishWindowSessions(ownedBackendSessionKey ? ownedBackendSessionKey.split("\u0000") : []);
   }, [ownedBackendSessionKey]);
@@ -3577,15 +3816,26 @@ function WorkspaceApp({
     setPendingWorktree(null);
     const pendingAgent = pendingWorktreeAgentRef.current;
     pendingWorktreeAgentRef.current = null;
-    const agentId = pendingAgent?.path === target.path ? pendingAgent.agentId : null;
+    const created = pendingAgent?.path === target.path ? pendingAgent : null;
     runTabOperation(async () => {
-      await ensureTabForWorktree(target);
-      if (agentId) await launchAgentByIdInWorktreeRef.current(target, agentId);
+      if (!created) {
+        await ensureTabForWorktree(target);
+        return;
+      }
+      const agentId = created.agentId;
+      await openCreatedWorktree({
+        owner: created.owner,
+        worktree: target,
+        ensureTab: ensureTabForWorktree,
+        ensureNewTab: ensureTabForNewWorktree,
+        launchAgent: agentId ? () => launchAgentByIdInWorktreeRef.current(target, agentId) : undefined,
+      }, worktreeSetupIo);
     });
   }, [
     activeProject.workspaceId,
     activeProject.target,
     ensureTabForWorktree,
+    ensureTabForNewWorktree,
     inactiveProjectWorktrees,
     pendingWorktree,
     registeredProjectId,
@@ -3852,10 +4102,10 @@ function WorkspaceApp({
   }, [acknowledgeSessionAttention, dispatchWorkspaceAction]);
 
   const handleAcknowledgeAllInbox = useCallback(() => {
-    for (const item of unifiedInboxItemsRef.current) {
+    for (const item of unifiedAttention.get(projectsRef.current, activeProjectRef.current.workspaceId).items) {
       handleAcknowledgeInboxItem(item);
     }
-  }, [handleAcknowledgeInboxItem]);
+  }, [handleAcknowledgeInboxItem, unifiedAttention]);
 
   const handleFocusInboxItem = useCallback((item: UnifiedInboxItem) => {
     handleAcknowledgeInboxItem(item);
@@ -4209,23 +4459,34 @@ function WorkspaceApp({
       if (activeRemoteHostRef.current) return;
       revealWorktreeProject(owner);
       if (owner.workspaceId !== activeProjectRef.current.workspaceId) {
-        // The project switch clears any pending worktree and its agent, so record the agent after it.
+        // The project switch clears any pending worktree and its agent, so record them after it.
         handleSelectProject(owner);
-        pendingWorktreeAgentRef.current = launch ? { path: worktree.path, agentId: launch.agentId } : null;
+        pendingWorktreeAgentRef.current = { path: worktree.path, agentId: launch?.agentId ?? null, owner };
         setPendingWorktree(worktree);
         return;
       }
       await refreshWorktrees();
-      await ensureTabForWorktree(worktree).catch(reportRuntimeError);
-      if (launch) await launchAgentByIdInWorktree(worktree, launch.agentId);
+      await openCreatedWorktree({
+        owner,
+        worktree,
+        ensureTab: (target) => ensureTabForWorktree(target).catch(reportRuntimeError),
+        ensureNewTab: (target, setup) => ensureTabForNewWorktree(target, setup).catch((error: unknown) => {
+          reportRuntimeError(error);
+          return { tabId: null, createdBackendSessionId: null, typeSetupCommand: false };
+        }),
+        launchAgent: launch ? () => launchAgentByIdInWorktree(worktree, launch.agentId) : undefined,
+      }, worktreeSetupIo);
     },
-    [ensureTabForWorktree, handleSelectProject, launchAgentByIdInWorktree, refreshWorktrees, reportRuntimeError, revealWorktreeProject],
+    [ensureTabForNewWorktree, ensureTabForWorktree, handleSelectProject, launchAgentByIdInWorktree, refreshWorktrees, reportRuntimeError, revealWorktreeProject],
   );
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     let cancelled = false;
     void onNewTerminalTabMenu(() => {
+      // Browser mode shows no worktree layout, so the macOS monitor's Cmd+T (and the menu item)
+      // opens a Maho tab instead of an invisible terminal tab.
+      if (!activeRemoteHostRef.current && routeActionToBrowserMode("tab-new-browser", activityModeRef.current)) return;
       // Delegate even while a remote host is active: handleAddTerminalTab() refuses with a visible
       // reason, where returning here left the native "New Tab" menu item doing nothing at all.
       handleAddTerminalTab();
@@ -4239,47 +4500,29 @@ function WorkspaceApp({
     };
   }, [handleAddTerminalTab]);
 
-  const closedTabStackRef = useRef(createClosedTabStack());
+  // Shared with Browser mode and persisted (never private tabs), so a closed tab or split pane
+  // can be reopened from either surface and after a restart.
+  const closedTabStackRef = useRef(sharedClosedTabStack());
   const closingTargetsRef = useRef(new Set<string>());
 
-  const performClose = useCallback(
-    (target: CloseTarget) => {
-      const key = target.kind === "pane"
-        ? `pane:${target.tabId}:${target.leafId}`
-        : target.kind === "batch"
-          ? `batch:${target.mode}:${target.tabId}`
-          : `tab:${target.tabId}`;
-      if (closingTargetsRef.current.has(key)) return;
-      closingTargetsRef.current.add(key);
-      const settle = () => closingTargetsRef.current.delete(key);
+  const rememberClosedBrowser = useCallback(
+    (browser: { url?: string; profileId?: string; worktreePath?: string }) => {
+      if (!browser.url) return;
+      closedTabStackRef.current.push({
+        kind: "browser",
+        url: browser.url,
+        profileId: browser.profileId,
+        worktreePath: browser.worktreePath,
+      });
+    },
+    [],
+  );
 
-      if (target.kind === "batch") {
-        const batch = target.mode === "others"
-          ? closeOtherTabs(target.tabId)
-          : target.mode === "right"
-            ? closeTabsToRight(target.tabId)
-            : closeTabsToLeft(target.tabId);
-        void batch.catch(reportRuntimeError).finally(settle);
-        return;
-      }
-
-      // A pane close stays a pane close: the store's `closePane` delegates to `closeTab`
-      // itself when the leaf is the tab's only pane, so promoting here would change which
-      // store command runs for every split-less tab.
-      if (target.kind === "pane") {
-        void closePane(target.tabId, target.leafId).catch(reportRuntimeError).finally(settle);
-        return;
-      }
-
-      const currentState = stateRef.current;
-      const tab = getTabById(currentState, target.tabId);
-      if (tab?.kind === "browser" && tab.url) {
-        closedTabStackRef.current.push({
-          kind: "browser",
-          url: tab.url,
-          profileId: tab.profileId,
-          worktreePath: tab.worktreePath,
-        });
+  const rememberClosedTab = useCallback(
+    (tabId: string) => {
+      const tab = getTabById(stateRef.current, tabId);
+      if (tab?.kind === "browser") {
+        rememberClosedBrowser(tab);
       } else if (tab?.kind === "file") {
         closedTabStackRef.current.push({
           kind: "file",
@@ -4297,9 +4540,55 @@ function WorkspaceApp({
           },
         });
       }
+    },
+    [rememberClosedBrowser],
+  );
+
+  const performClose = useCallback(
+    (target: CloseTarget) => {
+      const key = target.kind === "pane"
+        ? `pane:${target.tabId}:${target.leafId}`
+        : target.kind === "batch"
+          ? `batch:${target.mode}:${target.tabId}`
+          : `tab:${target.tabId}`;
+      if (closingTargetsRef.current.has(key)) return;
+      closingTargetsRef.current.add(key);
+      const settle = () => closingTargetsRef.current.delete(key);
+
+      if (target.kind === "batch") {
+        // Each tab in the batch is reopenable on its own, in the order it was closed.
+        for (const tabId of getCloseBatchTabIds(stateRef.current, target.tabId, target.mode)) {
+          rememberClosedTab(tabId);
+        }
+        const batch = target.mode === "others"
+          ? closeOtherTabs(target.tabId)
+          : target.mode === "right"
+            ? closeTabsToRight(target.tabId)
+            : closeTabsToLeft(target.tabId);
+        void batch.catch(reportRuntimeError).finally(settle);
+        return;
+      }
+
+      // A pane close stays a pane close: the store's `closePane` delegates to `closeTab`
+      // itself when the leaf is the tab's only pane, so promoting here would change which
+      // store command runs for every split-less tab.
+      if (target.kind === "pane") {
+        const tabLayout = getTabLayoutById(stateRef.current, target.tabId);
+        const content = tabLayout?.contentsByLeafId?.[target.leafId];
+        if (content?.kind === "browser") {
+          rememberClosedBrowser(content.browser ?? content);
+        } else if (!content && (!tabLayout || tabLayout.root.type === "leaf")) {
+          // A split-less tab may carry no per-leaf content: closing its only pane closes the tab.
+          rememberClosedTab(target.tabId);
+        }
+        void closePane(target.tabId, target.leafId).catch(reportRuntimeError).finally(settle);
+        return;
+      }
+
+      rememberClosedTab(target.tabId);
       void closeTab(target.tabId).catch(reportRuntimeError).finally(settle);
     },
-    [closeOtherTabs, closePane, closeTab, closeTabsToLeft, closeTabsToRight, reportRuntimeError],
+    [closeOtherTabs, closePane, closeTab, closeTabsToLeft, closeTabsToRight, rememberClosedBrowser, rememberClosedTab, reportRuntimeError],
   );
 
   const requestClose = useCallback(
@@ -4356,6 +4645,12 @@ function WorkspaceApp({
 
   const handleReopenClosedBrowserTab = useCallback(() => {
     if (activeRemoteHostRef.current) return;
+    // Browser mode reopens into the Maho Space on screen, never into the hidden worktree layout.
+    // A file preview on top of the stack has no Browser-mode surface and stays for Worktrees.
+    if (activityModeRef.current === "browser") {
+      void reopenClosedTabInBrowserMode().catch(reportRuntimeError);
+      return;
+    }
     const entry = closedTabStackRef.current.pop();
     if (!entry) return;
     if (entry.kind === "file") {
@@ -4602,6 +4897,8 @@ function WorkspaceApp({
         activeProjectId: activeProjectRef.current.workspaceId,
         activeWorktrees: stateRef.current.worktrees,
         inactiveProjectWorktrees: inactiveProjectWorktreesRef.current,
+        worktreeOrder: loadWorktreeOrder(),
+        ...(laneOrderRef.current ? { laneOrder: laneOrderRef.current } : {}),
       });
       const target = ladder[index];
       switchDebug("worktree.shortcut.select", {
@@ -4609,9 +4906,12 @@ function WorkspaceApp({
         ladderLength: ladder.length,
         target: describeLadderRow(target),
       });
-      if (target) handleSelectWorktree(target);
+      if (!target) return;
+      // The worktree opens in Worktrees mode; selected from Browser mode it would stay hidden.
+      if (activityModeRef.current === "browser") selectActivityMode("worktrees");
+      handleSelectWorktree(target);
     },
-    [handleSelectWorktree],
+    [handleSelectWorktree, selectActivityMode],
   );
 
   const { settings: terminalSettings, updateSettings: updateTerminalSettings } = useTerminalSettings();
@@ -5412,16 +5712,16 @@ function WorkspaceApp({
    * terminal tab. It deliberately does not go through `openBrowserPane`: that mints a new browser
    * session, which would throw away the cookies, scroll offset and history the click came from.
    */
-  const handleOpenBrowserBeside = useCallback(
-    (browserId: string) => {
-      if (!browserId) return;
+  const openBrowserBesideLeaf = useCallback(
+    async (browserId: string): Promise<{ tabId: string; leafId: string } | null> => {
+      if (!browserId) return null;
       if (activeRemoteHostRef.current) {
         refuseTerminalOpen("remote-host-active", "Browser pane was not opened while a remote host is active.");
-        return;
+        return null;
       }
       if (activeProjectRef.current.target?.kind === "pairedDaemon" && remoteHostStore.getState().machineFeaturesEnabled !== true) {
         refuseTerminalOpen("paired-features-disabled", "Browser pane was not opened: paired machine features are not enabled.");
-        return;
+        return null;
       }
       const currentState = stateRef.current;
       // Browser mode owns the screen when Maho is visible, so the active layout tab can be a
@@ -5437,28 +5737,18 @@ function WorkspaceApp({
         activeLayout?.activeLeafId ?? (activeLayout?.root ? collectLeafIds(activeLayout.root)[0] : null);
       if (!activeTab || !targetLeafId) {
         refuseTerminalOpen("no-terminal-tab", "Browser pane was not opened: there is no terminal pane to split.");
-        return;
+        return null;
       }
       const tab = browserStore.getState().tabs[browserId];
       if (!tab) {
         refuseTerminalOpen("browser-missing", "Browser pane was not opened: that browser tab is gone.");
-        return;
+        return null;
       }
       const targetTabId = activeTab.id;
       const worktreeTag = tab.worktreeTag;
-      // A suspended tab has no backend session: `ensureBrowser` restores the SAME browserId, so the
-      // pane shows the clicked tab instead of a blank surface.
-      const suspended = tab.suspended === true;
-      const prepare = suspended
-        ? ensureBrowser({
-          browserId,
-          url: tab.url,
-          ...(worktreeTag ? { workspaceId: worktreeTag.workspaceId, worktreePath: worktreeTag.worktreePath } : {}),
-          ...(tab.profileId ? { profile: tab.profileId } : {}),
-          visible: false,
-        }).then(() => browserStore.setSuspended(browserId, false))
-        : Promise.resolve();
-      void prepare
+      // A suspended tab has no backend session: it is restored on the SAME browserId through the
+      // shared on-show path, so the pane shows the clicked tab and no other caller creates it twice.
+      return ensureBrowserSessionOnShow(browserId)
         .then(() => splitPane(targetTabId, targetLeafId, "horizontal", {
           content: createBrowserPaneContent({
             browserId: tab.browserId,
@@ -5473,7 +5763,7 @@ function WorkspaceApp({
           }),
         }))
         .then((leafId) => {
-          if (!leafId) return;
+          if (!leafId) return null;
           // Only a worktree-owned tab is a split attachment: a tab that lives purely in Browser
           // mode has no worktree whose deletion would detach it, so it must not claim one.
           if (worktreeTag) {
@@ -5482,11 +5772,57 @@ function WorkspaceApp({
           browserStore.touch(browserId);
           selectActivityMode("worktrees");
           handleContinuityFocusPane(targetTabId, leafId);
+          return { tabId: targetTabId, leafId };
         })
-        .catch(reportRuntimeError);
+        .catch((error: unknown) => {
+          reportRuntimeError(error);
+          return null;
+        });
     },
     [handleContinuityFocusPane, refuseTerminalOpen, reportRuntimeError, selectActivityMode, splitPane],
   );
+  const handleOpenBrowserBeside = useCallback(
+    (browserId: string) => {
+      void openBrowserBesideLeaf(browserId);
+    },
+    [openBrowserBesideLeaf],
+  );
+
+  // "Attach agent to this tab": the agent runs in the tab's worktree (or the active one) and
+  // its pane opens beside the pane that shows the browser, which is opened beside the focused
+  // terminal first when no pane shows it yet.
+  useEffect(() => {
+    return registerBrowserAgentAttachHost({
+      resolveTarget: (tab) => {
+        if (tab.worktreeTag) return { workspaceId: tab.worktreeTag.workspaceId, cwd: tab.worktreeTag.worktreePath };
+        const current = stateRef.current;
+        const workspaceId = current.workspaceId ?? activeProjectRef.current.workspaceId;
+        const cwd = current.activeWorktreePath ?? current.worktrees[0]?.path ?? null;
+        return workspaceId && cwd ? { workspaceId, cwd } : null;
+      },
+      place: async ({ backendSessionId, agent, browserId, workspaceId, cwd }) => {
+        const described = await tauriApi.describeTerminal(backendSessionId).catch(() => null);
+        const target = findBrowserLeaf(stateRef.current.layout, browserId) ?? (await openBrowserBesideLeaf(browserId));
+        if (!target) return false;
+        const action = planAttachedAgentSplit(
+          stateRef.current,
+          target,
+          {
+            backendSessionId,
+            agent,
+            cwd,
+            workspaceId,
+            incarnation: described?.incarnation ?? null,
+            worktree: described?.worktree ?? null,
+          },
+          { frontendSessionId: `session:${safeRandomUUID()}`, newLeafId: `pane:${safeRandomUUID()}` },
+        );
+        if (!action) return false;
+        dispatchWorkspaceActionRef.current(action);
+        return true;
+      },
+    });
+  }, [openBrowserBesideLeaf]);
 
   const handleSplitChat = useCallback(
     (tabId: string, direction: PaneDirection, agent: { name: string; command: string; args: string }) => {
@@ -5522,6 +5858,9 @@ function WorkspaceApp({
     void onCloseTabMenu(() => {
       if (activeRemoteHostRef.current) return;
       if (forwardCapturedRemoteDesktopShortcut("cmdW")) return;
+      // The macOS monitor sends an app-focused Cmd+W here: in Browser mode it closes the Maho
+      // tab on screen, never a pane of the hidden worktree layout.
+      if (routeActionToBrowserMode("tab-close", activityModeRef.current)) return;
       handleCloseActiveSurface();
     }).then((dispose) => {
       if (cancelled) dispose();
@@ -5533,16 +5872,47 @@ function WorkspaceApp({
     };
   }, [handleCloseActiveSurface]);
 
+  // A page asked for a new window or an external scheme (mailto:, tel:, ...) without a proven
+  // user gesture, so the host denied it and asks here instead (the offer listener below). One
+  // prompt per tab, keyed by the tab's id with the URL it offers; the open listener reads it too.
+  const pendingBrowserOffersRef = useRef(new Map<string, { url: string; toastId: string }>());
+  const browserOfferSeqRef = useRef(0);
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void onBrowserOpenRequested((payload) => {
-      if (activeRemoteHostRef.current) return;
+      // The host sends this only to the window that owns the opener tab (emit_to_opener_window),
+      // so this window alone creates the tab or declines it.
+      if (activeRemoteHostRef.current) {
+        // Nothing is created while a remote host owns the window, so the host drops the link
+        // and claim it made for a native new-window tab.
+        if (payload.newBrowserId) {
+          void declineNativePopup(payload.browserId, payload.newBrowserId).catch(reportRuntimeError);
+        }
+        return;
+      }
+      // A broker popup for the URL this tab's prompt offers settles that prompt: the host took
+      // the offer, so one click does not leave a new tab and an "Open in new tab?" prompt.
+      const pendingOffers = pendingBrowserOffersRef.current;
+      const settledOffer = pendingOffers.get(payload.browserId);
+      if (settledOffer?.url === payload.targetUrl) {
+        pendingOffers.delete(payload.browserId);
+        toast.dismiss(settledOffer.toastId);
+      }
+      const newBrowserId = payload.newBrowserId ?? undefined;
       void createBrowserTab(payload.targetUrl, undefined, {
         profileId: payload.profileId,
         worktreePath: payload.worktreePath ?? undefined,
+        // A native new-window tab: the host chose this id (and linked it for a scripted open).
+        browserId: newBrowserId,
         opener: popupOpenerLink(payload),
-      }).catch(reportRuntimeError);
+      }).catch((error: unknown) => {
+        reportRuntimeError(error);
+        // No tab was created, so the host drops the link and claim it made for this id.
+        if (newBrowserId) {
+          void declineNativePopup(payload.browserId, newBrowserId).catch(reportRuntimeError);
+        }
+      });
     }).then((cleanup) => {
       if (disposed) cleanup();
       else unlisten = cleanup;
@@ -5553,21 +5923,131 @@ function WorkspaceApp({
     };
   }, [createBrowserTab, reportRuntimeError]);
 
+  // The offer prompts. Further offers from a tab are dropped while its prompt is up, so a page
+  // cannot swap the URL under the user's cursor or stack prompts.
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    // A popup's own page called window.close(): close the tab the host created for it. That
-    // close path is also what tells the opener its handle is closed, so a library polling
-    // popup.closed sees the cancel instead of waiting forever.
+    const pending = pendingBrowserOffersRef.current;
+    void onBrowserNewWindowOffer((offer) => {
+      // No prompt shows while a remote host owns the window, so the host's slot is freed at once.
+      if (activeRemoteHostRef.current) {
+        void dismissNewWindowOffer(offer.browserId, offer.url).catch(reportRuntimeError);
+        return;
+      }
+      if (pending.has(offer.browserId)) return;
+      // Each prompt has its own id, so taking one down never removes a newer prompt for the tab.
+      browserOfferSeqRef.current += 1;
+      const toastId = `browser-offer:${offer.browserId}:${browserOfferSeqRef.current}`;
+      pending.set(offer.browserId, { url: offer.url, toastId });
+      // Only this prompt's own entry: a late dismiss of a settled prompt must not free a newer one.
+      // Returns whether it removed that entry.
+      const settle = () => {
+        if (pending.get(offer.browserId)?.toastId !== toastId) return false;
+        pending.delete(offer.browserId);
+        return true;
+      };
+      // The host holds one pending offer per tab; a prompt that goes away unanswered frees it.
+      // A prompt already settled (by an answer or the page's own popup) frees nothing, so its
+      // late onDismiss cannot release the slot a newer prompt for the same URL holds.
+      const dismiss = () => {
+        if (settle()) void dismissNewWindowOffer(offer.browserId, offer.url).catch(reportRuntimeError);
+      };
+      const external = offer.schemeKind === "external";
+      const open = () => {
+        settle();
+        if (external) {
+          void openExternalScheme(offer.browserId, offer.url).catch(reportRuntimeError);
+          return;
+        }
+        // Only an external confirm takes the host's offer; a web accept frees it here.
+        void dismissNewWindowOffer(offer.browserId, offer.url).catch(reportRuntimeError);
+        const tabs = [
+          ...stateRef.current.layout.tabs,
+          ...Object.values(stateRef.current.worktreeLayouts ?? {}).flatMap((layout) => layout.tabs),
+        ];
+        const tabId = browserTabIdForBrowserId(tabs, offer.browserId);
+        const opener = tabId ? getTabById(stateRef.current, tabId) : undefined;
+        const source = opener?.kind === "browser" ? opener : undefined;
+        void createBrowserTab(offer.url, undefined, {
+          profileId: source?.profileId,
+          worktreePath: source?.worktreePath,
+        }).catch(reportRuntimeError);
+      };
+      toast(external ? "Open this link in another app?" : "Open in new tab?", {
+        id: toastId,
+        description: offer.url,
+        action: { label: "Open", onClick: open },
+        onDismiss: dismiss,
+        onAutoClose: dismiss,
+      });
+    }).then((cleanup) => {
+      if (disposed) cleanup();
+      else unlisten = cleanup;
+    }).catch(reportRuntimeError);
+    return () => {
+      disposed = true;
+      unlisten?.();
+      // The prompts outlive this listener (a main-webview reload or an effect re-run), so free
+      // the host's slots now and take down the prompts that could no longer be confirmed.
+      for (const [browserId, { url, toastId }] of pending) {
+        toast.dismiss(toastId);
+        void dismissNewWindowOffer(browserId, url).catch(reportRuntimeError);
+      }
+      pending.clear();
+    };
+  }, [createBrowserTab, reportRuntimeError]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    // The host ended a session the person did not close: a popup's page called window.close(),
+    // the CLI or an agent closed the tab, or the Chromium engine reported it closed. The session
+    // must leave everywhere it is shown, while what the person curated (pinned and favorite rows)
+    // is only unloaded and no terminal pane sharing a tab with it is touched.
+    const handleClose = (payload: BrowserCloseRequestedPayload) => {
+      const { browserId } = payload;
+      // A close for a session that was since re-created under this id must not end the new one.
+      if (isSupersededBrowserClose(payload)) return;
+      if (payload.reason === "createFailed" || payload.reason === "engineExited") {
+        // The tab never came up or lost its engine: its row and every pane showing it keep their
+        // place with the error and a retry, and only the dead host session ends so a retry
+        // creates it again.
+        markBrowserSessionFailure(
+          browserStore,
+          browserId,
+          payload.reason === "createFailed" ? "BROWSER_CREATE_FAILED" : "BROWSER_HOST_UNAVAILABLE",
+        );
+        void closeBrowser(browserId, payload.sessionSequence).catch(reportRuntimeError);
+        return;
+      }
+      // browserStore and the workspace store are both this machine's, whatever the window shows:
+      // a paired host on screen keeps its own layout in RemoteHostConnection, so the local layout
+      // still has to drop the session or it comes back to a dead tab.
+      releaseHostClosedBrowserSession(browserId, browserStore);
+      browserTabNavigation.forget(browserId);
+      dispatchWorkspaceAction({ type: "BROWSER_SESSION_GONE", browserId });
+      // Always end the session: the close is idempotent once the host already did, and for a
+      // WebKit popup's window.close() it is what tears the webview down and flips the opener's
+      // popup.closed, wherever (or whether) a layout shows it. The close names the session the
+      // event was for, so a close handled after the wait below timed out cannot end a session the
+      // same id was created again as.
+      void closeBrowser(browserId, payload.sessionSequence).catch(reportRuntimeError);
+    };
     void onBrowserPopupCloseRequested((payload) => {
-      if (activeRemoteHostRef.current) return;
-      const tabs = [
-        ...stateRef.current.layout.tabs,
-        ...Object.values(stateRef.current.worktreeLayouts ?? {}).flatMap((layout) => layout.tabs),
-      ];
-      const tabId = browserTabIdForBrowserId(tabs, payload.browserId);
-      if (!tabId) return;
-      void closeTab(tabId).catch(reportRuntimeError);
+      // A create for this id still on its way may be the session that replaces the closed one;
+      // its answer decides whether this close is stale. The wait is bounded, because a create
+      // that never answers must not hold the close forever, and the close still runs after this
+      // listener is disposed: it only updates module stores and IPC, and no successor listener
+      // would receive the event again.
+      const pending = pendingBrowserCreate(payload.browserId);
+      if (!pending) {
+        handleClose(payload);
+        return;
+      }
+      void withTimeout(pending, PENDING_CREATE_CLOSE_WAIT_MS, "browser create before close")
+        .catch(() => undefined)
+        .then(() => handleClose(payload));
     }).then((cleanup) => {
       if (disposed) cleanup();
       else unlisten = cleanup;
@@ -5576,7 +6056,7 @@ function WorkspaceApp({
       disposed = true;
       unlisten?.();
     };
-  }, [closeTab, reportRuntimeError]);
+  }, [dispatchWorkspaceAction, reportRuntimeError]);
 
   useEffect(() => {
     let disposed = false;
@@ -5589,10 +6069,13 @@ function WorkspaceApp({
         void openExternalUrl(payload.targetUrl).catch(reportRuntimeError);
         return;
       }
-      if (payload.modifier) {
+      // `_blank`, Cmd/Ctrl-click and middle-click ask for a new browsing context; a plain click
+      // stays in the tab it came from.
+      if (payload.modifier || payload.blank || payload.background) {
         void createBrowserTab(payload.targetUrl, undefined, {
           profileId: payload.profileId,
           worktreePath: payload.worktreePath ?? undefined,
+          background: payload.background === true,
         }).catch(reportRuntimeError);
         return;
       }
@@ -5737,7 +6220,10 @@ function WorkspaceApp({
       }
       // The store already holds a live tab for this session (a split pane or a Maho tab), so the
       // session is on screen even when no worktree layout tab needs to be created for it.
-      const adoptedTabId = adoptBrowserSession(payload.browser, payload.workspaceId ?? undefined);
+      // A background popup (CEF `new_background_tab`) joins the strip without taking focus.
+      const adoptedTabId = payload.background
+        ? adoptBrowserSession(payload.browser, payload.workspaceId ?? undefined, { activate: false })
+        : adoptBrowserSession(payload.browser, payload.workspaceId ?? undefined);
       if (!adoptedTabId) {
         toast.warning("Browser tab was not shown: session could not be adopted.");
         void reportBrowserAdoption(payload.browser.browserId, false, "adopt-failed").catch(reportRuntimeError);
@@ -5747,8 +6233,8 @@ function WorkspaceApp({
       // mode, with no layout tab and no reload. Store-only work, so the CLI ack stays inside 3s.
       adoptCliBrowserSession(payload.browser, payload.workspaceId ?? undefined, null, browserStore);
       // Make the adopted session the active tab of its Space, so switching to Browser mode lands
-      // on the page the CLI/agent just opened.
-      focusAdoptedBrowser(payload.browser.browserId, browserStore);
+      // on the page the CLI/agent just opened. A background popup leaves focus where it is.
+      if (!payload.background) focusAdoptedBrowser(payload.browser.browserId, browserStore);
       void reportBrowserAdoption(payload.browser.browserId, true).catch(reportRuntimeError);
     }).then((cleanup) => {
       if (disposed) cleanup();
@@ -5767,16 +6253,25 @@ function WorkspaceApp({
     let unlisten: (() => void) | undefined;
     void onBrowserTabSwitch((payload) => {
       const { browserId } = payload;
-      const resolved = resolveBrowserTabSwitch(browserId, browserStore, stateRef.current.layout);
+      const resolved = resolveBrowserTabSwitch(
+        browserId,
+        browserStore,
+        stateRef.current.layout,
+        activityModeRef.current === "browser",
+      );
       if (resolved.target === "split") {
+        // Only a worktree layout shows this browser (Browser mode has no row for it), and that
+        // layout is hidden behind Browser mode; selected from there it would stay hidden.
+        if (activityModeRef.current === "browser") selectActivityMode("worktrees");
         handleSelectTerminalTab(resolved.tabId);
         if (resolved.leafId) handleContinuityFocusPane(resolved.tabId, resolved.leafId);
         return;
       }
       if (resolved.target === "browser-mode") {
-        browserStore.touch(resolved.browserId);
-        browserStore.setActiveSpace(resolved.spaceId);
+        // The same activation a click on its Browser-mode row runs, so an errored row is brought
+        // back before the canvas is asked to show it.
         selectActivityMode("browser");
+        void activateMahoTab(browserStore, resolved.browserId).catch(() => toast.error("Could not restore tab"));
         return;
       }
       toast.warning(`Browser tab for ${browserId} is not open in this window.`);
@@ -5875,6 +6370,8 @@ function WorkspaceApp({
     let unlistenSelectTab: (() => void) | null = null;
     let unlistenNextTab: (() => void) | null = null;
     let unlistenPrevTab: (() => void) | null = null;
+    let unlistenCycleNextTab: (() => void) | null = null;
+    let unlistenCyclePrevTab: (() => void) | null = null;
     let unlistenSplitRight: (() => void) | null = null;
     let unlistenSplitDown: (() => void) | null = null;
     let unlistenCmdPalette: (() => void) | null = null;
@@ -5885,14 +6382,19 @@ function WorkspaceApp({
 
     void onSelectTabMenu((digit) => {
       if (activeRemoteHostRef.current) return;
+      // In Browser mode Cmd+N activates Maho tab N, never a tab of the hidden worktree layout.
+      if (routeActionToBrowserMode(`tab-select-${digit}`, activityModeRef.current)) return;
       handleSelectTerminalTabByIndex(digit - 1);
     }).then((dispose) => {
       if (cancelled) dispose();
       else unlistenSelectTab = dispose;
     });
 
+    // Ctrl+Tab reaches these from the macOS monitor; Browser mode walks the Maho switcher
+    // instead of the hidden worktree tabs.
     void onNextTabMenu(() => {
       if (activeRemoteHostRef.current) return;
+      if (routeActionToBrowserMode("tab-next", activityModeRef.current)) return;
       handleCycleTab(1);
     }).then((dispose) => {
       if (cancelled) dispose();
@@ -5901,14 +6403,41 @@ function WorkspaceApp({
 
     void onPrevTabMenu(() => {
       if (activeRemoteHostRef.current) return;
+      if (routeActionToBrowserMode("tab-previous", activityModeRef.current)) return;
       handleCycleTab(-1);
     }).then((dispose) => {
       if (cancelled) dispose();
       else unlistenPrevTab = dispose;
     });
 
+    // Cmd+Shift+] / [ reach these from the macOS monitor; Browser mode steps straight to the
+    // adjacent Maho tab, with no switcher.
+    void onCycleNextTabMenu(() => {
+      if (activeRemoteHostRef.current) return;
+      if (routeActionToBrowserMode("tab-cycle-next", activityModeRef.current)) return;
+      handleCycleTab(1);
+    }).then((dispose) => {
+      if (cancelled) dispose();
+      else unlistenCycleNextTab = dispose;
+    });
+
+    void onCyclePrevTabMenu(() => {
+      if (activeRemoteHostRef.current) return;
+      if (routeActionToBrowserMode("tab-cycle-previous", activityModeRef.current)) return;
+      handleCycleTab(-1);
+    }).then((dispose) => {
+      if (cancelled) dispose();
+      else unlistenCyclePrevTab = dispose;
+    });
+
     void onSplitRightMenu(() => {
       if (activeRemoteHostRef.current) return;
+      // Before the bookmark route: in Browser mode a worktree browser tab is hidden, so Cmd+D
+      // neither splits nor bookmarks it; it bookmarks the Maho tab on screen.
+      if (activityModeRef.current === "browser") {
+        bookmarkActiveMahoTab();
+        return;
+      }
       if (routeSplitEventToBrowserRef.current("right")) return;
       handleSplitActive("horizontal");
     }).then((dispose) => {
@@ -5918,6 +6447,7 @@ function WorkspaceApp({
 
     void onSplitDownMenu(() => {
       if (activeRemoteHostRef.current) return;
+      if (isBrowserModeLayoutAction("split-down", activityModeRef.current)) return;
       if (routeSplitEventToBrowserRef.current("down")) return;
       handleSplitActive("vertical");
     }).then((dispose) => {
@@ -5961,6 +6491,8 @@ function WorkspaceApp({
       unlistenSelectTab?.();
       unlistenNextTab?.();
       unlistenPrevTab?.();
+      unlistenCycleNextTab?.();
+      unlistenCyclePrevTab?.();
       unlistenSplitRight?.();
       unlistenSplitDown?.();
       unlistenCmdPalette?.();
@@ -6020,11 +6552,23 @@ function WorkspaceApp({
     void onBrowserShortcutRequested((payload) => {
       if (activeRemoteHostRef.current) return;
       const action = payload.action;
-      if (action === "tab-next") {
+      // In Browser mode the tab chords belong to the Maho tabs on screen, never to the hidden
+      // worktree layout (a page-focused Cmd+W must not close a terminal pane), and layout-only
+      // chords (split, new terminal, Cmd+1..9) are dropped instead of changing the hidden layout.
+      const mahoAction = routeNativeBrowserModeShortcut(action, activityModeRef.current);
+      if (mahoAction === NATIVE_BROWSER_MODE_SWALLOW) return;
+      if (mahoAction) {
+        if (isBrowserModeBlockedByModal()) return;
+        window.dispatchEvent(new CustomEvent<BrowserModeShortcutDetail>(BROWSER_MODE_SHORTCUT_EVENT, {
+          detail: { action: mahoAction },
+        }));
+        return;
+      }
+      if (action === "tab-next" || action === "tab-cycle-next") {
         handleCycleTab(1);
         return;
       }
-      if (action === "tab-previous") {
+      if (action === "tab-previous" || action === "tab-cycle-previous") {
         handleCycleTab(-1);
         return;
       }
@@ -6139,12 +6683,13 @@ function WorkspaceApp({
    */
   useEffect(() => {
     if (activeRemoteHost) return;
-    const isMac = isMacShortcutPlatform();
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
-      const action = routeBrowserModeShortcut(event, activityMode, isMac);
+      const action = routeBrowserModeShortcut(event, activityMode);
       if (!action) return;
       if (event.target instanceof Element && event.target.closest("[data-shortcut-recorder]")) return;
+      // Settings or another modal over Browser mode: the switcher must not open behind it.
+      if (isBrowserModeBlockedByModal()) return;
       event.preventDefault();
       window.dispatchEvent(new CustomEvent<BrowserModeShortcutDetail>(BROWSER_MODE_SHORTCUT_EVENT, {
         detail: { action },
@@ -6158,6 +6703,22 @@ function WorkspaceApp({
   ]);
   const shortcutHandlers = useMemo(
     () => {
+      // App-focused chords that change the worktree layout (or bookmark its browser tab) do
+      // nothing in Browser mode, where that layout is hidden, and tab chords go to Maho; the same
+      // table as the page-focused native path. Read at keypress, so the memo need not track the mode.
+      const inLayoutMode = (action: string, run: () => void) => () => {
+        if (routeActionToBrowserMode(action, activityModeRef.current)) return;
+        run();
+      };
+      // Mod+D in Browser mode bookmarks the Maho tab on screen (as the page-focused chord does),
+      // whichever of the two Mod+D bindings matched first.
+      const bookmarkInBrowserMode = (run: () => void) => () => {
+        if (activityModeRef.current === "browser") {
+          bookmarkActiveMahoTab();
+          return;
+        }
+        run();
+      };
       if (activeRemoteHost) {
         return {
           // Keep the binding live so the refusal is visible: without a handler the shortcut is
@@ -6169,33 +6730,40 @@ function WorkspaceApp({
         };
       }
       return {
-        "tab.newTerminal": handleAddTerminalTab,
+        // Browser mode answers these chords (or the user's rebinding) on the Maho tabs, the same
+        // as the page-focused native path and the menu: new tab, close tab, command bar.
+        "tab.newTerminal": inLayoutMode("tab-new-browser", handleAddTerminalTab),
         "tab.newChat": chatViewAvailable ? handleNewChatShortcut : undefined,
         "tab.newBrowser": () => void createBrowserTab(newBrowserTabUrl()).catch(reportRuntimeError),
         "tab.reopenClosed": handleReopenClosedBrowserTab,
-        "tab.close": handleCloseActiveSurface,
-        "browser.focusAddress": browserShortcutsActive ? () => dispatchBrowserShortcut("focus-address") : undefined,
+        "tab.close": inLayoutMode("tab-close", handleCloseActiveSurface),
+        "browser.focusAddress": browserShortcutsActive || activityMode === "browser"
+          ? inLayoutMode("focus-address", () => dispatchBrowserShortcut("focus-address"))
+          : undefined,
         "browser.reload": browserShortcutsActive ? () => dispatchBrowserShortcut("reload") : undefined,
         "browser.hardReload": browserShortcutsActive ? () => dispatchBrowserShortcut("reload-hard") : undefined,
         "browser.back": browserShortcutsActive ? () => dispatchBrowserShortcut("back") : undefined,
         "browser.forward": browserShortcutsActive ? () => dispatchBrowserShortcut("forward") : undefined,
         "browser.find": browserShortcutsActive ? () => dispatchBrowserShortcut("find") : undefined,
-        "browser.bookmarkPage": browserShortcutsActive ? () => dispatchBrowserShortcut("bookmark-page") : undefined,
+        "browser.bookmarkPage": browserShortcutsActive ? bookmarkInBrowserMode(() => dispatchBrowserShortcut("bookmark-page")) : undefined,
         "browser.print": browserShortcutsActive && shortcutBrowserId ? () => handleBrowserPrint(shortcutBrowserId) : undefined,
         "browser.zoomIn": browserShortcutsActive && shortcutBrowserId ? () => void handleBrowserZoom(shortcutBrowserId, "in") : undefined,
         "browser.zoomOut": browserShortcutsActive && shortcutBrowserId ? () => void handleBrowserZoom(shortcutBrowserId, "out") : undefined,
         "browser.zoomReset": browserShortcutsActive && shortcutBrowserId ? () => void handleBrowserZoom(shortcutBrowserId, "reset") : undefined,
-        "tab.next": () => handleCycleTab(1),
-        "tab.previous": () => handleCycleTab(-1),
-        "tab.select1": () => handleSelectTerminalTabByIndex(0),
-        "tab.select2": () => handleSelectTerminalTabByIndex(1),
-        "tab.select3": () => handleSelectTerminalTabByIndex(2),
-        "tab.select4": () => handleSelectTerminalTabByIndex(3),
-        "tab.select5": () => handleSelectTerminalTabByIndex(4),
-        "tab.select6": () => handleSelectTerminalTabByIndex(5),
-        "tab.select7": () => handleSelectTerminalTabByIndex(6),
-        "tab.select8": () => handleSelectTerminalTabByIndex(7),
-        "tab.select9": () => handleSelectTerminalTabByIndex(8),
+        // Bare Ctrl+Tab and Ctrl+PageUp/PageDown never reach here in Browser mode (the router above
+        // opens the switcher for them), so whatever chord matched is a direct step: Mod+Shift+] / [,
+        // the terminal-first Alt+PageUp/PageDown, or a user rebinding.
+        "tab.next": inLayoutMode("tab-cycle-next", () => handleCycleTab(1)),
+        "tab.previous": inLayoutMode("tab-cycle-previous", () => handleCycleTab(-1)),
+        "tab.select1": inLayoutMode("tab-select-1", () => handleSelectTerminalTabByIndex(0)),
+        "tab.select2": inLayoutMode("tab-select-2", () => handleSelectTerminalTabByIndex(1)),
+        "tab.select3": inLayoutMode("tab-select-3", () => handleSelectTerminalTabByIndex(2)),
+        "tab.select4": inLayoutMode("tab-select-4", () => handleSelectTerminalTabByIndex(3)),
+        "tab.select5": inLayoutMode("tab-select-5", () => handleSelectTerminalTabByIndex(4)),
+        "tab.select6": inLayoutMode("tab-select-6", () => handleSelectTerminalTabByIndex(5)),
+        "tab.select7": inLayoutMode("tab-select-7", () => handleSelectTerminalTabByIndex(6)),
+        "tab.select8": inLayoutMode("tab-select-8", () => handleSelectTerminalTabByIndex(7)),
+        "tab.select9": inLayoutMode("tab-select-9", () => handleSelectTerminalTabByIndex(8)),
         "workspace.select1": () => handleSelectWorktreeByIndex(0),
         "workspace.select2": () => handleSelectWorktreeByIndex(1),
         "workspace.select3": () => handleSelectWorktreeByIndex(2),
@@ -6205,8 +6773,8 @@ function WorkspaceApp({
         "workspace.select7": () => handleSelectWorktreeByIndex(6),
         "workspace.select8": () => handleSelectWorktreeByIndex(7),
         "workspace.select9": () => handleSelectWorktreeByIndex(8),
-        "terminal.splitRight": () => handleSplitActive("horizontal"),
-        "terminal.splitDown": () => handleSplitActive("vertical"),
+        "terminal.splitRight": bookmarkInBrowserMode(() => handleSplitActive("horizontal")),
+        "terminal.splitDown": inLayoutMode("split-down", () => handleSplitActive("vertical")),
         "terminal.unsplit": handleUnsplitActive,
         "terminal.togglePaneExpanded": handleToggleExpandedActive,
         "terminal.focusNext": browserShortcutsActive ? undefined : () => handleCyclePaneFocus(1),
@@ -6272,11 +6840,13 @@ function WorkspaceApp({
       reportRuntimeError,
       toggleSidebar,
       selectActivityMode,
+      // Only for whether Mod+L has a handler at all; the routing itself reads the ref.
+      activityMode,
     ],
   );
   const { overrides: shortcutOverrides } = useShortcutOverrides();
   const { preset: shortcutPreset } = useShortcutPreset();
-  useShortcuts(shortcutHandlers, { overrides: shortcutOverrides, preset: shortcutPreset });
+  useShortcuts(shortcutHandlers, { overrides: shortcutOverrides, preset: shortcutPreset, browserMode: activityMode === "browser" });
 
   const setupProgressItems = useMemo(() => {
     if (!setupProgressCtx) return [];
@@ -6373,6 +6943,9 @@ function WorkspaceApp({
     // The rail's beside button: put the clicked tab in a pane next to the focused terminal,
     // which is the one thing Browser mode could not do before (it only had fullscreen).
     onOpenBesideTerminal: handleOpenBrowserBeside,
+    // A tab closed in Browser mode ends its session, so no worktree layout may keep (and persist)
+    // a pane for it.
+    onSessionClosed: (browserId) => dispatchWorkspaceAction({ type: "BROWSER_SESSION_GONE", browserId }),
     // The chip's Details reveals the Agent Tasks section, which lives in the drawer. Opening it
     // also persists the drawer, the way selecting a mode with a drawer does.
     onOpenDrawer: isSidebarOpen ? undefined : () => {
@@ -6501,28 +7074,64 @@ function WorkspaceApp({
               activeProjectId: activeProjectRef.current.workspaceId,
               activeWorktrees: current.worktrees,
               inactiveProjectWorktrees: inactiveProjectWorktreesRef.current,
+              worktreeOrder: loadWorktreeOrder(),
+              ...(laneOrderRef.current ? { laneOrder: laneOrderRef.current } : {}),
             }),
           };
         }}
       />
       <TerminalLinkActions />
       <TerminalFileLinkActions />
-      <DesktopActivityBar
-        mode={activityMode}
-        onModeChange={selectActivityMode}
-        supervisorBadgeTestId="collapsed-attention-badge"
-        supervisorBadge={unifiedCounts.supervisorDecisionCount > 0 ? unifiedCounts.supervisorDecisionCount : null}
-        worktreesBadge={unifiedCounts.worktreesBadge > 0 ? unifiedCounts.worktreesBadge : null}
-        remoteDesktopBadge={remoteDesktopSessionCount > 0 ? remoteDesktopSessionCount : null}
-        browserBadge={browserActivity.badgeCount > 0 ? browserActivity.badgeCount : null}
-        sidebarOpen={isSidebarOpen}
-        onToggleSidebar={toggleSidebar}
-        onOpenResources={() => setIsResourcesOpen(true)}
-        onOpenMail={handleOpenMail}
-        mailBadge={mailUnreadCount > 0 ? mailUnreadCount : null}
-        onOpenSettings={handleOpenSettings}
-        isMac={isMacPlatform}
+      <UnifiedAttentionEffects
+        attention={unifiedAttention}
+        projects={projects}
+        activeWorkspaceId={activeProject.workspaceId}
+        isAppStateLeader={isAppStateLeader}
+        windowStateVersion={windowStateVersion}
+        reportRuntimeErrorRef={reportRuntimeErrorRef}
       />
+      <FocusedTerminalPublisher
+        activity={activity}
+        workspaceId={activeProject.workspaceId}
+        state={state}
+        isAppStateLeader={isAppStateLeader}
+        windowStateVersion={windowStateVersion}
+        reportRuntimeError={reportRuntimeError}
+      />
+      <DesktopSidebarPublisher
+        activity={activity}
+        state={state}
+        input={{
+          // One desktop sidebar model per app (consumed by remote clients): the primary publishes it.
+          enabled: isNativeRuntime && isPrimary,
+          projects,
+          activeProjectId: activeProject.workspaceId,
+          worktrees: state.worktrees,
+          inactiveProjectWorktrees,
+          ...(laneOrder ? { laneOrder } : {}),
+          ...(laneLifecycles ? { laneLifecycles } : {}),
+        }}
+      />
+      <UnifiedAttentionView attention={unifiedAttention} projects={projects} activeWorkspaceId={activeProject.workspaceId}>
+        {(unifiedCounts) => (
+          <DesktopActivityBar
+            mode={activityMode}
+            onModeChange={selectActivityMode}
+            supervisorBadgeTestId="collapsed-attention-badge"
+            supervisorBadge={unifiedCounts.supervisorDecisionCount > 0 ? unifiedCounts.supervisorDecisionCount : null}
+            worktreesBadge={unifiedCounts.worktreesBadge > 0 ? unifiedCounts.worktreesBadge : null}
+            remoteDesktopBadge={remoteDesktopSessionCount > 0 ? remoteDesktopSessionCount : null}
+            browserBadge={browserActivity.badgeCount > 0 ? browserActivity.badgeCount : null}
+            sidebarOpen={isSidebarOpen}
+            onToggleSidebar={toggleSidebar}
+            onOpenResources={() => setIsResourcesOpen(true)}
+            onOpenMail={handleOpenMail}
+            mailBadge={mailUnreadCount > 0 ? mailUnreadCount : null}
+            onOpenSettings={handleOpenSettings}
+            isMac={isMacPlatform}
+          />
+        )}
+      </UnifiedAttentionView>
       {activityMode === "supervisor" ? (
         <SupervisorPanelHost
           layout="workspace"
@@ -6534,65 +7143,66 @@ function WorkspaceApp({
         />
       ) : null}
       {isSidebarOpen && worktreeDrawerMode ? (
-        <Sidebar
-          open={true}
-          widthMode={worktreeDrawerMode}
-          view={worktreeDrawerMode}
-          hideViewTabs
-          hideRailControls
-          // The 48px rail clears the first 48px horizontally; the drawer clears the remaining
-          // macOS traffic-light overhang so its titlebar buttons sit right of the green button.
-          isMac={false}
-          trafficLightClearancePx={isMacPlatform ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
-          projects={projects}
-          activeProjectId={activeProject.workspaceId}
-          registeredProjectId={registeredProjectId}
-          worktrees={state.worktrees}
-          inactiveProjectWorktrees={inactiveProjectWorktrees}
-          emptyWorkspaceIds={emptySidebarWorkspaceIds(projects, activeProject.workspaceId, state, listWorkspaceSnapshots())}
-          agents={agents}
-          activePath={activeWorktree?.path || ""}
-          statuses={worktreeStatuses}
-          unreadWorktreePaths={state.unreadWorktreePaths}
-          activityByWorktreePath={worktreeActivity}
-          {...(worktreeActivityByKey ? { activityByWorktreeKey: worktreeActivityByKey } : {})}
-          {...(laneOrder ? { laneOrder } : {})}
-          {...(laneLifecycles ? { laneLifecycles } : {})}
-          onLaneAction={handleLaneAction}
-          onRefreshLaneOrder={refreshLaneLifecycles}
-          onSelectProject={handleExplicitSelectProject}
-          onReorderProjects={handleReorderProjects}
-          onAddProject={handleOpenAddProject}
-          onRemoveProject={setPendingProjectRemove}
-          onSelectWorktree={handleSelectWorktree}
-          onCreateWorktree={handleOpenCreateWorktree}
-          onDeleteWorktree={handleDeleteWorktree}
-          onResetAgentState={handleResetWorktreeAgentState}
-          onShowChanges={handleShowChanges}
-          onManageDisk={setDiskManageProject}
-          onOpenHistory={setHistoryProject}
-          onOpenSettings={handleOpenSettings}
+        <UnifiedAttentionView attention={unifiedAttention} projects={projects} activeWorkspaceId={activeProject.workspaceId}>
+          {(unifiedCounts, unifiedInboxItems) => (
+            <ActivitySidebar
+              activity={activity}
+              state={state}
+              open={true}
+              widthMode={worktreeDrawerMode}
+              view={worktreeDrawerMode}
+              hideViewTabs
+              hideRailControls
+              // The 48px rail clears the first 48px horizontally; the drawer clears the remaining
+              // macOS traffic-light overhang so its titlebar buttons sit right of the green button.
+              isMac={false}
+              trafficLightClearancePx={isMacPlatform ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
+              projects={projects}
+              activeProjectId={activeProject.workspaceId}
+              registeredProjectId={registeredProjectId}
+              worktrees={state.worktrees}
+              inactiveProjectWorktrees={inactiveProjectWorktrees}
+              activePath={activeWorktree?.path || ""}
+              statuses={worktreeStatuses}
+              {...(laneOrder ? { laneOrder } : {})}
+              {...(laneLifecycles ? { laneLifecycles } : {})}
+              onLaneAction={handleLaneAction}
+              onRefreshLaneOrder={refreshLaneLifecycles}
+              onSelectProject={handleExplicitSelectProject}
+              onReorderProjects={handleReorderProjects}
+              onAddProject={handleOpenAddProject}
+              onRemoveProject={setPendingProjectRemove}
+              onSelectWorktree={handleSelectWorktree}
+              onCreateWorktree={handleOpenCreateWorktree}
+              onDeleteWorktree={handleDeleteWorktree}
+              onResetAgentState={handleResetWorktreeAgentState}
+              onShowChanges={handleShowChanges}
+              onManageDisk={setDiskManageProject}
+              onOpenHistory={setHistoryProject}
+              onOpenSettings={handleOpenSettings}
 
-          onFocusSupervisorSession={handleFocusSupervisorSession}
-          inboxCount={unifiedCounts.inboxCount}
-          inboxItems={unifiedInboxItems}
-          onFocusInboxItem={handleFocusInboxItem}
-          onAcknowledgeInboxItem={handleAcknowledgeInboxItem}
-          onAcknowledgeAllInbox={handleAcknowledgeAllInbox}
-          revealGroupRequest={revealGroupRequest}
-          onRevealGroupHandled={handleRevealGroupHandled}
-          footerSlot={
-            !activeRemoteHost && setupProgressCtx && !setupProgressDismissed ? (
-              <SetupProgressPanel
-                items={setupProgressItems}
-                onDismiss={dismissSetupProgress}
-                onOpenSetup={() => {
-                  window.dispatchEvent(new CustomEvent(OPEN_ONBOARDING_EVENT));
-                }}
-              />
-            ) : null
-          }
-        />
+              onFocusSupervisorSession={handleFocusSupervisorSession}
+              inboxCount={unifiedCounts.inboxCount}
+              inboxItems={unifiedInboxItems}
+              onFocusInboxItem={handleFocusInboxItem}
+              onAcknowledgeInboxItem={handleAcknowledgeInboxItem}
+              onAcknowledgeAllInbox={handleAcknowledgeAllInbox}
+              revealGroupRequest={revealGroupRequest}
+              onRevealGroupHandled={handleRevealGroupHandled}
+              footerSlot={
+                !activeRemoteHost && setupProgressCtx && !setupProgressDismissed ? (
+                  <SetupProgressPanel
+                    items={setupProgressItems}
+                    onDismiss={dismissSetupProgress}
+                    onOpenSetup={() => {
+                      window.dispatchEvent(new CustomEvent(OPEN_ONBOARDING_EVENT));
+                    }}
+                  />
+                ) : null
+              }
+            />
+          )}
+        </UnifiedAttentionView>
       ) : null}
       {mahoBrowser.drawer}
       {isSidebarOpen && activityMode === "remoteDesktop" ? (
@@ -6611,6 +7221,9 @@ function WorkspaceApp({
           workspaceSurfaceVisible ? "flex" : "hidden",
         )}
       >
+        {/* Browser and Remote Desktop hide this surface: its terminals then behave as inactive
+            tabs (attached, no surface, no focus grabs) instead of focusing a hidden input. */}
+        <NativeTerminalVisibilityProvider visible={workspaceSurfaceVisible}>
         <InsecureTransportBanner />
         <RemoteBrowserSharingIndicator
           isSharing={remoteBrowserSharingActive}
@@ -6721,14 +7334,13 @@ function WorkspaceApp({
             onNewBrowserTab={handleAddBrowserTab}
           />
         ) : activeWorktree ? (
-          <TerminalSplitView
+          <ActivityTerminalSplitView
+            activity={activity}
             layout={state.layout}
+            workspaceId={activeProject.workspaceId}
             fileTabWorktreePath={activeWorktree.path}
             targetHostPlatform={targetHostPlatform}
             sessions={state.sessions}
-            unreadTabIds={state.unreadTabIds}
-            activityByTabId={tabActivity}
-            activityBySessionId={paneActivityBySessionId}
             onActivateTab={handleSelectTerminalTab}
             onCloseTab={handleCloseTab}
             onCloseOtherTabs={handleCloseOtherTabs}
@@ -6752,7 +7364,7 @@ function WorkspaceApp({
             onSplitChat={chatViewAvailable ? handleSplitChat : undefined}
             onSetPaneView={handleSetPaneView}
             chatViewAvailable={chatViewAvailable}
-            renderChatPane={(args) => <LocalChatPane {...args} />}
+            renderChatPane={renderLocalChatPane}
             defaultAgentId={agentSettings.defaultAgentId}
             onNavigateBrowserTab={handleNavigateBrowserTab}
             onReloadBrowserTab={handleReloadBrowserTab}
@@ -6774,18 +7386,14 @@ function WorkspaceApp({
             onFocusPane={handleContinuityFocusPane}
             searchLeafId={searchLeafId}
             onCloseSearch={handleCloseSearch}
-            onReconnectAgentSession={async (sessionId) => {
-              await handleReconnectAgentSession(sessionId);
-            }}
+            onReconnectAgentSession={handleReconnectAgentSession}
             onReconnectSshSession={handleReconnectSshSession}
             onReconnectPairedSession={handleReconnectPairedSession}
             onReconnectLocalSession={handleReconnectLocalSession}
             onRefreshSessionIdentity={handleRefreshSessionIdentity}
             onOpenNewShell={handleOpenNewShell}
             onRestartPane={handleRestartPane}
-            onBackendSessionUnavailable={(sessionId, backendSessionId, reason, bindingKey) => {
-              markBackendSessionUnavailable(sessionId, backendSessionId, reason, bindingKey);
-            }}
+            onBackendSessionUnavailable={handleBackendSessionUnavailable}
             leadingSpacer={isMacPlatform && !isSidebarOpen ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
           />
         ) : (
@@ -6793,6 +7401,7 @@ function WorkspaceApp({
             {runtimeError ? `Workspace unavailable (${runtimeError.code})` : "No workspace available"}
           </div>
         )}
+        </NativeTerminalVisibilityProvider>
       </main>
       {/* The Transient Mini Pane's slot outside Browser mode: Shift+click on a terminal link peeks
           beside the terminal, in the same right split a worktree browser pane uses. Browser mode
@@ -6828,9 +7437,11 @@ function WorkspaceApp({
         />
       ) : null}
       {isSettingsOpen ? (
+        // The fallback has no data-testid: a placeholder sharing the dialog's test id is matched by
+        // a query and then detached when the lazy module swaps in, one microtask later.
         <Suspense
           fallback={
-            <div data-testid="settings-dialog" role="dialog" aria-label="Settings" className="fixed inset-0 z-50 flex overflow-hidden bg-background">
+            <div role="dialog" aria-label="Settings" className="fixed inset-0 z-50 flex overflow-hidden bg-background">
               <div className="w-[280px] shrink-0 border-r border-border" />
               <div className="min-w-0 flex-1" />
             </div>
@@ -6936,8 +7547,8 @@ function WorkspaceApp({
           </div>
         </div>
       ) : null}
-      <AgentValueMomentObserver
-        activityBySession={paneActivityBySessionId ?? {}}
+      <ActivityValueMomentObserver
+        activity={activity}
         enabled={tipStarNag.valueMomentEnabled}
         onValueMoment={tipStarNag.onValueMoment}
       />
@@ -7103,6 +7714,38 @@ function WorkspaceApp({
           while closed, and their `role="dialog"` is what occludes the native page underneath. */}
       {mahoBrowser.overlays}
     </div>
+  );
+}
+
+
+function ActivitySidebar({
+  activity,
+  state,
+  projects,
+  activeProjectId,
+  ...props
+}: {
+  activity: WorkspaceActivitySource;
+  state: WorkspaceState;
+  projects: RegisteredProject[];
+  activeProjectId: string;
+} & Omit<ComponentProps<typeof Sidebar>,
+  "agents" | "unreadWorktreePaths" | "activityByWorktreePath" | "activityByWorktreeKey" | "emptyWorkspaceIds">) {
+  const { activityByWorktreeKey, ...live } = useWorkspaceActivity(activity, selectSidebarActivity, sameShallow);
+  const emptyWorkspaceIds = useWorkspaceActivity(
+    activity,
+    (views) => emptySidebarWorkspaceIds(projects, activeProjectId, liveStateOf(views, state), views.parkedSnapshots),
+    sameStrings,
+  );
+  return (
+    <Sidebar
+      {...props}
+      projects={projects}
+      activeProjectId={activeProjectId}
+      {...live}
+      {...(activityByWorktreeKey ? { activityByWorktreeKey } : {})}
+      emptyWorkspaceIds={emptyWorkspaceIds}
+    />
   );
 }
 

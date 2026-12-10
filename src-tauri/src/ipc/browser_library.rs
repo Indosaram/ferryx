@@ -77,6 +77,7 @@ enum LibraryChange {
 
 fn notify<R: tauri::Runtime>(app: &AppHandle<R>, change: LibraryChange) {
     let _ = app.emit(BROWSER_LIBRARY_CHANGED_EVENT, change);
+    crate::ipc::browser_sync::poke();
 }
 
 /// Tells every window that an import changed bookmarks and history.

@@ -7,7 +7,7 @@
 // `browserViewportCoordinator` - and the module mock only records the props it was
 // handed before delegating.
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BROWSER_SPLIT_RATIO_STORAGE_KEY } from "../../../lib/storageKeys";
@@ -51,6 +51,10 @@ const browserMocks = vi.hoisted(() => ({
   focusAppWebview: vi.fn(async () => undefined),
   focusBrowser: vi.fn(async () => undefined),
   listBrowsers: vi.fn(async () => []),
+  // What the host reports for a tab's session; the address bar reads `certificateOverridden`.
+  getBrowserState: vi.fn(async (_browserId: string): Promise<unknown> => {
+    throw { code: "BROWSER_NOT_AVAILABLE" };
+  }),
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
@@ -67,7 +71,9 @@ vi.mock("../../BrowserPermissionPrompt", () => ({
   BrowserPermissionPrompts: () => null,
   BrowserMediaCaptureIndicator: () => null,
 }));
-vi.mock("../../BrowserVaultBar", () => ({ BrowserVaultBar: () => null }));
+vi.mock("../../BrowserVaultBar", () => ({
+  BrowserVaultBar: ({ browserId }: { browserId: string }) => <div data-testid="vault-bar" data-browser-id={browserId} />,
+}));
 // A Ferryx toolbar that did render would be findable: the canvas must never show one.
 vi.mock("../../BrowserToolbar", () => ({ BrowserToolbar: () => <div data-testid="ferryx-toolbar" /> }));
 vi.mock("../../../lib/browserTauri", async (importOriginal) => {
@@ -164,6 +170,16 @@ describe("BrowserModeCanvas chrome", () => {
     expect(header).toHaveTextContent("github.example.com");
   });
 
+  it("keeps the password vault bar in Maho chrome", () => {
+    const store = makeStore();
+    addTab(store, "github", { title: "GitHub" });
+    store.touch("github");
+
+    render(canvas(store));
+
+    expect(screen.getByTestId("vault-bar")).toHaveAttribute("data-browser-id", "github");
+  });
+
   it("paints the canvas with the Space palette so the rail and the page frame share one surface", () => {
     const store = makeStore();
     addTab(store, "github");
@@ -193,6 +209,38 @@ describe("BrowserModeCanvas chrome", () => {
     expect(onReload).toHaveBeenCalledWith("github");
     expect(onOpenAddress).toHaveBeenCalledWith("github");
     expect(onCopyUrl).toHaveBeenCalledWith("https://github.example.com/");
+  });
+
+  it("marks the connection next to the host in the contents header", async () => {
+    browserMocks.getBrowserState.mockImplementation(async (browserId: string) => ({
+      browserId,
+      url: `https://${browserId}.test/`,
+      loading: false,
+      certificateOverridden: browserId === "accepted",
+    }));
+    const cases = [
+      { browserId: "plain", url: "http://plain.test/", label: "Not secure" },
+      { browserId: "clean", url: "https://clean.test/", label: "Secure connection" },
+      { browserId: "accepted", url: "https://accepted.test/", label: "Not secure (certificate error)" },
+    ];
+    try {
+      for (const { browserId, url, label } of cases) {
+        const store = makeStore();
+        addTab(store, browserId, { url });
+        store.touch(browserId);
+        const { unmount } = render(canvas(store));
+
+        const header = screen.getByRole("toolbar", { name: "Page" });
+        // The certificate state is the host's answer, so the label settles once it arrives.
+        const address = await within(header).findByRole("button", {
+          name: `Address: ${browserId}.test, ${label}. Press Enter to edit`,
+        });
+        expect(within(address).getByRole("img", { name: label })).toBeInTheDocument();
+        unmount();
+      }
+    } finally {
+      browserMocks.getBrowserState.mockReset();
+    }
   });
 
   it("keeps a Chromium tab on its own engine chrome and passes the engine through", () => {
@@ -267,6 +315,24 @@ describe("BrowserModeCanvas surface ownership while hidden", () => {
 });
 
 describe("BrowserModeCanvas tab ownership", () => {
+  it("offers a retry instead of a blank page for a tab whose session failed", () => {
+    const store = makeStore();
+    addTab(store, "broken");
+    store.touch("broken");
+    store.setState((prev) => ({ ...prev, tabs: { ...prev.tabs, broken: { ...prev.tabs.broken, hydrationError: "BROWSER_HOST_UNAVAILABLE" } } }));
+    const onRetrySession = vi.fn();
+
+    render(canvas(store, { onRetrySession }));
+
+    const notice = screen.getByTestId("browser-canvas-session-error");
+    expect(notice.getAttribute("data-error-code")).toBe("BROWSER_HOST_UNAVAILABLE");
+    expect(notice.textContent).not.toContain("BROWSER_HOST_UNAVAILABLE");
+    // No live session backs the tab, so no BrowserPane claims a native surface for it.
+    expect(paneProps.calls).toHaveLength(0);
+    expect(browserViewportCoordinator.getOwner("broken")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Reopen tab" }));
+    expect(onRetrySession).toHaveBeenCalledWith("broken");
+  });
   it("claims the new browserId on a tab switch and releases the previous one without hiding the new surface", async () => {
     const store = makeStore();
     addTab(store, "browser-a");

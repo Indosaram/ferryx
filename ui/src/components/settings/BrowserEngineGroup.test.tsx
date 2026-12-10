@@ -212,4 +212,15 @@ describe("BrowserEngineGroup", () => {
     await vi.waitFor(() => expect(action).toHaveTextContent("Remove"));
     expect(screen.getByText(/GDK_BACKEND=x11/)).toBeInTheDocument();
   });
+
+  it("names the typed cause when a Wayland compositor cannot show off-screen tabs", async () => {
+    engine.getBrowserEngineStatus.mockResolvedValue({
+      state: "installed",
+      version: "156.2.0-ferryx.1",
+      inactive: "wayland-session",
+      inactiveDetail: "no-wp-viewporter",
+    });
+    render(<BrowserEngineGroup />);
+    expect(await screen.findByText(/does not offer wp_viewporter/)).toBeInTheDocument();
+  });
 });

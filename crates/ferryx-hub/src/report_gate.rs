@@ -124,6 +124,12 @@ pub struct Report {
     /// session under another topic. [`decide`] treats such a non-reply report as a duplicate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeats: Option<String>,
+    /// Opt-in for notices with no item behind them (a system line whose topic is its own text):
+    /// [`queue`] withholds one identical to a text queued to the same session within
+    /// [`IDENTICAL_WINDOW`]. Item-keyed producers leave it off, so two distinct events that share
+    /// a sentence both reach the owner.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeat_by_text: bool,
 }
 
 /// Where a turn report sits in its turn and what started the turn (the owner's message or a lane
@@ -172,7 +178,15 @@ impl Report {
             incident: None,
             turn: None,
             repeats: None,
+            repeat_by_text: false,
         }
+    }
+
+    /// Marks a notice that has no item identity: an identical text sent to the same session
+    /// moments ago is a repeat (see [`Report::repeat_by_text`]).
+    pub fn repeat_by_text(mut self) -> Self {
+        self.repeat_by_text = true;
+        self
     }
 
     pub fn with_state(mut self, state: &str) -> Self {
@@ -830,15 +844,78 @@ async fn submit_in(conn: &mut sqlx::SqliteConnection, report: &Report, stale: bo
     Ok(decision)
 }
 
-/// Commits the decision, retry row and feedback identity together.
+/// Commits the decision, retry row and feedback identity together. A repeat is judged by the
+/// report's own identity (topic state, incident, session novelty). A notice that opted in with
+/// [`Report::repeat_by_text`] and is not a reply to the owner is also withheld when the same text
+/// was queued to `session` within [`IDENTICAL_WINDOW`]; that check runs in the same write
+/// transaction, so concurrent repeats cannot both post.
 pub async fn queue(
     pool: &SqlitePool,
     session: &str,
     report: &Report,
     stale: bool,
 ) -> Result<(Decision, Option<i64>)> {
-    queue_delivery(pool, session, report, stale, &report.body, None).await
+    let mut tx = pool.begin_write().await?;
+    let queued = if report.repeat_by_text && !report.reply_to_owner
+        && recent_identical_in(&mut tx, session, &report.body, IDENTICAL_WINDOW).await?
+    {
+        record_duplicate_in(&mut tx, report).await?;
+        (Decision::Duplicate, None)
+    } else {
+        queue_delivery_in(&mut tx, session, report, stale, &report.body, None).await?
+    };
+    tx.commit().await?;
+    Ok(queued)
 }
+
+/// The durable receipt of a notice withheld as an identical text repeat.
+async fn record_duplicate_in(conn: &mut sqlx::SqliteConnection, report: &Report) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO report_suppressions(report_id, source, topic_key, salience, decision, state_hash, created_at, incident)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&report.id).bind(&report.source).bind(&report.topic_key).bind(report.salience.as_str())
+    .bind(Decision::Duplicate.as_str()).bind(&report.state_hash).bind(Utc::now().to_rfc3339())
+    .bind(&report.incident)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// How long an identical text to the same session is not posted again.
+pub const IDENTICAL_WINDOW: chrono::Duration = chrono::Duration::minutes(10);
+
+/// Whether `text` was queued to `session_key` (and not cancelled) within `window`. Production
+/// code checks inside its write transaction with [`recent_identical_in`].
+#[cfg(test)]
+pub(crate) async fn recent_identical(
+    pool: &SqlitePool,
+    session_key: &str,
+    text: &str,
+    window: chrono::Duration,
+) -> Result<bool> {
+    let mut conn = pool.acquire().await?;
+    recent_identical_in(&mut conn, session_key, text, window).await
+}
+
+pub(crate) async fn recent_identical_in(
+    conn: &mut sqlx::SqliteConnection,
+    session_key: &str,
+    text: &str,
+    window: chrono::Duration,
+) -> Result<bool> {
+    let since = (Utc::now() - window).to_rfc3339();
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM chat_outbox WHERE session_key = ? AND text = ?
+           AND cancelled_at IS NULL AND julianday(created_at) >= julianday(?))",
+    )
+    .bind(session_key)
+    .bind(text)
+    .bind(since)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
 
 /// Inbox alerts render external text separately from the bot prose inspected by the gate.
 /// Their obligation must be committed with the same admission and delivery transaction.
@@ -1134,11 +1211,9 @@ pub enum ParentPolicy {
 ///
 /// Replay contract (audit-only): this entry may be run over delivered or cancelled rows to
 /// re-derive their policy. It reads `chat_outbox` and never inserts a `chat_outbox` row for the
-/// replayed reports. The only possible insert is the judge circuit-breaker owner alert, which any
-/// judge call may queue (see `judge.rs`, which calls `crate::report_gate::queue`).
-/// Directives applicable to the report are resolved before cancellation/delivery eligibility is
-/// consulted; that ordering is the guarantee. Projection refresh rows and the judge circuit-breaker
-/// owner alert are also allowed side effects of a replay.
+/// replayed reports. Directives applicable to the report are resolved before
+/// cancellation/delivery eligibility is consulted; that ordering is the guarantee. Projection
+/// refresh rows are the only allowed side effect of a replay.
 pub async fn check_parent_policy(pool: &SqlitePool, id: i64) -> Result<ParentPolicy> {
     Ok(parent_policy_snapshot(pool, id).await?.0)
 }
@@ -1408,7 +1483,7 @@ pub async fn queue_digest(pool: &SqlitePool, session: &str, at: DateTime<Utc>) -
             topic_key: entry.topic_key, salience: Salience::Fyi, body: entry.body,
             reply_to_owner: false,
             quote: entry.quote, thread: None, origin_ref: None, state_hash: entry.state_hash, turn: None,
-            incident: None, repeats: None,
+            incident: None, repeats: None, repeat_by_text: false,
         };
         let rule = active_rule(&mut tx, &report).await?;
         if matches!(decide(&report, None, rule.map(|rule| rule.effect), false), Decision::Sent | Decision::Digest) {
@@ -1832,6 +1907,61 @@ mod tests {
         let feedback: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM delivered_alerts WHERE channel = 'outbox'")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(feedback, 1);
+    }
+
+    #[tokio::test]
+    async fn distinct_events_sharing_text_are_both_posted_and_a_same_event_repeat_is_not() {
+        let pool = crate::storage::memory().await.unwrap();
+        let body = "서버 인증서가 만료되었습니다. 갱신을 확인해 주세요.";
+        // Two items with their own identity share a sentence: both reach the owner.
+        assert_eq!(queue(&pool, "owner", &action("cert:a", body), false).await.unwrap().0, Decision::Sent);
+        assert_eq!(queue(&pool, "owner", &action("cert:b", body), false).await.unwrap().0, Decision::Sent);
+        // The same item raised again with nothing changed is a duplicate.
+        assert_eq!(queue(&pool, "owner", &action("cert:a", body), false).await.unwrap().0, Decision::Duplicate);
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox").fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 2);
+        // recent_identical sees the text in this session only, and only inside the window.
+        assert!(recent_identical(&pool, "owner", body, IDENTICAL_WINDOW).await.unwrap());
+        assert!(!recent_identical(&pool, "other", body, IDENTICAL_WINDOW).await.unwrap());
+        sqlx::query("UPDATE chat_outbox SET created_at = ?")
+            .bind((Utc::now() - chrono::Duration::minutes(11)).to_rfc3339())
+            .execute(&pool).await.unwrap();
+        assert!(!recent_identical(&pool, "owner", body, IDENTICAL_WINDOW).await.unwrap());
+    }
+
+    /// A notice with no item behind it, opted in to the identical-text check.
+    fn system_notice(id: &str, body: &str) -> Report {
+        Report::new(id, "hub", format!("hub:{}", state_hash(body)), Salience::Action, body)
+            .with_state(id)
+            .repeat_by_text()
+    }
+
+    #[tokio::test]
+    async fn three_identical_flagged_notices_yield_one_outbox_row() {
+        let pool = crate::storage::memory().await.unwrap();
+        let body = "허브 저장소가 가득 찼습니다. 공간을 확보해 주세요.";
+        // Distinct states so only the text check can withhold the repeats.
+        let mut verdicts = Vec::new();
+        for id in ["n1", "n2", "n3"] {
+            verdicts.push(queue(&pool, "owner", &system_notice(id, body), false).await.unwrap().0);
+        }
+        assert_eq!(verdicts, [Decision::Sent, Decision::Duplicate, Decision::Duplicate]);
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox").fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(decisions(&pool).await, ["sent", "duplicate", "duplicate"]);
+        // The same text to another session is not a repeat.
+        assert_eq!(queue(&pool, "other", &system_notice("n4", body), false).await.unwrap().0, Decision::Sent);
+    }
+
+    #[tokio::test]
+    async fn two_different_flagged_notices_are_both_posted() {
+        let pool = crate::storage::memory().await.unwrap();
+        let first = system_notice("n1", "허브 저장소가 가득 찼습니다. 공간을 확보해 주세요.");
+        let second = system_notice("n2", "메일 연결이 끊겼습니다. 다시 로그인해 주세요.");
+        assert_eq!(queue(&pool, "owner", &first, false).await.unwrap().0, Decision::Sent);
+        assert_eq!(queue(&pool, "owner", &second, false).await.unwrap().0, Decision::Sent);
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox").fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 2);
     }
 
     async fn obligation(pool: &SqlitePool, id: &str) -> (String, Option<String>) {

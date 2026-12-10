@@ -167,6 +167,33 @@ pub struct WorktreeSettings {
 pub struct RepoWorktreeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_prefix: Option<String>,
+    /// Typed into the first shell of every new worktree of this repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_command: Option<String>,
+}
+
+impl RepoWorktreeSettings {
+    fn is_empty(&self) -> bool {
+        self.branch_prefix.is_none() && self.setup_command.is_none()
+    }
+}
+
+const MAX_SETUP_COMMAND_BYTES: usize = 1024;
+
+/// Accepts a single-line command of 1-1024 bytes after trimming, with no NUL, CR or LF.
+pub fn validate_setup_command(command: &str) -> Result<(), PrefixError> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SETUP_COMMAND_BYTES {
+        return Err(PrefixError {
+            reason: format!("Setup command must be 1-{MAX_SETUP_COMMAND_BYTES} bytes"),
+        });
+    }
+    if trimmed.contains(['\0', '\r', '\n']) {
+        return Err(PrefixError {
+            reason: "Setup command must be a single line".into(),
+        });
+    }
+    Ok(())
 }
 
 /// The Ferryx data directory: `FERRYX_DATA_DIR`, else the per-user platform location.
@@ -215,11 +242,46 @@ pub fn configured_prefix(settings: Option<&Path>, repo_root: &Path) -> Option<St
         .filter(|prefix| validate_branch_prefix(prefix).is_ok())
 }
 
+/// The valid setup command configured for `repo_root`, if any.
+pub fn configured_setup_command(settings: Option<&Path>, repo_root: &Path) -> Option<String> {
+    let settings = load_settings(settings?);
+    settings
+        .repos
+        .get(&repo_key(repo_root))
+        .and_then(|repo| repo.setup_command.clone())
+        .filter(|command| validate_setup_command(command).is_ok())
+}
+
 /// Stores (or clears, with `None`) the prefix for `repo_root`. Validate before calling.
 pub fn write_configured_prefix(
     path: &Path,
     repo_root: &Path,
     prefix: Option<&str>,
+) -> std::io::Result<()> {
+    update_repo_settings(path, repo_root, |repo| {
+        repo.branch_prefix = prefix.map(str::to_string);
+    })
+}
+
+/// Stores (or clears, with `None`) both the prefix and the trimmed setup command of
+/// `repo_root` in one locked write. Validate both before calling.
+pub fn write_repo_settings(
+    path: &Path,
+    repo_root: &Path,
+    prefix: Option<&str>,
+    setup_command: Option<&str>,
+) -> std::io::Result<()> {
+    update_repo_settings(path, repo_root, |repo| {
+        repo.branch_prefix = prefix.map(str::to_string);
+        repo.setup_command = setup_command.map(|command| command.trim().to_string());
+    })
+}
+
+/// Locked read-modify-write of one repository's settings; an emptied entry is removed.
+fn update_repo_settings(
+    path: &Path,
+    repo_root: &Path,
+    update: impl FnOnce(&mut RepoWorktreeSettings),
 ) -> std::io::Result<()> {
     let _write_guard = SETTINGS_WRITE_LOCK
         .lock()
@@ -227,18 +289,10 @@ pub fn write_configured_prefix(
     let mut settings = load_settings(path);
     settings.version = 1;
     let key = repo_key(repo_root);
-    match prefix {
-        Some(prefix) => {
-            settings.repos.insert(
-                key,
-                RepoWorktreeSettings {
-                    branch_prefix: Some(prefix.to_string()),
-                },
-            );
-        }
-        None => {
-            settings.repos.remove(&key);
-        }
+    let mut repo = settings.repos.remove(&key).unwrap_or_default();
+    update(&mut repo);
+    if !repo.is_empty() {
+        settings.repos.insert(key, repo);
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -551,6 +605,69 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         assert!(write_configured_prefix(&path, &dir.0.join("repo"), Some("team")).is_err());
         assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn setup_command_is_stored_beside_the_prefix_and_cleared_on_its_own() {
+        let dir = SettingsDir::new();
+        let path = dir.settings_path();
+        let repo = dir.0.join("repo");
+        write_repo_settings(&path, &repo, None, Some("  bun install  ")).unwrap();
+        assert_eq!(
+            configured_setup_command(Some(&path), &repo).as_deref(),
+            Some("bun install")
+        );
+        // Setting the prefix keeps the command, and the reverse.
+        write_configured_prefix(&path, &repo, Some("team")).unwrap();
+        assert_eq!(
+            configured_setup_command(Some(&path), &repo).as_deref(),
+            Some("bun install")
+        );
+        write_repo_settings(&path, &repo, Some("team"), Some("make setup")).unwrap();
+        assert_eq!(configured_prefix(Some(&path), &repo).as_deref(), Some("team"));
+        // Clearing the prefix keeps the command; clearing both drops the repository entry.
+        write_configured_prefix(&path, &repo, None).unwrap();
+        assert_eq!(configured_prefix(Some(&path), &repo), None);
+        assert_eq!(
+            configured_setup_command(Some(&path), &repo).as_deref(),
+            Some("make setup")
+        );
+        write_repo_settings(&path, &repo, None, None).unwrap();
+        assert_eq!(configured_setup_command(Some(&path), &repo), None);
+        assert!(load_settings(&path).repos.is_empty());
+    }
+
+    #[test]
+    fn setup_command_validation_refuses_multi_line_and_oversized_commands() {
+        for ok in ["bun install", "  make  ", "echo ferryx-setup-ok > .setup-ran"] {
+            assert!(validate_setup_command(ok).is_ok(), "{ok}");
+        }
+        let oversized = "x".repeat(1025);
+        for bad in ["", "   ", "a\nb", "a\rb", "a\0b", oversized.as_str()] {
+            assert!(validate_setup_command(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_setup_command(&"x".repeat(1024)).is_ok());
+    }
+
+    #[test]
+    fn settings_written_before_the_setup_command_still_load() {
+        let dir = SettingsDir::new();
+        let path = dir.settings_path();
+        std::fs::write(
+            &path,
+            r#"{"version":1,"repos":{"/srv/repo":{"branchPrefix":"team"}}}"#,
+        )
+        .unwrap();
+        let repo = Path::new("/srv/repo");
+        assert_eq!(configured_prefix(Some(&path), repo).as_deref(), Some("team"));
+        assert_eq!(configured_setup_command(Some(&path), repo), None);
+        // A stored command that no longer validates reads as unset.
+        std::fs::write(
+            &path,
+            r#"{"version":1,"repos":{"/srv/repo":{"setupCommand":"a\nb"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(configured_setup_command(Some(&path), repo), None);
     }
 
     #[test]

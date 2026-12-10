@@ -151,6 +151,10 @@ tool_ids! {
     DownloadStart => "browser.download.start",
     ExtensionsRead => "browser.extensions.read",
     ExtensionsWrite => "browser.extensions.write",
+    NetworkList => "browser.network.list",
+    NetworkBody => "browser.network.body",
+    ViewportSet => "browser.viewport.set",
+    ViewportReset => "browser.viewport.reset",
     OpenFile => "editor.open_file",
     OpenInboundUrl => "app.open_inbound_url",
 }
@@ -201,7 +205,7 @@ pub struct ToolSpec {
 const SCREENSHOT_UNSUPPORTED_REASON: &str =
     "native webview capture supports macOS, Windows and Linux only";
 const NATIVE_INPUT_UNSUPPORTED_REASON: &str =
-    "trusted native browser input supports macOS, Windows and Linux desktop engine tabs only";
+    "trusted native browser input supports macOS, Windows and Linux desktop tabs only (CDP on Chromium engine tabs; AppKit events, WebView2 DevTools input or GDK events on system-webview tabs)";
 const UPLOAD_UNSUPPORTED_REASON: &str =
     "browser file upload supports macOS, Windows and Linux desktop tabs only";
 
@@ -303,6 +307,12 @@ impl ToolId {
             // The profile's extension list and Settings' remove; not tied to a tab or origin.
             Self::ExtensionsRead => spec(self, S::Read, false, None, false),
             Self::ExtensionsWrite => spec(self, S::Interact, false, None, false),
+            // Request URLs, statuses and redacted headers of the tab's document (and of each frame
+            // whose own origin is granted); a response body is page data an eval grant covers.
+            Self::NetworkList => spec(self, S::Read, true, Some(G::Read), false),
+            Self::NetworkBody => spec(self, S::Read, true, Some(G::Eval), false),
+            Self::ViewportSet => spec(self, S::Interact, false, Some(G::Interact), true),
+            Self::ViewportReset => spec(self, S::Interact, false, Some(G::Interact), true),
             Self::OpenFile => spec(self, S::File, false, None, false),
             // The OS handing a link to the running app (Ferryx as the default browser).
             Self::OpenInboundUrl => spec(self, S::Interact, false, None, false),
@@ -386,6 +396,18 @@ mod tests {
         }
         for tool in [ToolId::Act, ToolId::Navigate, ToolId::Highlight] {
             assert_ne!(tool.spec().origin_grant, Some(GrantScope::Eval));
+        }
+    }
+
+    #[test]
+    fn network_bodies_need_an_eval_grant_and_viewport_changes_hold_the_lease() {
+        assert_eq!(ToolId::NetworkList.spec().origin_grant, Some(GrantScope::Read));
+        assert!(ToolId::NetworkList.spec().sensitive);
+        assert_eq!(ToolId::NetworkBody.spec().origin_grant, Some(GrantScope::Eval));
+        assert!(ToolId::NetworkBody.spec().sensitive);
+        for tool in [ToolId::ViewportSet, ToolId::ViewportReset] {
+            assert_eq!(tool.spec().origin_grant, Some(GrantScope::Interact));
+            assert!(tool.spec().requires_lease);
         }
     }
 

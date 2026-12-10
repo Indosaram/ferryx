@@ -214,7 +214,10 @@ pub fn forget_browser(browser_id: &str) {
     #[cfg(target_os = "macos")]
     {
         let closed = browser_id.to_string();
-        run_on_main(Box::new(move || super::macos::forget_browser(&closed)));
+        run_on_main(Box::new(move || {
+            super::macos::forget_browser(&closed);
+            crate::browser::macos_dialogs::forget_browser(&closed);
+        }));
     }
     let (forgotten, had_capture) = {
         let mut state = STATE.lock();
@@ -331,7 +334,10 @@ pub fn cef_media_access(tab: &str, video: bool, audio: bool) {
 /// Hooks a fresh system-webview tab's permission requests (main thread, after creation).
 pub fn install_webview<R: tauri::Runtime>(webview: &tauri::Webview<R>, browser_id: &str) {
     #[cfg(target_os = "macos")]
-    super::macos::install(webview, browser_id);
+    {
+        super::macos::install(webview, browser_id);
+        crate::browser::macos_dialogs::install(webview, browser_id);
+    }
     #[cfg(target_os = "windows")]
     super::windows::install(webview, browser_id);
     #[cfg(target_os = "linux")]

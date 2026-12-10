@@ -135,9 +135,34 @@ describe("terminal-first preset", () => {
 
     // Native key sources get the preset's chords with the user's overrides winning.
     const table = nativeShortcutTableFor(overrides, "terminal-first", false);
-    expect(table["tab.select1"]).toEqual({ key: "1", alt: true });
+    expect(table["tab.select1"]).toEqual([{ key: "1", alt: true }, { key: "1", control: true }]);
     expect(table["tab.select2"]).toEqual({ key: "2", mod: true, shift: true });
     expect(table["terminal.splitRight"]).toBeNull();
+  });
+
+  // F_theme r7 cell 1: the native table keeps every preset alias, primary binding first, so a
+  // focused browser guest still honors Ctrl+Tab, Ctrl+PageDown and Mod+Shift+] (keys.rs
+  // `a_binding_list_keeps_every_alias` parses this shape). The Alt+PageDown direct step itself
+  // is guarded by keys.rs `terminal_first_alt_page_keys_step_directly`.
+  it("the terminal-first native table carries each binding with all of its aliases", () => {
+    const table = nativeShortcutTableFor({ "tab.select2": { key: "2", mod: true, shift: true } }, "terminal-first", false);
+    expect(table["tab.next"]).toEqual([
+      { key: "PageDown", alt: true },
+      { key: "]", mod: true, shift: true },
+      { key: "PageDown", control: true },
+      { key: "Tab", control: true },
+    ]);
+    expect(table["tab.previous"]).toEqual([
+      { key: "PageUp", alt: true },
+      { key: "[", mod: true, shift: true },
+      { key: "PageUp", control: true },
+      { key: "Tab", control: true, shift: true },
+    ]);
+    expect(table["tab.select3"]).toEqual([{ key: "3", alt: true }, { key: "3", control: true }]);
+    // A user override still replaces the whole entry, aliases included.
+    expect(table["tab.select2"]).toEqual({ key: "2", mod: true, shift: true });
+    // An alias-free preset entry stays a single binding.
+    expect(table["workspace.select1"]).toEqual({ key: "1", alt: true, shift: true });
   });
 
   it("new non-Mac installs start on terminal-first; existing users keep default", () => {

@@ -1138,7 +1138,11 @@ describe("NativeTerminalPane geometry reporting contract", () => {
     await act(async () => {
       await renderNative(<NativeTerminalPane sessionId={session.id} session={session} />);
     });
-    const requestFrame = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
+    const frames: FrameRequestCallback[] = [];
+    const requestFrame = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      frames.push(callback);
+      return frames.length;
+    });
     renderDeferred = true;
     HTMLElement.prototype.getBoundingClientRect = () => new DOMRect(10, 20, 800, 700);
     const record = resizeRecords[0];
@@ -1146,6 +1150,11 @@ describe("NativeTerminalPane geometry reporting contract", () => {
 
     await act(async () => {
       record.callback([], record.observer);
+    });
+    // The resize itself is reported on the next frame.
+    expect(requestFrame).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      frames.shift()!(16);
     });
 
     expect(tauriCoreMocks.invoke).toHaveBeenCalledWith("cmd_native_terminal_set_bounds", {
@@ -1155,7 +1164,7 @@ describe("NativeTerminalPane geometry reporting contract", () => {
       bounds: { x: 10, y: 20, width: 800, height: 700 },
       scaleFactor: 2,
     });
-    expect(requestFrame).not.toHaveBeenCalled();
+    expect(requestFrame).toHaveBeenCalledTimes(1);
   });
 
   it("coalesces rapid height increases until the prior native resize completes", async () => {
@@ -1245,6 +1254,65 @@ describe("NativeTerminalPane geometry reporting contract", () => {
         },
       ]);
     });
+  });
+
+  it("reports a burst of resize notifications within one frame as a single bounds update", async () => {
+    const session = createSession("term-session-resize-burst");
+    const { container } = await renderNative(<NativeTerminalPane sessionId={session.id} session={session} />);
+    const boundsCalls = () =>
+      tauriCoreMocks.invoke.mock.calls.filter(
+        ([command]) => command === "cmd_native_terminal_set_bounds",
+      );
+    await waitFor(() => {
+      expect(boundsCalls()).toHaveLength(1);
+    });
+
+    const frames: FrameRequestCallback[] = [];
+    const requestFrame = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      frames.push(callback);
+      return frames.length;
+    });
+    let height = 600;
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      return new DOMRect(10, 20, 800, height);
+    };
+    const observedElement = container.firstElementChild as HTMLElement;
+    const record = resizeRecords[0];
+    act(() => {
+      for (let step = 1; step <= 60; step += 1) {
+        height = 600 + step;
+        record.callback(
+          [
+            {
+              target: observedElement,
+              contentRect: new DOMRectReadOnly(10, 20, 800, height),
+              borderBoxSize: [],
+              contentBoxSize: [],
+              devicePixelContentBoxSize: [],
+            } as unknown as ResizeObserverEntry,
+          ],
+          record.observer,
+        );
+      }
+    });
+    expect(boundsCalls()).toHaveLength(1);
+    expect(requestFrame).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      frames.shift()!(16);
+    });
+
+    expect(boundsCalls()).toHaveLength(2);
+    expect(boundsCalls()[1]).toEqual([
+      "cmd_native_terminal_set_bounds",
+      {
+        attachTuple: expectedNativeBinding(session.id),
+        remainingMs: expect.any(Number),
+        sessionId: session.id,
+        bounds: { x: 10, y: 20, width: 800, height: 660 },
+        scaleFactor: 2,
+      },
+    ]);
   });
 
   it("refreshes the thumb metrics after a height resize changes visible rows", async () => {

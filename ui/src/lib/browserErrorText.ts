@@ -10,12 +10,15 @@ export const VAULT_UNAVAILABLE_TEXT =
 const READABLE: Record<string, string> = {
   BROWSER_FIND_FAILED: "This page can't be searched.",
   BROWSER_NOT_FOUND: "This tab is no longer open.",
+  BROWSER_CREATE_FAILED: "This tab's page could not be started.",
+  BROWSER_HOST_UNAVAILABLE: "The browser engine for this tab stopped.",
   BROWSER_DOWNLOAD_FAILED: "The download failed.",
   BROWSER_DOWNLOAD_CANCELLED: "The download was cancelled.",
   [VAULT_UNAVAILABLE_CODE]: VAULT_UNAVAILABLE_TEXT,
   BROWSER_VAULT_CORRUPTED: "The saved passwords file is damaged and can't be read.",
   BROWSER_VAULT_NOT_FOUND: "That saved login no longer exists.",
   BROWSER_VAULT_PROMPT_EXPIRED: "This offer expired. Sign in again to save the password.",
+  BROWSER_VAULT_PRESENCE_REFUSED: "The save wasn't confirmed. Try again to save the password.",
   UNKNOWN_ERROR: "Something went wrong.",
 };
 

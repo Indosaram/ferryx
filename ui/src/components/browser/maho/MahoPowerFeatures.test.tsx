@@ -6,7 +6,7 @@
 // `useNativeTerminalVisibility()` hook, so a regression that leaves the overlay
 // mounted (or that never renders `role="dialog"`) fails here rather than in the app.
 
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const tauri = vi.hoisted(() => {
@@ -48,7 +48,7 @@ import {
   saveAutoArchiveHours,
 } from "./mahoAutoArchive";
 import { MahoNowPlayingCard, formatMediaTime } from "./MahoNowPlayingCard";
-import { fitMahoSwitcher, MahoTabSwitcher } from "./MahoTabSwitcher";
+import { fitMahoSwitcher, MAHO_SWITCHER_IDLE_COMMIT_MS, MahoTabSwitcher } from "./MahoTabSwitcher";
 import { planTidyGroups, tidyDomainOf, tidyTodayTabs } from "./mahoTabTidy";
 import { browserMediaStore, type BrowserMediaState } from "../../../lib/browserMedia";
 import { useNativeTerminalVisibility } from "../../../lib/nativeTerminalVisibility";
@@ -237,6 +237,98 @@ describe("MahoTabSwitcher", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     // The committed tab is now the MRU head.
     expect(store.getState().mru[0]).toBe("tab-c");
+  });
+
+  // F_theme r7: with a page focused the app never sees the Control keyup; the native key
+  // sources send `control-released` through the guest shortcut event instead.
+  it("commits the highlighted tab on the native Control release", async () => {
+    const store = makeStore();
+    addTab(store, "tab-a");
+    addTab(store, "tab-b");
+    store.touch("tab-a");
+    store.touch("tab-b");
+    const { onSelect, onClose } = renderSwitcher(store, { selectedIndex: 1 });
+    await waitFor(() => expect(tauri.captured.event).toBe("browser_shortcut_requested"));
+
+    act(() => { tauri.captured.handler?.({ payload: { browserId: "tab-b", action: "tab-next" } }); });
+    expect(onSelect).not.toHaveBeenCalled();
+    act(() => { tauri.captured.handler?.({ payload: { browserId: "tab-b", action: "control-released" } }); });
+    expect(onSelect).toHaveBeenCalledWith("tab-a");
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  // Time is the behavior under test here, so fake timers drive it.
+  it("commits after the idle window when the page owns focus, and never while the app has it", () => {
+    vi.useFakeTimers();
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    try {
+      const store = makeStore();
+      addTab(store, "tab-a");
+      addTab(store, "tab-b");
+      store.touch("tab-a");
+      store.touch("tab-b");
+      const { onSelect, rerender, onClose } = renderSwitcher(store, { selectedIndex: 1 });
+      act(() => { vi.advanceTimersByTime(MAHO_SWITCHER_IDLE_COMMIT_MS - 1); });
+      // A step (the caller's next index) restarts the window.
+      rerender(<MahoTabSwitcher open tabs={selectMruTabs(store.getState())} selectedIndex={0}
+        onSelect={onSelect} onClose={onClose} store={store} />);
+      act(() => { vi.advanceTimersByTime(MAHO_SWITCHER_IDLE_COMMIT_MS - 1); });
+      expect(onSelect).not.toHaveBeenCalled();
+      act(() => { vi.advanceTimersByTime(1); });
+      expect(onSelect).toHaveBeenCalledTimes(1);
+      expect(onClose).toHaveBeenCalledTimes(1);
+      cleanup();
+
+      hasFocus.mockReturnValue(true);
+      const appFocused = renderSwitcher(store, { selectedIndex: 1 });
+      act(() => { vi.advanceTimersByTime(MAHO_SWITCHER_IDLE_COMMIT_MS * 5); });
+      expect(appFocused.onSelect).not.toHaveBeenCalled();
+    } finally {
+      hasFocus.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  // F_theme r8 new 1: the user clicks back into the app while still holding Control; the idle
+  // window must not commit, and the later DOM Control keyup does.
+  it("does not idle-commit once focus returns to the app while Control is held", () => {
+    vi.useFakeTimers();
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    try {
+      const store = makeStore();
+      addTab(store, "tab-a");
+      addTab(store, "tab-b");
+      store.touch("tab-a");
+      store.touch("tab-b");
+      const { onSelect } = renderSwitcher(store, { selectedIndex: 1 });
+      act(() => { vi.advanceTimersByTime(MAHO_SWITCHER_IDLE_COMMIT_MS / 2); });
+      hasFocus.mockReturnValue(true);
+      act(() => { window.dispatchEvent(new FocusEvent("focus")); });
+      act(() => { vi.advanceTimersByTime(MAHO_SWITCHER_IDLE_COMMIT_MS * 5); });
+      expect(onSelect).not.toHaveBeenCalled();
+      fireEvent.keyUp(window, { key: "Control" });
+      expect(onSelect).toHaveBeenCalledWith("tab-a");
+    } finally {
+      hasFocus.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not idle-commit when focus came back without a focus event", () => {
+    vi.useFakeTimers();
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    try {
+      const store = makeStore();
+      addTab(store, "tab-a");
+      addTab(store, "tab-b");
+      const { onSelect } = renderSwitcher(store, { selectedIndex: 1 });
+      hasFocus.mockReturnValue(true);
+      act(() => { vi.advanceTimersByTime(MAHO_SWITCHER_IDLE_COMMIT_MS); });
+      expect(onSelect).not.toHaveBeenCalled();
+    } finally {
+      hasFocus.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("steps backwards on Shift+Tab and commits on Enter", () => {

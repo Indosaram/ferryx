@@ -49,6 +49,9 @@ pub const LEGACY_LANE_LIVE: &str = "LEGACY_LANE_LIVE";
 pub const LEGACY_TERMS_CHANGED: &str = "LEGACY_TERMS_CHANGED";
 /// Adoption refused: the legacy lane's goal loop is off, so it carries no autonomy to keep.
 pub const LEGACY_GOAL_OFF: &str = "LEGACY_GOAL_OFF";
+/// Submit refused: the owner's thread already has a goal that is not completed or cancelled.
+/// The follow-up belongs to that goal as a correction; the message names its id.
+pub const SUPERVISOR_GOAL_LIVE: &str = "SUPERVISOR_GOAL_LIVE";
 
 /// What a worker may do under a grant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -370,17 +373,21 @@ pub fn is_ordinary_question(body: &str) -> bool {
 }
 
 /// A conversational message never launches anything. With a `submit_work` call attached, the
-/// message is admitted exactly like [`submit_work`].
+/// message is admitted like [`submit_work`]. When `engine_corrects` (the engine advertised
+/// [`crate::meta::mhc_profile::WORK_CORRECT_CAPABILITY`], so it can send the follow-up to the
+/// running goal as `correct`), a submit in a thread whose goal still runs is refused
+/// [`SUPERVISOR_GOAL_LIVE`]; without it the follow-up is admitted as new work.
 pub async fn handle_message(
     pool: &SqlitePool,
     actor: &ActorContext,
     work: Option<&SubmitWork>,
+    engine_corrects: bool,
 ) -> Result<SubmitOutcome, AdmissionError> {
     match work {
         None => Ok(SubmitOutcome::Conversational {
             reason: "a message without a work submission is conversation".into(),
         }),
-        Some(work) => submit_work(pool, actor, work).await,
+        Some(work) => submit_scoped(pool, actor, work, None, engine_corrects).await,
     }
 }
 
@@ -395,6 +402,30 @@ pub async fn submit_work(
     actor: &ActorContext,
     work: &SubmitWork,
 ) -> Result<SubmitOutcome, AdmissionError> {
+    submit_scoped(pool, actor, work, None, false).await
+}
+
+/// Like [`submit_work`], but a goal it admits is held in `awaiting_owner` with `reason` whatever
+/// its scope: the work was proposed by a turn the owner did not write (a hub event), so it waits
+/// for his approval.
+pub async fn submit_work_held(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    work: &SubmitWork,
+    reason: &str,
+) -> Result<SubmitOutcome, AdmissionError> {
+    submit_scoped(pool, actor, work, Some(reason.to_owned()), false).await
+}
+
+/// `refuse_live_thread`: a submit in a thread whose goal still runs is refused
+/// [`SUPERVISOR_GOAL_LIVE`] ([`handle_message`]).
+async fn submit_scoped(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    work: &SubmitWork,
+    owner_hold: Option<String>,
+    refuse_live_thread: bool,
+) -> Result<SubmitOutcome, AdmissionError> {
     // No new work before the generation has reconciled the lanes it inherited.
     crate::lanes::reconcile::await_startup().await;
     let identity = authenticate(pool, actor).await?;
@@ -408,7 +439,74 @@ pub async fn submit_work(
         message_id: actor.source_message_id.clone(),
         body: &actor.source_body,
     };
-    admit_scoped(pool, &identity, actor, &source, work, None, None).await
+    // A replay answers from its dedupe row first, so the goal it admitted never refuses it.
+    if let Some(outcome) = replay(pool, &identity, &source).await? {
+        return Ok(outcome);
+    }
+    let live = match refuse_live_thread {
+        true => live_thread_goal(pool, actor).await?,
+        false => None,
+    };
+    if let Some((goal_id, state)) = live {
+        return Err(AdmissionError::Refused {
+            code: SUPERVISOR_GOAL_LIVE,
+            message: format!(
+                "goal {goal_id} of this thread is still {state}; send the follow-up to it with \
+                 correct (goalId {goal_id}) instead of submitting new work"
+            ),
+        });
+    }
+    admit_scoped(pool, &identity, actor, &source, work, owner_hold, None, None).await
+}
+
+/// The newest goal of the actor's thread binding that is not `completed` or `cancelled`: one
+/// the thread's requests admitted, or the goal the binding names. Only a thread-scoped binding
+/// (a Slack thread) counts; a thread-less binding (a whole Telegram chat, a channel) holds many
+/// unrelated requests, so it never refuses a submit. Adoptions do not come through here.
+async fn live_thread_goal(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+) -> Result<Option<(String, String)>, AdmissionError> {
+    let Some(binding_id) = actor.channel_binding_id.as_deref() else {
+        return Ok(None);
+    };
+    let live: Option<(String, String)> = sqlx::query_as(
+        "SELECT g.goal_id, g.run_state FROM supervisor_goals g
+         JOIN supervisor_channel_bindings b ON b.binding_id = ? AND b.thread_id <> ''
+         WHERE g.run_state NOT IN ('completed', 'cancelled')
+           AND (g.goal_id = b.goal_id
+                OR g.goal_id IN (SELECT r.goal_id FROM supervisor_requests r
+                                 WHERE r.channel_binding_id = b.binding_id))
+         ORDER BY g.updated_at DESC, g.goal_id LIMIT 1",
+    )
+    .bind(binding_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(live)
+}
+
+/// Admits work the hub itself originated (a cron fix) for the installation's owner, with terms
+/// the hub fixed before admission: `goal_id` is the id the goal gets, so its requirements can
+/// name it, and `owner_hold` (a typed reason such as `CRON_CWD_NOT_GIT: ...`) commits it as
+/// `awaiting_owner`. The actor still comes from the hub, never from a model, and the grant is
+/// still bounded by the baseline and the actor's explicit choices. The body is hub text, not
+/// an owner question, so the question heuristic does not apply. A replay of the same source id
+/// returns the goal it admitted.
+pub async fn submit_hub_work(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    work: &SubmitWork,
+    goal_id: uuid::Uuid,
+    owner_hold: Option<String>,
+) -> Result<SubmitOutcome, AdmissionError> {
+    crate::lanes::reconcile::await_startup().await;
+    let identity = authenticate(pool, actor).await?;
+    let source = Source {
+        adapter: actor.source_adapter,
+        message_id: actor.source_message_id.clone(),
+        body: &actor.source_body,
+    };
+    admit_scoped(pool, &identity, actor, &source, work, owner_hold, None, Some(goal_id)).await
 }
 
 /// Explicitly adopts one legacy lane as a new supervisor goal. The legacy lane itself is left
@@ -565,6 +663,7 @@ pub async fn adopt_work(
         &work,
         owner_hold,
         Some((lane_key, legacy_goal_read)),
+        None,
     )
     .await
 }
@@ -680,7 +779,7 @@ pub async fn adopt_session(
         operations: adopt.operations.clone(),
         turn_limit: None,
     };
-    admit_scoped(pool, &identity, actor, &source, &work, None, None).await
+    admit_scoped(pool, &identity, actor, &source, &work, None, None, None).await
 }
 
 /// The goal an earlier admission of this source message created. Checked before any scope is
@@ -709,7 +808,8 @@ async fn replay(
 /// `owner_hold` is a `state_detail` reason that holds the goal for the owner whatever its
 /// scope (an adopted supervised lane). `adopts_lane` names the legacy lane an adoption takes
 /// over and its goal as read; its liveness and that goal are re-checked inside the admission
-/// transaction.
+/// transaction. `goal_id` is a goal id the caller chose ([`AdmitTerms::goal_id`]).
+#[allow(clippy::too_many_arguments)]
 async fn admit_scoped(
     pool: &SqlitePool,
     identity: &SupervisorIdentity,
@@ -718,6 +818,7 @@ async fn admit_scoped(
     work: &SubmitWork,
     owner_hold: Option<String>,
     adopts_lane: Option<(&str, LegacyGoalRead)>,
+    goal_id: Option<uuid::Uuid>,
 ) -> Result<SubmitOutcome, AdmissionError> {
     if let Some(outcome) = replay(pool, identity, source).await? {
         return Ok(outcome);
@@ -802,6 +903,7 @@ async fn admit_scoped(
         legacy_goal_read: adopts_lane.map(|(_, read)| read),
         // Only a handover admits an observed goal; a work admission dispatches.
         observed: false,
+        goal_id,
     };
     let admission = admit_request_bound(pool, &request, &terms, session.as_ref()).await?;
     if admission.duplicate {
@@ -1205,5 +1307,12 @@ fn worker_instruction(
             requirement.verifier.trim()
         ));
     }
+    text.push_str("\n\n");
+    text.push_str(WORKER_CONTRACT);
     text
 }
+
+/// How a worker finishes and how it asks, appended to every first instruction after the
+/// `Done when:` list. A final reply that ends with a [`super::completion::BLOCKED_LINE`] line
+/// holds the goal for the owner instead of grading the run.
+pub const WORKER_CONTRACT: &str = "When you finish, end with a summary of at most three sentences naming what changed and the exact commands you ran with their results. If you need the owner, write one line starting with `BLOCKED:` followed by the question, then stop. After you finish, stay idle: do not poll or start other work.";

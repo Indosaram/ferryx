@@ -1,0 +1,128 @@
+---
+// Renders site/src/data/reliability/ (written by scripts/release-local.mjs at release time).
+// Every result is shown with its own version, commit and date, and the build label the
+// benchmark recorded; a result the release did not publish says so instead of disappearing.
+import data from 'virtual:ferryx-reliability';
+import { dateStamp, day, fixed, mib, shortCommit, survivalCell } from '../lib/reliability.mjs';
+
+interface Props {
+  section: 'release' | 'survival' | 'footprint' | 'throughput';
+}
+const { section } = Astro.props;
+const { release, survival, footprint, throughput } = data;
+
+// Each result shows its own date: when it was measured, or "published" when only the release date
+// is known. The release date is never shown as a measurement date.
+const stamp = (e: { version: string; commit: string; date: string; dateKind?: string }) =>
+  `Version ${e.version}, commit ${shortCommit(e.commit)}, ${dateStamp(e)}.`;
+const notPublished = `No result was published with release ${release.version} on ${day(release.date)}.`;
+const throughputFromOtherBuild = throughput !== null && throughput.version !== release.version;
+const footprintSamples = footprint ? [...footprint.data.samples].sort((a: any, b: any) => a.sessions - b.sessions) : [];
+---
+
+{section === 'release' && (
+  <div data-reliability="release">
+    <p>
+      Release <strong>{release.version}</strong> (tag <code>{release.tag}</code>, commit{' '}
+      <code>{shortCommit(release.commit)}</code>) was published on <strong>{day(release.date)}</strong>. The
+      survival and footprint sections belong to this release.
+    </p>
+    {throughputFromOtherBuild && (
+      <p data-reliability="throughput-origin">
+        The throughput results were added later and do not come from release {release.version}. They come from
+        build <strong>{throughput.version}</strong>, {dateStamp(throughput)},{' '}
+        {throughput.tag ? <>tagged <code>{throughput.tag}</code></> : <>an unreleased local build with no tag</>}.
+      </p>
+    )}
+  </div>
+)}
+
+{section === 'survival' && (
+  survival ? (
+    <div data-reliability="survival">
+      <p>{stamp(survival)} Cells read STATUS (kept/before live sessions).</p>
+      <table>
+        <thead>
+          <tr><th>Scenario</th>{Object.keys(survival.data.platforms).map((p) => <th>{p}</th>)}</tr>
+        </thead>
+        <tbody>
+          {survival.data.scenarios.map((id: string) => (
+            <tr><td>{id}</td>{Object.keys(survival.data.platforms).map((p) => <td>{survivalCell(survival.data.rows[id]?.[p])}</td>)}</tr>
+          ))}
+        </tbody>
+      </table>
+      <table>
+        <thead><tr><th>Platform</th><th>Host</th><th>Run</th><th>Summary commit</th><th>Finished</th></tr></thead>
+        <tbody>
+          {Object.entries(survival.data.platforms).map(([p, info]: [string, any]) => (
+            <tr><td>{p}</td><td>{info.host ?? '-'}</td><td>{info.runId ?? info.state}</td><td>{info.commit ? shortCommit(info.commit) : '-'}</td><td>{info.finishedAt ? day(info.finishedAt) : '-'}</td></tr>
+          ))}
+        </tbody>
+      </table>
+      {survival.data.waiver && <p><strong>Owner waiver:</strong> {survival.data.waiver}</p>}
+    </div>
+  ) : <p data-reliability="survival-missing">{notPublished}</p>
+)}
+
+{section === 'footprint' && (
+  footprint ? (
+    <div data-reliability="footprint">
+      <p>
+        {stamp(footprint)} Platform {footprint.data.platform}, mode {footprint.data.mode}; each session ran{' '}
+        {mib(footprint.data.payloadBytes)} of <code>yes</code> output and then stayed an idle shell.
+      </p>
+      <table>
+        <thead><tr><th>Sessions</th><th>Daemon memory</th><th>GUI memory</th><th>Daemon open files</th><th>Runtime dir size</th></tr></thead>
+        <tbody>
+          {footprintSamples.map((s: any) => (
+            <tr><td>{s.sessions}</td><td>{mib(s.daemonRssBytes)}</td><td>{mib(s.guiRssBytes)}</td><td>{s.fdCount}</td><td>{mib(s.daemonRuntimeBytes)}</td></tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  ) : <p data-reliability="footprint-missing">{notPublished}</p>
+)}
+
+{section === 'throughput' && (
+  throughput ? (
+    <div data-reliability="throughput">
+      <p>{stamp(throughput)} Platform {throughput.data.platform}, {throughput.data.sessionCount} session.</p>
+      <table>
+        <thead><tr><th>Measure</th><th>Result</th><th>Runs</th><th>Build</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>PTY throughput, {mib(throughput.data.pty.payloadBytes)} per run</td>
+            <td>median {fixed(throughput.data.pty.medianMiBps, 2)} MiB/s (p5 {fixed(throughput.data.pty.p5MiBps, 2)}, p95 {fixed(throughput.data.pty.p95MiBps, 2)})</td>
+            <td>{throughput.data.pty.runs}</td>
+            <td>{throughput.data.pty.build}</td>
+          </tr>
+          {throughput.data.cli.map((c: any) => (
+            <tr>
+              <td><code>ferryx-cli {c.argv.join(' ')}</code>: {c.measures}</td>
+              <td>p50 {fixed(c.p50Ms)} ms, p95 {fixed(c.p95Ms)} ms</td>
+              <td>{c.runs}</td>
+              <td>{c.build}</td>
+            </tr>
+          ))}
+          <tr>
+            <td>GUI cold start to first frame</td>
+            {throughput.data.coldStart ? (
+              <>
+                <td>median {fixed(throughput.data.coldStart.medianMs)} ms</td>
+                <td>{throughput.data.coldStart.runs}</td>
+                <td>{throughput.data.coldStart.build}</td>
+              </>
+            ) : (
+              <><td>not measured in this run</td><td>-</td><td>-</td></>
+            )}
+          </tr>
+        </tbody>
+      </table>
+      <p data-reliability="build-profile">
+        The build column says which binary each row measured. In it, <em>release</em> or <em>debug</em> is the build
+        profile the binary was compiled with (optimized or not), not a published Ferryx release.
+        {throughputFromOtherBuild && <> These numbers come from build {throughput.version}, not from release {release.version}.</>}
+      </p>
+    </div>
+  ) : <p data-reliability="throughput-missing">{notPublished}</p>
+)}

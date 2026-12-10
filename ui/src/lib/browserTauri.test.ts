@@ -22,13 +22,35 @@ import {
   reloadBrowser,
   revealDownloadedFile,
   setBrowserBounds,
+  setBrowserAppearance,
   setBrowserVisible,
+  onBrowserShortcutRequested,
+  requestBrowserShortcut,
+  type BrowserShortcutRequestedPayload,
 } from "./browserTauri";
 import type { BrowserAutomationRequest, BrowserAutomationSnapshot } from "./types";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
 }));
+
+// One Tauri event bus shared by every app window: `emit` reaches all of their listeners.
+const tauriBus = vi.hoisted(() => {
+  const listeners = new Map<string, Set<(event: { payload: unknown }) => void>>();
+  return {
+    listeners,
+    listen: async (name: string, handler: (event: { payload: unknown }) => void) => {
+      const set = listeners.get(name) ?? new Set();
+      set.add(handler);
+      listeners.set(name, set);
+      return () => { set.delete(handler); };
+    },
+    emit: async (name: string, payload: unknown) => {
+      for (const handler of listeners.get(name) ?? []) handler({ payload });
+    },
+  };
+});
+vi.mock("@tauri-apps/api/event", () => ({ listen: tauriBus.listen, emit: tauriBus.emit }));
 
 function deferred() {
   let resolve!: () => void;
@@ -38,6 +60,30 @@ function deferred() {
   return { promise, resolve };
 }
 
+describe("browser shortcut requests", () => {
+  it("delivers a window's own request to its listeners only, never to another window", async () => {
+    const thisWindow = vi.fn<(payload: BrowserShortcutRequestedPayload) => void>();
+    const unlisten = await onBrowserShortcutRequested(thisWindow);
+    // The second window's onBrowserShortcutRequested subscribes through the shared Tauri bus.
+    const otherWindow = vi.fn();
+    const unlistenOther = await tauriBus.listen("browser_shortcut_requested", (event) => otherWindow(event.payload));
+
+    requestBrowserShortcut({ browserId: "b-1", action: "sidebar-toggle" });
+    expect(thisWindow).toHaveBeenCalledWith({ browserId: "b-1", action: "sidebar-toggle" });
+    expect(otherWindow).not.toHaveBeenCalled();
+
+    // Native guest shortcuts still arrive through the Tauri event.
+    await tauriBus.emit("browser_shortcut_requested", { browserId: "b-1", action: "reload" });
+    expect(thisWindow).toHaveBeenLastCalledWith({ browserId: "b-1", action: "reload" });
+
+    unlisten();
+    unlistenOther();
+    requestBrowserShortcut({ browserId: "b-1", action: "sidebar-toggle" });
+    await tauriBus.emit("browser_shortcut_requested", { browserId: "b-1", action: "reload" });
+    expect(thisWindow).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("browser thumbnails", () => {
   it("invokes native thumbnail capture and preserves typed platform refusals", async () => {
     vi.mocked(invoke).mockResolvedValueOnce("data:image/png;base64,cG5n");
@@ -46,6 +92,16 @@ describe("browser thumbnails", () => {
     const refusal = { code: "UNSUPPORTED", message: "Native capture unavailable" };
     vi.mocked(invoke).mockRejectedValueOnce(refusal);
     await expect(captureBrowserThumbnail("tab-b")).rejects.toBe(refusal);
+  });
+});
+
+describe("browser appearance", () => {
+  it("sends the appearance as one camelCase argument cmd_browser_set_appearance deserializes", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(undefined);
+    await setBrowserAppearance({ dark: false, system: true, background: "#fafafa" });
+    expect(invoke).toHaveBeenLastCalledWith("cmd_browser_set_appearance", {
+      appearance: { dark: false, system: true, background: "#fafafa" },
+    });
   });
 });
 
@@ -113,6 +169,12 @@ describe("browser native lifecycle queue", () => {
     expect(invoke).toHaveBeenNthCalledWith(3, "cmd_browser_close", {
       browserId: "browser-hmr",
     });
+  });
+
+  it("sends the session a close is for, so the host can keep a newer session of the id", async () => {
+    vi.mocked(invoke).mockResolvedValue(undefined);
+    await closeBrowser("browser-reborn", 4);
+    expect(invoke).toHaveBeenCalledWith("cmd_browser_close", { browserId: "browser-reborn", sessionSequence: 4 });
   });
 });
 

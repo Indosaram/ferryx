@@ -1401,11 +1401,12 @@ export function evaluateBundleSeal({ codeResourcesText, keeperBytes }) {
   // Only the KEEPER is checked here. Apple records the main executable's hash in the CodeDirectory,
   // not in `_CodeSignature/CodeResources`: in every real bundle this Mac holds (2026.1025.4,
   // 2026.1026.1, 2026.1027.6) `MacOS/ferryx` is absent from the resource seal, which lists only
-  // `MacOS/ferryx-account`, `-cli` and `-relay` because those are nested code, not the bundle's own
-  // executable. Requiring it made this check impossible to satisfy on an honest build. The daemon
-  // bytes are not left unverified by dropping it: `buildCandidate` requires `--daemon-binary` to
-  // hash exactly to the packaged `Ferryx.app/Contents/MacOS/ferryx` member, so the shipped daemon is
-  // already bound to the candidate identity by digest.
+  // `MacOS/ferryx-cli` (and, in bundles built before the `server` feature gate, `-account` and
+  // `-relay`) because those are nested code, not the bundle's own executable. Requiring it made
+  // this check impossible to satisfy on an honest build. The daemon bytes are not left unverified
+  // by dropping it: `buildCandidate` requires `--daemon-binary` to hash exactly to the packaged
+  // `Ferryx.app/Contents/MacOS/ferryx` member, so the shipped daemon is already bound to the
+  // candidate identity by digest.
   if (keeperBytes && keeperBytes.length > 0) check('the keeper', KEEPER_SEAL_PATH, keeperBytes);
   else problems.push({ code: 'GATE_SEAL_KEEPER_ABSENT', detail: 'no keeper bytes were available to check against the seal' });
 

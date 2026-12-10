@@ -238,6 +238,9 @@ pub enum WorktreeError {
     #[error("Invalid workspace ID or slug for branch namespace: {reason}")]
     InvalidNamespace { reason: String },
 
+    #[error("Invalid worktree setup command: {reason}")]
+    InvalidSetupCommand { reason: String },
+
     #[error("Repository root invalid or not found at '{path}'")]
     InvalidRepoRoot { path: PathBuf },
 

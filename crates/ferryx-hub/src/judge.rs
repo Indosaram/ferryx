@@ -245,8 +245,8 @@ impl Breaker {
         }
     }
 
-    /// Records a failed call; returns the owner alert when this failure opened the breaker
-    /// (at most one alert per owner-local day, as omo).
+    /// Records a failed call; returns the log line when this failure opened the breaker
+    /// (at most one per owner-local day, as omo). It is logged, never sent to the owner.
     pub fn failure(
         &mut self,
         trigger: bool,
@@ -300,11 +300,11 @@ fn breaker() -> &'static Mutex<Breaker> {
     BREAKER.get_or_init(|| Mutex::new(Breaker::default()))
 }
 
-static ALERTS: OnceLock<(SqlitePool, String)> = OnceLock::new();
+static POOL: OnceLock<SqlitePool> = OnceLock::new();
 
-/// Lets an opening breaker reach the owner's DM (omo's `OwnerAlerter`).
-pub fn install_alerts(pool: SqlitePool, owner_session: String) {
-    let _ = ALERTS.set((pool, owner_session));
+/// The hub store every [`Judge::from_config`] records its calls and purpose breakers in.
+pub fn install_pool(pool: SqlitePool) {
+    let _ = POOL.set(pool);
 }
 
 fn elapsed_ms(start: Instant) -> u64 {
@@ -327,33 +327,47 @@ fn breaker_outcome(purpose: Purpose) -> String {
     format!("{BREAKER_OPEN_OUTCOME}:{}", purpose.conservative_choice())
 }
 
-/// The owner notice of one breaker change, in the owner's language.
-fn purpose_breaker_notice(purpose: Purpose, tripped: bool) -> String {
-    let hours = PURPOSE_BREAKER_OPEN.as_secs() / 3600;
-    if crate::locale::current().is_korean() {
-        if tripped {
-            format!(
-                "판정기({}) 실패율이 최근 {}회 중 절반 이상이라 {}시간 동안 모델 대신 보수적으로 판단합니다.",
-                purpose.as_str(),
-                PURPOSE_BREAKER_WINDOW,
-                hours
-            )
-        } else {
-            format!("판정기({}) 복구: 다시 모델에 묻습니다.", purpose.as_str())
-        }
-    } else if tripped {
-        format!(
-            "Judge purpose {} paused for {}h: at least half of its last {} calls failed or were capped, so it answers conservatively.",
-            purpose.as_str(),
-            hours,
-            PURPOSE_BREAKER_WINDOW
-        )
+/// The log line of one breaker change. The owner is never messaged about it: an open breaker
+/// answers conservatively on its own, and `ferryx hub status` lists it under `judgeBreakers`.
+fn log_purpose_breaker(purpose: Purpose, tripped: bool) {
+    if tripped {
+        tracing::warn!(
+            purpose = purpose.as_str(),
+            window = PURPOSE_BREAKER_WINDOW,
+            open_secs = PURPOSE_BREAKER_OPEN.as_secs(),
+            "judge purpose breaker opened: it answers conservatively without calling a model"
+        );
     } else {
-        format!(
-            "Judge purpose {} recovered: it asks the model again.",
-            purpose.as_str()
-        )
+        tracing::info!(purpose = purpose.as_str(), "judge purpose breaker closed: it asks the model again");
     }
+}
+
+/// One open purpose breaker as `ferryx hub status` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenBreaker {
+    pub purpose: String,
+    pub opened_at: String,
+    pub open_until: String,
+}
+
+/// The purpose breakers open right now: not closed and not past their `open_until`.
+pub async fn open_purpose_breakers(pool: &SqlitePool) -> Result<Vec<OpenBreaker>> {
+    let now = Utc::now();
+    Ok(purpose_breaker_states(pool)
+        .await?
+        .into_iter()
+        .filter(|state| state.closed_at.is_none())
+        .filter(|state| {
+            DateTime::parse_from_rfc3339(&state.open_until)
+                .is_ok_and(|until| now < until.with_timezone(&Utc))
+        })
+        .map(|state| OpenBreaker {
+            purpose: state.purpose,
+            opened_at: state.opened_at,
+            open_until: state.open_until,
+        })
+        .collect())
 }
 
 /// One purpose's failure-breaker row (`judge_purpose_breakers`, migration 0071).
@@ -364,7 +378,9 @@ pub struct PurposeBreakerState {
     pub open_until: String,
     /// The failed/capped counts the breaker opened on, as `failed=N capped=M total=T`.
     pub trip_baseline: String,
+    /// When the trip was logged.
     pub trip_notice_at: Option<String>,
+    /// When the recovery was claimed and logged; set once, so a racing caller stays silent.
     pub recovery_notice_at: Option<String>,
     pub closed_at: Option<String>,
 }
@@ -391,7 +407,7 @@ fn default_fallback() -> Option<Arc<dyn crate::lanes::kibitzer::ModelTurn>> {
     )))
 }
 
-/// Today in the owner's time zone: daily caps and breaker alerts reset at the owner's midnight.
+/// Today in the owner's time zone: daily caps and the breaker log reset at the owner's midnight.
 fn owner_today() -> NaiveDate {
     crate::locale::current().local_date(Utc::now())
 }
@@ -494,8 +510,6 @@ pub struct Judge {
     supervisor_budget: Option<usize>,
     /// A judge-local breaker instead of the hub-wide one (tests).
     breaker: Option<Arc<Mutex<Breaker>>>,
-    /// Where purpose-breaker notices go; `None` uses the hub alerter's owner session.
-    notice_owner: Option<String>,
 }
 
 impl Judge {
@@ -506,7 +520,7 @@ impl Judge {
             offline_fallback: None,
             forced: None,
             forced_noul: None,
-            pool: ALERTS.get().map(|(pool, _)| pool.clone()),
+            pool: POOL.get().cloned(),
             // The retained mhc supervisor, when this hub configured one, is the only model the
             // judge uses; it never falls back to the omo app-server.
             fallback: FallbackModel::Configured(Arc::default()),
@@ -516,7 +530,6 @@ impl Judge {
             jev_enabled: jev_enabled_from(crate::hub_env::var("OMON_JEV_ENABLED").ok().as_deref()),
             supervisor_budget: supervisor_budget_from_env(),
             breaker: None,
-            notice_owner: None,
         }
     }
 
@@ -564,7 +577,6 @@ impl Judge {
             jev_enabled: true,
             supervisor_budget: None,
             breaker: None,
-            notice_owner: None,
         }
     }
 
@@ -610,14 +622,6 @@ impl Judge {
     /// A daily budget of supervisor engine turns; `None` is no budget.
     pub fn with_supervisor_budget(mut self, budget: Option<usize>) -> Self {
         self.supervisor_budget = budget;
-        self
-    }
-
-    /// The owner session purpose-breaker notices are queued to, overriding the hub's alerter
-    /// (tests).
-    #[cfg(test)]
-    pub(crate) fn with_notice_owner(mut self, owner: impl Into<String>) -> Self {
-        self.notice_owner = Some(owner.into());
         self
     }
 
@@ -728,7 +732,13 @@ impl Judge {
         let (outcome, result) = match answer {
             Ok(Ok(text)) => (std::borrow::Cow::Borrowed("ok"), Ok(text)),
             Ok(Err(crate::meta::mhc_fault::TurnFault::Supervisor(fault))) => {
-                tracing::warn!(%fault, purpose = purpose.as_str(), "structured judge turn hit a supervisor engine fault");
+                // The breaker logged the unavailable model once when its window opened; each
+                // skipped call is not worth another warning.
+                if matches!(fault, crate::meta::mhc_fault::SupervisorFault::ModelUnavailable { .. }) {
+                    tracing::debug!(%fault, purpose = purpose.as_str(), "structured judge turn skipped: model unavailable");
+                } else {
+                    tracing::warn!(%fault, purpose = purpose.as_str(), "structured judge turn hit a supervisor engine fault");
+                }
                 (
                     std::borrow::Cow::Owned(format!("fault:{}", fault.code())),
                     Err(GoalError::SupervisorFault(fault)),
@@ -1261,7 +1271,7 @@ impl Judge {
         false
     }
 
-    /// Closes an expired breaker for `purpose` and announces the recovery once. The notice
+    /// Closes an expired breaker for `purpose` and logs the recovery once. The recovery
     /// timestamp is claimed in the same statement, so a racing second caller stays silent.
     async fn close_purpose_breaker(&self, purpose: Purpose) {
         let Some(pool) = &self.pool else {
@@ -1278,9 +1288,7 @@ impl Judge {
         .execute(pool)
         .await;
         match closed {
-            Ok(done) if done.rows_affected() == 1 => {
-                self.notice_purpose_breaker(purpose, false).await;
-            }
+            Ok(done) if done.rows_affected() == 1 => log_purpose_breaker(purpose, false),
             Ok(_) => {}
             Err(error) => {
                 tracing::warn!(%error, purpose = purpose.as_str(), "judge purpose breaker was not closed");
@@ -1289,9 +1297,9 @@ impl Judge {
     }
 
     /// Opens `purpose`'s breaker when failed, capped or timed-out calls are at least
-    /// [`PURPOSE_BREAKER_RATE`] of its last [`PURPOSE_BREAKER_WINDOW`] calls, and announces it
-    /// once. Breaker-held calls are not part of the window: an open breaker cannot re-trip
-    /// itself, and a closed one is measured on real calls again.
+    /// [`PURPOSE_BREAKER_RATE`] of its last [`PURPOSE_BREAKER_WINDOW`] calls, and logs it once.
+    /// Breaker-held calls are not part of the window: an open breaker cannot re-trip itself, and
+    /// a closed one is measured on real calls again.
     async fn maybe_trip_purpose_breaker(&self, purpose: Purpose) {
         let Some(pool) = &self.pool else {
             return;
@@ -1361,37 +1369,10 @@ impl Judge {
         .execute(pool)
         .await;
         match tripped {
-            Ok(_) => self.notice_purpose_breaker(purpose, true).await,
+            Ok(_) => log_purpose_breaker(purpose, true),
             Err(error) => {
                 tracing::warn!(%error, purpose = purpose.as_str(), "judge purpose breaker was not opened");
             }
-        }
-    }
-
-    /// The owner notice of one breaker change: at most one on trip and one on recovery, queued
-    /// through the outbox instead of entering delivery from inside judgment.
-    async fn notice_purpose_breaker(&self, purpose: Purpose, tripped: bool) {
-        let message = purpose_breaker_notice(purpose, tripped);
-        tracing::warn!(purpose = purpose.as_str(), tripped, alert = %message, "judge purpose breaker changed");
-        let Some(pool) = &self.pool else {
-            return;
-        };
-        let owner = self
-            .notice_owner
-            .clone()
-            .or_else(|| ALERTS.get().map(|(_, owner)| owner.clone()));
-        let Some(owner) = owner else {
-            return;
-        };
-        let report = crate::report_gate::Report::new(
-            uuid::Uuid::new_v4().to_string(),
-            "hub",
-            format!("hub:{}", crate::report_gate::state_hash(&format!("breaker:{}:{message}", purpose.as_str()))),
-            crate::report_gate::Salience::Action,
-            &message,
-        );
-        if let Err(error) = crate::report_gate::queue(pool, &owner, &report, false).await {
-            tracing::warn!(%error, "judge purpose breaker notice was not queued");
         }
     }
 
@@ -1415,20 +1396,9 @@ impl Judge {
             }
         };
         if let Some(message) = alert {
-            // Without a pool the opening would be invisible; always log it.
+            // Logged only: the owner chat never carries judge internals, and a call that finds
+            // the breaker open answers conservatively on its own.
             tracing::warn!(alert = %message, "judge circuit breaker opened");
-            if let Some((pool, owner)) = ALERTS.get() {
-                // Delivery itself asks the judge. Queue the fault for the normal outbox
-                // drain instead of recursively entering delivery from inside judgment.
-                let report = crate::report_gate::Report::new(
-                    uuid::Uuid::new_v4().to_string(), "hub",
-                    format!("hub:{}", crate::report_gate::state_hash(&message)),
-                    crate::report_gate::Salience::Action, &message,
-                );
-                if let Err(error) = crate::report_gate::queue(pool, owner, &report, false).await {
-                    tracing::warn!(%error, "judge breaker alert was not queued");
-                }
-            }
         }
     }
 
@@ -1563,17 +1533,7 @@ mod tests {
     }
 
     #[test]
-    fn the_breaker_alert_and_daily_caps_follow_the_owner_locale() {
-        let english = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
-            let mut breaker = Breaker::default();
-            let day = NaiveDate::from_ymd_opt(2026, 10, 23).unwrap();
-            (0..BREAKER_FAILURES)
-                .filter_map(|_| breaker.failure(true, "429", Instant::now(), day))
-                .last()
-                .unwrap()
-        });
-        assert!(english.starts_with("Judge (typesafe-judge) paused for 30 minutes"), "{english}");
-        assert!(!english.chars().any(crate::locale::is_hangul), "{english}");
+    fn daily_caps_reset_at_the_owner_midnight() {
         // 2026-10-31T16:30Z is already Nov 1 in Seoul but still Oct 31 in UTC.
         let at = DateTime::parse_from_rfc3339("2026-10-31T16:30:00Z").unwrap().with_timezone(&Utc);
         assert_eq!(
@@ -2037,12 +1997,14 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         Judge::bare()
             .with_pool(pool.clone())
             .with_bin(script(&format!("echo 1 >> {}; echo hold", ran.display())))
-            .with_notice_owner("owner")
             .with_caps(1000, 1000)
     }
 
     #[tokio::test]
     async fn a_purpose_breaker_trips_at_half_failed_calls_and_skips_the_model() {
+        assert_eq!(PURPOSE_BREAKER_OPEN, Duration::from_secs(3600));
+        assert_eq!(PURPOSE_BREAKER_WINDOW, 50);
+        assert_eq!(PURPOSE_BREAKER_RATE, 0.5);
         let pool = crate::storage::memory().await.unwrap();
         let ran = std::env::temp_dir().join(format!("fx-pb-{}", uuid::Uuid::new_v4()));
         let judge = counting_judge(&pool, &ran);
@@ -2061,9 +2023,13 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         assert!(states[0].closed_at.is_none());
         assert!(states[0].trip_notice_at.is_some());
         assert!(states[0].trip_baseline.contains("broken="), "{}", states[0].trip_baseline);
-        let sent = notices(&pool).await;
-        assert_eq!(sent.len(), 1);
-        assert!(sent[0].contains("inbox_class"), "{}", sent[0]);
+        // The trip is logged, never queued to the owner chat; `hub status` lists it instead.
+        assert!(notices(&pool).await.is_empty(), "a breaker trip queues no chat_outbox row");
+        let status = crate::control::status_report(&pool, &crate::control::LiveHub::default()).await;
+        assert_eq!(status["judgeBreakers"].as_array().map(Vec::len), Some(1), "{status}");
+        assert_eq!(status["judgeBreakers"][0]["purpose"], "inbox_class");
+        assert_eq!(status["judgeBreakers"][0]["openedAt"].as_str(), Some(states[0].opened_at.as_str()));
+        assert_eq!(status["judgeBreakers"][0]["openUntil"].as_str(), Some(states[0].open_until.as_str()));
 
         // While open the purpose answers conservatively and never reaches the binary.
         assert_eq!(
@@ -2110,9 +2076,9 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         let options = ["none", "hold"];
         judge.choice(Purpose::Commitment, "s", "i", &options).await.unwrap();
         assert_eq!(purpose_breaker_states(&pool).await.unwrap().len(), 1);
-        assert_eq!(notices(&pool).await.len(), 1);
+        assert_eq!(open_purpose_breakers(&pool).await.unwrap().len(), 1);
 
-        // The hour passes: the next call closes the breaker, announces recovery once and asks
+        // The hour passes: the next call closes the breaker, logs the recovery once and asks
         // the model again, and the pre-trip failures no longer count toward a re-trip.
         sqlx::query(
             "UPDATE judge_purpose_breakers SET open_until = '2020-01-01T00:00:00+00:00' WHERE purpose = 'commitment'",
@@ -2127,32 +2093,12 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         let states = purpose_breaker_states(&pool).await.unwrap();
         assert!(states[0].closed_at.is_some(), "{states:?}");
         assert!(states[0].recovery_notice_at.is_some(), "{states:?}");
-        let sent = notices(&pool).await;
-        assert_eq!(sent.len(), 2, "one trip notice and one recovery notice: {sent:?}");
+        assert!(open_purpose_breakers(&pool).await.unwrap().is_empty());
 
-        // A second call after recovery neither re-announces nor re-trips on the old window.
+        // A second call after recovery neither re-trips on the old window nor reaches the owner.
         judge.choice(Purpose::Commitment, "s", "i", &options).await.unwrap();
         assert!(purpose_breaker_states(&pool).await.unwrap()[0].closed_at.is_some());
-        assert_eq!(notices(&pool).await.len(), 2);
+        assert!(notices(&pool).await.is_empty(), "neither trip nor recovery reaches the owner");
         assert_eq!(std::fs::read_to_string(&ran).unwrap().lines().count(), 3);
-    }
-
-    #[test]
-    fn the_purpose_breaker_notice_follows_the_owner_locale() {
-        let english = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
-            (
-                purpose_breaker_notice(Purpose::InboxClass, true),
-                purpose_breaker_notice(Purpose::InboxClass, false),
-            )
-        });
-        assert!(english.0.starts_with("Judge purpose inbox_class paused for 1h"), "{}", english.0);
-        assert!(english.0.contains("last 50 calls"), "{}", english.0);
-        assert!(english.1.contains("recovered"), "{}", english.1);
-        assert!(!english.0.chars().any(crate::locale::is_hangul), "{}", english.0);
-        let korean = purpose_breaker_notice(Purpose::InboxClass, true);
-        assert!(korean.contains("판정기(inbox_class)"), "{korean}");
-        assert_eq!(PURPOSE_BREAKER_OPEN, Duration::from_secs(3600));
-        assert_eq!(PURPOSE_BREAKER_WINDOW, 50);
-        assert_eq!(PURPOSE_BREAKER_RATE, 0.5);
     }
 }

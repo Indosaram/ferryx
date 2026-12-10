@@ -1,19 +1,19 @@
 ---
 title: "Git Worktrees for Agent Work: A Practical Primer"
-description: "What a worktree is, why agents benefit, and how Ferryx creates jailed worktrees under .orca-worktrees automatically. Built for parallel AI agent workflows."
+description: "What a worktree is, why agents benefit, and how Ferryx creates jailed worktrees under .ferryx-worktrees automatically. Built for parallel AI agent workflows."
 ---
 
-**Git Worktrees for Agent Work: A Practical Primer.** What a worktree is, why agents benefit, and how Ferryx creates jailed worktrees under .orca-worktrees automatically. Built for parallel AI agent workflows.
+**Git Worktrees for Agent Work: A Practical Primer.** What a worktree is, why agents benefit, and how Ferryx creates jailed worktrees under .ferryx-worktrees automatically. Built for parallel AI agent workflows.
 
 ![git-worktree-basics-for-agents cover](/images/blog/git-worktree-basics-for-agents/cover.png)
 
 ## Worktree in one paragraph
 
-The manual workaround for parallel agents is cloning the repository once per agent. Clones drift apart, remotes multiply, and upkeep is easy to forget. Worktrees keep one history while giving each agent an independent index and working tree, which ends both merge chaos and index.lock contention. In the specific case of “Git Worktrees for Agent Work: A Practical Primer”, the Ferryx angle is straightforward: what a worktree is, why agents benefit, and how ferryx creates jailed worktrees under .orca-worktrees automatically. built for parallel ai agent workflows. Teams evaluating this often arrive from a shared-checkout pain story or from tooling that treats the terminal as a disposable window. Ferryx takes the opposite stance—sessions are daemon-owned, isolation is a first-class action, and everything you need to verify sits behind documented surfaces.
+The manual workaround for parallel agents is cloning the repository once per agent. Clones drift apart, remotes multiply, and upkeep is easy to forget. Worktrees keep one history while giving each agent an independent index and working tree, which ends both merge chaos and index.lock contention. In the specific case of “Git Worktrees for Agent Work: A Practical Primer”, the Ferryx angle is straightforward: what a worktree is, why agents benefit, and how ferryx creates jailed worktrees under .ferryx-worktrees automatically. built for parallel ai agent workflows. Teams evaluating this often arrive from a shared-checkout pain story or from tooling that treats the terminal as a disposable window. Ferryx takes the opposite stance—sessions are daemon-owned, isolation is a first-class action, and everything you need to verify sits behind documented surfaces.
 
 ## Manual versus managed
 
-A Git worktree is a second working directory attached to the same repository. Ferryx manages them under `.orca-worktrees/wt-<slug>` with branches named `orca/<workspace-id>/<slug>` and jails every path to the repository root. Applied to “git worktree for ai agents”, that context matters because the failure modes people search for are almost always failures of ownership or visibility rather than of raw rendering. When the process outlives the window, when the buffer can prove what it missed, and when each agent's files live in a jailed worktree, the same task that used to require three clones and a spreadsheet becomes a pane layout you can read at a glance.
+A Git worktree is a second working directory attached to the same repository. Ferryx manages them under `.ferryx-worktrees/<workspace-id>/<slug>` with branches named `ferryx/<workspace-id>/<slug>` and jails every path to the repository root. Applied to “git worktree for ai agents”, that context matters because the failure modes people search for are almost always failures of ownership or visibility rather than of raw rendering. When the process outlives the window, when the buffer can prove what it missed, and when each agent's files live in a jailed worktree, the same task that used to require three clones and a spreadsheet becomes a pane layout you can read at a glance.
 
 ## Practical steps
 
@@ -48,7 +48,7 @@ A clone copies the whole repository. A worktree adds a working directory that sh
 
 ### Where does Ferryx put managed worktrees?
 
-Inside the repository under `.orca-worktrees/wt-<slug>`, jailed to the repository root so paths cannot escape the project.
+Inside the repository under `.ferryx-worktrees/<workspace-id>/<slug>`, jailed to the repository root so paths cannot escape the project.
 
 ### How do I clean one up safely?
 

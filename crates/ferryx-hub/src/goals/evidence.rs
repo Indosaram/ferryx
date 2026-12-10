@@ -192,7 +192,21 @@ pub async fn collect<C: AgentControl + ?Sized>(
 }
 
 /// The lane worktree's git state on this machine: `git:clean`, `git:dirty` or `git:unknown`.
+/// A cron goal's lane is the job's live checkout, whose fix stays uncommitted by design: its
+/// `git:dirty` names the changed files as information, never as a failed check.
 async fn git_item(pool: &SqlitePool, lane_key: &str, cwd: &str) -> EvidenceItem {
+    match crate::supervisor::system_work::is_cron_lane(pool, lane_key).await {
+        Ok(true) => return cron_git_item(cwd).await,
+        Ok(false) => {}
+        Err(error) => {
+            return EvidenceItem {
+                reference: "git:unknown".into(),
+                source: EvidenceSource::FerryxGit,
+                passed: None,
+                detail: format!("the lane's goal could not be read: {error}"),
+            }
+        }
+    }
     match crate::lanes::settle_worktree::worktree_reasons(pool, lane_key, cwd).await {
         Ok(reasons) if reasons.is_empty() => EvidenceItem {
             reference: "git:clean".into(),
@@ -205,6 +219,33 @@ async fn git_item(pool: &SqlitePool, lane_key: &str, cwd: &str) -> EvidenceItem 
             source: EvidenceSource::FerryxGit,
             passed: Some(false),
             detail: reasons.join("; "),
+        },
+        Err(error) => EvidenceItem {
+            reference: "git:unknown".into(),
+            source: EvidenceSource::FerryxGit,
+            passed: None,
+            detail: format!("git state could not be read: {error}"),
+        },
+    }
+}
+
+/// [`git_item`] of a cron goal's live checkout: what the worker changed there.
+async fn cron_git_item(cwd: &str) -> EvidenceItem {
+    match crate::lanes::settle_worktree::changed_paths(cwd).await {
+        Ok(paths) if paths.is_empty() => EvidenceItem {
+            reference: "git:clean".into(),
+            source: EvidenceSource::FerryxGit,
+            passed: Some(true),
+            detail: "no uncommitted tracked files in the job's live checkout".into(),
+        },
+        Ok(paths) => EvidenceItem {
+            reference: "git:dirty".into(),
+            source: EvidenceSource::FerryxGit,
+            passed: None,
+            detail: format!(
+                "changed in the job's live checkout (a cron fix stays uncommitted): {}",
+                paths.join(", ")
+            ),
         },
         Err(error) => EvidenceItem {
             reference: "git:unknown".into(),

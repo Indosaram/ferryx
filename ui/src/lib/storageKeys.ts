@@ -16,6 +16,8 @@ export const BROWSER_HISTORY_ENABLED_STORAGE_KEY = "ferryx.browser.history.enabl
 export const BROWSER_SCROLL_STORAGE_KEY = "ferryx.browser.scroll-positions";
 /** Per-tab back/forward stacks (browser id -> entries), restored with the tab; never private tabs. */
 export const BROWSER_TAB_NAVIGATION_STORAGE_KEY = "ferryx.browser.tab-navigation";
+/** Recently closed browser tabs and panes (newest last) for reopen-closed; never private tabs. */
+export const BROWSER_CLOSED_TABS_STORAGE_KEY = "ferryx.browser.closed-tabs:v1";
 /** Today auto-archive idle window in hours (default 12); invalid values fall back to the default. */
 export const BROWSER_AUTO_ARCHIVE_HOURS_STORAGE_KEY = "ferryx.browser.autoArchiveHours";
 /** Global browser store: Spaces, folders, favorites/pinned/today tabs, archive, MRU, split refs. */
@@ -61,6 +63,14 @@ export const SIDEBAR_REVEAL_ON_WORKTREE_CREATE_STORAGE_KEY = "ferryx.sidebar.rev
  */
 export function sidebarWidthStorageKey(mode: string): string {
   return `${SIDEBAR_WIDTH_STORAGE_KEY}.${mode}`;
+}
+
+/**
+ * The Changes panel's line notes for one worktree: `ferryx.diffNotes.<worktreePath>`, kept in
+ * `sessionStorage` only (notes are per session). New key, so it has no legacy counterpart.
+ */
+export function diffNotesStorageKey(worktreePath: string): string {
+  return `ferryx.diffNotes.${worktreePath}`;
 }
 
 export const LEGACY_STORAGE_KEY_MAP: Record<string, string[]> = {
@@ -171,6 +181,8 @@ export const EXTERNAL_WORKTREE_PROMPT_MUTED_STORAGE_KEY = "ferryx.worktrees.exte
 /** Supervisor setup next-action kinds whose banner the user dismissed ("Not now"). */
 export const SUPERVISOR_SETUP_BANNER_DISMISSED_STORAGE_KEY = "ferryx.supervisor.setupBannerDismissed";
 export const RD_HOST_MACS_STORAGE_KEY = "ferryx.rd.hostMacs";
+/** Remote desktop quality preset per host id (`{ [hostId]: presetId }`); machines differ in link and display. */
+export const RD_HOST_QUALITY_STORAGE_KEY = "ferryx.rd.hostQuality";
 /**
  * The Maho Mini / Peek pane's own geometry: `{ x, y, width, height }` as JSON.
  *

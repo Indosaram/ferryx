@@ -193,6 +193,8 @@ vi.mock("./lib/tauri", () => ({
   onSelectTabMenu: native.onSelectTabMenu,
   onNextTabMenu: native.onNextTabMenu,
   onPrevTabMenu: native.onPrevTabMenu,
+  onCycleNextTabMenu: async () => () => undefined,
+  onCyclePrevTabMenu: async () => () => undefined,
   onSplitRightMenu: native.onSplitRightMenu,
   onSplitDownMenu: native.onSplitDownMenu,
   onCommandPaletteMenu: native.onCommandPaletteMenu,
@@ -243,10 +245,12 @@ vi.mock("./lib/tauri", () => ({
 
 const workspaceStoreModule = await import("./state/workspaceStore");
 const realUseWorkspaceStore = workspaceStoreModule.useWorkspaceStore;
+const { workspaceActivityDouble } = await import("./test/workspaceActivityDouble");
 const { setLaneLifecycleTransport } = await import("./lib/sidebarPersistence");
 const { clearHmrWorkspaceState } = await import("./state/hmrWorkspaceState");
 const { toast } = await import("sonner");
 type ActivityNotificationTarget = import("./state/workspaceStore").ActivityNotificationTarget;
+type WorkspaceState = import("./state/workspaceStore").WorkspaceState;
 type ActivityNotificationEvent = import("./state/workspaceStore").ActivityNotificationEvent;
 type LaneLifecycleModel = import("./lib/sidebarPersistence").LaneLifecycleModel;
 type LaneLifecycleTransport = import("./lib/sidebarPersistence").LaneLifecycleTransport;
@@ -545,8 +549,12 @@ describe("App notification coordinator wiring", () => {
 
     vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
 
+    let mountedState = storeState as unknown as WorkspaceState;
+    const storeActivity = workspaceActivityDouble(() => mountedState, () => ({ activityNotificationTargets: currentActivityTargets }));
     storeSpy = vi.spyOn(workspaceStoreModule, "useWorkspaceStore").mockImplementation((options) => ({
-      state: getWorkspaceSnapshot(options?.workspaceId ?? "default") ?? { ...storeState, workspaceId: options?.workspaceId ?? "default" },
+      state: mountedState = getWorkspaceSnapshot(options?.workspaceId ?? "default")
+        ?? { ...storeState, workspaceId: options?.workspaceId ?? "default" } as unknown as WorkspaceState,
+      activity: storeActivity,
       recoveredFromHmr: false,
       agents: [],
       tabActivity: {},

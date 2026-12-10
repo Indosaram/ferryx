@@ -95,7 +95,9 @@ pub enum SaveKind {
 
 enum VaultBackend {
     Unified(UnifiedStore),
-    Legacy(LegacyStore),
+    /// The legacy store mutates in memory, so it serializes its own calls. The broker store
+    /// holds no state, so a save waiting on the broker's presence check blocks nothing else.
+    Legacy(parking_lot::Mutex<LegacyStore>),
 }
 
 pub struct VaultStore {
@@ -157,7 +159,7 @@ impl VaultStore {
     }
 
     pub(crate) const fn from_legacy(store: LegacyStore) -> Self {
-        Self { backend: VaultBackend::Legacy(store) }
+        Self { backend: VaultBackend::Legacy(parking_lot::Mutex::new(store)) }
     }
 
     /// Returns true when backed by the daemon broker's store.
@@ -179,7 +181,7 @@ impl VaultStore {
     pub fn list(&self, query: Option<&str>) -> Vec<VaultItemSummary> {
         match &self.backend {
             VaultBackend::Unified(store) => store.list(query),
-            VaultBackend::Legacy(store) => store.list(query),
+            VaultBackend::Legacy(store) => store.lock().list(query),
         }
     }
 
@@ -187,14 +189,14 @@ impl VaultStore {
     pub fn matches(&self, page_url: &str) -> Vec<VaultItemSummary> {
         match &self.backend {
             VaultBackend::Unified(store) => store.matches(page_url),
-            VaultBackend::Legacy(store) => store.matches(page_url),
+            VaultBackend::Legacy(store) => store.lock().matches(page_url),
         }
     }
 
     pub fn credential(&self, id: &str) -> Result<VaultCredential, VaultError> {
         match &self.backend {
             VaultBackend::Unified(store) => store.credential(id),
-            VaultBackend::Legacy(store) => store.credential(id),
+            VaultBackend::Legacy(store) => store.lock().credential(id),
         }
     }
 
@@ -231,52 +233,63 @@ impl VaultStore {
     ) -> Result<SaveKind, VaultError> {
         match &self.backend {
             VaultBackend::Unified(store) => store.classify(origin, username, password),
-            VaultBackend::Legacy(store) => store.classify(origin, username, password),
+            VaultBackend::Legacy(store) => store.lock().classify(origin, username, password),
         }
     }
 
     /// Saves a login, replacing the password of the same username on the same origin.
-    pub fn save(
-        &mut self,
-        origin: &str,
-        username: &str,
-        password: &str,
-    ) -> Result<VaultItemSummary, VaultError> {
-        match &mut self.backend {
-            VaultBackend::Unified(store) => store.save(origin, username, password),
-            VaultBackend::Legacy(store) => store.save(origin, username, password),
+    pub fn save(&self, origin: &str, username: &str, password: &str) -> Result<VaultItemSummary, VaultError> {
+        let id = self.write_login(origin, username, password)?;
+        self.saved_summary(&id)
+    }
+
+    /// The write half of [`Self::save`]: returns the saved login's id. An error here means
+    /// nothing was written; [`Self::saved_summary`] then reads the login back.
+    pub fn write_login(&self, origin: &str, username: &str, password: &str) -> Result<String, VaultError> {
+        match &self.backend {
+            VaultBackend::Unified(store) => store.write_login(origin, username, password),
+            VaultBackend::Legacy(store) => store.lock().save(origin, username, password).map(|saved| saved.id),
+        }
+    }
+
+    /// A saved login's summary, read back after [`Self::write_login`].
+    pub fn saved_summary(&self, id: &str) -> Result<VaultItemSummary, VaultError> {
+        match &self.backend {
+            VaultBackend::Unified(store) => store.saved_summary(id),
+            VaultBackend::Legacy(store) => store.lock().saved_summary(id),
         }
     }
 
     /// Changes a login's username and, when given, its password.
     pub fn update(
-        &mut self,
+        &self,
         id: &str,
         username: &str,
         password: Option<&str>,
     ) -> Result<VaultItemSummary, VaultError> {
-        match &mut self.backend {
+        match &self.backend {
             VaultBackend::Unified(store) => store.update(id, username, password),
-            VaultBackend::Legacy(store) => store.update(id, username, password),
+            VaultBackend::Legacy(store) => store.lock().update(id, username, password),
         }
     }
 
-    pub fn delete(&mut self, id: &str) -> Result<(), VaultError> {
-        match &mut self.backend {
+    pub fn delete(&self, id: &str) -> Result<(), VaultError> {
+        match &self.backend {
             VaultBackend::Unified(store) => store.delete(id),
-            VaultBackend::Legacy(store) => store.delete(id),
+            VaultBackend::Legacy(store) => store.lock().delete(id),
         }
     }
 
     /// Stores many logins the caller already classified as new. The broker store takes them in
     /// one owner `import`, so the user confirms once instead of once per login.
-    pub fn save_new_logins(&mut self, logins: &[NewLogin<'_>]) -> Result<ImportCounts, VaultError> {
+    pub fn save_new_logins(&self, logins: &[NewLogin<'_>]) -> Result<ImportCounts, VaultError> {
         if logins.is_empty() {
             return Ok(ImportCounts { imported: 0, skipped_duplicates: 0 });
         }
-        match &mut self.backend {
+        match &self.backend {
             VaultBackend::Unified(store) => store.import(logins),
             VaultBackend::Legacy(store) => {
+                let mut store = store.lock();
                 for login in logins {
                     store.save(login.origin.as_str(), login.username, login.password)?;
                 }

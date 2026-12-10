@@ -19,6 +19,9 @@ const OLD_SCHEMA_VERSION: i64 = 21;
 /// Version of the migration under test.
 const SUPERVISOR_SCHEMA_VERSION: i64 = 22;
 
+/// Last migration before Telegram and system adapters were accepted (0074).
+const PRE_TELEGRAM_SCHEMA_VERSION: i64 = 73;
+
 const SUPERVISOR_TABLES: &[&str] = &[
     "supervisor_identity",
     "supervisor_projects",
@@ -40,16 +43,16 @@ const BODY: &str = "Create result.txt containing READY. Run the verifier.";
 
 type Resolved = Pin<Box<dyn Future<Output = Result<Vec<Migration>, BoxDynError>> + Send>>;
 
-/// The embedded migrations up to [`OLD_SCHEMA_VERSION`]: the schema an existing hub has.
+/// The embedded migrations up to and including a version: the schema an existing hub has.
 #[derive(Debug)]
-struct OldSchema;
+struct SchemaUpTo(i64);
 
-impl MigrationSource<'static> for OldSchema {
+impl MigrationSource<'static> for SchemaUpTo {
     fn resolve(self) -> Resolved {
-        Box::pin(async {
+        Box::pin(async move {
             Ok(sqlx::migrate!("./migrations")
                 .iter()
-                .filter(|migration| migration.version <= OLD_SCHEMA_VERSION)
+                .filter(|migration| migration.version <= self.0)
                 .cloned()
                 .collect())
         })
@@ -254,7 +257,7 @@ where
 #[tokio::test]
 async fn an_old_schema_upgrades_keeping_every_row_and_scheduling_nothing() {
     let pool = bare_memory_pool().await;
-    Migrator::new(OldSchema)
+    Migrator::new(SchemaUpTo(OLD_SCHEMA_VERSION))
         .await
         .unwrap()
         .run(&pool)
@@ -2238,4 +2241,284 @@ async fn every_bounded_event_ordering_keeps_at_most_one_dispatch_in_flight() {
         "two transmitted dispatches"
     );
     assert!(seen.len() > 50, "explored only {} states", seen.len());
+}
+
+/// Primary key of every row of a table rebuilt by migration 0074, with its rowid.
+async fn rebuilt_ids(pool: &SqlitePool, table: &str, key: &str) -> Vec<(i64, String)> {
+    sqlx::query_as(&format!(
+        "SELECT rowid, CAST({key} AS TEXT) FROM {table} ORDER BY rowid"
+    ))
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn sequences(pool: &SqlitePool) -> Vec<(String, i64)> {
+    sqlx::query_as("SELECT name, seq FROM sqlite_sequence ORDER BY name")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+async fn accepted(pool: &SqlitePool, sql: &str) -> bool {
+    sqlx::query(sql).execute(pool).await.is_ok()
+}
+
+const REBUILT_0074: &[(&str, &str)] = &[
+    ("inbox_items", "id"),
+    ("supervisor_channel_bindings", "binding_id"),
+    ("supervisor_requests", "id"),
+    ("supervisor_memory_sources", "source_id"),
+    ("supervisor_questions", "question_id"),
+];
+
+const SHA: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// A hub at migration 0073 with one row in every table 0074 rebuilds, one inbox decision on
+/// the inbox item, and one admitted request bound to the channel binding.
+async fn pre_telegram_hub() -> Fixture {
+    let pool = bare_memory_pool().await;
+    Migrator::new(SchemaUpTo(PRE_TELEGRAM_SCHEMA_VERSION))
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    crate::lanes::kibitzer::ensure_schema(&pool).await.unwrap();
+    let fixture = fixture_on(pool).await;
+    let supervisor_id = &fixture.identity.supervisor_id;
+    let binding_id = "11111111-1111-1111-1111-111111111111";
+    let rows = [
+        "INSERT INTO inbox_items(id, source, source_ref, snippet, received_at, raw_hash,
+                collected_at)
+         VALUES('kakao:1', 'kakao', 'room-1:log-1', 'hello', '2026-12-01T00:00:00Z', 'h1',
+                '2026-12-01T00:00:00Z')"
+            .to_owned(),
+        "INSERT INTO inbox_decisions(item_id, class, reason, status, decided_at)
+         VALUES('kakao:1', 'owner', 'asks the owner', 'open', '2026-12-01T00:00:00Z')"
+            .to_owned(),
+        format!(
+            "INSERT INTO supervisor_channel_bindings(binding_id, supervisor_id, provider,
+                    channel_id, owner_principal, created_at, updated_at)
+             VALUES('{binding_id}', '{supervisor_id}', 'slack', 'C1', '{OWNER}',
+                    '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')"
+        ),
+        format!(
+            "INSERT INTO supervisor_memory_sources(source_id, supervisor_id, owner_principal,
+                    source_adapter, source_message_id, action, body, body_sha256, state,
+                    created_at, updated_at)
+             VALUES('mem-1', '{supervisor_id}', '{OWNER}', 'import', 'turn-1', 'ingest', 'note',
+                    '{SHA}', 'pending', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')"
+        ),
+        format!(
+            "INSERT INTO supervisor_questions(question_id, supervisor_id, owner_principal,
+                    adapter, conversation_id, missing, options_json, draft_json, created_at)
+             VALUES('22222222-2222-2222-2222-222222222222', '{supervisor_id}', '{OWNER}',
+                    'slack', 'C1', 'project', '[]', '{{}}', '2026-12-01T00:00:00Z')"
+        ),
+        "INSERT INTO cron_runs(id, job_id, status, started_at)
+         VALUES('run-1', 'job-1', 'done', '2026-12-01T00:00:00Z')"
+            .to_owned(),
+    ];
+    for sql in rows {
+        sqlx::query(&sql).execute(&fixture.pool).await.unwrap();
+    }
+    let mut bound = request(&fixture, "bound-1", BODY);
+    bound.channel_binding_id = Some(binding_id.into());
+    admit_request(&fixture.pool, &bound).await.unwrap();
+    // A counter above the highest id: a copy-rebuild would lower it to the max id.
+    sqlx::query("UPDATE sqlite_sequence SET seq = 41 WHERE name = 'supervisor_requests'")
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture
+}
+
+#[tokio::test]
+async fn telegram_and_system_adapters_widen_keeping_every_row_id_and_sequence() {
+    let fixture = pre_telegram_hub().await;
+    let pool = &fixture.pool;
+    let supervisor_id = fixture.identity.supervisor_id.clone();
+    let mut ids_before = BTreeMap::new();
+    for (table, key) in REBUILT_0074 {
+        let ids = rebuilt_ids(pool, table, key).await;
+        assert_eq!(ids.len(), 1, "{table} is seeded with one row");
+        ids_before.insert(*table, ids);
+    }
+    let counts_before = row_counts(pool).await;
+    let sequences_before = sequences(pool).await;
+    assert!(sequences_before.contains(&("supervisor_requests".to_owned(), 41)));
+    assert!(
+        !accepted(
+            pool,
+            "INSERT INTO inbox_items(id, source, source_ref, snippet, received_at, raw_hash,
+                    collected_at)
+             VALUES('tg:0', 'telegram', 'chat:0', 'x', 'now', 'h', 'now')"
+        )
+        .await,
+        "0073 refuses telegram"
+    );
+
+    crate::storage::migrate(pool).await.unwrap();
+
+    for (table, key) in REBUILT_0074 {
+        assert_eq!(
+            rebuilt_ids(pool, table, key).await,
+            ids_before[table],
+            "{table} kept its rows and ids"
+        );
+    }
+    let counts_after = row_counts(pool).await;
+    for (table, rows) in &counts_before {
+        assert_eq!(counts_after.get(table), Some(rows), "{table} lost or gained rows");
+    }
+    assert_eq!(counts_after.get("kakao_room_reads"), Some(&0));
+    assert_eq!(sequences(pool).await, sequences_before);
+    let violations: Vec<(String,)> = sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert!(violations.is_empty(), "{violations:?}");
+    assert_eq!(
+        count(
+            pool,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'
+               AND name = 'kibitzer_inbox_insert' AND tbl_name = 'inbox_items'"
+        )
+        .await,
+        1
+    );
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL
+           AND tbl_name IN ('supervisor_requests','supervisor_memory_sources',
+                            'supervisor_questions')
+         ORDER BY name",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        indexes,
+        [
+            "idx_supervisor_memory_sources_receipt",
+            "idx_supervisor_questions_open",
+            "idx_supervisor_requests_goal",
+            "uq_supervisor_requests_one_adoption",
+        ]
+    );
+
+    let goal_id: String = sqlx::query_scalar("SELECT goal_id FROM supervisor_requests")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let binding = |n: u8, provider: &str| {
+        format!(
+            "INSERT INTO supervisor_channel_bindings(binding_id, supervisor_id, provider,
+                    channel_id, owner_principal, created_at, updated_at)
+             VALUES('3333333{n}-3333-3333-3333-333333333333', '{supervisor_id}', '{provider}',
+                    'chat-{n}', '{OWNER}', 'now', 'now')"
+        )
+    };
+    let request_row = |adapter: &str| {
+        format!(
+            "INSERT INTO supervisor_requests(source_adapter, source_message_id, body,
+                    body_sha256, supervisor_id, goal_id, owner_principal, admitted_revision,
+                    created_at)
+             VALUES('{adapter}', '{adapter}-1', 'b', '{SHA}', '{supervisor_id}', '{goal_id}',
+                    '{OWNER}', 1, 'now')"
+        )
+    };
+    let memory = |adapter: &str| {
+        format!(
+            "INSERT INTO supervisor_memory_sources(source_id, supervisor_id, owner_principal,
+                    source_adapter, source_message_id, action, body, body_sha256, state,
+                    created_at, updated_at)
+             VALUES('mem-{adapter}', '{supervisor_id}', '{OWNER}', '{adapter}', 'm', 'ingest',
+                    'b', '{SHA}', 'pending', 'now', 'now')"
+        )
+    };
+    let question = |n: u8, adapter: &str| {
+        format!(
+            "INSERT INTO supervisor_questions(question_id, supervisor_id, owner_principal,
+                    adapter, conversation_id, missing, options_json, draft_json, created_at)
+             VALUES('4444444{n}-4444-4444-4444-444444444444', '{supervisor_id}', '{OWNER}',
+                    '{adapter}', 'chat', 'host', '[]', '{{}}', 'now')"
+        )
+    };
+    let inbox = |source: &str| {
+        format!(
+            "INSERT INTO inbox_items(id, source, source_ref, snippet, received_at, raw_hash,
+                    collected_at, room_type)
+             VALUES('{source}:1', '{source}', 'chat:1', 'x', 'now', 'h', 'now', 'DirectChat')"
+        )
+    };
+    assert!(accepted(pool, &binding(1, "telegram")).await);
+    assert!(!accepted(pool, &binding(2, "system")).await);
+    assert!(accepted(pool, &request_row("telegram")).await);
+    assert!(accepted(pool, &request_row("system")).await);
+    assert!(!accepted(pool, &request_row("import")).await);
+    assert!(accepted(pool, &memory("telegram")).await);
+    assert!(accepted(pool, &memory("system")).await);
+    assert!(accepted(pool, &question(1, "telegram")).await);
+    assert!(!accepted(pool, &question(2, "system")).await);
+    assert!(accepted(pool, &inbox("telegram")).await);
+    assert!(!accepted(pool, &inbox("system")).await);
+    assert!(
+        accepted(
+            pool,
+            "INSERT INTO kakao_room_reads(room_id, last_read_log_id, unread_count, updated_at)
+             VALUES('room-1', 'log-1', 0, 'now')"
+        )
+        .await
+    );
+    assert!(
+        accepted(
+            pool,
+            "UPDATE cron_runs SET started_by = 'verifier:goal-1' WHERE id = 'run-1'"
+        )
+        .await
+    );
+    assert_eq!(
+        "telegram".parse::<ChannelProvider>().unwrap(),
+        ChannelProvider::Telegram
+    );
+    assert_eq!(
+        "system".parse::<ChannelProvider>().unwrap(),
+        ChannelProvider::System
+    );
+}
+
+#[tokio::test]
+async fn a_row_the_widened_checks_still_refuse_fails_0074_without_losing_it() {
+    let fixture = pre_telegram_hub().await;
+    let pool = &fixture.pool;
+    sqlx::query("PRAGMA ignore_check_constraints = ON")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO inbox_items(id, source, source_ref, snippet, received_at, raw_hash,
+                collected_at)
+         VALUES('bogus:1', 'bogus', 'x', 'x', 'now', 'h', 'now')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("PRAGMA ignore_check_constraints = OFF")
+        .execute(pool)
+        .await
+        .unwrap();
+    let before = row_counts(pool).await;
+
+    assert!(crate::storage::migrate(pool).await.is_err());
+
+    assert_eq!(row_counts(pool).await, before, "a failed 0074 changes nothing");
+    assert_eq!(
+        count(
+            pool,
+            "SELECT COUNT(*) FROM _sqlx_migrations WHERE version > 73"
+        )
+        .await,
+        0
+    );
 }

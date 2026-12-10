@@ -302,7 +302,83 @@ pub fn install_agent_state_extension_if_enabled(setting: &AgentIntegration) -> b
     // `agent-hook` reporter. Without a resolvable path only the hook install is skipped.
     let exe = std::env::current_exe().ok();
     let hooks = crate::daemon::agent_hook_install::hook_targets();
+    if !may_write_hooks_into_home(
+        crate::daemon::server::is_dev_runtime(),
+        isolated_runtime_from_env(),
+        home_from_env().as_deref(),
+        account_home().as_deref(),
+    ) {
+        // Every hook command names this executable. A debug build or a QA/test daemon (any
+        // runtime-dir override) runs from a throwaway path, usually under a temp dir that is
+        // deleted after the run; writing that path into the user's real agent configs leaves
+        // every later agent session failing its hooks with `No such file or directory`.
+        tracing::info!(
+            "Isolated or dev daemon with the user's real HOME; leaving the agent configs there alone"
+        );
+        return install_targets_if_enabled(setting, Vec::new(), Vec::new(), &[], None);
+    }
     install_targets_if_enabled(setting, extension_dirs(), plugin_dirs(), &hooks, exe.as_deref())
+}
+
+/// Whether this runtime was started with a runtime-dir override, the mark of a QA or test fixture
+/// (the same signals `launchd::agent_management_supported` uses).
+fn isolated_runtime_from_env() -> bool {
+    ["FERRYX_DATA_DIR", "FERRYX_RUNTIME_DIR", "FERRYX_SESSION_DIR"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+}
+
+/// The HOME the install targets resolve against, as `hook_targets` reads it.
+fn home_from_env() -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .iter()
+        .find_map(|key| std::env::var_os(key).filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+}
+
+/// The account's own home directory, independent of `HOME`: the passwd entry on unix, the profile
+/// known folder on Windows.
+fn account_home() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        // SAFETY: getpwuid_r writes only into `pwd` and `buf`, both owned here and sized as passed;
+        // `pw_dir` points into `buf` and is copied out before `buf` goes away.
+        unsafe {
+            let mut pwd: libc::passwd = std::mem::zeroed();
+            let mut buf = vec![0 as libc::c_char; 16 * 1024];
+            let mut result: *mut libc::passwd = std::ptr::null_mut();
+            let rc = libc::getpwuid_r(libc::getuid(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result);
+            if rc != 0 || result.is_null() || pwd.pw_dir.is_null() {
+                return None;
+            }
+            let dir = std::ffi::CStr::from_ptr(pwd.pw_dir);
+            use std::os::unix::ffi::OsStrExt;
+            Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        dirs::home_dir()
+    }
+}
+
+/// Pure policy: a production daemon installs into whatever HOME it has. A dev or isolated one
+/// installs only into a HOME that is provably not the account's real one (the QA runners give it
+/// a throwaway HOME and check the agent hooks land there); when the two match, or either cannot be
+/// resolved, it leaves the user's agent configs alone.
+fn may_write_hooks_into_home(
+    dev_runtime: bool,
+    isolated_runtime: bool,
+    home: Option<&Path>,
+    account_home: Option<&Path>,
+) -> bool {
+    if crate::daemon::launchd::agent_management_supported_for(dev_runtime, isolated_runtime) {
+        return true;
+    }
+    match (home, account_home) {
+        (Some(home), Some(account)) => !same_dir(home, account),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -852,6 +928,26 @@ mod p09_tests {
                 .collect::<String>();
         }
         std::fs::read_to_string(&target.file).unwrap_or_default()
+    }
+
+    #[test]
+    fn isolated_or_dev_daemon_never_writes_hooks_into_the_real_home() {
+        let real = temp_root("real-home");
+        let fixture = temp_root("fixture-home");
+        let (real, fixture) = (Some(real.path()), Some(fixture.path()));
+        // A production daemon installs into its HOME, whatever it is.
+        assert!(may_write_hooks_into_home(false, false, real, real));
+        // A QA/test daemon or a debug build sharing the user's real HOME must not: its executable
+        // lives under a throwaway dir, and the hooks would break once that dir is deleted.
+        assert!(!may_write_hooks_into_home(false, true, real, real));
+        assert!(!may_write_hooks_into_home(true, false, real, real));
+        assert!(!may_write_hooks_into_home(true, true, real, real));
+        // With a throwaway HOME of its own (the QA runners' setup) it still installs there.
+        assert!(may_write_hooks_into_home(false, true, fixture, real));
+        assert!(may_write_hooks_into_home(true, false, fixture, real));
+        // When either home cannot be resolved, the isolated daemon stays out.
+        assert!(!may_write_hooks_into_home(false, true, fixture, None));
+        assert!(!may_write_hooks_into_home(false, true, None, real));
     }
 
     #[test]

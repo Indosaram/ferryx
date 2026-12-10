@@ -21,6 +21,7 @@ pub enum IpcErrorCode {
     PathOutsideWorkspace,
     InvalidPath,
     InvalidNamespace,
+    WorktreeSetupCommandInvalid,
     InvalidRepoRoot,
     GitError,
     GitNothingToCommit,
@@ -64,6 +65,7 @@ pub enum IpcErrorCode {
     BrowserTabNotFound,
     BrowserHostUnavailable,
     BrowserDialogNotFound,
+    BrowserDialogBlocking,
     BrowserDownloadCancelled,
     BrowserAutomationSnapshotStale,
     BrowserAutomationTargetNotFound,
@@ -205,6 +207,7 @@ impl IpcErrorCode {
             "WORKSPACE_ID_MISMATCH" => Self::WorkspaceIdMismatch,
             "GITHUB_ISSUE_REPOSITORY_MISMATCH" => Self::GitHubIssueRepositoryMismatch,
             "WORKTREE_NOT_FOUND" => Self::WorktreeNotFound,
+            "WORKTREE_SETUP_COMMAND_INVALID" => Self::WorktreeSetupCommandInvalid,
             "WORKTREE_BUSY" => Self::WorktreeBusy,
             "WORKTREE_EXISTS" | "WORKTREE_ALREADY_EXISTS" => Self::WorktreeAlreadyExists,
             "WORKTREE_LOCKED" => Self::WorktreeLocked,
@@ -243,6 +246,7 @@ impl IpcErrorCode {
             "BROWSER_TAB_NOT_FOUND" => Self::BrowserTabNotFound,
             "BROWSER_HOST_UNAVAILABLE" => Self::BrowserHostUnavailable,
             "BROWSER_DIALOG_NOT_FOUND" => Self::BrowserDialogNotFound,
+            "BROWSER_DIALOG_BLOCKING" => Self::BrowserDialogBlocking,
             "BROWSER_DOWNLOAD_CANCELLED" => Self::BrowserDownloadCancelled,
             "BROWSER_AUTOMATION_SNAPSHOT_STALE" => Self::BrowserStaleRef,
             "BROWSER_AUTOMATION_TARGET_NOT_FOUND" => Self::BrowserInvalidReference,
@@ -453,6 +457,10 @@ impl From<WorktreeError> for IpcError {
                 Self::new(IpcErrorCode::InvalidNamespace, message)
                     .with_details(json!({ "reason": reason }))
             }
+            WorktreeError::InvalidSetupCommand { reason } => {
+                Self::new(IpcErrorCode::WorktreeSetupCommandInvalid, message)
+                    .with_details(json!({ "reason": reason }))
+            }
             WorktreeError::InvalidRepoRoot { path } => {
                 Self::new(IpcErrorCode::InvalidRepoRoot, message)
                     .with_details(json!({ "path": path }))
@@ -575,7 +583,17 @@ impl From<crate::browser::BrowserError> for IpcError {
                 IpcErrorCode::BrowserAutomationFailed
             }
             crate::browser::BrowserError::CliUnavailable(_) => IpcErrorCode::BrowserCliUnavailable,
+            // The dialog's type and text, so the caller can answer it or set a policy.
+            crate::browser::BrowserError::DialogBlocking { kind, message: text } => {
+                return Self::new(IpcErrorCode::BrowserDialogBlocking, message)
+                    .with_details(json!({ "type": kind, "message": text }));
+            }
             crate::browser::BrowserError::PlatformUnsupported(_) => IpcErrorCode::Unsupported,
+            // The typed reason, so a caller tells an old engine from a frame it may not enter.
+            crate::browser::BrowserError::AutomationUnsupported(limit) => {
+                return Self::new(IpcErrorCode::Unsupported, message)
+                    .with_details(json!({ "reason": limit.as_token() }));
+            }
             crate::browser::BrowserError::Internal(_) => IpcErrorCode::InternalError,
             // Keeps the authority code and details (pairing command, epochs, tool).
             crate::browser::BrowserError::Authority(error) => return Self::from(error),
@@ -688,6 +706,7 @@ mod tests {
             (IpcErrorCode::BrowserTabNotFound, "\"BROWSER_TAB_NOT_FOUND\"", "BROWSER_TAB_NOT_FOUND"),
             (IpcErrorCode::BrowserHostUnavailable, "\"BROWSER_HOST_UNAVAILABLE\"", "BROWSER_HOST_UNAVAILABLE"),
             (IpcErrorCode::BrowserDialogNotFound, "\"BROWSER_DIALOG_NOT_FOUND\"", "BROWSER_DIALOG_NOT_FOUND"),
+            (IpcErrorCode::BrowserDialogBlocking, "\"BROWSER_DIALOG_BLOCKING\"", "BROWSER_DIALOG_BLOCKING"),
             (IpcErrorCode::BrowserDownloadCancelled, "\"BROWSER_DOWNLOAD_CANCELLED\"", "BROWSER_DOWNLOAD_CANCELLED"),
         ];
 

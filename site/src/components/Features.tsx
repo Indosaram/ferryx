@@ -47,7 +47,7 @@ export function Features({ locale, basePath }: { locale: LandingLocale; basePath
                     {feature.description}
                   </p>
                   {feature.link && (
-                    <a href={`${basePath}docs/architecture/`} className="mt-4 inline-flex items-center text-[14px] font-medium text-ink hover:text-ink-soft transition-colors">{feature.link}</a>
+                    <a href={`${basePath}${feature.linkHref ?? 'docs/architecture/'}`} className="mt-4 inline-flex items-center text-[14px] font-medium text-ink hover:text-ink-soft transition-colors">{feature.link}</a>
                   )}
                   <ul className="mt-6 flex flex-col gap-2.5">
                     {feature.points.map((point) => (

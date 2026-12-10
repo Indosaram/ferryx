@@ -1718,3 +1718,61 @@ async fn only_the_goal_owner_resolves_an_uncertain_delivery() {
         (RunState::DeliveryUncertain, 1)
     );
 }
+
+/// Plan todos 12 and 15: the owner's correction of a goal its worker held with a `BLOCKED:`
+/// question answers it, so the goal is `ready` at the corrected revision and the answer is the
+/// next dispatch. A correction of any other owner hold leaves the hold to the owner.
+#[tokio::test]
+async fn a_correction_answering_a_blocked_worker_resumes_the_goal_and_other_holds_stay() {
+    use crate::supervisor::completion::WORKER_BLOCKED;
+    use crate::supervisor::request::OWNER_ANSWERED;
+    let fixture = fixture().await;
+    let blocked = admit(&fixture, "blk1").await;
+    let held = transition_goal(
+        &fixture.pool,
+        &blocked,
+        1,
+        RunState::Ready,
+        RunState::AwaitingOwner,
+        Some(&format!("{WORKER_BLOCKED}: Which staging token should the verifier use?")),
+    )
+    .await
+    .unwrap();
+    let answered = handle(
+        &fixture.pool,
+        &context(OWNER),
+        goal_call("correct", &blocked, held.revision, json!({"text": "Use the token in .env.staging"})),
+    )
+    .await
+    .unwrap();
+    let goal = goal_of(&fixture.pool, &blocked).await.unwrap().unwrap();
+    assert_eq!(goal.run_state, RunState::Ready, "{answered}");
+    assert_eq!(goal.revision, held.revision + 1);
+    assert!(goal.state_detail.as_deref().unwrap_or("").starts_with(OWNER_ANSWERED));
+    let ready = ready_dispatches(&fixture.pool, 10).await.unwrap();
+    let next = ready.iter().find(|dispatch| dispatch.goal_id == blocked).expect("the answer is dispatched");
+    assert_eq!(next.goal_revision, goal.revision);
+    assert_eq!(answered["dispatchRequestId"], json!(next.request_id));
+
+    let other = admit(&fixture, "hold1").await;
+    let held = transition_goal(
+        &fixture.pool,
+        &other,
+        1,
+        RunState::Ready,
+        RunState::AwaitingOwner,
+        Some("OWNER_APPROVAL_REQUIRED: push needs the owner"),
+    )
+    .await
+    .unwrap();
+    handle(
+        &fixture.pool,
+        &context(OWNER),
+        goal_call("correct", &other, held.revision, json!({"text": "Do not push yet"})),
+    )
+    .await
+    .unwrap();
+    let goal = goal_of(&fixture.pool, &other).await.unwrap().unwrap();
+    assert_eq!(goal.run_state, RunState::AwaitingOwner, "other holds stay the owner's");
+    assert!(ready_dispatches(&fixture.pool, 10).await.unwrap().iter().all(|dispatch| dispatch.goal_id != other));
+}

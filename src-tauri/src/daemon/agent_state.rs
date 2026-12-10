@@ -319,29 +319,87 @@ impl AgentStateHub {
         });
     }
 
-    /// Publishes the positive evidence that an agent process owns this PTY again.
+    /// Publishes the positive evidence that an agent process owns this PTY (again).
     ///
-    /// This carries no activity of its own — only a released session needs it, to undo the
-    /// inference lockout the release installed. Sessions whose agent reports its own state are
-    /// left alone: their retained state is authoritative and must not be overwritten by a
-    /// process sighting.
-    pub(crate) fn observe_foreground_agent(&self, session_id: &str) {
+    /// This carries no activity of its own. It does two things:
+    /// - a released session needs it to undo the inference lockout the release installed;
+    /// - it names the agent the process table proved. A pane is not bound to the first agent it
+    ///   ever ran: `claude` can quit and `codex` start in the same pane, and keeping the retained
+    ///   name meant the identity (and the provider session that resumes it) stayed the exited
+    ///   agent's forever, because the self-report wins over the screen everywhere downstream.
+    ///   When the sighted agent is a different program, the identity becomes the sighted one and
+    ///   the previous agent's provider session is dropped: it names the old agent's conversation.
+    ///
+    /// `sighted` is the canonical agent the listing proved. `replaced` says the observer saw one
+    /// agent take over from another (the caller has already released the previous one).
+    ///
+    /// A session whose agent reports its own state keeps that report: a sighting never overwrites
+    /// a live self-report, because the report comes from the very process being sighted.
+    pub(crate) fn observe_foreground_agent(
+        &self,
+        session_id: &str,
+        sighted: Option<&'static str>,
+        replaced: bool,
+    ) {
         let mut retained = self.retained.lock();
-        let Some(previous) = retained.get(session_id).cloned() else {
-            return;
-        };
-        if previous.origin != AgentStateOrigin::ProcessReleased {
-            return;
-        }
-        let state = AgentState {
-            origin: AgentStateOrigin::ProcessObserved,
-            // A new agent owns the pane: the previous one's failure is history.
-            outcome: None,
-            ..previous
+        let previous = retained.get(session_id).cloned();
+        let sighted_id = sighted.map(crate::terminal::foreground::published_agent_id);
+        let state = match previous {
+            // First sighting of any agent in this pane: name it, so a pane whose agent never
+            // reports is tracked from process evidence instead of the screen alone.
+            None => {
+                let Some(agent) = sighted_id else {
+                    return;
+                };
+                AgentState {
+                    session_id: session_id.to_string(),
+                    state: "idle".to_string(),
+                    agent: Some(agent),
+                    provider_session: None,
+                    detail: None,
+                    origin: AgentStateOrigin::ProcessObserved,
+                    outcome: None,
+                    kind: None,
+                }
+            }
+            Some(previous) => {
+                let other_agent = sighted_id.as_deref().is_some_and(|sighted| {
+                    previous.agent.as_deref().is_none_or(|retained| {
+                        !crate::terminal::foreground::same_agent_family(retained, sighted)
+                    })
+                });
+                let released = previous.origin == AgentStateOrigin::ProcessReleased;
+                // A live self-report or protocol report is the sighted process speaking.
+                let reporting = previous.origin.is_provider_report();
+                let rename = other_agent && (replaced || released || !reporting);
+                if !released && !rename {
+                    return;
+                }
+                if rename {
+                    AgentState {
+                        session_id: session_id.to_string(),
+                        state: "idle".to_string(),
+                        agent: sighted_id,
+                        provider_session: None,
+                        detail: None,
+                        origin: AgentStateOrigin::ProcessObserved,
+                        outcome: None,
+                        kind: None,
+                    }
+                } else {
+                    AgentState {
+                        origin: AgentStateOrigin::ProcessObserved,
+                        // A new agent owns the pane: the previous one's failure is history.
+                        outcome: None,
+                        ..previous
+                    }
+                }
+            }
         };
         tracing::info!(
             session_id,
-            reason = "foreground_shell_to_agent",
+            reason = if replaced { "foreground_agent_replaced" } else { "foreground_shell_to_agent" },
+            agent = ?state.agent,
             "agent process observed; screen inference re-armed"
         );
         retained.insert(session_id.to_string(), state.clone());
@@ -924,7 +982,7 @@ mod tests {
         hub.release_foreground("s1");
         let mut subscription = hub.subscribe("s1");
 
-        hub.observe_foreground_agent("s1");
+        hub.observe_foreground_agent("s1", Some("omo"), false);
         let update = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             subscription.receiver.recv(),
@@ -941,12 +999,87 @@ mod tests {
         // A session the agent itself owns must not be disturbed by a process sighting.
         hub.publish_canonical(state("s2", "working"));
         let mut owned = hub.subscribe("s2");
-        hub.observe_foreground_agent("s2");
+        hub.observe_foreground_agent("s2", Some("omo"), false);
         assert_eq!(hub.current("s2"), Some(state("s2", "working")));
         assert!(matches!(
             owned.receiver.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn a_different_agent_in_the_same_pane_replaces_the_identity() {
+        // `claude` quit and `codex` started in the same pane: keeping the exited agent's name
+        // (and its conversation id) made every consumer keep reporting and resuming `claude`.
+        let hub = Arc::new(AgentStateHub::new(8));
+        hub.publish_canonical(AgentState {
+            agent: Some("claude".into()),
+            provider_session: Some(provider("claude-conversation")),
+            ..state("s1", "working")
+        });
+        hub.release_foreground("s1");
+        hub.observe_foreground_agent("s1", Some("codex"), false);
+        let current = hub.current("s1").unwrap();
+        assert_eq!(current.agent.as_deref(), Some("codex"));
+        assert_eq!(current.provider_session, None, "the old conversation is not codex's");
+        assert_eq!(current.origin, AgentStateOrigin::ProcessObserved);
+        assert_eq!(current.state, "idle");
+
+        // The same agent coming back keeps the retained identity and its conversation.
+        hub.publish_canonical(AgentState {
+            agent: Some("claude".into()),
+            provider_session: Some(provider("kept")),
+            ..state("s2", "working")
+        });
+        hub.release_foreground("s2");
+        hub.observe_foreground_agent("s2", Some("claude"), false);
+        let current = hub.current("s2").unwrap();
+        assert_eq!(current.agent.as_deref(), Some("claude"));
+        assert_eq!(current.provider_session, Some(provider("kept")));
+    }
+
+    #[test]
+    fn a_direct_agent_switch_is_renamed_even_over_a_self_report() {
+        // The observer saw one agent take over from another; the caller released the old one.
+        let hub = Arc::new(AgentStateHub::new(8));
+        hub.publish_canonical(AgentState {
+            agent: Some("claude".into()),
+            provider_session: Some(provider("old")),
+            ..state("s1", "working")
+        });
+        hub.release_foreground("s1");
+        hub.observe_foreground_agent("s1", Some("gjc"), true);
+        assert_eq!(hub.current("s1").unwrap().agent.as_deref(), Some("gjc"));
+
+        // A first sighting (no release) of a different program than the live self-report does not
+        // fight the report: the report is the sighted process speaking.
+        hub.publish_canonical(AgentState {
+            agent: Some("claude".into()),
+            ..state("s2", "working")
+        });
+        hub.observe_foreground_agent("s2", Some("gjc"), false);
+        assert_eq!(hub.current("s2").unwrap().agent.as_deref(), Some("claude"));
+        assert_eq!(hub.current("s2").unwrap().state, "working");
+    }
+
+    #[test]
+    fn a_first_sighting_names_a_pane_that_never_reported() {
+        let hub = Arc::new(AgentStateHub::new(8));
+        hub.observe_foreground_agent("s1", Some("agent"), false);
+        let current = hub.current("s1").unwrap();
+        assert_eq!(current.agent.as_deref(), Some("cursor"));
+        assert_eq!(current.origin, AgentStateOrigin::ProcessObserved);
+        // No sighting, no state.
+        hub.observe_foreground_agent("s2", None, false);
+        assert_eq!(hub.current("s2"), None);
+        // The omo/maho split is one family: a sighting never undoes the relabel.
+        hub.publish_canonical(AgentState {
+            agent: Some("maho".into()),
+            origin: AgentStateOrigin::ProcessReleased,
+            ..state("s3", "idle")
+        });
+        hub.observe_foreground_agent("s3", Some("omo"), false);
+        assert_eq!(hub.current("s3").unwrap().agent.as_deref(), Some("maho"));
     }
 
     #[test]

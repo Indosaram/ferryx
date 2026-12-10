@@ -5,6 +5,7 @@ import type { BrowserTab } from "../lib/types";
 import { BROWSER_SHORTCUT_EVENT, type DownloadRecord } from "../lib/browserTauri";
 import { saveBrowserSettings } from "../lib/browserSettings";
 import { BrowserPane } from "./BrowserPane";
+import { BROWSER_MODE_SHORTCUT_EVENT } from "./browser/maho/browserModeShortcutEvent";
 
 const callbackState = vi.hoisted(() => ({
   shortcut: null as null | ((payload: { browserId: string; action: "focus-address" | "reload" | "back" | "forward" | "find" }) => void),
@@ -70,6 +71,14 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: coreMocks.invoke, isTauri: () =
 vi.mock("./BrowserPermissionPrompt", () => ({ BrowserPermissionPrompts: () => null, BrowserMediaCaptureIndicator: () => null }));
 vi.mock("./BrowserVaultBar", () => ({ BrowserVaultBar: () => null }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ save: dialogMocks.save }));
+const bookmarkMocks = vi.hoisted(() => ({
+  addBookmark: vi.fn(async () => ({ id: "bm-1", title: "Page", url: "https://example.com/page" })),
+  deleteBookmark: vi.fn(async () => ({ bookmarks: [], folders: [] })),
+}));
+vi.mock("../lib/browserLibrary", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../lib/browserLibrary")>();
+  return { ...actual, ...bookmarkMocks };
+});
 vi.mock("../lib/browserTauri", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/browserTauri")>();
   return { ...actual, ...browserMocks };
@@ -363,6 +372,51 @@ describe("BrowserPane parity affordances", () => {
     expect(prompt).not.toHaveTextContent("BROWSER_DOWNLOAD_CANCELLED");
     expect(screen.getByTestId("browser-download-status")).toHaveAttribute("data-phase", "offer");
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  // App's native shortcut listener owns page-focused Mod+L in Browser mode; a second dispatch
+  // from the pane would open the command bar twice.
+  it("leaves page-focused Mod+L to App's Browser-mode router when the pane has no Ferryx toolbar", async () => {
+    const modeEvents: unknown[] = [];
+    const onModeShortcut = (event: Event) => modeEvents.push((event as CustomEvent).detail);
+    window.addEventListener(BROWSER_MODE_SHORTCUT_EVENT, onModeShortcut);
+    render(<BrowserPane tab={baseTab} chromeMode="maho-minimal" onNavigate={vi.fn()} onReload={vi.fn()} />);
+    await waitFor(() => expect(callbackState.shortcut).not.toBeNull());
+
+    act(() => callbackState.shortcut?.({ browserId: "browser-1", action: "focus-address" }));
+
+    expect(modeEvents).toEqual([]);
+    window.removeEventListener(BROWSER_MODE_SHORTCUT_EVENT, onModeShortcut);
+  });
+
+  it("bookmarks the page from page-focused Mod+D when the pane has no Ferryx toolbar", async () => {
+    bookmarkMocks.addBookmark.mockClear();
+    render(<BrowserPane tab={{ ...baseTab, title: "Page" }} chromeMode="maho-minimal" onNavigate={vi.fn()} onReload={vi.fn()} />);
+    await waitFor(() => expect(callbackState.shortcut).not.toBeNull());
+
+    await act(async () => {
+      callbackState.shortcut?.({ browserId: "browser-1", action: "bookmark-page" as "find" });
+    });
+
+    expect(bookmarkMocks.addBookmark).toHaveBeenCalledWith("Page", "https://example.com/page");
+  });
+
+  it("leaves Mod+L and Mod+D to the Ferryx toolbar in a branded system-webview pane", async () => {
+    bookmarkMocks.addBookmark.mockClear();
+    const modeEvents: unknown[] = [];
+    const onModeShortcut = (event: Event) => modeEvents.push((event as CustomEvent).detail);
+    window.addEventListener(BROWSER_MODE_SHORTCUT_EVENT, onModeShortcut);
+    render(<BrowserPane tab={baseTab} onNavigate={vi.fn()} onReload={vi.fn()} />);
+    await waitFor(() => expect(callbackState.shortcut).not.toBeNull());
+
+    await act(async () => {
+      callbackState.shortcut?.({ browserId: "browser-1", action: "focus-address" });
+      callbackState.shortcut?.({ browserId: "browser-1", action: "bookmark-page" as "find" });
+    });
+
+    expect(modeEvents).toEqual([]);
+    expect(bookmarkMocks.addBookmark).not.toHaveBeenCalled();
+    window.removeEventListener(BROWSER_MODE_SHORTCUT_EVENT, onModeShortcut);
   });
 
   it("surfaces a rejected open-in-system-browser as a pane alert", async () => {

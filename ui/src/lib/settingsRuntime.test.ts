@@ -14,6 +14,12 @@ vi.mock("./tauri", async (importOriginal) => {
   return { ...actual, setTerminalAppearance: terminalIpc.setTerminalAppearance };
 });
 
+// The browser appearance push is covered by settingsRuntimeBridge.test.ts; keep it quiet here.
+vi.mock("./browserTauri", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./browserTauri")>();
+  return { ...actual, setBrowserAppearance: vi.fn().mockResolvedValue(undefined) };
+});
+
 // The desktop-shell cases subscribe to the native window theme event; no event fires here.
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({ onThemeChanged: async () => () => undefined }),

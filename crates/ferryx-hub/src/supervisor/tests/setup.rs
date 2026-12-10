@@ -389,10 +389,11 @@ mod status {
             keys,
             [
                 "adoptable", "autoCutover", "engineEnabled", "engineFault", "engineInstalled",
-                "engineState", "intake", "memoryImport", "missingCapabilities", "nextAction",
+                "engineState", "intake", "memoryImport", "mhcInstall", "missingCapabilities", "nextAction",
                 "owner", "projects", "restartRequired", "supervisorHealthy",
             ]
         );
+        assert!(value["mhcInstall"].is_null());
         assert_eq!(value["nextAction"], "enable_engine");
         assert_eq!(value["engineState"], "absent");
         assert!(value["owner"].is_null() && value["engineFault"].is_null());
@@ -404,6 +405,20 @@ mod status {
         let mut daily_keys: Vec<&str> = daily.as_object().unwrap().keys().map(String::as_str).collect();
         daily_keys.sort_unstable();
         assert_eq!(daily_keys, ["cap", "day", "inputTokens", "reached", "unknownCalls"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_runtime_install_is_the_engine_fault_until_one_succeeds() {
+        let pool = crate::storage::memory().await.unwrap();
+        crate::supervisor::setup::record_mhc_install(&pool, Some("bad signature")).await.unwrap();
+        let status = setup_status(&pool, EngineView::default()).await.unwrap();
+        let fault = status.mhc_install.clone().expect("install fault");
+        assert_eq!(fault.code, crate::supervisor::setup::MHC_INSTALL_FAILED);
+        assert!(fault.message.contains("bad signature"), "{}", fault.message);
+        assert_eq!(status.engine_fault, Some(fault));
+        crate::supervisor::setup::record_mhc_install(&pool, None).await.unwrap();
+        let status = setup_status(&pool, EngineView::default()).await.unwrap();
+        assert_eq!((status.mhc_install, status.engine_fault), (None, None));
     }
 
     /// One recorded engine turn of this installation, `minutes_ago` minutes old.

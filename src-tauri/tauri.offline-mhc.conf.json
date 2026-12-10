@@ -1,0 +1,12 @@
+{
+  "build": {
+    "beforeBuildCommand": "bun scripts/fetch-mhc.mjs --from-env --prune && bun scripts/fetch-ffmpeg.mjs --from-env && bun run --cwd ui build"
+  },
+  "bundle": {
+    "resources": {
+      "../ui/dist": "ui/dist",
+      "resources/helpers": "helpers",
+      "resources/mhc/payload": "mhc"
+    }
+  }
+}

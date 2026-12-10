@@ -44,10 +44,14 @@ pub enum ControlMessageType {
     CursorShape = 29, // c3-cursor
     ClockPing = 30,
     ClockPong = 31,
+    // 32..=34 are reserved for the display mode messages.
+    DirectPathOffer = 35,
+    DirectPathCandidates = 36,
+    DirectPathSwitch = 37,
 }
 
 impl ControlMessageType {
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 35] = [
         Self::RequestKeyFrame,
         Self::StartStream,
         Self::StopStream,
@@ -80,6 +84,9 @@ impl ControlMessageType {
         Self::CursorShape,
         Self::ClockPing,
         Self::ClockPong,
+        Self::DirectPathOffer,
+        Self::DirectPathCandidates,
+        Self::DirectPathSwitch,
     ];
 
     /// Additional capability required on both peers for parity extensions.
@@ -99,6 +106,9 @@ impl ControlMessageType {
             Self::CursorShape => Some(Capabilities::CURSOR_SHAPE),
             Self::ClockPing | Self::ClockPong => Some(Capabilities::CLOCK_CORRELATION),
             Self::RttPing | Self::RttPong => Some(Capabilities::RTT_PROBE),
+            Self::DirectPathOffer | Self::DirectPathCandidates | Self::DirectPathSwitch => {
+                Some(Capabilities::DIRECT_PATH)
+            }
             _ => None,
         }
     }
@@ -149,6 +159,9 @@ impl TryFrom<u8> for ControlMessageType {
             29 => Ok(Self::CursorShape),
             30 => Ok(Self::ClockPing),
             31 => Ok(Self::ClockPong),
+            35 => Ok(Self::DirectPathOffer),
+            36 => Ok(Self::DirectPathCandidates),
+            37 => Ok(Self::DirectPathSwitch),
             unknown => Err(CodecError::UnknownControlMessageType(unknown)),
         }
     }
@@ -862,6 +875,9 @@ pub enum ControlMessage {
     CursorShape(crate::CursorShape),
     ClockPing(crate::ClockProbe),
     ClockPong(crate::ClockProbe),
+    DirectPathOffer(crate::DirectPathCandidates),
+    DirectPathCandidates(crate::DirectPathCandidates),
+    DirectPathSwitch(crate::DirectPathSwitch),
 }
 
 impl ControlMessage {
@@ -899,6 +915,9 @@ impl ControlMessage {
             Self::ClockPing(_) => ControlMessageType::ClockPing,
             Self::ClockPong(_) => ControlMessageType::ClockPong,
             Self::RttPong(_) => ControlMessageType::RttPong,
+            Self::DirectPathOffer(_) => ControlMessageType::DirectPathOffer,
+            Self::DirectPathCandidates(_) => ControlMessageType::DirectPathCandidates,
+            Self::DirectPathSwitch(_) => ControlMessageType::DirectPathSwitch,
         }
     }
 }
@@ -937,6 +956,8 @@ impl WireCodec for ControlMessage {
             Self::CursorShape(value) => value.encode()?,
             Self::ClockPing(value) | Self::ClockPong(value) => value.encode()?,
             Self::RttPing(value) | Self::RttPong(value) => value.encode()?,
+            Self::DirectPathOffer(value) | Self::DirectPathCandidates(value) => value.encode()?,
+            Self::DirectPathSwitch(value) => value.encode()?,
         };
         output.extend_from_slice(&body);
         Ok(output)
@@ -1033,6 +1054,15 @@ impl WireCodec for ControlMessage {
                 Ok(Self::CursorShape(crate::CursorShape::decode(body)?))
             }
             ControlMessageType::RttPong => Ok(Self::RttPong(RttProbe::decode(body)?)),
+            ControlMessageType::DirectPathOffer => Ok(Self::DirectPathOffer(
+                crate::DirectPathCandidates::decode(body)?,
+            )),
+            ControlMessageType::DirectPathCandidates => Ok(Self::DirectPathCandidates(
+                crate::DirectPathCandidates::decode(body)?,
+            )),
+            ControlMessageType::DirectPathSwitch => Ok(Self::DirectPathSwitch(
+                crate::DirectPathSwitch::decode(body)?,
+            )),
         }
     }
 }

@@ -52,6 +52,9 @@ pub enum SupervisorFault {
     /// Another supervisor process still owns the engine profile (`<data>/mhc-supervisor.lock`)
     /// after the bounded wait. Nothing was launched or sent.
     ProfileBusy { detail: String },
+    /// The role's model is marked unavailable by the availability breaker
+    /// ([`crate::model_health`]): its account pool reported exhaustion. Nothing was sent.
+    ModelUnavailable { detail: String },
     /// The owner cancelled the decision, or its caller went away.
     Cancelled,
 }
@@ -74,6 +77,7 @@ impl SupervisorFault {
             Self::NotRunning { .. } => "MHC_NOT_RUNNING",
             Self::Budget { .. } => "MHC_BUDGET",
             Self::ProfileBusy { .. } => "MHC_PROFILE_BUSY",
+            Self::ModelUnavailable { .. } => crate::model_health::MODEL_UNAVAILABLE,
             Self::Cancelled => "MHC_CANCELLED",
         }
     }
@@ -144,6 +148,18 @@ impl SupervisorFault {
         }
     }
 
+    /// The fault of a role turn skipped because its model is marked unavailable.
+    pub fn model_unavailable(unavailable: &crate::model_health::Unavailable) -> Self {
+        let message = unavailable.message();
+        let detail = message
+            .strip_prefix(crate::model_health::MODEL_UNAVAILABLE)
+            .and_then(|rest| rest.strip_prefix(": "))
+            .unwrap_or(&message);
+        Self::ModelUnavailable {
+            detail: redact(detail),
+        }
+    }
+
     pub fn profile_busy(detail: &str) -> Self {
         Self::ProfileBusy {
             detail: redact(detail),
@@ -185,7 +201,8 @@ impl SupervisorFault {
             | Self::EngineExited { detail }
             | Self::NotRunning { detail }
             | Self::Budget { detail }
-            | Self::ProfileBusy { detail } => detail.clone(),
+            | Self::ProfileBusy { detail }
+            | Self::ModelUnavailable { detail } => detail.clone(),
             Self::SessionClosed { reason } => format!("session closed: {reason}"),
             Self::SessionMismatch {
                 role,

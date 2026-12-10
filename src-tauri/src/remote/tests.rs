@@ -4290,6 +4290,7 @@ async fn test_remote_gateway_legacy_peer_attach_write_output_exit_and_listing() 
                                     recovery_authority: None,
                                     is_paired_proxy: None,
                                     generation: None,
+                                    stream_attachments: None,
                                 },
                             })
                             .unwrap()
@@ -4300,6 +4301,7 @@ async fn test_remote_gateway_legacy_peer_attach_write_output_exit_and_listing() 
                         DaemonRequest::Attach {
                             session_id: _,
                             after_sequence: _,
+                            ..
                         } => {
                             let resp = serde_json::to_string(&DaemonResponse::AttachOk {
                                 epoch: 1,
@@ -4627,6 +4629,7 @@ async fn test_headless_handover_workspace_state_selects_live_session_without_des
                                     recovery_authority: None,
                                     is_paired_proxy: None,
                                     generation: None,
+                                    stream_attachments: None,
                                 },
                             })
                             .unwrap()
@@ -4637,6 +4640,7 @@ async fn test_headless_handover_workspace_state_selects_live_session_without_des
                         DaemonRequest::Attach {
                             session_id: _,
                             after_sequence: _,
+                            ..
                         } => {
                             let resp = serde_json::to_string(&DaemonResponse::AttachOk {
                                 epoch: 1,

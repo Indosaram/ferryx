@@ -646,6 +646,9 @@ async fn run(
         if let Some(reply) = by_request(pool, &reply_id).await? {
             return Ok(json!({"owner": owner, "reply": reply, "replayed": true}));
         }
+        if was_silent(pool, request_id).await? {
+            return Ok(json!({"owner": owner, "reply": Value::Null, "replayed": true, "silent": true}));
+        }
     }
     // The stored text drives the turn, so a retry with different text cannot fork the request.
     let (answer, evidence) = match change {
@@ -660,10 +663,24 @@ async fn run(
             (answer, Vec::new())
         }
     };
+    let adapter = ctx.adapter.as_str();
+    if evidence.is_empty() && crate::chat::reply::is_explicit_silence(&answer) {
+        // The supervisor chose silence: no reply row, nothing shown. The owner was answered by
+        // it, and a retry of the same request answers from the marker instead of a new turn.
+        mark_silent(pool, request_id).await?;
+        (ctx.changed)();
+        if let Err(error) = crate::supervisor::obligations::mark_answered(pool, adapter, request_id).await {
+            tracing::error!(%error, request_id, adapter, "owner answer obligation was not marked answered");
+        }
+        let mut done = json!({"owner": owner, "reply": Value::Null, "replayed": false, "silent": true});
+        if let (Some(learning), Some(fields)) = (learning, done.as_object_mut()) {
+            fields.insert("learning".into(), learning);
+        }
+        return Ok(done);
+    }
     let (reply, _) =
         append(pool, Role::Supervisor, &answer, &evidence, &reply_id, (ctx.now)()).await?;
     (ctx.changed)();
-    let adapter = ctx.adapter.as_str();
     if let Err(error) = crate::supervisor::obligations::mark_answered(pool, adapter, request_id).await {
         tracing::error!(%error, request_id, adapter, "owner answer obligation was not marked answered");
     }
@@ -672,4 +689,28 @@ async fn run(
         fields.insert("learning".into(), learning);
     }
     Ok(done)
+}
+
+/// The hub-meta key that records a request the supervisor answered with silence.
+fn silent_key(request_id: &str) -> String {
+    format!("supervisor_app_silent:{request_id}")
+}
+
+/// Records that `request_id` was answered with silence, so its retry returns no reply.
+async fn mark_silent(pool: &SqlitePool, request_id: &str) -> Result<(), RequestFailure> {
+    sqlx::query(
+        "INSERT INTO hub_meta(key, value) VALUES(?, '1') ON CONFLICT(key) DO NOTHING",
+    )
+    .bind(silent_key(request_id))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn was_silent(pool: &SqlitePool, request_id: &str) -> Result<bool, RequestFailure> {
+    let marked: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+        .bind(silent_key(request_id))
+        .fetch_optional(pool)
+        .await?;
+    Ok(marked.is_some())
 }

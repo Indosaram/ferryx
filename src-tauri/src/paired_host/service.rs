@@ -716,6 +716,35 @@ impl PairedHostService {
         self.run(move |store| store.publish_origins(&host_id, generation, origins))
             .await
     }
+    /// Stores `ssh_host_id` as this generation's SSH route after an SSH forward to it won a
+    /// handshake bound to the host's `machine_id`, so the saved SSH host and the paired machine
+    /// stay one machine across restarts. Publishes an `update` when the link changed.
+    pub async fn adopt_verified_ssh_link(
+        &self,
+        host_id: String,
+        generation: Epoch,
+        ssh_host_id: String,
+    ) -> Result<()> {
+        let view = self
+            .run(move |store| {
+                let current = store.read_verified(&host_id, generation)?;
+                if current.ssh_host_id.as_deref() == Some(ssh_host_id.as_str()) {
+                    return Ok(None);
+                }
+                store.set_ssh_host_id(&host_id, generation, Some(ssh_host_id))?;
+                store.read_verified(&host_id, generation).map(Some)
+            })
+            .await?;
+        if let (Some(view), Some(sink)) = (view, &self.event_sink) {
+            sink(InventoryChangeEvent {
+                r#type: "update".into(),
+                host_id: Some(view.host_id.clone()),
+                generation: Some(view.generation.0.to_string()),
+                host: Some(view),
+            });
+        }
+        Ok(())
+    }
     /// Records what the host advertised about itself during a round-trip that just succeeded.
     ///
     /// Best-effort by construction: the pairing or migration it follows has already been

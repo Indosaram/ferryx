@@ -8,7 +8,9 @@ import type { BrowserState } from "../lib/types";
 import {
   applyAgentOverviewToStore,
   applyBrowserStateChangedToStore,
-  collectGlobalBrowserRestoreTargets,
+  browserSessionPendingOnShow,
+  ensureBrowserSessionOnShow,
+  suspendBrowserSession,
   hydrateGlobalBrowserStore,
   resetGlobalBrowserHydration,
   useGlobalBrowserStoreSync,
@@ -33,6 +35,8 @@ const tauriMocks = vi.hoisted(() => ({
     visible: false,
     engine: "system",
   })),
+  closeBrowser: vi.fn(async (_browserId: string): Promise<void> => undefined),
+  listBrowsers: vi.fn(async (): Promise<Array<{ browserId: string; url: string; title: string | null }>> => []),
   stateChangedListener: null as null | ((payload: { browserId: string; url: string; title?: string | null }) => void),
   onBrowserStateChanged: vi.fn(async (listener: (payload: unknown) => void) => {
     tauriMocks.stateChangedListener = listener as typeof tauriMocks.stateChangedListener;
@@ -58,6 +62,8 @@ vi.mock("../lib/browserTauri", async (importOriginal) => {
   return {
     ...actual,
     ensureBrowser: tauriMocks.ensureBrowser,
+    listBrowsers: tauriMocks.listBrowsers,
+    closeBrowser: tauriMocks.closeBrowser,
     onBrowserStateChanged: tauriMocks.onBrowserStateChanged,
   };
 });
@@ -145,6 +151,10 @@ describe("global browser session hydration", () => {
     tauriMocks.ensureBrowser.mockReset();
     tauriMocks.ensureBrowser.mockImplementation(async (request: { browserId: string; url: string }) =>
       browserState(request.browserId, request.url));
+    tauriMocks.closeBrowser.mockReset();
+    tauriMocks.closeBrowser.mockResolvedValue(undefined);
+    tauriMocks.listBrowsers.mockReset();
+    tauriMocks.listBrowsers.mockResolvedValue([]);
     tauriMocks.onBrowserStateChanged.mockClear();
     tauriMocks.stateChangedListener = null;
     agentMocks.overview.mockClear();
@@ -153,85 +163,123 @@ describe("global browser session hydration", () => {
     resetGlobalBrowserHydration();
   });
 
-  it("collects one eager target per Space and hydrates only 3 of 9 tabs", async () => {
+  it("creates no webview at launch: three Spaces' active tabs are suspended and stay selected", async () => {
     const store = testStore();
     const { active, background } = nineTabsAcrossThreeSpaces(store);
 
-    const targets = collectGlobalBrowserRestoreTargets(store.getState());
-    // Restore order is Space order (Personal, Work, Research), not sorted: a restart recreates the
-    // active tabs in the order the sidebar lists their Spaces.
-    expect(targets.map((target) => target.browserId)).toEqual(active);
+    const result = await hydrateGlobalBrowserStore(store);
+
+    expect(tauriMocks.ensureBrowser).not.toHaveBeenCalled();
+    expect([...result.suspended].sort()).toEqual([...active, ...background].sort());
+    for (const browserId of active) {
+      expect(store.getState().tabs[browserId].suspended).toBe(true);
+      // The active tab keeps its Space selection, URL and profile.
+      expect(Object.values(store.getState().activeBrowserIdBySpace)).toContain(browserId);
+    }
+    expect(store.getState().tabs[active[0]].url).toBe("https://tab-0-0.test/");
+  });
+
+  it("leaves a tab whose session is still alive in the host untouched", async () => {
+    const store = testStore();
+    store.upsertTab({ browserId: "alive", url: "https://alive.test/" });
+    store.upsertTab({ browserId: "gone", url: "https://gone.test/" });
+    tauriMocks.listBrowsers.mockResolvedValueOnce([{ browserId: "alive", url: "https://alive.test/", title: null }]);
 
     const result = await hydrateGlobalBrowserStore(store);
 
-    expect(tauriMocks.ensureBrowser).toHaveBeenCalledTimes(3);
-    // Completion order of the three concurrent sessions is not part of the contract.
-    expect([...result.hydrated].sort()).toEqual([...active].sort());
-    for (const browserId of background) {
-      expect(tauriMocks.ensureBrowser).not.toHaveBeenCalledWith(expect.objectContaining({ browserId }));
-    }
+    expect(result.live).toEqual(["alive"]);
+    expect(result.suspended).toEqual(["gone"]);
+    expect(store.getState().tabs.alive.suspended).toBe(false);
   });
 
-  it("creates one session for a browserId referenced by both the store and a worktree split", async () => {
+  it("never touches private tabs", async () => {
     const store = testStore();
-    store.upsertTab({ browserId: "shared", url: "https://shared.test/" });
-    store.upsertTab({ browserId: "split-only", url: "https://split.test/" });
-    store.touch("shared");
-    store.attachSplit("shared", { workspaceId: "ws-1", tabId: "tab-1", leafId: "leaf-1" });
-    store.attachSplit("split-only", { workspaceId: "ws-1", tabId: "tab-1", leafId: "leaf-2" });
-
-    const targets = collectGlobalBrowserRestoreTargets(store.getState());
-    expect(targets.map((target) => target.browserId).sort()).toEqual(["shared", "split-only"]);
-
-    await hydrateGlobalBrowserStore(store);
-
-    expect(tauriMocks.ensureBrowser).toHaveBeenCalledTimes(2);
-    expect(tauriMocks.ensureBrowser.mock.calls.filter(([request]) => request.browserId === "shared")).toHaveLength(1);
-  });
-
-  it("never hydrates private tabs", async () => {
-    const store = testStore();
-    store.upsertTab({ browserId: "public", url: "https://public.test/" });
     store.upsertTab({ browserId: "secret", url: "https://secret.test/", private: true });
     store.touch("secret");
 
-    const targets = collectGlobalBrowserRestoreTargets(store.getState());
-    expect(targets.map((target) => target.browserId)).toEqual([]);
+    const result = await hydrateGlobalBrowserStore(store);
 
-    await hydrateGlobalBrowserStore(store);
+    expect(result.suspended).toEqual([]);
+    expect(store.getState().tabs.secret.suspended).toBe(false);
     expect(tauriMocks.ensureBrowser).not.toHaveBeenCalled();
   });
 
-  it("does not spawn a session twice for re-entrant hydration of the same browserId", async () => {
+  it("suspends each tab once across re-entrant hydration", async () => {
     const store = testStore();
     store.upsertTab({ browserId: "b1", url: "https://one.test/" });
     store.touch("b1");
 
-    const first = hydrateGlobalBrowserStore(store);
-    const second = hydrateGlobalBrowserStore(store);
-    await Promise.all([first, second]);
+    const [first, second] = await Promise.all([hydrateGlobalBrowserStore(store), hydrateGlobalBrowserStore(store)]);
 
-    expect(tauriMocks.ensureBrowser).toHaveBeenCalledTimes(1);
+    expect([...first.suspended, ...second.suspended]).toEqual(["b1"]);
+    expect(tauriMocks.listBrowsers).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps other tabs hydrated when one backend session is missing", async () => {
+  it("does nothing when launch restore is disabled", async () => {
+    saveBrowserSettings({ restoreTabsOnLaunch: false });
     const store = testStore();
-    store.upsertTab({ browserId: "alive", url: "https://alive.test/" });
-    store.upsertTab({ browserId: "gone", url: "https://gone.test/" });
-    store.touch("alive");
-    store.attachSplit("gone", { workspaceId: "ws-1", tabId: "tab-1", leafId: "leaf-1" });
-
-    tauriMocks.ensureBrowser.mockImplementation(async (request: { browserId: string; url: string }) => {
-      if (request.browserId === "gone") throw { code: "BROWSER_NOT_FOUND", message: "no such browser" };
-      return browserState(request.browserId, request.url);
-    });
+    store.upsertTab({ browserId: "b1", url: "https://one.test/" });
 
     const result = await hydrateGlobalBrowserStore(store);
 
-    expect(result.failed).toEqual([{ browserId: "gone", code: "BROWSER_NOT_FOUND" }]);
-    expect(result.hydrated).toEqual(["alive"]);
-    expect(store.getState().tabs.gone.hydrationError).toBe("BROWSER_NOT_FOUND");
-    expect(store.getState().tabs.alive.hydrationError).toBeUndefined();
+    expect(result.suspended).toEqual([]);
+    expect(store.getState().tabs.b1.suspended).toBe(false);
+  });
+
+  it("revealing a suspended tab calls ensureBrowser once on its own id and clears suspended", async () => {
+    const store = testStore();
+    store.upsertTab({ browserId: "b1", url: "https://one.test/", profileId: "work" });
+    store.touch("b1");
+    await hydrateGlobalBrowserStore(store);
+    expect(browserSessionPendingOnShow("b1", store)).toBe(true);
+
+    await Promise.all([ensureBrowserSessionOnShow("b1", store), ensureBrowserSessionOnShow("b1", store)]);
+
+    expect(tauriMocks.ensureBrowser).toHaveBeenCalledTimes(1);
+    expect(tauriMocks.ensureBrowser).toHaveBeenCalledWith(expect.objectContaining({
+      browserId: "b1",
+      url: "https://one.test/",
+      profile: "work",
+      visible: false,
+    }));
+    expect(store.getState().tabs.b1.suspended).toBe(false);
+    expect(browserSessionPendingOnShow("b1", store)).toBe(false);
+    await ensureBrowserSessionOnShow("b1", store);
+    expect(tauriMocks.ensureBrowser).toHaveBeenCalledTimes(1);
+  });
+
+  it("a restore waits for a pending Unload, so the close cannot undo it", async () => {
+    const store = testStore();
+    store.upsertTab({ browserId: "b1", url: "https://one.test/" });
+    let finishClose!: () => void;
+    tauriMocks.closeBrowser.mockImplementationOnce(() => new Promise<void>((resolve) => { finishClose = resolve; }));
+
+    const unloading = suspendBrowserSession("b1", store);
+    const restoring = ensureBrowserSessionOnShow("b1", store);
+    await Promise.resolve();
+    expect(tauriMocks.ensureBrowser).not.toHaveBeenCalled();
+
+    finishClose();
+    await Promise.all([unloading, restoring]);
+
+    expect(tauriMocks.ensureBrowser).toHaveBeenCalledTimes(1);
+    expect(tauriMocks.closeBrowser.mock.invocationCallOrder[0])
+      .toBeLessThan(tauriMocks.ensureBrowser.mock.invocationCallOrder[0]);
+    expect(store.getState().tabs.b1.suspended).toBe(false);
+  });
+
+  it("keeps a tab suspended and records the code when its session cannot be created on show", async () => {
+    const store = testStore();
+    store.upsertTab({ browserId: "boom", url: "https://boom.test/" });
+    await hydrateGlobalBrowserStore(store);
+    tauriMocks.ensureBrowser.mockImplementationOnce(async () => {
+      throw { code: "BOOM", message: "session died" };
+    });
+
+    await expect(ensureBrowserSessionOnShow("boom", store)).rejects.toMatchObject({ code: "BOOM" });
+
+    expect(store.getState().tabs.boom.suspended).toBe(true);
+    expect(store.getState().tabs.boom.hydrationError).toBe("BOOM");
   });
 
   it("writes no live session fields for a tab archived while loading and broken", async () => {
@@ -239,8 +287,9 @@ describe("global browser session hydration", () => {
     const store = createBrowserStore({ storage });
     store.upsertTab({ browserId: "boom", url: "https://boom.test/" });
     store.touch("boom");
+    await hydrateGlobalBrowserStore(store);
 
-    // Live state from the host, then a failed hydration: both are runtime-only.
+    // Live state from the host, then a failed restore on show: both are runtime-only.
     applyBrowserStateChangedToStore(store, {
       browserId: "boom",
       url: "https://boom.test/",
@@ -251,7 +300,7 @@ describe("global browser session hydration", () => {
     tauriMocks.ensureBrowser.mockImplementation(async () => {
       throw { code: "BOOM", message: "session died" };
     });
-    await hydrateGlobalBrowserStore(store);
+    await expect(ensureBrowserSessionOnShow("boom", store)).rejects.toMatchObject({ code: "BOOM" });
     expect(store.getState().tabs.boom.loading).toBe(true);
     expect(store.getState().tabs.boom.hydrationError).toBe("BOOM");
 
@@ -280,7 +329,7 @@ describe("global browser session hydration", () => {
     const { unmount } = renderHook(() => useGlobalBrowserStoreSync(store));
     await act(async () => {});
 
-    expect(tauriMocks.ensureBrowser).toHaveBeenCalledTimes(3);
+    expect(tauriMocks.ensureBrowser).not.toHaveBeenCalled();
 
     const backgroundId = background[0];
     act(() => {

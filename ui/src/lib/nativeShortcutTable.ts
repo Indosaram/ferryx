@@ -8,6 +8,7 @@ import {
   loadShortcutPreset,
   nativeShortcutTableFor,
   normalizeShortcutOverrides,
+  type NativeShortcutTable,
   type ShortcutOverrides,
 } from "./shortcutOverrides";
 import type { ShortcutPreset } from "./shortcuts";
@@ -18,7 +19,7 @@ import { SHORTCUT_OVERRIDES_STORAGE_KEY, SHORTCUT_PRESET_STORAGE_KEY } from "./s
  * browser-guest key handlers on every platform). Rust resolves the sparse table against the
  * built-in defaults, so an empty table restores today's behavior.
  */
-function pushNativeShortcutTable(table: ShortcutOverrides) {
+function pushNativeShortcutTable(table: NativeShortcutTable) {
   invoke("cmd_shortcuts_set_native_table", { table }).catch((error) => {
     console.warn("Failed to push native shortcut table", error);
   });

@@ -3,8 +3,8 @@
 import { useDroppable } from "@dnd-kit/core";
 import { SortableContext, rectSortingStrategy, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { Globe, GripVertical, PanelRight, StarOff, WandSparkles, X } from "lucide-react";
-import { useState, type CSSProperties } from "react";
+import { CircleAlert, Globe, GripVertical, PanelRight, StarOff, WandSparkles, X } from "lucide-react";
+import { useId, useState, type CSSProperties } from "react";
 
 import {
   browserStore,
@@ -13,7 +13,7 @@ import {
   type BrowserStore,
   type BrowserStoreTab,
 } from "../../../state/browserStore";
-import { activateMahoTab, displayUrl, mahoDragId, moveTabToToday } from "./mahoBrowserTabActions";
+import { activateMahoTab, displayUrl, mahoDragId, moveTabToToday, tabErrorText } from "./mahoBrowserTabActions";
 import { toast } from "sonner";
 import { MAHO_LAYOUT_TOKENS } from "./mahoTokens";
 
@@ -56,11 +56,14 @@ function FavoriteTile({
     id: mahoDragId({ kind: "tab", tabId: tab.browserId }),
   });
   const label = tab.title.trim() || displayUrl(tab.url);
+  const errorText = tabErrorText(tab);
+  const errorTextId = useId();
   return (
     <div
       ref={setNodeRef}
       className="maho-favorite-tile"
       data-selected={active ? "true" : undefined}
+      data-error={tab.hydrationError ?? undefined}
       data-dragging={isDragging ? "true" : undefined}
       style={{
         ...favoriteTileStyle(),
@@ -82,7 +85,8 @@ function FavoriteTile({
         type="button"
         className="maho-favorite-tile__action"
         aria-label={`Open ${label}`}
-        title={label}
+        aria-describedby={errorText ? errorTextId : undefined}
+        title={errorText ? `${label}\n${errorText}` : label}
         data-browser-id={tab.browserId}
         onClick={() => onActivate(tab.browserId)}
       >
@@ -94,7 +98,13 @@ function FavoriteTile({
           )}
         </span>
         <span className="maho-favorite-tile__label">{label}</span>
+        {errorText ? (
+          <span className="maho-favorite-tile__error" data-testid={`maho-tab-error-${tab.browserId}`} aria-hidden="true">
+            <CircleAlert />
+          </span>
+        ) : null}
       </button>
+      {errorText ? <span id={errorTextId} className="sr-only">{errorText}</span> : null}
       <button
         type="button"
         className="maho-favorite-tile__unpin"

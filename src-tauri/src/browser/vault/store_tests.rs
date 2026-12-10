@@ -33,7 +33,7 @@ fn a_saved_login_survives_reopening_and_is_encrypted_on_disk() {
 fn the_same_username_updates_and_a_new_username_adds() {
     let dir = tempfile::tempdir().unwrap();
     let keystore = MemoryKeyStore::default();
-    let mut store = open(dir.path(), &keystore);
+    let store = open(dir.path(), &keystore);
     let origin = canonicalize_origin("https://example.com").unwrap();
     assert_eq!(store.classify(&origin, "a", "1").unwrap(), SaveKind::New);
     let first = store.save("https://example.com", "a", "pw-1").unwrap();
@@ -50,7 +50,7 @@ fn the_same_username_updates_and_a_new_username_adds() {
 fn matches_are_exact_origin_only() {
     let dir = tempfile::tempdir().unwrap();
     let keystore = MemoryKeyStore::default();
-    let mut store = open(dir.path(), &keystore);
+    let store = open(dir.path(), &keystore);
     let saved = store.save("https://example.com", "a", "pw").unwrap();
     assert_eq!(store.matches("https://example.com/login?x=1"), vec![saved]);
     for page in [
@@ -68,7 +68,7 @@ fn matches_are_exact_origin_only() {
 fn list_searches_origin_and_username_and_delete_persists() {
     let dir = tempfile::tempdir().unwrap();
     let keystore = MemoryKeyStore::default();
-    let mut store = open(dir.path(), &keystore);
+    let store = open(dir.path(), &keystore);
     let a = store.save("https://mail.test", "alice", "pw").unwrap();
     store.save("https://bank.test", "bob", "pw").unwrap();
     assert_eq!(store.list(Some("MAIL")).len(), 1);
@@ -83,7 +83,7 @@ fn list_searches_origin_and_username_and_delete_persists() {
 fn update_keeps_the_password_when_none_is_given() {
     let dir = tempfile::tempdir().unwrap();
     let keystore = MemoryKeyStore::default();
-    let mut store = open(dir.path(), &keystore);
+    let store = open(dir.path(), &keystore);
     let saved = store.save("https://example.com", "a", "pw").unwrap();
     let renamed = store.update(&saved.id, "b", None).unwrap();
     assert_eq!(renamed.username, "b");
@@ -131,7 +131,7 @@ fn a_flipped_ciphertext_byte_or_a_moved_record_fails_authentication() {
     let dir = tempfile::tempdir().unwrap();
     let keystore = MemoryKeyStore::default();
     {
-        let mut store = open(dir.path(), &keystore);
+        let store = open(dir.path(), &keystore);
         store.save("https://example.com", "a", "pw").unwrap();
         store.save("https://other.test", "b", "pw2").unwrap();
     }
@@ -162,7 +162,7 @@ fn no_keystore_means_unavailable_and_no_file() {
 fn bad_inputs_are_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let keystore = MemoryKeyStore::default();
-    let mut store = open(dir.path(), &keystore);
+    let store = open(dir.path(), &keystore);
     assert!(matches!(store.save("https://example.com/login", "a", "pw"), Err(VaultError::InvalidArgument(_))));
     assert!(matches!(store.save("file:///x", "a", "pw"), Err(VaultError::InvalidArgument(_))));
     assert!(matches!(store.save("https://example.com", "a", ""), Err(VaultError::InvalidArgument(_))));

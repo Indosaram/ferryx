@@ -1174,10 +1174,10 @@ describe("App unified attention E2E", () => {
     await assertAllBadgesAndInbox(4);
 
     const popup = await openInboxPopover();
-    expect(within(popup).getByText("failed")).toBeInTheDocument();
-    expect(within(popup).getByText("needs input")).toBeInTheDocument();
-    expect(within(popup).getByText("done")).toBeInTheDocument();
-    expect(within(popup).getByText("bell")).toBeInTheDocument();
+    expect(within(popup).getByRole("button", { name: /^Tab wait, Approval,/ })).toBeInTheDocument();
+    expect(within(popup).getByRole("button", { name: /^Tab fail, Failed,/ })).toBeInTheDocument();
+    expect(within(popup).getByRole("button", { name: /^Tab done, Done,/ })).toBeInTheDocument();
+    expect(within(popup).getByRole("button", { name: /^Bell shell, Bell,/ })).toBeInTheDocument();
     fireEvent.click(within(popup).getByRole("button", { name: "Close inbox" }));
   }, 20_000);
 

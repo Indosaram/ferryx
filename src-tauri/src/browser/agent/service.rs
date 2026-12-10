@@ -107,7 +107,7 @@ fn initial_settings() -> AgentSettings {
     }
 }
 
-async fn ensure_loaded() -> Result<(), IpcError> {
+pub(super) async fn ensure_loaded() -> Result<(), IpcError> {
     if SERVICE.lock().loaded {
         return Ok(());
     }
@@ -156,7 +156,7 @@ fn load_registry_file(path: &Path) -> Result<PersistedFile, IpcError> {
 }
 
 /// Writes the registry (digests only, never secrets) with an atomic replace, owner-only.
-async fn persist() -> Result<(), IpcError> {
+pub(super) async fn persist() -> Result<(), IpcError> {
     let (seq, file) = {
         let mut service = SERVICE.lock();
         service.next_persist_seq += 1;
@@ -217,10 +217,15 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-fn notify_approvals<R: tauri::Runtime>(app: &AppHandle<R>) {
+pub(super) fn notify_approvals<R: tauri::Runtime>(app: &AppHandle<R>) {
     let pending = SERVICE.lock().state.pending_approvals(Instant::now());
     let _ = app.emit(BROWSER_AGENT_APPROVALS_EVENT, pending);
     RESOLVED.notify_waiters();
+}
+
+/// Runs `f` on the registry under its lock (the desktop attach path in `attach.rs`).
+pub(super) fn with_state<T>(f: impl FnOnce(&mut AuthorityState) -> T) -> T {
+    f(&mut SERVICE.lock().state)
 }
 
 /// What a CLI request may do after admission.
@@ -238,6 +243,10 @@ pub struct Admitted {
     pub fence: Option<ActFence>,
     /// A `tab close --index` resolved once at admission; see [`with_resolved_tab`].
     pub resolved_tab: Option<String>,
+    /// The paired local controller the request was admitted for. Its dispatch runs inside
+    /// [`ADMITTED_CONTROLLER`], so a request that reaches into an embedded frame checks that
+    /// frame's own origin grant ([`frame_origin_granted`]).
+    pub controller: Option<ControllerId>,
 }
 
 /// The controller session and tab lease an act was admitted under.
@@ -252,6 +261,30 @@ tokio::task_local! {
     /// Set while an admitted controller request runs, so every input it dispatches is
     /// rechecked against the authority it was admitted under.
     pub static ACT_FENCE: ActFence;
+}
+
+tokio::task_local! {
+    /// The paired local controller an admitted request runs for (see [`Admitted::controller`]).
+    pub static ADMITTED_CONTROLLER: ControllerId;
+}
+
+/// Whether the running request may reach a frame whose document is `url` with `scope`.
+///
+/// The tab's origin grant was checked at admission through the policy; an embedded frame of
+/// another origin needs its own grant on that origin, looked up here in the same registry. A
+/// desktop or token-only caller has no controller and was admitted with full authority, so it
+/// passes. An `about:blank` frame inherits its embedder and is admitted like a blank tab (any
+/// scope but eval).
+pub fn frame_origin_granted(url: &str, scope: GrantScope) -> bool {
+    let controller = ADMITTED_CONTROLLER
+        .try_with(|id| *id)
+        .ok()
+        .or_else(|| ACT_FENCE.try_with(|fence| fence.controller).ok());
+    let Some(controller) = controller else { return true };
+    if url.trim().eq_ignore_ascii_case("about:blank") && scope != GrantScope::Eval {
+        return true;
+    }
+    SERVICE.lock().state.has_grant(&controller, url, scope)
 }
 
 /// Rechecks, just before an act's side effect, that the controller it was admitted for is
@@ -401,6 +434,7 @@ fn decide(
         listing: authorization.obligations.contains(&Obligation::FilterToGranted).then_some(*id),
         fence: act_fence(state, principal, &authorization, tab.as_ref().map(|(browser_id, _)| browser_id.as_str())),
         resolved_tab: None,
+        controller: Some(*id),
     })
 }
 
@@ -774,7 +808,7 @@ pub fn tab_closed(browser_id: &str) {
     super::page::cleanup_upload_staging(browser_id);
 }
 
-fn desktop_only<R: tauri::Runtime>(webview: &tauri::Webview<R>) -> Result<(), IpcError> {
+pub(super) fn desktop_only<R: tauri::Runtime>(webview: &tauri::Webview<R>) -> Result<(), IpcError> {
     Principal::for_app_webview(webview.label()).map(|_| ()).map_err(IpcError::from)
 }
 
@@ -1237,12 +1271,12 @@ mod tests {
         let attach = BrowserCliRequest::RemoteAttach { protocol_version: None };
         assert!(matches!(
             token_only_admission(&on, &attach),
-            Some(Admission::Allowed(Admitted { listing: None, fence: None, resolved_tab: None }))
+            Some(Admission::Allowed(Admitted { listing: None, fence: None, resolved_tab: None, controller: None }))
         ));
         let off = AgentSettings { require_pairing: false };
         assert!(matches!(
             token_only_admission(&off, &BrowserCliRequest::List),
-            Some(Admission::Allowed(Admitted { listing: None, fence: None, resolved_tab: None }))
+            Some(Admission::Allowed(Admitted { listing: None, fence: None, resolved_tab: None, controller: None }))
         ));
     }
 

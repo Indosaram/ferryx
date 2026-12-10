@@ -109,6 +109,35 @@ describe("TerminalPane native routing contract", () => {
     expect(onReconnect).toHaveBeenCalledOnce();
   });
 
+  it("starts the focused shell again after the daemon confirmed its session absent", () => {
+    // A crash with no pre-boot proof ends here; the pane must not sit "exited" for good.
+    const session = createExitedSession({ agentType: null, providerSession: null,
+      backendUnavailableReason: "absent", recoveryState: { phase: "exited", reason: "absent" } });
+    const onOpenNewShell = vi.fn(async () => undefined);
+    const { rerender } = render(<TerminalPane session={session} active={false} onOpenNewShell={onOpenNewShell} />);
+    expect(onOpenNewShell).not.toHaveBeenCalled();
+    rerender(<TerminalPane session={session} active={true} onOpenNewShell={onOpenNewShell} />);
+    expect(onOpenNewShell).toHaveBeenCalledOnce();
+  });
+
+  it("leaves a shell that exited by itself exited", () => {
+    const session = createExitedSession({ agentType: null, providerSession: null,
+      recoveryState: { phase: "exited", reason: null } });
+    const onOpenNewShell = vi.fn(async () => undefined);
+    render(<TerminalPane session={session} active={true} onOpenNewShell={onOpenNewShell} />);
+    expect(onOpenNewShell).not.toHaveBeenCalled();
+  });
+
+  it("gives an agent pane with no conversation to resume its shell back", () => {
+    const session = createExitedSession({ providerSession: null,
+      backendUnavailableReason: "absent", recoveryState: { phase: "exited", reason: "absent" } });
+    const onOpenNewShell = vi.fn(async () => undefined);
+    const onReconnect = vi.fn(async () => undefined);
+    render(<TerminalPane session={session} active={true} onOpenNewShell={onOpenNewShell} onReconnect={onReconnect} />);
+    expect(onReconnect).not.toHaveBeenCalled();
+    expect(onOpenNewShell).toHaveBeenCalledOnce();
+  });
+
   it("does not resume a hidden or unconfirmed conversation", () => {
     const onReconnect = vi.fn(async () => undefined);
     const session = createExitedSession({ recoveryState: { phase: "recovering", reason: "unreachable" } });

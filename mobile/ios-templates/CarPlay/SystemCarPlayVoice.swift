@@ -12,7 +12,7 @@ protocol CarPlayVoice: AnyObject {
     func speak(_ text: String) async
     /// Records one utterance and returns what was heard, or nil when nothing was.
     func listen(timeout: TimeInterval) async -> String?
-    /// Cancels speech and recording.
+    /// Cancels speech and recording and releases the audio session.
     func stop()
 }
 
@@ -112,6 +112,9 @@ final class SystemCarPlayVoice: NSObject, CarPlayVoice, AVSpeechSynthesizerDeleg
         synthesizer.stopSpeaking(at: .immediate)
         finishListening()
         resolveSpeech()
+        // CarPlay voice apps may hold the audio session only while voice is in use; deactivating
+        // hands the route back to whatever the car was playing.
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     private func activateSession() {

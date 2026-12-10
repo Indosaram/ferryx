@@ -26,6 +26,7 @@ pub mod slack_turn;
 #[cfg(feature = "hub-slack")]
 pub mod slack_web;
 pub mod slash;
+pub mod telegram;
 pub mod transcript;
 #[cfg(feature = "hub-slack")]
 pub mod turn_approval;

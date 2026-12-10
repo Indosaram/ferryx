@@ -25,9 +25,10 @@
 //! releases the claim. Otherwise it is the final check before the transmit, and nothing
 //! confirms again after the transmit, except when the transport proves nothing left this hub
 //! or was typed: a missing receipt capability ([`Delivery::Unsupported`], a degraded hold) or
-//! a refusal whose code proves nothing was typed ([`Delivery::Refused`], an owner hold; see
+//! a refusal whose code proves nothing was typed ([`Delivery::Refused`]; see
 //! [`crate::agent_control::PRE_WRITE_REFUSALS`]). That claim is released like a hold before
-//! transmission. A store error after the claim and before the transmit holds the goal
+//! transmission. A busy pane's refusal is resent as a new intent after a delay, a bounded
+//! number of times ([`SEND_REFUSED_RETRY`]); any other refusal is an owner hold. A store error after the claim and before the transmit holds the goal
 //! ([`DISPATCH_FAILED`]) and releases the claim the same way, so no row stays `claimed`. A
 //! released claim is never transmitted. A claim left behind by a dispatcher that
 //! stopped (crash, `hub stop`) cannot be proven untransmitted, so [`Dispatcher::run`] first
@@ -103,6 +104,18 @@ pub const LEGACY_WORKSPACE_LAUNCH_FAILURE: &str =
 /// How often [`Dispatcher::run`] looks for configuration launch failures to retry.
 pub const CONFIG_RETRY_SWEEP: Duration = Duration::from_secs(60);
 pub const SEND_REFUSED: &str = "SEND_REFUSED";
+/// A busy-pane refusal ([`BUSY_PANE_REFUSAL`]) the hub did not revoke itself: nothing was
+/// typed, the goal went back to `ready` with a new intent, and that intent is not claimed
+/// before [`REFUSED_RETRY_DELAY`] has passed. The detail reads `SEND_REFUSED_RETRY n/5: ...`.
+pub const SEND_REFUSED_RETRY: &str = "SEND_REFUSED_RETRY";
+/// The pre-write refusal of a pane a person (or a raw write) just touched. When the hub's own
+/// typing fence still passes for the request, the owner did not revoke it: the pane was busy.
+pub const BUSY_PANE_REFUSAL: &str = "CONTROL_CONFLICT";
+/// Least time between a busy-pane refusal and the claim of its resend.
+pub const REFUSED_RETRY_DELAY: Duration = Duration::from_secs(90);
+/// Most busy-pane refusals of one goal revision that are resent automatically; the next one
+/// holds the goal for the owner.
+pub const REFUSED_RETRY_LIMIT: u32 = 5;
 pub const LANE_PAUSED: &str = "LANE_PAUSED";
 /// A store error after the claim and before the transmit; nothing was sent.
 pub const DISPATCH_FAILED: &str = "DISPATCH_FAILED";
@@ -118,6 +131,55 @@ pub const PTY_RUN_LOST: &str = "PTY_RUN_LOST";
 /// the setup is enough for a retry to launch.
 fn is_config_error(error: &HubError) -> bool {
     matches!(error, HubError::Config(_)) || error.to_string().starts_with(AGENT_LAUNCH_UNAVAILABLE)
+}
+
+/// The `hub_meta` key of a goal's busy-pane refusal record.
+fn refused_retry_key(goal_id: &str) -> String {
+    format!("supervisor.refused_retry.{goal_id}")
+}
+
+/// A goal's busy-pane refusals at one revision (`hub_meta`, JSON
+/// `{"revision":r,"count":n,"notBeforeMs":t}`): durable, so the delay and the limit survive a
+/// restart without a schema change. A record of another revision counts nothing: an owner
+/// hold or correction bumps the revision and starts the count again.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RefusedRetry {
+    pub revision: i64,
+    pub count: u32,
+    /// Unix milliseconds before which the resend is not claimed.
+    pub not_before_ms: i64,
+}
+
+/// The refusal record of `goal_id`, or `None` when it has none. An unreadable record is
+/// logged and counts as none: it can only shorten a wait, never type twice (a refusal typed
+/// nothing).
+pub(crate) async fn refused_retry_of(
+    conn: &mut sqlx::SqliteConnection,
+    goal_id: &str,
+) -> Result<Option<RefusedRetry>, SupervisorError> {
+    let stored: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+        .bind(refused_retry_key(goal_id))
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(stored.and_then(|text| match serde_json::from_str(&text) {
+        Ok(record) => Some(record),
+        Err(error) => {
+            tracing::warn!(goal_id, %error, "a busy-pane refusal record is unreadable; it counts as none");
+            None
+        }
+    }))
+}
+
+/// Busy-pane refusals of `goal_id` already counted at `revision`.
+fn refusals_at(record: Option<&RefusedRetry>, revision: i64) -> u32 {
+    record
+        .filter(|record| record.revision == revision)
+        .map_or(0, |record| record.count)
+}
+
+fn epoch_ms(at: chrono::DateTime<chrono::Utc>) -> i64 {
+    at.timestamp_millis()
 }
 
 /// The daemon's dispatcher wake, shared by every in-process admission.
@@ -609,6 +671,11 @@ impl Dispatcher {
         if goal.run_state != RunState::Ready || goal.revision != dispatch.goal_revision {
             return Ok(skipped(request_id, "REVISION_CONFLICT"));
         }
+        // The resend of a busy-pane refusal waits out its delay; the record is durable, so a
+        // restart does not shorten it. Nothing is written: the intent stays `ready`.
+        if self.refused_retry_waiting(&goal).await? {
+            return Ok(skipped(request_id, SEND_REFUSED_RETRY));
+        }
         // An upgrade not cut over yet, or a rollback: nothing is held, launched or sent, and
         // the intent stays `ready` for the next cutover (the claim refuses it as well).
         if !super::cutover::unified_open_for(&self.pool, &goal.supervisor_id).await? {
@@ -861,6 +928,17 @@ impl Dispatcher {
         Ok(None)
     }
 
+    /// Whether the goal's busy-pane refusal at its current revision is still inside
+    /// [`REFUSED_RETRY_DELAY`].
+    async fn refused_retry_waiting(&self, goal: &SupervisorGoal) -> Result<bool, SupervisorError> {
+        let mut conn = self.pool.acquire().await?;
+        let record = refused_retry_of(&mut conn, &goal.goal_id).await?;
+        Ok(record.is_some_and(|record| {
+            record.revision == goal.revision
+                && epoch_ms(chrono::Utc::now()) < record.not_before_ms
+        }))
+    }
+
     /// A person's lane pause gates unsent work. Unreadable counts as paused.
     async fn lane_paused(&self, goal: &SupervisorGoal) -> bool {
         match crate::lanes::pause::is_paused(&self.pool, &goal.lane_key).await {
@@ -894,7 +972,15 @@ impl Dispatcher {
                 self.hold_claimed(claimed, RunState::Degraded, detail).await?,
             ));
         };
-        let cwd = match crate::lanes::worktree::create(&self.pool, &goal.lane_key, &cwd).await {
+        // A cron goal's worker fixes the job's live checkout, the one its verifier's run-now
+        // executes; a task-owned worktree would leave the fix where the job never runs.
+        let live_checkout = super::system_work::is_cron_goal(&self.pool, &goal.goal_id).await?;
+        let tree = if live_checkout {
+            Ok(None)
+        } else {
+            crate::lanes::worktree::create(&self.pool, &goal.lane_key, &cwd).await
+        };
+        let cwd = match tree {
             Ok(Some(tree)) => tree,
             Ok(None) => cwd,
             Err(error) => {
@@ -1075,12 +1161,147 @@ impl Dispatcher {
         Ok(skipped(&claimed.request_id, SUPERVISOR_NOT_HOLDER))
     }
 
+    /// A busy-pane refusal ([`BUSY_PANE_REFUSAL`]) of a request the owner did not revoke:
+    /// nothing was typed, so a resend cannot duplicate the instruction. Up to
+    /// [`REFUSED_RETRY_LIMIT`] refusals per goal revision, in one write transaction: the goal
+    /// goes back from `dispatching` to `ready` (same revision) with detail
+    /// `SEND_REFUSED_RETRY n/5`, the claim is `released`, a new intent with the same
+    /// instruction and a new request id is written at the binding's current generation (as the
+    /// owner's resend does, `request::requeue_unsent`), and the refusal record is counted with
+    /// its not-before time ([`REFUSED_RETRY_DELAY`]); [`Self::dispatch_one`] does not claim the
+    /// new intent before then. The refusal past the limit, a goal that moved meanwhile, or a
+    /// standby hub falls back to the owner hold ([`Self::hold_claimed`]) with the refusal count.
+    async fn retry_refused(
+        &self,
+        sent: &Dispatch,
+        code: &str,
+    ) -> Result<DispatchResult, SupervisorError> {
+        let now = chrono::Utc::now();
+        let mut tx = self.pool.begin_write().await?;
+        let prior = refused_retry_of(&mut tx, &sent.goal_id).await?;
+        let attempt = refusals_at(prior.as_ref(), sent.goal_revision) + 1;
+        let hold_detail = |why: &str| {
+            format!(
+                "{SEND_REFUSED}: {code}; nothing was typed for {} (refusal {attempt} at revision {}{why}), the owner decides whether to send it again",
+                sent.request_id, sent.goal_revision
+            )
+        };
+        if attempt > REFUSED_RETRY_LIMIT {
+            drop(tx);
+            let why = format!("; all {REFUSED_RETRY_LIMIT} automatic resends were refused");
+            return self
+                .hold_claimed(sent, RunState::AwaitingOwner, hold_detail(&why))
+                .await;
+        }
+        if !crate::holder::is_holder_now() {
+            drop(tx);
+            return self
+                .hold_claimed(sent, RunState::AwaitingOwner, hold_detail(""))
+                .await;
+        }
+        let not_before = now
+            + chrono::Duration::from_std(REFUSED_RETRY_DELAY)
+                .unwrap_or_else(|_| chrono::Duration::seconds(90));
+        let detail = format!(
+            "{SEND_REFUSED_RETRY} {attempt}/{REFUSED_RETRY_LIMIT}: {code}; nothing was typed for {}, the pane was busy; sent again with a new request after {}",
+            sent.request_id,
+            not_before.to_rfc3339()
+        );
+        let stamp = now.to_rfc3339();
+        let goal_back = sqlx::query(
+            "UPDATE supervisor_goals SET run_state = 'ready', state_detail = ?, updated_at = ?
+             WHERE goal_id = ? AND run_state = 'dispatching' AND revision = ?",
+        )
+        .bind(&detail)
+        .bind(&stamp)
+        .bind(&sent.goal_id)
+        .bind(sent.goal_revision)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if !goal_back {
+            // An owner hold or correction moved the goal first: only the release applies.
+            drop(tx);
+            return self
+                .hold_claimed(sent, RunState::AwaitingOwner, hold_detail(""))
+                .await;
+        }
+        let released = sqlx::query(
+            "UPDATE supervisor_dispatches SET state = 'released', updated_at = ?
+             WHERE id = ? AND state = 'claimed'",
+        )
+        .bind(&stamp)
+        .bind(sent.id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM supervisor_dispatches WHERE goal_id = ? AND state = 'ready')",
+        )
+        .bind(&sent.goal_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !released || pending {
+            // The claim is not ours any more, or an intent already waits: nothing is resent
+            // from here.
+            drop(tx);
+            return self
+                .hold_claimed(sent, RunState::AwaitingOwner, hold_detail(""))
+                .await;
+        }
+        let generation = super::require_binding(&mut tx, &sent.goal_id)
+            .await?
+            .generation;
+        let resend = super::insert_dispatch(
+            &mut tx,
+            &sent.goal_id,
+            sent.goal_revision,
+            generation,
+            &sent.instruction,
+            &stamp,
+        )
+        .await?;
+        let record = RefusedRetry {
+            revision: sent.goal_revision,
+            count: attempt,
+            not_before_ms: epoch_ms(not_before),
+        };
+        let value = serde_json::to_string(&record)
+            .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+        sqlx::query(
+            "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(refused_retry_key(&sent.goal_id))
+        .bind(value)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        super::changes::announce(&sent.goal_id);
+        tracing::info!(
+            request_id = %sent.request_id,
+            resend = %resend.request_id,
+            attempt,
+            "a busy pane refused the dispatch before typing; it is sent again after the delay"
+        );
+        Ok(DispatchResult::Released {
+            request_id: sent.request_id.clone(),
+            code: SEND_REFUSED_RETRY.to_owned(),
+            why: detail,
+        })
+    }
+
     /// Records what the transmission produced, each stage as its own receipt.
     ///
     /// - Nothing sent ([`Delivery::Unsupported`]: no causal observer for this worker) holds the
     ///   goal degraded with the capability code and releases the claim.
-    /// - Nothing typed ([`Delivery::Refused`]) holds the goal for the owner and releases the
-    ///   claim; it is never resent on its own.
+    /// - Nothing typed ([`Delivery::Refused`]) releases the claim. A busy pane
+    ///   ([`BUSY_PANE_REFUSAL`] for a request the hub's typing fence did not revoke) is resent
+    ///   with a new request id after [`REFUSED_RETRY_DELAY`], up to [`REFUSED_RETRY_LIMIT`]
+    ///   times per goal revision ([`Self::retry_refused`]); every other refusal, and the one past
+    ///   the limit, holds the goal for the owner.
     /// - A start receipt naming this request and the bound session records accepted, started
     ///   with the target's run id and the goal's move to running in one transaction. If that
     ///   fails, the dispatch is uncertain ([`START_NOT_RECORDED`]). The settle of that same run
@@ -1115,10 +1336,23 @@ impl Dispatcher {
             Delivery::Refused { code } if code == SUPERVISOR_NOT_HOLDER => {
                 self.requeue_not_holder(sent).await
             }
+            // A busy pane, not the owner: the hub's own typing fence still passes for this
+            // request, so no pause, cancel or correction revoked it.
+            Delivery::Refused { code }
+                if code == BUSY_PANE_REFUSAL
+                    && super::delivery::check_before_typing(&sent.request_id).is_ok() =>
+            {
+                self.retry_refused(sent, &code).await
+            }
             Delivery::Refused { code } => {
+                let refusals = {
+                    let mut conn = self.pool.acquire().await?;
+                    let record = refused_retry_of(&mut conn, &sent.goal_id).await?;
+                    refusals_at(record.as_ref(), sent.goal_revision) + 1
+                };
                 let detail = format!(
-                    "{SEND_REFUSED}: {code}; nothing was typed for {}, the owner decides whether to send it again",
-                    sent.request_id
+                    "{SEND_REFUSED}: {code}; nothing was typed for {} (refusal {refusals} at revision {}), the owner decides whether to send it again",
+                    sent.request_id, sent.goal_revision
                 );
                 self.hold_claimed(sent, RunState::AwaitingOwner, detail).await
             }
@@ -1172,6 +1406,14 @@ impl Dispatcher {
             &receipt.session_id,
         )
         .await?;
+        // A started run ends the busy-pane refusal streak: a later refusal counts from one.
+        if let Err(error) = sqlx::query("DELETE FROM hub_meta WHERE key = ?")
+            .bind(refused_retry_key(&sent.goal_id))
+            .execute(&self.pool)
+            .await
+        {
+            tracing::debug!(%error, goal_id = %sent.goal_id, "the busy-pane refusal record was not cleared");
+        }
         if let Err(error) = crate::lanes::state::transition(
             &self.pool,
             &goal.lane_key,

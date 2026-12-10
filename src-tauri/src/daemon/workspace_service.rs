@@ -31,6 +31,8 @@ pub struct DaemonWorkspaceService {
 
     pub(crate) project_reads: std::sync::Arc<tokio::sync::Semaphore>,
     pub(crate) project_mutations: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Set by [`Self::load`] while catalog rows still carry their persisted availability.
+    boot_scan_pending: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) transaction_probe: TransactionProbe,
 }
@@ -38,8 +40,51 @@ pub struct DaemonWorkspaceService {
 #[cfg(test)]
 type TransactionProbe = parking_lot::RwLock<Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>>;
 
+/// Availability of one catalog row from its root on disk, and the manager to publish in the
+/// mirror registry when the row is mirror-exposed and ready. Runs `git rev-parse` for mirror
+/// rows, so it is blocking work.
+fn probe_catalog_row(row: &CatalogRow) -> (Availability, Option<WorktreeManager>) {
+    match fs::metadata(&row.repo_root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Availability::Missing, None),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            (Availability::PermissionDenied, None)
+        }
+        Err(_) => (Availability::Invalid, None),
+        Ok(metadata) if !metadata.is_dir() => (Availability::Invalid, None),
+        Ok(_) if !row.mirror_exposed => match fs::read_dir(&row.repo_root) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                (Availability::PermissionDenied, None)
+            }
+            Err(_) => (Availability::Invalid, None),
+            Ok(_) if fs::canonicalize(&row.repo_root).ok().as_ref() == Some(&row.repo_root) => {
+                (Availability::Ready, None)
+            }
+            Ok(_) => (Availability::Invalid, None),
+        },
+        Ok(_) => match WorktreeManager::try_new(&row.repo_root) {
+            Ok(manager) if manager.repo_root() == row.repo_root => {
+                (Availability::Ready, Some(manager))
+            }
+            _ => (Availability::Invalid, None),
+        },
+    }
+}
+
 impl DaemonWorkspaceService {
+    /// Loads the catalog and resolves every row before returning (restart and test
+    /// constructors). The daemon boot calls [`Self::load`] instead and runs
+    /// [`Self::resolve_boot_availability`] once its listener is bound.
     pub(crate) fn new(registry: WorkspaceRegistry, catalog_path: PathBuf) -> Self {
+        let service = Self::load(registry, catalog_path);
+        service.resolve_boot_availability();
+        service
+    }
+
+    /// Loads the catalog without probing any workspace root: rows keep the availability they
+    /// were last persisted with and nothing is published to the mirror registry until
+    /// [`Self::resolve_boot_availability`] runs. Requests in between resolve managers from the
+    /// catalog row (`worktree_manager`), and inventory reads probe roots themselves.
+    pub(crate) fn load(registry: WorkspaceRegistry, catalog_path: PathBuf) -> Self {
         let mut catalog = workspace_catalog::load(&catalog_path);
         let journal = crate::remote::machine_operation_journal::MachineOperationJournal::open(
             catalog_path.with_file_name("machine-operations.v1.json"),
@@ -51,42 +96,9 @@ impl DaemonWorkspaceService {
                 }
             }
         }
-        if let Ok(catalog) = &mut catalog {
-            for (id, row) in &mut catalog.workspaces {
-                row.availability = match fs::metadata(&row.repo_root) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Availability::Missing,
-                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                        Availability::PermissionDenied
-                    }
-                    Err(_) => Availability::Invalid,
-                    Ok(metadata) if !metadata.is_dir() => Availability::Invalid,
-                    Ok(_) if !row.mirror_exposed => match fs::read_dir(&row.repo_root) {
-                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                            Availability::PermissionDenied
-                        }
-                        Err(_) => Availability::Invalid,
-                        Ok(_)
-                            if fs::canonicalize(&row.repo_root).ok().as_ref()
-                                == Some(&row.repo_root) =>
-                        {
-                            Availability::Ready
-                        }
-                        Ok(_) => Availability::Invalid,
-                    },
-                    Ok(_) => match WorktreeManager::try_new(&row.repo_root) {
-                        Ok(manager) if manager.repo_root() == row.repo_root => {
-                            // Machine-only entries are not exposed to the legacy mirror registry.
-                            if row.mirror_exposed {
-                                registry.publish(id.clone(), manager);
-                            }
-                            Availability::Ready
-                        }
-                        _ => Availability::Invalid,
-                    },
-                };
-            }
-        }
+        let boot_scan_pending = catalog.as_ref().is_ok_and(|c| !c.workspaces.is_empty());
         Self {
+            boot_scan_pending: std::sync::atomic::AtomicBool::new(boot_scan_pending),
             machine_events: std::sync::Arc::new(Default::default()),
             journal,
             sidebar: super::sidebar_snapshot::SidebarSnapshotStore::load(
@@ -105,6 +117,70 @@ impl DaemonWorkspaceService {
             worktree_gates: parking_lot::Mutex::new(Default::default()),
         }
     }
+    /// Whether [`Self::resolve_boot_availability`] still has rows to resolve.
+    pub(crate) fn boot_scan_pending(&self) -> bool {
+        self.boot_scan_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Probes every catalog row loaded by [`Self::load`] once and applies each result as it
+    /// lands. Probes hold no lock; a result is applied under the mutation gate only while the
+    /// row is still the one probed, so a registration or removal that raced the scan wins, and
+    /// a workspace a registration already published is left alone. Only mirror-exposed rows
+    /// reach the legacy mirror registry. Blocking: call it through `run_blocking`.
+    pub(crate) fn resolve_boot_availability(&self) {
+        if !self
+            .boot_scan_pending
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let rows: Vec<(String, CatalogRow)> = match &*self.catalog.lock() {
+            Ok(catalog) => catalog
+                .workspaces
+                .iter()
+                .map(|(id, row)| (id.clone(), row.clone()))
+                .collect(),
+            Err(_) => return,
+        };
+        let started = std::time::Instant::now();
+        let (mut ready, mut unavailable) = (0usize, 0usize);
+        for (id, probed) in rows {
+            let (availability, manager) = probe_catalog_row(&probed);
+            let _gate = self.mutation_gate.lock();
+            {
+                let mut state = self.catalog.lock();
+                let Ok(catalog) = state.as_mut() else {
+                    return;
+                };
+                let Some(row) = catalog.workspaces.get_mut(&id) else {
+                    continue;
+                };
+                if row.repo_root != probed.repo_root || row.mirror_exposed != probed.mirror_exposed
+                {
+                    continue;
+                }
+                if availability == Availability::Ready {
+                    ready += 1;
+                } else {
+                    unavailable += 1;
+                }
+                row.availability = availability;
+            }
+            if let Some(manager) = manager {
+                if !self.registry.contains(&id) {
+                    self.registry.publish(id, manager);
+                }
+            }
+        }
+        tracing::info!(
+            ready,
+            unavailable,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Boot workspace scan resolved the catalog"
+        );
+    }
+
     pub fn subscribe_worktree_changes(
         &self,
     ) -> tokio::sync::broadcast::Receiver<WorktreeCommittedChange> {
@@ -524,6 +600,87 @@ impl DaemonWorkspaceService {
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
+
+    /// The daemon boot loads 30 catalog workspaces without probing a root: no `git` runs and no
+    /// workspace reaches the mirror registry before the listener binds. The scan afterwards
+    /// resolves every row and publishes the mirror rows; a removal that raced the scan wins, and
+    /// a root that vanished while the daemon was down resolves to Missing.
+    #[tokio::test]
+    async fn boot_load_defers_the_workspace_scan_until_resolved() {
+        crate::ipc::run_blocking(|| {
+            let root = tempfile::tempdir().unwrap();
+            let home = fs::canonicalize(root.path()).unwrap();
+            let path = home.join("data/machine-workspaces.v1.json");
+            let mut catalog = Catalog::default();
+            for index in 0..30 {
+                let repo = home.join(format!("ws-{index}"));
+                fs::create_dir(&repo).unwrap();
+                if index % 3 == 0 {
+                    let status = std::process::Command::new("git")
+                        .args(["init", "--quiet"])
+                        .arg(&repo)
+                        .status()
+                        .unwrap();
+                    assert!(status.success());
+                }
+                // Persisted availability is stale on purpose: only the scan may change it.
+                catalog.workspaces.insert(
+                    format!("ws-{index}"),
+                    CatalogRow {
+                        repo_root: repo,
+                        mirror_exposed: index % 2 == 0,
+                        availability: Availability::Invalid,
+                    },
+                );
+            }
+            catalog.workspaces.insert(
+                "gone".into(),
+                CatalogRow {
+                    repo_root: home.join("gone"),
+                    mirror_exposed: true,
+                    availability: Availability::Ready,
+                },
+            );
+            workspace_catalog::persist(&path, &catalog).unwrap();
+
+            let registry = WorkspaceRegistry::new();
+            let started = std::time::Instant::now();
+            let service = DaemonWorkspaceService::load(registry.clone(), path.clone());
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed <= std::time::Duration::from_millis(50),
+                "loading 31 catalog workspaces took {elapsed:?}"
+            );
+            assert!(service.boot_scan_pending());
+            assert!(registry.list().is_empty(), "nothing is published before the scan");
+            let loaded = service.catalog().unwrap();
+            assert_eq!(loaded.workspaces["ws-0"].availability, Availability::Invalid);
+            assert_eq!(loaded.workspaces["gone"].availability, Availability::Ready);
+
+            service.unregister("ws-2").unwrap();
+            service.resolve_boot_availability();
+
+            assert!(!service.boot_scan_pending());
+            let resolved = service.catalog().unwrap();
+            for index in (0..30).filter(|index| *index != 2) {
+                let id = format!("ws-{index}");
+                assert_eq!(resolved.workspaces[&id].availability, Availability::Ready, "{id}");
+                assert_eq!(registry.contains(&id), index % 2 == 0, "{id} mirror publication");
+            }
+            assert!(!resolved.workspaces.contains_key("ws-2"));
+            assert!(!registry.contains("ws-2"), "a removal during the scan wins");
+            assert_eq!(resolved.workspaces["gone"].availability, Availability::Missing);
+            assert!(!registry.contains("gone"));
+            let revision = registry.revision();
+            service.resolve_boot_availability();
+            assert_eq!(registry.revision(), revision, "the scan runs once");
+            drop(service);
+            root.close().unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn unregister_removes_desktop_membership_and_revokes_worktree_access() {

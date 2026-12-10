@@ -24,6 +24,11 @@ pub fn install(control: Arc<dyn AgentControl>) {
     let _ = CONTROL.set(control);
 }
 
+/// The hub's agent control, once [`install`] gave it one.
+pub fn control() -> Option<&'static Arc<dyn AgentControl>> {
+    CONTROL.get()
+}
+
 /// One live agent pane, read from an `agents.list` entry.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct LiveSession {

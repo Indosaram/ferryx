@@ -54,6 +54,7 @@ import {
 } from "../lib/tauri";
 import { currentWindowLabel } from "../lib/windowIdentity";
 import { decodeBase64 } from "../lib/terminalOutput";
+import { terminalEventBus } from "../lib/terminalEvents";
 import { useExternalInputOwner, useNativeTerminalVisibilityState } from "../lib/nativeTerminalVisibility";
 import { classifyNativeTerminalAttachError } from "../lib/nativeTerminalAttachPolicy";
 import { isPairedWorkspaceId, isRemoteWorkspaceId, pasteClipboardImageLocally, pasteClipboardImageToRemote, uploadDroppedFilesToRemote, cancelRemoteDropUpload, quoteRemotePath } from "../lib/remoteProject";
@@ -760,6 +761,20 @@ export function NativeTerminalPane({
       ? (session.backendSessionId ?? null)
       : (sessionId ?? null);
   const paneIdentity = session?.id ?? sessionId;
+  // Native QA receipts observe this pane's live output in JS. Only a session with an output
+  // listener gets a byte-carrying daemon pump, so a QA run keeps one on the pane's session.
+  useEffect(() => {
+    if (!targetSessionId) return;
+    let release: (() => void) | null = null;
+    let cancelled = false;
+    void nativeQaEnabled().then((enabled) => {
+      if (enabled && !cancelled) release = terminalEventBus.subscribeOutput(targetSessionId, () => undefined, false);
+    }, () => undefined);
+    return () => {
+      cancelled = true;
+      release?.();
+    };
+  }, [targetSessionId]);
   const copyModeGridRef = useRef<CopyModeGridSize>({ cols: 80, rows: 24 });
   const copyMode = useTerminalCopyMode(targetSessionId, copyModeGridRef);
   const copyModeActiveRef = copyMode.activeRef;
@@ -3095,6 +3110,9 @@ export function NativeTerminalPane({
     let pendingGeometry: GeometryState | null = null;
     let isAttached = false;
     let presentationFrame: number | null = null;
+    // ResizeObserver can fire many times before the next paint; one frame per pane measures and
+    // reports the latest geometry once.
+    let resizeFrame: number | null = null;
     // `presented: false` without `renderDeferred` is retried on the next frames, then with a
     // bounded backoff, then left to a user retry so a surface that never presents cannot spin.
     let unpresentedRetries = 0;
@@ -3128,6 +3146,14 @@ export function NativeTerminalPane({
           currentOwner.sessionId !== targetSessionId || currentOwner.bindingKey !== bindingKey) return;
       const dispatchedTuple = getDurableNativeBinding(targetSessionId);
       if (!dispatchedTuple) return;
+      // The QA recovery snapshot measures the pane again, so it is only taken for geometry that
+      // is actually sent, never for a measurement the dedupe drops.
+      if (currentOwner.live) {
+        const snapshot = writeCurrentNativeSnapshot();
+        if (snapshot && matchesAttachTuple(snapshot.attachTuple, dispatchedTuple)) {
+          void writeNativeRecoverySnapshot(snapshot).catch(() => {});
+        }
+      }
       const presentationReceipt: NativeTerminalPresentationReceipt | null =
         paneIdentity !== undefined ? dispatchedTuple : null;
       if (presentationFrame !== null) {
@@ -3352,14 +3378,6 @@ export function NativeTerminalPane({
 
     const reportBounds = () => {
       if (!isSubscribed || !isAttached) return;
-      const currentOwner = attachmentOwnerRef.current;
-      const currentTuple = getDurableNativeBinding(targetSessionId);
-      if (currentOwner?.live && currentOwner.sessionId === targetSessionId && currentTuple) {
-        const snapshot = writeCurrentNativeSnapshot();
-        if (snapshot && matchesAttachTuple(snapshot.attachTuple, currentTuple)) {
-          void writeNativeRecoverySnapshot(snapshot).catch(() => {});
-        }
-      }
       const currentGeometry = measureGeometry();
 
       if (!currentGeometry) {
@@ -3745,13 +3763,16 @@ export function NativeTerminalPane({
 
     if (typeof ResizeObserver !== "undefined" && !observer) {
       observer = new ResizeObserver(() => {
-        if (isAttached) {
-          reportBounds();
-        } else {
-          if (!inFlightAttempt && !retryTimer) {
+        if (resizeFrame !== null) return;
+        resizeFrame = requestAnimationFrame(() => {
+          resizeFrame = null;
+          if (!isSubscribed) return;
+          if (isAttached) {
+            reportBounds();
+          } else if (!inFlightAttempt && !retryTimer) {
             void attemptAttach(0);
           }
-        }
+        });
       });
       observer.observe(element);
     }
@@ -3820,6 +3841,10 @@ export function NativeTerminalPane({
       }
       if (presentationFrame !== null) {
         cancelAnimationFrame(presentationFrame);
+      }
+      if (resizeFrame !== null) {
+        cancelAnimationFrame(resizeFrame);
+        resizeFrame = null;
       }
       if (unpresentedTimer !== null) {
         clearTimeout(unpresentedTimer);

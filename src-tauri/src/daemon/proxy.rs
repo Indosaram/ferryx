@@ -413,6 +413,7 @@ impl LegacyPeer {
         let attach_req = DaemonRequest::Attach {
             session_id: session_id.to_string(),
             after_sequence,
+            control_only: false,
         };
         let mut req_json = serde_json::to_string(&attach_req).map_err(|e| e.to_string())?;
         req_json.push('\n');
@@ -564,6 +565,7 @@ impl LegacyPeer {
         let attach_req = DaemonRequest::Attach {
             session_id: session_id.to_string(),
             after_sequence,
+            control_only: false,
         };
         let mut req_json = serde_json::to_string(&attach_req).map_err(|e| e.to_string())?;
         req_json.push('\n');
@@ -714,6 +716,7 @@ impl LegacyPeer {
         let request = DaemonRequest::Attach {
             session_id: id.into(),
             after_sequence: None,
+            control_only: false,
         };
         let mut wire = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
         wire.push(b'\n');

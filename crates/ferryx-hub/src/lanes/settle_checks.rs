@@ -17,6 +17,10 @@ pub(crate) async fn live_reasons(
     let mut reasons = if target.cwd.trim().is_empty() {
         // A lane with no working directory has no worktree to check.
         Vec::new()
+    } else if crate::supervisor::system_work::is_cron_lane(pool, target.key).await? {
+        // A cron goal fixes the job's live checkout under an edit-and-test grant: its edit
+        // stays uncommitted and unpushed by design, and the job's verified run decides done.
+        Vec::new()
     } else {
         worktree_reasons(pool, target.key, target.cwd).await?
     };

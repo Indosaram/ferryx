@@ -222,6 +222,46 @@ describe("browser viewport coordinator lifetime and occlusion", () => {
     expect(visibilityValues(setVisible.mock.calls)).toEqual([true, false, true]);
   });
 
+  it("sends nothing for a repeated reveal at the acknowledged frame", async () => {
+    const { ipc, setBounds, setVisible } = createImmediateIpc();
+    const coordinator = createBrowserViewportCoordinator(ipc);
+    const handle = coordinator.claim("browser-1", "split");
+
+    await expect(handle.syncBoundsAndShow(rect(0))).resolves.toBe(true);
+    await expect(handle.syncBoundsAndShow(rect(0))).resolves.toBe(true);
+    await expect(handle.syncBoundsAndShow(rect(0))).resolves.toBe(true);
+    expect(setBounds).toHaveBeenCalledTimes(1);
+    expect(visibilityValues(setVisible.mock.calls)).toEqual([true]);
+
+    // A moved frame sends only the bounds; the surface is already on screen.
+    await expect(handle.syncBoundsAndShow(rect(10))).resolves.toBe(true);
+    expect(setBounds).toHaveBeenCalledTimes(2);
+    expect(visibilityValues(setVisible.mock.calls)).toEqual([true]);
+  });
+
+  it("forgets the acknowledged frame after a hide, a failure or a new claim", async () => {
+    const { ipc, setBounds, setVisible } = createImmediateIpc();
+    const coordinator = createBrowserViewportCoordinator(ipc);
+    const first = coordinator.claim("browser-1", "split");
+    await first.syncBoundsAndShow(rect(0));
+
+    await first.hide();
+    await first.syncBoundsAndShow(rect(0));
+    expect(setBounds).toHaveBeenCalledTimes(2);
+    expect(visibilityValues(setVisible.mock.calls)).toEqual([true, false, true]);
+
+    setBounds.mockRejectedValueOnce({ code: "WEBVIEW_NOT_FOUND" });
+    await expect(first.syncBoundsAndShow(rect(5))).resolves.toBe(false);
+    await expect(first.syncBoundsAndShow(rect(5))).resolves.toBe(true);
+    expect(setBounds).toHaveBeenCalledTimes(4);
+    expect(visibilityValues(setVisible.mock.calls)).toEqual([true, false, true, true]);
+
+    const second = coordinator.claim("browser-1", "fullscreen");
+    await second.syncBoundsAndShow(rect(5));
+    expect(setBounds).toHaveBeenCalledTimes(5);
+    expect(visibilityValues(setVisible.mock.calls)).toEqual([true, false, true, true, true]);
+  });
+
   it("reports which operation failed and never reveals after a bounds failure", async () => {
     const { ipc, bounds, visible } = createControlledIpc();
     const coordinator = createBrowserViewportCoordinator(ipc);

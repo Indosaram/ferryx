@@ -24,6 +24,13 @@ pub fn named_profile_dir(root: &Path, profile_id: &str) -> PathBuf {
     root.join("browser-profiles").join(profile_id)
 }
 
+/// The WebView2 data folder of private system-webview tabs on Windows. InPrivate stores no site
+/// data there; the folder only gives private tabs their own environment and browser args.
+#[cfg(any(target_os = "windows", test))]
+pub fn private_webview_dir(root: &Path) -> PathBuf {
+    root.join("browser-private-webview")
+}
+
 /// A profile's Chromium engine user data.
 pub fn cef_profile_dir(root: &Path, profile_id: &str) -> PathBuf {
     root.join("browser-cef").join(profile_id)
@@ -82,12 +89,15 @@ mod tests {
         assert_eq!(resolved, root);
         assert_eq!(named_profile_dir(&resolved, "work"), root.join("browser-profiles").join("work"));
         assert_eq!(cef_profile_dir(&resolved, "default"), root.join("browser-cef").join("default"));
+        assert_eq!(private_webview_dir(&resolved), root.join("browser-private-webview"));
+        assert_ne!(Some(private_webview_dir(&resolved)), shared_webview_dir(value.as_deref()));
         assert_eq!(shared_webview_dir(value.as_deref()), Some(root.join("webview")));
         assert_eq!(window_state_file(value.as_deref()), Some(root.join(".window-state.json")));
         for dir in [
             named_profile_dir(&resolved, "work"),
             cef_profile_dir(&resolved, "default"),
             shared_webview_dir(value.as_deref()).expect("webview dir"),
+            private_webview_dir(&resolved),
         ] {
             assert!(dir.starts_with(&root), "{} escapes the isolated root", dir.display());
         }

@@ -196,6 +196,35 @@ export function isIdentityCorrection(
     && provider?.launcher === "mhc";
 }
 
+/// The agent family a name belongs to for identity tracking. `omo` and `maho` share the `mhc`
+/// launcher (their relabel is `isIdentityCorrection`'s job), and cursor's launcher is reported as
+/// `cursor-agent` or `agent`.
+function agentFamily(agentType: string | null | undefined): string {
+  const normalized = normalizeAgentType(agentType);
+  if (normalized === "omo" || normalized === "maho") return "mhc";
+  if (normalized === "cursor-agent" || normalized === "agent") return "cursor";
+  return normalized;
+}
+
+/// True when a process-proven identity names a different agent than the one the pane latched.
+///
+/// A pane is not bound to its first agent: `claude` can quit and `codex` start in it. Only the
+/// daemon's settled identity (`authoritativeIdentity`) is trusted to say so (the caller checks),
+/// and a change inside one family is not a replacement.
+export function isAgentReplacement(previous: string | null, next: string | null): boolean {
+  const nextFamily = agentFamily(next);
+  if (!nextFamily) return false;
+  const previousFamily = agentFamily(previous);
+  return previousFamily !== "" && previousFamily !== nextFamily;
+}
+
+/// Engines report their own name, not the agent running on top of them (mirrors
+/// `agent_detect::is_engine_owned_identity` in the backend).
+export function isEngineAgentType(agentType: string | null | undefined): boolean {
+  const normalized = normalizeAgentType(agentType);
+  return normalized === "omo" || normalized === "pi" || normalized === "ferryx-extension";
+}
+
 export function isResumableTuiAgent(value: unknown): value is ResumableTuiAgent {
   return typeof value === "string" && normalizeAgentType(value) in RESUME_BUILDERS;
 }

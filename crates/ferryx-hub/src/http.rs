@@ -128,14 +128,24 @@ async fn supervisor_usage(
     }
 }
 
-async fn ready() -> Json<Value> {
+async fn ready(State(state): State<HttpState>) -> Json<Value> {
     let sample = std::ffi::CString::new("/")
         .ok()
         .and_then(|path| crate::readiness::disk_sample(&path));
     let (total, free) = sample.unzip();
+    let disk = classify_disk_pressure(total, free);
+    // `ok` stays the serving probe; `status` also counts pipelines that never complete.
+    let liveness = crate::readiness::liveness(&state.pool, chrono::Utc::now()).await;
+    let status = if disk == "ok" && liveness.is_empty() {
+        "ok"
+    } else {
+        "degraded"
+    };
     Json(json!({
         "ok": true,
-        "disk": classify_disk_pressure(total, free)
+        "status": status,
+        "disk": disk,
+        "liveness": liveness
     }))
 }
 

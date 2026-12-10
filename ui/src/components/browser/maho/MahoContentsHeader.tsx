@@ -1,12 +1,14 @@
 // Port of Maho's per-pane contents header
 // (`maho-chromium/browser/ui/views/frame/maho_contents_header_view.{h,cc}`): a 24dp strip
 // on the Space surface above each page, with back / forward / reload, the host (Maho's
-// only address entry, which opens the Command Bar) and copy URL. Geometry is in `maho.css`.
+// only address entry, which opens the Command Bar, led by the connection marker as in
+// Chrome's omnibox) and copy URL. Geometry is in `maho.css`.
 
 import { ChevronLeft, ChevronRight, Link, RotateCw } from "lucide-react";
 import type { ReactNode } from "react";
 
 import type { BrowserStoreTab } from "../../../state/browserStore";
+import { UrlSecurityIcon, useUrlSecurity } from "../UrlSecurityIcon";
 
 export const MAHO_SEARCH_PLACEHOLDER = "Search or Enter URL...";
 
@@ -46,6 +48,8 @@ export function MahoContentsHeader({
 }: MahoContentsHeaderProps) {
   const host = mahoHeaderHostText(tab?.url);
   const hasPage = Boolean(tab && tab.url && tab.url !== "about:blank");
+  const security = useUrlSecurity(tab?.url ?? "", tab?.browserId);
+  const address = security ? `${host}, ${security.label}` : host;
 
   return (
     <div
@@ -89,11 +93,12 @@ export function MahoContentsHeader({
       <button
         type="button"
         className="maho-contents-header__host"
-        aria-label={`Address: ${host}. Press Enter to edit`}
+        aria-label={`Address: ${address}. Press Enter to edit`}
         title={hasPage && tab ? tab.url : host}
         onClick={onOpenAddress}
       >
-        {host}
+        {tab ? <UrlSecurityIcon url={tab.url} browserId={tab.browserId} /> : null}
+        <span className="maho-contents-header__host-text">{host}</span>
       </button>
       <span className="maho-contents-header__spacer" />
       <button

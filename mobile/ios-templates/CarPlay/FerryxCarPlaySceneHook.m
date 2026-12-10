@@ -18,8 +18,10 @@ typedef id (*FerryxSceneConfigurationFn)(id, SEL, UIApplication *, UISceneSessio
 static id FerryxConfigurationForConnecting(id self, SEL _cmd, UIApplication *application,
                                            UISceneSession *session, UISceneConnectionOptions *options) {
   if ([session.role isEqualToString:CPTemplateApplicationSceneSessionRoleApplication]) {
-    UISceneConfiguration *configuration =
-        [UISceneConfiguration configurationWithName:nil sessionRole:session.role];
+    // UIKit fills `session.configuration` from the Info.plist entry for the role before asking.
+    // A configuration built with a nil name matches no `UISceneConfigurationName`, so it carries
+    // no delegate class and the request used to fall through to tao's `TaoSceneDelegate`.
+    UISceneConfiguration *configuration = session.configuration;
     // Non-nil only when the Info.plist declares a CarPlay scene; otherwise tao keeps the role.
     if (configuration.delegateClass != Nil) return configuration;
   }
@@ -38,12 +40,14 @@ static void FerryxInstallSceneHook(void) {
 }
 
 // tao registers its `AppDelegate` class while starting the app, after images load, so the hook is
-// installed on the first launch notification instead of at load time. CarPlay sessions connect
-// when a car connects, never at launch, so this is early enough for the only role it rewrites.
+// installed on the launch notification instead of at load time. CarPlay can launch the app on the
+// car screen alone, and UIKit asks for that scene's configuration right after launch finishes, so
+// the observer runs synchronously on the posting thread (nil queue): a block queued for a later
+// turn of the main loop could miss that first request.
 __attribute__((constructor)) static void FerryxCarPlaySceneHookInstall(void) {
   [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
                                                     object:nil
-                                                     queue:[NSOperationQueue mainQueue]
+                                                     queue:nil
                                                  usingBlock:^(__unused NSNotification *note) {
                                                    FerryxInstallSceneHook();
                                                  }];
