@@ -1535,7 +1535,8 @@ async fn a_remote_run_is_never_checked_against_the_local_checkout() {
     )
     .await
     .unwrap();
-    // With no paired-host transport nothing passes: git is unknown and each check fails typed.
+    // With no paired-host transport nothing passes: git is unknown and each check fails with
+    // the transport's typed refusal.
     assert!(
         bundle
             .items
@@ -1550,7 +1551,9 @@ async fn a_remote_run_is_never_checked_against_the_local_checkout() {
         bundle
             .items
             .iter()
-            .any(|item| item.reference == "sig:req:r1" && item.detail.contains(REMOTE_CHECK_UNAVAILABLE)),
+            .any(|item| item.reference == "sig:req:r1"
+                && item.passed == Some(false)
+                && item.detail.contains(crate::agent_control::PAIRED_HOST_CAPABILITY_UNAVAILABLE)),
         "{:?}",
         bundle.items
     );
