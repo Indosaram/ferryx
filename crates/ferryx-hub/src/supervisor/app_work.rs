@@ -3263,4 +3263,115 @@ mod tests {
             .unwrap();
         assert_eq!(status, "answered");
     }
+    fn refusal(requirements: &[&str], checks: &[Value]) -> WorkToolRejection {
+        let requirements: Vec<String> = requirements.iter().map(|text| (*text).to_owned()).collect();
+        requirements_from_call(&requirements, checks, MissingCheck::Refuse)
+            .expect_err("the submit is refused")
+    }
+
+    /// A requirement with only prose has nothing Ferryx can run: the submit is refused at
+    /// admission with the requirement named and the accepted forms, so the model fixes it in
+    /// the same turn.
+    #[test]
+    fn a_prose_only_requirement_is_refused_at_admission() {
+        let refused = refusal(&["the README is clearer"], &[]);
+        assert_eq!(refused.code, SUPERVISOR_CHECK_INVALID);
+        assert!(refused.message.contains("r1 (the README is clearer)"), "{}", refused.message);
+        assert!(refused.message.contains(crate::lanes::checks::CHECK_SYNTAX), "{}", refused.message);
+    }
+
+    /// A check the worker could satisfy by writing a file is refused, inline or in `checks`.
+    #[test]
+    fn an_agent_creatable_check_is_refused_at_admission() {
+        let inline = refusal(&["the build is done | check: file done.txt"], &[]);
+        assert_eq!(inline.code, SUPERVISOR_CHECK_INVALID);
+        assert!(inline.message.contains("r1"), "{}", inline.message);
+        let typed = refusal(
+            &["tests pass", "the result is written"],
+            &[
+                json!({"kind": "command", "argv": ["cargo", "test"]}),
+                json!("file result.txt"),
+            ],
+        );
+        assert!(typed.message.contains("requirement r2"), "{}", typed.message);
+        let shell = refusal(&["tests pass"], &[json!({"kind": "command", "argv": ["sh", "-c", "cargo test"]})]);
+        assert!(shell.message.contains("shell"), "{}", shell.message);
+    }
+
+    /// Malformed checks say what is wrong: an unknown kind, a requirement number out of range,
+    /// two checks for one requirement.
+    #[test]
+    fn an_invalid_check_is_refused_at_admission() {
+        assert!(refusal(&["tests pass | check: tests pass"], &[]).message.contains("unknown signal kind"));
+        assert!(refusal(&["a"], &[json!({"requirement": 2, "kind": "command", "argv": ["cargo", "test"]})])
+            .message
+            .contains("only 1 were given"));
+        let twice = refusal(
+            &[r#"a | check: command ["cargo","test"]"#],
+            &[json!({"kind": "command", "argv": ["cargo", "test"]})],
+        );
+        assert!(twice.message.contains("another inline"), "{}", twice.message);
+    }
+
+    /// Typed checks pair with requirements in order or by their 1-based `requirement`, and are
+    /// stored as the canonical typed JSON the settlement re-runs.
+    #[test]
+    fn typed_checks_become_the_requirements_verifiers() {
+        let requirements = vec!["tests pass".to_owned(), "the PR is merged".to_owned()];
+        let specs = requirements_from_call(
+            &requirements,
+            &[
+                json!({"requirement": 2, "kind": "pr_merged", "repo": "acme/app", "number": 3}),
+                json!({"requirement": 1, "kind": "command", "argv": ["cargo", "test"]}),
+            ],
+            MissingCheck::Refuse,
+        )
+        .unwrap();
+        assert_eq!(specs[0].id, "r1");
+        assert_eq!(specs[0].text, "tests pass");
+        assert!(matches!(
+            crate::lanes::checks::stored_check(&specs[0].verifier),
+            Some(DoneSignal::Command { .. })
+        ));
+        assert!(matches!(
+            crate::lanes::checks::stored_check(&specs[1].verifier),
+            Some(DoneSignal::Merged { .. })
+        ));
+        assert!(specs.iter().all(|spec| !spec.verifier.contains("independent verification")));
+    }
+
+    /// A handover in the owner's own words keeps a requirement nothing can run as an explicit
+    /// owner confirmation instead of refusing it.
+    #[test]
+    fn a_handover_without_a_check_asks_the_owner() {
+        let spec = handover_requirement("finish the release notes").unwrap();
+        assert_eq!(
+            crate::lanes::checks::stored_check(&spec.verifier),
+            Some(owner_confirmation("finish the release notes"))
+        );
+    }
+
+    /// The submit tool's refusal reaches the model as a rejection, and nothing is admitted.
+    #[tokio::test]
+    async fn a_submit_without_checks_is_refused_and_admits_nothing() {
+        let pool = many_project_pool().await;
+        let tools = AppWorkTools::new(pool.clone());
+        let turn = AppTurnGuard::begin("req-k1", "make ferryx's README clearer");
+        let prose = WorkToolCall::Submit {
+            title: "Clarify the README".into(),
+            requirements: vec!["the README is clearer".into()],
+            worker: WorkerPreference::Any,
+            project: Some("ferryx".into()),
+            cwd: None,
+            checks: Vec::new(),
+        };
+
+        let refused = tools
+            .handle(app(Some(turn.token()), prose))
+            .await
+            .expect_err("a prose-only submit is refused");
+
+        assert_eq!(refused.code, SUPERVISOR_CHECK_INVALID);
+        assert_eq!(goals(&pool).await, 0);
+    }
 }

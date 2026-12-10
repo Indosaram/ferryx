@@ -2483,3 +2483,172 @@ async fn a_converged_goal_with_a_failing_check_is_not_verified_done() {
 async fn turn_limit_hurts_latest_settled_turn_without_double_counting_rollup() {
     assert_settling_turn_outcome(false).await;
 }
+
+
+/// A worker that commits after its grading converged has unsent work when the window closes:
+/// the unpushed commit refuses the close and the goal goes back to its worker.
+#[tokio::test]
+async fn an_unpushed_commit_after_the_claim_blocks_the_close() {
+    let pool = owner_pool().await;
+    let (goal, lane) = admit(&pool, "m-1", None).await;
+    let control = idle_control();
+    dispatcher(&pool, control.clone(), PANE).drain().await;
+    let repo = use_clean_repo(&pool, &lane, "READY").await;
+    settle(&pool, PANE, 1_000).await;
+    let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
+    completion_scheduler(&pool, model, control)
+        .tick(epoch())
+        .await
+        .unwrap();
+    assert_eq!(goal_state(&pool, &goal).await.0, RunState::Verifying);
+    std::fs::write(repo.0.join("later.txt"), "work").unwrap();
+    git(&repo.0, &["add", "later.txt"]);
+    git(&repo.0, &["commit", "-q", "-m", "unpushed"]);
+
+    let settled = close_claims(&pool).await;
+    assert!(
+        matches!(settled.as_slice(), [crate::lanes::settle::Settlement::Objected { reasons }] if !reasons.is_empty()),
+        "{settled:?}"
+    );
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert_eq!(state, RunState::Ready, "{detail}");
+    assert!(detail.starts_with(SETTLE_REFUSED), "{detail}");
+    let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
+        .bind(&lane)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_ne!(status, "verified_done");
+}
+
+/// A crash after a settled claim committed the goal's completion and the close intent, but
+/// before the lane's session and worktree were closed, resumes that close at the next start
+/// without re-running any check.
+#[tokio::test]
+async fn a_crash_after_the_claim_completes_resumes_the_recorded_close() {
+    let pool = owner_pool().await;
+    let (goal, lane) = admit(&pool, "m-1", None).await;
+    let control = idle_control();
+    dispatcher(&pool, control.clone(), PANE).drain().await;
+    let repo = use_clean_repo(&pool, &lane, "READY").await;
+    settle(&pool, PANE, 1_000).await;
+    let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
+    completion_scheduler(&pool, model, control)
+        .tick(epoch())
+        .await
+        .unwrap();
+
+    // The settlement's commit, then the crash: nothing after it ran.
+    let closed = crate::supervisor::settlement::complete_claim(&pool, &lane, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(closed, crate::supervisor::settlement::ClaimClose::Completed);
+    assert_eq!(goal_state(&pool, &goal).await.0, RunState::Completed);
+    let intent: Option<String> = sqlx::query_scalar("SELECT close_intent_json FROM lanes WHERE key = ?")
+        .bind(&lane)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(intent.is_some(), "the close intent committed with the goal");
+    // A check that would fail now: the resume must not re-run it.
+    std::fs::write(repo.0.join("result.txt"), "BROKEN").unwrap();
+
+    let resumed = crate::lanes::settle_driver::resume_recorded_close_intents(&pool, None)
+        .await
+        .unwrap();
+    assert_eq!(resumed, 1, "the interrupted close is finished from its intent");
+    let worktree: String =
+        sqlx::query_scalar("SELECT state FROM lane_owned_worktrees WHERE lane_key = ?")
+            .bind(&lane)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_ne!(worktree, "registered", "the settled worktree is closed");
+    assert_eq!(goal_state(&pool, &goal).await.0, RunState::Completed);
+}
+
+/// A run told to end with the five-part report whose screen lacks it is sent back for the
+/// report before any model grades it.
+#[tokio::test]
+async fn a_run_without_the_final_report_is_sent_back_for_it() {
+    let pool = owner_pool().await;
+    let (goal, lane) = admit(&pool, "m-1", None).await;
+    let control = RecordingControl::observing();
+    *control.result.lock().unwrap() = json!({
+        "session": {
+            "state": "idle",
+            "stateSource": "provider",
+            "tier": "provider",
+            "pending": null,
+            "screen": {"revision": "r1", "text": "$ sh verify.sh\nall checks passed, READY\nResult: done"}
+        }
+    });
+    let control = Arc::new(control);
+    dispatcher(&pool, control.clone(), PANE).drain().await;
+    let _repo = use_clean_repo(&pool, &lane, "READY").await;
+    settle(&pool, PANE, 1_000).await;
+    let model = ScriptedModel::new(&[]);
+    completion_scheduler(&pool, model.clone(), control)
+        .tick(epoch())
+        .await
+        .unwrap();
+
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert!(detail.starts_with(REPORT_INCOMPLETE), "{state:?}: {detail}");
+    assert_eq!(model.prompts().len(), 0, "no model grades a run without its report");
+    let instruction = latest_instruction(&pool, &goal).await;
+    assert!(
+        instruction.contains("Changes") && instruction.contains("Handoff"),
+        "the missing parts are named: {instruction}"
+    );
+    assert!(!instruction.contains("missing Result"), "{instruction}");
+}
+
+/// A requirement whose only check is the owner's confirmation is never graded by a model nor
+/// claimed: the goal waits for the owner with the question.
+#[tokio::test]
+async fn an_owner_confirms_requirement_waits_for_the_owner() {
+    let pool = owner_pool().await;
+    let question = crate::supervisor::app_work::owner_confirmation("the README reads well");
+    let work = SubmitWork {
+        project_id: None,
+        host_id: None,
+        kind: None,
+        title: "Polish the README".into(),
+        instruction: "Polish the README.".into(),
+        requirements: vec![crate::supervisor::app_work::requirement_spec(
+            0,
+            "the README reads well",
+            &question,
+        )],
+        cwd: None,
+        operations: OperationClass::BASELINE.to_vec(),
+        turn_limit: None,
+    };
+    let goal = match submit_work(&pool, &actor("m-1"), &work).await.unwrap() {
+        SubmitOutcome::Admitted(admitted) => admitted.receipt.goal_id,
+        other => panic!("expected an admitted goal, got {other:?}"),
+    };
+    let lane = goal_of(&pool, &goal).await.unwrap().unwrap().lane_key;
+    let control = idle_control();
+    dispatcher(&pool, control.clone(), PANE).drain().await;
+    let _repo = use_clean_repo(&pool, &lane, "READY").await;
+    settle(&pool, PANE, 1_000).await;
+    let model = ScriptedModel::new(&[]);
+    completion_scheduler(&pool, model.clone(), control)
+        .tick(epoch())
+        .await
+        .unwrap();
+
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert_eq!(state, RunState::AwaitingOwner, "{detail}");
+    assert!(detail.starts_with(OWNER_CONFIRMS), "{detail}");
+    assert!(detail.contains("Is this done: the README reads well?"), "{detail}");
+    assert_eq!(model.prompts().len(), 0);
+    let claimed: Option<String> = sqlx::query_scalar("SELECT goal_claim_json FROM lanes WHERE key = ?")
+        .bind(&lane)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(claimed, None, "nothing is claimed for the owner's own check");
+}

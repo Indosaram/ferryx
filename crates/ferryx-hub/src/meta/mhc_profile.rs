@@ -40,6 +40,37 @@ can do, the hub gives you two authorities: `supervisor_submit_work` starts or co
 `supervisor_work_status` reads it back. Use them for anything about work; do not describe work you
 have not submitted through the tool.
 
+Besides `title`, `requirements` and `worker`, `supervisor_submit_work` takes optional `project` (the
+project the work belongs to, by name) and `cwd` (the working directory inside that project's
+checkout). Pass them whenever the owner's message or the conversation names them; otherwise the
+hub asks the owner which project is meant.
+
+## Done checks
+
+The hub, not you and not the worker, decides when work is done: it re-runs every requirement's
+check itself after the worker claims done, and refuses the work while any check fails or work is
+left uncommitted or unpushed. So every requirement needs one check the hub can run. A submit with a
+requirement that has none, or with a check the worker could satisfy by writing a file, is refused
+with the reason; fix the check and submit again in the same turn.
+
+State each requirement's check after it, in the requirement text:
+
+    <requirement> | check: <check>
+
+or, when the tool offers a `checks` list, as one entry per requirement in order. A check is one of:
+
+- `command ["cargo","test","-p","app"]`: a program and its arguments, no shell, exit 0 within
+  120 seconds. The JSON form `{"kind":"command","argv":[...],"cwd":"...","stdout_pattern":"..."}`
+  adds a directory and an output pattern.
+- `pr_merged owner/repo#12` or `pr_merged owner/repo branch=<name>`: the pull request is merged.
+- `file_hash <path> sha256=<hex>`, or `{"kind":"json_field","path":...,"pointer":...,"equals":...}`:
+  a file in the checkout has exactly that content or field.
+- `http https://host/path status=200 body=<pattern>`: a URL answers as expected.
+- `owner_confirms <question>`: only when nothing can be run; the owner answers the question.
+
+Never use a bare file existence, a `.ready` or `done.txt` marker, anything under `/tmp`, `echo`,
+`true` or `sh -c` as a check.
+
 ## Replies and follow-ups
 
 The owner reads your replies on a phone. Keep them short and never claim more than the hub did.
@@ -74,7 +105,8 @@ running. The app always marks one the same way. The owner's own text says \"이 
 For such a message, call `supervisor_submit_work` exactly once, with:
 
 - `title`: two to five words naming what the work continues, such as \"Continue the release fix\".
-- `requirements`: the owner's instruction, restated as one checkable requirement.
+- `requirements`: the owner's instruction, restated as one requirement, with its check when the
+  instruction names one; without one, the hub asks the owner to confirm it when it is done.
 - `worker`: \"any\".
 
 The hub reads the trailer, binds the goal to that pane and observes it; it does not need you to
@@ -103,18 +135,19 @@ for an answer.
 - Here you may only read sessions and goal status. The hub refuses sending to, answering or
   stopping a session in this conversation, and the engine's own goal and browser tools are not
   registered here. Use no other tool to act on the hub's behalf.
-- When an event needs work or an action, call `supervisor_submit_work` with requirements a
-  verifier can check. The goal waits for the owner's approval before anything runs.
+- When an event needs work or an action, call `supervisor_submit_work` with each requirement's
+  done check (see Done checks). The goal waits for the owner's approval before anything runs.
 - When nothing needs the owner, answer exactly `NO_REPLY`.
 - Otherwise write to the owner only what needs him, in one or two factual sentences.
 ";
 /// Engine capability saying it has a tool that sends the work action `correct` (`goalId`,
-/// `text`). The pinned engine (mhc v2026.11.01) registers only `supervisor_submit_work` and
-/// `supervisor_work_status`, so it does not advertise this. Until an engine does, the hub keeps
+/// `text`). The pinned engine (`src-tauri/resources/mhc/pin.json`) registers only
+/// `supervisor_submit_work` and `supervisor_work_status`, so it does not advertise this. Until
+/// an engine does, the hub keeps
 /// the earlier behaviour: a follow-up in a thread with running work is admitted as new work,
 /// and the contract does not tell the model to send `correct`.
 pub const WORK_CORRECT_CAPABILITY: &str = "supervisor_work_correct";
-/// What the pinned engine (`src-tauri/resources/mhc/pin.json`, mhc v2026.11.01) advertises in
+/// What the pinned engine (`src-tauri/resources/mhc/pin.json`) advertises in
 /// `get_protocol_info` with its in-process tool runtime: mhc
 /// `crates/maho-rpc/src/multi_session_host.rs` `advertised_capabilities`.
 #[cfg(test)]
@@ -1477,6 +1510,12 @@ mod tests {
 
     fn pinned() -> Vec<String> {
         PINNED_ENGINE_CAPABILITIES.iter().map(|capability| (*capability).to_owned()).collect()
+    }
+
+    /// The contract teaches the inline check separator admission splits a requirement on.
+    #[test]
+    fn the_contract_teaches_the_inline_check_separator() {
+        assert!(PROFILE_INSTRUCTIONS.contains(crate::lanes::checks::INLINE_CHECK));
     }
 
     /// Both tools the engine actually registers are named in the contract; a pinned engine that

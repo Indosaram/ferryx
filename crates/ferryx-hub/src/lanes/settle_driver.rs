@@ -71,6 +71,12 @@ impl DueDriver {
 
     /// Runs until dropped: settle what is due, sleep until the next deadline or a new claim.
     pub async fn run(self, wake: Arc<Notify>) {
+        // Closes a crash interrupted after their intent committed are finished first, once.
+        match resume_recorded_close_intents(&self.pool, self.stopper.as_deref()).await {
+            Ok(0) => {}
+            Ok(resumed) => tracing::info!(resumed, "recorded lane closes were resumed"),
+            Err(error) => tracing::warn!(%error, "recorded lane closes were not resumed"),
+        }
         let mut last: Option<(String, DateTime<Utc>)> = None;
         loop {
             let now = (self.clock)();
@@ -122,7 +128,10 @@ impl DueDriver {
 }
 
 /// Finishes every live lane that holds a current close intent, without re-running any check: a
-/// crash between a goal's committed completion and the lane's own transition resumes here.
+/// crash between a goal's committed completion and the lane's own transition resumes here, and
+/// so does one after a settled goal claim moved its lane `verified_done` in the completing
+/// transaction but before its session was stopped and its worktree removed (the lane still
+/// holds a registered worktree).
 /// Returns how many closes were finished; one that fails is logged and left for the next start.
 pub async fn resume_recorded_close_intents(
     pool: &SqlitePool,
@@ -130,7 +139,10 @@ pub async fn resume_recorded_close_intents(
 ) -> Result<u64> {
     let keys: Vec<String> = sqlx::query_scalar(
         "SELECT key FROM lanes WHERE close_intent_json IS NOT NULL
-            AND status IN ('working','blocked','not_done','done_claimed')",
+            AND (status IN ('working','blocked','not_done','done_claimed')
+                 OR (status = 'verified_done' AND EXISTS (
+                     SELECT 1 FROM lane_owned_worktrees w
+                      WHERE w.lane_key = lanes.key AND w.state = 'registered')))",
     )
     .fetch_all(pool)
     .await?;
