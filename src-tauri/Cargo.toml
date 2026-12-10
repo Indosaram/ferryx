@@ -136,7 +136,7 @@ qa-scripted-presence = ["vault-scripted-presence"]
 
 [dependencies]
 ferryx-hub = { path = "../crates/ferryx-hub" }
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
+ferryx-calendar = { path = "../crates/ferryx-calendar" }keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
 keyferryx = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
 postcard = { version = "1", features = ["alloc"] }
 ferryx-rd-proto = { path = "../crates/ferryx-rd/ferryx-rd-proto", optional = true }

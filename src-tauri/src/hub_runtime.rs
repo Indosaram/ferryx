@@ -6216,6 +6216,23 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         launch.hub.pool.clone(),
         launch.hub.owner_session().storage_key(),
     )));
+    // The owner's secretary: reminders, watches, scheduled jobs, the morning brief and the away
+    // digest, reading the calendars connected with `ferryx-cli calendar connect`.
+    {
+        let pool = launch.hub.pool.clone();
+        let home = launch.hub.owner_session().storage_key();
+        tasks.push(tokio::spawn(async move {
+            match crate::ipc::run_blocking(|| Ok(crate::cli::calendar::open_registry())).await {
+                Ok(Ok(registry)) => ferryx_hub::secretary::install(ferryx_hub::secretary::Deps {
+                    calendar: Some(Arc::new(registry)),
+                    ..ferryx_hub::secretary::Deps::default()
+                }),
+                Ok(Err(error)) => tracing::warn!(%error, "calendar registry was not opened; the secretary runs without calendars"),
+                Err(error) => tracing::warn!(%error, "calendar registry open did not run"),
+            }
+            ferryx_hub::secretary::runner::serve(pool, Some(home)).await;
+        }));
+    }
     tasks.push(tokio::spawn(ferryx_hub::retention::serve(launch.hub.pool.clone())));
     // T7: hourly supervisor measurement rollup (see docs/supervisor/measurements.md).
     tasks.push(tokio::spawn(ferryx_hub::supervisor::measurements::serve(

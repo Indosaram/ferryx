@@ -10,6 +10,7 @@ pub mod tunnel;
 
 pub mod host_ref;
 pub mod mail;
+pub mod calendar;
 use host_ref::HostRefusal;
 pub mod billing;
 pub mod direct_trust;

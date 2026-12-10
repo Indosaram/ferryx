@@ -1546,6 +1546,12 @@ impl WorkToolHandler for AppWorkTools {
                 let actor = turn_actor(&self.channel, &owner, turn).ok_or_else(no_turn)?;
                 correct_for_actor(&self.pool, &actor, &goal_id, &text).await
             }
+            WorkToolCall::Secretary(call) => {
+                // The owner's own live turn only: a hub event or a forwarded message was refused
+                // above.
+                let actor = turn_actor(&self.channel, &owner, turn).ok_or_else(no_turn)?;
+                crate::secretary::handle_installed(&self.pool, &actor, call).await
+            }
             WorkToolCall::Status { goal_id: None } => {
                 // This turn's own outcomes: not a statement about earlier work.
                 let outcomes: Vec<SubmitOutcome> = match turn {

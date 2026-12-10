@@ -67,6 +67,7 @@ pub mod report_adoption;
 pub mod report_rules;
 pub mod retention;
 pub mod schedule;
+pub mod secretary;
 pub mod security;
 pub mod sessions;
 pub mod spend_guard;

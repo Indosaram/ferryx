@@ -79,6 +79,12 @@ fn main() -> std::process::ExitCode {
     if group == Some("mail") {
         std::process::exit(ferryx_lib::cli::mail::run_mail_cli(&args));
     }
+    if group == Some("calendar") {
+        std::process::exit(ferryx_lib::cli::calendar::run_calendar_cli(&args));
+    }
+    if group == Some("secretary") {
+        std::process::exit(ferryx_lib::cli::calendar::run_secretary_cli(&args));
+    }
     if group == Some("hub") {
         std::process::exit(ferryx_lib::hub_runtime::run_hub_cli(&args));
     }
