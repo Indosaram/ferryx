@@ -40,6 +40,7 @@ import { Toaster, toast } from "./components/ui/sonner";
 import { cn } from "./lib/cn";
 import {
   loadActivityMode,
+  loadWorktreeOrder,
   saveActivityMode,
   type ActivityMode,
 } from "./lib/sidebarPersistence";
@@ -1787,6 +1788,8 @@ function WorkspaceApp({
     subscription: "structure",
   });
   const { laneOrder, laneLifecycles } = useLaneLifecycleModel(state.laneOrder, state.laneLifecycle, state.lanePinnedTabs, state.lanePullRequests, state.lanePending);
+  const laneOrderRef = useRef(laneOrder);
+  laneOrderRef.current = laneOrder;
   const handleLaneAction = useLaneActionHandler(activeProject.workspaceId, beginLaneLifecycle, cancelLaneLifecycle);
   useBrowserSessionHydration(state, activeProject.workspaceId);
 
@@ -4894,6 +4897,8 @@ function WorkspaceApp({
         activeProjectId: activeProjectRef.current.workspaceId,
         activeWorktrees: stateRef.current.worktrees,
         inactiveProjectWorktrees: inactiveProjectWorktreesRef.current,
+        worktreeOrder: loadWorktreeOrder(),
+        ...(laneOrderRef.current ? { laneOrder: laneOrderRef.current } : {}),
       });
       const target = ladder[index];
       switchDebug("worktree.shortcut.select", {
@@ -7069,6 +7074,8 @@ function WorkspaceApp({
               activeProjectId: activeProjectRef.current.workspaceId,
               activeWorktrees: current.worktrees,
               inactiveProjectWorktrees: inactiveProjectWorktreesRef.current,
+              worktreeOrder: loadWorktreeOrder(),
+              ...(laneOrderRef.current ? { laneOrder: laneOrderRef.current } : {}),
             }),
           };
         }}

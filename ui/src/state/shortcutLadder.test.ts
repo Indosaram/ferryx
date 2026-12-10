@@ -58,6 +58,31 @@ const projects = [
 ];
 
 describe("listShortcutWorktrees", () => {
+  it("numbers rows the same whatever order a refresh returns them in", () => {
+    const ladderFor = (rows: Worktree[]) => listShortcutWorktrees({
+      projects: projects.slice(0, 1),
+      activeProjectId: "ferryx",
+      activeWorktrees: rows,
+    }).map((row) => row.path);
+    const a = worktree("/repo/ferryx-wt/a");
+    const b = worktree("/repo/ferryx-wt/b");
+    const root = worktree("/repo/ferryx");
+
+    expect(ladderFor([b, root, a])).toEqual(ladderFor([root, a, b]));
+    expect(ladderFor([a, b, root])).toEqual(["/repo/ferryx", "/repo/ferryx-wt/a", "/repo/ferryx-wt/b"]);
+  });
+
+  it("follows the sidebar's drag order and lets the server lane order win", () => {
+    const rows = [worktree("/repo/ferryx"), worktree("/repo/ferryx-wt/a"), worktree("/repo/ferryx-wt/b")];
+    const dragged = listShortcutWorktrees({
+      projects: projects.slice(0, 1),
+      activeProjectId: "ferryx",
+      activeWorktrees: rows,
+      worktreeOrder: { ferryx: ["sidebar-worktree:ferryx:/repo/ferryx-wt/b", "sidebar-worktree:ferryx:/repo/ferryx"] },
+    });
+    expect(dragged.map((row) => row.path)).toEqual(["/repo/ferryx-wt/b", "/repo/ferryx", "/repo/ferryx-wt/a"]);
+  });
+
   it("keeps collapsed projects on the ladder so digits still reach them", () => {
     const ladder = listShortcutWorktrees({
       projects,
@@ -153,10 +178,11 @@ describe("listShortcutWorktrees", () => {
     expect(ladder.length).toBeLessThanOrEqual(9);
     // Two projects share nine digits: four each, so mahoquot is still reachable at digit 5.
     expect(ladder.map((row) => row.path)).toEqual([
+      // The sidebar's stable path order, which the digits follow.
       "/repo/ferryx-wt/wt-1",
-      "/repo/ferryx-wt/wt-2",
-      "/repo/ferryx-wt/wt-3",
-      "/repo/ferryx-wt/wt-4",
+      "/repo/ferryx-wt/wt-10",
+      "/repo/ferryx-wt/wt-11",
+      "/repo/ferryx-wt/wt-12",
       "/repo/mahoquot",
     ]);
   });
