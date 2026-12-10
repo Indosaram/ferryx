@@ -101,16 +101,21 @@ fn review_single_delete_and_replay_reject_changed_epoch() {
         conn.execute("UPDATE folders SET uid_validity=999", []).unwrap();
     }
     crate::state::set_ctx(ctx.clone()).unwrap();
-    let deleted = invoke_single(MahoMailDeleteEmail, "em1");
+    // No Trash folder is seeded: a plain delete would be refused (MAIL_NO_TRASH),
+    // so this drives the confirmed permanent delete.
+    let deleted = invoke_single(MahoMailPermanentDeleteEmail, "em1");
     assert!(deleted.0, "deletion intent should queue: {}", deleted.1);
     // Even after local sync has adopted the new epoch, the queued identity is old.
     ctx.pool.get().unwrap().execute("UPDATE folders SET uid_validity=1234", []).unwrap();
     let replay = invoke_single(MahoMailFlushPendingMutations, "acc1");
     crate::state::clear_ctx_for_test();
-    assert!(!replay.0, "old queued deletion was replayed against a reused UID");
-    assert!(server.stats.lock().unwrap().store_commands.is_empty());
+    assert!(replay.0, "a stale-epoch intent is dropped and reported, not a flush failure: {}", replay.1);
+    assert!(server.stats.lock().unwrap().store_commands.is_empty(), "old queued deletion was replayed against a reused UID");
     let conn = ctx.pool.get().unwrap();
-    assert_eq!(ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1").unwrap().len(), 1);
+    assert!(
+        ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1").unwrap().is_empty(),
+        "an intent whose mailbox epoch changed must be dropped, not retried forever"
+    );
 }
 
 #[test]
@@ -164,7 +169,7 @@ fn review_delete_uses_uid_expunge_and_retains_failed_store() {
             conn.execute("UPDATE folders SET uid_validity=1234", []).unwrap();
         }
         crate::state::set_ctx(ctx.clone()).unwrap();
-        let (ok, payload) = invoke_single(MahoMailDeleteEmail, "em1");
+        let (ok, payload) = invoke_single(MahoMailPermanentDeleteEmail, "em1");
         crate::state::clear_ctx_for_test();
         assert!(ok, "delete should succeed remotely or durably queue: {payload}");
         let conn = ctx.pool.get().unwrap();

@@ -1,7 +1,74 @@
 //! Durable pending claims; transport completion alone may mark a schedule sent.
+//!
+//! Row lifecycle (`send_later.status`):
+//! - `pending` -> `sending` by one atomic claim ([`claim`]).
+//! - `sending` -> `sent` when the server accepted the message.
+//! - `sending` -> `uncertain` when the connection broke after DATA: the message may or may not
+//!   have gone out, so it is never retried automatically.
+//! - `sending` -> `pending` (with `scheduled_at` pushed out by an exponential backoff) when the
+//!   attempt failed BEFORE the message could have been accepted (network or authentication
+//!   trouble, an OAuth refresh failure), up to [`MAX_PRESEND_ATTEMPTS`] attempts.
+//! - `sending` -> `failed` for a permanent refusal (5xx, invalid address) or once the retry cap
+//!   is reached.
+//!
+//! A `sending` row that no task in this process is delivering ("stuck", e.g. after a crash) is
+//! never replayed on its own; the user retries or cancels it.
+//!
+//! No database work runs on an async worker thread: every step goes through
+//! [`db`], which takes the shared connection on a blocking thread and releases it before any
+//! network I/O starts.
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
 use crate::error::{MailFfiError, Result};
-use crate::ffi::compose_api::{get_smtp_credentials, send_smtp_message, ComposeEmailRequest};
+use crate::ffi::compose_api::{send_smtp_message, smtp_credentials_async, ComposeEmailRequest};
+use ferryx_mail_core::error::AppError;
 use rusqlite::{params, OptionalExtension};
+
+/// Attempts (claims) a row gets for pre-send failures before it is marked `failed`.
+pub(super) const MAX_PRESEND_ATTEMPTS: i64 = 8;
+/// First retry delay; doubles per attempt up to [`RETRY_MAX_SECS`].
+pub(super) const RETRY_BASE_SECS: i64 = 60;
+pub(super) const RETRY_MAX_SECS: i64 = 30 * 60;
+
+/// Rows a task in this process is delivering right now. A `sending` row not in here is stuck.
+static IN_FLIGHT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn in_flight() -> std::sync::MutexGuard<'static, BTreeSet<String>> {
+    match IN_FLIGHT.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Whether a task in this process is delivering `id` right now.
+pub(super) fn attempt_is_live(id: &str) -> bool {
+    in_flight().contains(id)
+}
+
+/// Removes the in-flight mark when the attempt ends, however it ends.
+struct InFlight(String);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        in_flight().remove(&self.0);
+    }
+}
+
+/// Runs `work` against the shared connection on a blocking thread.
+async fn db<T, F>(ctx: &crate::state::AppCtx, work: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&rusqlite::Connection) -> Result<T> + Send + 'static,
+{
+    let pool = ctx.pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+        work(&conn)
+    })
+    .await
+    .map_err(|e| MailFfiError::Internal(format!("scheduler database task: {e}")))?
+}
 
 fn claim(conn: &rusqlite::Connection, now: &str) -> Result<Option<String>> {
     // One SQL statement is the ownership boundary across concurrent ticks/processes.
@@ -55,15 +122,10 @@ fn request(conn: &rusqlite::Connection, id: &str) -> Result<ComposeEmailRequest>
 }
 
 async fn deliver(ctx: &crate::state::AppCtx, id: &str) -> Result<()> {
-    let pool = ctx.pool.clone();
-    let key = ctx.credential_key;
     let id = id.to_owned();
-    let (req, creds) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let conn = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        let req = request(&conn, &id)?;
-        let creds = get_smtp_credentials(&conn, &key, &req.account_id)?;
-        Ok((req, creds))
-    }).await.map_err(|e| MailFfiError::Internal(format!("scheduled credentials: {e}")))??;
+    let req = db(ctx, move |conn| request(conn, &id)).await?;
+    // Resolved without holding the connection across an OAuth token refresh.
+    let creds = smtp_credentials_async(ctx, &req.account_id).await?;
     let from = creds.email.clone();
     let receipt = req.read_receipt.unwrap_or(false).then(|| from.clone());
     let oauth = matches!(creds.auth, crate::account::ImapAuth::OAuth2 { .. });
@@ -86,32 +148,157 @@ async fn deliver(ctx: &crate::state::AppCtx, id: &str) -> Result<()> {
     .await
 }
 
-pub(super) async fn run(ctx: &crate::state::AppCtx, now: &str) -> Result<()> {
-    for _ in 0..50 {
-        let id = {
-            let conn = ctx
-                .pool
-                .get()
-                .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-            claim(&conn, now)?
-        };
-        let Some(id) = id else { break };
-        let outcome = deliver(ctx, &id).await;
-        let (status, error) = match outcome {
-            Ok(()) => ("sent", None),
-            Err(error @ MailFfiError::Core(ferryx_mail_core::error::AppError::DeliveryUncertain(_))) => {
-                ("uncertain", Some(error.to_string()))
+/// Errors that happen before the server could have accepted the message and that may clear
+/// up on their own (connectivity, a 4xx, an expired login or token). Permanent refusals
+/// (`Validation`), a broken stored secret and post-DATA uncertainty are not retried.
+pub(super) fn is_presend_transient(error: &MailFfiError) -> bool {
+    matches!(
+        error,
+        MailFfiError::Core(AppError::Network(_))
+            | MailFfiError::Core(AppError::Auth(_))
+            | MailFfiError::OAuth2Refresh(_)
+            | MailFfiError::MissingCredentials(_)
+            | MailFfiError::Pool(_)
+    )
+}
+
+/// Delay before attempt `attempts + 1`, `attempts` counting the claims made so far (>= 1).
+pub(super) fn backoff_secs(attempts: i64) -> i64 {
+    let exponent = (attempts.max(1) - 1).min(16) as u32;
+    RETRY_BASE_SECS
+        .saturating_mul(1_i64 << exponent)
+        .min(RETRY_MAX_SECS)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Outcome {
+    Sent,
+    Uncertain(String),
+    Retry(String),
+    Failed(String),
+}
+
+fn outcome_of(result: Result<()>) -> Outcome {
+    match result {
+        Ok(()) => Outcome::Sent,
+        Err(error @ MailFfiError::Core(AppError::DeliveryUncertain(_))) => {
+            Outcome::Uncertain(error.to_string())
+        }
+        Err(error) if is_presend_transient(&error) => Outcome::Retry(error.to_string()),
+        Err(error) => Outcome::Failed(error.to_string()),
+    }
+}
+
+/// Persists the attempt's outcome. Returns the final status and the row's account when the
+/// row was still this attempt's to finish.
+fn record(
+    conn: &rusqlite::Connection,
+    id: &str,
+    outcome: &Outcome,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<(String, String)>> {
+    let row = match outcome {
+        Outcome::Sent => conn
+            .query_row(
+                "UPDATE send_later SET status='sent', last_error=NULL
+                 WHERE id=?1 AND status='sending' RETURNING status, account_id",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?,
+        Outcome::Uncertain(error) | Outcome::Failed(error) => {
+            let status = if matches!(outcome, Outcome::Uncertain(_)) {
+                "uncertain"
+            } else {
+                "failed"
+            };
+            conn.query_row(
+                "UPDATE send_later SET status=?2, last_error=?3
+                 WHERE id=?1 AND status='sending' RETURNING status, account_id",
+                params![id, status, error],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+        }
+        Outcome::Retry(error) => {
+            let attempts: Option<i64> = conn
+                .query_row(
+                    "SELECT retry_count FROM send_later WHERE id=?1 AND status='sending'",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(attempts) = attempts else {
+                return Ok(None);
+            };
+            if attempts >= MAX_PRESEND_ATTEMPTS {
+                let error = format!("{error} (gave up after {attempts} attempts)");
+                conn.query_row(
+                    "UPDATE send_later SET status='failed', last_error=?2
+                     WHERE id=?1 AND status='sending' RETURNING status, account_id",
+                    params![id, error],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+            } else {
+                let next = (now + chrono::Duration::seconds(backoff_secs(attempts))).to_rfc3339();
+                conn.query_row(
+                    "UPDATE send_later SET status='pending', last_error=?2, scheduled_at=?3
+                     WHERE id=?1 AND status='sending' RETURNING status, account_id",
+                    params![id, error, next],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
             }
-            Err(error) => ("failed", Some(error.to_string())),
+        }
+    };
+    Ok(row)
+}
+
+/// Delivers every row due at `now` (at most 50 per call).
+pub(super) async fn run(ctx: &crate::state::AppCtx, now: &str) -> Result<()> {
+    let clock = chrono::DateTime::parse_from_rfc3339(now)
+        .map(|t| t.with_timezone(&chrono::Utc))
+        .unwrap_or_else(|_| chrono::Utc::now());
+    for _ in 0..50 {
+        let due = now.to_owned();
+        let claimed = db(ctx, move |conn| {
+            let id = claim(conn, &due)?;
+            if let Some(id) = &id {
+                // Marked while the connection is still held, so nobody can see the row as
+                // `sending` without also seeing that its attempt is live.
+                in_flight().insert(id.clone());
+            }
+            Ok(id)
+        })
+        .await?;
+        let Some(id) = claimed else { break };
+        let _live = InFlight(id.clone());
+        let outcome = outcome_of(deliver(ctx, &id).await);
+        let record_id = id.clone();
+        let recorded_outcome = outcome.clone();
+        let finished = db(ctx, move |conn| {
+            let row = record(conn, &record_id, &recorded_outcome, clock);
+            // Cleared under the same connection hold as the status change.
+            in_flight().remove(&record_id);
+            row
+        })
+        .await?;
+        let Some((status, account_id)) = finished else {
+            continue;
         };
-        let conn = ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        conn.execute(
-            "UPDATE send_later SET status=?2,last_error=?3 WHERE id=?1 AND status='sending'",
-            params![id, status, error],
-        )?;
+        let error = match &outcome {
+            Outcome::Sent => None,
+            Outcome::Uncertain(e) | Outcome::Retry(e) | Outcome::Failed(e) => Some(e.as_str()),
+        };
+        let event = match status.as_str() {
+            "sent" => "sendLaterSent",
+            "uncertain" => "sendLaterUncertain",
+            "failed" => "sendLaterFailed",
+            // Back in the queue for a later attempt: nothing for the user yet.
+            _ => continue,
+        };
+        super::emit_scheduler_event(event, &id, Some(&account_id), None, error);
     }
     Ok(())
 }

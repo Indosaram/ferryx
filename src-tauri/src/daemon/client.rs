@@ -1006,6 +1006,14 @@ fn ambiguous_delivery_error(req: &DaemonRequest, cause: &IpcError) -> IpcError {
         "requestType": request_type_name(req),
         "causeCode": cause.code,
         "causeMessage": cause.message,
+        // A mail send the reply was lost for keeps running in the daemon; retrying it with the
+        // same arguments joins that send (or gets its answer) instead of sending a second copy
+        // (`mail_service::send_dedupe_key`).
+        "retryJoinsSend": matches!(
+            req,
+            DaemonRequest::Mail { method, args }
+                if crate::daemon::mail_service::send_dedupe_key(method, args).is_some()
+        ),
     }))
 }
 

@@ -14,7 +14,24 @@ use crate::otp::{best_otp_candidate, OtpMessage};
 #[path = "otp_api_tests.rs"]
 mod tests;
 
+/// Longest look-back an OTP request may ask for. One-time codes live minutes;
+/// a larger caller value is clamped to this so no caller can sweep old mail.
+pub(crate) const MAX_OTP_AGE_SECONDS: i64 = 15 * 60;
 
+/// Clamps a caller's look-back into `0..=MAX_OTP_AGE_SECONDS`; negative is invalid.
+pub(crate) fn capped_otp_age(max_age_seconds: i64) -> Option<i64> {
+    (max_age_seconds >= 0).then(|| max_age_seconds.min(MAX_OTP_AGE_SECONDS))
+}
+
+/// Extracts the best one-time code for the autofill of the page at
+/// `page_origin`.
+///
+/// The origin is required: a code is only returned when its message is bound
+/// to that origin (sender domain or a link to it), so a caller cannot harvest
+/// arbitrary codes by leaving the origin out. `max_age_seconds` is clamped to
+/// [`MAX_OTP_AGE_SECONDS`], and accounts the owner excluded from the assistant
+/// (`mail.ai_excluded_accounts`) are never scanned. A missing origin or a
+/// negative age rejects the call (no callback).
 #[no_mangle]
 pub extern "C" fn MahoMailExtractOtp(
     account_id: *const c_char,
@@ -26,12 +43,17 @@ pub extern "C" fn MahoMailExtractOtp(
     user_data: *mut c_void,
 ) -> bool {
     accept_read_call(move || {
-        // Null or empty means the requesting page is unknown, which leaves
-        // domain binding unevaluated instead of rejecting every candidate.
-        let origin_filter = if page_origin.is_null() {
-            None
-        } else {
-            non_empty(page_origin, "page_origin").ok()
+        // The requesting page must be known: without it domain binding cannot
+        // run, so the call is refused instead of returning any code.
+        if page_origin.is_null() {
+            return false;
+        }
+        let Ok(origin) = non_empty(page_origin, "page_origin") else {
+            return false;
+        };
+        let origin_filter = Some(origin);
+        let Some(max_age_seconds) = capped_otp_age(max_age_seconds) else {
+            return false;
         };
         let account_filter = if account_id.is_null() {
             None
@@ -60,10 +82,14 @@ pub extern "C" fn MahoMailExtractOtp(
                 let cutoff = Utc::now() - chrono::Duration::seconds(max_age_seconds);
                 let cutoff_str = cutoff.to_rfc3339();
 
-                let mut sql = "SELECT subject, snippet, body_text, body_html, date, from_address 
-                               FROM emails 
-                               WHERE date >= ?1"
-                    .to_string();
+                let excluded = crate::read::AI_EXCLUDED_KEY;
+                let mut sql = format!(
+                    "SELECT subject, snippet, body_text, body_html, date, from_address
+                       FROM emails
+                      WHERE julianday(date) >= julianday(?1)
+                        AND account_id NOT IN (SELECT value FROM json_each(COALESCE(
+                            (SELECT value FROM app_settings WHERE key = '{excluded}'), '[]')))"
+                );
 
                 let mut params: Vec<rusqlite::types::Value> =
                     vec![rusqlite::types::Value::Text(cutoff_str)];
@@ -92,7 +118,7 @@ pub extern "C" fn MahoMailExtractOtp(
                     params.push(rusqlite::types::Value::Null);
                 }
 
-                sql.push_str(" ORDER BY date DESC LIMIT 20");
+                sql.push_str(" ORDER BY julianday(date) DESC LIMIT 20");
 
                 let mut stmt = conn
                     .prepare(&sql)
@@ -120,9 +146,12 @@ pub extern "C" fn MahoMailExtractOtp(
                 let mut best_candidate = None;
 
                 for (subject, snippet, body_text, body_html, date_str, from_address) in rows.flatten() {
+                    // A future Date header is clamped to now, so it cannot look fresher
+                    // than mail that really just arrived.
                     let parsed_date = DateTime::parse_from_rfc3339(&date_str)
                         .map(|dt| dt.with_timezone(&Utc))
-                        .unwrap_or(cutoff);
+                        .unwrap_or(cutoff)
+                        .min(Utc::now());
 
                     let body_t = body_text.unwrap_or(snippet);
                     let body_h = body_html.unwrap_or_default();

@@ -61,11 +61,152 @@ pub fn queue_mutation_with_payload(
 }
 
 /// Pending remote intent takes precedence over a fetched provider snapshot.
+///
+/// A dead-lettered intent is not pending: it will never be delivered, so it
+/// must not hide the server's view of that UID from sync forever.
 pub fn has_pending_mail_mutation(conn: &Connection, account: &str, folder: &str, uid: u32) -> Result<bool, AppError> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pending_mutations WHERE account_id=?1 AND folder_path=?2 AND email_uid=?3 AND calendar_event_id IS NULL)",
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM pending_mutations WHERE account_id=?1 AND folder_path=?2 AND email_uid=?3
+               AND calendar_event_id IS NULL AND {LIVE_MUTATION})"
+        ),
         params![account, folder, uid], |row| row.get(0),
     )?)
+}
+
+/// Whether an undelivered mail intent still names `folder` as its source or
+/// target. Sync must not delete such a folder's local copy (B8).
+pub fn has_live_mail_mutation_for_folder(conn: &Connection, account: &str, folder: &str) -> Result<bool, AppError> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM pending_mutations WHERE account_id=?1
+               AND (folder_path=?2 OR target_folder=?2) AND calendar_event_id IS NULL AND {LIVE_MUTATION})"
+        ),
+        params![account, folder], |row| row.get(0),
+    )?)
+}
+
+/// Delivery attempts that reached the server before a mail mutation is
+/// dead-lettered. Connection and credential failures are not counted: being
+/// offline for a week must not discard the user's intent.
+pub const MAX_MUTATION_ATTEMPTS: u32 = 5;
+
+/// Dead letters are kept this long for inspection, then pruned.
+pub const DEAD_LETTER_RETENTION_DAYS: u32 = 30;
+
+/// SQL predicate selecting rows that are still meant to be delivered. The
+/// `CASE` keeps `json_extract` away from a payload that is not JSON.
+const LIVE_MUTATION: &str = "(CASE WHEN payload_json IS NOT NULL AND json_valid(payload_json)
+    THEN COALESCE(json_extract(payload_json, '$.dead_letter'), 0) ELSE 0 END) = 0";
+
+/// What a failed delivery did to the queued row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationFailure {
+    /// Kept for another attempt; carries the attempt count so far.
+    Retained(u32),
+    /// Will never be delivered; kept for inspection, ignored by sync and flush.
+    DeadLettered,
+}
+
+impl PendingMutation {
+    fn payload(&self) -> serde_json::Map<String, serde_json::Value> {
+        self.payload_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default()
+    }
+
+    /// Whether the row was dead-lettered.
+    pub fn is_dead_letter(&self) -> bool {
+        self.payload().get("dead_letter").and_then(|value| value.as_bool()).unwrap_or(false)
+    }
+
+    /// Delivery attempts recorded so far.
+    pub fn attempts(&self) -> u32 {
+        self.payload()
+            .get("attempts")
+            .and_then(|value| value.as_u64())
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(0)
+    }
+}
+
+/// Mail intents still to be delivered for `account_id`, oldest first; calendar
+/// rows and dead letters are excluded.
+pub fn list_deliverable_mail_mutations(
+    conn: &Connection,
+    account_id: &str,
+) -> Result<Vec<PendingMutation>, AppError> {
+    Ok(list_pending_mutations(conn, account_id)?
+        .into_iter()
+        .filter(|row| row.calendar_event_id.is_none() && !row.mutation_type.starts_with("calendar_"))
+        .filter(|row| !row.is_dead_letter())
+        .collect())
+}
+
+/// Records one failed delivery of `id`. A `permanent` failure, or the
+/// [`MAX_MUTATION_ATTEMPTS`]th counted one, dead-letters the row; otherwise the
+/// attempt count is bumped and the row stays queued.
+pub fn record_mutation_failure(
+    conn: &Connection,
+    id: &str,
+    error: &str,
+    permanent: bool,
+) -> Result<MutationFailure, AppError> {
+    let payload: Option<Option<String>> = conn
+        .query_row("SELECT payload_json FROM pending_mutations WHERE id = ?1", params![id], |row| row.get(0))
+        .map(Some)
+        .or_else(|err| match err {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?;
+    let Some(payload) = payload else {
+        // Already acknowledged or replaced by a newer intent.
+        return Ok(MutationFailure::DeadLettered);
+    };
+    let mut fields = payload
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    let attempts = fields
+        .get("attempts")
+        .and_then(|value| value.as_u64())
+        .and_then(|value| u32::try_from(value).ok())
+        .unwrap_or(0)
+        .saturating_add(1);
+    let dead = permanent || attempts >= MAX_MUTATION_ATTEMPTS;
+    fields.insert("attempts".into(), attempts.into());
+    fields.insert("last_error".into(), error.chars().take(500).collect::<String>().into());
+    if dead {
+        fields.insert("dead_letter".into(), true.into());
+        fields.insert("dead_at".into(), chrono::Utc::now().to_rfc3339().into());
+    }
+    conn.execute(
+        "UPDATE pending_mutations SET payload_json = ?1 WHERE id = ?2",
+        params![serde_json::Value::Object(fields).to_string(), id],
+    )?;
+    Ok(if dead { MutationFailure::DeadLettered } else { MutationFailure::Retained(attempts) })
+}
+
+/// Removes dead letters older than [`DEAD_LETTER_RETENTION_DAYS`].
+pub fn prune_dead_letters(conn: &Connection, account_id: &str) -> Result<usize, AppError> {
+    let cutoff = (chrono::Utc::now()
+        - chrono::Duration::days(i64::from(DEAD_LETTER_RETENTION_DAYS)))
+    .to_rfc3339();
+    let mut removed = 0;
+    for row in list_pending_mutations(conn, account_id)? {
+        if !row.is_dead_letter() {
+            continue;
+        }
+        let dead_at = row.payload().get("dead_at").and_then(|value| value.as_str()).map(str::to_string);
+        if dead_at.as_deref().is_some_and(|at| at < cutoff.as_str()) {
+            remove_mutation(conn, &row.id)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 pub fn queue_calendar_mutation(
@@ -219,10 +360,13 @@ pub fn clear_mutations(conn: &Connection, account_id: &str) -> Result<(), AppErr
     Ok(())
 }
 
+/// Intents still to be delivered; dead letters are not counted.
 pub fn count_pending_mutations(conn: &Connection) -> Result<i64, AppError> {
-    let count: i64 = conn.query_row("SELECT COUNT(*) FROM pending_mutations", [], |row| {
-        row.get(0)
-    })?;
+    let count: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM pending_mutations WHERE {LIVE_MUTATION}"),
+        [],
+        |row| row.get(0),
+    )?;
     Ok(count)
 }
 
@@ -305,6 +449,73 @@ mod tests {
         queue_mutation(&conn, "acc1", 101, "INBOX", "star", None).unwrap();
 
         assert_eq!(count_pending_mutations(&conn).unwrap(), 2);
+    }
+
+    #[test]
+    fn dead_letter_after_max_counted_attempts_unhides_uid() {
+        let conn = setup_test_db();
+        seed_account(&conn);
+        queue_mutation(&conn, "acc1", 100, "INBOX", "star", None).unwrap();
+        let id = list_pending_mutations(&conn, "acc1").unwrap()[0].id.clone();
+        for attempt in 1..MAX_MUTATION_ATTEMPTS {
+            assert_eq!(
+                record_mutation_failure(&conn, &id, "NO store refused", false).unwrap(),
+                MutationFailure::Retained(attempt)
+            );
+            assert!(has_pending_mail_mutation(&conn, "acc1", "INBOX", 100).unwrap());
+        }
+        assert_eq!(
+            record_mutation_failure(&conn, &id, "NO store refused", false).unwrap(),
+            MutationFailure::DeadLettered
+        );
+        assert!(
+            !has_pending_mail_mutation(&conn, "acc1", "INBOX", 100).unwrap(),
+            "a dead letter must not hide the UID from sync"
+        );
+        assert!(list_deliverable_mail_mutations(&conn, "acc1").unwrap().is_empty());
+        assert_eq!(count_pending_mutations(&conn).unwrap(), 0);
+        let rows = list_pending_mutations(&conn, "acc1").unwrap();
+        assert_eq!(rows.len(), 1, "dead letters are kept for inspection");
+        assert!(rows[0].is_dead_letter());
+        assert_eq!(rows[0].attempts(), MAX_MUTATION_ATTEMPTS);
+    }
+
+    #[test]
+    fn permanent_failure_dead_letters_immediately_and_requeue_revives() {
+        let conn = setup_test_db();
+        seed_account(&conn);
+        queue_mutation(&conn, "acc1", 7, "INBOX", "delete", None).unwrap();
+        let id = list_pending_mutations(&conn, "acc1").unwrap()[0].id.clone();
+        assert_eq!(
+            record_mutation_failure(&conn, &id, "no UIDPLUS", true).unwrap(),
+            MutationFailure::DeadLettered
+        );
+        assert!(!has_pending_mail_mutation(&conn, "acc1", "INBOX", 7).unwrap());
+        // A fresh intent for the same message replaces the dead letter.
+        queue_mutation(&conn, "acc1", 7, "INBOX", "delete", None).unwrap();
+        let deliverable = list_deliverable_mail_mutations(&conn, "acc1").unwrap();
+        assert_eq!(deliverable.len(), 1);
+        assert_eq!(deliverable[0].attempts(), 0);
+        assert!(has_pending_mail_mutation(&conn, "acc1", "INBOX", 7).unwrap());
+    }
+
+    #[test]
+    fn prune_removes_only_old_dead_letters() {
+        let conn = setup_test_db();
+        seed_account(&conn);
+        queue_mutation(&conn, "acc1", 1, "INBOX", "star", None).unwrap();
+        queue_mutation(&conn, "acc1", 2, "INBOX", "star", None).unwrap();
+        queue_mutation(&conn, "acc1", 3, "INBOX", "star", None).unwrap();
+        let rows = list_pending_mutations(&conn, "acc1").unwrap();
+        record_mutation_failure(&conn, &rows[0].id, "gone", true).unwrap();
+        record_mutation_failure(&conn, &rows[1].id, "gone", true).unwrap();
+        conn.execute(
+            "UPDATE pending_mutations SET payload_json = json_set(payload_json, '$.dead_at', '2000-01-01T00:00:00+00:00') WHERE id = ?1",
+            params![rows[0].id],
+        )
+        .unwrap();
+        assert_eq!(prune_dead_letters(&conn, "acc1").unwrap(), 1);
+        assert_eq!(list_pending_mutations(&conn, "acc1").unwrap().len(), 2);
     }
 
     #[test]

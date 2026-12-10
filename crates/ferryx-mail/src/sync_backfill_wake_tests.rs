@@ -43,7 +43,7 @@ async fn wake_after_sync(fail_commit: bool, replace: bool) {
     if fail_commit {
         conn.execute_batch("CREATE TRIGGER reject_sync BEFORE INSERT ON emails BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
     }
-    let auth = resolve_account_auth(&conn, &ctx.credential_key, "acc1").unwrap();
+    let auth = crate::account::resolve_account_auth(&conn, &ctx.credential_key, "acc1").unwrap();
     let target = sync_targets(&conn, "acc1").unwrap().into_iter().find(|folder| folder.id == "fold1").unwrap();
     drop(conn);
     let old = Arc::new(tokio::sync::Notify::new());
