@@ -1,7 +1,7 @@
 //! Bounded glyph atlas texture management and UV coordinates cache.
 
 use std::borrow::Borrow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -20,6 +20,32 @@ const BYTES_PER_ATLAS_TEXEL: usize = 1 + 4;
 fn next_generation() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    static RASTERIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Glyph rasterizations performed on the calling thread.
+#[cfg(test)]
+pub fn rasterization_count() -> usize {
+    RASTERIZATIONS.with(std::cell::Cell::get)
+}
+
+/// Identity of a glyph in a shared atlas's live-glyph bookkeeping.
+pub fn glyph_key_hash(text: &str, bold: bool, italic: bool) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (text, bold, italic).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Slots that fit an atlas of `dimension` whatever order and mix of narrow and wide glyphs
+/// arrive in: every glyph is one cell tall and at most two cells wide.
+fn worst_case_slots(dimension: u32, config: &RendererConfig) -> usize {
+    let rows = dimension / config.cell_height_px;
+    let per_row = (dimension + 1) / (config.cell_width_px * 2 + 1);
+    rows as usize * per_row as usize
 }
 
 /// Everything a rasterized glyph depends on besides its [`GlyphKey`]. Renderers whose keys
@@ -115,6 +141,8 @@ impl PreparedGlyph {
         let raster = if key.text.is_empty() || key.text.chars().all(char::is_whitespace) {
             None
         } else {
+            #[cfg(test)]
+            RASTERIZATIONS.with(|count| count.set(count.get() + 1));
             let raster = rasterize_glyph_with_scale(
                 &key.text,
                 width,
@@ -151,6 +179,14 @@ impl PreparedGlyphs {
 
     pub fn get(&self, key: &GlyphKey) -> &PreparedGlyph {
         &self.ordered[self.by_key[key]]
+    }
+
+    /// Live-glyph identities of the glyphs that occupy an atlas slot.
+    fn slot_hashes(&self) -> impl Iterator<Item = u64> + '_ {
+        self.ordered
+            .iter()
+            .filter(|g| g.raster.is_some())
+            .map(|g| glyph_key_hash(&g.key.text, g.key.bold, g.key.italic))
     }
 
     pub fn fitting_dimension(
@@ -434,13 +470,103 @@ impl GlyphAtlas {
 pub struct SharedGlyphAtlas {
     pub atlas: GlyphAtlas,
     pub bind_group: wgpu::BindGroup,
+    /// Per holder, the glyphs its last frame showed (sorted, deduplicated key hashes). The
+    /// atlas is sized for their union, so holders neither evict each other nor grow it for
+    /// glyphs nobody shows any more.
+    live_glyphs: HashMap<u64, Vec<u64>>,
 }
 
 impl SharedGlyphAtlas {
     pub fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Self {
         let atlas = GlyphAtlas::new(device);
         let bind_group = atlas_bind_group(device, layout, &atlas);
-        Self { atlas, bind_group }
+        Self {
+            atlas,
+            bind_group,
+            live_glyphs: HashMap::new(),
+        }
+    }
+
+    fn base_dimension(&self) -> u32 {
+        BASE_DIMENSION.min(self.atlas.max_dimension)
+    }
+
+    /// Records the glyphs `holder` shows now; `fill` may push repeats.
+    pub fn record_live_glyphs(
+        &mut self,
+        holder: u64,
+        fill: impl FnOnce(&GlyphAtlas, &mut Vec<u64>),
+    ) {
+        let live = self.live_glyphs.entry(holder).or_default();
+        live.clear();
+        fill(&self.atlas, live);
+        live.sort_unstable();
+        live.dedup();
+    }
+
+    fn live_union(&self) -> HashSet<u64> {
+        self.live_glyphs.values().flatten().copied().collect()
+    }
+
+    /// Smallest dimension from the base whose worst-case slot count holds `glyphs`.
+    fn dimension_for(&self, glyphs: usize, config: &RendererConfig) -> Option<u32> {
+        let maximum = self.atlas.max_dimension;
+        let mut candidate = self.base_dimension();
+        loop {
+            if worst_case_slots(candidate, config) >= glyphs {
+                return Some(candidate);
+            }
+            if candidate == maximum {
+                return None;
+            }
+            candidate = candidate.saturating_mul(2).min(maximum);
+        }
+    }
+
+    /// Dimension for the one rebuild after `holder`'s frame overflowed the atlas.
+    ///
+    /// The frame's own glyphs always fit. The atlas grows past that only when the union of
+    /// every holder's live glyphs does not fit, so an overflow caused by glyphs no pane shows
+    /// any more clears the atlas at its size (or a smaller one) instead of growing it.
+    pub fn rebuild_dimension(
+        &mut self,
+        holder: u64,
+        prepared: &PreparedGlyphs,
+        config: &RendererConfig,
+    ) -> Result<u32, NativeTerminalError> {
+        let own = prepared.fitting_dimension(self.base_dimension(), self.atlas.max_dimension)?;
+        self.record_live_glyphs(holder, |_, live| live.extend(prepared.slot_hashes()));
+        let union = self.live_union().len();
+        if union == self.live_glyphs[&holder].len() {
+            return Ok(own);
+        }
+        // A union no atlas can hold leaves the holders evicting each other at the frame's size.
+        Ok(self.dimension_for(union, config).map_or(own, |shared| shared.max(own)))
+    }
+
+    /// Forgets a holder that dropped or moved to another atlas, and shrinks the atlas when
+    /// every remaining holder's live glyphs fit a smaller one.
+    pub fn release_holder(
+        &mut self,
+        holder: u64,
+        remaining_holders: usize,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        config: &RendererConfig,
+    ) {
+        self.live_glyphs.remove(&holder);
+        // A holder without a record could need more than the others show.
+        if remaining_holders == 0
+            || self.live_glyphs.len() < remaining_holders
+            || self.atlas.dimension <= self.base_dimension()
+        {
+            return;
+        }
+        if let Some(dimension) = self.dimension_for(self.live_union().len(), config) {
+            if dimension < self.atlas.dimension {
+                self.reset_for_rebuild(device, layout, dimension);
+            }
+        }
     }
 
     pub fn reset_for_rebuild(
@@ -449,9 +575,9 @@ impl SharedGlyphAtlas {
         layout: &wgpu::BindGroupLayout,
         dimension: u32,
     ) {
-        let grew = dimension != self.atlas.dimension;
+        let resized = dimension != self.atlas.dimension;
         self.atlas.reset_for_rebuild(device, dimension);
-        if grew {
+        if resized {
             self.bind_group = atlas_bind_group(device, layout, &self.atlas);
         }
     }
