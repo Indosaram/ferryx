@@ -3437,6 +3437,9 @@ defineCase(
     const total = REPLAY_SESSION_BYTES + 256 * 1024;
     const filler = Buffer.alloc(KEEPER_MAX_WRITE_BYTES - 16, 'x');
     let written = 0;
+    // Every byte written, in order: the echo child makes it the produced output stream, so the suffix
+    // the ring still retains after the overflow can be compared with it byte for byte.
+    const produced = [];
     // The loop target is `total`, not `total` minus the tail: the tail writes below add only a handful
     // of bytes, so stopping short would leave the head under the cap and the case would wait for an
     // overflow it had not produced.
@@ -3445,13 +3448,18 @@ defineCase(
         0,
         KEEPER_MAX_WRITE_BYTES,
       );
-      written += await ctx.keeper.write(sessionId, epoch, batch);
+      const accepted = await ctx.keeper.write(sessionId, epoch, batch);
+      produced.push(batch.subarray(0, accepted));
+      written += accepted;
     }
     // The tail deliberately splits a CSI sequence and a multi-byte character, so the resume offset is
     // free to land inside either. Rev 5 promises no alignment, and this case does not want one.
-    written += await ctx.keeper.write(sessionId, epoch, Buffer.from('\u001b[3', 'latin1'));
-    written += await ctx.keeper.write(sessionId, epoch, Buffer.from('1m\u00e4\u00b8', 'latin1'));
-    written += await ctx.keeper.write(sessionId, epoch, Buffer.from('\u00ad', 'latin1'));
+    for (const tail of ['\u001b[3', '1m\u00e4\u00b8', '\u00ad']) {
+      const bytes = Buffer.from(tail, 'latin1');
+      const accepted = await ctx.keeper.write(sessionId, epoch, bytes);
+      produced.push(bytes.subarray(0, accepted));
+      written += accepted;
+    }
 
     const head = await until('the output head passed the replay cap', 180_000, async () => {
       const value = await ctx.keeper.head(sessionId);
@@ -3479,13 +3487,15 @@ defineCase(
 
     const attachment = await ctx.keeper.attach(sessionId, epoch + 1, 0);
     if (!attachment.gap) throw fail(FAIL.NO_GAP_IN_OVERFLOW_CASE, 'attach after overflow reported no replay gap');
-    // `head` was read before this attach, and the child's echo of the last writes can still land in
-    // between, so the reset offset is compared as a lower bound rather than for equality: requiring
-    // exact equality would fail on a correct keeper whenever one more echoed byte arrived first.
-    if (attachment.gap.availableFromSequence < head) {
+    // The keeper's output log is a ring (bytelog.rs): an overflow evicts the oldest records and keeps
+    // the newest suffix, so an attach from 0 resumes at the first byte still retained. That offset
+    // must sit inside the cap below the head (further back would claim bytes past the cap), and above
+    // 0, because the fill loop wrote more than the cap.
+    const resumeFrom = attachment.gap.availableFromSequence;
+    if (resumeFrom === 0 || head - resumeFrom > REPLAY_SESSION_BYTES) {
       throw fail(
         FAIL.BYTE_ACCOUNTING,
-        `resume offset ${attachment.gap.availableFromSequence} is behind the head ${head} observed before the attach`,
+        `resume offset ${resumeFrom} is not within the ${REPLAY_SESSION_BYTES} byte cap below the head ${head}`,
       );
     }
     // The gap must be the ONE the replay log actually performed: the offset cannot sit beyond the head
@@ -3501,7 +3511,7 @@ defineCase(
     if (attachment.data.length !== 0) {
       throw fail(
         FAIL.NO_GAP_IN_OVERFLOW_CASE,
-        `the retained suffix was not discarded whole: ${attachment.data.length} bytes returned`,
+        `an attach that resumes past a gap returned ${attachment.data.length} bytes beside it, so the gap was not its first event`,
       );
     }
     // The typed refusal itself, from the verb that emits it: `REPLAY` answers a lossy reset with
@@ -3521,34 +3531,32 @@ defineCase(
         `attach resumed at ${attachment.gap.availableFromSequence} but REPLAY reported ${typed.gap.availableFromSequence}`,
       );
     }
-    // The reset is real, not just reported: the keeper counted it. The count is asserted where it can
-    // hold. `ReplayLog::push` (`replay.rs:261-272`) increments it only when a push would exceed the
-    // capacity, and the fill loop above writes `REPLAY_SESSION_BYTES + 256 KiB` in 65535-byte blocks
-    // (`KEEPER_MAX_WRITE_BYTES` minus its 15-byte `BLOCK<n>:` prefix). 128 blocks leave only 128 bytes
-    // free, so block 129 is the one push that cannot fit and it is the single overflow -- and it
-    // happens *before* the `owned` snapshot above. `attach` and `REPLAY` never reset -- they only
-    // consume the pending gap (`take_gap`) -- so demanding a *second* reset across them would be
-    // unsatisfiable on a correct keeper, which is exactly what this case used to assert.
+    // Ring eviction is not a reset: `replayResets` counts only the explicit gap records the keeper
+    // writes when it takes the PTY back from a daemon that died mid-read, and nothing here does that,
+    // so the counter must not move. What the overflow is asserted by instead is the accounting: the
+    // keeper's retained byte count is exactly the span the gap names, and stays within the cap.
     const afterOverflow = (await ctx.keeper.ownership()).find((entry) => entry.sessionId === sessionId);
-    if (!afterOverflow) throw fail(FAIL.PROTOCOL, `${sessionId} vanished from the keeper registry after the reset`);
-    if (owned.replayResets < 1) {
+    if (!afterOverflow) throw fail(FAIL.PROTOCOL, `${sessionId} vanished from the keeper registry after the attach`);
+    if (afterOverflow.replayResets !== owned.replayResets) {
       throw fail(
         FAIL.BYTE_ACCOUNTING,
-        `the keeper reports ${owned.replayResets} resets after ${written} bytes into a ${REPLAY_SESSION_BYTES} byte log, so the overflow was reported but never counted`,
+        `the keeper's reset counter moved, ${owned.replayResets} -> ${afterOverflow.replayResets}, across an attach that writes no gap record`,
       );
     }
-    // Monotonic, not increasing: a second reset would have to come from another overflowing push, and
-    // none happened. A decrease would mean the counter describes a different session's log.
-    if (afterOverflow.replayResets < owned.replayResets) {
+    if (owned.replayRetainedBytes !== head - resumeFrom || afterOverflow.replayRetainedBytes > REPLAY_SESSION_BYTES) {
       throw fail(
         FAIL.BYTE_ACCOUNTING,
-        `the keeper's reset counter went backwards, ${owned.replayResets} -> ${afterOverflow.replayResets}, across an attach that must not reset`,
+        `the keeper retains ${owned.replayRetainedBytes} bytes (then ${afterOverflow.replayRetainedBytes}), but the gap names ${head - resumeFrom} below the head ${head} within a ${REPLAY_SESSION_BYTES} byte cap`,
       );
     }
-    if (afterOverflow.replayRetainedBytes > REPLAY_SESSION_BYTES) {
+    // The retained suffix is the produced stream, byte for byte: the ring may evict whole records but
+    // must never serve a byte it did not receive or skip one inside the window it claims.
+    const retained = await ctx.keeper.replayAll(sessionId, resumeFrom);
+    const expectedSuffix = Buffer.concat(produced).subarray(resumeFrom, written);
+    if (retained.gap || !retained.bytes.subarray(0, expectedSuffix.length).equals(expectedSuffix)) {
       throw fail(
         FAIL.BYTE_ACCOUNTING,
-        `the keeper retains ${afterOverflow.replayRetainedBytes} bytes, above the ${REPLAY_SESSION_BYTES} byte cap it just enforced`,
+        `the ${retained.bytes.length} bytes replayed from ${resumeFrom} are not the ${expectedSuffix.length} produced bytes from that offset${retained.gap ? ' (the replay reported a gap)' : ''}`,
       );
     }
 
@@ -3572,8 +3580,8 @@ defineCase(
         `LATER:${nonce} appears ${occurrences} times after the reset, so the seam duplicated the write`,
       );
     }
-    // No boundary assertion is made about the FIRST byte after the gap: the log's byte at the resume
-    // offset is whatever survived the reset, and rev 5 promises no alignment.
+    // No terminal-boundary alignment is asserted at the resume offset: the ring evicts whole records,
+    // and a record boundary need not be a CSI or UTF-8 boundary.
     await ctx.evidence.record({
       case: 'overflow-replay-gap-reset',
       writtenBytes: written,
@@ -3582,6 +3590,7 @@ defineCase(
       typedGapCode: typed.gap.code,
       replayResetsBefore: owned.replayResets,
       replayResetsAfter: afterOverflow.replayResets,
+      retainedSuffixBytes: expectedSuffix.length,
       resumedBytes: resumed.length,
       laterOccurrences: occurrences,
       resumedFirstBytesHex: resumed.subarray(0, 24).toString('hex'),
@@ -3594,10 +3603,10 @@ defineCase(
       typedGapCode: typed.gap.code,
       replayResetsBefore: owned.replayResets,
       replayResetsAfter: afterOverflow.replayResets,
-      bytesRetainedAfterOverflow: attachment.data.length,
+      bytesRetainedAfterOverflow: expectedSuffix.length,
       laterOutputDeliveredExactlyOnce: true,
       boundaryAlignmentAsserted: false,
-      note: 'rev 5 promises a lossy reset with no alignment, so nothing is asserted about the byte at the resume offset',
+      note: 'the ring keeps the newest suffix; it is compared byte for byte, and no terminal-boundary alignment is asserted at the resume offset',
     };
   },
 );

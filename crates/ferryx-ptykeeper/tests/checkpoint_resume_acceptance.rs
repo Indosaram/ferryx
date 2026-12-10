@@ -613,6 +613,7 @@ fn f1_a_reader_behind_the_overwritten_window_gets_a_gap_then_every_later_byte_on
         let page = harness.replay_from(session_id, epoch + 1, from);
         assert!(page.gap.is_none(), "a replay from the reported offset is inside the window: {:?}", page.gap);
         from += page.data.len() as u64;
+        assert_eq!(page.offset, from, "REPLAY_END names the offset the page ended at");
         resumed.extend(page.data);
         if !page.more {
             break;

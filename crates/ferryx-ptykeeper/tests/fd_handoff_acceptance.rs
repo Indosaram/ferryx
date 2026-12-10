@@ -440,14 +440,24 @@ fn chaos_role_entry() {
 
 fn run_generator() -> ! {
     let mut out = std::io::stdout().lock();
-    let mut number = 0u64;
+    // `N:<12 digits>\n`, counted up in place: `format!` per line is what capped an unoptimized test
+    // build well below the burst rate, so the generator must not be the bottleneck it measures.
+    let mut line = *b"N:000000000000\n";
     let started = Instant::now();
     let mut sent = 0u64;
+    let mut batch = Vec::with_capacity(64 * 1024);
     loop {
-        let mut batch = Vec::with_capacity(64 * 1024);
+        batch.clear();
         while batch.len() < 64 * 1024 - 32 {
-            number += 1;
-            batch.extend(format!("N:{number:012}\n").as_bytes());
+            for digit in line[2..14].iter_mut().rev() {
+                if *digit == b'9' {
+                    *digit = b'0';
+                } else {
+                    *digit += 1;
+                    break;
+                }
+            }
+            batch.extend_from_slice(&line);
         }
         if out.write_all(&batch).is_err() {
             std::process::exit(0);
