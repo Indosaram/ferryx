@@ -94,6 +94,7 @@ import { getSetupStatus, setupFinished, setupProjectsFrom } from "./lib/supervis
 import { DesktopSupervisorSetupBanner } from "./components/supervisor/DesktopSupervisorSetupBanner";
 import { getNativeWindowFocused, startNativeWindowFocusTracking } from "./lib/nativeWindowFocus";
 import { NativeTerminalVisibilityProvider } from "./lib/nativeTerminalVisibility";
+import { listenForNativeQaTabActivation } from "./lib/nativeQaReceipts";
 import { PRIMARY_WINDOW_LABEL, currentWindowLabel, isPrimaryWindow, windowScopedStorageKey } from "./lib/windowIdentity";
 import {
   forwardNotificationTarget,
