@@ -1669,11 +1669,7 @@ impl PtyManager {
                     tokio::pin!(notified);
                     notified.as_mut().enable();
                     match weak.upgrade() {
-                        Some(s) if s.is_reader_finished() => {
-                            // Chain-wake any concurrent `await_reader_finished` waiter.
-                            notify.notify_waiters();
-                            return;
-                        }
+                        Some(s) if s.is_reader_finished() => return,
                         None => return,
                         Some(_) => {}
                     }
@@ -1827,9 +1823,6 @@ impl PtyManager {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 if session.is_reader_finished() {
-                    // Re-signal so any concurrent waiter on `reader_finished_notify` (which
-                    // `session.rs` signals with `notify_one`) also wakes up.
-                    notify.notify_waiters();
                     return;
                 }
                 notified.await;
@@ -3109,6 +3102,7 @@ mod tests {
         let manager = PtyManager::new();
         let mut cmd = CommandBuilder::new("/bin/sh");
         cmd.args(["-c", "exit 7"]);
+        cmd.cwd(std::env::temp_dir());
         let (session_id, _rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
         let session = manager.get_session(&session_id).expect("session registered");
         await_reader_eof(&session).await;
@@ -3140,6 +3134,7 @@ mod tests {
             "exec 0<&- 1>&- 2>&-; while [ ! -e \"$0\" ]; do sleep 0.02; done; exit 7",
             release.to_str().expect("utf-8 temp path"),
         ]);
+        cmd.cwd(std::env::temp_dir());
         let (session_id, _rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
         let session = manager.get_session(&session_id).expect("session registered");
         await_reader_eof(&session).await;
@@ -3190,6 +3185,7 @@ mod tests {
         for _ in 0..50 {
             let mut cmd = CommandBuilder::new("/bin/sh");
             cmd.args(["-c", "exit 7"]);
+            cmd.cwd(std::env::temp_dir());
             let (session_id, _rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
             let session = manager.get_session(&session_id).expect("session registered");
             await_removal(&manager, &session_id).await;
@@ -3199,6 +3195,7 @@ mod tests {
         for _ in 0..50 {
             let mut cmd = CommandBuilder::new("/bin/sh");
             cmd.args(["-c", "exit 7"]);
+            cmd.cwd(std::env::temp_dir());
             let (session_id, rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
             let session = manager.get_session(&session_id).expect("session registered");
             sessions.push((session_id, session, rx));
