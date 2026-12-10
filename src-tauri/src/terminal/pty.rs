@@ -3156,6 +3156,11 @@ mod tests {
         tokio::time::sleep(EXIT_FALLBACK_POLL_INTERVAL + Duration::from_millis(100)).await;
         let (passes, timer_wakes) = counters();
         let idle_passes = passes - passes_at_eof;
+        assert!(
+            manager.has_session(&session_id) && session.state() == PtySessionState::Running,
+            "EOF must not close a running child, state {:?}",
+            session.state()
+        );
         assert_eq!(
             timer_wakes - timer_wakes_at_eof,
             0,
@@ -3164,11 +3169,6 @@ mod tests {
         assert!(
             idle_passes <= 2,
             "the watcher made {idle_passes} passes while the child kept running"
-        );
-        assert!(
-            manager.has_session(&session_id) && session.state() == PtySessionState::Running,
-            "EOF must not close a running child, state {:?}",
-            session.state()
         );
         std::fs::write(&release, b"").expect("release the child");
         await_removal(&manager, &session_id).await;
