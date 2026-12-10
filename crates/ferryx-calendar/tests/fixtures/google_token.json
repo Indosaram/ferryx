@@ -1,0 +1,7 @@
+{
+  "access_token": "ya29.fresh",
+  "expires_in": 3599,
+  "refresh_token": "1//refresh",
+  "scope": "https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/calendar.events",
+  "token_type": "Bearer"
+}

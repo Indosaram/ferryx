@@ -467,10 +467,11 @@ mod tests {
             turn: Some(turn.token()),
             call: WorkToolCall::Submit {
                 title: "Write result.txt".into(),
-                requirements: vec!["result.txt contains READY".into()],
+                requirements: vec!["result.txt contains READY | check: command [\"cargo\",\"test\"]".into()],
                 worker: WorkerPreference::Any,
                 project: None,
                 cwd: None,
+                checks: Vec::new(),
             },
         };
         AppWorkTools::new(pool.clone()).handle(request).await.unwrap()
