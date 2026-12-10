@@ -7118,7 +7118,7 @@ function WorkspaceApp({
             mode={activityMode}
             onModeChange={selectActivityMode}
             supervisorBadgeTestId="collapsed-attention-badge"
-            supervisorBadge={unifiedCounts.supervisorDecisionCount > 0 ? unifiedCounts.supervisorDecisionCount : null}
+            supervisorBadge={unifiedCounts.supervisorNeedsYouCount > 0 ? unifiedCounts.supervisorNeedsYouCount : null}
             worktreesBadge={unifiedCounts.worktreesBadge > 0 ? unifiedCounts.worktreesBadge : null}
             remoteDesktopBadge={remoteDesktopSessionCount > 0 ? remoteDesktopSessionCount : null}
             browserBadge={browserActivity.badgeCount > 0 ? browserActivity.badgeCount : null}

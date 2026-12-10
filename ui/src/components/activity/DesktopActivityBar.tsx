@@ -16,7 +16,7 @@ export type DesktopActivityBarProps = {
   /** The selected mode. The rail never hides: it is the shell's top-level navigation. */
   mode: ActivityMode;
   onModeChange: (mode: ActivityMode) => void;
-  /** Supervisor decisions waiting on the owner (`supervisorDecisionCount` in the shell). */
+  /** What waits on the owner, as the Supervisor screen's "Needs you" counts it (`supervisorNeedsYouCount`). */
   supervisorBadge?: ActivityBadge;
   /** Lan worktrees whose agent finished or needs input. */
   worktreesBadge?: ActivityBadge;

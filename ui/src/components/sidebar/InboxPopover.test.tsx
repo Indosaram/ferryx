@@ -86,6 +86,10 @@ describe("InboxPopover", () => {
 
     const relay = within(popup).getByRole("article", { name: "Decision for Fix relay reconnect" });
     fireEvent.click(within(relay).getByRole("button", { name: "Allow" }));
+    // The answer is held in its grace window until it is sent.
+    expect(panelActions.answer).not.toHaveBeenCalled();
+    expect(within(relay).getByTestId("decision-queued")).toHaveTextContent("Sending 1. Allow");
+    fireEvent.click(within(relay).getByRole("button", { name: "Send now" }));
 
     await waitFor(() =>
       expect(panelActions.answer).toHaveBeenCalledWith(
@@ -184,6 +188,7 @@ describe("InboxPopover", () => {
     await waitFor(() => expect(within(popup).getAllByTestId("decision-card")).toHaveLength(2));
     const relay = within(popup).getByRole("article", { name: "Decision for Fix relay reconnect" });
     fireEvent.click(within(relay).getByRole("button", { name: "Allow" }));
+    fireEvent.click(within(relay).getByRole("button", { name: "Send now" }));
 
     expect(await within(relay).findByTestId("decision-card-error")).toHaveTextContent("This question changed. Look again.");
   });

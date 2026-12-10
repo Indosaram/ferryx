@@ -45,50 +45,177 @@ describe("DesktopSupervisorWorkspace", () => {
     expect(screen.getAllByTestId("session-row")).toHaveLength(2);
   });
 
-  it("answers the first decision on Enter and alternate on Cmd+Backspace", async () => {
+  it("never answers on a page-level Enter; a focused card answers after its grace window", async () => {
     const actions = actionsMock();
     render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actions} nowMs={NOW} />);
 
     await act(async () => {
       fireEvent.keyDown(window, { key: "Enter" });
+      fireEvent.keyDown(window, { key: "Backspace", metaKey: true });
     });
+    expect(actions.answer).not.toHaveBeenCalled();
+
+    const card = screen.getByRole("article", { name: "Decision for Fix relay reconnect" });
+    card.focus();
+    fireEvent.keyDown(card, { key: "2" });
+    expect(within(card).getByTestId("decision-queued")).toHaveTextContent("Sending 2. Deny");
+    expect(actions.answer).not.toHaveBeenCalled();
+    fireEvent.keyDown(card, { key: "Escape" });
+    expect(within(card).queryByTestId("decision-queued")).toBeNull();
+
+    fireEvent.keyDown(card, { key: "Enter" });
+    await act(async () => fireEvent.click(within(card).getByRole("button", { name: "Send now" })));
+    expect(actions.answer).toHaveBeenCalledTimes(1);
     expect(actions.answer).toHaveBeenCalledWith(
       { sessionRef: "mac:relay", promptId: "prompt-relay-1", screenRevision: "rev-relay-41" },
       0,
     );
-
-    await act(async () => {
-      fireEvent.keyDown(window, { key: "Backspace", metaKey: true });
-    });
-    expect(actions.answer).toHaveBeenCalledWith(
-      { sessionRef: "mac:relay", promptId: "prompt-relay-1", screenRevision: "rev-relay-41" },
-      1,
-    );
   });
 
-  it("opens the clicked session in the existing terminal and dispatches rule toggle + undo + stop", async () => {
+  it("selects a session from the list to show its details, and opens the terminal only on request", async () => {
     const actions = actionsMock();
     render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actions} nowMs={NOW} />);
 
-    const sessionRow = screen.getAllByTestId("session-row").find((r) => r.textContent?.includes("Release notes for 11.2"))!;
-    fireEvent.click(sessionRow);
+    const row = () => screen.getAllByTestId("session-row").find((r) => r.textContent?.includes("Release notes for 11.2"))!;
+    fireEvent.click(row());
+    expect(actions.openSession).not.toHaveBeenCalled();
+    expect(row()).toHaveAttribute("aria-current", "true");
+    const detail = screen.getByTestId("supervisor-session-detail");
+    expect(detail).toHaveTextContent("Release notes for 11.2");
+    fireEvent.click(within(detail).getByRole("button", { name: "Open terminal" }));
     expect(actions.openSession).toHaveBeenCalledWith("omarchy:notes");
 
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Stop Windows installer tests" }));
-    });
-    expect(actions.stop).toHaveBeenCalledWith("win:wintests");
+    fireEvent.click(within(detail).getByRole("button", { name: "Close session details" }));
+    expect(screen.queryByTestId("supervisor-session-detail")).toBeNull();
+    fireEvent.doubleClick(row());
+    expect(actions.openSession).toHaveBeenCalledTimes(2);
 
+    // A session with a question shows it in its details, not twice.
+    fireEvent.click(screen.getAllByTestId("session-row").find((r) => r.textContent?.includes("Fix relay reconnect"))!);
+    expect(within(screen.getByTestId("supervisor-session-detail")).getByTestId("decision-card")).toBeInTheDocument();
+    expect(screen.getAllByTestId("decision-card")).toHaveLength(2);
+  });
+
+  it("holds a stop, reports undo and pause, and dispatches rule toggles", async () => {
+    const actions = actionsMock();
+    render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actions} nowMs={NOW} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Stop Windows installer tests" }));
+    expect(actions.stop).not.toHaveBeenCalled();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Stop Windows installer tests now" })));
+    expect(actions.stop).toHaveBeenCalledWith("win:wintests");
+    expect(screen.getByTestId("supervisor-panel-notice")).toHaveTextContent("Stopped Windows installer tests");
+
+    const all = screen.queryByRole("button", { name: /^All \d+$/ });
+    if (all) fireEvent.click(all);
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Undo: Answered Release notes: v2026.1102.1" }));
     });
     expect(actions.undo).toHaveBeenCalledWith(4);
+    expect(screen.getByTestId("supervisor-panel-notice")).toHaveTextContent("Undone: Answered Release notes");
+
+    fireEvent.click(screen.getByRole("button", { name: "More supervisor actions" }));
+    await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "Pause supervisor" })));
+    expect(actions.setPaused).toHaveBeenCalledWith(true);
+    expect(screen.getByTestId("supervisor-panel-notice")).toHaveTextContent("Supervisor paused");
 
     const toggle = screen.getByRole("switch", { name: "Retry server errors" });
     await act(async () => {
       fireEvent.click(toggle);
     });
     expect(actions.converse).toHaveBeenCalledWith(expect.stringContaining("retrying upstream server errors"), []);
+  });
+
+  it("talks to the supervisor from a composer pinned under the main column", async () => {
+    const actions = actionsMock({ converse: vi.fn(async () => ({ ok: true, reply: { text: "On it.", evidence: [] } }) as const) });
+    render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actions} nowMs={NOW} />);
+    const input = screen.getByRole("combobox", { name: "Tell the supervisor anything" });
+    fireEvent.change(input, { target: { value: "@roblox stop", selectionStart: 12 } });
+    fireEvent.keyDown(input, { key: "Escape" });
+    await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
+    expect(actions.converse).toHaveBeenCalledWith("@roblox stop", ["win:roblox"]);
+    expect(await screen.findByTestId("supervisor-reply")).toHaveTextContent("On it.");
+  });
+
+  it("shows the stored conversation beside the log", () => {
+    const transcript = {
+      messages: [{ id: 1, role: "owner" as const, text: "How is the relay?", evidence: [], requestId: "r1", createdAtMs: NOW }],
+      exportFile: vi.fn(),
+    };
+    render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} transcript={transcript} />);
+    expect(screen.getAllByTestId("transcript-row")[0]).toHaveTextContent("How is the relay?");
+  });
+
+  it("says when it last heard from the supervisor, and offers a retry when a read failed", () => {
+    const onRetry = vi.fn();
+    const { rerender } = render(
+      <DesktopSupervisorWorkspace
+        snapshot={panelSnapshotFixture}
+        actions={actionsMock()}
+        nowMs={NOW}
+        connection={{ updatedAtMs: NOW - 5 * 60_000, error: null, onRetry }}
+      />,
+    );
+    expect(screen.getByTestId("supervisor-connection")).toHaveTextContent("Updated 5 min ago");
+    rerender(
+      <DesktopSupervisorWorkspace
+        snapshot={panelSnapshotFixture}
+        actions={actionsMock()}
+        nowMs={NOW}
+        connection={{ updatedAtMs: NOW, error: "Couldn't read the supervisor.", onRetry }}
+      />,
+    );
+    expect(screen.getByTestId("supervisor-connection")).toHaveAttribute("data-state", "error");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a skeleton while loading and a retry when the first read failed", () => {
+    const onRetry = vi.fn();
+    const { rerender } = render(<DesktopSupervisorWorkspace snapshot={null} actions={actionsMock()} nowMs={NOW} />);
+    expect(screen.getByTestId("supervisor-loading")).toBeInTheDocument();
+    rerender(
+      <DesktopSupervisorWorkspace
+        snapshot={null}
+        actions={actionsMock()}
+        nowMs={NOW}
+        connection={{ updatedAtMs: null, error: "Couldn't read the supervisor.", onRetry }}
+      />,
+    );
+    expect(screen.getAllByRole("alert")[0]).toHaveTextContent("Couldn't read the supervisor.");
+    fireEvent.click(screen.getAllByRole("button", { name: "Try again" })[0]);
+    expect(onRetry).toHaveBeenCalled();
+  });
+
+  it("folds the right column under the main one, then hides the session list, as the window narrows", () => {
+    let report: ((width: number) => void) | null = null;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          report = (width) => callback([{ contentRect: { width } } as ResizeObserverEntry], this as never);
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    try {
+      render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} />);
+      expect(screen.getByTestId("supervisor-side-column")).toBeInTheDocument();
+      act(() => report!(1000));
+      expect(screen.queryByTestId("supervisor-side-column")).toBeNull();
+      expect(screen.getByTestId("supervisor-folded-side")).toBeInTheDocument();
+      expect(screen.getByTestId("supervisor-session-list")).toBeInTheDocument();
+      act(() => report!(800));
+      expect(screen.queryByTestId("supervisor-session-list")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Show the session list" }));
+      expect(screen.getByTestId("supervisor-session-list")).toBeInTheDocument();
+      fireEvent.keyDown(window, { key: "\\", code: "Backslash", metaKey: true });
+      expect(screen.queryByTestId("supervisor-session-list")).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("lists every supervisor goal in Work with its origin, state and what done means", () => {

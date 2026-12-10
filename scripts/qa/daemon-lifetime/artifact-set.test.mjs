@@ -200,6 +200,25 @@ test('windows: DLLs and CLI are sealed and staged beside the no-bundle GUI', asy
   assert.equal(existsSync(path.join(destination, 'artifacts', 'A', 'ferryx.pdb')), false);
 });
 
+test('windows: the remote helper assets dir travels beside the GUI like an install', async () => {
+  const build = tmp();
+  const owned = ownedRoot();
+  seedWindows(build);
+  for (const name of ['A', 'B', 'C', 'bump']) {
+    writeTree(build, {
+      [`artifacts/${name}/helpers/manifest.json`]: `manifest-${name}`,
+      [`artifacts/${name}/helpers/x86_64-pc-windows-msvc/ferryx-remote-helper.exe`]: `helper-${name}`,
+    });
+  }
+  const id = identity({ platform: 'windows' });
+  const sealed = await sealArtifactSet({ directory: build, identity: id });
+  assert.ok(sealed.manifest.variants.A.entries.some((e) => e.path === 'helpers/x86_64-pc-windows-msvc/ferryx-remote-helper.exe'));
+  const destination = path.join(owned, 'win-helpers');
+  await stageArtifactSet({ directory: build, sha256: sealed.sha256, identity: id, destination });
+  assert.equal(readFileSync(path.join(destination, 'artifacts', 'A', 'helpers', 'manifest.json'), 'utf8'), 'manifest-A');
+  assert.equal(readFileSync(path.join(destination, 'artifacts', 'A', 'helpers', 'x86_64-pc-windows-msvc', 'ferryx-remote-helper.exe'), 'utf8'), 'helper-A');
+});
+
 test('mac: app, nested daemon, CLI and an internal bundle symlink roundtrip; deep verify runs on both sides', { skip: noSymlinks }, async () => {
   const build = tmp();
   const owned = ownedRoot();
