@@ -736,6 +736,17 @@ export function liveSessionCount(described, ids, isAlive = () => true) {
     && (session.localChildPid === null || session.localChildPid === undefined || isAlive(session.localChildPid))).length;
 }
 
+/**
+ * PTYs of `targets` that the helper's `pty.list` still reports as running. A target is a TargetRef
+ * object (`{hostId, ownerId, ...}`), so it is matched by value: a fresh reply never holds the same
+ * object the spawn reply did.
+ */
+export function helperPtysHeld(listed, targets) {
+  const key = (target) => JSON.stringify(Object.entries(target ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  const wanted = new Set(targets.map(key));
+  return (Array.isArray(listed) ? listed : []).filter((pty) => wanted.has(key(pty?.target)) && pty.exited !== true).length;
+}
+
 /** Backend ids of `ids` that a GUI session_state.json still holds as panes. */
 export function guiPanesHeld(text, ids) {
   return typeof text === 'string' ? ids.filter((id) => text.includes(id)).length : 0;
@@ -1243,7 +1254,7 @@ async function main(argv = process.argv.slice(2)) {
     if (helper) {
       expected.helperPtys = helper.targets.length;
       const listed = await helperCall(helper.control, helper.token, 'pty.list');
-      atEnd.helperPtys = (Array.isArray(listed) ? listed : []).filter((pty) => helper.targets.includes(pty.target) && pty.exited !== true).length;
+      atEnd.helperPtys = helperPtysHeld(listed, helper.targets);
     } else {
       expected.liveSessions = options.sessions;
       atEnd.liveSessions = liveSessionCount(await data.call({ type: 'describeLiveSessions' }), sessionIds, sessionPidProbe);
