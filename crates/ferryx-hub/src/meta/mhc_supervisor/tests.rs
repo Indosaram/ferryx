@@ -2970,7 +2970,10 @@ async fn the_handshake_writes_the_contract_the_engine_can_follow() {
         supervisor.profile().prepare().unwrap();
         assert_eq!(supervisor.decide("question").await.unwrap(), "answer:question");
         let written = std::fs::read_to_string(supervisor.profile().instructions_path()).unwrap();
-        assert_eq!(written, profile_instructions(&capabilities));
+        assert_eq!(
+            written,
+            profile_instructions(&capabilities) + crate::secretary::instructions::section(&capabilities)
+        );
         assert_eq!(written.contains("### Follow-ups to running work"), corrects);
     }
 }

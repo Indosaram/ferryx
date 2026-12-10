@@ -59,10 +59,10 @@ mod tests {
             .iter()
             .map(|name| (*name).to_owned())
             .collect();
-        assert_eq!(section(&pinned), "");
-        let mut advertised = pinned;
-        advertised.push(CAPABILITY.to_owned());
-        assert_eq!(section(&advertised), INSTRUCTIONS);
+        // The pinned engine (mhc v2026.12.10.3) registers the secretary tools.
+        assert_eq!(section(&pinned), INSTRUCTIONS);
+        let older: Vec<String> = pinned.into_iter().filter(|name| name != CAPABILITY).collect();
+        assert_eq!(section(&older), "");
         // Every action the section names is one the hub parses.
         for tool in [
             "supervisor_remind",

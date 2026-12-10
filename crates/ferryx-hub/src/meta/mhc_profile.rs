@@ -141,8 +141,8 @@ for an answer.
 - Otherwise write to the owner only what needs him, in one or two factual sentences.
 ";
 /// Engine capability saying it has a tool that sends the work action `correct` (`goalId`,
-/// `text`). The pinned engine (`src-tauri/resources/mhc/pin.json`) registers only
-/// `supervisor_submit_work` and `supervisor_work_status`, so it does not advertise this. Until
+/// `text`). The pinned engine (`src-tauri/resources/mhc/pin.json`) has no tool that sends
+/// `correct`, so it does not advertise this. Until
 /// an engine does, the hub keeps
 /// the earlier behaviour: a follow-up in a thread with running work is admitted as new work,
 /// and the contract does not tell the model to send `correct`.
@@ -176,6 +176,9 @@ pub const PINNED_ENGINE_CAPABILITIES: &[&str] = &[
     "event_resync",
     "tool_runtime:in-process",
     "offload_api",
+    "supervisor_submit_scope",
+    "supervisor_recommend_option",
+    "supervisor_secretary_tools",
 ];
 /// The rule [`profile_instructions`] adds before "### Nothing to say" for an engine with
 /// [`WORK_CORRECT_CAPABILITY`].
