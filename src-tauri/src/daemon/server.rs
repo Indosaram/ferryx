@@ -125,7 +125,7 @@ where
 /// predecessor's declaration, or is missing, refuses the session so the predecessor keeps it.
 #[cfg(any(unix, test))]
 fn adopt_transferred_ownership(
-    metadata: &RwLock<HashMap<String, StoredSessionMeta>>,
+    metadata: &RwLock<SessionMetaTable>,
     session_id: &str,
     declared: &DaemonSessionDetails,
     exported: Option<serde_json::Value>,
@@ -213,7 +213,7 @@ where
 /// predecessor: a relinquished session must not leave this daemon claiming its workspace.
 #[cfg(any(unix, test))]
 fn release_adopted_ownership(
-    metadata: &RwLock<HashMap<String, StoredSessionMeta>>,
+    metadata: &RwLock<SessionMetaTable>,
     session_ids: &[String],
 ) {
     let mut records = metadata.write();
@@ -638,8 +638,8 @@ mod pane_liveness_adopted_ownership_tests {
         details
     }
 
-    fn metadata() -> RwLock<HashMap<String, StoredSessionMeta>> {
-        RwLock::new(HashMap::new())
+    fn metadata() -> RwLock<SessionMetaTable> {
+        RwLock::new(SessionMetaTable::default())
     }
 
     /// The successor has no record of its own for a session it never spawned, so the record the
@@ -4710,6 +4710,8 @@ impl DaemonServer {
             session_removed_sink: parking_lot::Mutex::new(None),
             spawn_idempotency_cache: Arc::new(Mutex::new(HashMap::new())),
             spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
+            spawn_claims: SpawnClaims::new(),
+            spawn_prune_pending: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             split_admission: Mutex::new(HashMap::new()),
             machine_controllers: tokio::sync::Mutex::new(HashMap::new()),
             machine_lifecycles: Arc::new(Mutex::new(HashMap::new())),
@@ -4729,7 +4731,7 @@ impl DaemonServer {
                 .clone()
                 .map(|p| p.join("ssh_hosts.json"))
                 .unwrap_or_else(daemon_ssh_store_path),
-            session_metadata: Arc::new(RwLock::new(HashMap::new())),
+            session_metadata: Arc::new(RwLock::new(SessionMetaTable::default())),
             provider_session_claims: Arc::new(Mutex::new(HashMap::new())),
             desktop_geometries: Arc::new(Mutex::new(HashMap::new())),
             size_drivers: Arc::new(Mutex::new(HashMap::new())),
@@ -4738,6 +4740,8 @@ impl DaemonServer {
             lineage_generation: tokio::sync::watch::channel(0).0,
             #[cfg(test)]
             test_shell_command: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            local_spawn_hook: parking_lot::Mutex::new(None),
         });
         // Tunnel state belongs to the daemon: definitions in their own file beside
         // the host store, runtimes reclaimed by this module on the next boot.
