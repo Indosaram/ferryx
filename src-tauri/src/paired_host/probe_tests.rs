@@ -420,17 +420,54 @@ async fn e_operation_success_records_online() {
     f.finish().await;
 }
 
+/// Spawns the probe loop over `f.service` with its own wake and route channel. `watched`
+/// answers the loop's demand question; dropping `alive` to false stops it at its next wake.
+fn spawn_loop(
+    f: &Fixture,
+    cadence: ProbeCadence,
+    watched: bool,
+) -> (
+    Arc<tokio::sync::Notify>,
+    super::super::direct_route::DirectRoutes,
+    Arc<std::sync::atomic::AtomicBool>,
+    tokio::task::JoinHandle<()>,
+) {
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let routes = super::super::direct_route::DirectRoutes::new();
+    let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let running = Arc::clone(&alive);
+    let task = tokio::spawn(run_probe_loop(
+        f.service.clone(),
+        cadence,
+        Arc::clone(&wake),
+        routes.subscribe(),
+        move || watched,
+        move || running.load(Ordering::SeqCst),
+    ));
+    (wake, routes, alive, task)
+}
+
+async fn stop_loop(
+    wake: &tokio::sync::Notify,
+    alive: &std::sync::atomic::AtomicBool,
+    task: tokio::task::JoinHandle<()>,
+) {
+    alive.store(false, Ordering::SeqCst);
+    wake.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("loop stops once the daemon is gone")
+        .unwrap();
+}
+
+const NEVER: Duration = Duration::from_secs(3600);
+
 #[tokio::test]
 async fn f_probe_loop_flips_offline_to_online_when_the_relay_answers() {
     let mut f = fixture().await;
     f.mode.store(BAD_GATEWAY, Ordering::SeqCst);
-    let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let running = Arc::clone(&alive);
-    let probe_loop = tokio::spawn(run_probe_loop(
-        f.service.clone(),
-        Duration::from_millis(50),
-        move || running.load(Ordering::SeqCst),
-    ));
+    let cadence = ProbeCadence { watched: Duration::from_millis(50), idle: NEVER };
+    let (wake, _routes, alive, probe_loop) = spawn_loop(&f, cadence, true);
     // The sink was subscribed in fixture() before the loop started.
     let offline = tokio::time::timeout(Duration::from_secs(2), f.events.recv())
         .await
@@ -444,11 +481,81 @@ async fn f_probe_loop_flips_offline_to_online_when_the_relay_answers() {
         .unwrap();
     assert_eq!(online.state, ReachabilityState::Online);
     assert!(f.service.list().await.unwrap()[0].online);
-    alive.store(false, Ordering::SeqCst);
-    tokio::time::timeout(Duration::from_secs(2), probe_loop)
+    stop_loop(&wake, &alive, probe_loop).await;
+    f.finish().await;
+}
+
+/// Nobody watches the inventory and no paired session is live: the loop neither probes at
+/// start nor at the watched cadence. Four virtual minutes pass with zero relay requests.
+#[tokio::test]
+async fn probe_loop_without_watchers_stays_quiet_for_four_minutes() {
+    let mut f = fixture().await;
+    f.serve(&[]);
+    tokio::time::pause();
+    let (wake, _routes, alive, probe_loop) = spawn_loop(&f, PROBE_CADENCE, false);
+    tokio::time::sleep(Duration::from_secs(4 * 60)).await;
+    assert_eq!(f.hits.load(Ordering::SeqCst), 0, "no probe without a watcher");
+    assert!(f.events.try_recv().is_err());
+    tokio::time::resume();
+    stop_loop(&wake, &alive, probe_loop).await;
+    assert_eq!(f.hits.load(Ordering::SeqCst), 0, "stopping does not probe");
+    f.finish().await;
+}
+
+/// Unwatched, the loop still probes at the idle cadence.
+#[tokio::test]
+async fn probe_loop_without_watchers_probes_at_the_idle_cadence() {
+    let mut f = fixture().await;
+    f.force(ReachabilityState::Offline).await;
+    let cadence = ProbeCadence { watched: NEVER, idle: Duration::from_millis(100) };
+    let (wake, _routes, alive, probe_loop) = spawn_loop(&f, cadence, false);
+    let online = tokio::time::timeout(Duration::from_secs(5), f.events.recv())
         .await
-        .expect("loop stops once the daemon is gone")
+        .expect("an idle tick probes")
         .unwrap();
+    assert_eq!(online.state, ReachabilityState::Online);
+    stop_loop(&wake, &alive, probe_loop).await;
+    f.finish().await;
+}
+
+/// A wake (a new inventory subscriber, an explicit reachability read, a relay reconnect)
+/// probes within a second even though both cadences are an hour away.
+#[tokio::test]
+async fn probe_loop_probes_within_a_second_of_a_wake() {
+    let mut f = fixture().await;
+    f.force(ReachabilityState::Offline).await;
+    let cadence = ProbeCadence { watched: NEVER, idle: NEVER };
+    let (wake, _routes, alive, probe_loop) = spawn_loop(&f, cadence, false);
+    wake.notify_one();
+    let online = tokio::time::timeout(Duration::from_secs(1), f.events.recv())
+        .await
+        .expect("a wake probes within 1s")
+        .unwrap();
+    assert_eq!(online.state, ReachabilityState::Online);
+    stop_loop(&wake, &alive, probe_loop).await;
+    f.finish().await;
+}
+
+/// A direct route that comes up probes at once; an attempt alone does not.
+#[tokio::test]
+async fn probe_loop_probes_when_a_direct_route_comes_up() {
+    use super::super::direct_route::DirectGuard;
+    let mut f = fixture().await;
+    f.force(ReachabilityState::Offline).await;
+    f.serve(&[]);
+    let cadence = ProbeCadence { watched: NEVER, idle: NEVER };
+    let (wake, routes, alive, probe_loop) = spawn_loop(&f, cadence, false);
+    let host = "route-wake-host";
+    let epoch = routes.begin_attempt(host, std::time::Instant::now()).unwrap();
+    // Attempting alone is not a route change: the next event below must come from Direct.
+    assert!(routes.publish(host, epoch, "http://127.0.0.1:9".into(), DirectGuard::default()));
+    let online = tokio::time::timeout(Duration::from_secs(1), f.events.recv())
+        .await
+        .expect("a direct route change probes within 1s")
+        .unwrap();
+    assert_eq!(online.state, ReachabilityState::Online);
+    assert_eq!(f.hits.load(Ordering::SeqCst), 1, "exactly one pass for one route change");
+    stop_loop(&wake, &alive, probe_loop).await;
     f.finish().await;
 }
 

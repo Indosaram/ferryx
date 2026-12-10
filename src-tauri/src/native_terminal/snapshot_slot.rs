@@ -33,6 +33,14 @@ pub(crate) struct PresentedFrame {
     pub receipt: NativeTerminalSurfaceReceipt,
 }
 
+struct FrameBuilder(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl std::fmt::Debug for FrameBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FrameBuilder")
+    }
+}
+
 #[derive(Debug)]
 pub struct SnapshotSlot {
     ready: Mutex<Option<Arc<PublishedFrame>>>,
@@ -43,6 +51,13 @@ pub struct SnapshotSlot {
     /// Whether the last completed frame found the surface occluded. Kitty animations are not
     /// ticked and arm no pump deadline while this holds.
     render_suspended: AtomicBool,
+    /// Set when output advanced the grid and no frame was built for it yet: the pump only marks
+    /// the slot and schedules a render, and the render builds the frame when it actually runs, so
+    /// a burst of output batches between two renders costs one snapshot. While set, the ready
+    /// frame is older than the grid and must not be acknowledged as presented.
+    stale: AtomicBool,
+    /// Builds the current frame from the session for a render that finds the slot stale.
+    frame_builder: Mutex<Option<FrameBuilder>>,
     /// Wakes the session pump to re-read its Kitty animation deadline after a frame prepared
     /// outside the pump armed one, or after the surface became visible again.
     animation_wake: tokio::sync::Notify,
@@ -66,6 +81,8 @@ impl SnapshotSlot {
             attached: AtomicBool::new(false),
             attachment_epoch: AtomicU64::new(1),
             render_suspended: AtomicBool::new(false),
+            stale: AtomicBool::new(false),
+            frame_builder: Mutex::new(None),
             animation_wake: tokio::sync::Notify::new(),
             history_read: tokio::sync::Notify::new(),
         }
@@ -119,8 +136,43 @@ impl SnapshotSlot {
             attach_tuple,
             covered_sequence,
         });
-        *self.ready.lock() = Some(frame);
+        let mut ready = self.ready.lock();
+        *ready = Some(frame);
+        self.stale.store(false, Ordering::Release);
         generation
+    }
+
+    /// Records that the grid moved past the ready frame without a new frame being built. Cleared
+    /// by the next [`Self::publish`]. Callers hold the session lock, which serializes this with the
+    /// frame build in [`Self::build_stale_frame`].
+    pub(crate) fn mark_stale(&self) {
+        let _ready = self.ready.lock();
+        self.stale.store(true, Ordering::Release);
+    }
+
+    /// Installs the closure that builds and publishes the session's current frame.
+    pub(crate) fn set_frame_builder(&self, builder: Arc<dyn Fn() -> bool + Send + Sync>) {
+        *self.frame_builder.lock() = Some(FrameBuilder(builder));
+    }
+
+    /// Builds the current frame when the ready one is stale. Called by a render that has begun,
+    /// so output arriving after the build schedules a follow-up render instead of being lost.
+    /// A render of an occluded surface builds too: it may be the frame that finds the surface
+    /// visible again, and that frame must show the current grid.
+    ///
+    /// Never blocks: returns `false` when the session is busy, leaving the slot stale so the
+    /// caller can render what is ready and schedule a follow-up.
+    pub(crate) fn build_stale_frame(&self) -> bool {
+        if !self.is_stale() {
+            return true;
+        }
+        let builder = self.frame_builder.lock().as_ref().map(|builder| Arc::clone(&builder.0));
+        builder.is_none_or(|builder| builder())
+    }
+
+    /// Whether the ready frame is older than the grid (see [`Self::mark_stale`]).
+    pub(crate) fn is_stale(&self) -> bool {
+        self.stale.load(Ordering::Acquire)
     }
 
     pub(crate) fn consume(&self) -> Option<Arc<PublishedFrame>> {
@@ -153,7 +205,10 @@ impl SnapshotSlot {
         let Some(current_frame) = ready.as_ref() else {
             return false;
         };
+        // A frame older than the grid is not what the pane shows; acknowledging it would tell a
+        // waiter the current content is on screen when it is not.
         if !receipt.presented || receipt.render_deferred || receipt.render_suspended
+            || self.stale.load(Ordering::Acquire)
             || !self.is_attached_with_epoch(attachment_epoch)
             || current_frame.generation != generation
             || current_frame.attachment_epoch != attachment_epoch

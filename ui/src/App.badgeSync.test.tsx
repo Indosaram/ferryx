@@ -136,6 +136,7 @@ vi.mock("./state/workspaceRuntime", () => {
 });
 
 const workspaceStoreModule = await import("./state/workspaceStore");
+const { workspaceActivityDouble } = await import("./test/workspaceActivityDouble");
 const { App } = await import("./App");
 const {
   ACTIVE_PROJECT_STORAGE_KEY,
@@ -301,8 +302,10 @@ describe("App badge synchronization across Dock, Inbox, and Worktrees rail", () 
     native.getSupervisorPanel.mockResolvedValue({ ...emptyPanelSnapshot(), setupRequired: false });
 
     storeState = createBaseWorkspaceState();
+    const storeActivity = workspaceActivityDouble(() => storeState);
     vi.spyOn(workspaceStoreModule, "useWorkspaceStore").mockImplementation((() => ({
       state: storeState,
+      activity: storeActivity,
       recoveredFromHmr: false,
       agents: emptyAgents,
       tabActivity: emptyActivity,

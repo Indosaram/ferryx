@@ -78,6 +78,80 @@ async fn setup_test_daemon() -> (TempDir, Arc<DaemonClient>, tokio::task::JoinHa
 // expected output rather than the shell's startup cost, which varies with machine load.
 const REAL_SHELL_OUTPUT_DEADLINE: tokio::time::Duration = tokio::time::Duration::from_secs(30);
 
+/// Output bytes the managed pumps sent on the binary channel, routed per session. The channel is
+/// one process-wide registration, so every test shares a single router and reads its own session.
+fn subscribe_output_frames(session_id: &str) -> tokio::sync::mpsc::UnboundedReceiver<Vec<u8>> {
+    type Routes = parking_lot::Mutex<std::collections::HashMap<String, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>;
+    static ROUTES: std::sync::LazyLock<Routes> = std::sync::LazyLock::new(Default::default);
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        cmd_terminal_output_channel(tauri::ipc::Channel::new(|body| {
+            if let tauri::ipc::InvokeResponseBody::Raw(frame) = body {
+                if let Some((session_id, data)) = split_output_frame(&frame) {
+                    if let Some(route) = ROUTES.lock().get(&session_id) {
+                        let _ = route.send(data);
+                    }
+                }
+            }
+            Ok(())
+        }));
+    });
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    ROUTES.lock().insert(session_id.to_owned(), sender);
+    receiver
+}
+
+/// Session id and payload of one binary output frame (20-byte header, session id, optional
+/// 32-byte gap block, data).
+fn split_output_frame(frame: &[u8]) -> Option<(String, Vec<u8>)> {
+    const FIXED: usize = 20;
+    const HAS_GAP: u8 = 1 << 2;
+    let session_len = usize::from(u16::from_le_bytes(frame.get(2..4)?.try_into().ok()?));
+    let session_end = FIXED + session_len;
+    let session_id = String::from_utf8(frame.get(FIXED..session_end)?.to_vec()).ok()?;
+    let data_start = if frame[1] & HAS_GAP != 0 { session_end + 32 } else { session_end };
+    Some((session_id, frame.get(data_start..)?.to_vec()))
+}
+
+fn local_spawn_request(session_id: Option<String>) -> SpawnTerminalRequest {
+    SpawnTerminalRequest {
+        workspace_id: "workspace-test".into(),
+        worktree: None,
+        cwd: None,
+        cols: Some(80),
+        rows: Some(24),
+        client_request_id: None,
+        shell: None,
+        startup: None,
+        inherit_from_session_id: None,
+        create_only: None, // Ordinary spawn fixture.
+        prepared_local_split: None,
+        remaining_ms: None,
+        session_id,
+    }
+}
+
+/// Spawns a session a JS output listener already consumes, so its managed pump carries bytes.
+async fn spawn_listened_session<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+) -> (SpawnTerminalResponse, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let frames = subscribe_output_frames(&session_id);
+    cmd_terminal_output_listen(app.handle().clone(), app.state(), session_id.clone(), true)
+        .await
+        .expect("register output listener");
+    let spawned = cmd_terminal_spawn(
+        app.handle().clone(),
+        app.state(),
+        app.state(),
+        local_spawn_request(Some(session_id.clone())),
+    )
+    .await
+    .expect("spawn");
+    assert_eq!(spawned.session_id, session_id, "the daemon honours the GUI-minted session id");
+    (spawned, frames)
+}
+
 #[tokio::test]
 async fn tauri_mock_terminal_events_use_registered_workspace() {
     let (repo, registry) = setup_workspace();
@@ -94,36 +168,7 @@ async fn tauri_mock_terminal_events_use_registered_workspace() {
         .expect("mock app");
 
     let client_state = app.state::<Arc<DaemonClient>>();
-    let registry_state = app.state::<WorkspaceRegistry>();
-    let (tx, mut rx_event) = tokio::sync::mpsc::channel::<TerminalOutputPayload>(16);
-    app.listen(TERMINAL_OUTPUT_EVENT, move |event: tauri::Event| {
-        if let Ok(payload) = serde_json::from_str::<TerminalOutputPayload>(event.payload()) {
-            let _ = tx.try_send(payload);
-        }
-    });
-
-    let spawned = cmd_terminal_spawn(
-        app.handle().clone(),
-        client_state.clone(),
-        registry_state,
-        SpawnTerminalRequest {
-            workspace_id: "workspace-test".into(),
-            worktree: None,
-            cwd: None,
-            cols: Some(80),
-            rows: Some(24),
-            client_request_id: None,
-            shell: None,
-            startup: None,
-            inherit_from_session_id: None,
-            create_only: None, // Ordinary spawn fixture.
-            prepared_local_split: None,
-            remaining_ms: None,
-            session_id: None,
-        },
-    )
-    .await
-    .expect("spawn");
+    let (spawned, mut frames) = spawn_listened_session(&app).await;
 
     cmd_terminal_write(
         client_state.clone(),
@@ -136,9 +181,7 @@ async fn tauri_mock_terminal_events_use_registered_workspace() {
     let mut collected = Vec::new();
     tokio::time::timeout(REAL_SHELL_OUTPUT_DEADLINE, async {
         while !String::from_utf8_lossy(&collected).contains("hello_orca_terminal") {
-            let payload = rx_event.recv().await.expect("terminal output");
-            assert_eq!(payload.session_id, spawned.session_id);
-            collected.extend_from_slice(&STANDARD.decode(payload.data).expect("base64"));
+            collected.extend_from_slice(&frames.recv().await.expect("terminal output"));
         }
     })
     .await
@@ -244,36 +287,7 @@ async fn tauri_mock_terminal_attach_returns_base64_history_and_decimal_sequences
         .expect("mock app");
 
     let client_state = app.state::<Arc<DaemonClient>>();
-    let registry_state = app.state::<WorkspaceRegistry>();
-    let (tx, mut rx_event) = tokio::sync::mpsc::channel::<TerminalOutputPayload>(16);
-    app.listen(TERMINAL_OUTPUT_EVENT, move |event: tauri::Event| {
-        if let Ok(payload) = serde_json::from_str::<TerminalOutputPayload>(event.payload()) {
-            let _ = tx.try_send(payload);
-        }
-    });
-
-    let spawned = cmd_terminal_spawn(
-        app.handle().clone(),
-        client_state.clone(),
-        registry_state,
-        SpawnTerminalRequest {
-            workspace_id: "workspace-test".into(),
-            worktree: None,
-            cwd: None,
-            cols: Some(80),
-            rows: Some(24),
-            client_request_id: None,
-            shell: None,
-            startup: None,
-            inherit_from_session_id: None,
-            create_only: None, // Ordinary spawn fixture.
-            prepared_local_split: None,
-            remaining_ms: None,
-            session_id: None,
-        },
-    )
-    .await
-    .expect("spawn");
+    let (spawned, mut frames) = spawn_listened_session(&app).await;
 
     cmd_terminal_write(
         client_state.clone(),
@@ -286,9 +300,7 @@ async fn tauri_mock_terminal_attach_returns_base64_history_and_decimal_sequences
     let mut collected = Vec::new();
     tokio::time::timeout(REAL_SHELL_OUTPUT_DEADLINE, async {
         while !String::from_utf8_lossy(&collected).contains("initial_attach_test") {
-            let payload = rx_event.recv().await.expect("output event");
-            assert_eq!(payload.session_id, spawned.session_id);
-            collected.extend_from_slice(&STANDARD.decode(payload.data).expect("base64"));
+            collected.extend_from_slice(&frames.recv().await.expect("output event"));
         }
     })
     .await
@@ -461,44 +473,16 @@ async fn terminal_global_events_preserve_raw_bytes_and_lifecycle() {
         .expect("mock app");
 
     let client_state = app.state::<Arc<DaemonClient>>();
-    let registry_state = app.state::<WorkspaceRegistry>();
-    let (output_tx, mut output_rx) = tokio::sync::mpsc::channel::<TerminalOutputPayload>(32);
     let (lifecycle_tx, mut lifecycle_rx) =
         tokio::sync::mpsc::channel::<TerminalLifecyclePayload>(8);
 
-    app.listen(TERMINAL_OUTPUT_EVENT, move |event: tauri::Event| {
-        if let Ok(payload) = serde_json::from_str::<TerminalOutputPayload>(event.payload()) {
-            let _ = output_tx.try_send(payload);
-        }
-    });
     app.listen(TERMINAL_LIFECYCLE_EVENT, move |event: tauri::Event| {
         if let Ok(payload) = serde_json::from_str::<TerminalLifecyclePayload>(event.payload()) {
             let _ = lifecycle_tx.try_send(payload);
         }
     });
 
-    let spawned = cmd_terminal_spawn(
-        app.handle().clone(),
-        client_state.clone(),
-        registry_state,
-        SpawnTerminalRequest {
-            workspace_id: "workspace-test".into(),
-            worktree: None,
-            cwd: None,
-            cols: Some(80),
-            rows: Some(24),
-            client_request_id: None,
-            shell: None,
-            startup: None,
-            inherit_from_session_id: None,
-            create_only: None, // Ordinary spawn fixture.
-            prepared_local_split: None,
-            remaining_ms: None,
-            session_id: None,
-        },
-    )
-    .await
-    .expect("spawn");
+    let (spawned, mut frames) = spawn_listened_session(&app).await;
 
     let started = tokio::time::timeout(tokio::time::Duration::from_secs(2), lifecycle_rx.recv())
         .await
@@ -518,9 +502,7 @@ async fn terminal_global_events_preserve_raw_bytes_and_lifecycle() {
     let mut raw = Vec::new();
     tokio::time::timeout(REAL_SHELL_OUTPUT_DEADLINE, async {
         while !raw.windows(2).any(|window| window == [0xff, 0xfe]) {
-            let payload = output_rx.recv().await.expect("output event");
-            assert_eq!(payload.session_id, spawned.session_id);
-            raw.extend_from_slice(&STANDARD.decode(payload.data).expect("base64 payload"));
+            raw.extend_from_slice(&frames.recv().await.expect("output event"));
         }
     })
     .await
@@ -614,37 +596,7 @@ async fn terminal_output_batching_coalesces_rapid_bursts() {
         .expect("mock app");
 
     let client_state = app.state::<Arc<DaemonClient>>();
-    let registry_state = app.state::<WorkspaceRegistry>();
-    let (output_tx, mut output_rx) = tokio::sync::mpsc::channel::<TerminalOutputPayload>(100);
-
-    app.listen(TERMINAL_OUTPUT_EVENT, move |event: tauri::Event| {
-        if let Ok(payload) = serde_json::from_str::<TerminalOutputPayload>(event.payload()) {
-            let _ = output_tx.try_send(payload);
-        }
-    });
-
-    let spawned = cmd_terminal_spawn(
-        app.handle().clone(),
-        client_state.clone(),
-        registry_state,
-        SpawnTerminalRequest {
-            workspace_id: "workspace-test".into(),
-            worktree: None,
-            cwd: None,
-            cols: Some(80),
-            rows: Some(24),
-            client_request_id: None,
-            shell: None,
-            startup: None,
-            inherit_from_session_id: None,
-            create_only: None, // Ordinary spawn fixture.
-            prepared_local_split: None,
-            remaining_ms: None,
-            session_id: None,
-        },
-    )
-    .await
-    .expect("spawn");
+    let (spawned, mut frames) = spawn_listened_session(&app).await;
 
     cmd_terminal_write(
         client_state.clone(),
@@ -658,10 +610,9 @@ async fn terminal_output_batching_coalesces_rapid_bursts() {
     let mut collected = Vec::new();
     tokio::time::timeout(REAL_SHELL_OUTPUT_DEADLINE, async {
         while !String::from_utf8_lossy(&collected).contains("LINE_20") {
-            let payload = output_rx.recv().await.expect("output event");
-            assert_eq!(payload.session_id, spawned.session_id);
+            let frame = frames.recv().await.expect("output event");
             event_count += 1;
-            collected.extend_from_slice(&STANDARD.decode(payload.data).expect("base64 payload"));
+            collected.extend_from_slice(&frame);
         }
     })
     .await
@@ -1159,6 +1110,7 @@ async fn remote_terminal_spawn_forwards_worktree_and_cwd_to_daemon() {
                                     recovery_authority: None,
                                     is_paired_proxy: None,
                                     generation: None,
+                                    stream_attachments: None,
                                 },
                             },
                             DaemonRequest::Attach { .. } => DaemonResponse::AttachOk {
@@ -3507,6 +3459,7 @@ async fn test_p13_attach_routes_through_descriptor_and_reinstalls_proxy() {
                         DaemonRequest::Attach {
                             session_id,
                             after_sequence,
+                            ..
                         } => {
                             if session_id == "daemon-session:reinstalled-p13-proxy" {
                                 assert_eq!(after_sequence, Some(42));
@@ -4159,4 +4112,223 @@ static IPC_REGISTRY_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 
 async fn serialize_registry_test() -> tokio::sync::MutexGuard<'static, ()> {
     IPC_REGISTRY_TESTS.lock().await
+}
+
+/// A native pane renders bytes from its own surface attach, so its managed pump asks the daemon
+/// for a control-only stream: per session the daemon sees one output attach and one control attach.
+#[tokio::test]
+async fn native_session_has_one_output_attach_and_one_control_attach() {
+    use crate::daemon::protocol::StreamAttachmentCounts;
+    let (repo, registry) = setup_workspace();
+    let (_dir, daemon_client, server_task) = setup_test_daemon().await;
+    daemon_client
+        .register_workspace("workspace-test", &repo.path().to_string_lossy())
+        .await
+        .expect("register workspace on daemon");
+    let app = tauri::test::mock_builder()
+        .manage(daemon_client)
+        .manage(registry)
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .expect("mock app");
+    let client_state = app.state::<Arc<DaemonClient>>();
+
+    let spawned = cmd_terminal_spawn(app.handle().clone(), app.state(), app.state(), local_spawn_request(None))
+        .await
+        .expect("spawn");
+    let described = cmd_terminal_describe(client_state.clone(), spawned.session_id.clone())
+        .await
+        .expect("describe after spawn");
+    assert_eq!(
+        described.stream_attachments,
+        Some(StreamAttachmentCounts { output: 0, control: 1 }),
+        "the managed pump of a session nobody reads output from must not carry bytes"
+    );
+
+    // Stands in for the native surface attach, which is the one stream that renders the bytes.
+    let surface = client_state
+        .attach(&spawned.session_id, None)
+        .await
+        .expect("surface attach");
+    let described = cmd_terminal_describe(client_state.clone(), spawned.session_id.clone())
+        .await
+        .expect("describe with a surface");
+    assert_eq!(described.stream_attachments, Some(StreamAttachmentCounts { output: 1, control: 1 }));
+
+    surface.stream_task.abort();
+    cmd_terminal_close(client_state, spawned.session_id).await.expect("close");
+    server_task.abort();
+}
+
+/// A hidden or unmounted pane has no surface; its exit code and incarnation still arrive through
+/// the control-only pump, and no output bytes are streamed to JS for it.
+#[tokio::test]
+async fn hidden_native_pane_receives_its_exit_code_through_the_control_stream() {
+    let (repo, registry) = setup_workspace();
+    let (_dir, daemon_client, server_task) = setup_test_daemon().await;
+    daemon_client
+        .register_workspace("workspace-test", &repo.path().to_string_lossy())
+        .await
+        .expect("register workspace on daemon");
+    let app = tauri::test::mock_builder()
+        .manage(daemon_client)
+        .manage(registry)
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .expect("mock app");
+    let client_state = app.state::<Arc<DaemonClient>>();
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let mut frames = subscribe_output_frames(&session_id);
+    let (lifecycle_tx, mut lifecycle_rx) = tokio::sync::mpsc::unbounded_channel::<TerminalLifecyclePayload>();
+    let watched = session_id.clone();
+    app.listen(TERMINAL_LIFECYCLE_EVENT, move |event: tauri::Event| {
+        if let Ok(payload) = serde_json::from_str::<TerminalLifecyclePayload>(event.payload()) {
+            if payload.session_id == watched && payload.state == TerminalLifecycleState::Exited {
+                let _ = lifecycle_tx.send(payload);
+            }
+        }
+    });
+
+    let spawned = cmd_terminal_spawn(
+        app.handle().clone(),
+        app.state(),
+        app.state(),
+        local_spawn_request(Some(session_id.clone())),
+    )
+    .await
+    .expect("spawn");
+    cmd_terminal_write(client_state.clone(), session_id.clone(), "echo hidden_pane_output; exit 7\n".into())
+        .await
+        .expect("write");
+
+    let exited = tokio::time::timeout(REAL_SHELL_OUTPUT_DEADLINE, lifecycle_rx.recv())
+        .await
+        .expect("exit timeout")
+        .expect("exit event");
+    assert_eq!(exited.exit_code, Some(7));
+    assert_eq!(exited.incarnation, spawned.session.incarnation);
+    assert!(
+        frames.try_recv().is_err(),
+        "a control-only pump must not stream the hidden pane's output to JS"
+    );
+    server_task.abort();
+}
+
+/// Serves one pane to `cmd_terminal_attach` the way an older daemon does (it ignores `controlOnly`
+/// and streams output) while advertising `capabilities`, and reports the attach's `controlOnly`.
+async fn attach_against_mock_daemon(capabilities: Vec<String>) -> (bool, Option<Vec<u8>>) {
+    use crate::daemon::protocol::{DaemonRequest, DaemonResponse, DaemonStreamMessage, DAEMON_PROTOCOL_VERSION};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    const INCARNATION: &str = "control-stream-incarnation";
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("control-stream.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let mut frames = subscribe_output_frames(&session_id);
+    let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let capabilities = capabilities.clone();
+            let control_tx = control_tx.clone();
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let mut stream_after = None;
+                    let response = match serde_json::from_str::<DaemonRequest>(&line) {
+                        Ok(DaemonRequest::Handshake { .. }) => DaemonResponse::HandshakeOk {
+                            version: DAEMON_PROTOCOL_VERSION, pid: std::process::id(), epoch: 5,
+                            binary_path: None, binary_mtime_ms: None, daemon_version: None,
+                            capabilities: Vec::new(), admission_time_unix_ms: None,
+                        },
+                        Ok(DaemonRequest::GetCapabilities) => DaemonResponse::CapabilitiesOk { capabilities: capabilities.clone() },
+                        Ok(DaemonRequest::DescribeSession { session_id }) => {
+                            let mut session = crate::daemon::protocol::DaemonSessionDetails::new(
+                                crate::daemon::protocol::DaemonSessionDetailsParams {
+                                    session_id, workspace_id: None, worktree: None, cwd: None,
+                                    cols: 80, rows: 24, running: true, start_sequence: Some(1),
+                                    end_sequence: Some(1), last_output_age_ms: None, suspended: false,
+                                });
+                            session.incarnation = Some(INCARNATION.into());
+                            DaemonResponse::DescribeSessionOk { session, daemon_epoch: None }
+                        }
+                        Ok(DaemonRequest::Attach { session_id, control_only, .. }) => {
+                            let _ = control_tx.send(control_only);
+                            stream_after = Some(session_id.clone());
+                            DaemonResponse::AttachOk {
+                                epoch: 5, session_id, start_sequence: Some(1), end_sequence: Some(1),
+                                gap: None, history: bytes::Bytes::from_static(b"h"),
+                                pty_cols: Some(80), pty_rows: Some(24), history_segments: vec![],
+                                remote_generation: None,
+                            }
+                        }
+                        _ => DaemonResponse::Error { message: "unexpected req".into(), code: None, details: None },
+                    };
+                    let mut bytes = serde_json::to_vec(&response).unwrap();
+                    bytes.push(b'\n');
+                    if write.write_all(&bytes).await.is_err() {
+                        return;
+                    }
+                    if let Some(session_id) = stream_after {
+                        let frame = crate::daemon::protocol::encode_daemon_stream_frame(&DaemonStreamMessage::Output {
+                            session_id: std::borrow::Cow::Owned(session_id),
+                            sequence: 2,
+                            data: std::borrow::Cow::Borrowed(&b"legacy-bytes"[..]),
+                            metrics_read_unix_micros: None,
+                        })
+                        .unwrap();
+                        let _ = write.write_all(frame.as_bytes()).await;
+                    }
+                    let _ = write.flush().await;
+                }
+            });
+        }
+    });
+
+    let app = tauri::test::mock_builder()
+        .manage(Arc::new(DaemonClient::new_with_socket(socket)))
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .expect("mock app");
+    let binding = crate::daemon::protocol::PaneAttachTuple {
+        backend_session_id: session_id.clone(),
+        incarnation: Some(INCARNATION.into()),
+        daemon_epoch: "5".into(),
+        frontend_session_id: "control-stream-frontend".into(),
+        pane_identity: "control-stream-pane".into(),
+        binding_key: "control-stream-binding".into(),
+        attempt_generation: 1,
+    };
+    cmd_terminal_attach(app.handle().clone(), app.state(), session_id.clone(), None, None, Some(binding))
+        .await
+        .expect("attach");
+    let control_only = control_rx.recv().await.expect("attach reached the daemon");
+    // The mock streams output whatever it was asked, like a daemon that ignores the flag; only a
+    // byte pump forwards it, so wait for it only when the GUI asked for one.
+    let forwarded = if control_only {
+        None
+    } else {
+        tokio::time::timeout(tokio::time::Duration::from_secs(10), frames.recv())
+            .await
+            .expect("output frame timeout")
+    };
+    stop_managed_pump(&session_id);
+    server.abort();
+    (control_only, forwarded)
+}
+
+/// An older daemon (or a legacy peer route) does not advertise `controlStreamV1`: the GUI keeps
+/// today's byte-carrying pump and its output still reaches the binary channel.
+#[tokio::test]
+async fn daemon_without_control_stream_capability_keeps_the_byte_pump() {
+    let (control_only, forwarded) = attach_against_mock_daemon(Vec::new()).await;
+    assert!(!control_only, "a daemon without the capability must never be asked for controlOnly");
+    assert_eq!(forwarded.as_deref(), Some(&b"legacy-bytes"[..]));
+}
+
+#[tokio::test]
+async fn daemon_with_control_stream_capability_gets_a_control_only_pump() {
+    let (control_only, _) = attach_against_mock_daemon(vec![
+        crate::daemon::protocol::CONTROL_STREAM_CAPABILITY.to_string(),
+    ])
+    .await;
+    assert!(control_only);
 }

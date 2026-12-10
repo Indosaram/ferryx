@@ -35,18 +35,34 @@ impl WatchdogClock for ProductionClock {
 
 pub struct TauriMainDispatcher<R: tauri::Runtime> {
     app_handle: tauri::AppHandle<R>,
+    /// When set, every heartbeat also refreshes the window presence the loop paces itself by.
+    presence: Option<Arc<WatchdogShutdown>>,
 }
 
 impl<R: tauri::Runtime> TauriMainDispatcher<R> {
     pub fn new(app_handle: tauri::AppHandle<R>) -> Self {
-        Self { app_handle }
+        Self {
+            app_handle,
+            presence: None,
+        }
     }
 }
 
 impl<R: tauri::Runtime> MainThreadDispatcher for TauriMainDispatcher<R> {
     fn dispatch(&self, task: Box<dyn FnOnce() + Send>) -> Result<(), String> {
+        let refresh = self
+            .presence
+            .clone()
+            .map(|shared| (shared, self.app_handle.clone()));
         self.app_handle
-            .run_on_main_thread(task)
+            .run_on_main_thread(move || {
+                task();
+                // Already on the main thread, so the window queries are direct calls. This
+                // catches what no window event reports (a programmatic hide, a minimize).
+                if let Some((shared, app)) = refresh {
+                    observe_windows(&shared, &app);
+                }
+            })
             .map_err(|e| e.to_string())
     }
 }
@@ -133,7 +149,13 @@ impl EvidenceSink for ProductionEvidenceSink {
 
 #[derive(Debug, Clone)]
 pub struct WatchdogConfig {
+    /// Heartbeat cadence while a window is visible and focused or recently active.
     pub heartbeat_interval: Duration,
+    /// Heartbeat cadence while a window is visible but nobody has used it for
+    /// `active_window`.
+    pub idle_heartbeat_interval: Duration,
+    /// How long after the last focus a visible window still counts as in use.
+    pub active_window: Duration,
     pub hang_threshold: Duration,
     pub cooldown_interval: Duration,
     pub sleep_gap_tolerance: Duration,
@@ -145,6 +167,8 @@ impl Default for WatchdogConfig {
     fn default() -> Self {
         Self {
             heartbeat_interval: Duration::from_secs(1),
+            idle_heartbeat_interval: Duration::from_secs(15),
+            active_window: Duration::from_secs(60),
             hang_threshold: Duration::from_secs(5),
             cooldown_interval: Duration::from_secs(60),
             sleep_gap_tolerance: Duration::from_secs(3),
@@ -206,12 +230,24 @@ impl WatchdogEngine {
         dispatcher: &D,
         sink: &S,
     ) {
+        self.tick_with_interval(self.config.heartbeat_interval, clock, dispatcher, sink);
+    }
+
+    /// One tick after waiting `interval`, the cadence the loop was on. A gap longer than
+    /// that cadence plus the sleep tolerance is a system sleep, not a hang.
+    pub fn tick_with_interval<C: WatchdogClock, D: MainThreadDispatcher, S: EvidenceSink>(
+        &mut self,
+        interval: Duration,
+        clock: &C,
+        dispatcher: &D,
+        sink: &S,
+    ) {
         let now_mono = clock.now_monotonic();
         let now_sys = clock.now_system();
 
         if let Some(last_tick_mono) = self.last_tick_monotonic {
             let elapsed_gap = now_mono.saturating_duration_since(last_tick_mono);
-            let expected_max_gap = self.config.heartbeat_interval + self.config.sleep_gap_tolerance;
+            let expected_max_gap = interval + self.config.sleep_gap_tolerance;
             if elapsed_gap > expected_max_gap {
                 if let Some(ref mut pending) = self.pending_heartbeat {
                     let acked = self.last_acked_seq.load(Ordering::SeqCst);
@@ -289,9 +325,159 @@ impl WatchdogEngine {
     }
 }
 
+/// What the watchdog knows about the app windows, refreshed on the main thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowPresence {
+    /// At least one app window is shown and not minimized.
+    pub visible: bool,
+    /// An app window has keyboard focus.
+    pub focused: bool,
+    /// When an app window was last seen focused.
+    pub last_active: Option<Instant>,
+}
+
+impl WindowPresence {
+    /// Windows are coming up at boot: the full cadence runs until the first observation.
+    fn at_start(now: Instant) -> Self {
+        Self {
+            visible: true,
+            focused: false,
+            last_active: Some(now),
+        }
+    }
+}
+
+/// The heartbeat cadence for `presence`: the full one while a window is visible and
+/// focused or recently active, the idle one while it is visible but unused, none while
+/// every window is hidden or minimized.
+pub fn heartbeat_cadence(
+    config: &WatchdogConfig,
+    presence: &WindowPresence,
+    now: Instant,
+) -> Option<Duration> {
+    if !presence.visible {
+        return None;
+    }
+    let recently_active = presence
+        .last_active
+        .is_some_and(|at| now.saturating_duration_since(at) < config.active_window);
+    Some(if presence.focused || recently_active {
+        config.heartbeat_interval
+    } else {
+        config.idle_heartbeat_interval
+    })
+}
+
+/// What the watchdog loop does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeartbeatWait {
+    /// Every app window is hidden or minimized: sleep until the presence changes.
+    Park,
+    /// Sleep this long, then decide again.
+    For(Duration),
+    /// The cadence is due: tick now, with this as the cadence that elapsed.
+    Tick(Duration),
+}
+
+pub fn next_heartbeat_wait(
+    config: &WatchdogConfig,
+    presence: &WindowPresence,
+    last_tick: Instant,
+    now: Instant,
+) -> HeartbeatWait {
+    let Some(interval) = heartbeat_cadence(config, presence, now) else {
+        return HeartbeatWait::Park;
+    };
+    let due = last_tick + interval;
+    if now >= due {
+        HeartbeatWait::Tick(interval)
+    } else {
+        HeartbeatWait::For(due - now)
+    }
+}
+
 struct WatchdogShutdown {
     stopped: Mutex<bool>,
     condvar: Condvar,
+    presence: Mutex<WindowPresence>,
+}
+
+impl WatchdogShutdown {
+    /// Records the windows' state and wakes the loop when its cadence may have changed.
+    /// Never holds `presence` while taking `stopped`: the loop takes them the other way.
+    fn update_presence(&self, visible: bool, focused: bool, now: Instant) {
+        let changed = {
+            let mut presence = self.presence.lock().unwrap();
+            // Focus lost now still means it was in use until now.
+            if focused || presence.focused {
+                presence.last_active = Some(now);
+            }
+            let changed = presence.visible != visible || presence.focused != focused;
+            presence.visible = visible;
+            presence.focused = focused;
+            changed
+        };
+        if changed {
+            let _guard = self.stopped.lock().unwrap();
+            self.condvar.notify_all();
+        }
+    }
+}
+
+/// Reads the app windows' visibility and focus. Main thread only: there the window
+/// queries are direct calls rather than round trips through the event loop.
+fn observe_windows<R: tauri::Runtime>(shared: &WatchdogShutdown, app: &tauri::AppHandle<R>) {
+    use tauri::Manager;
+    let mut visible = false;
+    let mut focused = false;
+    for window in app.webview_windows().values() {
+        if !crate::window_registry::is_app_window_label(window.label()) {
+            continue;
+        }
+        // A window that cannot answer (it is being destroyed) counts as gone.
+        let shown =
+            window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true);
+        visible |= shown;
+        focused |= shown && window.is_focused().unwrap_or(false);
+    }
+    shared.update_presence(visible, focused, Instant::now());
+}
+
+/// Paces heartbeats by window presence until stopped. Presence changes only reschedule
+/// the next tick, so a burst of window events (a resize drag) never adds heartbeats.
+fn run_heartbeat_loop<C: WatchdogClock, D: MainThreadDispatcher, S: EvidenceSink>(
+    shared: &WatchdogShutdown,
+    engine: &mut WatchdogEngine,
+    clock: &C,
+    dispatcher: &D,
+    sink: &S,
+) {
+    let mut last_tick = Instant::now();
+    // The cadence the previous tick was scheduled on. A switch to a shorter one (focus
+    // came back) may follow a longer wait; that wait is not a system sleep. `None` after
+    // a park: the hidden stretch was not monitored, so it does count as a gap.
+    let mut previous_cadence = Some(engine.config.heartbeat_interval);
+    let mut guard = shared.stopped.lock().unwrap();
+    while !*guard {
+        let presence = *shared.presence.lock().unwrap();
+        match next_heartbeat_wait(&engine.config, &presence, last_tick, Instant::now()) {
+            HeartbeatWait::Park => {
+                previous_cadence = None;
+                guard = shared.condvar.wait(guard).unwrap();
+            }
+            HeartbeatWait::For(wait) => {
+                guard = shared.condvar.wait_timeout(guard, wait).unwrap().0;
+            }
+            HeartbeatWait::Tick(interval) => {
+                drop(guard);
+                let waited = previous_cadence.map_or(interval, |previous| previous.max(interval));
+                engine.tick_with_interval(waited, clock, dispatcher, sink);
+                previous_cadence = Some(interval);
+                last_tick = Instant::now();
+                guard = shared.stopped.lock().unwrap();
+            }
+        }
+    }
 }
 
 pub struct WatchdogHandle {
@@ -308,6 +494,11 @@ impl WatchdogHandle {
     pub fn is_stopped(&self) -> bool {
         *self.shutdown.stopped.lock().unwrap()
     }
+
+    /// Re-reads window visibility and focus after a window event. Main thread only.
+    pub fn observe_windows<R: tauri::Runtime>(&self, app: &tauri::AppHandle<R>) {
+        observe_windows(&self.shutdown, app);
+    }
 }
 
 impl Drop for WatchdogHandle {
@@ -323,6 +514,7 @@ pub fn start_watchdog<R: tauri::Runtime>(
     let shutdown = Arc::new(WatchdogShutdown {
         stopped: Mutex::new(false),
         condvar: Condvar::new(),
+        presence: Mutex::new(WindowPresence::at_start(Instant::now())),
     });
     let handle = WatchdogHandle {
         shutdown: Arc::clone(&shutdown),
@@ -331,9 +523,11 @@ pub fn start_watchdog<R: tauri::Runtime>(
     let pid = std::process::id();
     let version = env!("CARGO_PKG_VERSION").to_string();
     let snapshot_tag = config.snapshot_tag.clone();
-    let interval = config.heartbeat_interval;
 
-    let dispatcher = TauriMainDispatcher::new(app_handle);
+    let dispatcher = TauriMainDispatcher {
+        app_handle,
+        presence: Some(Arc::clone(&shutdown)),
+    };
     let clock = ProductionClock;
     let sink = ProductionEvidenceSink::new(pid, version, snapshot_tag);
     let mut engine = WatchdogEngine::new(config);
@@ -341,21 +535,8 @@ pub fn start_watchdog<R: tauri::Runtime>(
     let thread_shutdown = Arc::clone(&shutdown);
     let spawn_res = std::thread::Builder::new()
         .name("ferryx-watchdog".to_string())
-        .spawn(move || loop {
-            let guard = thread_shutdown.stopped.lock().unwrap();
-            if *guard {
-                break;
-            }
-            let (guard, _) = thread_shutdown
-                .condvar
-                .wait_timeout(guard, interval)
-                .unwrap();
-            if *guard {
-                break;
-            }
-            drop(guard);
-
-            engine.tick(&clock, &dispatcher, &sink);
+        .spawn(move || {
+            run_heartbeat_loop(&thread_shutdown, &mut engine, &clock, &dispatcher, &sink);
         });
 
     if let Err(err) = spawn_res {

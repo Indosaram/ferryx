@@ -133,6 +133,11 @@ export function usePairedLayoutAdapter(project: RegisteredProject): PairedDaemon
 export type UseLayoutSyncOptions = {
   project: RegisteredProject;
   state: WorkspaceState;
+  /**
+   * The live state, for a caller whose `state` is a structure snapshot with stale activity
+   * fields: a restore built on that snapshot would roll the activity back.
+   */
+  getState?: () => WorkspaceState;
   dispatch: (action: WorkspaceAction) => void;
   /** Registration and restore must have completed: sync starts from the first real layout. */
   enabled: boolean;
@@ -176,14 +181,22 @@ function recordBackendIds(
 export function useLayoutSync({
   project,
   state,
+  getState,
   dispatch,
   enabled,
   adapter,
   onError,
   debounceMs = 300,
 }: UseLayoutSyncOptions): void {
-  const stateRef = useRef(state);
-  stateRef.current = state;
+  const renderedStateRef = useRef(state);
+  renderedStateRef.current = state;
+  const getStateRef = useRef(getState);
+  getStateRef.current = getState;
+  const stateRef = useMemo(() => ({
+    get current(): WorkspaceState {
+      return getStateRef.current?.() ?? renderedStateRef.current;
+    },
+  }), []);
   const dispatchRef = useRef(dispatch);
   dispatchRef.current = dispatch;
   const errorRef = useRef(onError);

@@ -141,7 +141,7 @@ async fn successor_dying_before_the_decision_leaves_the_predecessor_serving_and_
     assert_eq!(server.handover_manager.status(), HandoverStatus::Active);
     assert!(server.handover_manager.accept_gate_open());
     assert!(matches!(
-        exchange(&server, DaemonRequest::Attach { session_id: session_id.clone(), after_sequence: None }).await,
+        exchange(&server, DaemonRequest::Attach { session_id: session_id.clone(), after_sequence: None, control_only: false }).await,
         DaemonResponse::AttachOk { .. }
     ));
     assert!(matches!(
@@ -230,7 +230,7 @@ async fn successor_dying_after_the_decision_leaves_the_predecessor_unable_to_res
 
     // Every real gate refuses the transferred session.
     for request in [
-        DaemonRequest::Attach { session_id: session_id.clone(), after_sequence: None },
+        DaemonRequest::Attach { session_id: session_id.clone(), after_sequence: None, control_only: false },
         DaemonRequest::Write { session_id: session_id.clone(), data: b"x".to_vec() },
     ] {
         match exchange(&server, request).await {
@@ -360,7 +360,7 @@ async fn predecessor_dying_before_the_decision_admits_no_successor_and_hands_ove
     )));
     match exchange(
         &successor,
-        DaemonRequest::Attach { session_id: session_id.clone(), after_sequence: None },
+        DaemonRequest::Attach { session_id: session_id.clone(), after_sequence: None, control_only: false },
     )
     .await
     {
