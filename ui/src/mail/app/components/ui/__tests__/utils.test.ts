@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { formatFileSize, formatRelativeDate, getInitials } from "../utils";
+import { formatFileSize, formatRelativeDate, formatShortDate, getInitials } from "../utils";
 
 describe("formatFileSize", () => {
   it("formats bytes", () => {
@@ -107,5 +107,33 @@ describe("formatRelativeDate", () => {
     const resultGarbage = formatRelativeDate("not-a-valid-date");
     expect(resultGarbage).not.toBe("Invalid Date");
     expect(resultGarbage).toBe("");
+  });
+});
+
+describe("formatRelativeDate localization", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2025-04-05T12:00:00.000Z"));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("shows the year for mail not from the current year", () => {
+    const old = new Date("2024-03-20T10:00:00.000Z");
+    expect(formatRelativeDate("2024-03-20T10:00:00.000Z")).toBe(
+      old.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }),
+    );
+    expect(formatShortDate(old, new Date("2025-04-05T12:00:00.000Z"), "en")).toContain("2024");
+  });
+
+  it("formats in the mail language", () => {
+    expect(formatRelativeDate("2025-04-05T11:50:00.000Z", "ko")).toBe("10분 전");
+    expect(formatRelativeDate("2025-04-04T10:00:00.000Z", "ko")).toBe("어제");
+    expect(formatRelativeDate("2025-04-02T10:00:00.000Z", "ko")).toBe("3일 전");
+    expect(formatRelativeDate("2024-03-20T10:00:00.000Z", "ko")).toBe(
+      new Date("2024-03-20T10:00:00.000Z").toLocaleDateString("ko-KR", { month: "short", day: "numeric", year: "numeric" }),
+    );
   });
 });

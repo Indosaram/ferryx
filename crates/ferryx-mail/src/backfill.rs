@@ -7,7 +7,7 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use tokio_util::sync::CancellationToken;
 
-use crate::account::{connect_imap, resolve_account_auth, safe_logout};
+use crate::account::{connect_imap, resolve_account_auth_pooled, safe_logout};
 use crate::error::{MailFfiError, Result};
 use crate::state::{AppCtx, SyncRegistry, WorkerHandle};
 
@@ -159,8 +159,8 @@ fn backfill_batch_with_connector(
     if emails.is_empty() {
         return Ok(0);
     }
-    let (identities, resolved) = ctx.with_db(|conn| {
-        let identities = emails.into_iter().map(|(email_id, folder_path, uid)| -> Result<_> {
+    let identities = ctx.with_db(|conn| {
+        emails.into_iter().map(|(email_id, folder_path, uid)| -> Result<_> {
             let uid = u32::try_from(uid).ok().filter(|uid| *uid > 0)
                 .ok_or(MailFfiError::InvalidArg("email has no valid IMAP UID"))?;
             let (folder_id, epoch): (String, Option<u32>) = conn.query_row(
@@ -173,10 +173,10 @@ fn backfill_batch_with_connector(
             let epoch = epoch.filter(|epoch| *epoch > 0)
                 .ok_or(MailFfiError::InvalidArg("mailbox epoch is unavailable"))?;
             Ok((email_id, folder_id, folder_path, uid, epoch))
-        }).collect::<Result<Vec<_>>>()?;
-        let resolved = resolve_account_auth(conn, &ctx.credential_key, worker.account_id)?;
-        Ok((identities, resolved))
+        }).collect::<Result<Vec<_>>>()
     })?;
+    // Outside the lease: an OAuth2 refresh is an HTTP round trip (B6).
+    let resolved = resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, worker.account_id)?;
     let mut client = connect(&resolved)?;
     let result = (|| -> Result<usize> {
         let mut fetched = 0usize;

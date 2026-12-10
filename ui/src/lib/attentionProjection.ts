@@ -173,5 +173,8 @@ export function selectUnifiedAttentionCounts(items: readonly UnifiedInboxItem[],
   const supervisorDecisionCount = decisions
     ? new Set(decisions.filter((decision) => identities.has(`${decision.sessionRef}\0${decision.promptId}`)).map((decision) => `${decision.sessionRef}\0${decision.promptId}`)).size
     : identities.size;
-  return { inboxCount: items.length, worktreesBadge: items.length, dockBadge: items.length, supervisorDecisionCount };
+  // The Supervisor rail's badge says what the Supervisor screen's "Needs you" says: every
+  // question, approval and failure waiting on the owner, not only the escalated decisions.
+  const supervisorNeedsYouCount = items.filter((item) => item.kind === "question" || item.kind === "approval" || item.kind === "failed").length;
+  return { inboxCount: items.length, worktreesBadge: items.length, dockBadge: items.length, supervisorDecisionCount, supervisorNeedsYouCount };
 }

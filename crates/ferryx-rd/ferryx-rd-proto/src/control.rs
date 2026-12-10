@@ -8,6 +8,8 @@ use crate::{
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 4096;
 pub const MAX_HOST_DISPLAYS: usize = 16;
 pub const MAX_HOST_DISPLAY_NAME_BYTES: usize = 64;
+pub const MAX_DISPLAY_MODES: usize = 512;
+pub const MAX_DISPLAY_MODE_MESSAGE_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -44,14 +46,16 @@ pub enum ControlMessageType {
     CursorShape = 29, // c3-cursor
     ClockPing = 30,
     ClockPong = 31,
-    // 32..=34 are reserved for the display mode messages.
+    DisplayModeList = 32,
+    DisplayModeRequest = 33,
+    DisplayModeResult = 34,
     DirectPathOffer = 35,
     DirectPathCandidates = 36,
     DirectPathSwitch = 37,
 }
 
 impl ControlMessageType {
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 38] = [
         Self::RequestKeyFrame,
         Self::StartStream,
         Self::StopStream,
@@ -84,6 +88,9 @@ impl ControlMessageType {
         Self::CursorShape,
         Self::ClockPing,
         Self::ClockPong,
+        Self::DisplayModeList,
+        Self::DisplayModeRequest,
+        Self::DisplayModeResult,
         Self::DirectPathOffer,
         Self::DirectPathCandidates,
         Self::DirectPathSwitch,
@@ -106,6 +113,9 @@ impl ControlMessageType {
             Self::CursorShape => Some(Capabilities::CURSOR_SHAPE),
             Self::ClockPing | Self::ClockPong => Some(Capabilities::CLOCK_CORRELATION),
             Self::RttPing | Self::RttPong => Some(Capabilities::RTT_PROBE),
+            Self::DisplayModeList | Self::DisplayModeRequest | Self::DisplayModeResult => {
+                Some(Capabilities::DISPLAY_MODE)
+            }
             Self::DirectPathOffer | Self::DirectPathCandidates | Self::DirectPathSwitch => {
                 Some(Capabilities::DIRECT_PATH)
             }
@@ -159,6 +169,9 @@ impl TryFrom<u8> for ControlMessageType {
             29 => Ok(Self::CursorShape),
             30 => Ok(Self::ClockPing),
             31 => Ok(Self::ClockPong),
+            32 => Ok(Self::DisplayModeList),
+            33 => Ok(Self::DisplayModeRequest),
+            34 => Ok(Self::DisplayModeResult),
             35 => Ok(Self::DirectPathOffer),
             36 => Ok(Self::DirectPathCandidates),
             37 => Ok(Self::DirectPathSwitch),
@@ -811,6 +824,227 @@ impl WireCodec for HostDisplayList {
     }
 }
 
+/// One display mode. `width`/`height` are backing pixels; the logical size differs from
+/// them only for scaled (HiDPI) modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DisplayMode {
+    pub width: u32,
+    pub height: u32,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub refresh_millihertz: u32,
+}
+
+impl DisplayMode {
+    pub const SIZE: usize = 20;
+
+    /// The all-zero mode, which a [`DisplayModeRequest`] uses to ask for the original mode back.
+    pub const RESTORE: Self = Self {
+        width: 0,
+        height: 0,
+        logical_width: 0,
+        logical_height: 0,
+        refresh_millihertz: 0,
+    };
+
+    pub fn is_restore(&self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    fn encode_into(&self, output: &mut Vec<u8>) {
+        push_u32(output, self.width);
+        push_u32(output, self.height);
+        push_u32(output, self.logical_width);
+        push_u32(output, self.logical_height);
+        push_u32(output, self.refresh_millihertz);
+    }
+
+    fn decode_from(decoder: &mut Decoder<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            width: decoder.u32("display mode width")?,
+            height: decoder.u32("display mode height")?,
+            logical_width: decoder.u32("display mode logical width")?,
+            logical_height: decoder.u32("display mode logical height")?,
+            refresh_millihertz: decoder.u32("display mode refresh")?,
+        })
+    }
+}
+
+/// Host to client: the modes one display offers and the one it runs now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayModeList {
+    pub display_index: u8,
+    /// The host accepts sizes outside `modes` (virtual and headless outputs).
+    pub custom_allowed: bool,
+    /// A remote client changed this display and its original mode is still recorded.
+    pub changed: bool,
+    pub current: DisplayMode,
+    pub modes: Vec<DisplayMode>,
+}
+
+impl WireCodec for DisplayModeList {
+    fn encode(&self) -> Result<Vec<u8>, CodecError> {
+        if self.modes.len() > MAX_DISPLAY_MODES {
+            return Err(CodecError::LengthLimit {
+                field: "display mode count",
+                actual: self.modes.len(),
+                max: MAX_DISPLAY_MODES,
+            });
+        }
+        let mut output = Vec::with_capacity(4 + DisplayMode::SIZE * (self.modes.len() + 1));
+        output.push(self.display_index);
+        output.push(u8::from(self.custom_allowed) | (u8::from(self.changed) << 1));
+        self.current.encode_into(&mut output);
+        push_u16(&mut output, self.modes.len() as u16);
+        for mode in &self.modes {
+            mode.encode_into(&mut output);
+        }
+        Ok(output)
+    }
+
+    fn decode(input: &[u8]) -> Result<Self, CodecError> {
+        let mut decoder = Decoder::new(input);
+        let display_index = decoder.u8("display mode list display index")?;
+        let flags = decoder.u8("display mode list flags")?;
+        if flags & !0b11 != 0 {
+            return Err(CodecError::InvalidValue {
+                field: "display mode list flags",
+                value: u64::from(flags),
+            });
+        }
+        let current = DisplayMode::decode_from(&mut decoder)?;
+        let count = decoder.u16("display mode count")? as usize;
+        if count > MAX_DISPLAY_MODES {
+            return Err(CodecError::LengthLimit {
+                field: "display mode count",
+                actual: count,
+                max: MAX_DISPLAY_MODES,
+            });
+        }
+        let mut modes = Vec::with_capacity(count);
+        for _ in 0..count {
+            modes.push(DisplayMode::decode_from(&mut decoder)?);
+        }
+        decoder.finish("display mode list")?;
+        Ok(Self {
+            display_index,
+            custom_allowed: flags & 1 != 0,
+            changed: flags & 2 != 0,
+            current,
+            modes,
+        })
+    }
+}
+
+/// Client to host: switch one display to `mode`, or back to its original mode when
+/// `mode` is [`DisplayMode::RESTORE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayModeRequest {
+    pub request_id: u32,
+    pub display_index: u8,
+    pub mode: DisplayMode,
+}
+
+impl DisplayModeRequest {
+    pub const SIZE: usize = 5 + DisplayMode::SIZE;
+}
+
+impl WireCodec for DisplayModeRequest {
+    fn encode(&self) -> Result<Vec<u8>, CodecError> {
+        let mut output = Vec::with_capacity(Self::SIZE);
+        push_u32(&mut output, self.request_id);
+        output.push(self.display_index);
+        self.mode.encode_into(&mut output);
+        Ok(output)
+    }
+
+    fn decode(input: &[u8]) -> Result<Self, CodecError> {
+        let mut decoder = Decoder::new(input);
+        let request_id = decoder.u32("display mode request id")?;
+        let display_index = decoder.u8("display mode request display index")?;
+        let mode = DisplayMode::decode_from(&mut decoder)?;
+        decoder.finish("display mode request")?;
+        Ok(Self {
+            request_id,
+            display_index,
+            mode,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DisplayModeStatus {
+    Applied = 0,
+    Unsupported = 1,
+    InvalidRequest = 2,
+    Failed = 3,
+    PermissionDenied = 4,
+}
+
+impl TryFrom<u8> for DisplayModeStatus {
+    type Error = CodecError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Applied),
+            1 => Ok(Self::Unsupported),
+            2 => Ok(Self::InvalidRequest),
+            3 => Ok(Self::Failed),
+            4 => Ok(Self::PermissionDenied),
+            value => Err(CodecError::InvalidValue {
+                field: "display mode status",
+                value: u64::from(value),
+            }),
+        }
+    }
+}
+
+/// Host to client: the outcome of one [`DisplayModeRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayModeResult {
+    pub request_id: u32,
+    pub status: DisplayModeStatus,
+    pub message: String,
+}
+
+impl WireCodec for DisplayModeResult {
+    fn encode(&self) -> Result<Vec<u8>, CodecError> {
+        let message = checked_bytes(
+            &self.message,
+            "display mode result message",
+            MAX_DISPLAY_MODE_MESSAGE_BYTES,
+        )?;
+        let mut output = Vec::with_capacity(7 + message.len());
+        push_u32(&mut output, self.request_id);
+        output.push(self.status as u8);
+        push_u16(&mut output, message.len() as u16);
+        output.extend_from_slice(message);
+        Ok(output)
+    }
+
+    fn decode(input: &[u8]) -> Result<Self, CodecError> {
+        let mut decoder = Decoder::new(input);
+        let request_id = decoder.u32("display mode result id")?;
+        let status = DisplayModeStatus::try_from(decoder.u8("display mode status")?)?;
+        let length = decoder.u16("display mode result message length")? as usize;
+        if length > MAX_DISPLAY_MODE_MESSAGE_BYTES {
+            return Err(CodecError::LengthLimit {
+                field: "display mode result message",
+                actual: length,
+                max: MAX_DISPLAY_MODE_MESSAGE_BYTES,
+            });
+        }
+        let message = decoder.utf8(length, "display mode result message")?;
+        decoder.finish("display mode result")?;
+        Ok(Self {
+            request_id,
+            status,
+            message,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostPolicy {
     pub allow_input: bool,
@@ -875,6 +1109,9 @@ pub enum ControlMessage {
     CursorShape(crate::CursorShape),
     ClockPing(crate::ClockProbe),
     ClockPong(crate::ClockProbe),
+    DisplayModeList(DisplayModeList),
+    DisplayModeRequest(DisplayModeRequest),
+    DisplayModeResult(DisplayModeResult),
     DirectPathOffer(crate::DirectPathCandidates),
     DirectPathCandidates(crate::DirectPathCandidates),
     DirectPathSwitch(crate::DirectPathSwitch),
@@ -915,6 +1152,9 @@ impl ControlMessage {
             Self::ClockPing(_) => ControlMessageType::ClockPing,
             Self::ClockPong(_) => ControlMessageType::ClockPong,
             Self::RttPong(_) => ControlMessageType::RttPong,
+            Self::DisplayModeList(_) => ControlMessageType::DisplayModeList,
+            Self::DisplayModeRequest(_) => ControlMessageType::DisplayModeRequest,
+            Self::DisplayModeResult(_) => ControlMessageType::DisplayModeResult,
             Self::DirectPathOffer(_) => ControlMessageType::DirectPathOffer,
             Self::DirectPathCandidates(_) => ControlMessageType::DirectPathCandidates,
             Self::DirectPathSwitch(_) => ControlMessageType::DirectPathSwitch,
@@ -956,6 +1196,9 @@ impl WireCodec for ControlMessage {
             Self::CursorShape(value) => value.encode()?,
             Self::ClockPing(value) | Self::ClockPong(value) => value.encode()?,
             Self::RttPing(value) | Self::RttPong(value) => value.encode()?,
+            Self::DisplayModeList(value) => value.encode()?,
+            Self::DisplayModeRequest(value) => value.encode()?,
+            Self::DisplayModeResult(value) => value.encode()?,
             Self::DirectPathOffer(value) | Self::DirectPathCandidates(value) => value.encode()?,
             Self::DirectPathSwitch(value) => value.encode()?,
         };
@@ -1054,6 +1297,15 @@ impl WireCodec for ControlMessage {
                 Ok(Self::CursorShape(crate::CursorShape::decode(body)?))
             }
             ControlMessageType::RttPong => Ok(Self::RttPong(RttProbe::decode(body)?)),
+            ControlMessageType::DisplayModeList => {
+                Ok(Self::DisplayModeList(DisplayModeList::decode(body)?))
+            }
+            ControlMessageType::DisplayModeRequest => {
+                Ok(Self::DisplayModeRequest(DisplayModeRequest::decode(body)?))
+            }
+            ControlMessageType::DisplayModeResult => {
+                Ok(Self::DisplayModeResult(DisplayModeResult::decode(body)?))
+            }
             ControlMessageType::DirectPathOffer => Ok(Self::DirectPathOffer(
                 crate::DirectPathCandidates::decode(body)?,
             )),
@@ -1434,5 +1686,65 @@ mod tests {
                 remaining: 1,
             })
         );
+    }
+
+    #[test]
+    fn display_mode_messages_round_trip_and_enforce_limits() {
+        let mode = DisplayMode {
+            width: 2560,
+            height: 1440,
+            logical_width: 1280,
+            logical_height: 720,
+            refresh_millihertz: 59_940,
+        };
+        let messages = [
+            ControlMessage::DisplayModeList(DisplayModeList {
+                display_index: 1,
+                custom_allowed: true,
+                changed: true,
+                current: mode,
+                modes: vec![mode, DisplayMode { width: 1920, height: 1080, ..mode }],
+            }),
+            ControlMessage::DisplayModeRequest(DisplayModeRequest {
+                request_id: 9,
+                display_index: 1,
+                mode: DisplayMode::RESTORE,
+            }),
+            ControlMessage::DisplayModeResult(DisplayModeResult {
+                request_id: 9,
+                status: DisplayModeStatus::PermissionDenied,
+                message: "no".into(),
+            }),
+        ];
+        for message in messages {
+            let encoded = message.encode().unwrap();
+            assert_eq!(ControlMessage::decode(&encoded).unwrap(), message);
+            assert_eq!(
+                message.message_type().required_capability(),
+                Some(Capabilities::DISPLAY_MODE)
+            );
+        }
+        assert!(DisplayMode::RESTORE.is_restore());
+
+        let too_many = DisplayModeList {
+            display_index: 0,
+            custom_allowed: false,
+            changed: false,
+            current: mode,
+            modes: vec![mode; MAX_DISPLAY_MODES + 1],
+        };
+        assert!(matches!(too_many.encode(), Err(CodecError::LengthLimit { .. })));
+
+        let mut bad_flags = ControlMessage::DisplayModeList(DisplayModeList {
+            modes: vec![],
+            ..too_many
+        })
+        .encode()
+        .unwrap();
+        bad_flags[2] = 0b100;
+        assert!(matches!(
+            ControlMessage::decode(&bad_flags),
+            Err(CodecError::InvalidValue { .. })
+        ));
     }
 }

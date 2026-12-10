@@ -8,11 +8,14 @@
 
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { keeperPayloadDirFor, stageAppBundle } from './keeper-bundle.mjs';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 export const KEEPER_SOCKET_NAME = 'keeper.sock';
 export const DAEMON_SOCKET_NAME = 'daemon.sock';
@@ -87,16 +90,22 @@ export function isInside(child, parent) {
  * outcome this run used to report. Staging the real bytes into the shipped layout is what lets the
  * soak measure a keeper-owned footprint at all.
  *
+ * `sourceDir` is the source tree the daemon and keeper were built from: the keeper generation is
+ * named after its `src-tauri` version (what the daemon's CARGO_PKG_VERSION installs under) and the
+ * protocol is read from its keeper library. Binaries built from another commit than this checkout
+ * must name their own tree, or the staged generation disagrees with the daemon under test.
+ *
  * Linux has no keeper to install (`daemon/mod.rs` gates the module to macOS), so the daemon is run as
  * given there; the argv and environment the soak passes are unchanged on both platforms.
  */
-export function stageSoakDaemon(layout, daemonBin, keeperBin, platform = process.platform) {
+export function stageSoakDaemon(layout, daemonBin, keeperBin, platform = process.platform, sourceDir = REPO_ROOT) {
   if (platform !== 'darwin') return daemonBin;
   if (keeperPayloadDirFor(daemonBin) !== null) return daemonBin;
   const staged = stageAppBundle({
     appPath: path.join(layout.root, 'Ferryx.app'),
     daemonBinary: daemonBin,
     keeperBinary: keeperBin,
+    sourceDir,
     triples: [],
   });
   return staged.daemon;
@@ -338,12 +347,43 @@ export function identityMatches(recorded, current) {
 const PUSH_TYPES = new Set(['output', 'replayChunk', 'replayGap', 'gap', 'agentState', 'event', 'exit']);
 
 /**
- * A JSON-lines client for the daemon data/control sockets. Pushed frames (PUSH_TYPES) go to
- * `onPush` (when given) and never resolve a call; every other frame answers the oldest call.
+ * Where the daemon's data or control endpoint is reached. Unix: its socket in the run dir. Windows
+ * has no unix sockets: the daemon binds 127.0.0.1:0 and publishes the port (`daemon.port`,
+ * `control.port`, as found in a maho-win run dir) next to a per-boot token (`daemon.token`,
+ * `control.token`) that the first frame of every connection must carry
+ * (src-tauri/src/daemon/server.rs publish_transport_rendezvous, daemon/control.rs connect).
+ * Returns `{ path }` or `{ host, port, token }`, or null while the Windows files are not all there.
  */
-export function connectJsonLines(socketPath, timeoutMs = 15_000, callTimeoutMs = 30_000, onPush = null) {
+export function daemonEndpoint(layout, which, platform = process.platform) {
+  if (which !== 'data' && which !== 'control') throw new Error(`unknown daemon endpoint ${which}`);
+  if (platform !== 'win32') return { path: which === 'data' ? layout.daemonSocket : layout.controlSocket };
+  const dir = path.dirname(layout.daemonSocket);
+  const [portFile, tokenFile] = which === 'data'
+    ? [path.join(dir, 'daemon.port'), path.join(dir, 'daemon.token')]
+    : [path.join(dir, 'control.port'), path.join(dir, 'control.token')];
+  let port;
+  let token;
+  try {
+    port = Number(readFileSync(portFile, 'utf8').trim());
+    token = readFileSync(tokenFile, 'utf8').trim();
+  } catch {
+    return null;
+  }
+  if (!Number.isInteger(port) || port <= 0 || port > 65_535 || token.length === 0) return null;
+  return { host: '127.0.0.1', port, token };
+}
+
+/**
+ * A JSON-lines client for the daemon data/control endpoints (`daemonEndpoint`, or a bare unix
+ * socket path). Pushed frames (PUSH_TYPES) go to `onPush` (when given) and never resolve a call;
+ * every other frame answers the oldest call. A Windows endpoint's token rides on the first frame.
+ */
+export function connectJsonLines(endpoint, timeoutMs = 15_000, callTimeoutMs = 30_000, onPush = null) {
+  const target = typeof endpoint === 'string' ? { path: endpoint } : endpoint;
+  const socketPath = target.path ?? `127.0.0.1:${target.port}`;
+  let token = target.token ?? null;
   return new Promise((resolve, reject) => {
-    const socket = net.connect({ path: socketPath });
+    const socket = net.connect(target.path ? { path: target.path } : { host: target.host, port: target.port });
     let buffer = '';
     let settled = false;
     const pending = [];
@@ -415,7 +455,9 @@ export function connectJsonLines(socketPath, timeoutMs = 15_000, callTimeoutMs =
             rejectCall(new Error(`no reply to ${request?.type} within ${callTimeoutMs} ms`));
           }, callTimeoutMs);
           pending.push({ resolve: resolveCall, reject: rejectCall, watchdog });
-          socket.write(`${JSON.stringify(request)}\n`);
+          const frame = token === null ? request : { ...request, token };
+          token = null;
+          socket.write(`${JSON.stringify(frame)}\n`);
         }),
         close: () => socket.destroy(),
       });
@@ -769,6 +811,12 @@ export function outputCommand(bytes, platform = process.platform) {
 // daemon startup and workload helpers shared by the harnesses
 // ---------------------------------------------------------------------------------------------
 
+/** True once the daemon's data and control endpoints are on disk (see daemonEndpoint). */
+function daemonEndpointsPublished(layout, platform) {
+  if (platform !== 'win32') return existsSync(layout.daemonSocket);
+  return daemonEndpoint(layout, 'data', platform) !== null && daemonEndpoint(layout, 'control', platform) !== null;
+}
+
 /**
  * Waits for the daemon this run spawned to announce readiness, then proves both of its sockets are
  * that process: control-v1 Hello and the data handshake must each answer with `pid`. `readStdout`
@@ -776,14 +824,14 @@ export function outputCommand(bytes, platform = process.platform) {
  * connection opened here is closed before the error propagates, so the caller owns nothing partial.
  * Throws ProcessGoneError (the daemon exited) or UnverifiedError (not ready / not ours).
  */
-export async function connectDaemon({ layout, pid, readStdout, isGone, readyTimeoutMs = 30_000 }) {
+export async function connectDaemon({ layout, pid, readStdout, isGone, readyTimeoutMs = 30_000, platform = process.platform }) {
   let control = null;
   let data = null;
   try {
     const readyDeadline = Date.now() + readyTimeoutMs;
     while (Date.now() < readyDeadline) {
       if (isGone()) throw new ProcessGoneError('the daemon exited before announcing readiness');
-      if (readStdout().includes(DAEMON_READY_MARKER) && existsSync(layout.daemonSocket)) break;
+      if (readStdout().includes(DAEMON_READY_MARKER) && daemonEndpointsPublished(layout, platform)) break;
       await sleep(100);
     }
     if (!readStdout().includes(DAEMON_READY_MARKER)) {
@@ -792,9 +840,12 @@ export async function connectDaemon({ layout, pid, readStdout, isGone, readyTime
         `no ${DAEMON_READY_MARKER} on stdout within ${Math.round(readyTimeoutMs / 1000)} s (tail: ${readStdout().slice(-800).trim()})`,
       );
     }
-    control = await connectJsonLines(layout.controlSocket);
+    if (!daemonEndpointsPublished(layout, platform)) {
+      throw new UnverifiedError('DAEMON_NOT_READY', `the daemon announced readiness but did not publish its data and control endpoints in ${path.dirname(layout.daemonSocket)}`);
+    }
+    control = await connectJsonLines(daemonEndpoint(layout, 'control', platform));
     await controlHello(control, pid);
-    data = await connectJsonLines(layout.daemonSocket);
+    data = await connectJsonLines(daemonEndpoint(layout, 'data', platform));
     const handshake = await handshakeWith(data, pid);
     return { control, data, handshake };
   } catch (error) {

@@ -1,5 +1,6 @@
 import { useState, useCallback, useMemo, useRef } from "react";
 import * as api from "../api";
+import i18next from "i18next";
 import type { EmailDetail } from "../types";
 import type { PgpVerifyResult, SmimeVerifyResult } from "../types";
 
@@ -75,7 +76,7 @@ export function useEmailSecurity({
       const decrypted = await api.decryptEmailPgp(email.account_id, bodyText);
       if (isCurrent()) setPgpDecryptedText(decrypted);
     } catch (err) {
-      if (isCurrent()) setPgpDecryptError(err instanceof Error ? err.message : "Decryption failed");
+      if (isCurrent()) setPgpDecryptError(err instanceof Error ? err.message : i18next.t("email.decryptionFailed"));
     } finally {
       if (isCurrent()) setPgpDecrypting(false);
     }
@@ -108,7 +109,7 @@ export function useEmailSecurity({
         is_valid: false,
         signer_email: email.from_address,
         fingerprint: null,
-        error: err instanceof Error ? err.message : "Verification failed",
+        error: err instanceof Error ? err.message : i18next.t("email.verificationFailed"),
       });
     }
   }, [email, bodyText]);
@@ -132,14 +133,15 @@ export function useEmailSecurity({
   const handleSmimeVerify = useCallback(async () => {
     if (!email) return;
     try {
-      const result = await api.verifyEmailSmime(bodyText);
+      const result = await api.verifyEmailSmime(bodyText, email.from_address);
       setSmimeVerifyResult(result);
     } catch (err) {
       setSmimeVerifyResult({
         valid: false,
         trusted: false,
+        signer_matches_from: false,
         signer_email: null,
-        signer_subject: err instanceof Error ? err.message : "Verification failed",
+        signer_subject: err instanceof Error ? err.message : i18next.t("email.verificationFailed"),
       });
     }
   }, [email, bodyText]);

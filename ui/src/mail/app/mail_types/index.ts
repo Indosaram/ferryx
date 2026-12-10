@@ -408,8 +408,30 @@ export interface SendLaterItem {
   body_html: string | null;
   body_text: string | null;
   scheduled_at: string;
-  status: "pending" | "sent" | "cancelled";
+  /** `failed`, `uncertain` and a stuck `sending` row stay listed with retry/cancel (B2). */
+  status: "pending" | "sending" | "sent" | "cancelled" | "failed" | "uncertain";
   created_at: string;
+  retry_count?: number;
+  last_error?: string | null;
+  /** A `sending` row whose delivery attempt is no longer running (daemon restarted mid-send). */
+  stuck?: boolean;
+}
+
+/** Answer of `CancelScheduledSend` / `RetryScheduledSend`. */
+export interface SendLaterChange {
+  changed: boolean;
+  cancelled?: boolean | null;
+  status?: string | null;
+}
+
+/** One agent send still inside its undo window (`ListAgentSendQueue`). */
+export interface AgentSendQueueItem {
+  id: string;
+  account_id: string;
+  subject: string;
+  to: string[];
+  send_at_ms: number;
+  status: string;
 }
 
 // Contact types
@@ -656,6 +678,8 @@ export interface SmimeVerifyResult {
   trusted: boolean;
   signer_email: string | null;
   signer_subject: string | null;
+  /** The signer certificate names the message's From address. Older backends omit it. */
+  signer_matches_from?: boolean;
 }
 
 export interface PendingMutation {

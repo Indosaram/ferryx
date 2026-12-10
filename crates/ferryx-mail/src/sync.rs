@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::account::{
-    connect_imap_with_retry, resolve_account_auth, safe_logout, AccountAuth,
+    connect_imap_with_retry_pooled, resolve_account_auth_pooled, safe_logout, AccountAuth,
 };
 use crate::error::{MailFfiError, Result};
 use crate::state::{AppCtx, WorkerHandle};
@@ -49,8 +49,22 @@ struct FolderFetchResult {
     envelopes: Vec<ImapEnvelope>,
     server_uid_validity: u32,
     reconciliation: Vec<ImapEnvelope>,
+    /// EXISTS of the mailbox when `reconciliation` was fetched.
+    reconciliation_exists: u32,
     flag_snapshot: Option<reconciliation::Snapshot>,
 }
+
+/// The newest-page size of the reconciliation window.
+const RECONCILIATION_PAGE: u32 = 500;
+
+/// Consecutive LIST responses a known folder must be missing from before its
+/// local copy, and every message cached in it, is deleted (B8).
+const FOLDER_MISSING_LISTS_BEFORE_DELETE: u32 = 3;
+
+/// Consecutive LIST misses per (database, account, folder path). In memory on
+/// purpose: a restart starts counting again, which only delays a deletion.
+static FOLDER_LIST_MISSES: std::sync::LazyLock<std::sync::Mutex<HashMap<(String, String, String), u32>>> =
+    std::sync::LazyLock::new(Default::default);
 
 pub fn start_sync_worker(ctx: Arc<AppCtx>, account_id: String) -> WorkerHandle {
     let stop = Arc::new(AtomicBool::new(false));
@@ -198,20 +212,38 @@ async fn idle_loop(
     }
 }
 
+/// One sync pass of an account, reported as `sync {accountId, state, error}`
+/// events (contract C1): `started`, then `finished` or `error`. Carried by the
+/// generic backend event callback with the state in the `provider` slot and
+/// the error text in `reason`.
 pub async fn sync_account_once(ctx: Arc<AppCtx>, account_id: &str) -> Result<usize> {
+    crate::ffi::emit_event("sync", account_id, "started", "");
+    let result = sync_account_pass(ctx, account_id).await;
+    match &result {
+        Ok(_) => crate::ffi::emit_event("sync", account_id, "finished", ""),
+        Err(error) => crate::ffi::emit_event("sync", account_id, "error", &error.to_string()),
+    }
+    result
+}
+
+async fn sync_account_pass(ctx: Arc<AppCtx>, account_id: &str) -> Result<usize> {
     let _account_permit = Arc::clone(&ACCOUNT_SYNC_SEMAPHORE)
         .acquire_owned()
         .await
         .map_err(|_| MailFfiError::Internal("account sync semaphore closed".into()))?;
     let account_id = account_id.to_string();
+    // Deliver queued intents first, so the fetch below sees the server after
+    // them; whatever stays queued keeps hiding only its own UIDs.
+    if let Err(error) = crate::ffi::write_api::flush_pending_mail(&ctx, &account_id).await {
+        log::info!("[mail-ffi] pending mail intents for {account_id} stay queued: {error}");
+    }
+    // No database lease is held across the network: credential resolution
+    // (including an OAuth2 refresh) and the IMAP connect take their own short
+    // leases (B6).
     let auth_ctx = Arc::clone(&ctx);
     let auth_account_id = account_id.clone();
     let resolved = spawn_blocking_result("auth", move || {
-        let conn = auth_ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        resolve_account_auth(&conn, &auth_ctx.credential_key, &auth_account_id)
+        resolve_account_auth_pooled(&auth_ctx.pool, &auth_ctx.credential_key, &auth_account_id)
     })
     .await?;
 
@@ -219,22 +251,21 @@ pub async fn sync_account_once(ctx: Arc<AppCtx>, account_id: &str) -> Result<usi
     let (folder_metadata, resolved) = {
         let mut resolved = resolved.clone();
         spawn_blocking_result("folder fetch", move || {
-            let conn = folder_ctx
-                .pool
-                .get()
-                .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-            let mut client =
-                connect_imap_with_retry(&conn, &folder_ctx.credential_key, &mut resolved)?;
-            let folders = client.list_folders()?;
+            let mut client = connect_imap_with_retry_pooled(
+                &folder_ctx.pool,
+                &folder_ctx.credential_key,
+                &mut resolved,
+            )?;
+            let folders = client.list_folders();
             safe_logout(client);
-            Ok((folders, resolved))
+            Ok((folders?, resolved))
         })
         .await?
     };
 
     let folder_ctx = Arc::clone(&ctx);
     let folder_account_id = account_id.clone();
-    spawn_blocking_result("folder write", move || {
+    let missing = spawn_blocking_result("folder write", move || {
         let mut conn = folder_ctx
             .pool
             .get()
@@ -245,7 +276,7 @@ pub async fn sync_account_once(ctx: Arc<AppCtx>, account_id: &str) -> Result<usi
 
     let targets_ctx = Arc::clone(&ctx);
     let targets_account_id = account_id.clone();
-    let folders = spawn_blocking_result("sync target read", move || {
+    let mut folders = spawn_blocking_result("sync target read", move || {
         let conn = targets_ctx
             .pool
             .get()
@@ -253,6 +284,9 @@ pub async fn sync_account_once(ctx: Arc<AppCtx>, account_id: &str) -> Result<usi
         sync_targets(&conn, &targets_account_id)
     })
     .await?;
+    // A folder this LIST did not return cannot be selected; keep its cache
+    // untouched until it is listed again or deleted for good.
+    folders.retain(|folder| !missing.contains(&folder.path));
 
     let mut pending = FuturesUnordered::new();
     for folder in folders {
@@ -292,11 +326,21 @@ where
         .map_err(|e| MailFfiError::Internal(format!("{operation} join error: {e}")))?
 }
 
+/// Mirrors one LIST response into the folder table and returns the paths of
+/// known folders it did not include.
+///
+/// A folder is only deleted (with every message cached in it, through the
+/// `emails.folder_id` cascade) after [`FOLDER_MISSING_LISTS_BEFORE_DELETE`]
+/// consecutive LISTs missed it, never on a LIST that looks truncated (no
+/// visible folder, no INBOX, or half of the known folders gone at once), and
+/// never while it still holds an undelivered intent or a local-only message
+/// (B8).
 fn sync_folders(
     conn: &mut rusqlite::Connection,
     account_id: &str,
     folders: &[ferryx_mail_core::folder_normalize::FolderMetadata],
-) -> Result<()> {
+) -> Result<std::collections::HashSet<String>> {
+    let db_key = conn.path().unwrap_or_default().to_string();
     let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let existing = existing_folders(&transaction, account_id)?;
     let mut visible_paths = std::collections::HashSet::new();
@@ -325,17 +369,86 @@ fn sync_folders(
             )?;
         }
     }
-    for stale_path in existing
+    let missing: std::collections::HashSet<String> = existing
         .keys()
         .filter(|path| !visible_paths.contains(*path))
+        .cloned()
+        .collect();
+    let suspicious = list_looks_truncated(&visible_paths, existing.len(), missing.len());
+    let mut deletable = Vec::new();
     {
+        let mut misses = FOLDER_LIST_MISSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        misses.retain(|(db, account, path), _| {
+            !(db == &db_key && account == account_id && visible_paths.contains(path))
+        });
+        if suspicious {
+            if !missing.is_empty() {
+                log::warn!(
+                    "[mail-ffi] LIST for {account_id} looks truncated ({} visible, {} of {} known folders missing); no folder is removed",
+                    visible_paths.len(),
+                    missing.len(),
+                    existing.len()
+                );
+            }
+        } else {
+            for path in &missing {
+                let key = (db_key.clone(), account_id.to_string(), path.clone());
+                let count = misses.entry(key).or_insert(0);
+                *count += 1;
+                if *count >= FOLDER_MISSING_LISTS_BEFORE_DELETE {
+                    deletable.push(path.clone());
+                }
+            }
+        }
+    }
+    let mut deleted = Vec::new();
+    for stale_path in deletable {
+        if folder_holds_local_state(&transaction, account_id, &stale_path)? {
+            log::info!("[mail-ffi] {account_id} folder {stale_path} is gone from LIST but holds local-only state; kept");
+            continue;
+        }
         transaction.execute(
             "DELETE FROM folders WHERE account_id = ?1 AND path = ?2",
             params![account_id, stale_path],
         )?;
+        deleted.push(stale_path);
     }
     transaction.commit()?;
-    Ok(())
+    if !deleted.is_empty() {
+        let mut misses = FOLDER_LIST_MISSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for path in &deleted {
+            misses.remove(&(db_key.clone(), account_id.to_string(), path.clone()));
+        }
+    }
+    Ok(missing)
+}
+
+/// A LIST that drops every folder, drops INBOX (which RFC 3501 requires every
+/// server to list) or drops half of a non-trivial folder set at once is far
+/// more likely a truncated or broken response than a real reorganisation.
+fn list_looks_truncated(
+    visible: &std::collections::HashSet<String>,
+    known: usize,
+    missing: usize,
+) -> bool {
+    visible.is_empty()
+        || !visible.iter().any(|path| path.eq_ignore_ascii_case("INBOX"))
+        || (known >= 4 && missing * 2 > known)
+}
+
+/// Whether deleting `path` would lose something the server does not have: an
+/// undelivered intent naming it, or a message with no server copy (uid <= 0:
+/// local-only rows and the placeholder a pending move parks on a message).
+fn folder_holds_local_state(conn: &rusqlite::Connection, account_id: &str, path: &str) -> Result<bool> {
+    if ferryx_mail_core::services::offline_queue::has_live_mail_mutation_for_folder(conn, account_id, path)? {
+        return Ok(true);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM emails e JOIN folders f ON f.id = e.folder_id
+           WHERE f.account_id = ?1 AND f.path = ?2 AND e.uid <= 0)",
+        params![account_id, path],
+        |row| row.get(0),
+    )?)
 }
 
 fn existing_folders(
@@ -379,12 +492,8 @@ async fn sync_folder(
 ) -> Result<(FolderSyncTarget, usize, Vec<NewMailArrival>)> {
     let connect_ctx = Arc::clone(&ctx);
     sync_folder_with_connector(ctx, resolved, folder, move |auth| {
-        let conn = connect_ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
         let mut auth_copy = auth.clone();
-        connect_imap_with_retry(&conn, &connect_ctx.credential_key, &mut auth_copy)
+        connect_imap_with_retry_pooled(&connect_ctx.pool, &connect_ctx.credential_key, &mut auth_copy)
     })
     .await
 }
@@ -430,8 +539,8 @@ where
             envelopes = reset_envelopes;
         }
         // Revisit a bounded recent window even when there are no new UIDs.
-        let (reconciliation, reconciliation_epoch) =
-            client.fetch_envelopes_since_uid(&fetched_folder.path, 0)?;
+        let (reconciliation, reconciliation_epoch, reconciliation_exists) =
+            client.fetch_recent_envelopes(&fetched_folder.path)?;
         if reconciliation_epoch != server_uid_validity {
             return Err(MailFfiError::Internal("mailbox epoch changed during reconciliation".into()));
         }
@@ -456,6 +565,7 @@ where
             envelopes,
             server_uid_validity,
             reconciliation,
+            reconciliation_exists,
             flag_snapshot: flag_snapshot.transpose()?,
         })
     })
@@ -475,6 +585,7 @@ where
             fetched.server_uid_validity,
             Some(&fetched.reconciliation),
             fetched.flag_snapshot.as_ref(),
+            Some(fetched.reconciliation_exists),
         )
     })
     .await?;
@@ -516,7 +627,9 @@ fn sync_envelopes_with_reconciliation(
     server_uid_validity: u32,
     reconciliation: Option<&[ImapEnvelope]>,
 ) -> Result<(usize, Vec<NewMailArrival>)> {
-    sync_envelopes_with_snapshots(conn, account_id, folder, envelopes, server_uid_validity, reconciliation, None)
+    // Fixtures hand over the whole mailbox as the page.
+    let exists = reconciliation.map(|page| u32::try_from(page.len()).unwrap_or(u32::MAX));
+    sync_envelopes_with_snapshots(conn, account_id, folder, envelopes, server_uid_validity, reconciliation, None, exists)
 }
 
 fn sync_envelopes_with_snapshots(
@@ -527,6 +640,7 @@ fn sync_envelopes_with_snapshots(
     server_uid_validity: u32,
     reconciliation: Option<&[ImapEnvelope]>,
     flag_snapshot: Option<&reconciliation::Snapshot>,
+    mailbox_exists: Option<u32>,
 ) -> Result<(usize, Vec<NewMailArrival>)> {
     let rebuilding_baseline = folder.uid_validity == 0
         || (server_uid_validity != 0 && server_uid_validity != folder.uid_validity);
@@ -564,10 +678,12 @@ fn sync_envelopes_with_snapshots(
         server_uid_validity,
     )?;
     if let Some(snapshot) = reconciliation {
-        // A short newest-page snapshot covers the entire mailbox. A full
-        // page only proves membership at or above its minimum UID.
-        let lower = if snapshot.len() < 500 { 1 } else {
-            snapshot.iter().map(|env| env.uid).min().unwrap_or(1)
+        // The newest page covers the entire mailbox only when the mailbox's
+        // EXISTS (from the same SELECT) fits in one page and the page holds
+        // every message. Otherwise it only proves membership at or above its
+        // minimum UID (B7): a short page alone may just be missing messages.
+        let lower = if covers_whole_mailbox(snapshot.len(), mailbox_exists) { 1 } else {
+            snapshot.iter().map(|env| env.uid).min().unwrap_or(u32::MAX)
         };
         let present: std::collections::HashSet<_> = snapshot.iter().map(|env| env.uid).collect();
         let candidates = {
@@ -603,6 +719,13 @@ fn sync_envelopes_with_snapshots(
             arrivals.into_iter().filter(|arrival| arrival.cursor > u64::from(current_cursor)).collect()
         },
     ))
+}
+
+fn covers_whole_mailbox(page_len: usize, mailbox_exists: Option<u32>) -> bool {
+    match mailbox_exists {
+        Some(exists) => exists <= RECONCILIATION_PAGE && usize::try_from(exists).is_ok_and(|exists| exists == page_len),
+        None => false,
+    }
 }
 
 #[cfg(test)]
@@ -810,15 +933,11 @@ async fn idle_wait_once(ctx: Arc<AppCtx>, account_id: &str) -> Result<bool> {
     tokio::task::spawn_blocking(move || {
         // The database is one connection behind a mutex, and an IDLE wait blocks
         // for minutes: read what is needed, then release it before waiting.
-        let (mut resolved, folders) = ctx.with_db(|conn| {
-            let resolved = resolve_account_auth(conn, &ctx.credential_key, &account_id)?;
-            let folders = sync_targets(conn, &account_id)?;
-            Ok((resolved, folders))
-        })?;
+        let mut resolved = resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, &account_id)?;
+        let folders = ctx.with_db(|conn| sync_targets(conn, &account_id))?;
         for folder in folders {
-            let mut client = ctx.with_db(|conn| {
-                connect_imap_with_retry(conn, &ctx.credential_key, &mut resolved)
-            })?;
+            let mut client =
+                connect_imap_with_retry_pooled(&ctx.pool, &ctx.credential_key, &mut resolved)?;
             let changed = client.idle_wait(&folder.path, IDLE_TIMEOUT)?;
             safe_logout(client);
             if changed {

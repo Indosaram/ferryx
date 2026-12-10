@@ -159,7 +159,7 @@ type PaneCase = {
 
 const ACCOUNT = JSON.stringify([{id: 'account-1', email: 'mail@example.test', display_name: 'Work', provider: 'gmail', status: 'connected'}]);
 const RULE = JSON.stringify([{id: 'rule-1', account_id: '', name: 'Archive newsletters', conditions_json: '{}', actions_json: '{}', priority: 1, enabled: true}]);
-const SIGNATURE = JSON.stringify([{id: 'sig-1', account_id: 'account-1', name: 'Work signature', content_html: 'Regards', is_default: true}]);
+const SIGNATURE = JSON.stringify([{id: 'sig-1', account_id: 'account-1', name: 'Work signature', body_html: 'Regards', body_text: 'Regards', is_default: true}]);
 
 const CASES: PaneCase[] = [
   {
@@ -290,7 +290,11 @@ describe.each(CASES)('$title rendered acceptance states', entry => {
     const harness = createHarness();
     const load = harness.handler[entry.loadMethod] as ReturnType<typeof vi.fn>;
     load.mockResolvedValueOnce(entry.key === 'mail-behavior' ?
-      {ok: false, snapshot: null} : {ok: false, resultJson: 'mail helper unavailable'});
+      {ok: false, snapshot: null} : {
+        ok: false,
+        resultJson: 'mail helper unavailable',
+        error: {code: 'MAIL_UNAVAILABLE', message: 'mail helper unavailable', details: {}},
+      });
     entry.configureReady(harness.handler);
 
     renderPane(entry, harness);

@@ -630,9 +630,25 @@ pub async fn fetch_mail_from(
     cursor: Option<&str>,
 ) -> Result<(Vec<SourceItem>, String)> {
     let messages = source
-        .inbox_since(crate::inbox_mail::cursor_instant(cursor), crate::inbox_mail::BATCH)
+        .inbox_since(crate::inbox_mail::mail_cursor(cursor), crate::inbox_mail::BATCH)
         .await?;
     Ok(crate::inbox_mail::items_from(&messages, cursor))
+}
+
+/// Drops collected items of accounts the owner now keeps from the assistant. A failure to
+/// read the setting is logged and retried on the next collection.
+async fn purge_excluded_mail(pool: &SqlitePool, source: &dyn crate::inbox_mail::MailSource) {
+    match source.excluded_accounts().await {
+        Ok(excluded) if !excluded.is_empty() => {
+            match crate::inbox_mail::purge_accounts(pool, &excluded).await {
+                Ok(0) => {}
+                Ok(removed) => tracing::info!(removed, "purged inbox mail of accounts kept from the assistant"),
+                Err(error) => tracing::warn!(%error, "could not purge excluded mail accounts"),
+            }
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "could not read the accounts kept from the assistant"),
+    }
 }
 
 pub async fn fetch_github_with(
@@ -668,6 +684,7 @@ pub async fn fetch_kind(
             let Some(source) = crate::inbox_mail::installed() else {
                 return Ok(None);
             };
+            purge_excluded_mail(pool, source).await;
             fetch_mail_from(source, cursor).await.map(Some)
         }
         SourceKind::Kakao => fetch_kakao(pool, cursor).await,
@@ -1315,14 +1332,24 @@ mod tests {
 
     struct FixedMail {
         messages: Vec<crate::inbox_mail::MailMessage>,
-        seen_after: std::sync::Mutex<Vec<Option<DateTime<Utc>>>>,
+        seen_after: std::sync::Mutex<Vec<crate::inbox_mail::MailCursor>>,
     }
 
     #[async_trait::async_trait]
     impl crate::inbox_mail::MailSource for FixedMail {
-        async fn inbox_since(&self, after: Option<DateTime<Utc>>, _limit: usize) -> Result<Vec<crate::inbox_mail::MailMessage>> {
+        async fn inbox_since(&self, after: crate::inbox_mail::MailCursor, _limit: usize) -> Result<Vec<crate::inbox_mail::MailMessage>> {
+            use crate::inbox_mail::MailCursor;
             self.seen_after.lock().unwrap().push(after);
-            Ok(self.messages.iter().filter(|m| after.is_none_or(|a| m.received_at > a)).cloned().collect())
+            Ok(self
+                .messages
+                .iter()
+                .filter(|m| match after {
+                    MailCursor::Start => true,
+                    MailCursor::Seq(seq) => m.seq > seq,
+                    MailCursor::LegacyDate(at) => m.received_at > at,
+                })
+                .cloned()
+                .collect())
         }
         async fn body(&self, _email_id: &str) -> Result<Option<String>> {
             Ok(None)
@@ -1333,11 +1360,12 @@ mod tests {
     }
 
     /// Mail from every account comes through the installed source, and the stored cursor
-    /// (unix seconds from the zele collector, RFC 3339 from now on) bounds the read.
+    /// (unix seconds from the zele collector, RFC 3339 from the date collector, `seq:<n>` from
+    /// now on) bounds the read.
     #[tokio::test]
     async fn mail_is_collected_from_the_mail_source_past_the_cursor() {
         let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
-        let message = |account: &str, id: &str, when: &str| crate::inbox_mail::MailMessage {
+        let message = |account: &str, id: &str, when: &str, seq: i64| crate::inbox_mail::MailMessage {
             account_id: account.into(),
             account_email: format!("{account}@example.com"),
             email_id: id.into(),
@@ -1347,16 +1375,28 @@ mod tests {
             snippet: "hello".into(),
             received_at: at(when),
             category: None,
+            seq,
         };
         let source = FixedMail {
-            messages: vec![message("a", "old", "2026-10-21T00:00:00Z"), message("b", "new", "2026-10-22T01:00:00Z")],
+            messages: vec![
+                message("a", "old", "2026-10-21T00:00:00Z", 1),
+                message("b", "new", "2026-10-22T01:00:00Z", 2),
+                // Arrived after "new" but dated before it: the sequence cursor still collects it.
+                message("a", "late", "2026-10-20T00:00:00Z", 3),
+            ],
             seen_after: Default::default(),
         };
         let legacy_cursor = at("2026-10-21T12:00:00Z").timestamp().to_string();
         let (items, cursor) = fetch_mail_from(&source, Some(&legacy_cursor)).await.unwrap();
         assert_eq!(items.iter().map(|i| i.source_ref.as_str()).collect::<Vec<_>>(), ["b:new"]);
-        assert_eq!(cursor, "2026-10-22T01:00:00+00:00");
-        assert_eq!(source.seen_after.lock().unwrap()[0], Some(at("2026-10-21T12:00:00Z")));
+        assert_eq!(cursor, "seq:2");
+        assert_eq!(
+            source.seen_after.lock().unwrap()[0],
+            crate::inbox_mail::MailCursor::LegacyDate(at("2026-10-21T12:00:00Z"))
+        );
+        let (items, cursor) = fetch_mail_from(&source, Some(&cursor)).await.unwrap();
+        assert_eq!(items.iter().map(|i| i.source_ref.as_str()).collect::<Vec<_>>(), ["a:late"]);
+        assert_eq!(cursor, "seq:3");
     }
 
     #[tokio::test]

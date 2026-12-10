@@ -7,6 +7,7 @@ import {
   Shield,
   Languages,
 } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { Popover, PopoverContent, PopoverTrigger } from "../ui/popover";
 import { Switch } from "../ui/Switch";
 
@@ -74,18 +75,19 @@ export function ViewSettingsMenu(props: ViewSettingsMenuProps) {
     onToggleShowTranslation,
   } = props;
 
+  const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const hasBlocking = (imagesBlocked && blockedImageCount > 0) || trackerCount > 0;
 
   const imageHint =
     imagesBlocked && blockedImageCount > 0
-      ? `${blockedImageCount} blocked`
+      ? t("email.viewSettings.imagesBlocked", { count: blockedImageCount })
       : undefined;
 
   const trackerDomainPreview =
     trackerDomains.length > 0
       ? `${trackerDomains.slice(0, 3).join(", ")}${
-          trackerDomains.length > 3 ? ` +${trackerDomains.length - 3} more` : ""
+          trackerDomains.length > 3 ? ` ${t("email.viewSettings.moreDomains", { count: trackerDomains.length - 3 })}` : ""
         }`
       : "";
 
@@ -94,13 +96,13 @@ export function ViewSettingsMenu(props: ViewSettingsMenuProps) {
       <PopoverTrigger asChild>
         <button
           type="button"
-          aria-label="View settings"
+          aria-label={t("email.viewSettings.label")}
           aria-haspopup="dialog"
           aria-expanded={open}
           className="mail-pressable relative flex h-7 items-center gap-1.5 rounded-md px-2 text-xs pointer-coarse:h-11 text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <Eye size={12} />
-          View
+          {t("email.viewSettings.button")}
           <ChevronDown size={10} className="opacity-60" />
           {hasBlocking && (
             <span
@@ -115,18 +117,18 @@ export function ViewSettingsMenu(props: ViewSettingsMenuProps) {
         <div className="space-y-3">
           <section>
             <p className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
-              Rendering
+              {t("email.viewSettings.rendering")}
             </p>
             <SettingsRow
               id="view-settings-dark-mode"
-              label="Dark mode rendering"
+              label={t("email.viewSettings.darkMode")}
               icon={<Moon size={14} />}
               checked={darkMode}
               onCheckedChange={() => onToggleDarkMode()}
             />
             <SettingsRow
               id="view-settings-show-images"
-              label="Show remote images"
+              label={t("email.viewSettings.showImages")}
               hint={imageHint}
               icon={<ImageIcon size={14} />}
               checked={!imagesBlocked}
@@ -137,7 +139,7 @@ export function ViewSettingsMenu(props: ViewSettingsMenuProps) {
           {trackerCount > 0 && (
             <section>
               <p className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
-                Privacy
+                {t("email.viewSettings.privacy")}
               </p>
               <div className="flex items-start gap-3 rounded-md px-2 py-1.5">
                 <span className="shrink-0 pt-0.5 text-primary">
@@ -145,7 +147,7 @@ export function ViewSettingsMenu(props: ViewSettingsMenuProps) {
                 </span>
                 <span className="flex flex-1 flex-col gap-0.5">
                   <span className="text-xs font-medium text-foreground">
-                    {trackerCount} tracker{trackerCount > 1 ? "s" : ""} blocked
+                    {t("email.viewSettings.trackersBlocked", { count: trackerCount })}
                   </span>
                   {trackerDomainPreview && (
                     <span className="break-all text-[10px] text-muted-foreground">
@@ -160,11 +162,11 @@ export function ViewSettingsMenu(props: ViewSettingsMenuProps) {
           {hasActiveTranslation && (
             <section>
               <p className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
-                Translation
+                {t("email.viewSettings.translation")}
               </p>
               <SettingsRow
                 id="view-settings-show-translation"
-                label="Show translation"
+                label={t("email.viewSettings.showTranslation")}
                 icon={<Languages size={14} />}
                 checked={showTranslation}
                 onCheckedChange={() => onToggleShowTranslation()}

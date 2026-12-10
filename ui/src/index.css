@@ -639,3 +639,18 @@ html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"][d
     animation: work-pulse 1.6s ease-in-out infinite;
   }
 }
+
+/* A minimized or hidden window must not keep the web content process compositing endless
+   spinners and pulses; `installPageHiddenAttribute` sets the attribute (lib/pageVisibility.ts). */
+:root[data-page-hidden] :is(
+  .animate-spin,
+  .animate-pulse,
+  .animate-ping,
+  .animate-bounce,
+  .work-shimmer-text,
+  .maho-now-playing__notes,
+  .maho-agent-banner__dot,
+  [class*="_infinite]"]
+) {
+  animation-play-state: paused !important;
+}
