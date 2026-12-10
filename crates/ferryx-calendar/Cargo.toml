@@ -1,0 +1,33 @@
+[package]
+name = "ferryx-calendar"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Calendar connectors for the Ferryx supervisor: Google, Microsoft 365, CalDAV, ICS and macOS EventKit"
+license = "MIT"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+chrono-tz = "0.10"
+quick-xml = "0.37"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "time", "sync"] }
+url = "2.5"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time", "sync", "test-util"] }
+
+[workspace]
