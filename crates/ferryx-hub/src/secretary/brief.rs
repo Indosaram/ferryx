@@ -110,9 +110,10 @@ pub async fn gather(
     let mut facts = BriefFacts::default();
     if let Some(calendar) = calendar {
         let window = calendar_window(kind, now, tz);
-        let connected = !calendar.connections().is_empty();
+        // An unreadable registry counts as connected, so its failure reaches the brief.
+        let connected = calendar.connections().map_or(true, |connections| !connections.is_empty());
         if connected {
-            let read = calendar.read(&window).await;
+            let read = calendar.events_in(&window).await;
             facts.events = read
                 .events
                 .iter()
@@ -132,7 +133,7 @@ pub async fn gather(
             facts.calendar_problems = Some(
                 read.failures
                     .iter()
-                    .map(|failure| format!("{}: {}", failure.connection_id, failure.message))
+                    .map(|(connection_id, error)| format!("{connection_id}: {error}"))
                     .collect(),
             );
         }

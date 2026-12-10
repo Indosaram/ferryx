@@ -404,12 +404,12 @@ pub async fn evaluate(
                 start: now,
                 end: now + TimeDelta::minutes(i64::from(*within_minutes)),
             };
-            let read = calendar.read(&window).await;
+            let read = calendar.events_in(&window).await;
             if read.events.is_empty() && !read.failures.is_empty() {
                 return Verdict::Error(
                     read.failures
                         .iter()
-                        .map(|failure| format!("{}: {}", failure.connection_id, failure.message))
+                        .map(|(connection_id, error)| format!("{connection_id}: {error}"))
                         .collect::<Vec<_>>()
                         .join("; "),
                 );

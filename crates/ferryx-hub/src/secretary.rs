@@ -254,17 +254,16 @@ pub(crate) mod tests_support {
             uuid::Uuid::new_v4()
         ));
         let http = Arc::new(ferryx_calendar::FixtureHttp::new().on("GET", FEED, 200, body));
-        let registry = ferryx_calendar::Registry::open(
+        let registry = ferryx_calendar::Registry::new(
             path.clone(),
-            Arc::new(ferryx_calendar::MemorySecretStore::default()),
+            Arc::new(ferryx_calendar::MemorySecretStore::new()),
             http,
-        )
-        .expect("a missing registry file opens empty");
+        );
         registry
             .add(
                 ferryx_calendar::Connection {
                     id: "ics-test".into(),
-                    kind: ferryx_calendar::ProviderKind::Ics,
+                    provider: ferryx_calendar::ProviderKind::Ics,
                     label: "Test feed".into(),
                     url: Some(FEED.into()),
                     username: None,
@@ -302,8 +301,10 @@ mod tests {
     async fn settings_round_trip_through_the_store() {
         let pool = crate::storage::memory().await.unwrap();
         assert_eq!(settings(&pool).await, Settings::default());
-        let mut changed = Settings::default();
-        changed.away_enabled = false;
+        let changed = Settings {
+            away_enabled: false,
+            ..Settings::default()
+        };
         save_settings(&pool, &changed).await.unwrap();
         assert_eq!(settings(&pool).await, changed);
         // The owner time zone defaults to Seoul.

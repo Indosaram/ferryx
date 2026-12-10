@@ -153,7 +153,7 @@ pub async fn handle(
 fn has_calendar(deps: &Deps) -> bool {
     deps.calendar
         .as_ref()
-        .is_some_and(|registry| !registry.connections().is_empty())
+        .is_some_and(|registry| registry.connections().is_ok_and(|connections| !connections.is_empty()))
 }
 
 /// The connection a proposal writes to: the one named, or the first writable one.
@@ -163,10 +163,12 @@ fn writable_connection(deps: &Deps, named: Option<&str>) -> Result<String, WorkT
         .calendar
         .as_ref()
         .ok_or_else(|| unavailable("no calendar is connected (ferryx-cli calendar connect <provider>)"))?;
-    let connections = registry.connections();
+    let connections = registry
+        .connections()
+        .map_err(|error| unavailable(&format!("the calendar connections could not be read: {error}")))?;
     let writable = |connection: &&ferryx_calendar::Connection| {
         registry
-            .provider(connection)
+            .provider(&connection.id)
             .is_ok_and(|provider| provider.writable())
     };
     match named {
@@ -210,11 +212,11 @@ async fn calendar_list(
     };
     let days = days.unwrap_or(1).clamp(1, MAX_CALENDAR_DAYS);
     let window = ferryx_calendar::TimeWindow::new(start, start + TimeDelta::days(i64::from(days)));
-    let read = registry.read(&window).await;
+    let read = registry.events_in(&window).await;
     let failures: Vec<Value> = read
         .failures
         .iter()
-        .map(|failure| json!({ "connectionId": failure.connection_id, "error": failure.message }))
+        .map(|(connection_id, error)| json!({ "connectionId": connection_id, "error": error.to_string() }))
         .collect();
     if free_busy {
         let busy = read.busy(&window);
@@ -343,7 +345,7 @@ pub async fn approve_proposal(
     super::poke();
     let written = match deps.calendar.as_ref() {
         None => Err("no calendar is connected".to_owned()),
-        Some(registry) => match registry.writer(&connection_id) {
+        Some(registry) => match registry.provider(&connection_id) {
             Err(error) => Err(error.to_string()),
             Ok(provider) => provider.create_event(&draft).await.map_err(|error| error.to_string()),
         },

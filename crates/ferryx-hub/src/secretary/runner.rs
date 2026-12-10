@@ -908,7 +908,24 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_timer_sleeps_until_a_job_is_due_on_paused_time() {
-        let pool = crate::storage::memory().await.unwrap();
+        // Paused time auto-advances whenever the runtime idles, including while a query waits on
+        // SQLite's worker thread, so the pool must hold no timer that could fire there: no
+        // pre-acquire ping and an acquire deadline beyond any time this test reaches.
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .min_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .test_before_acquire(false)
+            .acquire_timeout(std::time::Duration::from_secs(365 * 24 * 3600))
+            .connect_with(
+                <sqlx::sqlite::SqliteConnectOptions as std::str::FromStr>::from_str("sqlite::memory:")
+                    .unwrap()
+                    .foreign_keys(true),
+            )
+            .await
+            .unwrap();
+        crate::storage::migrate(&pool).await.unwrap();
         let base = at("2026-12-10T00:00:00Z");
         let started = tokio::time::Instant::now();
         let clock: Clock = Arc::new(move || {

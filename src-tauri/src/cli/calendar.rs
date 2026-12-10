@@ -5,7 +5,6 @@
 //! and password goes to the OS keystore the browser vault and mail already use (Keychain,
 //! DPAPI, Secret Service). The hub daemon opens the same registry ([`open_registry`]) for the
 //! secretary's calendar reads.
-use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -52,32 +51,8 @@ impl ferryx_calendar::SecretStore for KeystoreSecrets {
 pub fn open_registry() -> Result<Registry, String> {
     let dir = calendar_dir().ok_or("no Ferryx data directory")?;
     let secrets = KeystoreSecrets(keystore::platform(&dir));
-    Registry::open(
-        dir.join("connections.json"),
-        Arc::new(secrets),
-        Arc::new(ferryx_calendar::ReqwestHttp::new()),
-    )
-    .map_err(|error| error.to_string())
-}
-
-/// Talks to the owner on this terminal.
-struct TerminalIo;
-
-impl ferryx_calendar::cli::ConnectIo for TerminalIo {
-    fn say(&mut self, line: &str) {
-        println!("{line}");
-    }
-
-    fn secret(&mut self, prompt: &str) -> ferryx_calendar::Result<String> {
-        eprintln!("{prompt} (read from stdin; pipe it in to keep it off the screen)");
-        let mut line = String::new();
-        std::io::stdin().lock().read_line(&mut line)?;
-        Ok(line.trim_end_matches(['\r', '\n']).to_owned())
-    }
-
-    fn env(&self, name: &str) -> Option<String> {
-        ferryx_hub::hub_env::var(name).ok()
-    }
+    let http = ferryx_calendar::ReqwestHttp::try_new().map_err(|error| error.to_string())?;
+    Ok(Registry::new(dir.join("connections.json"), Arc::new(secrets), Arc::new(http)))
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -109,7 +84,11 @@ pub fn run_calendar_cli(args: &[String]) -> i32 {
             return 1;
         }
     };
-    match runtime.block_on(ferryx_calendar::cli::run(&registry, command, &mut TerminalIo)) {
+    match runtime.block_on(ferryx_calendar::cli::execute(
+        &registry,
+        command,
+        &mut ferryx_calendar::cli::TerminalIo,
+    )) {
         Ok(text) => {
             println!("{text}");
             0
