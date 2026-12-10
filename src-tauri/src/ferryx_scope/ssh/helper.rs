@@ -658,6 +658,7 @@ impl Runtime {
                         }
                     }
                 }
+                apply_terminal_capability_env(&mut command);
 
                 scrub_reserved_env_vars(&mut command);
 
@@ -1048,6 +1049,21 @@ fn is_reserved_agent_var(key: &str) -> bool {
         || key.eq_ignore_ascii_case("FERRYX_AGENT_STATE_PORT")
         || key.eq_ignore_ascii_case("FERRYX_AGENT_STATE_TOKEN")
         || key.eq_ignore_ascii_case("FERRYX_SESSION_ID")
+}
+
+/// A remote pane is drawn by the Ferryx client's libghostty-vt renderer, exactly like a local
+/// one, so it must advertise the same capabilities `PtyManager` gives local panes. Without
+/// them a helper started by launchd/systemd/ssh hands its shells no `TERM_PROGRAM`, and
+/// Pi/Senpi-style clients turn inline Kitty images off and drop to a reduced palette.
+/// A value already present (inherited or sent by the client) wins.
+fn apply_terminal_capability_env(cmd: &mut CommandBuilder) {
+    cmd.env("COLORTERM", "truecolor");
+    if cmd.get_env("PI_IMAGE_PROTOCOL").is_none() {
+        cmd.env("PI_IMAGE_PROTOCOL", "kitty");
+    }
+    if cmd.get_env("TERM_PROGRAM").is_none() {
+        cmd.env("TERM_PROGRAM", "ghostty");
+    }
 }
 
 fn scrub_reserved_env_vars(cmd: &mut CommandBuilder) {

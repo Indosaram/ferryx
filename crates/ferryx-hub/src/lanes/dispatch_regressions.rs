@@ -118,3 +118,102 @@ async fn quiet_events_ride_on_the_next_waking_turn() {
         .fetch_all(&fixture.pool).await.unwrap();
     assert_eq!(reasons, ["lead_turn", "lead_turn"]);
 }
+
+/// Seeds one fresh GitHub inbox item and flushes it into one `action_loop` event that wakes
+/// the lead at once (no quiet-hours hold), returning that event's id.
+async fn flushed_github_item(
+    fixture: &Fixture,
+    id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> i64 {
+    sqlx::query(
+        "INSERT INTO inbox_items(id, source, source_ref, author, title, snippet, link, received_at, raw_hash, collected_at)
+         VALUES(?, 'github', ?, 'Ada', 'PR #1 needs review', 'x', 'https://example.com/pr/1', ?, ?, ?)",
+    )
+    .bind(id).bind(id).bind(now.to_rfc3339()).bind(id).bind(now.to_rfc3339())
+    .execute(&fixture.pool).await.unwrap();
+    let event = crate::autonomy::ActionLoop::new(fixture.pool.clone(), fixture.lead.clone())
+        .flush(now).await.unwrap().expect("the item is listed");
+    sqlx::query("UPDATE lane_events SET release_at = NULL, wake_policy = 'wake' WHERE id = ?")
+        .bind(event).execute(&fixture.pool).await.unwrap();
+    event
+}
+
+async fn outcome(fixture: &Fixture, key: &str) -> (String, Option<String>, i64) {
+    sqlx::query_as("SELECT status, detail, attempts FROM action_loop_outcomes WHERE item_key = ?")
+        .bind(key).fetch_one(&fixture.pool).await.unwrap()
+}
+
+/// 2026-12-10: in 14 days no action-loop item ever left `enqueued` except by the 72 h expiry,
+/// so the same PR notice reached the lead every 30 min. A lead turn now closes the item.
+#[tokio::test]
+async fn a_lead_turn_closes_the_action_loop_item_and_it_is_not_relisted() {
+    // Given: one item flushed into an action_loop event.
+    let fixture = Fixture::new().await;
+    let now = chrono::Utc::now();
+    flushed_github_item(&fixture, "pr-1", now).await;
+    // When: the event is admitted to a lead turn.
+    let later = now + chrono::Duration::seconds(31);
+    assert_eq!(dispatch_tick(&fixture.pool, later, |_, _| async { true }).await.unwrap(), 1);
+    // Then: the item is executed as delivered, and later flushes past REQUEUE_AFTER list nothing.
+    assert_eq!(
+        outcome(&fixture, "github:pr-1").await,
+        ("executed".to_owned(), Some("delivered: lead_turn".to_owned()), 1)
+    );
+    let action_loop = crate::autonomy::ActionLoop::new(fixture.pool.clone(), fixture.lead.clone());
+    for minutes in [31, 61, 120] {
+        let at = now + chrono::Duration::minutes(minutes);
+        assert!(action_loop.flush(at).await.unwrap().is_none(), "re-listed at +{minutes}m");
+    }
+    let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE kind = 'action_loop'")
+        .fetch_one(&fixture.pool).await.unwrap();
+    assert_eq!(events, 1);
+    assert_eq!(outcome(&fixture, "github:pr-1").await.0, "executed");
+}
+
+#[tokio::test]
+async fn an_undelivered_action_loop_item_still_requeues() {
+    // Given: one item flushed into an action_loop event while the lead is busy.
+    let fixture = Fixture::new().await;
+    let now = chrono::Utc::now();
+    let first = flushed_github_item(&fixture, "pr-2", now).await;
+    let later = now + chrono::Duration::seconds(31);
+    assert_eq!(dispatch_tick(&fixture.pool, later, |_, _| async { false }).await.unwrap(), 0);
+    assert_eq!(outcome(&fixture, "github:pr-2").await.0, "enqueued");
+    // When: REQUEUE_AFTER passes without delivery.
+    let action_loop = crate::autonomy::ActionLoop::new(fixture.pool.clone(), fixture.lead.clone());
+    let again = action_loop
+        .flush(now + chrono::Duration::minutes(31))
+        .await.unwrap()
+        .expect("an item never delivered is listed again");
+    // Then: it is re-listed on a new event with a second attempt, still enqueued.
+    assert_ne!(again, first);
+    assert_eq!(outcome(&fixture, "github:pr-2").await, ("enqueued".to_owned(), None, 2));
+}
+
+#[tokio::test]
+async fn only_a_lead_turn_or_supervisor_wake_closes_an_item_and_a_closed_item_is_never_reopened() {
+    // Given: one flushed item.
+    let fixture = Fixture::new().await;
+    let now = chrono::Utc::now();
+    let event = flushed_github_item(&fixture, "pr-3", now).await;
+    let stamp = now.to_rfc3339();
+    // When: the event is receipted for a reason that is not delivery.
+    for reason in ["jev_skip", "duplicate", "misrouted", "cron_remediation"] {
+        assert_eq!(crate::autonomy::close_delivered(&fixture.pool, &[event], reason, &stamp).await.unwrap(), 0);
+    }
+    // Then: the item stays open; a supervisor wake closes it.
+    assert_eq!(outcome(&fixture, "github:pr-3").await.0, "enqueued");
+    assert!(crate::autonomy::DELIVERED_REASONS.contains(&SUPERVISOR_WAKE));
+    assert_eq!(crate::autonomy::close_delivered(&fixture.pool, &[event], SUPERVISOR_WAKE, &stamp).await.unwrap(), 1);
+    assert_eq!(
+        outcome(&fixture, "github:pr-3").await,
+        ("executed".to_owned(), Some("delivered: supervisor_wake".to_owned()), 1)
+    );
+    // And: even with its seen marker gone (unseen_inbox lists it again), a flush neither lists
+    // nor reopens the executed item.
+    sqlx::query("DELETE FROM action_loop_seen").execute(&fixture.pool).await.unwrap();
+    let action_loop = crate::autonomy::ActionLoop::new(fixture.pool.clone(), fixture.lead.clone());
+    assert!(action_loop.flush(now + chrono::Duration::minutes(5)).await.unwrap().is_none());
+    assert_eq!(outcome(&fixture, "github:pr-3").await.0, "executed");
+}

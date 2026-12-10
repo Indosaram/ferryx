@@ -35,6 +35,12 @@
     Optional staged FFmpeg payload (src-tauri/resources/ffmpeg/payload/x86_64-pc-windows-msvc, from
     scripts/stage-ffmpeg.mjs); every release passes it (remote desktop is a default feature). Its DLLs are placed beside
     ferryx.exe and its legal files under ffmpeg-legal/, each verified against stage.json.
+
+.PARAMETER BundleMhc
+    Opt-in, for an offline package only (the MSIX counterpart of src-tauri/tauri.offline-mhc.conf.json).
+    Requires the fetched and verified supervisor runtime in src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc
+    (bun scripts/fetch-mhc.mjs --target x86_64-pc-windows-msvc) and copies it to <install dir>/mhc. Without it the
+    package carries no mhc and `ferryx hub setup` installs the pinned runtime on demand.
 #>
 param (
     [Parameter(Mandatory = $true)]
@@ -50,7 +56,8 @@ param (
     [string]$CertThumbprint = $null,
     [string]$ManifestTemplate = $null,
     [string]$IconsDir = $null,
-    [string]$FfmpegPayloadDir = $null
+    [string]$FfmpegPayloadDir = $null,
+    [switch]$BundleMhc = $false
 )
 
 $ErrorActionPreference = "Stop"
@@ -313,17 +320,20 @@ try {
     Copy-Item -LiteralPath $distSource -Destination (Join-Path $stagingDir "ui/dist") -Recurse
     Copy-Item -LiteralPath $helpersSource -Destination (Join-Path $stagingDir "helpers") -Recurse
 
-    # Bundled mhc + bun (tauri.conf.json "resources/mhc/payload" -> "mhc"), fetched and verified by
-    # scripts/fetch-mhc.mjs; the hub resolves <install dir>/mhc/<triple>/mhc/mhc.exe.
-    $mhcTriple = "x86_64-pc-windows-msvc"
-    $mhcSource = Join-Path $repoRoot "src-tauri/resources/mhc/payload/$mhcTriple"
-    foreach ($required in @((Join-Path $mhcSource "fetch.json"), (Join-Path $mhcSource "mhc/mhc.exe"), (Join-Path $mhcSource "bun/bun.exe"))) {
-        if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
-            throw "ERROR: Required MSIX mhc resource missing: $required (run: bun scripts/fetch-mhc.mjs --target $mhcTriple)"
+    # Offline packages only (-BundleMhc, the counterpart of tauri.offline-mhc.conf.json): the
+    # bundled mhc + bun, fetched and verified by scripts/fetch-mhc.mjs; the hub resolves
+    # <install dir>/mhc/<triple>/mhc/mhc.exe. A default package ships none: hub setup installs it.
+    if ($BundleMhc) {
+        $mhcTriple = "x86_64-pc-windows-msvc"
+        $mhcSource = Join-Path $repoRoot "src-tauri/resources/mhc/payload/$mhcTriple"
+        foreach ($required in @((Join-Path $mhcSource "fetch.json"), (Join-Path $mhcSource "mhc/mhc.exe"), (Join-Path $mhcSource "bun/bun.exe"))) {
+            if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+                throw "ERROR: -BundleMhc needs the mhc resource: $required (run: bun scripts/fetch-mhc.mjs --target $mhcTriple)"
+            }
         }
+        New-Item -ItemType Directory -Path (Join-Path $stagingDir "mhc") | Out-Null
+        Copy-Item -LiteralPath $mhcSource -Destination (Join-Path $stagingDir "mhc/$mhcTriple") -Recurse
     }
-    New-Item -ItemType Directory -Path (Join-Path $stagingDir "mhc") | Out-Null
-    Copy-Item -LiteralPath $mhcSource -Destination (Join-Path $stagingDir "mhc/$mhcTriple") -Recurse
 
     # remote-desktop builds: LGPL FFmpeg DLLs beside ferryx.exe, fail closed on any hash mismatch.
     if ($FfmpegPayloadDir) {

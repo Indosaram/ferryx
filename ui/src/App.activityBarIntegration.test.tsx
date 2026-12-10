@@ -74,6 +74,15 @@ const native = vi.hoisted(() => ({
   saveSession: vi.fn(),
   isTauriRuntime: vi.fn(),
   newTerminalMenuHandler: null as null | (() => void),
+  selectTabMenuHandler: null as null | ((digit: number) => void),
+  selectWorktreeMenuHandler: null as null | ((digit: number) => void),
+  splitRightMenuHandler: null as null | (() => void),
+  splitDownMenuHandler: null as null | (() => void),
+  closeTabMenuHandler: null as null | (() => void),
+  nextTabMenuHandler: null as null | (() => void),
+  prevTabMenuHandler: null as null | (() => void),
+  cycleNextTabMenuHandler: null as null | (() => void),
+  cyclePrevTabMenuHandler: null as null | (() => void),
   selectActivityModeMenuHandler: null as null | ((digit: number) => void),
 }));
 
@@ -94,13 +103,60 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
     };
   },
   onNewWindowMenu: async () => () => undefined,
-  onCloseTabMenu: async () => () => undefined,
-  onSelectWorktreeMenu: async () => () => undefined,
-  onSelectTabMenu: async () => () => undefined,
-  onNextTabMenu: async () => () => undefined,
-  onPrevTabMenu: async () => () => undefined,
-  onSplitRightMenu: async () => () => undefined,
-  onSplitDownMenu: async () => () => undefined,
+  onCloseTabMenu: async (handler: () => void) => {
+    native.closeTabMenuHandler = handler;
+    return () => {
+      if (native.closeTabMenuHandler === handler) native.closeTabMenuHandler = null;
+    };
+  },
+  onSelectWorktreeMenu: async (handler: (digit: number) => void) => {
+    native.selectWorktreeMenuHandler = handler;
+    return () => {
+      if (native.selectWorktreeMenuHandler === handler) native.selectWorktreeMenuHandler = null;
+    };
+  },
+  onSelectTabMenu: async (handler: (digit: number) => void) => {
+    native.selectTabMenuHandler = handler;
+    return () => {
+      if (native.selectTabMenuHandler === handler) native.selectTabMenuHandler = null;
+    };
+  },
+  onNextTabMenu: async (handler: () => void) => {
+    native.nextTabMenuHandler = handler;
+    return () => {
+      if (native.nextTabMenuHandler === handler) native.nextTabMenuHandler = null;
+    };
+  },
+  onPrevTabMenu: async (handler: () => void) => {
+    native.prevTabMenuHandler = handler;
+    return () => {
+      if (native.prevTabMenuHandler === handler) native.prevTabMenuHandler = null;
+    };
+  },
+  onCycleNextTabMenu: async (handler: () => void) => {
+    native.cycleNextTabMenuHandler = handler;
+    return () => {
+      if (native.cycleNextTabMenuHandler === handler) native.cycleNextTabMenuHandler = null;
+    };
+  },
+  onCyclePrevTabMenu: async (handler: () => void) => {
+    native.cyclePrevTabMenuHandler = handler;
+    return () => {
+      if (native.cyclePrevTabMenuHandler === handler) native.cyclePrevTabMenuHandler = null;
+    };
+  },
+  onSplitRightMenu: async (handler: () => void) => {
+    native.splitRightMenuHandler = handler;
+    return () => {
+      if (native.splitRightMenuHandler === handler) native.splitRightMenuHandler = null;
+    };
+  },
+  onSplitDownMenu: async (handler: () => void) => {
+    native.splitDownMenuHandler = handler;
+    return () => {
+      if (native.splitDownMenuHandler === handler) native.splitDownMenuHandler = null;
+    };
+  },
   onCommandPaletteMenu: async () => () => undefined,
   onToggleSidebarMenu: async () => () => undefined,
   onOpenSettingsMenu: async () => () => undefined,
@@ -136,6 +192,10 @@ vi.mock("./lib/updater", () => ({
 }));
 
 vi.mock("./lib/updateToast", () => ({ initUpdateToasts: () => () => undefined }));
+// Only the remote-host Cmd+T test activates a host; the real connection would dial the relay.
+vi.mock("./remote/RemoteApp", () => ({
+  RemoteHostConnection: ({ hostId }: { hostId: string }) => <div data-testid="mock-remote-host-connection" data-host-id={hostId} />,
+}));
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => undefined }));
 vi.mock("@tauri-apps/api/window", () => ({
@@ -156,8 +216,19 @@ vi.mock("./components/BrowserPane", () => ({
 }));
 
 // The Browser surfaces' IPC: no host here, and the store is the source of truth under test.
+// The guest (page-focused) shortcut route; the modal-guard test drives it directly.
+const guestShortcut = vi.hoisted(() => ({
+  listener: null as null | ((payload: { browserId: string; action: string }) => void),
+}));
+
 vi.mock("./lib/browserTauri", async (importOriginal) => ({
   ...await importOriginal<typeof import("./lib/browserTauri")>(),
+  onBrowserShortcutRequested: vi.fn(async (listener: (payload: { browserId: string; action: string }) => void) => {
+    guestShortcut.listener = listener;
+    return () => {
+      if (guestShortcut.listener === listener) guestShortcut.listener = null;
+    };
+  }),
   createBrowser: vi.fn(async (request: { browserId?: string; url: string }) => ({
     browserId: request.browserId ?? "created",
     url: request.url,
@@ -225,7 +296,11 @@ vi.mock("./components/remoteDesktop/GlobalRemoteDesktopCanvas", () => ({
 // replaced with a placeholder that keeps the shell's Suspense contract visible.
 vi.mock("./components/SettingsDialog", () => ({
   SettingsDialog: ({ open }: { open: boolean }) =>
-    open ? <div data-testid="settings-dialog" role="dialog" aria-label="Settings" /> : null,
+    open ? (
+      <div data-testid="settings-dialog" role="dialog" aria-label="Settings">
+        <input aria-label="Settings search" />
+      </div>
+    ) : null,
 }));
 
 const workspace = {
@@ -277,6 +352,7 @@ const workspace = {
 };
 
 const workspaceStoreModule = await import("./state/workspaceStore");
+const { workspaceActivityDouble } = await import("./test/workspaceActivityDouble");
 
 vi.mock("./state/workspaceRuntime", () => ({
   useWorkspaceRuntime: () => ({
@@ -287,8 +363,9 @@ vi.mock("./state/workspaceRuntime", () => ({
 }));
 
 import { App } from "./App";
-import { ACTIVE_PROJECT_STORAGE_KEY, PROJECTS_STORAGE_KEY, ACTIVITY_MODE_STORAGE_KEY } from "./lib/storageKeys";
-import { browserStore } from "./state/browserStore";
+import { ACTIVE_PROJECT_STORAGE_KEY, PROJECTS_STORAGE_KEY, ACTIVITY_MODE_STORAGE_KEY, SHORTCUT_OVERRIDES_STORAGE_KEY } from "./lib/storageKeys";
+import { browserStore, selectActiveBrowserId } from "./state/browserStore";
+import { isMacShortcutPlatform } from "./lib/shortcuts";
 import { remoteHostStore } from "./state/remoteHostStore";
 
 /** The rail's mode button, by its user-facing name. */
@@ -310,8 +387,10 @@ describe("Activity Bar shell integration", () => {
     rdStore.reset();
     vi.clearAllMocks();
 
+    const storeActivity = workspaceActivityDouble(() => workspace.storeState as never);
     vi.spyOn(workspaceStoreModule, "useWorkspaceStore").mockImplementation((() => ({
       state: workspace.storeState,
+      activity: storeActivity,
       agents: [],
       tabActivity: {},
       worktreeActivity: {},
@@ -450,6 +529,384 @@ describe("Activity Bar shell integration", () => {
     // Two tabs on one host become one folder named for that host.
     await waitFor(() => expect(Object.values(browserStore.getState().folders).map((folder) => folder.name)).toContain("docs.example.com"));
     expect(browserStore.getState().tabs["docs-1"]?.folderId).toBeDefined();
+  });
+
+  // F_theme r2 D6: with the app webview focused (sidebar, Command Bar) in Browser mode, the
+  // native menu events and the app's own chords must not act on the hidden worktree layout.
+  it("drops app-focused layout menus and chords in Browser mode and runs them again in Worktrees", async () => {
+    render(<App />);
+    await screen.findByTestId("workspace-surface");
+    await waitFor(() => expect(native.splitRightMenuHandler).toBeTypeOf("function"));
+    act(() => { railTab("Browser").click(); });
+    workspace.splitPane.mockClear();
+    workspace.openTab.mockClear();
+    workspace.activateTab.mockClear();
+
+    await act(async () => {
+      native.splitRightMenuHandler?.();
+      native.splitDownMenuHandler?.();
+      native.selectTabMenuHandler?.(1);
+      native.newTerminalMenuHandler?.();
+      fireEvent.keyDown(window, { key: "d", metaKey: true });
+      fireEvent.keyDown(window, { key: "d", metaKey: true, shiftKey: true });
+      fireEvent.keyDown(window, { key: "1", ctrlKey: true });
+    });
+    expect(workspace.splitPane).not.toHaveBeenCalled();
+    expect(workspace.openTab).not.toHaveBeenCalled();
+    expect(workspace.activateTab).not.toHaveBeenCalled();
+
+    act(() => { railTab("Worktrees").click(); });
+    await act(async () => {
+      native.splitRightMenuHandler?.();
+      fireEvent.keyDown(window, { key: "1", ctrlKey: true });
+    });
+    expect(workspace.splitPane).toHaveBeenCalledWith("tab-1", "leaf-1", "horizontal");
+    expect(workspace.activateTab).toHaveBeenCalledWith("tab-1");
+  });
+
+  it("never bookmarks the hidden worktree browser tab on Cmd+D in Browser mode", async () => {
+    const terminalState = workspace.storeState;
+    workspace.storeState = {
+      ...terminalState,
+      layout: {
+        tabs: [{ id: "tab-b", kind: "browser", label: "Docs", browserId: "wt-browser", url: "https://docs.test/" }],
+        activeTabId: "tab-b",
+        layoutsByTabId: {},
+      },
+    } as unknown as typeof terminalState;
+    const bookmarks: unknown[] = [];
+    const onShortcut = (event: Event) => {
+      const detail = (event as CustomEvent<{ action: string }>).detail;
+      if (detail?.action === "bookmark-page") bookmarks.push(detail);
+    };
+    window.addEventListener("ferryx:browser-shortcut", onShortcut);
+    try {
+      render(<App />);
+      await screen.findByTestId("workspace-surface");
+      await waitFor(() => expect(native.splitRightMenuHandler).toBeTypeOf("function"));
+      act(() => { railTab("Browser").click(); });
+      act(() => {
+        native.splitRightMenuHandler?.();
+        fireEvent.keyDown(window, { key: "d", metaKey: true });
+      });
+      expect(bookmarks).toEqual([]);
+
+      act(() => { railTab("Worktrees").click(); });
+      act(() => { native.splitRightMenuHandler?.(); });
+      expect(bookmarks).toEqual([{ browserId: "wt-browser", action: "bookmark-page" }]);
+    } finally {
+      window.removeEventListener("ferryx:browser-shortcut", onShortcut);
+      workspace.storeState = terminalState;
+    }
+  });
+
+  // F_theme r3 new 1: the macOS monitor consumes app-focused Cmd+W, Cmd+T and Ctrl+Tab and sends
+  // menu events, so the DOM Browser-mode router never sees them; the menu listeners route them.
+  describe("app-focused tab menus in Browser mode", () => {
+    async function renderBrowserMode(handler: () => ((...args: never[]) => void) | null) {
+      seedStoreTab("maho-a");
+      seedStoreTab("maho-b");
+      browserStore.touch("maho-b");
+      browserStore.touch("maho-a");
+      render(<App />);
+      await screen.findByTestId("workspace-surface");
+      await waitFor(() => expect(handler()).toBeTypeOf("function"));
+      act(() => { railTab("Browser").click(); });
+      workspace.activateTab.mockClear();
+      workspace.openTab.mockClear();
+      workspace.closePane.mockClear();
+      workspace.closeTab.mockClear();
+    }
+
+    function expectWorktreeLayoutUntouched() {
+      expect(workspace.activateTab).not.toHaveBeenCalled();
+      expect(workspace.openTab).not.toHaveBeenCalled();
+      expect(workspace.closePane).not.toHaveBeenCalled();
+      expect(workspace.closeTab).not.toHaveBeenCalled();
+    }
+
+    it("menu close-tab (Cmd+W) closes the active Maho tab", async () => {
+      await renderBrowserMode(() => native.closeTabMenuHandler);
+      act(() => { native.closeTabMenuHandler?.(); });
+      await waitFor(() => expect(browserStore.getState().tabs["maho-a"]).toBeUndefined());
+      expect(browserStore.getState().tabs["maho-b"]).toBeDefined();
+      expectWorktreeLayoutUntouched();
+    });
+
+    it("menu new-terminal-tab (Cmd+T) opens the Maho new-tab Command Bar", async () => {
+      await renderBrowserMode(() => native.newTerminalMenuHandler);
+      act(() => { native.newTerminalMenuHandler?.(); });
+      expect(await screen.findByRole("dialog", { name: "Maho command bar" })).toBeInTheDocument();
+      expectWorktreeLayoutUntouched();
+    });
+
+    it("menu next-tab (Ctrl+Tab) opens the Maho tab switcher", async () => {
+      await renderBrowserMode(() => native.nextTabMenuHandler);
+      act(() => { native.nextTabMenuHandler?.(); });
+      const switcher = await screen.findByRole("dialog", { name: "Tab switcher" });
+      expect(switcher).toHaveAttribute("data-direction", "forward");
+      expectWorktreeLayoutUntouched();
+    });
+
+    it("menu prev-tab (Ctrl+Shift+Tab) opens the Maho tab switcher backwards", async () => {
+      await renderBrowserMode(() => native.prevTabMenuHandler);
+      act(() => { native.prevTabMenuHandler?.(); });
+      const switcher = await screen.findByRole("dialog", { name: "Tab switcher" });
+      expect(switcher).toHaveAttribute("data-direction", "backward");
+      expectWorktreeLayoutUntouched();
+    });
+
+    // F_theme r6 new 2: an app-focused Ctrl+PageDown opens the switcher, the same as the
+    // page-focused chord (`tab-next` from the guest), instead of stepping directly.
+    it("app-focused Ctrl+PageDown opens the Maho tab switcher", async () => {
+      await renderBrowserMode(() => native.nextTabMenuHandler);
+      act(() => { fireEvent.keyDown(window, { key: "PageDown", code: "PageDown", ctrlKey: true }); });
+      const switcher = await screen.findByRole("dialog", { name: "Tab switcher" });
+      expect(switcher).toHaveAttribute("data-direction", "forward");
+      expect(selectActiveBrowserId(browserStore.getState())).toBe("maho-a");
+      expectWorktreeLayoutUntouched();
+    });
+
+    // F_theme r4 new 2: Cmd+Shift+] / [ step to the adjacent Maho tab directly; only Ctrl+Tab
+    // opens the switcher. Seeded drawer order is maho-a, maho-b with maho-a active.
+    it("menu cycle-next/prev (Cmd+Shift+] / [) switch the Maho tab without the switcher", async () => {
+      await renderBrowserMode(() => native.cycleNextTabMenuHandler);
+      act(() => { native.cycleNextTabMenuHandler?.(); });
+      await waitFor(() => expect(selectActiveBrowserId(browserStore.getState())).toBe("maho-b"));
+      act(() => { native.cyclePrevTabMenuHandler?.(); });
+      await waitFor(() => expect(selectActiveBrowserId(browserStore.getState())).toBe("maho-a"));
+      expect(screen.queryByRole("dialog", { name: "Tab switcher" })).toBeNull();
+      expectWorktreeLayoutUntouched();
+    });
+
+    it("app-focused Cmd+Shift+] switches the Maho tab without the switcher", async () => {
+      await renderBrowserMode(() => native.cycleNextTabMenuHandler);
+      act(() => { fireEvent.keyDown(window, { key: "}", code: "BracketRight", metaKey: true, shiftKey: true }); });
+      await waitFor(() => expect(selectActiveBrowserId(browserStore.getState())).toBe("maho-b"));
+      expect(screen.queryByRole("dialog", { name: "Tab switcher" })).toBeNull();
+      expectWorktreeLayoutUntouched();
+    });
+
+    // F_theme r5 new 1 and 2: a rebound tab.next is a direct step (no switcher, which would never
+    // commit without a Control key-up), and the override replaces Cmd+Shift+] in Browser mode too.
+    it("a rebound tab.next (Cmd+Alt+Right) switches the Maho tab without the switcher", async () => {
+      localStorage.setItem(SHORTCUT_OVERRIDES_STORAGE_KEY, JSON.stringify({
+        "tab.next": { key: "ArrowRight", mod: true, alt: true },
+      }));
+      await renderBrowserMode(() => native.cycleNextTabMenuHandler);
+      act(() => { fireEvent.keyDown(window, { key: "}", code: "BracketRight", metaKey: true, shiftKey: true }); });
+      expect(selectActiveBrowserId(browserStore.getState())).toBe("maho-a");
+      act(() => { fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", metaKey: true, altKey: true }); });
+      await waitFor(() => expect(selectActiveBrowserId(browserStore.getState())).toBe("maho-b"));
+      expect(screen.queryByRole("dialog", { name: "Tab switcher" })).toBeNull();
+      expectWorktreeLayoutUntouched();
+    });
+
+    // F_theme r7 cell 2: tab.close, tab.newTerminal and browser.focusAddress are registry actions
+    // in Browser mode too, so a user override applies there and the old default stops working.
+    it("a rebound tab.close (Cmd+Alt+W) closes the Maho tab, never a worktree pane, and Cmd+W stands down", async () => {
+      localStorage.setItem(SHORTCUT_OVERRIDES_STORAGE_KEY, JSON.stringify({
+        "tab.close": { key: "w", mod: true, alt: true },
+      }));
+      await renderBrowserMode(() => native.closeTabMenuHandler);
+      act(() => { fireEvent.keyDown(window, { key: "w", code: "KeyW", metaKey: true }); });
+      expect(browserStore.getState().tabs["maho-a"]).toBeDefined();
+      act(() => { fireEvent.keyDown(window, { key: "w", code: "KeyW", metaKey: true, altKey: true }); });
+      await waitFor(() => expect(browserStore.getState().tabs["maho-a"]).toBeUndefined());
+      expect(browserStore.getState().tabs["maho-b"]).toBeDefined();
+      expectWorktreeLayoutUntouched();
+    });
+
+    it("default Cmd+T and Cmd+L open the Maho Command Bar through the registry", async () => {
+      await renderBrowserMode(() => native.newTerminalMenuHandler);
+      act(() => { fireEvent.keyDown(window, { key: "t", code: "KeyT", metaKey: true }); });
+      expect(await screen.findByRole("dialog", { name: "Maho command bar" })).toBeInTheDocument();
+      act(() => { fireEvent.keyDown(window, { key: "Escape" }); });
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Maho command bar" })).toBeNull());
+      act(() => { fireEvent.keyDown(window, { key: "l", code: "KeyL", metaKey: true }); });
+      expect(await screen.findByRole("dialog", { name: "Maho command bar" })).toBeInTheDocument();
+      expectWorktreeLayoutUntouched();
+    });
+
+    it("a rebound browser.focusAddress (Cmd+Alt+L) opens the Command Bar and Cmd+L stands down", async () => {
+      localStorage.setItem(SHORTCUT_OVERRIDES_STORAGE_KEY, JSON.stringify({
+        "browser.focusAddress": { key: "l", mod: true, alt: true },
+      }));
+      await renderBrowserMode(() => native.newTerminalMenuHandler);
+      act(() => { fireEvent.keyDown(window, { key: "l", code: "KeyL", metaKey: true }); });
+      expect(screen.queryByRole("dialog", { name: "Maho command bar" })).toBeNull();
+      act(() => { fireEvent.keyDown(window, { key: "l", code: "KeyL", metaKey: true, altKey: true }); });
+      expect(await screen.findByRole("dialog", { name: "Maho command bar" })).toBeInTheDocument();
+    });
+
+    // F_theme r8 new 2: Mod+W and Mod+T still act from inside the Command Bar's text field, as
+    // in a browser omnibox (the DOM path Windows and Linux take for an app-side input).
+    it("Cmd+W and Cmd+T from the Command Bar input act on the Maho tabs", async () => {
+      await renderBrowserMode(() => native.closeTabMenuHandler);
+      act(() => { fireEvent.keyDown(window, { key: "l", code: "KeyL", metaKey: true }); });
+      const field = await screen.findByTestId("maho-command-bar-input");
+      act(() => { fireEvent.keyDown(field, { key: "w", code: "KeyW", metaKey: true }); });
+      await waitFor(() => expect(browserStore.getState().tabs["maho-a"]).toBeUndefined());
+      act(() => { fireEvent.keyDown(screen.getByTestId("maho-command-bar-input"), { key: "t", code: "KeyT", metaKey: true }); });
+      await waitFor(() => expect(screen.getByRole("dialog", { name: "Maho command bar" })).toBeInTheDocument());
+      expectWorktreeLayoutUntouched();
+    });
+
+    // F_theme r9: only the omnibox and the Command Bar keep the tab chords inside a text field.
+    // Ctrl+W/T typed in the Create Space form or the Space rename field edit that field.
+    it("Ctrl+W and Ctrl+T in the Create Space and Space rename fields leave the Maho tabs alone", async () => {
+      await renderBrowserMode(() => native.closeTabMenuHandler);
+      const drawer = screen.getByTestId("activity-drawer-browser");
+      // The platform is pinned to macOS above, so the primary modifier must be Cmd: a Ctrl chord
+      // would never match and the test would pass with or without the fix. It is asserted here.
+      expect(isMacShortcutPlatform()).toBe(true);
+      const chord = (field: HTMLElement) => {
+        for (const key of ["w", "t"]) {
+          act(() => { fireEvent.keyDown(field, { key, code: `Key${key.toUpperCase()}`, metaKey: true }); });
+        }
+      };
+
+      act(() => { within(drawer).getByRole("button", { name: "Create Space" }).click(); });
+      chord(within(screen.getByRole("dialog", { name: "Create Space" })).getByRole("textbox", { name: "Space name" }));
+      act(() => { within(drawer).getByRole("button", { name: "Create Space" }).click(); });
+
+      act(() => { within(drawer).getAllByRole("button", { name: "Edit Space" })[0].click(); });
+      chord(within(drawer).getAllByRole("textbox", { name: "Space name" })[0]);
+
+      expect(browserStore.getState().tabs["maho-a"]).toBeDefined();
+      expect(selectActiveBrowserId(browserStore.getState())).toBe("maho-a");
+      expect(screen.queryByRole("dialog", { name: "Maho command bar" })).toBeNull();
+      expectWorktreeLayoutUntouched();
+    });
+
+    // F_theme r9: a modal over Browser mode (Settings here) owns Cmd/Ctrl+W on every path: the DOM
+    // chord from its field (Windows/Linux), the macOS menu event and a page-focused guest chord.
+    it("with Settings open, no Cmd/Ctrl+W path closes the hidden Maho tab", async () => {
+      await renderBrowserMode(() => native.closeTabMenuHandler);
+      await waitFor(() => expect(guestShortcut.listener).toBeTypeOf("function"));
+      act(() => { within(screen.getByTestId("desktop-activity-bar")).getByRole("button", { name: "Settings" }).click(); });
+      // Settings is lazy: wait for the loaded dialog's own field, not just a Settings dialog,
+      // because the Suspense fallback is also role=dialog "Settings" with no children.
+      const settingsField = await screen.findByRole("textbox", { name: "Settings search" }, { timeout: 5_000 });
+      expect(settingsField.closest('[role="dialog"][aria-label="Settings"]')).not.toBeNull();
+
+      act(() => { fireEvent.keyDown(settingsField, { key: "w", code: "KeyW", metaKey: true }); });
+      act(() => { fireEvent.keyDown(document.body, { key: "w", code: "KeyW", metaKey: true }); });
+      act(() => { native.closeTabMenuHandler?.(); });
+      act(() => { guestShortcut.listener?.({ browserId: "maho-a", action: "tab-close" }); });
+      act(() => { native.newTerminalMenuHandler?.(); });
+      act(() => { native.nextTabMenuHandler?.(); });
+
+      expect(browserStore.getState().tabs["maho-a"]).toBeDefined();
+      expect(screen.queryByRole("dialog", { name: "Maho command bar" })).toBeNull();
+      expect(screen.queryByRole("dialog", { name: "Tab switcher" })).toBeNull();
+      expectWorktreeLayoutUntouched();
+
+      // F_theme r10: the routes recover as soon as Settings closes (Cmd+, toggles it).
+      act(() => { fireEvent.keyDown(document.body, { key: ",", code: "Comma", metaKey: true }); });
+      await waitFor(() => expect(screen.queryByTestId("settings-dialog")).toBeNull());
+      act(() => { native.closeTabMenuHandler?.(); });
+      await waitFor(() => expect(browserStore.getState().tabs["maho-a"]).toBeUndefined());
+      expectWorktreeLayoutUntouched();
+    });
+
+    // F_theme r10: in-flow prompts are not modals; an approval card and the permission bar shown
+    // over Browser mode leave Cmd+W live.
+    it("Cmd+W still closes the Maho tab while non-modal prompts are on screen", async () => {
+      await renderBrowserMode(() => native.closeTabMenuHandler);
+      const prompts = document.createElement("div");
+      prompts.innerHTML = [
+        '<div role="alertdialog" data-maho-nonmodal="" aria-label="Site permission request"></div>',
+        '<div role="dialog" data-maho-nonmodal="" aria-label="Star Ferryx on GitHub"></div>',
+        '<div role="alertdialog" data-maho-nonmodal="" data-testid="browser-agent-approval"></div>',
+      ].join("");
+      document.body.appendChild(prompts);
+      try {
+        act(() => { fireEvent.keyDown(document.body, { key: "w", code: "KeyW", metaKey: true }); });
+        await waitFor(() => expect(browserStore.getState().tabs["maho-a"]).toBeUndefined());
+        expectWorktreeLayoutUntouched();
+      } finally {
+        prompts.remove();
+      }
+    });
+
+    // F_theme r7 cell 4: tab.select N in Browser mode activates the Nth Maho tab in drawer order
+    // (seeded maho-a, maho-b; maho-a active), from the app chord and from the menu.
+    it("Ctrl+2 and the tab-select menu activate Maho tab N", async () => {
+      await renderBrowserMode(() => native.selectTabMenuHandler);
+      act(() => { fireEvent.keyDown(window, { key: "2", code: "Digit2", ctrlKey: true }); });
+      await waitFor(() => expect(selectActiveBrowserId(browserStore.getState())).toBe("maho-b"));
+      act(() => { native.selectTabMenuHandler?.(1); });
+      await waitFor(() => expect(selectActiveBrowserId(browserStore.getState())).toBe("maho-a"));
+      expectWorktreeLayoutUntouched();
+    });
+
+    // F_theme r4 new 3: with a remote host active, the menu Cmd+T is not Browser mode's; it goes
+    // to handleAddTerminalTab, which refuses visibly, the same as the DOM router stands down.
+    it("menu new-terminal-tab (Cmd+T) does not open the Maho Command Bar while a remote host is active", async () => {
+      await renderBrowserMode(() => native.newTerminalMenuHandler);
+      act(() => {
+        remoteHostStore.upsertHost({
+          hostId: "remote-worker-1",
+          name: "Remote Worker 1",
+          address: "https://relay.ferryx.dev",
+          transport: "relay",
+          authStatus: "paired",
+          online: true,
+        });
+        remoteHostStore.setActiveHost("remote-worker-1");
+      });
+      await screen.findByTestId("mock-remote-host-connection");
+      act(() => { native.newTerminalMenuHandler?.(); });
+      expect(screen.queryByRole("dialog", { name: "Maho command bar" })).toBeNull();
+      expect(workspace.openTab).not.toHaveBeenCalled();
+    });
+  });
+
+  // F_theme r7 cell 3: selecting worktree N from Browser mode shows it, so the shell switches to
+  // Worktrees mode first instead of opening it behind the Maho canvas.
+  it("worktree select-by-index from Browser mode switches to Worktrees mode", async () => {
+    render(<App />);
+    await screen.findByTestId("workspace-surface");
+    await waitFor(() => expect(native.selectWorktreeMenuHandler).toBeTypeOf("function"));
+    act(() => { railTab("Browser").click(); });
+    expect(screen.getByTestId("workspace-surface")).toHaveAttribute("hidden");
+    act(() => { native.selectWorktreeMenuHandler?.(1); });
+    await waitFor(() => expect(railTab("Worktrees")).toHaveAttribute("aria-selected", "true"));
+    expect(screen.getByTestId("workspace-surface")).toBeVisible();
+
+    act(() => { railTab("Browser").click(); });
+    act(() => { fireEvent.keyDown(window, { key: "1", code: "Digit1", metaKey: true }); });
+    await waitFor(() => expect(railTab("Worktrees")).toHaveAttribute("aria-selected", "true"));
+  });
+
+  // F_theme r3 new 4: an app-focused Cmd+D bookmarks the Maho tab on screen, the same as the
+  // page-focused chord, through both the macOS monitor's menu event and the DOM chord.
+  it("bookmarks the active Maho tab on an app-focused Cmd+D in Browser mode", async () => {
+    seedStoreTab("maho-a");
+    browserStore.touch("maho-a");
+    const bookmarks: unknown[] = [];
+    const onShortcut = (event: Event) => {
+      const detail = (event as CustomEvent<{ action: string }>).detail;
+      if (detail?.action === "bookmark-page") bookmarks.push(detail);
+    };
+    window.addEventListener("ferryx:browser-shortcut", onShortcut);
+    try {
+      render(<App />);
+      await screen.findByTestId("workspace-surface");
+      await waitFor(() => expect(native.splitRightMenuHandler).toBeTypeOf("function"));
+      act(() => { railTab("Browser").click(); });
+      workspace.splitPane.mockClear();
+      act(() => {
+        native.splitRightMenuHandler?.();
+        fireEvent.keyDown(window, { key: "d", metaKey: true });
+      });
+      const mahoBookmark = { browserId: "maho-a", action: "bookmark-page" };
+      expect(bookmarks).toEqual([mahoBookmark, mahoBookmark]);
+      expect(workspace.splitPane).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("ferryx:browser-shortcut", onShortcut);
+    }
   });
 
   it("counts a live Remote Desktop session on the rail and shows the mode's drawer", async () => {

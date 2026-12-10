@@ -142,6 +142,27 @@ describe("browser settings", () => {
     expect(normalizeBrowserAddress("localhostfoo", google)).toBe("https://www.google.com/search?q=localhostfoo");
   });
 
+  it("opens single-label dev hosts with a port and IPv6 literals over http", () => {
+    const google = normalizeBrowserSettings({ ...DEFAULT_BROWSER_SETTINGS, searchEngine: "google" });
+    expect(normalizeBrowserAddress("devbox:3000", google)).toBe("http://devbox:3000");
+    expect(normalizeBrowserAddress("devbox:3000/api?x=1", google)).toBe("http://devbox:3000/api?x=1");
+    expect(normalizeBrowserAddress("[::1]:8080", google)).toBe("http://[::1]:8080");
+    expect(normalizeBrowserAddress("[::1]", google)).toBe("http://[::1]");
+    expect(normalizeBrowserAddress("[fe80::1]:8080/x", google)).toBe("http://[fe80::1]:8080/x");
+    expect(normalizeBrowserAddress("xn--bcher-kva.example", google)).toBe("https://xn--bcher-kva.example");
+  });
+
+  it("keeps bare labels, bad ports, known schemes and dangerous schemes as searches", () => {
+    const google = normalizeBrowserSettings({ ...DEFAULT_BROWSER_SETTINGS, searchEngine: "google" });
+    const search = (query: string) => `https://www.google.com/search?q=${encodeURIComponent(query)}`;
+    expect(normalizeBrowserAddress("devbox", google)).toBe(search("devbox"));
+    expect(normalizeBrowserAddress("devbox:99999", google)).toBe(search("devbox:99999"));
+    expect(normalizeBrowserAddress("devbox:abc", google)).toBe(search("devbox:abc"));
+    expect(normalizeBrowserAddress("[zz::1]:80", google)).toBe(search("[zz::1]:80"));
+    expect(normalizeBrowserAddress("tel:911", google)).toBe(search("tel:911"));
+    expect(normalizeBrowserAddress("javascript:alert(1)", google)).toBe(search("javascript:alert(1)"));
+  });
+
   it("exposes every required default zoom level", () => {
     expect(BROWSER_ZOOM_LEVELS).toEqual([75, 80, 90, 100, 110, 125, 150, 175, 200]);
     expect(normalizeBrowserSettings({ defaultZoom: 125 }).defaultZoom).toBe(125);
@@ -188,10 +209,15 @@ describe("browser settings", () => {
   });
 
   it("round-trips linkClickTarget and modifierClickTarget through save and load", () => {
-    // Set non-default values: linkClickTarget defaults to "builtin", modifierClickTarget defaults to "external"
-    saveBrowserSettings({ linkClickTarget: "external", modifierClickTarget: "builtin" });
+    // Set non-default values: both targets default to "builtin".
+    saveBrowserSettings({ linkClickTarget: "external", modifierClickTarget: "external" });
     const loaded = loadBrowserSettings();
     expect(loaded.linkClickTarget).toBe("external");
-    expect(loaded.modifierClickTarget).toBe("builtin");
+    expect(loaded.modifierClickTarget).toBe("external");
+  });
+
+  it("keeps modifier-clicked links in the built-in browser by default", () => {
+    expect(DEFAULT_BROWSER_SETTINGS.modifierClickTarget).toBe("builtin");
+    expect(loadBrowserSettings().modifierClickTarget).toBe("builtin");
   });
 });

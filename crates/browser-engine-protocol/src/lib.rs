@@ -11,7 +11,56 @@
 /// Marks an engine stdout line as a protocol event.
 pub const EVENT_PREFIX: &str = "@ferryx ";
 
+/// [`Event::Features`]: the engine runs [`Command::SessionDevtools`].
+pub const FEATURE_CDP_SESSIONS: &str = "cdp-sessions";
+/// [`Event::Features`]: the engine forwards [`FORWARDED_CDP_EVENTS`] as [`Event::DevtoolsEvent`].
+pub const FEATURE_CDP_EVENTS: &str = "cdp-events";
+/// Every feature this protocol version defines, in the order an engine announces them.
+pub const ENGINE_FEATURES: &[&str] = &[FEATURE_CDP_SESSIONS, FEATURE_CDP_EVENTS];
+
+/// The CDP events the engine forwards: child-session attach and detach (frames in other
+/// processes), the request lifecycle the agent's network log keeps, the drag data an agent drag
+/// intercepts, and calls of [`MEDIA_FALLBACK_BINDING`] (see [`is_forwarded_binding`]). Anything
+/// else stays in the engine, so a busy page cannot flood the pipe with events nobody reads.
+pub const FORWARDED_CDP_EVENTS: &[&str] = &[
+    "Target.attachedToTarget",
+    "Target.detachedFromTarget",
+    "Input.dragIntercepted",
+    "Network.requestWillBeSent",
+    "Network.responseReceived",
+    "Network.loadingFinished",
+    "Network.loadingFailed",
+    "Runtime.bindingCalled",
+];
+
+/// The page binding Ferryx's media probe calls when a Chromium tab cannot play a page's media
+/// (a codec this engine build lacks, or a refused DRM key system). The payload is the kind.
+pub const MEDIA_FALLBACK_BINDING: &str = "ferryxMediaUnsupported";
+
+/// Whether `method` is a CDP event the engine forwards ([`FORWARDED_CDP_EVENTS`]).
+pub fn is_forwarded_cdp_event(method: &str) -> bool {
+    FORWARDED_CDP_EVENTS.contains(&method)
+}
+
+/// Whether a `Runtime.bindingCalled` for the binding `name` is forwarded: only
+/// [`MEDIA_FALLBACK_BINDING`]. Every other binding (the vault's capture binding above all,
+/// whose payload carries a submitted password) stays in the engine.
+pub fn is_forwarded_binding(name: &str) -> bool {
+    name == MEDIA_FALLBACK_BINDING
+}
+
+/// A CDP session id as Chromium writes them (hex, upper case) or any other plain token: ASCII
+/// letters, digits, `-` and `_`, at most 128 bytes.
+pub fn is_cdp_session_id(session: &str) -> bool {
+    !session.is_empty()
+        && session.len() <= 128
+        && session.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 pub mod cookies;
+pub mod osr;
+
+pub use osr::{ImeAction, KeyAction, MouseAction, MouseButton};
 
 /// What a site asks to use. On the wire a comma-separated list of the names below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -164,6 +213,11 @@ pub enum Command {
     /// DevTools message API (no TCP port). `params` is a JSON object on one line; the answer
     /// is [`Event::Devtools`] with the same `id`.
     Devtools { tab: String, id: u32, method: String, params: String },
+    /// [`Command::Devtools`] sent to a flattened CDP child session of the tab (an out-of-process
+    /// iframe attached through `Target.setAutoAttach {flatten: true}`). Only an engine that
+    /// announced [`FEATURE_CDP_SESSIONS`] understands it; an older engine drops the line, so
+    /// Ferryx never sends it there. The answer is [`Event::Devtools`] with the same `id`.
+    SessionDevtools { tab: String, id: u32, session: String, method: String, params: String },
     /// Applies (then deletes) a staged cookie file, see [`cookies`]. Not tab scoped.
     ImportCookies { path: String },
     /// Password autofill: runs `script` in the tab's [`VAULT_WORLD_NAME`] isolated world of its
@@ -174,7 +228,132 @@ pub enum Command {
     /// Manages the profile's extensions through the engine's hidden `chrome://extensions`
     /// page; the answer is [`Event::Extensions`] with the same `id`. Not tab scoped.
     Extensions { id: u32, call: ExtensionCall },
+    /// Tells the engine the Ferryx theme: dark or light, and the page background to paint
+    /// before a page draws (a CSS color without spaces). `system` (the app theme is "system")
+    /// lets Chrome follow the OS scheme instead of pinning `dark`. Not tab scoped.
+    Appearance { dark: bool, system: bool, background: Option<String> },
+    /// Opens the engine's DevTools window for the tab.
+    ShowDevTools { tab: String },
+    /// Answers [`Event::Challenge`] `request`. An unknown request (already closed) is ignored.
+    AnswerChallenge { request: u64, answer: ChallengeAnswer },
+    // --- off-screen tabs (see [`osr`]); an engine started without `--ferryx-osr` ignores them ---
+    /// The device scale of the tab's pane, in thousandths (1500 = 1.5x). The pane rectangle of
+    /// `open`/`bounds` stays in pixels; the page lays out in pixels divided by this.
+    OsrScale { tab: String, scale_permille: u32 },
+    /// Ferryx no longer shows slot `slot` of the tab's buffer `generation`: the engine may
+    /// paint into it again.
+    OsrRelease { tab: String, generation: u32, slot: u32 },
+    /// Pointer input at (`x`, `y`) in page pixels (CSS pixels from the pane's top left).
+    /// `clicks` counts a multi-click for `down`/`up`; `modifiers` are [`osr::modifiers`] flags.
+    OsrMouse { tab: String, action: MouseAction, x: i32, y: i32, button: MouseButton, clicks: u32, modifiers: u32 },
+    /// A wheel or touchpad scroll by (`delta_x`, `delta_y`) page pixels at (`x`, `y`).
+    OsrWheel { tab: String, x: i32, y: i32, delta_x: i32, delta_y: i32, modifiers: u32 },
+    /// A key: `key_code` is the Windows virtual-key code (the DOM `keyCode`), `native_code` the
+    /// platform scan code or 0, `character` the UTF-16 unit it typed or 0.
+    OsrKey { tab: String, action: KeyAction, key_code: i32, native_code: i32, character: u32, modifiers: u32 },
+    /// An input-method composition step.
+    OsrIme { tab: String, action: ImeAction },
+    /// The pane gained or lost keyboard focus.
+    OsrFocus { tab: String, focused: bool },
 }
+
+/// What a page load needs the user to settle before it goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChallengeKind {
+    /// The server's certificate is not trusted.
+    Certificate,
+    /// The server asks for a user name and password (HTTP Basic, Digest, NTLM).
+    Credentials,
+    /// A proxy asks for a user name and password.
+    Proxy,
+}
+
+impl ChallengeKind {
+    fn token(self) -> &'static str {
+        match self {
+            Self::Certificate => "cert",
+            Self::Credentials => "auth",
+            Self::Proxy => "proxy",
+        }
+    }
+
+    fn parse(token: &str) -> Option<Self> {
+        match token {
+            "cert" => Some(Self::Certificate),
+            "auth" => Some(Self::Credentials),
+            "proxy" => Some(Self::Proxy),
+            _ => None,
+        }
+    }
+}
+
+/// The user's answer to [`Event::Challenge`]. Its `Debug` (and so [`Command`]'s) hides the
+/// password.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ChallengeAnswer {
+    /// Certificate: load the page this once anyway.
+    Proceed,
+    /// Either kind: stop the load.
+    Cancel,
+    Credentials { user: String, password: String },
+}
+
+impl std::fmt::Debug for ChallengeAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Proceed => f.write_str("Proceed"),
+            Self::Cancel => f.write_str("Cancel"),
+            Self::Credentials { user, .. } => {
+                f.debug_struct("Credentials").field("user", user).field("password", &"<redacted>").finish()
+            }
+        }
+    }
+}
+
+/// Why a tab's browser is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClosedReason {
+    /// The browser closed: its page called `window.close()`, a shortcut closed it.
+    #[default]
+    Page,
+    /// The engine could not create the tab's browser, or had no popup left to adopt.
+    CreateFailed,
+    /// The engine process ended without a crash, taking the tab with it. Ferryx reports this
+    /// itself; an engine never writes it.
+    EngineExited,
+}
+
+impl ClosedReason {
+    fn token(self) -> Option<&'static str> {
+        match self {
+            Self::Page => None,
+            Self::CreateFailed => Some("create-failed"),
+            Self::EngineExited => Some("engine-exited"),
+        }
+    }
+
+    /// An unknown token from a newer engine still closes the tab, as a plain close.
+    fn parse(token: &str) -> Self {
+        match token {
+            "create-failed" => Self::CreateFailed,
+            "engine-exited" => Self::EngineExited,
+            _ => Self::Page,
+        }
+    }
+}
+
+/// One tab a crashed engine had open, with the last URL Ferryx knew for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrashedTab {
+    pub tab: String,
+    pub url: String,
+}
+
+/// Marks the optional disposition field of a `popup` line; `=` cannot start a URL scheme, so
+/// an old line (URL right after the handle) never carries it.
+const POPUP_DISPOSITION_PREFIX: &str = "disposition=";
+/// Marks the optional opener field of a `popup` line, written before the disposition.
+const POPUP_OPENER_PREFIX: &str = "opener=";
 
 /// Engine to Ferryx.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,12 +362,23 @@ pub enum Event {
     Created { tab: String, handle: u64 },
     /// The engine opened a window on its own (a new tab, a popup); Ferryx answers with
     /// [`Command::Adopt`] once it made a tab for it.
-    Popup { popup: u32, handle: u64, url: String },
+    /// `disposition` is how the page asked for it (`new_foreground_tab`, `new_popup`, ...), when
+    /// the engine reports it. `opener` is the tab whose page opened it; None for windows
+    /// Chrome's own UI opened.
+    Popup { popup: u32, handle: u64, url: String, disposition: Option<String>, opener: Option<String> },
     Address { tab: String, url: String },
     Title { tab: String, title: String },
-    Loading { tab: String, loading: bool, can_go_back: bool, can_go_forward: bool },
-    /// The tab's browser closed inside the engine (the page, a shortcut, a crash).
-    Closed { tab: String },
+    /// `url` is the main frame's URL when the state changed. It is an optional trailing field:
+    /// a line from an engine that predates it (`156.2.0-ferryx.1`) parses with `None`, and an
+    /// older Ferryx reads the first four fields and ignores it.
+    Loading { tab: String, loading: bool, can_go_back: bool, can_go_forward: bool, url: Option<String> },
+    /// The tab's browser closed inside the engine (the page, a shortcut, a crash), or never
+    /// came up. `reason` is an optional trailing field: an engine that predates it writes
+    /// `closed <tab>`, which parses as [`ClosedReason::Page`], and an older Ferryx reads the tab
+    /// and ignores the rest.
+    Closed { tab: String, reason: ClosedReason },
+    /// The engine's browser process died; `tabs` are the tabs it had open.
+    Crashed { tabs: Vec<CrashedTab> },
     /// A page in `tab` asks to use `kinds`; the engine holds the request until Ferryx answers
     /// with [`Command::Permission`]. Nothing is granted without that answer.
     PermissionRequest { tab: String, request: u64, kinds: Vec<PermissionKind>, origin: String },
@@ -210,6 +400,13 @@ pub enum Event {
     /// The answer to [`Command::Devtools`]: `result` is the CDP result object on success, the
     /// CDP error object (or `{"message":...}` when the call could not be sent) otherwise.
     Devtools { tab: String, id: u32, ok: bool, result: String },
+    /// A CDP event from the tab's DevTools session (`session` `None`) or one of its flattened
+    /// child sessions. Only the methods in [`FORWARDED_CDP_EVENTS`] are forwarded, and only by an
+    /// engine that announced [`FEATURE_CDP_EVENTS`].
+    DevtoolsEvent { tab: String, session: Option<String>, method: String, params: String },
+    /// What this engine build supports beyond the base protocol, printed once before any other
+    /// event. An engine that predates it prints none, which reads as no features.
+    Features { names: Vec<String> },
     /// A login form was submitted in the tab's top frame: `payload` is the JSON that
     /// [`VAULT_CAPTURE_SCRIPT`] posted from its isolated world (`v`, `kind`, `origin`,
     /// `username`, `password`). Page script cannot reach that world's binding.
@@ -217,6 +414,39 @@ pub enum Event {
     /// The answer to [`Command::Extensions`]: `result` is one line of JSON (the extension list
     /// for [`ExtensionCall::List`]), or `{"message":...}` when `ok` is false.
     Extensions { id: u32, ok: bool, result: String },
+    /// A load in `tab` waits for the user: an untrusted certificate or a login. The engine holds
+    /// it until Ferryx answers with [`Command::AnswerChallenge`]. `host` is the server (with its
+    /// port when that is not the scheme's), `realm` the login realm, `detail` the certificate
+    /// error and subject.
+    Challenge {
+        tab: String,
+        request: u64,
+        kind: ChallengeKind,
+        host: String,
+        realm: Option<String>,
+        detail: Option<String>,
+    },
+    /// The engine dropped an unanswered challenge (its tab closed): the prompt goes.
+    ChallengeClosed { tab: String, request: u64 },
+    /// The tab's page opened a JavaScript dialog (`kind` is `alert`, `confirm`, `prompt` or
+    /// `beforeunload`), which blocks the page's script until it closes. Reported from CDP
+    /// `Page.javascriptDialogOpening`; an older Ferryx drops the unknown line.
+    DialogOpened { tab: String, kind: String, message: String },
+    /// The tab's JavaScript dialog closed (`Page.javascriptDialogClosed`).
+    DialogClosed { tab: String },
+    // --- off-screen tabs (see [`osr`]) ---
+    /// The tab paints into a new shared buffer file at `path` (under the user's runtime dir),
+    /// laid out as [`osr::BufferLayout`]. Ferryx opens and unlinks it; every slot of an earlier
+    /// generation is free again on both sides.
+    OsrBuffer { tab: String, generation: u32, width: u32, height: u32, stride: u32, slots: u32, path: String },
+    /// Slot `slot` of buffer `generation` holds a new frame; `damage` is what changed since the
+    /// frame shown before it (empty: the whole frame).
+    OsrFrame { tab: String, generation: u32, slot: u32, damage: Vec<Rect> },
+    /// The page's pointer cursor, as a CSS cursor keyword ([`osr::is_cursor_name`]).
+    OsrCursor { tab: String, cursor: String },
+    /// Where the page's text caret (or composition) is, in page pixels: Ferryx places its
+    /// input-method window there.
+    OsrCaret { tab: String, rect: Rect },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -486,6 +716,44 @@ pub fn json_string(value: &str) -> String {
     out
 }
 
+/// One space-free field that decodes back to exactly `value`: `%`, whitespace and line breaks
+/// are percent-encoded, an empty value is `-` and a value that is just `-` is `%2D`.
+fn exact_field(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '%' | ' ' | '\t' | '\r' | '\n' => out.push_str(&format!("%{:02X}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    match out.as_str() {
+        "" => "-".to_string(),
+        "-" => "%2D".to_string(),
+        _ => out,
+    }
+}
+
+/// Reverses [`exact_field`]; a broken escape or invalid UTF-8 refuses the field.
+fn parse_exact_field(field: &str) -> Option<String> {
+    if field == "-" {
+        return Some(String::new());
+    }
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = field.get(index + 1..index + 3).filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 fn one_line(text: &str) -> String {
     text.replace(['\r', '\n'], " ")
 }
@@ -572,10 +840,48 @@ impl Command {
             Self::Devtools { tab, id, method, params } => {
                 format!("devtools {tab} {id} {method} {}", one_line(params))
             }
+            Self::SessionDevtools { tab, id, session, method, params } => {
+                format!("sdevtools {tab} {id} {session} {method} {}", one_line(params))
+            }
             Self::ImportCookies { path } => format!("import-cookies {}", one_line(path)),
             Self::Fill { tab, script } => format!("fill {tab} {}", one_line(script)),
             Self::Focus { tab, address } => format!("focus {tab} {}", flag(*address)),
             Self::Extensions { id, call } => format!("extensions {id} {}", call.fields()),
+            Self::Appearance { dark, system, background } => format!(
+                "appearance {} {} {}",
+                flag(*dark),
+                token_field(background.as_deref().unwrap_or_default()),
+                flag(*system)
+            ),
+            Self::ShowDevTools { tab } => format!("showdevtools {tab}"),
+            Self::AnswerChallenge { request, answer } => match answer {
+                ChallengeAnswer::Proceed => format!("challenge {request} proceed"),
+                ChallengeAnswer::Cancel => format!("challenge {request} cancel"),
+                ChallengeAnswer::Credentials { user, password } => {
+                    format!("challenge {request} creds {} {}", exact_field(user), exact_field(password))
+                }
+            },
+            Self::OsrScale { tab, scale_permille } => format!("osr-scale {tab} {scale_permille}"),
+            Self::OsrRelease { tab, generation, slot } => format!("osr-release {tab} {generation} {slot}"),
+            Self::OsrMouse { tab, action, x, y, button, clicks, modifiers } => format!(
+                "osr-mouse {tab} {} {x} {y} {} {clicks} {modifiers}",
+                action.token(),
+                button.token()
+            ),
+            Self::OsrWheel { tab, x, y, delta_x, delta_y, modifiers } => {
+                format!("osr-wheel {tab} {x} {y} {delta_x} {delta_y} {modifiers}")
+            }
+            Self::OsrKey { tab, action, key_code, native_code, character, modifiers } => format!(
+                "osr-key {tab} {} {key_code} {native_code} {character} {modifiers}",
+                action.token()
+            ),
+            Self::OsrIme { tab, action } => match action {
+                ImeAction::Set { text, start, end } => format!("osr-ime {tab} set {start} {end} {}", exact_field(text)),
+                ImeAction::Commit { text } => format!("osr-ime {tab} commit {}", exact_field(text)),
+                ImeAction::Finish => format!("osr-ime {tab} finish"),
+                ImeAction::Cancel => format!("osr-ime {tab} cancel"),
+            },
+            Self::OsrFocus { tab, focused } => format!("osr-focus {tab} {}", flag(*focused)),
         }
     }
 
@@ -675,6 +981,19 @@ impl Command {
                     params: if params.is_empty() { "{}".to_string() } else { params.to_string() },
                 })
             }
+            "sdevtools" => {
+                let (parts, params) = fields(rest, 4)?;
+                if !is_cdp_session_id(parts[2]) {
+                    return None;
+                }
+                Some(Self::SessionDevtools {
+                    tab: parts[0].to_string(),
+                    id: parts[1].parse().ok()?,
+                    session: parts[2].to_string(),
+                    method: parts[3].to_string(),
+                    params: if params.is_empty() { "{}".to_string() } else { params.to_string() },
+                })
+            }
             "import-cookies" if !rest.is_empty() => Some(Self::ImportCookies { path: rest.to_string() }),
             "fill" => {
                 let (parts, script) = fields(rest, 1)?;
@@ -688,6 +1007,120 @@ impl Command {
                 let (parts, call) = fields(rest, 1)?;
                 Some(Self::Extensions { id: parts[0].parse().ok()?, call: ExtensionCall::parse(call)? })
             }
+            "appearance" => {
+                let (parts, tail) = fields(rest, 2)?;
+                let background = parse_token_field(parts[1]);
+                // The trailing `system` flag is optional so a line without it still parses.
+                let system = if tail.is_empty() { false } else { parse_flag(tail)? };
+                Some(Self::Appearance {
+                    dark: parse_flag(parts[0])?,
+                    system,
+                    background: (!background.is_empty()).then_some(background),
+                })
+            }
+            "showdevtools" => Some(Self::ShowDevTools { tab: tab_only(rest)? }),
+            "challenge" => {
+                let (parts, tail) = fields(rest, 2)?;
+                let request = parts[0].parse().ok()?;
+                let answer = match (parts[1], tail) {
+                    ("proceed", "") => ChallengeAnswer::Proceed,
+                    ("cancel", "") => ChallengeAnswer::Cancel,
+                    ("creds", tail) => {
+                        let (creds, rest) = fields(tail, 2)?;
+                        if !rest.is_empty() {
+                            return None;
+                        }
+                        ChallengeAnswer::Credentials {
+                            user: parse_exact_field(creds[0])?,
+                            password: parse_exact_field(creds[1])?,
+                        }
+                    }
+                    _ => return None,
+                };
+                Some(Self::AnswerChallenge { request, answer })
+            }
+            "osr-scale" => {
+                let (parts, tail) = fields(rest, 2)?;
+                let scale_permille: u32 = parts[1].parse().ok()?;
+                (tail.is_empty() && (100..=8000).contains(&scale_permille)).then_some(())?;
+                Some(Self::OsrScale { tab: parts[0].to_string(), scale_permille })
+            }
+            "osr-release" => {
+                let (parts, tail) = fields(rest, 3)?;
+                tail.is_empty().then_some(())?;
+                Some(Self::OsrRelease {
+                    tab: parts[0].to_string(),
+                    generation: parts[1].parse().ok()?,
+                    slot: parts[2].parse().ok()?,
+                })
+            }
+            "osr-mouse" => {
+                let (parts, tail) = fields(rest, 7)?;
+                tail.is_empty().then_some(())?;
+                Some(Self::OsrMouse {
+                    tab: parts[0].to_string(),
+                    action: MouseAction::parse(parts[1])?,
+                    x: parts[2].parse().ok()?,
+                    y: parts[3].parse().ok()?,
+                    button: MouseButton::parse(parts[4])?,
+                    clicks: parts[5].parse().ok()?,
+                    modifiers: parts[6].parse::<u32>().ok()? & osr::modifiers::KNOWN,
+                })
+            }
+            "osr-wheel" => {
+                let (parts, tail) = fields(rest, 6)?;
+                tail.is_empty().then_some(())?;
+                Some(Self::OsrWheel {
+                    tab: parts[0].to_string(),
+                    x: parts[1].parse().ok()?,
+                    y: parts[2].parse().ok()?,
+                    delta_x: parts[3].parse().ok()?,
+                    delta_y: parts[4].parse().ok()?,
+                    modifiers: parts[5].parse::<u32>().ok()? & osr::modifiers::KNOWN,
+                })
+            }
+            "osr-key" => {
+                let (parts, tail) = fields(rest, 6)?;
+                tail.is_empty().then_some(())?;
+                let character: u32 = parts[4].parse().ok()?;
+                (character <= 0xFFFF).then_some(())?;
+                Some(Self::OsrKey {
+                    tab: parts[0].to_string(),
+                    action: KeyAction::parse(parts[1])?,
+                    key_code: parts[2].parse().ok()?,
+                    native_code: parts[3].parse().ok()?,
+                    character,
+                    modifiers: parts[5].parse::<u32>().ok()? & osr::modifiers::KNOWN,
+                })
+            }
+            "osr-ime" => {
+                let (parts, tail) = fields(rest, 2)?;
+                let action = match parts[1] {
+                    "set" => {
+                        let (set, rest) = fields(tail, 3)?;
+                        rest.is_empty().then_some(())?;
+                        ImeAction::Set {
+                            start: set[0].parse().ok()?,
+                            end: set[1].parse().ok()?,
+                            text: parse_exact_field(set[2])?,
+                        }
+                    }
+                    "commit" => {
+                        let (commit, rest) = fields(tail, 1)?;
+                        rest.is_empty().then_some(())?;
+                        ImeAction::Commit { text: parse_exact_field(commit[0])? }
+                    }
+                    "finish" if tail.is_empty() => ImeAction::Finish,
+                    "cancel" if tail.is_empty() => ImeAction::Cancel,
+                    _ => return None,
+                };
+                Some(Self::OsrIme { tab: parts[0].to_string(), action })
+            }
+            "osr-focus" => {
+                let (parts, tail) = fields(rest, 2)?;
+                tail.is_empty().then_some(())?;
+                Some(Self::OsrFocus { tab: parts[0].to_string(), focused: parse_flag(parts[1])? })
+            }
             _ => None,
         }
     }
@@ -697,16 +1130,39 @@ impl Event {
     pub fn to_line(&self) -> String {
         let body = match self {
             Self::Created { tab, handle } => format!("created {tab} {handle}"),
-            Self::Popup { popup, handle, url } => format!("popup {popup} {handle} {}", one_line(url)),
+            Self::Popup { popup, handle, url, disposition, opener } => {
+                let mut line = format!("popup {popup} {handle} ");
+                if let Some(opener) = opener {
+                    line.push_str(&format!("{POPUP_OPENER_PREFIX}{} ", token_field(opener)));
+                }
+                if let Some(disposition) = disposition {
+                    line.push_str(&format!("{POPUP_DISPOSITION_PREFIX}{} ", token_field(disposition)));
+                }
+                line.push_str(&one_line(url));
+                line
+            }
             Self::Address { tab, url } => format!("address {tab} {}", one_line(url)),
             Self::Title { tab, title } => format!("title {tab} {}", one_line(title)),
-            Self::Loading { tab, loading, can_go_back, can_go_forward } => format!(
-                "loading {tab} {} {} {}",
-                flag(*loading),
-                flag(*can_go_back),
-                flag(*can_go_forward)
-            ),
-            Self::Closed { tab } => format!("closed {tab}"),
+            Self::Loading { tab, loading, can_go_back, can_go_forward, url } => {
+                let mut line =
+                    format!("loading {tab} {} {} {}", flag(*loading), flag(*can_go_back), flag(*can_go_forward));
+                if let Some(url) = url.as_deref().filter(|url| !url.is_empty()) {
+                    line.push(' ');
+                    line.push_str(&one_line(url));
+                }
+                line
+            }
+            Self::Closed { tab, reason } => match reason.token() {
+                Some(token) => format!("closed {tab} {token}"),
+                None => format!("closed {tab}"),
+            },
+            Self::Crashed { tabs } => {
+                let mut line = "crashed".to_string();
+                for CrashedTab { tab, url } in tabs {
+                    line.push_str(&format!(" {tab} {}", token_field(url)));
+                }
+                line
+            }
             Self::PermissionRequest { tab, request, kinds, origin } => {
                 format!("permission-request {tab} {request} {} {}", kinds_field(kinds), one_line(origin))
             }
@@ -744,8 +1200,34 @@ impl Event {
             Self::Devtools { tab, id, ok, result } => {
                 format!("devtools {tab} {id} {} {}", flag(*ok), one_line(result))
             }
+            Self::DevtoolsEvent { tab, session, method, params } => format!(
+                "devtools-event {tab} {} {method} {}",
+                session.as_deref().unwrap_or("-"),
+                one_line(params)
+            ),
+            Self::Features { names } => format!("features {}", names.join(",")),
             Self::FormSubmitted { tab, payload } => format!("form {tab} {}", one_line(payload)),
             Self::Extensions { id, ok, result } => format!("extensions {id} {} {}", flag(*ok), one_line(result)),
+            Self::Challenge { tab, request, kind, host, realm, detail } => format!(
+                "challenge {tab} {request} {} {} {} {}",
+                kind.token(),
+                exact_field(host),
+                realm.as_deref().map_or_else(|| "-".to_string(), exact_field),
+                one_line(detail.as_deref().unwrap_or_default())
+            ),
+            Self::ChallengeClosed { tab, request } => format!("challenge-closed {tab} {request}"),
+            Self::DialogOpened { tab, kind, message } => {
+                format!("dialog {tab} {} {}", exact_field(kind), one_line(message))
+            }
+            Self::DialogClosed { tab } => format!("dialog-closed {tab}"),
+            Self::OsrBuffer { tab, generation, width, height, stride, slots, path } => {
+                format!("osr-buffer {tab} {generation} {width} {height} {stride} {slots} {}", one_line(path))
+            }
+            Self::OsrFrame { tab, generation, slot, damage } => {
+                format!("osr-frame {tab} {generation} {slot} {}", osr::rects_field(damage))
+            }
+            Self::OsrCursor { tab, cursor } => format!("osr-cursor {tab} {cursor}"),
+            Self::OsrCaret { tab, rect } => format!("osr-caret {tab} {}", rect_fields(rect)),
         };
         format!("{EVENT_PREFIX}{body}")
     }
@@ -760,11 +1242,27 @@ impl Event {
                 Some(Self::Created { tab: parts[0].to_string(), handle: parts[1].parse().ok()? })
             }
             "popup" => {
-                let (parts, url) = fields(rest, 2)?;
+                let (parts, tail) = fields(rest, 2)?;
+                let (opener, tail) = match tail.strip_prefix(POPUP_OPENER_PREFIX) {
+                    Some(tagged) => {
+                        let (opener, rest) = tagged.split_once(' ').unwrap_or((tagged, ""));
+                        (Some(parse_token_field(opener)), rest)
+                    }
+                    None => (None, tail),
+                };
+                let (disposition, url) = match tail.strip_prefix(POPUP_DISPOSITION_PREFIX) {
+                    Some(tagged) => {
+                        let (disposition, url) = tagged.split_once(' ').unwrap_or((tagged, ""));
+                        (Some(parse_token_field(disposition)), url)
+                    }
+                    None => (None, tail),
+                };
                 Some(Self::Popup {
                     popup: parts[0].parse().ok()?,
                     handle: parts[1].parse().ok()?,
                     url: url.to_string(),
+                    disposition,
+                    opener,
                 })
             }
             "address" => {
@@ -776,15 +1274,31 @@ impl Event {
                 Some(Self::Title { tab: parts[0].to_string(), title: title.to_string() })
             }
             "loading" => {
-                let (parts, _) = fields(rest, 4)?;
+                let (parts, url) = fields(rest, 4)?;
                 Some(Self::Loading {
                     tab: parts[0].to_string(),
                     loading: parse_flag(parts[1])?,
                     can_go_back: parse_flag(parts[2])?,
                     can_go_forward: parse_flag(parts[3])?,
+                    url: (!url.is_empty()).then(|| url.to_string()),
                 })
             }
-            "closed" => Some(Self::Closed { tab: fields(rest, 1)?.0[0].to_string() }),
+            "closed" => {
+                let (parts, reason) = fields(rest, 1)?;
+                Some(Self::Closed { tab: parts[0].to_string(), reason: ClosedReason::parse(reason.trim()) })
+            }
+            "crashed" => {
+                let parts: Vec<&str> = rest.split(' ').filter(|part| !part.is_empty()).collect();
+                if parts.len() % 2 != 0 {
+                    return None;
+                }
+                Some(Self::Crashed {
+                    tabs: parts
+                        .chunks(2)
+                        .map(|pair| CrashedTab { tab: pair[0].to_string(), url: parse_token_field(pair[1]) })
+                        .collect(),
+                })
+            }
             "permission-request" => {
                 let (parts, origin) = fields(rest, 3)?;
                 Some(Self::PermissionRequest {
@@ -866,6 +1380,23 @@ impl Event {
                     result: result.to_string(),
                 })
             }
+            "devtools-event" => {
+                let (parts, params) = fields(rest, 3)?;
+                let session = match parts[1] {
+                    "-" => None,
+                    session if is_cdp_session_id(session) => Some(session.to_string()),
+                    _ => return None,
+                };
+                Some(Self::DevtoolsEvent {
+                    tab: parts[0].to_string(),
+                    session,
+                    method: parts[2].to_string(),
+                    params: if params.is_empty() { "{}".to_string() } else { params.to_string() },
+                })
+            }
+            "features" => Some(Self::Features {
+                names: rest.split(',').filter(|name| !name.is_empty()).map(str::to_string).collect(),
+            }),
             "form" => {
                 let (parts, payload) = fields(rest, 1)?;
                 Some(Self::FormSubmitted { tab: parts[0].to_string(), payload: payload.to_string() })
@@ -877,6 +1408,70 @@ impl Event {
                     ok: parse_flag(parts[1])?,
                     result: result.to_string(),
                 })
+            }
+            "challenge" => {
+                let (parts, detail) = fields(rest, 5)?;
+                let realm = parse_exact_field(parts[4])?;
+                Some(Self::Challenge {
+                    tab: parts[0].to_string(),
+                    request: parts[1].parse().ok()?,
+                    kind: ChallengeKind::parse(parts[2])?,
+                    host: parse_exact_field(parts[3])?,
+                    realm: (!realm.is_empty()).then_some(realm),
+                    detail: (!detail.is_empty()).then(|| detail.to_string()),
+                })
+            }
+            "challenge-closed" => {
+                let (parts, _) = fields(rest, 2)?;
+                Some(Self::ChallengeClosed { tab: parts[0].to_string(), request: parts[1].parse().ok()? })
+            }
+            "dialog" => {
+                let (parts, message) = fields(rest, 2)?;
+                Some(Self::DialogOpened {
+                    tab: parts[0].to_string(),
+                    kind: parse_exact_field(parts[1])?,
+                    message: message.to_string(),
+                })
+            }
+            "dialog-closed" => {
+                let (parts, _) = fields(rest, 1)?;
+                Some(Self::DialogClosed { tab: parts[0].to_string() })
+            }
+            "osr-buffer" => {
+                let (parts, path) = fields(rest, 6)?;
+                let (width, height, stride, slots) =
+                    (parts[2].parse().ok()?, parts[3].parse().ok()?, parts[4].parse().ok()?, parts[5].parse().ok()?);
+                osr::BufferLayout::checked(width, height, stride, slots)?;
+                (!path.is_empty()).then_some(())?;
+                Some(Self::OsrBuffer {
+                    tab: parts[0].to_string(),
+                    generation: parts[1].parse().ok()?,
+                    width,
+                    height,
+                    stride,
+                    slots,
+                    path: path.to_string(),
+                })
+            }
+            "osr-frame" => {
+                let (parts, tail) = fields(rest, 4)?;
+                tail.is_empty().then_some(())?;
+                Some(Self::OsrFrame {
+                    tab: parts[0].to_string(),
+                    generation: parts[1].parse().ok()?,
+                    slot: parts[2].parse().ok()?,
+                    damage: osr::parse_rects(parts[3])?,
+                })
+            }
+            "osr-cursor" => {
+                let (parts, tail) = fields(rest, 2)?;
+                (tail.is_empty() && osr::is_cursor_name(parts[1])).then_some(())?;
+                Some(Self::OsrCursor { tab: parts[0].to_string(), cursor: parts[1].to_string() })
+            }
+            "osr-caret" => {
+                let (parts, tail) = fields(rest, 5)?;
+                tail.is_empty().then_some(())?;
+                Some(Self::OsrCaret { tab: parts[0].to_string(), rect: parse_rect(&parts[1..5])? })
             }
             _ => None,
         }
@@ -920,9 +1515,25 @@ mod tests {
                 method: "Runtime.evaluate".into(),
                 params: r#"{"expression":"document.title + ' x'","returnByValue":true}"#.into(),
             },
+            Command::SessionDevtools {
+                tab: tab.clone(),
+                id: 43,
+                session: "8E3C0D4F9A2B".into(),
+                method: "Runtime.evaluate".into(),
+                params: r#"{"expression":"1","contextId":7}"#.into(),
+            },
             Command::ImportCookies { path: "/data/browser-cef/default/ferryx import.tsv".into() },
             Command::Focus { tab: tab.clone(), address: true },
             Command::Focus { tab: tab.clone(), address: false },
+            Command::Appearance { dark: true, system: false, background: Some("#1e1e1e".into()) },
+            Command::Appearance { dark: false, system: true, background: None },
+            Command::ShowDevTools { tab: tab.clone() },
+            Command::AnswerChallenge { request: u64::MAX, answer: ChallengeAnswer::Proceed },
+            Command::AnswerChallenge { request: 0, answer: ChallengeAnswer::Cancel },
+            Command::AnswerChallenge {
+                request: 9,
+                answer: ChallengeAnswer::Credentials { user: "me@corp".into(), password: "hunter2".into() },
+            },
         ];
         for command in commands {
             assert_eq!(Command::parse(&command.to_line()), Some(command));
@@ -930,14 +1541,99 @@ mod tests {
     }
 
     #[test]
+    fn a_challenge_answer_debug_hides_the_password() {
+        let answer = ChallengeAnswer::Credentials { user: "me@corp".into(), password: "hunter2".into() };
+        let command = Command::AnswerChallenge { request: 9, answer: answer.clone() };
+        for debug in [format!("{answer:?}"), format!("{command:?}"), format!("{command:#?}")] {
+            assert!(!debug.contains("hunter2"), "{debug}");
+            assert!(debug.contains("me@corp"), "{debug}");
+        }
+    }
+
+    #[test]
+    fn an_appearance_line_without_the_system_flag_still_parses() {
+        assert_eq!(
+            Command::parse("appearance 1 #1e1e1e"),
+            Some(Command::Appearance { dark: true, system: false, background: Some("#1e1e1e".into()) })
+        );
+        assert_eq!(Command::parse("appearance 1 - x"), None);
+    }
+
+    #[test]
+    fn credentials_with_spaces_percent_signs_and_line_breaks_survive() {
+        let tricky = [
+            ("DOMAIN\\me you", "100% sure\nreally\r\n"),
+            ("", ""),
+            ("-", "%2D"),
+            (" ", "\t"),
+            ("élève", "密碼 %zz"),
+        ];
+        for (user, password) in tricky {
+            let command = Command::AnswerChallenge {
+                request: 3,
+                answer: ChallengeAnswer::Credentials { user: user.into(), password: password.into() },
+            };
+            let line = command.to_line();
+            assert!(!line.contains(['\n', '\r']), "{line:?}");
+            assert_eq!(Command::parse(&line), Some(command));
+        }
+    }
+
+    #[test]
+    fn challenge_lines_with_a_bad_kind_or_action_are_refused() {
+        assert_eq!(Event::parse("@ferryx challenge b1 4 telepathy a.test - "), None);
+        assert_eq!(Event::parse("@ferryx challenge b1 x cert a.test - "), None);
+        assert_eq!(Event::parse("@ferryx challenge b1 4 auth a.test %zz "), None);
+        assert_eq!(Event::parse("@ferryx challenge b1 4 auth"), None);
+        assert_eq!(Event::parse("@ferryx challenge-closed b1 x"), None);
+        assert_eq!(Command::parse("challenge 4 maybe"), None);
+        assert_eq!(Command::parse("challenge x proceed"), None);
+        assert_eq!(Command::parse("challenge 4 proceed now"), None);
+        assert_eq!(Command::parse("challenge 4 creds onlyuser"), None);
+        assert_eq!(Command::parse("challenge 4 creds a b c"), None);
+        assert_eq!(Command::parse("challenge 4 creds a%2 b"), None);
+        assert_eq!(Command::parse("challenge 4 creds a %FF"), None);
+        assert_eq!(Command::parse("challenge 4 creds a %+1"), None);
+    }
+
+    #[test]
     fn every_event_survives_a_round_trip() {
         let tab = "b1".to_string();
         let events = [
             Event::Created { tab: tab.clone(), handle: 132_456 },
-            Event::Popup { popup: 3, handle: 0, url: "chrome://newtab/".into() },
+            Event::Popup { popup: 3, handle: 0, url: "chrome://newtab/".into(), disposition: None, opener: None },
+            Event::Popup {
+                popup: 4,
+                handle: 9,
+                url: "https://a.test/x".into(),
+                disposition: Some("new_background_tab".into()),
+                opener: None,
+            },
+            Event::Popup {
+                popup: 5,
+                handle: 9,
+                url: "https://a.test/y".into(),
+                disposition: Some("new_popup".into()),
+                opener: Some("b1".into()),
+            },
+            Event::Popup { popup: 6, handle: 0, url: "https://a.test/z".into(), disposition: None, opener: Some("b2".into()) },
+            Event::Crashed { tabs: Vec::new() },
+            Event::Crashed {
+                tabs: vec![
+                    CrashedTab { tab: "b1".into(), url: "https://a.test/".into() },
+                    CrashedTab { tab: "b2".into(), url: String::new() },
+                ],
+            },
             Event::Address { tab: tab.clone(), url: "https://a.test/".into() },
             Event::Title { tab: tab.clone(), title: "Inbox (3) - mail".into() },
-            Event::Loading { tab: tab.clone(), loading: false, can_go_back: true, can_go_forward: false },
+            Event::Loading { tab: tab.clone(), loading: false, can_go_back: true, can_go_forward: false, url: None },
+            Event::Loading {
+                tab: tab.clone(),
+                loading: true,
+                can_go_back: false,
+                can_go_forward: false,
+                url: Some("https://a.test/a b?q=1".into()),
+            },
             Event::PermissionRequest {
                 tab: tab.clone(),
                 request: 42,
@@ -959,11 +1655,90 @@ mod tests {
                 result: r#"{"result":{"type":"string","value":"a b"}}"#.into(),
             },
             Event::Devtools { tab: tab.clone(), id: 10, ok: false, result: r#"{"message":"no browser"}"#.into() },
-            Event::Closed { tab },
+            Event::DevtoolsEvent {
+                tab: tab.clone(),
+                session: None,
+                method: "Network.requestWillBeSent".into(),
+                params: r#"{"requestId":"1.2","request":{"url":"https://a.test/x y"}}"#.into(),
+            },
+            Event::DevtoolsEvent {
+                tab: tab.clone(),
+                session: Some("A1B2C3".into()),
+                method: "Target.attachedToTarget".into(),
+                params: r#"{"sessionId":"D4","targetInfo":{"type":"iframe"}}"#.into(),
+            },
+            Event::Features { names: ENGINE_FEATURES.iter().map(|name| name.to_string()).collect() },
+            Event::Features { names: Vec::new() },
+            Event::Challenge {
+                tab: tab.clone(),
+                request: 5,
+                kind: ChallengeKind::Certificate,
+                host: "self-signed.badssl.com".into(),
+                realm: None,
+                detail: Some("ERR_CERT_AUTHORITY_INVALID; self-signed.badssl.com".into()),
+            },
+            Event::Challenge {
+                tab: tab.clone(),
+                request: 6,
+                kind: ChallengeKind::Credentials,
+                host: "intranet.test:8080".into(),
+                realm: Some("Staff only, 100% private".into()),
+                detail: None,
+            },
+            Event::Challenge {
+                tab: tab.clone(),
+                request: 7,
+                kind: ChallengeKind::Proxy,
+                host: "proxy.corp:3128".into(),
+                realm: Some("-".into()),
+                detail: None,
+            },
+            Event::ChallengeClosed { tab: tab.clone(), request: 7 },
+            Event::DialogOpened { tab: tab.clone(), kind: "confirm".into(), message: "Leave this page? 100% sure".into() },
+            Event::DialogOpened { tab: tab.clone(), kind: "alert".into(), message: String::new() },
+            Event::DialogClosed { tab: tab.clone() },
+            Event::Closed { tab: tab.clone(), reason: ClosedReason::CreateFailed },
+            Event::Closed { tab: tab.clone(), reason: ClosedReason::EngineExited },
+            Event::Closed { tab, reason: ClosedReason::Page },
         ];
         for event in events {
             assert_eq!(Event::parse(&event.to_line()), Some(event));
         }
+    }
+
+    /// R6: a loading line from engine `156.2.0-ferryx.1` (no URL) still parses, and the new
+    /// line keeps the four fields an older Ferryx parser reads first.
+    #[test]
+    fn a_loading_line_carries_the_main_frame_url_and_old_lines_still_parse() {
+        assert_eq!(
+            Event::parse("@ferryx loading b1 0 1 0"),
+            Some(Event::Loading { tab: "b1".into(), loading: false, can_go_back: true, can_go_forward: false, url: None })
+        );
+        let event = Event::Loading {
+            tab: "b1".into(),
+            loading: false,
+            can_go_back: true,
+            can_go_forward: false,
+            url: Some("https://a.test/next".into()),
+        };
+        assert_eq!(event.to_line(), "@ferryx loading b1 0 1 0 https://a.test/next");
+        assert_eq!(Event::parse(&event.to_line()), Some(event));
+    }
+
+    /// A closed line from an engine that predates the reason is a plain close, a plain close
+    /// still writes the old line, and an unknown reason from a newer engine closes the tab.
+    #[test]
+    fn a_closed_line_carries_why_and_old_lines_still_parse() {
+        assert_eq!(Event::parse("@ferryx closed b1"), Some(Event::Closed { tab: "b1".into(), reason: ClosedReason::Page }));
+        assert_eq!(Event::Closed { tab: "b1".into(), reason: ClosedReason::Page }.to_line(), "@ferryx closed b1");
+        assert_eq!(
+            Event::Closed { tab: "b1".into(), reason: ClosedReason::CreateFailed }.to_line(),
+            "@ferryx closed b1 create-failed"
+        );
+        assert_eq!(
+            Event::parse("@ferryx closed b1 future-reason"),
+            Some(Event::Closed { tab: "b1".into(), reason: ClosedReason::Page })
+        );
     }
 
     #[test]
@@ -991,13 +1766,20 @@ mod tests {
         assert_eq!(Command::parse("permission x 1"), None);
         assert_eq!(Event::parse("@ferryx permission-request b1 7 camera,teleport https://a.test"), None);
         assert_eq!(Event::parse("@ferryx media-access b1 1"), None);
+        assert_eq!(Event::parse("@ferryx crashed b1"), None);
+        assert_eq!(Command::parse("appearance maybe -"), None);
+        assert_eq!(Command::parse("showdevtools"), None);
+        assert_eq!(
+            Event::parse("@ferryx popup 1 0 https://a.test/"),
+            Some(Event::Popup { popup: 1, handle: 0, url: "https://a.test/".into(), disposition: None, opener: None })
+        );
     }
 
     #[test]
     fn a_crlf_line_from_a_windows_pipe_parses() {
         assert_eq!(
             Event::parse("@ferryx closed b1\r\n"),
-            Some(Event::Closed { tab: "b1".into() })
+            Some(Event::Closed { tab: "b1".into(), reason: ClosedReason::Page })
         );
         assert_eq!(Command::parse("hide b1\r"), Some(Command::Hide { tab: "b1".into() }));
     }
@@ -1138,6 +1920,30 @@ mod tests {
     }
 
     #[test]
+    fn session_calls_and_events_refuse_a_session_id_that_is_not_a_plain_token() {
+        assert_eq!(
+            Command::parse("sdevtools b1 3 S-1 Page.getFrameTree"),
+            Some(Command::SessionDevtools {
+                tab: "b1".into(),
+                id: 3,
+                session: "S-1".into(),
+                method: "Page.getFrameTree".into(),
+                params: "{}".into(),
+            })
+        );
+        assert_eq!(Command::parse(r#"sdevtools b1 3 a"b Page.enable {}"#), None);
+        assert_eq!(Event::parse(r#"@ferryx devtools-event b1 {x} Network.loadingFinished {}"#), None);
+        assert!(!is_cdp_session_id(&"a".repeat(129)));
+        assert!(is_forwarded_cdp_event("Network.responseReceived"));
+        assert!(!is_forwarded_cdp_event("Network.dataReceived"));
+        assert!(!is_forwarded_cdp_event("Runtime.consoleAPICalled"));
+        assert!(is_forwarded_binding(MEDIA_FALLBACK_BINDING));
+        assert!(!is_forwarded_binding(VAULT_BINDING_NAME));
+        // An engine that predates features prints none; an empty line is no features.
+        assert_eq!(Event::parse("@ferryx features"), Some(Event::Features { names: Vec::new() }));
+    }
+
+    #[test]
     fn vault_fill_and_form_lines_round_trip_on_one_line() {
         let fill = Command::Fill { tab: "b1".into(), script: "(() => { return 'a b'; })()".into() };
         assert_eq!(Command::parse(&fill.to_line()), Some(fill));
@@ -1215,5 +2021,109 @@ mod tests {
         assert_eq!(Command::parse("extensions 1"), None);
         assert_eq!(Event::parse("@ferryx extensions 1 2 []"), None);
         assert_eq!(Event::parse("@ferryx extensions x 1 []"), None);
+    }
+
+    #[test]
+    fn off_screen_commands_survive_a_round_trip() {
+        let tab = "osr-1".to_string();
+        let commands = [
+            Command::OsrScale { tab: tab.clone(), scale_permille: 1250 },
+            Command::OsrRelease { tab: tab.clone(), generation: 3, slot: 2 },
+            Command::OsrMouse {
+                tab: tab.clone(),
+                action: MouseAction::Down,
+                x: -3,
+                y: 40,
+                button: MouseButton::Left,
+                clicks: 2,
+                modifiers: osr::modifiers::SHIFT | osr::modifiers::LEFT_BUTTON,
+            },
+            Command::OsrMouse { tab: tab.clone(), action: MouseAction::Leave, x: 0, y: 0, button: MouseButton::None, clicks: 0, modifiers: 0 },
+            Command::OsrWheel { tab: tab.clone(), x: 10, y: 20, delta_x: 0, delta_y: -120, modifiers: osr::modifiers::CONTROL },
+            Command::OsrKey { tab: tab.clone(), action: KeyAction::Down, key_code: 13, native_code: 36, character: 13, modifiers: 0 },
+            Command::OsrKey { tab: tab.clone(), action: KeyAction::Char, key_code: 0, native_code: 0, character: 0xAC00, modifiers: 0 },
+            Command::OsrIme { tab: tab.clone(), action: ImeAction::Set { text: "한 글 ".into(), start: 1, end: 3 } },
+            Command::OsrIme { tab: tab.clone(), action: ImeAction::Set { text: String::new(), start: 0, end: 0 } },
+            Command::OsrIme { tab: tab.clone(), action: ImeAction::Commit { text: "100% done".into() } },
+            Command::OsrIme { tab: tab.clone(), action: ImeAction::Finish },
+            Command::OsrIme { tab: tab.clone(), action: ImeAction::Cancel },
+            Command::OsrFocus { tab: tab.clone(), focused: true },
+            Command::OsrFocus { tab, focused: false },
+        ];
+        for command in commands {
+            assert_eq!(Command::parse(&command.to_line()), Some(command));
+        }
+    }
+
+    #[test]
+    fn malformed_off_screen_commands_are_refused() {
+        for line in [
+            "osr-scale t 0",
+            "osr-scale t 99999",
+            "osr-scale t 1000 x",
+            "osr-release t 1",
+            "osr-mouse t hover 1 2 left 1 0",
+            "osr-mouse t down 1 2 thumb 1 0",
+            "osr-mouse t down 1 2 left 1",
+            "osr-wheel t 1 2 3 4",
+            "osr-key t press 1 2 3 0",
+            "osr-key t char 0 0 70000 0",
+            "osr-ime t set 1 2",
+            "osr-ime t commit a b",
+            "osr-ime t finish now",
+            "osr-ime t abort",
+            "osr-focus t 2",
+        ] {
+            assert_eq!(Command::parse(line), None, "{line:?}");
+        }
+        // Unknown modifier bits from the wire are dropped, not passed to CEF.
+        assert_eq!(
+            Command::parse("osr-wheel t 1 2 3 4 4294967295"),
+            Some(Command::OsrWheel { tab: "t".into(), x: 1, y: 2, delta_x: 3, delta_y: 4, modifiers: osr::modifiers::KNOWN })
+        );
+    }
+
+    #[test]
+    fn off_screen_events_survive_a_round_trip() {
+        let tab = "osr-1".to_string();
+        let events = [
+            Event::OsrBuffer {
+                tab: tab.clone(),
+                generation: 7,
+                width: 1280,
+                height: 720,
+                stride: 5120,
+                slots: osr::SLOT_COUNT,
+                path: "/run/user/1000/ferryx-osr-41 a".into(),
+            },
+            Event::OsrFrame { tab: tab.clone(), generation: 7, slot: 1, damage: vec![] },
+            Event::OsrFrame {
+                tab: tab.clone(),
+                generation: 7,
+                slot: 0,
+                damage: vec![Rect { x: 0, y: 0, width: 10, height: 10 }, Rect { x: 40, y: 2, width: 1, height: 1 }],
+            },
+            Event::OsrCursor { tab: tab.clone(), cursor: "ew-resize".into() },
+            Event::OsrCaret { tab, rect: Rect { x: 4, y: 90, width: 1, height: 18 } },
+        ];
+        for event in events {
+            assert_eq!(Event::parse(&event.to_line()), Some(event));
+        }
+    }
+
+    #[test]
+    fn malformed_off_screen_events_are_refused() {
+        for line in [
+            // A stride shorter than a row, an empty frame, no path.
+            "@ferryx osr-buffer t 1 100 100 399 3 /run/x",
+            "@ferryx osr-buffer t 1 0 100 400 3 /run/x",
+            "@ferryx osr-buffer t 1 100 100 400 3",
+            "@ferryx osr-frame t 1 0 1,2,3",
+            "@ferryx osr-frame t 1 0 - extra",
+            "@ferryx osr-cursor t url(evil)",
+            "@ferryx osr-caret t 1 2 3",
+        ] {
+            assert_eq!(Event::parse(line), None, "{line:?}");
+        }
     }
 }

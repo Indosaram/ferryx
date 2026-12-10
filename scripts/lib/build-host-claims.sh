@@ -2,6 +2,9 @@
 # Claim file: $FERRYX_BUILD_LOCKDIR/<host>, default /tmp/ferryx-build-host-locks.
 #   pid <pid>
 #   until <epoch>
+# A host with `slots=<n>` in the roster takes up to n claims: slot 1 keeps the bare
+# <host> name an older picker reads, slot k>1 is <host>@<k>. Every slot is its own
+# claim with its own guard, so each guarantee below holds per slot.
 # Two atomic operations carry every guarantee here: ln(1) installs a claim only
 # when the name is free, and mv(1) takes an existing claim out of the way in one
 # step. Neither makes a host exclusive; both keep this code from deleting a claim
@@ -31,11 +34,12 @@ fx_pid_alive() {
 
 # Roster field parsing shared by the picker. A roster line is
 #   <name> <transport> <target> [<free-disk-gb> [<free-ram-gb>]] [priority=<n>]
-# Bare numbers take the two floors positionally; `priority=<n>` may appear
-# anywhere in the tail. fx_roster_fields sets MD/MR/PRIO/FLOORS in the caller.
+# Bare numbers take the two floors positionally; `priority=<n>` and `slots=<n>`
+# may appear anywhere in the tail. fx_roster_fields sets MD/MR/PRIO/SLOTS/FLOORS in
+# the caller. SLOTS is how many builds the host takes at once, 1 unless set to n>=1.
 fx_roster_fields() {
   local tok
-  MD=${MIN_DISK_GB:-15}; MR=${MIN_FREE_GB:-8}; PRIO=0; FLOORS=0
+  MD=${MIN_DISK_GB:-15}; MR=${MIN_FREE_GB:-8}; PRIO=0; SLOTS=1; FLOORS=0
   for tok in "$@"; do
     case "$tok" in
       '')
@@ -43,6 +47,10 @@ fx_roster_fields() {
       priority=*)
         PRIO=${tok#priority=}
         case "$PRIO" in ''|*[!0-9]*) PRIO=0 ;; esac
+        ;;
+      slots=*)
+        SLOTS=${tok#slots=}
+        case "$SLOTS" in ''|0*|*[!0-9]*) SLOTS=1 ;; esac
         ;;
       *[!0-9]*)
         ;;
@@ -71,6 +79,95 @@ fx_valid_host() {
     *.) return 1 ;;
   esac
   return 0
+}
+
+# A claim name is a valid host for slot 1 or <host>@<k> for slot k>1. The slot is
+# plain decimal with no leading zero and never 1, so every slot has exactly one
+# name; `@` is outside the host alphabet, so a host part cannot smuggle a second one.
+fx_valid_claim() {
+  local n=${1:-} slot
+  case "$n" in
+    *@*)
+      slot=${n##*@}; n=${n%@*}
+      case "$slot" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+      ;;
+  esac
+  fx_valid_host "$n"
+}
+
+# fx_claim_slot_name <host> <k> -> the claim name of slot k.
+fx_claim_slot_name() {
+  if [ "${2:-1}" = 1 ]; then printf '%s\n' "$1"; else printf '%s@%s\n' "$1" "$2"; fi
+}
+
+# fx_claim_names <host> -> the claim names present for that host, slot 1 first. Read
+# from the lock directory rather than the roster, so a release finds a slot whatever
+# the roster says now.
+fx_claim_names() {
+  local host=${1:-} dir f n
+  fx_valid_host "$host" || return 1
+  dir=$(fx_lockdir)
+  for f in "$dir/$host" "$dir/$host"@*; do
+    [ -e "$f" ] || continue
+    n=${f##*/}
+    fx_valid_claim "$n" && printf '%s\n' "$n"
+  done
+  return 0
+}
+
+# fx_slot_lease_epoch <epoch> <slot> <slots> -> the first epoch at or after <epoch>
+# congruent to slot-1 modulo slots. A lease's epoch is its release token, so two live
+# leases on one host must never share one: each slot owns a residue, which keeps
+# them apart without any coordination between acquirers. A single-slot host keeps
+# <epoch> exactly. (Changing a host's slot count while leases are live can break
+# the residue pattern until those leases end.)
+fx_slot_lease_epoch() {
+  local e=$1 k=$2 n=$3
+  [ "$n" -gt 1 ] || { printf '%s\n' "$e"; return 0; }
+  printf '%s\n' $(( e + ((k - 1 - e % n) % n + n) % n ))
+}
+
+# fx_claim_find_owned <host> <pid> -> the name of the slot that pid's claim holds.
+fx_claim_find_owned() {
+  local host=${1:-} owner=${2:-} n dir
+  dir=$(fx_lockdir)
+  for n in $(fx_claim_names "$host"); do
+    fx_claim_owned_file "$dir/$n" "$owner" && { printf '%s\n' "$n"; return 0; }
+  done
+  return 1
+}
+
+# fx_claim_release_host <host> <owner-pid|-> [lease-epoch] -> as fx_claim_release.
+# Finds the caller's own slot - the pid claim naming <owner>, or the exact lease
+# <lease-epoch> - and releases that one through fx_claim_release, which re-checks it
+# under its guard. When no slot is the caller's, every present slot goes through
+# the ownerless rules instead (only an expired lease is cleared), and a held slot
+# makes the result 5. On a single-slot host that is exactly fx_claim_release <host>.
+fx_claim_release_host() {
+  local host=${1:-} owner=${2:-} lease=${3:-} dir names n r rc=0
+  fx_valid_host "$host" || return 1
+  case "$owner" in -) owner= ;; esac
+  case "$lease" in ''|*[!0-9]*) lease= ;; esac
+  names=$(fx_claim_names "$host")
+  dir=$(fx_lockdir)
+  for n in $names; do
+    if [ -n "$owner" ]; then
+      fx_claim_owned_file "$dir/$n" "$owner" || continue
+    else
+      [ -n "$lease" ] && fx_claim_lease_is "$dir/$n" "$lease" || continue
+    fi
+    fx_claim_release "$n" "${owner:--}" "$lease"
+    return
+  done
+  for n in $names; do
+    r=0; fx_claim_release "$n" "${owner:--}" "$lease" || r=$?
+    case "$r" in
+      0) ;;
+      5) [ "$rc" = 1 ] || rc=5 ;;
+      *) rc=1 ;;
+    esac
+  done
+  return "$rc"
 }
 
 # fx_claim_age <path> -> seconds since the claim was last written; 1 if unknown.
@@ -139,7 +236,7 @@ fx_guard_pid() {
 # while a guard left by a dead pid is taken over so a crash cannot wedge the host.
 fx_claim_guard() {
   local host=${1:-} dir g tmp pid age i=0
-  fx_valid_host "$host" || return 1
+  fx_valid_claim "$host" || return 1
   dir=$(fx_lockdir); g=$dir/.$host.guard
   mkdir -p "$dir" 2>/dev/null || return 1
   while [ "$i" -lt 4 ]; do
@@ -251,7 +348,7 @@ fx_claim_unguard() {
 # a claim name anywhere in this file.
 fx_claim_detach() {
   local host=${1:-} check=${2:-} arg=${3:-} dir f tomb
-  fx_valid_host "$host" || return 2
+  fx_valid_claim "$host" || return 2
   [ -n "$check" ] || return 2
   dir=$(fx_lockdir); f=$dir/$host
   [ -f "$f" ] || return 1
@@ -332,7 +429,7 @@ fx_claim_install() {
 # so it cannot drop a claim a concurrent acquirer installed in the same instant.
 fx_claim_acquire() {
   local host=${1:-} payload=${2:-} dir f attempt=0 drc=0 irc=0
-  fx_valid_host "$host" || return 1
+  fx_valid_claim "$host" || return 1
   dir=$(fx_lockdir); mkdir -p "$dir" 2>/dev/null || return 1
   f=$dir/$host
   while [ "$attempt" -lt 4 ]; do
@@ -362,7 +459,7 @@ fx_claim_acquire() {
 # longer this pid's is left exactly as it is.
 fx_claim_renew() {
   local host=${1:-} owner=${2:-} payload=${3:-} dir f tmp rc=1
-  fx_valid_host "$host" || return 1
+  fx_valid_claim "$host" || return 1
   [ -n "$owner" ] || return 1
   dir=$(fx_lockdir); f=$dir/$host
   fx_claim_owned_file "$f" "$owner" || return 1
@@ -392,7 +489,7 @@ fx_claim_renew() {
 # own.
 fx_claim_release() {
   local host=${1:-} owner=${2:-} lease=${3:-} dir f drc=0
-  fx_valid_host "$host" || return 1
+  fx_valid_claim "$host" || return 1
   dir=$(fx_lockdir); f=$dir/$host
   case "$owner" in -|'') owner= ;; esac
   case "$lease" in ''|*[!0-9]*) lease= ;; esac
@@ -439,7 +536,7 @@ fx_marker_status() {
 # A legacy picker can overwrite a claim between acquisition and first use.
 fx_claim_owned_by() {
   local host=${1:-} owner=${2:-} f kind val
-  fx_valid_host "$host" || return 1
+  fx_valid_claim "$host" || return 1
   [ -n "$owner" ] || return 1
   f=$(fx_lockdir)/$host
   [ -f "$f" ] && [ -r "$f" ] || return 1

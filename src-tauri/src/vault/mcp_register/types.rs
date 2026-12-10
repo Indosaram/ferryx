@@ -14,6 +14,18 @@ pub const MCP_SERVER_NAME: &str = "ferryx-vault";
 /// Subcommand arguments passed to `ferryx-cli`.
 pub const MCP_ARGS: [&str; 2] = ["vault", "mcp"];
 
+/// One stdio MCP server `ferryx-cli` serves: the key it is registered under and the
+/// `ferryx-cli` arguments that start it. An entry is Ferryx-owned only when it has exactly this
+/// shape, so each server is installed, recognized and removed independently of the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpServerSpec {
+    pub name: &'static str,
+    pub args: &'static [&'static str],
+}
+
+/// `ferryx-cli vault mcp`, registered as `ferryx-vault`.
+pub const VAULT_SERVER: McpServerSpec = McpServerSpec { name: MCP_SERVER_NAME, args: &MCP_ARGS };
+
 /// Agents Ferryx detects and runs but has no safe MCP registration path for.
 ///
 /// They are listed explicitly rather than omitted: the settings surface must be able to say "this
@@ -79,36 +91,19 @@ impl McpAgent {
         }
     }
 
-    pub(crate) fn cli_add_spec(self, cli_path: &str) -> Option<(&'static str, Vec<String>)> {
-        match self {
-            Self::Claude => Some((
+    pub(crate) fn cli_add_spec(self, server: McpServerSpec, cli_path: &str) -> Option<(&'static str, Vec<String>)> {
+        let (program, mut args): (&'static str, Vec<String>) = match self {
+            Self::Claude => (
                 "claude",
-                vec![
-                    "mcp".into(),
-                    "add".into(),
-                    "--scope".into(),
-                    "user".into(),
-                    MCP_SERVER_NAME.into(),
-                    "--".into(),
-                    cli_path.to_owned(),
-                    MCP_ARGS[0].into(),
-                    MCP_ARGS[1].into(),
-                ],
-            )),
-            Self::Codex => Some((
-                "codex",
-                vec![
-                    "mcp".into(),
-                    "add".into(),
-                    MCP_SERVER_NAME.into(),
-                    "--".into(),
-                    cli_path.to_owned(),
-                    MCP_ARGS[0].into(),
-                    MCP_ARGS[1].into(),
-                ],
-            )),
-            Self::OpenCode | Self::Mhc => None,
-        }
+                vec!["mcp".into(), "add".into(), "--scope".into(), "user".into(), server.name.into()],
+            ),
+            Self::Codex => ("codex", vec!["mcp".into(), "add".into(), server.name.into()]),
+            Self::OpenCode | Self::Mhc => return None,
+        };
+        args.push("--".into());
+        args.push(cli_path.to_owned());
+        args.extend(server.args.iter().map(|arg| (*arg).to_owned()));
+        Some((program, args))
     }
 }
 
@@ -225,10 +220,10 @@ pub enum McpRegisterError {
     #[error("agent MCP config at {} is unparsable: {detail}", path.display())]
     ConfigUnparsable { path: PathBuf, detail: String },
     #[error(
-        "agent {agent} already has a user-managed \"{MCP_SERVER_NAME}\" entry in {}",
+        "agent {agent} already has a user-managed \"{server}\" entry in {}",
         path.display()
     )]
-    NameTaken { agent: McpAgent, path: PathBuf },
+    NameTaken { agent: McpAgent, server: &'static str, path: PathBuf },
     #[error("could not determine user home directory")]
     HomeUnavailable,
     #[error("agent CLI `{program}` failed (exit {status:?}): {stderr}")]
@@ -267,9 +262,9 @@ impl McpRegisterError {
                 "path": path.to_string_lossy(),
                 "detail": detail,
             }),
-            Self::NameTaken { agent, path } => json!({
+            Self::NameTaken { agent, server, path } => json!({
                 "agent": agent.as_str(),
-                "serverName": MCP_SERVER_NAME,
+                "serverName": server,
                 "path": path.to_string_lossy(),
             }),
             Self::HomeUnavailable => json!({}),

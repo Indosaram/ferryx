@@ -11,6 +11,10 @@ const browserMocks = vi.hoisted(() => ({
   closeBrowser: vi.fn(async () => undefined),
   onBrowserShortcutRequested: vi.fn(async () => () => undefined),
   onBrowserDownloadRequested: vi.fn(async () => () => undefined),
+  onBrowserChallenge: vi.fn(async () => () => undefined),
+  onBrowserChallengeClosed: vi.fn(async () => () => undefined),
+  onBrowserStateChanged: vi.fn(async () => () => undefined),
+  onBrowserEngineCrashed: vi.fn(async () => () => undefined),
   onBrowserDownloadUpdated: vi.fn(async () => () => undefined),
   extractBrowserErrorCode: vi.fn((err: unknown) => String((err as { code?: unknown })?.code ?? "UNKNOWN_ERROR")),
 }));

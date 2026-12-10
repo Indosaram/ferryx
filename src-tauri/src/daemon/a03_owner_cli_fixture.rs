@@ -223,6 +223,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::daemon::protocol::AGENT_PROMPT_CAPABILITY);
     capabilities.push(crate::daemon::protocol::AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY);
     capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::SETUP_COMMAND_CAPABILITY);
     capabilities.push(crate::daemon::protocol::AGENT_MEMORY_BLOCK_CAPABILITY);
     capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY);
     capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1);

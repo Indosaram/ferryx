@@ -433,6 +433,35 @@ pub struct PanelSnapshot {
     pub rules: Vec<StandingRule>,
     pub paused: bool,
     pub setup_required: bool,
+    /// Every supervisor goal the owner should see: the open ones and the ones completed or
+    /// cancelled in the panel's window. Absent from an older hub's snapshot.
+    #[serde(default)]
+    pub work: Vec<WorkItem>,
+}
+
+/// Who a supervisor goal is for: the owner asked for it, or the hub opened it to fix a cron job
+/// or for other work of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkOrigin {
+    Owner,
+    Cron,
+    System,
+}
+
+/// One supervisor goal in the panel's work list, with what done means for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkItem {
+    pub goal_id: String,
+    pub title: String,
+    pub run_state: super::RunState,
+    pub origin: WorkOrigin,
+    /// The goal's requirement texts, in the order they were set.
+    pub done_means: Vec<String>,
+    /// Why the goal is in its state (`supervisor_goals.state_detail`).
+    pub detail: Option<String>,
+    pub updated_at_ms: i64,
 }
 
 /// Text sent to resume a session after a retry or cancel. `None`: unknown agent, escalate.
@@ -454,6 +483,14 @@ pub trait ActionLog: Send + Sync {
     async fn list_today(&self, since_ms: i64) -> Result<Vec<ActionEntry>>;
     /// Clears the undo handle of entry `id` after its undo ran.
     async fn mark_undone(&self, id: i64, now_ms: i64) -> Result<()>;
+}
+
+/// The supervisor goals the panel lists (plan todo 16).
+#[async_trait]
+pub trait WorkSource: Send + Sync {
+    /// Every goal that is not completed or cancelled, plus the goals that became completed or
+    /// cancelled at or after `since_ms`; most recently updated first.
+    async fn list(&self, since_ms: i64) -> Result<Vec<WorkItem>>;
 }
 
 /// Persisted standing rules (task 2).

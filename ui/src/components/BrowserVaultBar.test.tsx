@@ -57,6 +57,77 @@ describe("BrowserVaultBar", () => {
     expect(vault.saveVaultPrompt).toHaveBeenCalledWith("p1");
   });
 
+  it("keeps Save after a refused confirmation and saves on retry", async () => {
+    vault.saveVaultPrompt
+      .mockRejectedValueOnce({ code: "BROWSER_VAULT_PRESENCE_REFUSED", message: "denied" })
+      .mockResolvedValueOnce(match);
+    render(<BrowserVaultBar browserId="b1" url="https://example.com/login" loading={false} />);
+    await vi.waitFor(() => expect(vault.onVaultSavePrompt).toHaveBeenCalled());
+    act(() => emit(prompt()));
+    fireEvent.click(await screen.findByTestId("vault-save-accept"));
+    const alert = await screen.findByRole("alert");
+    expect(alert).not.toHaveTextContent("BROWSER_VAULT_PRESENCE_REFUSED");
+    fireEvent.click(screen.getByTestId("vault-save-accept"));
+    await vi.waitFor(() => expect(screen.queryByTestId("vault-save-prompt")).toBeNull());
+    expect(vault.saveVaultPrompt).toHaveBeenNthCalledWith(2, "p1");
+  });
+
+  it("disables Save and Not now while a save is waiting, and never reports its own prompt as expired", async () => {
+    let finishSave: (item: typeof match) => void = () => undefined;
+    vault.saveVaultPrompt.mockReturnValueOnce(new Promise((resolve) => (finishSave = resolve)));
+    vault.saveVaultPrompt.mockRejectedValue({ code: "BROWSER_VAULT_PROMPT_EXPIRED", message: "gone" });
+    vault.dismissVaultPrompt.mockRejectedValue({ code: "BROWSER_VAULT_PROMPT_EXPIRED", message: "gone" });
+    render(<BrowserVaultBar browserId="b1" url="https://example.com/login" loading={false} />);
+    await vi.waitFor(() => expect(vault.onVaultSavePrompt).toHaveBeenCalled());
+    act(() => emit(prompt()));
+    fireEvent.click(await screen.findByTestId("vault-save-accept"));
+    expect(screen.getByTestId("vault-save-accept")).toBeDisabled();
+    expect(screen.getByTestId("vault-save-dismiss")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("vault-save-accept"));
+    fireEvent.click(screen.getByTestId("vault-save-dismiss"));
+    expect(vault.saveVaultPrompt).toHaveBeenCalledTimes(1);
+    expect(vault.dismissVaultPrompt).not.toHaveBeenCalled();
+
+    await act(async () => finishSave(match));
+    expect(screen.queryByTestId("vault-save-prompt")).toBeNull();
+    // The same prompt arriving again (a duplicate event) is already resolved: it is not shown
+    // again, so it can never come back as "This offer expired".
+    act(() => emit(prompt()));
+    expect(screen.queryByTestId("vault-save-prompt")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("closes an expired or rejected prompt and keeps the reason on screen", async () => {
+    vault.dismissVaultPrompt.mockRejectedValue({ code: "BROWSER_VAULT_PROMPT_EXPIRED", message: "gone" });
+    vault.saveVaultPrompt.mockRejectedValue({ code: "BROWSER_VAULT_INVALID_ARGUMENT", message: "too long" });
+    render(<BrowserVaultBar browserId="b1" url="https://example.com/login" loading={false} />);
+    await vi.waitFor(() => expect(vault.onVaultSavePrompt).toHaveBeenCalled());
+
+    act(() => emit(prompt()));
+    fireEvent.click(await screen.findByTestId("vault-save-dismiss"));
+    await vi.waitFor(() => expect(screen.queryByTestId("vault-save-prompt")).toBeNull());
+    expect(screen.getByRole("alert")).toHaveTextContent(/expired/i);
+    // The host already dropped it: a repeat of the same prompt is not shown again.
+    act(() => emit(prompt()));
+    expect(screen.queryByTestId("vault-save-prompt")).toBeNull();
+
+    act(() => emit(prompt({ promptId: "p2" })));
+    fireEvent.click(await screen.findByTestId("vault-save-accept"));
+    await vi.waitFor(() => expect(screen.queryByTestId("vault-save-prompt")).toBeNull());
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+  });
+
+  it("closes the prompt when the vault was unreachable and keeps the reason on screen", async () => {
+    // The host drops the prompt on an unavailable vault, so a second Save could only fail.
+    vault.saveVaultPrompt.mockRejectedValue({ code: "BROWSER_VAULT_UNAVAILABLE", message: "no keyring" });
+    render(<BrowserVaultBar browserId="b1" url="https://example.com/login" loading={false} />);
+    await vi.waitFor(() => expect(vault.onVaultSavePrompt).toHaveBeenCalled());
+    act(() => emit(prompt()));
+    fireEvent.click(await screen.findByTestId("vault-save-accept"));
+    await vi.waitFor(() => expect(screen.queryByTestId("vault-save-prompt")).toBeNull());
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+  });
+
   it("dismisses a prompt by id", async () => {
     vault.dismissVaultPrompt.mockResolvedValue(undefined);
     render(<BrowserVaultBar browserId="b1" url="https://example.com/login" loading={false} />);

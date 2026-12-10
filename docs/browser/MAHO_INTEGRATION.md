@@ -107,7 +107,16 @@ controllers and their sites, revokes a site or a whole controller, and holds the
 `requirePairing` switch.
 
 Trusted input differs by engine: Chromium tabs get real clicks and keys (`isTrusted` true) on
-macOS and Windows; webview tabs keep the synthetic DOM path (trusted keypress only on macOS).
+macOS and Windows; webview tabs keep the synthetic DOM path for clicks, and get a trusted
+keypress on macOS and on Windows (WebView2 DevTools protocol). Linux webview tabs return a
+typed Unsupported for trusted keypress. Because webview clicks are synthetic, an agent click on
+a `target=_blank` link opens no tab there (`bridge::new_window_policy` needs a user gesture);
+the skill tells agents to `open --url` the link's `href` instead.
+On macOS system webview tabs a person's click on a `target=_blank` link inside an iframe does
+not open a tab at once: the broker that turns a click into a tab runs in the main frame only, and
+WebKit gives the host no gesture proof for the native new-window request (Windows has WebView2
+`IsUserInitiated`). The app asks "Open in new tab?" instead, and Open opens it. The same click
+on a top-level link opens a tab.
 Linux has no Chromium engine yet.
 
 ## Observe and act (plan T4, C4)

@@ -744,7 +744,7 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
         <div
           role="status"
           data-testid="maho-library-bookmark-recovery"
-          className="flex items-start gap-1.5 border-b border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-600 dark:text-amber-400"
+          className="flex items-start gap-1.5 border-b border-status-warning-border bg-status-warning-container px-2 py-1.5 text-[11px] text-status-warning-on"
         >
           <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
           <span className="min-w-0 flex-1">{RECOVERY_NOTICE[recovery]}</span>

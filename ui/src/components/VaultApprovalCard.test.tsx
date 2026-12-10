@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VaultApprovalCard } from "./VaultApprovalCard";
 import type { VaultApproval } from "../lib/vault";
 import { extractVaultError } from "../lib/vault";
+import { isBrowserModeBlockedByModal } from "../lib/shortcuts";
 
 const vault = vi.hoisted(() => ({
   listVaultApprovals: vi.fn(),
@@ -256,5 +257,13 @@ describe("VaultApprovalCard", () => {
     expect(await screen.findByTestId("vault-approval-title")).toHaveTextContent("claude-code");
     act(() => vault.listener?.([]));
     await vi.waitFor(() => expect(screen.queryByTestId("vault-approval")).toBeNull());
+  });
+
+  // F_theme r10: the card is not a modal, so the Browser-mode tab chords stay live while it shows.
+  it("does not block the Browser-mode tab chords while pending", async () => {
+    backend([execApproval]);
+    render(<VaultApprovalCard />);
+    await screen.findByTestId("vault-approval");
+    expect(isBrowserModeBlockedByModal()).toBe(false);
   });
 });

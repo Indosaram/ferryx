@@ -8,6 +8,7 @@ import { resetSessionLifecycleForTests, restoreSessionRecentScrollback } from ".
 import {
   deserializeWorkspaceState,
   migrateLegacyAgentType,
+  persistedSessionFingerprint,
   serializeWorkspaceState,
   sessionPersistenceKey,
   WORKSPACE_SESSION_VERSION,
@@ -165,6 +166,25 @@ describe("sessionPersistence v3 serialization and migration", () => {
     });
     expect(restored?.sessions["sess-1"].remoteConnectionState).toBeUndefined();
     expect(restored?.layout.layoutsByTabId["tab-1"].sessionIdsByLeafId).toEqual(state.layout.layoutsByTabId["tab-1"].sessionIdsByLeafId);
+  });
+
+  it("restores a local pane saved asleep as process-absent, not as a reconnecting session", () => {
+    // The standby id is frontend-only: read back as a real id, recovery confirmed it absent and
+    // the shell pane stayed exited for good on the restore after a crash.
+    const state = workspaceState();
+    state.sessions["sess-1"] = { ...state.sessions["sess-1"],
+      backendSessionId: "standby:sess-1", lifecycle: "exited", processState: "standby", daemonEpoch: null };
+    const saved = serializeWorkspaceState("default", "/workspace/main", state);
+    const restored = deserializeWorkspaceState("default", saved, []);
+    expect(saved.workspaces.default.terminalSessions["sess-1"].backendSessionId).toBeNull();
+    expect(restored?.sessions["sess-1"]).toMatchObject({ backendSessionId: null, lifecycle: "exited" });
+    expect(restored?.sessions["sess-1"].remoteConnectionState).toBeUndefined();
+    // A file an older build already wrote with the placeholder restores the same way.
+    const legacy = structuredClone(saved);
+    legacy.workspaces.default.terminalSessions["sess-1"].backendSessionId = "standby:sess-1";
+    const fromLegacy = deserializeWorkspaceState("default", legacy, []);
+    expect(fromLegacy?.sessions["sess-1"]).toMatchObject({ backendSessionId: null, lifecycle: "exited" });
+    expect(fromLegacy?.sessions["sess-1"].remoteConnectionState).toBeUndefined();
   });
 
   it("round trips all seven durable native binding fields", () => {
@@ -1931,6 +1951,33 @@ describe("future session versions", () => {
       /Refusing to overwrite/,
     );
     expect(JSON.stringify(future)).toBe(before);
+  });
+});
+
+describe("persistedSessionFingerprint", () => {
+  it("ignores the save-time stamps and changes with any persisted field", () => {
+    const first = serializeWorkspaceState("default", "/workspace/main", workspaceState());
+    const restamped = {
+      ...first,
+      timestamp: first.timestamp + 1_000,
+      workspaces: {
+        default: {
+          ...first.workspaces.default,
+          terminalSessions: Object.fromEntries(
+            Object.entries(first.workspaces.default.terminalSessions).map(([id, session]) => [
+              id,
+              { ...session, createdAt: session.createdAt + 1_000 },
+            ]),
+          ),
+        },
+      },
+    };
+    expect(persistedSessionFingerprint(restamped)).toBe(persistedSessionFingerprint(first));
+
+    const state = workspaceState();
+    state.layout.tabs[1] = { ...state.layout.tabs[1], label: "renamed" };
+    const relabelled = serializeWorkspaceState("default", "/workspace/main", state);
+    expect(persistedSessionFingerprint(relabelled)).not.toBe(persistedSessionFingerprint(first));
   });
 });
 

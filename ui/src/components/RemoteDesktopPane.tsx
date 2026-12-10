@@ -97,6 +97,7 @@ import {
 } from "../lib/remoteDesktopToolbarPosition";
 import { RemoteDesktopStatsOverlay } from "./RemoteDesktopStatsOverlay";
 import { readRdPreferences, RemoteDesktopToolbar, writeRdPreference } from "./RemoteDesktopToolbar";
+import { loadRdHostQuality, saveRdHostQuality } from "../lib/remoteDesktopPrefs";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "./ui/dialog";
@@ -417,7 +418,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   const [selectedAudioDevice, setSelectedAudioDevice] = useState("");
   const [renderError, setRenderError] = useState<string | null>(null);
   const [fitMode, setFitMode] = useState<RdFitMode>("fit");
-  const [qualityPreset, setQualityPreset] = useState<RdQualityPresetId>("balanced");
+  const [qualityPreset, setQualityPreset] = useState<RdQualityPresetId>(() => loadRdHostQuality(hostId) ?? "balanced");
   const [captureShortcuts, setCaptureShortcuts] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [nativeFullscreen, setNativeFullscreen] = useState(false);
@@ -602,7 +603,21 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     void rdSetAudio(rdSessionId, preferences.audioMuted, preferences.audioVolume).catch((error: unknown) => {
       console.warn("Remote desktop initial audio settings failed", error);
     });
-  }, [rdSessionId, measureBounds]);
+    // Quality is per machine: re-apply the preset this host last used to the new session.
+    const savedQuality = loadRdHostQuality(hostId);
+    const savedPreset = savedQuality ? RD_QUALITY_PRESETS.find((item) => item.id === savedQuality) : undefined;
+    setQualityPreset(savedPreset?.id ?? "balanced");
+    if (savedPreset) {
+      const sid = rdSessionId;
+      void rdSetStreamOptions(sid, savedPreset.options).then(
+        (updated) => {
+          lastMetaBySessionId.set(sid, updated);
+          if (sessionIdRef.current === sid) setMeta(updated);
+        },
+        (error: unknown) => console.warn("Remote desktop saved quality preset failed", error),
+      );
+    }
+  }, [rdSessionId, measureBounds, hostId]);
 
   /**
    * Pushes the pane's current geometry to the native surface. Bounds go out on every layout
@@ -1441,6 +1456,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
         lastMetaBySessionId.set(sid, updated);
         setMeta(updated);
         setQualityPreset(presetId);
+        saveRdHostQuality(hostId, presetId);
         showNotice("info", `Quality: ${preset.label}`);
       },
       (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),

@@ -9,7 +9,7 @@ Ferryx browser tabs run on one of two engines. The system webview is the default
 | What it is | The OS webview, driven through wry | CEF 156.2.0 (Chrome style, via cef-rs), a separate process |
 | macOS | WKWebView | Engine app in a frameless window placed over the pane |
 | Windows | WebView2 | Engine as a child window of the Ferryx window |
-| Linux | WebKitGTK | Engine window reparented into the Ferryx X11 window (X11 or XWayland); native Wayland falls back to the system webview |
+| Linux | WebKitGTK | Engine window reparented into the Ferryx X11 window (X11 or XWayland); on native Wayland, tabs painted off screen and shown on a subsurface over the pane |
 | Ships with Ferryx | Yes | No, downloaded on demand |
 | Process model | Inside the Ferryx process | One engine process per browser profile, shared by all tabs of that profile |
 
@@ -21,8 +21,8 @@ Download it from Settings > Browser > Chromium Engine. The button reads Download
 
 | Item | Value |
 | --- | --- |
-| Engine version | `156.2.0-ferryx.1` (`ENGINE_VERSION` in `src-tauri/src/browser/engine_install.rs`) |
-| Install dir | `<app data>/browser-engine/156.2.0-ferryx.1` |
+| Engine version | `156.2.0-ferryx.2` (`ENGINE_VERSION` in `src-tauri/src/browser/engine_install.rs`); an installed `156.2.0-ferryx.1` still runs (`SUPPORTED_ENGINE_VERSIONS`) |
+| Install dir | `<app data>/browser-engine/156.2.0-ferryx.2` |
 | Profile data | `<app data>/browser-cef/<profile>` |
 | Private tabs | In memory, no profile dir |
 | Data root override | `FERRYX_DATA_DIR` replaces `<app data>` for the install dir and the profile dirs |
@@ -32,11 +32,13 @@ Once the engine is installed, new tabs use it. Tabs that are already open keep t
 
 ### Measured sizes
 
+Published `156.2.0-ferryx.2` archives; on disk is the unpacked size of the zip entries.
+
 | OS | Download | On disk |
 | --- | --- | --- |
-| macOS | about 150 MB zip | about 332 MB |
-| Windows | not recorded | about 459 MB, 240 files |
-| Linux | not recorded | not recorded |
+| macOS | 149.6 MB zip | 345.7 MB, 517 files |
+| Windows | 189.7 MB zip | 437.3 MB, 240 files |
+| Linux x86_64 | 375.5 MB zip | 1.59 GB, 233 files; `libcef.so` alone is 1.48 GB |
 
 ### Update model
 
@@ -54,7 +56,7 @@ The Store package can't take the engine the way the direct download does without
 
 | Path | How | Status |
 | --- | --- | --- |
-| Runtime download (chosen) | The same Settings > Browser > Chromium Engine download as the direct build: the user asks for it, the manifest is ed25519-signed, the archive is sha256-checked, and the engine lands in the app's data dir, never in the package's install dir. The Store listing names the optional Chromium engine and the download, so the function doesn't change behind the user's back | Same code as the direct build. Needs a release key in `TRUSTED_MANIFEST_KEYS` and the published manifest, the same as the direct build |
+| Runtime download (chosen) | The same Settings > Browser > Chromium Engine download as the direct build: the user asks for it, the manifest is ed25519-signed, the archive is sha256-checked, and the engine lands in the app's data dir, never in the package's install dir. The Store listing names the optional Chromium engine and the download, so the function doesn't change behind the user's back | Same code as the direct build. The release key is in `TRUSTED_MANIFEST_KEYS` and the manifest is published (see Published releases) |
 | MSIX optional package | Ship the engine as an optional package in a related set with the main package, so the Store installs and updates it | Not built. An optional package that runs code must be in a related set, and submitting optional packages or related sets to the Store needs Microsoft's approval. Revisit if certification rejects the runtime download |
 
 Store policy 10.2.1 requires a browsing product to use Chromium or Gecko no more than 2 major versions behind upstream. The system webview (WebView2) is Chromium-based and updated by Windows. The pinned engine (CEF 156) has to be re-pinned in step with Chromium releases, which happens through the update model above.
@@ -74,7 +76,7 @@ Limits of the re-fetch: it is a second request, so a one-time URL or a POST-only
 
 ## Capabilities per OS
 
-"Yes" means it was checked by hand or by a gate in the 2026-11-01 plan status. "Not verified" means the sources don't say. "Not available" means the engine doesn't exist on that OS yet.
+"Yes" means it was checked by hand or by a gate in the 2026-11-01 plan status. "In code" means the 2026-12-07 browser parity work implemented it, but it has not been run on that OS yet (Windows and Linux code has not been compiled either). "Not verified" means the sources don't say. "Not available" means the engine doesn't exist on that OS yet.
 
 | Capability | macOS webview | macOS Chromium | Windows webview | Windows Chromium | Linux webview | Linux Chromium (X11 / XWayland) |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -83,18 +85,44 @@ Limits of the re-fetch: it is a second request, so a one-time URL or a POST-only
 | Extension management | No | Yes, Settings > Browser > Extensions | No | Yes, Settings > Browser > Extensions | No | Yes, Settings > Browser > Extensions |
 | Shared logins and cookies across tabs of a profile | Not verified | Yes, one engine per profile | Not verified | Yes, one engine per profile | Not verified | One engine per profile, not verified by hand |
 | Cookie persistence across restart | Not verified | Yes, checked by killing the engine | Not verified | Yes, checked by killing the engine | Not verified | Not verified |
-| Popups, target=_blank, window.open as Ferryx tabs | Not verified | Yes | Not verified | Yes | Not verified | Not verified |
-| DevTools | Not verified | Not verified | Not verified | Not verified | Not verified | Not verified |
+| Popups, target=_blank, window.open as Ferryx tabs | In code: a user-initiated popup opens a tab, anything else asks first with "Open in new tab?" | Yes. In code: popups without a user gesture are blocked, a background disposition opens without focus, and each opener is rate-capped | In code, as macOS webview | Yes, plus the macOS Chromium gating (in code) | In code, as macOS webview | Not verified; the gating is in code |
+| DevTools | In code: the toolbar's DevTools button calls `cmd_browser_open_devtools`, which opens the Web Inspector through Tauri's `devtools` feature (enabled in `src-tauri/Cargo.toml`, with `macos-private-api` so release builds keep it). Checked 2026-12-09 by reading that path and by `BrowserToolbar.devtools.test.tsx` (button -> command); not opened by hand | In code: the same command routes an engine tab to `cef_engine::show_devtools` (`Command::ShowDevTools`, Chromium's own DevTools window). Checked as the webview column; not opened by hand | In code, as macOS webview (WebView2 DevTools) | In code, as macOS Chromium | In code, as macOS webview (WebKitGTK inspector) | In code, as macOS Chromium |
+| Page and blank tab follow the Ferryx theme | In code (`NSAppearance` and the under-page background) | In code (engine color scheme and background) | In code (WebView2 profile color scheme; the default and private profiles share the app's profile) | In code | In code (GTK prefer-dark) | In code |
+| Typed load-error codes (dns, connection-refused, timeout, offline, tls, ats, not-found, network) | In code. `ats` (NSURLErrorDomain -1022) now appears only in a bundle without the plain-http exception below, such as a dev bundle whose `Info.plist` was written before it | No. A refused engine reload or navigate ends the load with its message, without a code | In code | No, as macOS Chromium | In code | No, as macOS Chromium |
+| Reload or Retry after a failed load | In code: loads the address the engine reported with the failure (`BrowserState.failedUrl`, from `NSErrorFailingURLStringKey`), else the tab's `url`, not the page still on screen; the CLI and remote `reload` do the same | Engine reload | In code, as macOS webview (the address from the navigation's `NavigationStarting`, after redirects) | Engine reload | In code, as macOS webview (WebKitGTK's failing URI) | Engine reload |
+| Certificate and HTTP auth challenges | In code ("Proceed once", credentials form) | In code, with engine `156.2.0-ferryx.2`: certificate errors, HTTP logins and proxy logins use the same challenge bar (`cef_engine/challenges.rs`). With `ferryx.1` installed, Chromium's defaults apply (error page or raw 401) | In code | In code, as macOS Chromium | In code | In code, as macOS Chromium |
+| Plain `http://` pages | In code: `src-tauri/Info.plist` (and the dev bundle plist from `scripts/macos-dev-runner.sh`) sets App Transport Security `NSAllowsArbitraryLoadsInWebContent`, so WKWebView loads them; the app's own URLSession traffic keeps full ATS | Not affected by that key: the engine is a separate app on its own network stack | Not applicable (no ATS) | Not applicable (no ATS) | Not applicable (no ATS) | Not applicable (no ATS) |
+| Address bar connection marker | In code (`ui/src/components/browser/UrlSecurityIcon.tsx`, before the host in the classic toolbar and in Browser mode's contents header, `ui/src/components/browser/maho/MahoContentsHeader.tsx`, whose address button names the state): a lock for https, an open lock "Not secure" for http, a warning "Not secure (certificate error)" for https on a host the tab's engine loads past a certificate the user accepted (`BrowserState.certificateOverridden`, `src-tauri/src/browser/certificate_overrides.rs`); none for about:, file: or data: | The classic toolbar is hidden and the tab draws its own; Browser mode's contents header still shows the marker, from the host's `certificateOverridden` | In code, as macOS webview | As macOS Chromium | In code, as macOS webview | As macOS Chromium |
+| Crash restore | Not applicable | In code: the engine restarts up to 3 times per 60 s and reopens its tabs at their URLs; after that the pane offers Reload | Not applicable | In code, as macOS Chromium | Not applicable | In code, as macOS Chromium |
+| Agent cookie read includes `HttpOnly` | In code (the webview cookie store) | In code (CDP `Network.getCookies`) | In code | In code | In code | In code |
+| Hard reload | `reloadFromOrigin` | Engine reload with ignore-cache | In code (CDP `Page.reload` with `ignoreCache`) | Engine reload with ignore-cache | `reload_bypass_cache` | Engine reload with ignore-cache |
+| Back/forward from the engine's own history | WKWebView history | Engine history | In code (WebView2 `GoBack`/`GoForward`, `HistoryChanged`) | Engine history | In code (WebKitGTK back-forward list) | Engine history |
+| Trusted agent keypress | Yes, AppKit `NSEvent` | Yes, CDP key events | In code (CDP `Input.dispatchKeyEvent`) | Yes, CDP key events | No, typed `UNSUPPORTED` | Not verified |
+| User agent | Safari UA, no Chrome token | Engine default, not spoofed | Chrome UA with the installed WebView2 major version | Engine default, not spoofed | WebKitGTK Safari UA, no Chrome token | Engine default, not spoofed |
+| Agent observe and act inside frames | Same-origin frames: in code (observe.js enters each reachable `contentDocument`; click points are mapped through each frame's content box). Cross-origin frames are listed with `entered: false` and reason `frame_unsupported`: WKWebView can evaluate in a frame only with a `WKFrameInfo`, which the host never receives for frames it did not message from | In code: the engine's flattened child sessions (`Target.setAutoAttach`) are entered in their own isolated worlds, refs become `f<N>:<ref>`, and clicks are offset by the frame owner's content box (`agent/cdp_automation.rs`). Each frame's origin needs its own grant (`frame_grant_required`); an engine without forwarded CDP events gets `engine_update_required` | Same-origin frames as macOS webview; cross-origin `frame_unsupported` (WebView2's frame CDP sessions are not wired) | In code, as macOS Chromium | As Windows webview | In code, as macOS Chromium |
+| Agent network log (`browser.network.list`, `browser.network.body`) | No: typed `UNSUPPORTED` with reason `system_webview` (WKWebView has no page request observer) | In code: CDP `Network.*` events in a per-tab ring of 500 requests, recorded from the first call; credential headers, cookies and secret URL parameters redacted; bodies need an eval grant and are capped (64 KiB default, 1 MiB max) | No, as macOS webview (WebView2's `WebResourceResponseReceived` is not wired) | In code, as macOS Chromium | No, as macOS webview | In code, as macOS Chromium |
+| Agent drag (`act` kind `drag`) | No: typed `UNSUPPORTED` with reason `system_webview` (synthetic DOM drag events are untrusted and most drop targets ignore them) | In code: trusted `Input.dispatchMouseEvent` press, steps and release; an HTML5 drag the page starts is intercepted (`Input.setInterceptDrags`) and delivered with `Input.dispatchDragEvent` | No, as macOS webview | In code, as macOS Chromium | No, as macOS webview | In code, as macOS Chromium |
+| Agent viewport and device emulation (`browser.viewport.set`, `browser.viewport.reset`) | No: typed `UNSUPPORTED` with reason `system_webview` (the page lays out at the pane's size) | In code: `Emulation.setDeviceMetricsOverride`, touch emulation and an optional user-agent override until reset | No, as macOS webview | In code, as macOS Chromium | No, as macOS webview | In code, as macOS Chromium |
+| Media the engine cannot play (H.264, AAC, Widevine) | Plays through the platform | In code: a page-world probe reports a media decode or unsupported-source error, or a refused `requestMediaKeySystemAccess`, and the pane offers "Open this page in the system engine"; the choice is kept per site in `browser-site-engines.json` and later tabs for that site open on the system webview (a named macOS profile keeps Chromium). Needs an engine that forwards CDP events | Plays through the platform | In code, as macOS Chromium | Depends on the GStreamer plugins installed | In code, as macOS Chromium |
+| Local `file://` types | html, htm, xhtml, pdf, png, jpg, jpeg, gif, webp, txt, md and json (no svg), on every engine (`LOCAL_FILE_EXTENSIONS` in `src-tauri/src/browser/security.rs`) | Same | Same | Same | Same | Same |
 | Named profiles | No, macOS WebKit rejects them | Yes, `browser-cef/<profile>` | Yes | Yes, `browser-cef/<profile>` | Yes | Yes, `browser-cef/<profile>` |
-| Sandbox | Not verified | Not verified, engine is ad-hoc signed and needs a separately signed app | Not verified | Yes, after the AppContainer read grant | Not verified | Namespace sandbox where user namespaces are allowed, otherwise off (see Linux) |
+| Sandbox | Not verified | Not verified; the engine is now Developer ID signed and notarized, but the sandbox has not been checked | Not verified | Yes, after the AppContainer read grant | Not verified | Namespace sandbox where user namespaces are allowed, otherwise off (see Linux) |
 
 ### Linux
 
 The Chromium engine runs on Linux. `platform_key()` in `src-tauri/src/browser/engine_install.rs` returns `linux-x86_64` or `linux-aarch64`, so Linux installs the same way as the other OSes from Settings > Browser > Chromium Engine. `scripts/browser-engine/release-engine.mjs` bundles `engine-linux-<arch>.zip` with `ferryx_engine` at its root.
 
-Placement (`src-tauri/src/browser/cef_engine/linux.rs`): the engine reparents each tab's window into the Ferryx toplevel X window and places it in pixels, as on Windows. That needs an X window id, so it works on X11 and on XWayland (Ferryx started with `GDK_BACKEND=x11`).
+Placement (`src-tauri/src/browser/cef_engine/linux.rs`): on X11 and XWayland (Ferryx started with `GDK_BACKEND=x11`) the engine reparents each tab's window into the Ferryx toplevel X window and places it in pixels, as on Windows.
 
-Native Wayland fallback: a native Wayland Ferryx window has no X window id (`parent_xid` returns `None`), and another client's surface can't be placed inside it. In that session an installed engine reports `Installed` with `inactive: "wayland-session"` (`WAYLAND_REASON`), Settings says Chromium tabs need an X11 window and to start Ferryx with `GDK_BACKEND=x11`, and every browser tab uses WebKitGTK. A tab that asked for Chromium shows the fallback notice in the pane.
+Native Wayland (off-screen tabs): a native Wayland Ferryx window has no X window id, and another client's surface can't be placed inside it. There Ferryx starts the engine with `--ferryx-osr` (`engine_parent` returns `OFFSCREEN_PARENT`) and every tab is a windowless CEF browser:
+
+- Painting (`crates/ferryx-browser-engine/src/engine/osr.rs`): CEF's software `OnPaint` (BGRA with dirty rectangles) is copied, damage only, into a shared-memory file the engine creates under `$XDG_RUNTIME_DIR` (mode 0600, random name). The file holds three frame slots (`crates/browser-engine-protocol/src/osr.rs`: `BufferLayout`, `SlotDamage`). The engine announces it with `osr-buffer` and each frame with one `osr-frame <tab> <generation> <slot> <damage>` line, so no pixel crosses the pipe. A `<select>` list or other popup widget (`OnPopupShow`/`OnPopupSize`, `PET_POPUP`) is composited over the page in the slot. `OnAcceleratedPaint` (dmabuf) is not used: a dmabuf frame would need a `zwp_linux_dmabuf_v1` import in Ferryx and is left for later. The engine's Ozone platform is X11 when `DISPLAY` is set (XWayland; system clipboard and DevTools windows work), otherwise headless.
+- Showing (`src-tauri/src/browser/cef_engine/wayland_osr.rs`): Ferryx opens and unlinks the file, makes it a `wl_shm` pool whose slots are `wl_buffer`s, and attaches them to a desynchronized `wl_subsurface` of the window over the pane, with a `wp_viewport` mapping the device-pixel frame onto the pane. The compositor reads the engine's pages directly. As with the native terminal's subsurface, the objects live on a private event queue of GTK's `wl_display`, and the subsurface has an empty input region. A released `wl_buffer` hands its slot back to the engine (`osr-release`). Hiding the tab (inactive tab, drag, overlay) unmaps the subsurface before the engine hears of it, so a drag never shows the page over another pane.
+- Input (`ui/src/components/browser/BrowserOffscreenInput.tsx`, `src-tauri/src/ipc/browser_osr.rs`): the pane's element under the subsurface takes pointer, wheel and key events and a hidden textarea at the page's caret takes input-method composition; they go to the engine as `osr-mouse`, `osr-wheel`, `osr-key`, `osr-ime` and `osr-focus` (CEF `Send*Event` and `Ime*`). The page's cursor (`OnCursorChange`) and caret (`OnImeCompositionRangeChanged`) come back as `browser_osr_cursor` and `browser_osr_caret`. Chords Ferryx claims (its capture-phase shortcuts) don't reach the page. The tab has no Chrome toolbar, so the pane shows Ferryx's own toolbar, as for the system webview.
+- Device scale: the pane rectangle stays in pixels and `osr-scale` sends the window's scale, so the page lays out in CSS pixels and paints at device resolution.
+- Agent automation (CDP) is unchanged: it talks to the engine's DevTools endpoint, which windowless browsers have too.
+
+Fallback: when the compositor lacks `wl_subcompositor`, `wl_shm` or `wp_viewporter`, or `FERRYX_DISABLE_BROWSER_OSR=1` is set, an installed engine reports `Installed` with `inactive: "wayland-session"` (`WAYLAND_REASON`) and `inactiveDetail` naming the cause (`no-wl-subcompositor`, `no-wl-shm`, `no-wp-viewporter`, `no-wayland-surface`, `osr-disabled`; `OffscreenUnavailable`). Settings names the cause and says to start Ferryx with `GDK_BACKEND=x11`, every browser tab uses WebKitGTK, and a tab that asked for Chromium shows the fallback notice in the pane.
 
 Sandbox (`crates/ferryx-browser-engine/src/engine/linux_sandbox.rs`): the engine lives in the user's data dir, where `chrome-sandbox` can never be setuid root, so the setuid sandbox isn't shipped. Chromium's namespace sandbox is used when unprivileged user namespaces are allowed. Where the kernel or its policy denies them (for example Ubuntu's AppArmor restriction), the engine runs without the sandbox and says so on stderr. Not yet checked on a real GPU desktop.
 
@@ -102,7 +130,20 @@ The `.deb` declares `libxtst6`, which the engine needs for input.
 
 ### macOS signing
 
-The macOS engine is ad-hoc signed today. A Developer ID signed engine app, with the JIT entitlement, is still to be packaged.
+The published macOS engines (`156.2.0-ferryx.1` and `156.2.0-ferryx.2`, built 2026-12-09) are signed with `Developer ID Application: Indo Yoon (5DUM8WPB4C)` under the hardened runtime, notarized, and stapled. `spctl --assess --type execute` on the app unpacked from the published zip reports `accepted, source=Notarized Developer ID`. The outer app carries `scripts/browser-engine/entitlements/engine.plist` (allow-jit, allow-unsigned-executable-memory, audio-input, camera) and each helper app carries `helper.plist` (allow-jit, allow-unsigned-executable-memory).
+
+### Windows and Linux signing
+
+The published Windows engines are not Authenticode-signed: the build host has no code-signing certificate, and `engine-windows-x86_64.json` records `"codeSigned": false`. Linux engines are never code-signed. On both, integrity comes from the ed25519-signed manifest's sha256 and size, which the app checks before it unpacks anything.
+
+### Published releases
+
+| Release | For apps with `ENGINE_VERSION` | Platforms |
+| --- | --- | --- |
+| [`browser-engine-156.2.0-ferryx.1`](https://github.com/Indosaram/ferryx/releases/tag/browser-engine-156.2.0-ferryx.1) | `156.2.0-ferryx.1` (v2026.1203.1 and earlier); engine built from the `v2026.1203.1` source | macos-aarch64, windows-x86_64, linux-x86_64 |
+| [`browser-engine-156.2.0-ferryx.2`](https://github.com/Indosaram/ferryx/releases/tag/browser-engine-156.2.0-ferryx.2) | `156.2.0-ferryx.2` (main after v2026.1203.1) | macos-aarch64, windows-x86_64, linux-x86_64 |
+
+Both manifests are signed with the release key created on 2026-11-02, the one already in `TRUSTED_MANIFEST_KEYS` (`E4hDSjwJ9pydchacNAataX+j2/nWHaZ3csiXV7VrTKs=`), so shipped apps accept them without a key change. No `linux-aarch64` engine is published (there is no aarch64 Linux build host). On that platform Settings still offers the download, and the install stops with `Unsupported { platform: "linux-aarch64" }` because the manifest has no entry for it; tabs keep using WebKitGTK.
 
 ## Extensions
 
@@ -155,15 +196,17 @@ engine is their in-app path. Cancelling any handoff leaves the original tab as i
 | --- | --- |
 | Engine not installed | New tabs use the system webview |
 | Platform without an engine build (any OS/arch `platform_key()` doesn't name) | Tabs use the system webview, status is `Unsupported` |
-| Linux on a native Wayland session | Tabs use WebKitGTK, status is `Installed` with `inactive: "wayland-session"` |
+| Linux on a native Wayland session whose compositor lacks `wl_subcompositor`, `wl_shm` or `wp_viewporter`, or with engine `156.2.0-ferryx.1` | Tabs use WebKitGTK, status is `Installed` with `inactive: "wayland-session"` and the cause in `inactiveDetail` |
 | Engine process exits or refuses a command | Ferryx closes that profile's Chromium tabs |
 | Engine window closed inside the engine | Ferryx reaps the engine and closes the Ferryx tab |
 
 ## Known gaps
 
-- Linux on native Wayland: no in-pane Chromium (see Linux).
-- Developer ID signing of the downloaded macOS engine.
-- The release manifest asset: `MANIFEST_URL` points at the `browser-engine-156.2.0-ferryx.1` GitHub release, which isn't published yet.
+- Linux on native Wayland: off-screen tabs paint in software (no dmabuf `OnAcceleratedPaint`), drag-and-drop of files into the page isn't forwarded, and the input-method window follows the caret only as far as CEF reports it.
+- Chromium tabs: no typed load-error codes. Certificate and HTTP/proxy auth challenges need engine `156.2.0-ferryx.2`; a tab on an installed `ferryx.1` gets Chromium's defaults.
+- The Windows engine is not Authenticode-signed (no certificate on the build host).
+- No `linux-aarch64` engine is published.
+- The Linux engine is large: `libcef.so` is 1.48 GB unpacked and the zip is 375 MB.
 
 ## Source
 

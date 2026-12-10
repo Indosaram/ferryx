@@ -1,17 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 
-import type { TerminalLifecyclePayload, TerminalOutputPayload } from "./types";
+import type { TerminalLifecyclePayload } from "./types";
 
 const callbacks = vi.hoisted(() => ({
-  output: null as ((payload: TerminalOutputPayload) => void) | null,
   lifecycle: null as ((payload: TerminalLifecyclePayload) => void) | null,
 }));
 
 vi.mock("./tauri", () => ({
-  onTerminalOutput: vi.fn(async (listener: (payload: TerminalOutputPayload) => void) => {
-    callbacks.output = listener;
-    return () => undefined;
-  }),
+  setTerminalOutputListening: vi.fn(async () => undefined),
   onTerminalLifecycle: vi.fn(async (listener: (payload: TerminalLifecyclePayload) => void) => {
     callbacks.lifecycle = listener;
     return () => undefined;
@@ -25,10 +21,22 @@ import {
 } from "./terminalEvents";
 
 function encodeOutput(text: string) {
-  const bytes = new TextEncoder().encode(text);
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary);
+  return new TextEncoder().encode(text);
+}
+
+/** Delivers one PTY output chunk the way the backend does: a v1 frame on the binary channel. */
+function emitOutput(payload: { sessionId: string; data: Uint8Array; sequence?: string; daemonEpoch?: string }) {
+  const name = new TextEncoder().encode(payload.sessionId);
+  const frame = new Uint8Array(20 + name.byteLength + payload.data.byteLength);
+  const view = new DataView(frame.buffer);
+  frame[0] = 1;
+  frame[1] = (payload.sequence ? 1 : 0) | (payload.daemonEpoch ? 2 : 0);
+  view.setUint16(2, name.byteLength, true);
+  view.setBigUint64(4, BigInt(payload.sequence ?? 0), true);
+  view.setBigUint64(12, BigInt(payload.daemonEpoch ?? 0), true);
+  frame.set(name, 20);
+  frame.set(payload.data, 20 + name.byteLength);
+  (terminalEventBus as unknown as { handleChannelFrame(f: Uint8Array): void }).handleChannelFrame(frame);
 }
 
 function outputChunkToText(chunk: TerminalOutputChunk): string {
@@ -41,11 +49,11 @@ describe("terminalEventBus title tracking", () => {
     const titles: Array<[string, string]> = [];
     const unsubscribe = terminalEventBus.subscribeTitle((sessionId, title) => titles.push([sessionId, title]));
 
-    callbacks.output?.({
+    emitOutput({
       sessionId: "backend-background",
       data: encodeOutput("progress\x1b]0;⠋ omo: working\x07more"),
     });
-    callbacks.output?.({
+    emitOutput({
       sessionId: "backend-background",
       data: encodeOutput("\x1b]0;✳ omo: done\x07"),
     });
@@ -65,8 +73,8 @@ describe("terminalEventBus title tracking", () => {
     const unsubscribe = terminalEventBus.subscribeTitle((_sessionId, title) => titles.push(title));
     const repeated = encodeOutput("\x1b]2;✋ codex: needs input\x07");
 
-    callbacks.output?.({ sessionId: "backend-dedupe", data: repeated });
-    callbacks.output?.({ sessionId: "backend-dedupe", data: repeated });
+    emitOutput({ sessionId: "backend-dedupe", data: repeated });
+    emitOutput({ sessionId: "backend-dedupe", data: repeated });
 
     expect(titles).toEqual(["✋ codex: needs input"]);
 
@@ -85,7 +93,7 @@ describe("terminalEventBus backlog buffer", () => {
     // An output listener must be attached for the session to retain a replay backlog.
     const unsubscribe = terminalEventBus.subscribeOutput(sessionId, () => undefined, false);
     for (let index = 0; index < chunkCount; index += 1) {
-      callbacks.output?.({
+      emitOutput({
         sessionId,
         data: encodeOutput(chunkText),
       });
@@ -109,7 +117,7 @@ describe("terminalEventBus backlog buffer", () => {
     // A live output listener retains the backlog; a later replay subscriber then receives it.
     const unsubscribeSink = terminalEventBus.subscribeOutput(sessionId, () => undefined, false);
     for (const text of retainedChunks) {
-      callbacks.output?.({
+      emitOutput({
         sessionId,
         data: encodeOutput(text),
       });
@@ -151,7 +159,7 @@ describe("terminalEventBus backlog buffer", () => {
       const text = isLast
         ? "y".repeat(chunkSize - tailMarker.length) + tailMarker
         : "y".repeat(chunkSize);
-      callbacks.output?.({
+      emitOutput({
         sessionId,
         data: encodeOutput(text),
       });
@@ -179,7 +187,7 @@ describe("terminalEventBus backlog buffer", () => {
     await terminalEventBus.ensureStarted();
     const sessionId = "backend-clear";
     const unsubscribe = terminalEventBus.subscribeOutput(sessionId, () => undefined, false);
-    callbacks.output?.({
+    emitOutput({
       sessionId,
       data: encodeOutput("some initial output"),
     });
@@ -209,12 +217,12 @@ describe("terminalEventBus backlog buffer", () => {
 
     const maxBacklog = 512 * 1024;
     const initialPrefix = "START_OF_STREAM_THAT_SHOULD_BE_DROPPED\n";
-    callbacks.output?.({
+    emitOutput({
       sessionId,
       data: encodeOutput(initialPrefix),
     });
 
-    callbacks.output?.({
+    emitOutput({
       sessionId,
       data: encodeOutput("\x1b]0;background task running\x07"),
     });
@@ -222,13 +230,13 @@ describe("terminalEventBus backlog buffer", () => {
     const chunkSize = 10000;
     const chunkCount = 60;
     for (let index = 0; index < chunkCount; index += 1) {
-      callbacks.output?.({
+      emitOutput({
         sessionId,
         data: encodeOutput(`chunk-${index.toString().padStart(4, "0")}: ${"a".repeat(chunkSize - 16)}\n`),
       });
     }
 
-    callbacks.output?.({
+    emitOutput({
       sessionId,
       data: encodeOutput("\x1b]0;background task complete\x07"),
     });
@@ -255,11 +263,11 @@ describe("terminalEventBus backlog buffer", () => {
 
     const liveChunk1 = "LIVE_CHUNK_ALPHA\n";
     const liveChunk2 = "LIVE_CHUNK_BETA\n";
-    callbacks.output?.({
+    emitOutput({
       sessionId,
       data: encodeOutput(liveChunk1),
     });
-    callbacks.output?.({
+    emitOutput({
       sessionId,
       data: encodeOutput(liveChunk2),
     });
@@ -286,23 +294,23 @@ describe("terminalEventBus backlog buffer", () => {
       false,
     );
 
-    callbacks.output?.({
+    emitOutput({
       sessionId,
       data: encodeOutput("chunk-1"),
       sequence: "101",
-      daemonEpoch: "epoch-A",
+      daemonEpoch: "42",
     });
 
-    callbacks.output?.({
+    emitOutput({
       sessionId,
       data: encodeOutput("chunk-2"),
       sequence: "102",
-      daemonEpoch: "epoch-A",
+      daemonEpoch: "42",
     });
 
     expect(delivered).toEqual([
-      { text: "chunk-1", sequence: "101", daemonEpoch: "epoch-A" },
-      { text: "chunk-2", sequence: "102", daemonEpoch: "epoch-A" },
+      { text: "chunk-1", sequence: "101", daemonEpoch: "42" },
+      { text: "chunk-2", sequence: "102", daemonEpoch: "42" },
     ]);
 
     unsubscribe();
@@ -314,7 +322,7 @@ describe("terminalEventBus backlog buffer", () => {
     const sessionId = "backend-backlog-release";
 
     const unsubscribe = terminalEventBus.subscribeOutput(sessionId, () => undefined, false);
-    callbacks.output?.({ sessionId, data: encodeOutput("y".repeat(4096)) });
+    emitOutput({ sessionId, data: encodeOutput("y".repeat(4096)) });
     expect(getBacklogMetricsForTest(sessionId).chars).toBe(4096);
 
     // The backlog exists only to replay into an attached listener. Once the last
@@ -330,7 +338,7 @@ describe("terminalEventBus backlog buffer", () => {
     const gaps: Array<{ reason?: string }> = [];
     const unsubscribeGap = terminalEventBus.subscribeReplayGap(sessionId, (gap) => gaps.push(gap));
     const unsubscribeOutput = terminalEventBus.subscribeOutput(sessionId, () => undefined, false);
-    callbacks.output?.({ sessionId, data: encodeOutput("before") });
+    emitOutput({ sessionId, data: encodeOutput("before") });
     expect(getBacklogMetricsForTest(sessionId).chars).toBe(6);
 
     // Valid v2 header naming the session, but an unsupported flag layout is irrelevant: force the
@@ -360,8 +368,8 @@ describe("terminalEventBus backlog buffer", () => {
     const maxBacklog = 512 * 1024;
     const unsubscribeSink = terminalEventBus.subscribeOutput(sessionId, () => undefined, false);
     // "€" is e2 82 ac. Overflowing by 2 bytes cuts it after its lead byte, leaving a lone 0xac.
-    callbacks.output?.({ sessionId, data: encodeOutput("€" + "a".repeat(maxBacklog - 3)) });
-    callbacks.output?.({ sessionId, data: encodeOutput("bb") });
+    emitOutput({ sessionId, data: encodeOutput("€" + "a".repeat(maxBacklog - 3)) });
+    emitOutput({ sessionId, data: encodeOutput("bb") });
     const replayedChunks: Uint8Array[] = [];
     const unsubscribe = terminalEventBus.subscribeOutput(sessionId, (chunk) => {
       replayedChunks.push(chunk as Uint8Array);

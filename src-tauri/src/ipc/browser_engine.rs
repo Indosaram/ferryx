@@ -59,6 +59,24 @@ pub async fn cmd_browser_engine_take_fallback(browser_id: String) -> Result<Opti
     Ok(engine_install::take_fallback(&browser_id))
 }
 
+/// "Open this page in the system engine" (the codec fallback bar): keeps the system engine for
+/// the page's site and closes the tab's Chromium session. Returns the page's URL; the pane then
+/// opens the same tab id again, which the kept choice puts on the system webview.
+#[tauri::command]
+pub async fn cmd_browser_open_in_system_engine<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: tauri::State<'_, Arc<BrowserManager>>,
+    browser_id: String,
+) -> Result<String, IpcError> {
+    let state = manager.get_state(&browser_id)?;
+    if state.engine != BrowserEngine::Chromium {
+        return Err(IpcError::new(IpcErrorCode::InvalidArgument, "the tab already uses the system engine"));
+    }
+    crate::browser::codec_fallback::set_site_engine(&app, &state.url, Some(BrowserEngine::System)).await?;
+    crate::ipc::browser::close_browser_session(&app, manager.inner(), &browser_id, None).await?;
+    Ok(state.url)
+}
+
 /// Makes the previously installed engine active again. New tabs (and engines started after
 /// their profile's last tab closed) use it.
 #[tauri::command]

@@ -2,10 +2,10 @@
 //!
 //! Tauri's own `Webview::reload()` takes no cache flag, and wry's implementation calls the plain
 //! `WKWebView.reload()`, so a hard reload has to reach the platform binding directly: macOS
-//! `WKWebView.reloadFromOrigin` (end-to-end revalidation) and Linux WebKitGTK
-//! `WebViewExt::reload_bypass_cache`. This build carries no WebView2 binding, so Windows answers a
-//! hard-reload request with a structured `Unsupported` rather than silently degrading to the
-//! cached soft reload.
+//! `WKWebView.reloadFromOrigin` (end-to-end revalidation), Linux WebKitGTK
+//! `WebViewExt::reload_bypass_cache` and Windows WebView2 CDP `Page.reload {ignoreCache: true}`.
+//! Any other target answers a hard-reload request with a structured `Unsupported` rather than
+//! silently degrading to the cached soft reload.
 
 use crate::ipc::error::{IpcError, IpcErrorCode};
 
@@ -16,6 +16,8 @@ pub enum HardReloadSupport {
     ReloadFromOrigin,
     /// Linux WebKitGTK `WebViewExt::reload_bypass_cache`.
     BypassCache,
+    /// Windows WebView2 DevTools protocol `Page.reload` with `ignoreCache`.
+    CdpIgnoreCache,
     /// No cache-bypassing reload binding on this target.
     Unsupported,
 }
@@ -30,7 +32,12 @@ pub const fn hard_reload_support() -> HardReloadSupport {
     HardReloadSupport::BypassCache
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+pub const fn hard_reload_support() -> HardReloadSupport {
+    HardReloadSupport::CdpIgnoreCache
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub const fn hard_reload_support() -> HardReloadSupport {
     HardReloadSupport::Unsupported
 }
@@ -45,10 +52,15 @@ pub const fn hard_reload_supported() -> bool {
 ///
 /// A caller that asked for fresh content must never silently receive cached bytes, so this never
 /// falls back to the plain reload: an unavailable platform path is reported as an error.
-pub fn hard_reload<R: tauri::Runtime>(webview: &tauri::Webview<R>) -> Result<(), IpcError> {
+/// `on_late_error` hears a failure the engine reports after this returns (Windows CDP).
+pub fn hard_reload<R: tauri::Runtime>(
+    webview: &tauri::Webview<R>,
+    on_late_error: Box<dyn FnOnce(String) + Send>,
+) -> Result<(), IpcError> {
     match hard_reload_support() {
         HardReloadSupport::ReloadFromOrigin => reload_from_origin(webview),
         HardReloadSupport::BypassCache => reload_bypassing_cache(webview),
+        HardReloadSupport::CdpIgnoreCache => reload_ignoring_cache(webview, on_late_error),
         HardReloadSupport::Unsupported => Err(unsupported_error()),
     }
 }
@@ -56,8 +68,32 @@ pub fn hard_reload<R: tauri::Runtime>(webview: &tauri::Webview<R>) -> Result<(),
 fn unsupported_error() -> IpcError {
     IpcError::new(
         IpcErrorCode::Unsupported,
-        "cache-bypassing reload is unavailable on this platform: this build has no WebView2 binding, so a hard reload cannot be performed (a plain reload would silently serve cached content)",
+        "cache-bypassing reload is unavailable on this platform, so a hard reload cannot be performed (a plain reload would silently serve cached content)",
     )
+}
+
+#[cfg(feature = "desktop")]
+#[cfg(target_os = "windows")]
+fn reload_ignoring_cache<R: tauri::Runtime>(
+    webview: &tauri::Webview<R>,
+    on_late_error: Box<dyn FnOnce(String) + Send>,
+) -> Result<(), IpcError> {
+    // The CDP call runs on the WebView2 UI thread and completes asynchronously, so every
+    // failure past the dispatch reaches the tab through `on_late_error`.
+    webview
+        .with_webview(move |platform_webview| {
+            crate::browser::bridge::windows::hard_reload(&platform_webview, on_late_error);
+        })
+        .map_err(webview_unreachable)
+}
+
+#[cfg(feature = "desktop")]
+#[cfg(not(target_os = "windows"))]
+fn reload_ignoring_cache<R: tauri::Runtime>(
+    _webview: &tauri::Webview<R>,
+    _on_late_error: Box<dyn FnOnce(String) + Send>,
+) -> Result<(), IpcError> {
+    Err(unsupported_error())
 }
 
 #[cfg(feature = "desktop")]
@@ -101,7 +137,7 @@ fn reload_bypassing_cache<R: tauri::Runtime>(_webview: &tauri::Webview<R>) -> Re
 }
 
 #[cfg(feature = "desktop")]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn webview_unreachable(error: tauri::Error) -> IpcError {
     IpcError::new(
         IpcErrorCode::InternalError,
@@ -118,6 +154,8 @@ mod tests {
             HardReloadSupport::ReloadFromOrigin
         } else if cfg!(target_os = "linux") {
             HardReloadSupport::BypassCache
+        } else if cfg!(target_os = "windows") {
+            HardReloadSupport::CdpIgnoreCache
         } else {
             HardReloadSupport::Unsupported
         }
@@ -130,9 +168,9 @@ mod tests {
 
     #[test]
     fn hard_reload_supported_is_false_only_without_a_native_path() {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         assert!(hard_reload_supported());
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         assert!(!hard_reload_supported());
     }
 
@@ -148,13 +186,19 @@ mod tests {
         assert_eq!(hard_reload_support(), HardReloadSupport::BypassCache);
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
     #[test]
-    fn hard_reload_support_is_unsupported_off_macos_and_linux() {
+    fn hard_reload_support_is_cdp_ignore_cache_on_windows() {
+        assert_eq!(hard_reload_support(), HardReloadSupport::CdpIgnoreCache);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn hard_reload_support_is_unsupported_elsewhere() {
         assert_eq!(hard_reload_support(), HardReloadSupport::Unsupported);
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     #[test]
     fn unsupported_hard_reload_reports_a_structured_code() {
         assert_eq!(unsupported_error().code, IpcErrorCode::Unsupported);

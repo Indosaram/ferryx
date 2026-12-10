@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BrowserMediaCaptureIndicator, BrowserPermissionPrompts } from "./BrowserPermissionPrompt";
 import type { BrowserPermissionPrompt } from "../lib/browserSitePermissions";
 import { useNativeTerminalVisibility } from "../lib/nativeTerminalVisibility";
+import { isBrowserModeBlockedByModal } from "../lib/shortcuts";
 
 function NativeSurfaceProbe() {
   return <span data-testid="native-surface-probe">{String(useNativeTerminalVisibility())}</span>;
@@ -109,6 +110,20 @@ describe("BrowserPermissionPrompts", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("INTERNAL_ERROR");
   });
 
+  it("explains a geolocation refusal by its code and lets it be dismissed", async () => {
+    render(<BrowserPermissionPrompts browserId="b1" />);
+    await subscribed("browser_permission_refused");
+    fire("browser_permission_refused", { browserId: "b2", origin: "https://maps.test", kind: "geolocation", code: "GEOLOCATION_UNAVAILABLE" });
+    expect(screen.queryByTestId("browser-permission-refused")).toBeNull();
+    fire("browser_permission_refused", { browserId: "b1", origin: "https://maps.test", kind: "geolocation", code: "GEOLOCATION_UNAVAILABLE" });
+    const notice = await screen.findByTestId("browser-permission-refused");
+    expect(notice).toHaveAttribute("data-refusal-code", "GEOLOCATION_UNAVAILABLE");
+    expect(notice).toHaveTextContent("https://maps.test");
+    expect(notice).toHaveTextContent("location");
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByTestId("browser-permission-refused")).toBeNull();
+  });
+
   it("stays in flow without hiding its own pane's native page view", async () => {
     render(
       <>
@@ -124,6 +139,15 @@ describe("BrowserPermissionPrompts", () => {
     // Flush the visibility hook's MutationObserver callback before reading the probe.
     await act(async () => {});
     expect(screen.getByTestId("native-surface-probe")).toHaveTextContent("true");
+  });
+
+  // F_theme r10: the in-flow permission bar is not a modal; Ctrl+W/T/Tab keep working over it.
+  it("does not block the Browser-mode tab chords", async () => {
+    render(<BrowserPermissionPrompts browserId="b1" />);
+    await subscribed("browser_permission_prompt");
+    fire("browser_permission_prompt", cameraPrompt);
+    await screen.findByTestId("browser-permission-prompt");
+    expect(isBrowserModeBlockedByModal()).toBe(false);
   });
 });
 

@@ -1529,6 +1529,44 @@ mod paste_cancel_tests {
         service.close_session(&id).await.unwrap();
     }
 
+    /// The exit cleanup drops each session's lifecycle record, so spawn/exit churn leaves none.
+    #[tokio::test]
+    async fn exited_sessions_leave_no_lifecycle_records() {
+        let service = TerminalService::default();
+        for cycle in 0..1_000 {
+            let (output, rx) = tokio::sync::mpsc::channel(1);
+            let (_id, mut ended) =
+                service.register_output(format!("exit-cycle-{cycle}"), rx, 80, 24);
+            drop(output);
+            tokio::time::timeout(std::time::Duration::from_secs(5), ended.changed())
+                .await
+                .expect("the exit cleanup runs")
+                .expect_err("the pump drops its lifecycle sender once the session ends");
+        }
+        assert_eq!(service.lifecycle.lock().len(), 0);
+    }
+
+    /// Close of a still-running local session tears it down and leaves no lifecycle record behind.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_a_running_session_removes_its_lifecycle_record() {
+        let service = TerminalService::default();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "exec sleep 600"]);
+        let (id, rx) = service.pty_manager().spawn(cmd, 80, 24).unwrap();
+        let (_id, mut ended) = service.register_output(id.clone(), rx, 80, 24);
+        assert_eq!(service.process_state(&id), Some(SessionProcessState::Running));
+
+        service.close_session(&id).await.unwrap();
+        assert!(service.get_session(&id).is_none());
+        assert_eq!(service.process_state(&id), None);
+        tokio::time::timeout(std::time::Duration::from_secs(10), ended.changed())
+            .await
+            .expect("the output pump ends after close")
+            .expect_err("the pump drops its lifecycle sender once the session ends");
+        assert_eq!(service.lifecycle.lock().len(), 0);
+    }
+
     #[cfg(target_os = "linux")]
     async fn await_marker(rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>, marker: &str) -> Option<String> {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {

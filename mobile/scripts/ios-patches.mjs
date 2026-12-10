@@ -137,10 +137,16 @@ export function patchCarPlayFrameworks(source) {
  * Info.plist: declare the CarPlay scene. Without `CPTemplateApplicationSceneSessionRoleApplication`
  * in the manifest, iOS never instantiates the delegate and the app simply has no car surface, with
  * no error to show for it.
+ *
+ * The car surface transcribes speech with `SFSpeechRecognizer`, and iOS terminates an app that asks
+ * for speech-recognition authorization without `NSSpeechRecognitionUsageDescription`, so the purpose
+ * string ships with the scene that needs it.
  */
 export function patchCarPlayInfoPlist(source) {
   if (source.includes("CPTemplateApplicationSceneSessionRoleApplication")) return source;
   const manifest = [
+    "\t<key>NSSpeechRecognitionUsageDescription</key>",
+    "\t<string>Hear what you say to the supervisor from CarPlay.</string>",
     "\t<key>UIApplicationSceneManifest</key>",
     "\t<dict>",
     "\t\t<key>UIApplicationSupportsMultipleScenes</key>",

@@ -213,6 +213,8 @@ pub(super) fn panel_sources() -> ferryx_hub::fleet::PanelSources {
         log: Some(installed.autonomy.action_log()),
         rules: Some(installed.autonomy.rule_store()),
         escalations: Some(installed.autonomy.escalation_source()),
+        // The panel snapshot adds the goal list from the hub that serves supervisor state.
+        work: None,
     })
 }
 
@@ -430,6 +432,7 @@ fn local_host_ids() -> Vec<String> {
 
 /// How often the daemon polls paired hosts for fleet session changes so desktop and mobile
 /// clients receive live `panel.session` updates for remote machines, not just the initial read.
+/// It polls only while a hub generation runs and an owner panel channel is subscribed.
 const REMOTE_FLEET_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -507,6 +510,21 @@ fn start_remote_fleet_sync(
         let mut interval = tokio::time::interval(REMOTE_FLEET_SYNC_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            // Armed before the check, so a subscriber or a generation from here on wakes it.
+            let wake = super::PANEL_CONSUMERS_CHANGED.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
+            if !(super::panel_watched() && super::generation_running().await) {
+                tokio::select! {
+                    changed = stop.changed() => {
+                        if changed.is_err() || *stop.borrow() {
+                            break;
+                        }
+                    }
+                    () = wake => {}
+                }
+                continue;
+            }
             tokio::select! {
                 changed = stop.changed() => {
                     if changed.is_err() || *stop.borrow() {
@@ -1040,6 +1058,7 @@ pub(crate) mod tests {
             log: Some(autonomy.action_log()),
             rules: Some(autonomy.rule_store()),
             escalations: Some(autonomy.escalation_source()),
+            work: None,
         };
         let snapshot = ferryx_hub::fleet::assemble_panel(&sources, vec![blocked("p2")], false, true, 0).await;
         assert_eq!(snapshot.decisions.len(), 1);

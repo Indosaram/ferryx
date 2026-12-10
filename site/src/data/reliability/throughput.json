@@ -1,0 +1,174 @@
+{
+  "schema": "ferryx-throughput/v1",
+  "version": "2026.1208.1",
+  "commit": "unknown",
+  "tree": "unknown",
+  "platform": "macos",
+  "date": "2026-12-08T14:43:42.464Z",
+  "buildProfile": "release",
+  "requested": {
+    "payloadBytes": 268435456,
+    "runs": 5,
+    "cliRuns": 20
+  },
+  "executables": {
+    "daemon": {
+      "path": "/Applications/Ferryx.app/Contents/Helpers/Ferryx Daemon.app/Contents/MacOS/ferryx",
+      "sha256": "4b03f023f4b4b8d63793e6a0cbb85d9d2edee81cd650d74c1c50e4cdde5b10da",
+      "source": "installed-app",
+      "version": "2026.1208.1",
+      "buildProfile": "release",
+      "commit": "unknown",
+      "tree": "unknown",
+      "label": "installed-app 2026.1208.1 release, tree state unknown, commit unknown"
+    },
+    "cli": {
+      "path": "/Applications/Ferryx.app/Contents/MacOS/ferryx-cli",
+      "sha256": "2c05b15317258acc63860d144b6866b762b40eec44c69fa247790128aa9ac874",
+      "source": "installed-app",
+      "version": "2026.1208.1",
+      "buildProfile": "release",
+      "commit": "unknown",
+      "tree": "unknown",
+      "label": "installed-app 2026.1208.1 release, tree state unknown, commit unknown"
+    },
+    "gui": {
+      "path": "/tmp/ferryx-acard-target/debug/bundle/macos/Ferryx QA 20261208t000000z.app/Contents/MacOS/ferryx",
+      "sha256": "bd5a0a726b1905009a8779975a62bba68a4417f6cf72c8d4161531005497330e",
+      "source": "cargo-target",
+      "version": "2026.1208.1",
+      "buildProfile": "debug",
+      "commit": "unknown",
+      "tree": "dirty",
+      "label": "cargo-target 2026.1208.1 debug, dirty tree, commit unknown"
+    }
+  },
+  "sessionCount": 1,
+  "pty": {
+    "payloadBytes": 268435456,
+    "runs": 5,
+    "medianMiBps": 12.33,
+    "p95MiBps": 14.338,
+    "p5MiBps": 12.141,
+    "minMiBps": 12.141,
+    "build": "installed-app 2026.1208.1 release, tree state unknown, commit unknown",
+    "samples": [
+      {
+        "payloadBytes": 268435456,
+        "receivedBytes": 268435456,
+        "droppedChunks": 0,
+        "ms": 20834.008,
+        "mibps": 12.288
+      },
+      {
+        "payloadBytes": 268435456,
+        "receivedBytes": 268435456,
+        "droppedChunks": 0,
+        "ms": 20762.478,
+        "mibps": 12.33
+      },
+      {
+        "payloadBytes": 268435456,
+        "receivedBytes": 268435456,
+        "droppedChunks": 0,
+        "ms": 21084.978,
+        "mibps": 12.141
+      },
+      {
+        "payloadBytes": 268435456,
+        "receivedBytes": 268435456,
+        "droppedChunks": 0,
+        "ms": 19716.276,
+        "mibps": 12.984
+      },
+      {
+        "payloadBytes": 268435456,
+        "receivedBytes": 268435456,
+        "droppedChunks": 0,
+        "ms": 17854.905,
+        "mibps": 14.338
+      }
+    ]
+  },
+  "cli": [
+    {
+      "argv": [
+        "api",
+        "list"
+      ],
+      "measures": "process start only: prints a static catalog (api_catalog.rs) and never contacts the daemon",
+      "runs": 20,
+      "p50Ms": 24.228,
+      "p95Ms": 73.052,
+      "build": "installed-app 2026.1208.1 release, tree state unknown, commit unknown",
+      "samplesMs": [
+        18.36,
+        18.221,
+        21.868,
+        17.464,
+        17.857,
+        17.708,
+        19.276,
+        18.671,
+        27.327,
+        44.508,
+        18.366,
+        33.803,
+        25.277,
+        24.228,
+        25.462,
+        30.797,
+        29.43,
+        73.052,
+        53.006,
+        23.495
+      ]
+    },
+    {
+      "argv": [
+        "agents",
+        "list",
+        "--json"
+      ],
+      "measures": "process start plus one request/response round trip to the isolated daemon",
+      "runs": 20,
+      "p50Ms": 19.246,
+      "p95Ms": 21.309,
+      "build": "installed-app 2026.1208.1 release, tree state unknown, commit unknown",
+      "samplesMs": [
+        21.075,
+        18.766,
+        20.969,
+        19.864,
+        21.309,
+        20.153,
+        19.699,
+        19.246,
+        19.771,
+        18.064,
+        18.91,
+        19.8,
+        19.793,
+        16.857,
+        18.677,
+        17.957,
+        17.545,
+        18.987,
+        17.809,
+        18.987
+      ]
+    }
+  ],
+  "coldStart": {
+    "runs": 5,
+    "medianMs": 1564.328,
+    "build": "cargo-target 2026.1208.1 debug, dirty tree, commit unknown",
+    "samplesMs": [
+      3235.68,
+      1603.745,
+      1451.683,
+      1385.698,
+      1564.328
+    ]
+  }
+}

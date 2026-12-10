@@ -233,6 +233,8 @@ export interface PairedMachineRowProps extends PairedStatusInput {
   onForget: () => void;
   /** Present only when this build supports remote desktop; adds "Open remote desktop". */
   onOpenRemoteDesktop?: () => void;
+  /** The saved SSH host this machine is proven to be reached through; it is a route, not a row. */
+  linkedSsh?: { label: string; onOpen: () => void };
   rowRef: (node: HTMLDivElement | null) => void;
   detailsRef: (node: HTMLButtonElement | null) => void;
   menuTriggerRef?: (node: HTMLButtonElement | null) => void;
@@ -250,7 +252,7 @@ export function PairedMachineRow(props: PairedMachineRowProps) {
       rowKey={`paired:${host.hostId}`}
       name={name}
       actionName={host.name}
-      kindLabel="Paired"
+      kindLabel={props.linkedSsh ? "Paired · SSH" : "Paired"}
       pathChip={pairedPathLabel(host.transport, route)}
       status={status}
       selected={props.selected}
@@ -262,6 +264,7 @@ export function PairedMachineRow(props: PairedMachineRowProps) {
           ? [{ label: "Open remote desktop", onSelect: props.onOpenRemoteDesktop, disabled: busy || host.authStatus !== "paired" }]
           : []),
         { label: "Check capabilities", onSelect: props.onCheck, disabled: busy || !host.generation || !nativeReady },
+        ...(props.linkedSsh ? [{ label: `SSH route (${props.linkedSsh.label})…`, onSelect: props.linkedSsh.onOpen }] : []),
         { label: "Forget credentials…", onSelect: props.onForget, disabled: busy || !host.generation, destructive: true },
       ]}
       onDetails={props.onDetails}

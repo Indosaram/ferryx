@@ -106,6 +106,9 @@ async fn main() -> Result<()> {
             kind: None,
             screen_revision: None,
             workspace_id: None,
+            outcome: None,
+            lease_expires_at_ms: None,
+            interrupted: false,
         });
     };
 

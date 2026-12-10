@@ -145,3 +145,14 @@ async fn test_forward_bridges_attach_and_beats_slow_relay_in_race() {
     assert_eq!(winner.channel, "ssh");
     abort.abort();
 }
+
+#[tokio::test]
+async fn verified_link_is_adopted_only_when_none_is_stored() {
+    record_verified_link("ssh-adopt-box", "machine-adopt");
+    assert_eq!(
+        verified_link_to_adopt("machine-adopt", None).await.as_deref(),
+        Some("ssh-adopt-box")
+    );
+    assert_eq!(verified_link_to_adopt("machine-adopt", Some("ssh-adopt-box")).await, None);
+    assert_eq!(verified_link_to_adopt("machine-never-verified", None).await, None);
+}

@@ -1,6 +1,7 @@
 [package]
 name = "ferryx_engine"
-version = "156.2.0"
+# Kept equal to ENGINE_VERSION in src-tauri/src/browser/engine_install.rs.
+version = "156.2.0-ferryx.2"
 edition = "2024"
 description = "Chromium (CEF) engine process for Ferryx browser panes, downloaded on demand"
 license = "MIT"

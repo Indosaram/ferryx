@@ -63,9 +63,10 @@ install_atomic "$TARGET_DIR/ferryx" "$MACOS_DIR/ferryx"
 # (release bundling) does. A clean or rebuilt target/ therefore has no
 # `$TARGET_DIR/Contents/Info.plist` to copy, which used to abort the run with
 # "cp: .../Contents/Info.plist: No such file or directory". Synthesize the minimal dev
-# plist once per target dir so a fresh checkout can always assemble the dev bundle.
+# plist once per target dir so a fresh checkout can always assemble the dev bundle. A plist written
+# before the ATS exception existed is written again, or plain-http pages keep failing in dev.
 DEV_PLIST="$TARGET_DIR/Contents/Info.plist"
-if [[ ! -f "$DEV_PLIST" ]]; then
+if [[ ! -f "$DEV_PLIST" ]] || ! grep -q '<key>NSAllowsArbitraryLoadsInWebContent</key>' "$DEV_PLIST"; then
     mkdir -p "$(dirname "$DEV_PLIST")"
     cat > "$DEV_PLIST" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -86,6 +87,7 @@ if [[ ! -f "$DEV_PLIST" ]]; then
     <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
     <key>LSMinimumSystemVersion</key><string>10.15</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoadsInWebContent</key><true/></dict>
 </dict>
 </plist>
 PLIST

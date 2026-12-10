@@ -82,6 +82,7 @@ vi.mock(import("../lib/tauri"), async (importOriginal) => {
 });
 // The agent access group has its own tests and subscribes to backend events on mount.
 vi.mock("./settings/BrowserAgentAccessGroup", () => ({ BrowserAgentAccessGroup: () => null }));
+vi.mock("./settings/BrowserSyncGroup", () => ({ BrowserSyncGroup: () => null }));
 
 afterEach(cleanup);
 beforeEach(() => {

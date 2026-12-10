@@ -225,6 +225,26 @@ function applyLaneOrder(
   );
 }
 
+/**
+ * One project group's rows in the order the sidebar renders them: the server lane order where it
+ * has one for the workspace, otherwise the local drag order, with unordered rows in a stable
+ * (workspace, path) order. Anything that numbers rows by position (Cmd+1..9) must use this, or
+ * its numbers drift whenever a refresh returns rows in a different arrival order.
+ */
+export function orderSidebarRows(
+  rows: readonly Worktree[],
+  workspaceId: string,
+  order: {
+    readonly worktreeOrder?: WorktreeOrder;
+    readonly laneOrder?: Readonly<Record<string, readonly string[]>>;
+  },
+): Worktree[] {
+  const laneKeys = order.laneOrder?.[workspaceId];
+  const localOrder: WorktreeOrder = laneKeys && laneKeys.length > 0 ? {} : (order.worktreeOrder ?? {});
+  const local = applyWorktreeOrder(new Map([[workspaceId, [...rows]]]), localOrder).get(workspaceId) ?? [];
+  return applyLaneOrder(local, workspaceId, order.laneOrder);
+}
+
 /** The sidebar as the desktop renders it: groups, order, labels, rows and static states. */
 export function buildSidebarModel(input: SidebarModelInput): SidebarModel {
   const dedupedProjects = deduplicateSidebarProjects(input.projects, input.hosts, input.remoteState);

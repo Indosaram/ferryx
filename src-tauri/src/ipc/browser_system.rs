@@ -741,14 +741,23 @@ pub fn webview_download_handler<R: Runtime>(
     }
 }
 
-/// After a system-webview page loaded: tell its Notification shim the site's permission and
-/// apply the site's remembered zoom.
+/// After a system-webview page loaded: tell its Notification shim the site's permission, apply
+/// the dialog policy an agent set on the tab where the new document could not read it at its
+/// start, and apply the site's remembered zoom. The open-dialog record is left alone: the old
+/// document's was cleared when the navigation started, and a dialog the new document opened
+/// before its load finished is still showing.
 pub fn on_webview_page_loaded<R: Runtime>(app: &AppHandle<R>, manager: &Arc<BrowserManager>, browser_id: &str, url: &str) {
     push_page_permission(app, manager, browser_id, url);
+    let policy = crate::ipc::browser::webview_dialog_policy_script(browser_id);
     let app = app.clone();
     let manager = Arc::clone(manager);
     let browser_id = browser_id.to_string();
     tauri::async_runtime::spawn(async move {
+        if let Some(script) = policy {
+            if let Err(error) = crate::ipc::browser::eval_browser_session(&app, &manager, &browser_id, &script).await {
+                tracing::warn!(%browser_id, %error, "could not apply the dialog policy to the new page");
+            }
+        }
         if let Err(error) = apply_site_zoom(&app, &manager, &browser_id).await {
             tracing::debug!(%error, "could not apply the site zoom");
         }

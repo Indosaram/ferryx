@@ -255,6 +255,27 @@ pub fn drop_discord_keys(incoming: &mut BTreeMap<String, String>) -> Vec<String>
     names
 }
 
+/// Removes every Telegram key from an import (`TELEGRAM_*`, `FERRYX_HUB_TELEGRAM*`, and an
+/// `OMON_HOME_PLATFORM` that names Telegram), so importing an omo plist can never turn Telegram
+/// on: it runs only after the owner stores a token with `ferryx hub telegram set-token`.
+/// Returns the removed names.
+pub fn drop_telegram_keys(incoming: &mut BTreeMap<String, String>) -> Vec<String> {
+    let names: Vec<String> = incoming
+        .iter()
+        .filter(|(key, value)| {
+            key.starts_with("TELEGRAM_")
+                || key.starts_with("FERRYX_HUB_TELEGRAM")
+                || (key.as_str() == "OMON_HOME_PLATFORM"
+                    && value.trim().eq_ignore_ascii_case("telegram"))
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    for name in &names {
+        incoming.remove(name);
+    }
+    names
+}
+
 /// Merges `incoming` over the existing file at `dest` and writes it with mode 0600 through a
 /// temporary file and rename. Returns the key names written; values are never returned.
 pub fn write_merged(dest: &Path, incoming: &BTreeMap<String, String>) -> Result<Vec<String>> {
@@ -319,6 +340,33 @@ mod tests {
             ]
         );
         assert_eq!(incoming.keys().collect::<Vec<_>>(), ["SLACK_APP_TOKEN"]);
+    }
+
+    #[test]
+    fn telegram_keys_are_never_imported() {
+        let mut incoming = BTreeMap::new();
+        for (key, value) in [
+            ("TELEGRAM_BOT_TOKEN", "x"),
+            ("FERRYX_HUB_TELEGRAM_TOKEN", "x"),
+            ("FERRYX_HUB_TELEGRAM_OWNER", "42"),
+            ("OMON_HOME_PLATFORM", " Telegram "),
+            ("SLACK_APP_TOKEN", "x"),
+        ] {
+            incoming.insert(key.to_owned(), value.to_owned());
+        }
+        let dropped = super::drop_telegram_keys(&mut incoming);
+        assert_eq!(
+            dropped,
+            [
+                "FERRYX_HUB_TELEGRAM_OWNER",
+                "FERRYX_HUB_TELEGRAM_TOKEN",
+                "OMON_HOME_PLATFORM",
+                "TELEGRAM_BOT_TOKEN"
+            ]
+        );
+        assert_eq!(incoming.keys().collect::<Vec<_>>(), ["SLACK_APP_TOKEN"]);
+        let mut slack_home = BTreeMap::from([("OMON_HOME_PLATFORM".to_owned(), "slack".to_owned())]);
+        assert!(super::drop_telegram_keys(&mut slack_home).is_empty());
     }
 
     use super::*;

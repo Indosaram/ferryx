@@ -125,7 +125,7 @@ where
 /// predecessor's declaration, or is missing, refuses the session so the predecessor keeps it.
 #[cfg(any(unix, test))]
 fn adopt_transferred_ownership(
-    metadata: &RwLock<HashMap<String, StoredSessionMeta>>,
+    metadata: &RwLock<SessionMetaTable>,
     session_id: &str,
     declared: &DaemonSessionDetails,
     exported: Option<serde_json::Value>,
@@ -213,7 +213,7 @@ where
 /// predecessor: a relinquished session must not leave this daemon claiming its workspace.
 #[cfg(any(unix, test))]
 fn release_adopted_ownership(
-    metadata: &RwLock<HashMap<String, StoredSessionMeta>>,
+    metadata: &RwLock<SessionMetaTable>,
     session_ids: &[String],
 ) {
     let mut records = metadata.write();
@@ -638,8 +638,8 @@ mod pane_liveness_adopted_ownership_tests {
         details
     }
 
-    fn metadata() -> RwLock<HashMap<String, StoredSessionMeta>> {
-        RwLock::new(HashMap::new())
+    fn metadata() -> RwLock<SessionMetaTable> {
+        RwLock::new(SessionMetaTable::default())
     }
 
     /// The successor has no record of its own for a session it never spawned, so the record the
@@ -1956,6 +1956,10 @@ pub fn get_transport_token_path() -> PathBuf {
 /// Length of every generated transport token.
 #[cfg(not(unix))]
 const TRANSPORT_TOKEN_LEN: usize = 48;
+/// Capacity a connection keeps in its request line and response buffers between requests. One
+/// large frame (a paste, a big snapshot) must not pin its peak allocation for the connection's
+/// whole life; ordinary frames still reuse the buffers without reallocating.
+const CONNECTION_BUFFER_RETAIN: usize = 64 * 1024;
 
 /// One per-boot bearer token, drawn from the crate's CSPRNG.
 #[cfg(not(unix))]
@@ -2447,12 +2451,55 @@ type ProcessSnapshotCapture = Arc<
     dyn Fn() -> std::io::Result<crate::terminal::foreground::ProcessSnapshot> + Send + Sync,
 >;
 
-/// Longest an unchanged set of panes goes without a full process listing. A foreground
-/// change inside the same process group (an `exec`, a job without job control) is caught here.
-const FOREGROUND_IDLE_REFRESH: Duration = Duration::from_secs(2);
+/// How often the foreground marker of a pane with recent activity is re-read.
+const FOREGROUND_POLL: Duration = Duration::from_millis(250);
+/// How long after a pane's last input or output its marker keeps being re-read: a program the
+/// input started takes the foreground a moment after the echo that woke the observer.
+const FOREGROUND_ACTIVITY_TRAIL: Duration = Duration::from_secs(1);
+/// Quiet time after a pane's activity before the listing it asks for, so the listing sees the
+/// state the burst left rather than its first byte.
+const FOREGROUND_SETTLE: Duration = Duration::from_millis(300);
+/// Least time between two activity-driven listings for one pane, however busy it is.
+const FOREGROUND_LISTING_INTERVAL: Duration = Duration::from_secs(2);
+/// Period of the safety listing, which catches a foreground change inside one process group (an
+/// `exec`, a job without job control). It runs only while some pane's marker changed within
+/// [`FOREGROUND_SAFETY_WINDOW`]: an idle daemon lists nothing.
+const FOREGROUND_SAFETY_REFRESH: Duration = Duration::from_secs(30);
+const FOREGROUND_SAFETY_WINDOW: Duration = Duration::from_secs(60);
 
-/// One pane's cheap per-tick foreground marker: its foreground process group on Unix. ConPTY
-/// has no equivalent, so there the observer relies on the idle refresh alone.
+/// What the foreground observer remembers of one pane's activity.
+struct ForegroundWatch {
+    /// The pane's last input or output, `None` before any.
+    last_activity: Option<tokio::time::Instant>,
+    /// Activity since the last listing asked for one; when it began.
+    wanted_since: Option<tokio::time::Instant>,
+    last_listed: Option<tokio::time::Instant>,
+}
+
+impl ForegroundWatch {
+    /// When this pane's activity is owed a listing: once the burst settled (or has run for a
+    /// whole interval), and never sooner than an interval after the previous listing.
+    fn listing_due_at(&self) -> Option<tokio::time::Instant> {
+        let wanted_since = self.wanted_since?;
+        let settled = self
+            .last_activity
+            .map_or(wanted_since, |at| at + FOREGROUND_SETTLE)
+            .min(wanted_since + FOREGROUND_LISTING_INTERVAL);
+        Some(
+            self.last_listed
+                .map_or(settled, |at| settled.max(at + FOREGROUND_LISTING_INTERVAL)),
+        )
+    }
+
+    /// Whether the pane's marker is still worth re-reading at `now`.
+    fn trailing(&self, now: tokio::time::Instant) -> bool {
+        self.last_activity
+            .is_some_and(|at| now < at + FOREGROUND_ACTIVITY_TRAIL)
+    }
+}
+
+/// One pane's cheap foreground marker: its foreground process group on Unix. ConPTY has no
+/// equivalent, so there the observer relies on activity-driven listings alone.
 fn foreground_marker(session: &crate::terminal::session::PtySession) -> Option<u32> {
     #[cfg(unix)]
     {
@@ -2463,6 +2510,36 @@ fn foreground_marker(session: &crate::terminal::session::PtySession) -> Option<u
         let _ = session;
         None
     }
+}
+
+/// The earliest moment the foreground observer has work without new activity: the next marker
+/// read of a pane with recent activity, a settled pane's listing, a due probe, or the safety
+/// listing. `None` when nothing is pending: the observer then waits for activity alone.
+fn next_foreground_wake(
+    now: tokio::time::Instant,
+    watches: &HashMap<String, ForegroundWatch>,
+    probes: &HashMap<String, MachineIdentityProbe>,
+    last_snapshot_at: Option<tokio::time::Instant>,
+    last_marker_change: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    let poll = watches
+        .values()
+        .any(|watch| watch.trailing(now))
+        .then(|| now + FOREGROUND_POLL);
+    let listing = watches
+        .values()
+        .filter_map(ForegroundWatch::listing_due_at)
+        .min();
+    let probe = probes
+        .values()
+        .filter(|probe| !probe.finished && !probe.in_flight)
+        .map(|probe| probe.next_at)
+        .min();
+    let safety = last_marker_change.and_then(|changed| {
+        let at = last_snapshot_at.map_or(now, |at| at + FOREGROUND_SAFETY_REFRESH);
+        (at < changed + FOREGROUND_SAFETY_WINDOW).then_some(at)
+    });
+    [poll, listing, probe, safety].into_iter().flatten().min()
 }
 
 /// Publishes OSC 7501 summaries as Protocol states and remembers, per session, which foreground
@@ -2687,6 +2764,7 @@ pub struct DaemonServer {
     pub session_router: Arc<crate::daemon::proxy::SessionRouter>,
     pub handover_manager: Arc<crate::daemon::handover::HandoverManager>,
     resource_sampler: Arc<crate::daemon::resource_usage::ResourceSampler>,
+    stream_attachments: StreamAttachmentRegistry,
     terminal_service: Arc<TerminalService>,
     workspace_registry: WorkspaceRegistry,
     remote_state: Arc<RemoteGatewayState>,
@@ -4346,6 +4424,63 @@ pub(crate) struct SequencedStream {
     pub(crate) hub: Arc<TerminalOutputHub>,
 }
 
+/// What `pump_sequenced_stream_inner` streams besides the session output itself.
+struct StreamOptions {
+    /// Carried by the exit frame; captured before streaming because the PTY leaves the registry
+    /// as soon as it exits.
+    incarnation: Option<String>,
+    exit_status: Option<crate::terminal::output_hub::ExitStatusSlot>,
+    status_source: Option<StreamStatusSource>,
+    /// Stream every non-output frame (status, agent state, gaps, exit) and drop output chunks and
+    /// lag replays, so a subscriber that renders the bytes elsewhere costs no output encoding.
+    control_only: bool,
+}
+
+/// Live local attach streams per session, split by whether they carry output. `DescribeSession`
+/// reports it so a client can prove how many output-carrying streams a session really has.
+#[derive(Default)]
+struct StreamAttachmentRegistry(Mutex<HashMap<String, crate::daemon::protocol::StreamAttachmentCounts>>);
+
+impl StreamAttachmentRegistry {
+    fn track(&self, session_id: &str, control_only: bool) -> StreamAttachmentGuard<'_> {
+        let mut counts = self.0.lock();
+        let entry = counts.entry(session_id.to_owned()).or_default();
+        if control_only {
+            entry.control += 1;
+        } else {
+            entry.output += 1;
+        }
+        StreamAttachmentGuard { registry: self, session_id: session_id.to_owned(), control_only }
+    }
+
+    fn counts(&self, session_id: &str) -> crate::daemon::protocol::StreamAttachmentCounts {
+        self.0.lock().get(session_id).copied().unwrap_or_default()
+    }
+}
+
+/// Counts one attach stream for as long as its pump runs.
+struct StreamAttachmentGuard<'a> {
+    registry: &'a StreamAttachmentRegistry,
+    session_id: String,
+    control_only: bool,
+}
+
+impl Drop for StreamAttachmentGuard<'_> {
+    fn drop(&mut self) {
+        let mut counts = self.registry.0.lock();
+        if let Some(entry) = counts.get_mut(&self.session_id) {
+            if self.control_only {
+                entry.control = entry.control.saturating_sub(1);
+            } else {
+                entry.output = entry.output.saturating_sub(1);
+            }
+            if entry.output == 0 && entry.control == 0 {
+                counts.remove(&self.session_id);
+            }
+        }
+    }
+}
+
 /// Optional status watch stream interleaved directly inside `pump_sequenced_stream_inner`,
 /// avoiding an intermediate `tokio::io::duplex` + `BufReader::lines()` wrapper per subscriber.
 enum StreamStatusSource {
@@ -4637,7 +4772,9 @@ impl DaemonServer {
             session_removed_sink: parking_lot::Mutex::new(None),
             spawn_idempotency_cache: Arc::new(Mutex::new(HashMap::new())),
             spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
-            split_admission: Mutex::new(HashMap::new()),
+            spawn_claims: SpawnClaims::new(),
+            spawn_prune_pending: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            split_admission: Default::default(),
             machine_controllers: tokio::sync::Mutex::new(HashMap::new()),
             machine_lifecycles: Arc::new(Mutex::new(HashMap::new())),
             remote_persistence_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -4656,7 +4793,7 @@ impl DaemonServer {
                 .clone()
                 .map(|p| p.join("ssh_hosts.json"))
                 .unwrap_or_else(daemon_ssh_store_path),
-            session_metadata: Arc::new(RwLock::new(HashMap::new())),
+            session_metadata: Arc::new(RwLock::new(SessionMetaTable::default())),
             provider_session_claims: Arc::new(Mutex::new(HashMap::new())),
             desktop_geometries: Arc::new(Mutex::new(HashMap::new())),
             size_drivers: Arc::new(Mutex::new(HashMap::new())),
@@ -4665,6 +4802,8 @@ impl DaemonServer {
             lineage_generation: tokio::sync::watch::channel(0).0,
             #[cfg(test)]
             test_shell_command: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            local_spawn_hook: parking_lot::Mutex::new(None),
         });
         // Tunnel state belongs to the daemon: definitions in their own file beside
         // the host store, runtimes reclaimed by this module on the next boot.
@@ -4953,6 +5092,7 @@ impl DaemonServer {
             session_router,
             handover_manager,
             resource_sampler: Arc::new(crate::daemon::resource_usage::ResourceSampler::new()),
+            stream_attachments: StreamAttachmentRegistry::default(),
             terminal_service,
             workspace_registry,
             remote_state,
@@ -5161,6 +5301,7 @@ impl DaemonServer {
                     if let Some(ref mut auth) = session.recovery_authority {
                         auth.daemon_epoch = Some(self.epoch.to_string());
                     }
+                    session.stream_attachments = Some(self.stream_attachments.counts(session_id));
                     DaemonResponse::DescribeSessionOk {
                         session,
                         daemon_epoch: Some(self.epoch.to_string()),
@@ -6178,8 +6319,15 @@ impl DaemonServer {
 
     /// The observer with its full process listing injected, so a test can count how often
     /// the expensive capture runs.
+    ///
+    /// The observer is event driven: it sleeps until a pane produces output or receives input
+    /// ([`TerminalOutputHub::touch_activity`]). A touched pane has its cheap marker re-read for
+    /// [`FOREGROUND_ACTIVITY_TRAIL`]; a marker change is listed at once, and the activity itself
+    /// asks for one listing once it settles, at most one per [`FOREGROUND_LISTING_INTERVAL`] per
+    /// pane (the only listings ConPTY gets). A pane that does nothing costs nothing.
     fn spawn_foreground_observer_with(self: &Arc<Self>, capture: ProcessSnapshotCapture) {
         let server = Arc::downgrade(self);
+        let mut activity = self.terminal_service.output_hub().subscribe_activity();
         tokio::spawn(async move {
             let mut transitions =
                 HashMap::<String, crate::terminal::foreground::ProcessTransition>::new();
@@ -6189,26 +6337,61 @@ impl DaemonServer {
             let mut keyboard_modes =
                 HashMap::<String, crate::terminal::foreground::KeyboardModeTransition>::new();
             // Each session's cheap foreground marker (tcgetpgrp on Unix) as of the last full
-            // listing. An idle pane's foreground cannot change without this marker changing,
-            // so the full listing only runs on a change, a due probe, or the slow refresh.
+            // listing, and as last read. A foreground change shows in the marker, so a changed
+            // marker is listed at once.
             let mut sampled_markers = HashMap::<String, Option<u32>>::new();
             let mut markers = HashMap::<String, Option<u32>>::new();
+            let mut watches = HashMap::<String, ForegroundWatch>::new();
             let mut requested_revisions = HashMap::<String, u64>::new();
             let mut last_snapshot_at: Option<tokio::time::Instant> = None;
+            let mut last_marker_change: Option<tokio::time::Instant> = None;
+            let mut last_pass: Option<tokio::time::Instant> = None;
             // Re-explore-4 G2: per-pane discovery of the provider session an agent that reports
-            // nothing holds. Probes run off the tick and post back whether to stop.
+            // nothing holds. Probes run off the pass and post back whether to stop.
             let mut probes = HashMap::<String, MachineIdentityProbe>::new();
             let (probe_done_tx, mut probe_done) =
                 tokio::sync::mpsc::unbounded_channel::<(String, u32, bool)>();
-            // Inspect even without output. This cadence only collects positive process
-            // evidence; neither elapsed time nor silence can release activity.
-            let mut sample = tokio::time::interval(std::time::Duration::from_millis(250));
-            sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut wake_at: Option<tokio::time::Instant> = None;
             loop {
-                sample.tick().await;
+                // Sleep until a pane is touched, a probe finishes or the earliest pending deadline.
+                // Neither elapsed time nor silence can release activity: deadlines only collect
+                // positive process evidence.
+                if last_pass.is_some() {
+                    let deadline = async {
+                        match wake_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::select! {
+                        changed = activity.changed() => {
+                            // The hub is gone with its server.
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                        Some(done) = probe_done.recv() => {
+                            let (id, agent_pid, finished) = done;
+                            if let Some(probe) = probes.get_mut(&id).filter(|p| p.agent_pid == agent_pid) {
+                                probe.in_flight = false;
+                                probe.finished |= finished;
+                            }
+                        }
+                        () = deadline => {}
+                    }
+                }
+                // A streaming pane touches the hub continuously: at most one pass per poll period.
+                if let Some(previous) = last_pass {
+                    tokio::time::sleep_until(previous + FOREGROUND_POLL).await;
+                }
+                let now = tokio::time::Instant::now();
+                last_pass = Some(now);
+                wake_at = None;
                 let Some(server) = server.upgrade() else {
                     break;
                 };
+                activity.borrow_and_update();
+                let touched = server.terminal_service.output_hub().take_activity();
                 let sessions: Vec<_> = server
                     .terminal_service
                     .list_sessions()
@@ -6226,6 +6409,9 @@ impl DaemonServer {
                     transitions.retain(|id, _| live_ids.contains(id.as_str()));
                     keyboard_modes.retain(|id, _| live_ids.contains(id.as_str()));
                     probes.retain(|id, _| live_ids.contains(id.as_str()));
+                    watches.retain(|id, _| live_ids.contains(id.as_str()));
+                    sampled_markers.retain(|id, _| live_ids.contains(id.as_str()));
+                    markers.retain(|id, _| live_ids.contains(id.as_str()));
                     server
                         .protocol_reporters
                         .retain(|id| live_ids.contains(id));
@@ -6238,31 +6424,76 @@ impl DaemonServer {
                 }
                 // No live session means nothing to classify: skip the process listing.
                 if sessions.is_empty() {
-                    sampled_markers.clear();
-                    markers.clear();
                     requested_revisions.clear();
                     continue;
                 }
-                markers.clear();
+                for (id, _) in &sessions {
+                    // A pane seen for the first time (or at startup) is listed at once.
+                    let watch = watches.entry(id.clone()).or_insert_with(|| ForegroundWatch {
+                        last_activity: None,
+                        wanted_since: Some(now),
+                        last_listed: None,
+                    });
+                    if touched.contains(id) {
+                        watch.last_activity = Some(now);
+                        watch.wanted_since.get_or_insert(now);
+                    }
+                }
+                // The cheap marker, only for panes with recent activity.
+                let mut marker_changed = false;
                 for (id, session) in &sessions {
+                    if !watches.get(id).is_some_and(|watch| watch.trailing(now)) {
+                        continue;
+                    }
                     let marker = foreground_marker(session);
-                    // Every tick's group, listing or not: a child group sampled before an OSC 7501
-                    // report attributed to the shell's group marks that report as the child's.
+                    // A child group sampled before an OSC 7501 report attributed to the shell's
+                    // group marks that report as the child's.
                     server.protocol_reporters.sampled(id, marker);
+                    // ConPTY has no marker, so a missing one never counts as a change.
+                    marker_changed |= marker.is_some()
+                        && sampled_markers.get(id).copied().flatten() != marker;
                     markers.insert(id.clone(), marker);
                 }
-                let now = tokio::time::Instant::now();
+                if marker_changed {
+                    last_marker_change = Some(now);
+                }
                 let probe_due = probes
                     .values()
                     .any(|probe| !probe.finished && !probe.in_flight && now >= probe.next_at);
-                let refresh_due = last_snapshot_at.is_none_or(|at| {
-                    now.duration_since(at) >= FOREGROUND_IDLE_REFRESH
+                let activity_due = watches
+                    .values()
+                    .any(|watch| watch.listing_due_at().is_some_and(|at| now >= at));
+                let safety_due = last_marker_change.is_some_and(|changed| {
+                    now.duration_since(changed) < FOREGROUND_SAFETY_WINDOW
+                        && last_snapshot_at.is_none_or(|at| {
+                            now.duration_since(at) >= FOREGROUND_SAFETY_REFRESH
+                        })
                 });
-                if markers == sampled_markers && !probe_due && !refresh_due {
+                if !(marker_changed || probe_due || activity_due || safety_due) {
+                    wake_at = next_foreground_wake(
+                        now,
+                        &watches,
+                        &probes,
+                        last_snapshot_at,
+                        last_marker_change,
+                    );
                     continue;
                 }
-                std::mem::swap(&mut sampled_markers, &mut markers);
+                // The listing classifies every pane, so each one's marker is read now, not when
+                // it was last active.
+                for (id, session) in &sessions {
+                    if !watches.get(id).is_some_and(|watch| watch.trailing(now)) {
+                        let marker = foreground_marker(session);
+                        server.protocol_reporters.sampled(id, marker);
+                        markers.insert(id.clone(), marker);
+                    }
+                }
+                sampled_markers.clone_from(&markers);
                 last_snapshot_at = Some(now);
+                for watch in watches.values_mut() {
+                    watch.wanted_since = None;
+                    watch.last_listed = Some(now);
+                }
                 // Each session's newest OSC 7501 revision, read before the listing is requested:
                 // a report applied by then was written by a process that already existed, so a
                 // listing without any such process proves it gone. A report applied later is
@@ -6276,12 +6507,10 @@ impl DaemonServer {
                 }
                 let capture = Arc::clone(&capture);
                 let observations = crate::ipc::run_blocking(move || {
-                    // One process listing per tick. On Windows that listing is a full
-                    // PowerShell enumeration, so capturing it per session multiplied the
-                    // cost by the pane count; every session in this tick is classified
-                    // against the same sample. A failed capture is unknown ownership for
-                    // all of them, which is the same evidence a failed per-session
-                    // inspection already produced.
+                    // One process listing per pass, shared by every session: it walks the whole
+                    // process table, so a per-session listing would multiply that cost by the
+                    // pane count. A failed capture is unknown ownership for all of them, which
+                    // is the same evidence a failed per-session inspection already produced.
                     let snapshot = capture();
                     Ok(sessions
                         .into_iter()
@@ -6388,6 +6617,14 @@ impl DaemonServer {
                                             .copied()
                                             .unwrap_or(0)
                                             .max(released.unwrap_or(0));
+                                        // The agent the listing proved, for a sighting edge.
+                                        let sighted = match observation {
+                                            Some(crate::terminal::foreground::Foreground::Agent {
+                                                agent,
+                                                ..
+                                            }) => Some(agent),
+                                            _ => None,
+                                        };
                                         match edge {
                                         Some(crate::terminal::foreground::AgentProcessEdge::Released) => {
                                             server.agent_states.release_foreground(&id);
@@ -6398,7 +6635,19 @@ impl DaemonServer {
                                             server.program_exited(&id, through);
                                         }
                                         Some(crate::terminal::foreground::AgentProcessEdge::Observed) => {
-                                            server.agent_states.observe_foreground_agent(&id);
+                                            server.agent_states.observe_foreground_agent(&id, sighted, false);
+                                        }
+                                        // A different agent took the pane with no prompt in
+                                        // between: end the previous agent exactly as a release
+                                        // would, then record the new one as the pane's identity.
+                                        Some(crate::terminal::foreground::AgentProcessEdge::Replaced) => {
+                                            server.agent_states.release_foreground(&id);
+                                            if server.session_service.agent_control_failed(&id) {
+                                                publish_failed_session(&server, &id);
+                                            }
+                                            server.session_service.release_provider_claim(&id);
+                                            server.program_exited(&id, through);
+                                            server.agent_states.observe_foreground_agent(&id, sighted, true);
                                         }
                                         None if released.is_some() => {
                                             server.program_exited(&id, through)
@@ -6417,6 +6666,13 @@ impl DaemonServer {
                         tracing::warn!(%error, "foreground observer failed; holding state")
                     }
                 }
+                wake_at = next_foreground_wake(
+                    tokio::time::Instant::now(),
+                    &watches,
+                    &probes,
+                    last_snapshot_at,
+                    last_marker_change,
+                );
             }
         });
     }
@@ -7856,6 +8112,7 @@ impl DaemonServer {
         let (read_half, mut write_half) = tokio::io::split(stream);
         let mut reader = BufReader::new(read_half);
         let mut line = String::new();
+        let mut response_buf = Vec::new();
         let mut abort_rx = self.handover_manager.subscribe_client_abort();
         // Set once the connection has presented this boot's transport token. Unix inherits the
         // socket's ownership boundary and never needs the check.
@@ -7899,6 +8156,7 @@ impl DaemonServer {
                         transport_authenticated = true;
                     }
                     line.clear();
+                    line.shrink_to(CONNECTION_BUFFER_RETAIN);
                     let should_check_retirement = matches!(
                         req.as_ref(),
                         Ok(DaemonRequest::Close { .. }) | Ok(DaemonRequest::Hibernate { .. }) | Ok(DaemonRequest::CommitHandover { .. })
@@ -8341,6 +8599,8 @@ impl DaemonServer {
                 Ok(DaemonRequest::RemoteWrite { session_id, generation, data }) if self.serves_paired_here(&session_id) => {
                     // Raw input: marked before it is written, so no supervisor delivery claims its turn.
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
+                    // Input may start or end a program: the foreground observer looks at this pane.
+                    self.terminal_service.output_hub().touch_activity(&session_id);
                     match self.terminal_service.write_input_operation(&session_id, generation, data) {
                         Ok(op) => match op.await {
                             Ok(()) => if qa_hold_write_ack(&session_id, &mut reader).await { DaemonResponse::WriteOk } else { break },
@@ -8358,6 +8618,8 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::RemoteWrite { session_id, generation, data }) => {
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
+                    // Input may start or end a program: the foreground observer looks at this pane.
+                    self.terminal_service.output_hub().touch_activity(&session_id);
                     match (!self.terminal_service.remote().contains(&session_id))
                         .then(|| self.session_service.router().find_legacy_peer_for_session(&session_id))
                         .flatten()
@@ -8712,6 +8974,8 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::Write { session_id, data }) if self.serves_paired_here(&session_id) => {
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
+                    // Input may start or end a program: the foreground observer looks at this pane.
+                    self.terminal_service.output_hub().touch_activity(&session_id);
                     let typed = crate::hub_runtime::panel_autonomy::typed_answer_of(&session_id, &data);
                     match self.terminal_service.write_input_operation(&session_id, 0, data) {
                         Ok(pending) => match pending.await {
@@ -8738,6 +9002,8 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::Write { session_id, data }) => {
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
+                    // Input may start or end a program: the foreground observer looks at this pane.
+                    self.terminal_service.output_hub().touch_activity(&session_id);
                     // The owner's digit on a tracked prompt is learned once it went through.
                     let typed = crate::hub_runtime::panel_autonomy::typed_answer_of(&session_id, &data);
                     #[cfg(feature = "local-split-qa")]
@@ -8788,6 +9054,8 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::PasteWrite { session_id, paste_id, data, final_chunk }) => {
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
+                    // Input may start or end a program: the foreground observer looks at this pane.
+                    self.terminal_service.output_hub().touch_activity(&session_id);
                     let served_here = self.serves_paired_here(&session_id);
                     if served_here || self.session_router.is_local_session(&session_id) {
                         let result = if served_here {
@@ -8963,6 +9231,7 @@ impl DaemonServer {
                 Ok(DaemonRequest::Attach {
                     session_id,
                     after_sequence,
+                    control_only,
                 }) => {
                     // Correct a retained identity the pane's process contradicts before the
                     // subscriber's snapshot is taken, so a reloaded `mhc` pane is labelled correctly
@@ -9052,6 +9321,9 @@ impl DaemonServer {
                                     history_segments,
                                     remote_generation,
                                 };
+                                // Counted before the answer is written, so a client that has its attach
+                                // answer already sees this stream in `DescribeSession`.
+                                let _attachment_guard = self.stream_attachments.track(&session_id, control_only);
                                 let mut resp_json = serde_json::to_string(&resp).unwrap();
                                 resp_json.push('\n');
                                 let _ = write_half.write_all(resp_json.as_bytes()).await;
@@ -9075,6 +9347,7 @@ impl DaemonServer {
                                     Some(agent_subscription),
                                     Some(&mut reader),
                                     exit_status,
+                                    control_only,
                                 )
                                 .await;
                                 return;
@@ -9577,8 +9850,10 @@ impl DaemonServer {
                     capabilities.push(crate::daemon::protocol::AGENT_PROMPT_CAPABILITY.into());
                     capabilities.push(crate::daemon::protocol::AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY.into());
                     capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY.into());
+                    capabilities.push(crate::daemon::protocol::SETUP_COMMAND_CAPABILITY.into());
                     capabilities.push(crate::daemon::protocol::AGENT_MEMORY_BLOCK_CAPABILITY.into());
                     capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY.into());
+                    capabilities.push(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY.into());
                     capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1.into());
                     capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1.into());
                     #[cfg(feature = "remote-desktop")]
@@ -10633,6 +10908,46 @@ impl DaemonServer {
                         }
                         // One command on a paired host, through the same relay route the remote
                         // UI uses. A lost answer is outcome-unknown and is not issued again.
+                        // Driver lease calls (`browser driver claim|release|heartbeat --host`)
+                        // go through the lease service, which builds their fencing context.
+                        Some(host_id) if command == "driverClaim" => {
+                            crate::remote::browser_command_service::claim_driver(
+                                &self.paired_hosts,
+                                host_id,
+                                browser_id,
+                            )
+                            .await
+                        }
+                        Some(host_id)
+                            if command == "driverRelease" || command == "driverHeartbeat" =>
+                        {
+                            let number = |value: Option<String>| value.and_then(|v| v.parse().ok());
+                            let lease = crate::daemon::browser_command::BrowserLeaseFields {
+                                lease_epoch: number(lease_epoch),
+                                device_id,
+                                connection_id,
+                                browser_instance_id,
+                                desktop_epoch: number(desktop_epoch),
+                                document_generation: number(document_generation),
+                            };
+                            if command == "driverRelease" {
+                                crate::remote::browser_command_service::release_driver(
+                                    &self.paired_hosts,
+                                    host_id,
+                                    browser_id,
+                                    lease,
+                                )
+                                .await
+                            } else {
+                                crate::remote::browser_command_service::heartbeat_driver(
+                                    &self.paired_hosts,
+                                    host_id,
+                                    browser_id,
+                                    lease,
+                                )
+                                .await
+                            }
+                        }
                         Some(host_id) => {
                             crate::remote::browser_command_service::forward_browser(
                                 &self.remote_state,
@@ -10664,9 +10979,12 @@ impl DaemonServer {
                 Err(e) => daemon_error(format!("Malformed request: {e}"),),
             };
 
-            let mut resp_json = serde_json::to_string(&resp).unwrap();
-            resp_json.push('\n');
-            if write_half.write_all(resp_json.as_bytes()).await.is_err() {
+            response_buf.clear();
+            serde_json::to_writer(&mut response_buf, &resp).unwrap();
+            response_buf.push(b'\n');
+            let written = write_half.write_all(&response_buf).await;
+            response_buf.shrink_to(CONNECTION_BUFFER_RETAIN);
+            if written.is_err() {
                 break;
             }
             let _ = write_half.flush().await;
@@ -11638,6 +11956,7 @@ impl DaemonServer {
         agent_rx: Option<AgentStateSubscription>,
         client_reader: Option<R>,
         exit_status: Option<crate::terminal::output_hub::ExitStatusSlot>,
+        control_only: bool,
     ) where
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
         R: tokio::io::AsyncRead + Unpin + Send,
@@ -11673,9 +11992,7 @@ impl DaemonServer {
             writer,
             agent_rx,
             client_reader,
-            incarnation,
-            exit_status,
-            status_source,
+            StreamOptions { incarnation, exit_status, status_source, control_only },
         )
         .await;
     }
@@ -11696,9 +12013,7 @@ impl DaemonServer {
             writer,
             agent_state_rx,
             client_reader,
-            incarnation,
-            exit_status,
-            None,
+            StreamOptions { incarnation, exit_status, status_source: None, control_only: false },
         )
         .await
     }
@@ -11708,13 +12023,12 @@ impl DaemonServer {
         writer: W,
         mut agent_state_rx: Option<AgentStateSubscription>,
         mut client_reader: Option<R>,
-        incarnation: Option<String>,
-        exit_status: Option<crate::terminal::output_hub::ExitStatusSlot>,
-        mut status_source: Option<StreamStatusSource>,
+        options: StreamOptions,
     ) where
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
         R: tokio::io::AsyncRead + Unpin + Send,
     {
+        let StreamOptions { incarnation, exit_status, mut status_source, control_only } = options;
         let SequencedStream { session_id, mut rx, hub } = stream;
         let mut writer = BufWriter::new(writer);
         // Reused serialization buffer: one allocation serves the whole stream instead of a
@@ -11911,6 +12225,9 @@ impl DaemonServer {
                         continue;
                     }
                     last_seen_sequence = Some(chunk.sequence);
+                    if control_only {
+                        continue;
+                    }
                     {
                         let msg = DaemonStreamMessage::Output {
                             session_id: Cow::Borrowed(&session_id),
@@ -11982,6 +12299,10 @@ impl DaemonServer {
                         break;
                     }
                     reset_frame_buf(&mut frame_buf);
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) if control_only => {
+                    // The receiver already skipped past the lost chunks; a control stream has no
+                    // output to resynchronize, and its gaps and exit still arrive in order.
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     // Re-subscribe with sequence after last_seen_sequence to recover replay gap
@@ -12310,6 +12631,9 @@ mod protocol_release_tests {
         }));
         tokio::time::timeout(Duration::from_secs(10), async {
             listed_rx.recv().await.unwrap();
+            // The pane is silent while the agent waits: activity asks for the second listing,
+            // which the observer takes only after it classified the first.
+            server.terminal_service.output_hub().touch_activity(&id);
             listed_rx.recv().await.unwrap();
         })
         .await
@@ -12936,6 +13260,9 @@ mod protocol_release_tests {
         }));
         tokio::time::timeout(Duration::from_secs(10), async {
             listed_rx.recv().await.unwrap();
+            // The pane is silent while the agent waits: activity asks for the second listing,
+            // which the observer takes only after it classified the first.
+            server.terminal_service.output_hub().touch_activity(&id);
             listed_rx.recv().await.unwrap();
         })
         .await
@@ -13035,12 +13362,28 @@ mod protocol_release_tests {
 #[cfg(all(test, unix))]
 mod idle_cost_tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// An idle pane's foreground cannot change without its process group changing, so the
-    /// observer must not fork a full process listing every tick for it.
+    /// Waits for a marker the pane itself prints: a protocol handshake, not a delay.
+    async fn output_until(output: &mut tokio::sync::mpsc::Receiver<Vec<u8>>, marker: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut seen = Vec::new();
+            while let Some(chunk) = output.recv().await {
+                seen.extend(chunk);
+                if String::from_utf8_lossy(&seen).contains(marker) {
+                    return;
+                }
+            }
+            panic!("PTY closed before {marker}");
+        })
+        .await
+        .expect("pane marker");
+    }
+
+    /// An idle pane costs the foreground observer nothing: after the listing a new pane gets, it
+    /// takes no listing at all until the pane does something, and a program taking the pane's
+    /// foreground is listed as soon as its output wakes the observer.
     #[tokio::test]
-    async fn idle_session_takes_at_most_one_full_snapshot_per_two_seconds() {
+    async fn an_idle_session_takes_no_listing_until_activity_wakes_the_observer() {
         let server = Arc::new(DaemonServer::new());
         let mut command = portable_pty::CommandBuilder::new("/bin/bash");
         command.args(["--noprofile", "--norc", "-i"]);
@@ -13054,38 +13397,39 @@ mod idle_cost_tests {
         session
             .write_input(b"stty -echo; PS1='SHELL_''READY>'\n")
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let mut seen = Vec::new();
-            while let Some(chunk) = output.recv().await {
-                seen.extend(chunk);
-                if String::from_utf8_lossy(&seen).contains("SHELL_READY>") {
-                    return;
-                }
-            }
-            panic!("PTY closed before the prompt");
-        })
-        .await
-        .expect("shell prompt");
+        output_until(&mut output, "SHELL_READY>").await;
 
-        let taken = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&taken);
-        // The shell sits idle at its prompt from here on. The sampling rate is the behavior
-        // under test, so this window is measured in real time: paused virtual time cannot
-        // auto-advance while the daemon holds a long-lived blocking task.
+        let (listed_tx, mut listed) = tokio::sync::mpsc::unbounded_channel::<()>();
         server.spawn_foreground_observer_with(Arc::new(move || {
-            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = listed_tx.send(());
             crate::terminal::foreground::capture_process_snapshot()
         }));
-        tokio::time::sleep(Duration::from_millis(5_000)).await;
-        let taken = taken.load(Ordering::SeqCst);
-        assert!(taken >= 1, "the observer must still classify the idle session");
-        // Windows starting at 0s, 2s and 4s: at most three listings in five idle seconds,
-        // where a per-tick listing takes about twenty.
+        tokio::time::timeout(Duration::from_secs(10), listed.recv())
+            .await
+            .expect("a new pane is listed once")
+            .unwrap();
+        // The shell sits idle at its prompt. The absence of a listing is the behavior under
+        // test, so it is observed over a bounded window longer than the old 2 s idle refresh
+        // and the 300 ms settle.
         assert!(
-            taken <= 3,
-            "an idle session allows at most one full snapshot per 2s window, took {taken} in 5s"
+            tokio::time::timeout(Duration::from_secs(5), listed.recv())
+                .await
+                .is_err(),
+            "an idle pane must take no listing"
         );
 
+        // A program takes the foreground. This pane's output does not pass through the hub, so
+        // the input is recorded the way the daemon's Write request records it; the touch wakes
+        // the observer, the marker changes and the pane is listed without waiting for a refresh.
+        session.write_input(b"sleep 30\n").unwrap();
+        server.terminal_service.output_hub().touch_activity(&id);
+        tokio::time::timeout(Duration::from_secs(2), listed.recv())
+            .await
+            .expect("activity wakes the observer into a listing")
+            .unwrap();
+
+        session.write_input(b"\x03").unwrap();
+        output_until(&mut output, "SHELL_READY>").await;
         session.write_input(b"exit\n").unwrap();
         server
             .terminal_service
@@ -13094,6 +13438,33 @@ mod idle_cost_tests {
             .await
             .unwrap();
         drop(output);
+    }
+
+    /// The listing rate an active pane earns: each touch asks for one listing once the burst
+    /// settles, and a pane that never stops gets at most one per interval.
+    #[test]
+    fn activity_listings_settle_and_respect_the_interval() {
+        let start = tokio::time::Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut watch = ForegroundWatch {
+            last_activity: Some(at(0)),
+            wanted_since: Some(at(0)),
+            last_listed: None,
+        };
+        assert_eq!(watch.listing_due_at(), Some(at(300)), "listed once the burst settles");
+        watch.last_activity = Some(at(1_900));
+        assert_eq!(
+            watch.listing_due_at(),
+            Some(at(2_000)),
+            "a burst that never settles is listed after one interval"
+        );
+        watch.last_listed = Some(at(1_000));
+        watch.last_activity = Some(at(1_100));
+        assert_eq!(watch.listing_due_at(), Some(at(3_000)), "never twice within an interval");
+        watch.wanted_since = None;
+        assert_eq!(watch.listing_due_at(), None, "no activity, no listing");
+        assert!(watch.trailing(at(2_000)));
+        assert!(!watch.trailing(at(2_100)));
     }
 
     /// A successor's lock wait sleeps between attempts; on a current_thread runtime another
@@ -13575,7 +13946,7 @@ mod tests {
             let mut line = String::new();
             for request in [
                 DaemonRequest::Handshake { version: DAEMON_PROTOCOL_VERSION, token: None },
-                DaemonRequest::Attach { session_id: session_id.clone(), after_sequence: None },
+                DaemonRequest::Attach { session_id: session_id.clone(), after_sequence: None, control_only: false },
             ] {
                 let attaching = matches!(request, DaemonRequest::Attach { .. });
                 let json = serde_json::to_string(&request).unwrap() + "\n";
@@ -15514,6 +15885,7 @@ mod tests {
                 DaemonRequest::Attach {
                     session_id: session_id.clone(),
                     after_sequence: None,
+                    control_only: false,
                 },
             ] {
                 let mut frame = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
@@ -16574,6 +16946,7 @@ mod tests {
         let attach = DaemonRequest::Attach {
             session_id: session_id.clone(),
             after_sequence: None,
+            control_only: false,
         };
         let mut attach_json = serde_json::to_string(&attach).unwrap();
         attach_json.push('\n');
@@ -16643,6 +17016,7 @@ mod tests {
             let mut attach_json = serde_json::to_string(&DaemonRequest::Attach {
                 session_id: session_id.clone(),
                 after_sequence: None,
+                control_only: false,
             })
             .unwrap();
             attach_json.push('\n');
@@ -17742,6 +18116,7 @@ mod instance_lock_deadline_tests {
                     None,
                     None,
                     None,
+                    false,
                 )
                 .await;
         });

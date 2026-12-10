@@ -3,6 +3,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join, normalize } from "node:path";
 
+import { runRelayScript } from "./release-relay.mjs";
+
 export const ALLOWED_ROOT_KEYS = Object.freeze([
   "schemaVersion",
   "repository",
@@ -13,6 +15,9 @@ export const ALLOWED_ROOT_KEYS = Object.freeze([
 
 export const ALLOWED_HOST_KEYS = Object.freeze([
   "ssh",
+  "transport",
+  "buildSsh",
+  "buildRoot",
   "platform",
   "root",
   "minFreeBytes",
@@ -32,6 +37,12 @@ export const ALLOWED_TOOL_KEYS = Object.freeze([
 ]);
 
 export const REQUIRED_HOSTS = Object.freeze(["macbook", "omaki", "maho-win"]);
+
+/**
+ * How the coordinator reaches the linux host. `relay` drives a host paired with the local
+ * Ferryx daemon (no SSH); its `ssh` field then names the paired host's displayLabel or machineId.
+ */
+export const LINUX_TRANSPORTS = Object.freeze(["ssh", "relay"]);
 
 export const EXPECTED_PLATFORMS = Object.freeze({
   macbook: "darwin",
@@ -168,6 +179,31 @@ export function validateHostConfig(value) {
       }
     }
 
+    // Optional transport: linux only
+    if (host.transport !== undefined) {
+      if (host.platform !== "linux") {
+        throw new Error(`transport is only permitted on the linux host, got on '${hostName}'`);
+      }
+      if (!LINUX_TRANSPORTS.includes(host.transport)) {
+        throw new Error(
+          `Host '${hostName}' transport must be one of ${LINUX_TRANSPORTS.join(", ")}, got '${host.transport}'`
+        );
+      }
+    }
+
+    // Optional remote Darwin build host: macbook only, buildSsh and buildRoot together
+    if (host.buildSsh !== undefined || host.buildRoot !== undefined) {
+      if (hostName !== "macbook") {
+        throw new Error(`buildSsh and buildRoot are only permitted on the macbook host, got on '${hostName}'`);
+      }
+      if (typeof host.buildSsh !== "string" || host.buildSsh.startsWith("-") || !SSH_DEST_REGEX.test(host.buildSsh)) {
+        throw new Error(`Invalid buildSsh destination for host 'macbook': '${host.buildSsh}'`);
+      }
+      if (typeof host.buildRoot !== "string" || !host.buildRoot.startsWith("/") || /[\s'"\\$`]/.test(host.buildRoot)) {
+        throw new Error(`macbook buildRoot must be an absolute path without spaces or quotes when buildSsh is set, got '${host.buildRoot}'`);
+      }
+    }
+
     // root path
     if (typeof host.root !== "string" || host.root.trim() === "") {
       throw new Error(`Host '${hostName}' root must be a non-empty string`);
@@ -272,6 +308,8 @@ export function validateHostConfig(value) {
 
     normalizedHosts[hostName] = Object.freeze({
       ssh: host.ssh,
+      ...(host.platform === "linux" ? { transport: host.transport ?? "ssh" } : {}),
+      ...(host.buildSsh !== undefined ? { buildSsh: host.buildSsh, buildRoot: host.buildRoot } : {}),
       platform: host.platform,
       root: host.root,
       minFreeBytes: host.minFreeBytes,
@@ -409,6 +447,67 @@ export function writeProcessLog(
 }
 
 /**
+ * Turns a finished command into the shared result/error contract: writes `logFile`, then
+ * throws ProcessExecutionError (input failure, non-zero exit, signal) or ProcessTimeoutError,
+ * or returns `{ stdout, stderr, exitCode }`. `stdout`/`stderr` arrive already redacted.
+ */
+export function settleProcess({
+  command,
+  exitCode,
+  signal = null,
+  timedOut = false,
+  timeoutMs,
+  stdout,
+  stderr,
+  logFile,
+  redact = (text) => text,
+  inputError = null,
+}) {
+  if (logFile) {
+    try {
+      writeProcessLog(logFile, { command, exitCode, signal, timedOut, timeoutMs, stdout, stderr });
+    } catch {
+      // Keep the underlying process outcome if writing the log fails
+    }
+  }
+
+  const logSuffix = logFile ? `\nFull build log: ${logFile}` : "";
+  const stderrSuffix = formatStderrTail(redact(stderr));
+
+  if (inputError) {
+    const failure = new ProcessExecutionError(
+      `Command input failed: ${redact(inputError.message)}${logSuffix}${stderrSuffix}`,
+      { exitCode, signal, stdout, stderr, command, logFile },
+    );
+    failure.code = inputError.code;
+    throw failure;
+  }
+
+  if (timedOut) {
+    throw new ProcessTimeoutError(
+      `Command timed out after ${timeoutMs}ms: ${command}${logSuffix}${stderrSuffix}`,
+      { timeoutMs, stdout, stderr, command, logFile }
+    );
+  }
+
+  if (exitCode !== 0) {
+    const exitMsg = exitCode !== null
+      ? `Command failed with exit code ${exitCode}: ${command}`
+      : `Command terminated by signal ${signal}: ${command}`;
+    throw new ProcessExecutionError(`${exitMsg}${logSuffix}${stderrSuffix}`, {
+      exitCode,
+      signal,
+      stdout,
+      stderr,
+      command,
+      logFile,
+    });
+  }
+
+  return { stdout, stderr, exitCode };
+}
+
+/**
  * Executes a subprocess with argv isolation, stdout/stderr buffering, and process group lifecycle control.
  */
 export function runProcess(command, args = [], options = {}) {
@@ -506,64 +605,22 @@ export function runProcess(command, args = [], options = {}) {
       const stdout = redact(Buffer.concat(stdoutChunks).toString("utf8"));
       const stderr = redact(Buffer.concat(stderrChunks).toString("utf8"));
 
-      if (logFile) {
-        try {
-          writeProcessLog(logFile, {
-            command: displayCommand,
-            exitCode: code,
-            signal,
-            timedOut: didTimeout,
-            timeoutMs,
-            stdout,
-            stderr,
-          });
-        } catch {
-          // Keep the underlying process outcome if writing the log fails
-        }
+      try {
+        resolvePromise(settleProcess({
+          command: displayCommand,
+          exitCode: code,
+          signal,
+          timedOut: didTimeout,
+          timeoutMs,
+          stdout,
+          stderr,
+          logFile,
+          redact,
+          inputError,
+        }));
+      } catch (failure) {
+        rejectPromise(failure);
       }
-
-      const logSuffix = logFile ? `\nFull build log: ${logFile}` : "";
-      const stderrSuffix = formatStderrTail(redact(stderr));
-
-      if (inputError) {
-        const failure = new ProcessExecutionError(
-          `Command input failed: ${redact(inputError.message)}${logSuffix}${stderrSuffix}`,
-          { exitCode: code, signal, stdout, stderr, command: displayCommand, logFile },
-        );
-        failure.code = inputError.code;
-        return rejectPromise(failure);
-      }
-
-      if (didTimeout) {
-        return rejectPromise(
-          new ProcessTimeoutError(
-            `Command timed out after ${timeoutMs}ms: ${displayCommand}${logSuffix}${stderrSuffix}`,
-            { timeoutMs, stdout, stderr, command: displayCommand, logFile }
-          )
-        );
-      }
-
-      if (code !== 0) {
-        const exitMsg = code !== null
-          ? `Command failed with exit code ${code}: ${displayCommand}`
-          : `Command terminated by signal ${signal}: ${displayCommand}`;
-        return rejectPromise(
-          new ProcessExecutionError(`${exitMsg}${logSuffix}${stderrSuffix}`, {
-            exitCode: code,
-            signal,
-            stdout,
-            stderr,
-            command: displayCommand,
-            logFile,
-          })
-        );
-      }
-
-      resolvePromise({
-        stdout,
-        stderr,
-        exitCode: code,
-      });
     });
 
     // Write input strictly after event listener subscription
@@ -583,7 +640,8 @@ export function runProcess(command, args = [], options = {}) {
 /**
  * Executes a script on a configured host via the appropriate transport:
  * - macbook (darwin): local bash -s
- * - omaki (linux): SSH BatchMode + bash -s
+ * - omaki (linux): SSH BatchMode + bash -s, or with `transport: "relay"` a script file run
+ *   in a session on the paired host through the local Ferryx daemon (see release-relay.mjs)
  * - maho-win (win32): SSH BatchMode + PowerShell script piped on stdin
  *
  * The Windows transport deliberately pipes the script instead of passing it as
@@ -620,6 +678,9 @@ export function runHostScript(host, scripts = {}, options = {}) {
     }
     if (!host.ssh || typeof host.ssh !== "string") {
       throw new Error("SSH destination required for linux host");
+    }
+    if (host.transport === "relay") {
+      return runRelayScript(host, posix, { timeoutMs, logFile, ...options.relay });
     }
 
     const args = [

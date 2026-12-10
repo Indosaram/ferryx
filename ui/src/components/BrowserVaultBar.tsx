@@ -14,6 +14,10 @@ import {
 } from "../lib/browserVault";
 
 const MAX_FILL_OFFERS = 3;
+// Answers after which the same prompt can be tried again. Any other failure (an expired offer,
+// a login the store rejects, an unreachable vault) means the host dropped the prompt, so its
+// buttons would only fail.
+const RETRYABLE_PROMPT_CODES = new Set(["BROWSER_VAULT_PRESENCE_REFUSED"]);
 
 function isWebUrl(url: string): boolean {
   return /^https?:\/\//i.test(url);
@@ -26,6 +30,12 @@ export function BrowserVaultBar({ browserId, url, loading }: { browserId: string
   const [matches, setMatches] = useState<VaultItemSummary[]>([]);
   const [dismissedUrl, setDismissedUrl] = useState<string | null>(null);
   const [fillError, setFillError] = useState<string | null>(null);
+  // The prompt a Save or Not now is running for: both buttons wait for it, so a second click
+  // cannot race the first (the presence sheet can take a while).
+  const [busyPromptId, setBusyPromptId] = useState<string | null>(null);
+  // Prompts this bar already saved or dismissed. A late answer for one of them (an expired
+  // offer, after the other button won) is not an error the person needs to see.
+  const resolvedPromptIds = useRef(new Set<string>());
   const matchSeq = useRef(0);
 
   useEffect(() => {
@@ -34,7 +44,7 @@ export function BrowserVaultBar({ browserId, url, loading }: { browserId: string
     setPrompt(null);
     setPromptError(null);
     void onVaultSavePrompt((next) => {
-      if (next.browserId !== browserId) return;
+      if (next.browserId !== browserId || resolvedPromptIds.current.has(next.promptId)) return;
       setPrompt(next);
       setPromptError(null);
     }).then(
@@ -81,21 +91,32 @@ export function BrowserVaultBar({ browserId, url, loading }: { browserId: string
     };
   }, [browserId, url, loading]);
 
-  const acceptPrompt = (current: VaultSavePrompt) => {
+  const answerPrompt = (current: VaultSavePrompt, answer: (promptId: string) => Promise<unknown>) => {
+    const { promptId } = current;
+    if (busyPromptId === promptId || resolvedPromptIds.current.has(promptId)) return;
+    setBusyPromptId(promptId);
     setPromptError(null);
-    void saveVaultPrompt(current.promptId).then(
-      () => setPrompt((shown) => (shown?.promptId === current.promptId ? null : shown)),
-      (failure: unknown) => setPromptError(describeBrowserError(failure)),
-    );
+    void answer(promptId)
+      .then(
+        () => {
+          resolvedPromptIds.current.add(promptId);
+          setPrompt((shown) => (shown?.promptId === promptId ? null : shown));
+        },
+        (failure: unknown) => {
+          if (resolvedPromptIds.current.has(promptId)) return;
+          setPromptError(describeBrowserError(failure));
+          if (!RETRYABLE_PROMPT_CODES.has(extractBrowserErrorCode(failure))) {
+            resolvedPromptIds.current.add(promptId);
+            setPrompt((shown) => (shown?.promptId === promptId ? null : shown));
+          }
+        },
+      )
+      .finally(() => setBusyPromptId((busy) => (busy === promptId ? null : busy)));
   };
 
-  const dismissPrompt = (current: VaultSavePrompt) => {
-    setPromptError(null);
-    void dismissVaultPrompt(current.promptId).then(
-      () => setPrompt((shown) => (shown?.promptId === current.promptId ? null : shown)),
-      (failure: unknown) => setPromptError(describeBrowserError(failure)),
-    );
-  };
+  const acceptPrompt = (current: VaultSavePrompt) => answerPrompt(current, saveVaultPrompt);
+  const dismissPrompt = (current: VaultSavePrompt) => answerPrompt(current, dismissVaultPrompt);
+  const promptBusy = prompt !== null && busyPromptId === prompt.promptId;
 
   const fill = (id: string) => {
     setFillError(null);
@@ -121,7 +142,8 @@ export function BrowserVaultBar({ browserId, url, loading }: { browserId: string
           <button
             type="button"
             onClick={() => acceptPrompt(prompt)}
-            className="rounded border border-border px-2 py-1 hover:bg-accent"
+            disabled={promptBusy}
+            className="rounded border border-border px-2 py-1 hover:bg-accent disabled:opacity-50"
             data-testid="vault-save-accept"
           >
             {prompt.update ? "Update" : "Save"}
@@ -129,7 +151,8 @@ export function BrowserVaultBar({ browserId, url, loading }: { browserId: string
           <button
             type="button"
             onClick={() => dismissPrompt(prompt)}
-            className="rounded border border-border px-2 py-1 hover:bg-accent"
+            disabled={promptBusy}
+            className="rounded border border-border px-2 py-1 hover:bg-accent disabled:opacity-50"
             data-testid="vault-save-dismiss"
           >
             Not now

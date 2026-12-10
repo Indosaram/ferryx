@@ -968,7 +968,6 @@ describe("WorktreeList actions", () => {
         onSelect={vi.fn()}
         onDelete={vi.fn()}
         onResetAgentState={vi.fn()}
-        onLaneAction={vi.fn()}
       />,
     );
 

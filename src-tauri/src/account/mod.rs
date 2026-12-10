@@ -1,4 +1,5 @@
 pub mod billing;
+pub mod browser_sync;
 pub mod continuity;
 pub mod deletion;
 pub mod enroll_client;

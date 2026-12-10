@@ -3,6 +3,25 @@ use serde_json::Value;
 const TAURI_CONF: &str = include_str!("../tauri.conf.json");
 const TAURI_MACOS_CONF: &str = include_str!("../tauri.macos.conf.json");
 const DEV_RUNNER: &str = include_str!("../../scripts/macos-dev-runner.sh");
+const INFO_PLIST: &str = include_str!("../Info.plist");
+
+/// The plist text with all whitespace removed, so a key and its value match across line breaks.
+fn compact(plist: &str) -> String {
+    plist.split_whitespace().collect()
+}
+
+#[test]
+fn built_in_browser_may_load_plain_http_pages() {
+    // WKWebView applies App Transport Security: without this exception every http:// page fails
+    // with NSURLErrorDomain -1022 (load error `ats`) and dns/refused/timeout are never reached.
+    let allow = "<key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoadsInWebContent</key><true/></dict>";
+    assert!(compact(INFO_PLIST).contains(allow), "the bundle Info.plist must allow plain-http web content");
+    assert!(compact(DEV_RUNNER).contains(allow), "the dev bundle plist must match the release one");
+    assert!(
+        !compact(INFO_PLIST).contains("<key>NSAllowsArbitraryLoads</key>"),
+        "only web content is exempt; the app's own networking keeps ATS"
+    );
+}
 
 #[test]
 fn base_tauri_config_omits_platform_specific_runner() {
@@ -55,5 +74,17 @@ fn development_runner_synthesizes_missing_dev_info_plist() {
     assert!(
         DEV_RUNNER.contains("cat > \"$DEV_PLIST\""),
         "when the plist is absent the runner must synthesize a minimal dev one instead of failing cp"
+    );
+}
+
+#[test]
+fn development_runner_rewrites_dev_plist_missing_the_ats_exception() {
+    // A target/ assembled before the ATS exception keeps its old plist unless the runner also
+    // rewrites a plist that lacks the key; dev then fails every plain-http page with `ats`.
+    assert!(
+        DEV_RUNNER.contains(
+            "if [[ ! -f \"$DEV_PLIST\" ]] || ! grep -q '<key>NSAllowsArbitraryLoadsInWebContent</key>' \"$DEV_PLIST\"; then"
+        ),
+        "an existing dev plist without NSAllowsArbitraryLoadsInWebContent must be regenerated"
     );
 }

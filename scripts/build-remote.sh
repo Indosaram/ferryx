@@ -37,6 +37,12 @@ case "$rc" in
   *) echo "build-remote: picker failed with exit $rc" >&2; exit "$rc" ;;
 esac
 [ -n "$host" ] || { echo "build-remote: picker printed no host" >&2; exit 1; }
+# On a multi-slot host the claim is one of <host>, <host>@2, ...: the one naming this
+# pid. Every claim operation below works on that name, never on another slot's.
+claim=$(fx_claim_find_owned "$host" "$owner") || {
+  echo "build-remote: claim on $host is not ours any more; refusing to start" >&2
+  exit 5
+}
 
 # From here on this process owns a claim, so every exit below has to settle it -
 # including the ones that only mean the roster is unusable. The traps go up before
@@ -58,11 +64,11 @@ hold_claim() {
   settled=1
   local ttl rc=0
   ttl=$(claim_ttl)
-  fx_claim_renew "$host" "$owner" "until $(( $(date +%s) + ttl ))" || rc=$?
+  fx_claim_renew "$claim" "$owner" "until $(( $(date +%s) + ttl ))" || rc=$?
   if [ "$rc" = 0 ]; then
-    echo "build-remote: $host held for ${ttl}s; its remote command may still be running" >&2
+    echo "build-remote: $claim held for ${ttl}s; its remote command may still be running" >&2
   else
-    echo "build-remote: could not convert the claim on $host to a time lease (exit $rc); claim left in place" >&2
+    echo "build-remote: could not convert the claim on $claim to a time lease (exit $rc); claim left in place" >&2
   fi
   return 0
 }
@@ -73,11 +79,11 @@ release_rc=0
 release_claim() {
   [ "$settled" = 0 ] || return 0
   settled=1
-  fx_claim_release "$host" "$owner" || release_rc=$?
+  fx_claim_release "$claim" "$owner" || release_rc=$?
   case "$release_rc" in
     0) ;;
-    5) echo "build-remote: claim on $host is live and not ours; not released" >&2 ;;
-    *) echo "build-remote: could not release the claim on $host (exit $release_rc)" >&2 ;;
+    5) echo "build-remote: claim on $claim is live and not ours; not released" >&2 ;;
+    *) echo "build-remote: could not release the claim on $claim (exit $release_rc)" >&2 ;;
   esac
   return 0
 }
@@ -97,9 +103,9 @@ read -r transport target _ < <(awk -v h="$host" '$1==h && $2 !~ /^#/ {print $2, 
 # write and this point. Another session may own it now; picking a different host
 # silently would put two builds on one machine, so this fails closed instead.
 # `settled` stops the EXIT trap from touching a claim this run does not own.
-fx_claim_owned_by "$host" "$owner" || {
+fx_claim_owned_by "$claim" "$owner" || {
   settled=1
-  echo "build-remote: claim on $host is not ours any more; refusing to start" >&2
+  echo "build-remote: claim on $claim is not ours any more; refusing to start" >&2
   exit 5
 }
 

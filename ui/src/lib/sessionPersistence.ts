@@ -90,6 +90,30 @@ export function sessionPersistenceKey(sessions: Record<string, TerminalSession>)
     .join(",");
 }
 
+/**
+ * Content fingerprint of a serialized session, used to skip a save whose document is identical to
+ * the last one that reached disk. The save-time stamps (`timestamp`, per-session `createdAt`) are
+ * rewritten on every serialization and carry no state, so they are left out; everything else is
+ * hashed with FNV-1a over the JSON text, keyed with its length.
+ */
+export function persistedSessionFingerprint(session: PersistedWorkspaceSession): string {
+  const workspaces: Record<string, PersistedWorkspace> = {};
+  for (const [id, workspace] of Object.entries(session.workspaces ?? {})) {
+    const terminalSessions: Record<string, PersistedTerminalSession> = {};
+    for (const [sessionId, terminal] of Object.entries(workspace.terminalSessions ?? {})) {
+      terminalSessions[sessionId] = { ...terminal, createdAt: 0 };
+    }
+    workspaces[id] = { ...workspace, terminalSessions };
+  }
+  const serialized = JSON.stringify({ ...session, timestamp: 0, workspaces });
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < serialized.length; index += 1) {
+    hash ^= serialized.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `${serialized.length}:${(hash >>> 0).toString(16)}`;
+}
+
 function realPublicationBackendId(id: string | null | undefined): string | undefined {
   if (!id || isStandbyBackendSessionId(id)) return undefined;
   return id;
@@ -424,13 +448,21 @@ export function serializeWorkspaceState(
 
   const persistedTerminalSessions: Record<string, PersistedTerminalSession> = {};
   const createdAt = Date.now();
+  // A local pane's standby id is a frontend-only placeholder for "no process yet": it names no
+  // daemon session, so it is written as the absence it stands for. Only a remote pane persists
+  // one, where it records that the remote backend was confirmed gone (`isRemoteGone` on load).
+  const projectTarget = project?.target ?? existingSession?.workspaces[workspaceId]?.target;
+  const isRemoteProject = projectTarget?.kind === "ssh" || projectTarget?.kind === "pairedDaemon" ||
+    workspaceId.startsWith("ssh:") || workspaceId.startsWith("daemon:");
+  const persistedBackendId = (id: string | null): string | null =>
+    !isRemoteProject && isStandbyBackendSessionId(id) ? null : id;
   for (const [id, sess] of Object.entries(state.sessions)) {
     if (!sess || (!referencedSessionIds.has(id) && !localSplitIntent(sess))) continue;
     const activity = state.activityBySessionId?.[id];
     const agentType = sess.agentType ?? (activity?.isAgent && activity?.agentType ? activity.agentType : null);
     persistedTerminalSessions[id] = {
       localSessionId: sess.id,
-      backendSessionId: sess.backendSessionId,
+      backendSessionId: persistedBackendId(sess.backendSessionId),
       ...persistedLastBackendSessionId(sess),
       processState: getSessionProcessState(sess),
       worktreePath: sess.worktreePath ?? sess.cwd,
@@ -667,7 +699,18 @@ export function deserializeWorkspaceState(
   for (const [mapKey, sess] of Object.entries(ws.terminalSessions || {})) {
     const localSessionId = sess.localSessionId || mapKey || sess.sessionId || "";
     if (!localSessionId) continue;
-    const persistedBackendSessionId = isV2 ? (sess.backendSessionId ?? null) : (sess.backendSessionId ?? sess.sessionId ?? null);
+    const savedBackendSessionId = isV2 ? (sess.backendSessionId ?? null) : (sess.backendSessionId ?? sess.sessionId ?? null);
+    const isSshSession = ws.target?.kind === "ssh" || workspaceId.startsWith("ssh:");
+    const isPairedSession = ws.target?.kind === "pairedDaemon";
+    // A local pane that was asleep when this file was saved carries the frontend-only standby id
+    // `prepareDiskRestoredState` gave it. It names no daemon session and never did: no process
+    // backs it. Read as a real id it restored as "reconnecting" (no epoch, so the pre-boot proof
+    // could not fire), recovery then confirmed it absent and the shell pane stayed exited for
+    // good - every pane not opened since the previous restore was lost on the next one (a second
+    // crash, or even a clean relaunch after a crash). It restores exactly like a pane with no id.
+    const persistedBackendSessionId = !isSshSession && !isPairedSession && isStandbyBackendSessionId(savedBackendSessionId)
+      ? null
+      : savedBackendSessionId;
     const persistedEpoch = sess.daemonEpoch != null ? String(sess.daemonEpoch) : null;
     const persistedSequence = sess.lastOutputSequence != null ? String(sess.lastOutputSequence) : null;
 
@@ -677,8 +720,6 @@ export function deserializeWorkspaceState(
     let lifecycle: TerminalLifecycle = "exited";
     let processState: SessionProcessState = sess.processState === "suspended" ? "suspended" : sess.processState === "hibernated" ? "hibernated" : "standby";
 
-    const isSshSession = ws.target?.kind === "ssh" || workspaceId.startsWith("ssh:");
-    const isPairedSession = ws.target?.kind === "pairedDaemon";
     // A remote pane saved after its backend was confirmed gone carries a frontend-only standby id.
     // It names no remote target, so it restores in the same gone shape instead of a reattach.
     const isRemoteGone = (isSshSession || isPairedSession) && isStandbyBackendSessionId(persistedBackendSessionId);

@@ -49,6 +49,7 @@ import {
   type DesignFeedbackTarget,
 } from "../lib/browserTauri";
 import { BrowserDesignFeedbackPopover } from "./BrowserDesignFeedbackPopover";
+import { UrlSecurityIcon } from "./browser/UrlSecurityIcon";
 import { openBrowserLibraryView } from "./BrowserLibraryPanel";
 import {
   applyBrowserSiteZoom,
@@ -377,7 +378,10 @@ export function BrowserToolbar({
     void Promise.resolve()
       .then(() => listHostHistory("", undefined, 50))
       .then((entries) => setHistoryEntries(entries ?? []))
-      .catch(() => setHistoryEntries([]));
+      .catch((error: unknown) => {
+        console.warn("Loading recent browser history failed", error);
+        setHistoryEntries([]);
+      });
   };
   useEffect(() => {
     refreshRecentHistory.current();
@@ -393,7 +397,7 @@ export function BrowserToolbar({
         if (disposed) cleanup?.();
         else unlisten = cleanup;
       })
-      .catch(() => undefined);
+      .catch((error: unknown) => console.warn("Browser library change subscription failed", error));
     return () => {
       disposed = true;
       unlisten?.();
@@ -515,6 +519,8 @@ export function BrowserToolbar({
     /** Returns true when this toolbar handled the action itself. */
     const runShortcut = (action: BrowserShortcutAction): boolean => {
       const handlers = shortcutHandlersRef.current;
+      // A Control release only commits the Maho tab switcher; it is not a shortcut.
+      if (action === "control-released") return false;
       // Every shortcut but focus-address acts on the page (find, reload, history), so the
       // suggestion list from an earlier omnibox session closes first.
       if (action !== "focus-address") {
@@ -920,10 +926,12 @@ export function BrowserToolbar({
           />
         </div>
 
-        <form onSubmit={handleSubmit} className="flex min-w-0 flex-1 items-center">
+        <form onSubmit={handleSubmit} className="flex min-w-0 flex-1 items-center gap-1.5">
+          <UrlSecurityIcon url={tab.url} browserId={tab.browserId} className="size-3.5 text-muted-foreground" />
           <input
             ref={inputRef}
             type="text"
+            data-maho-tab-chords=""
             value={inputUrl}
             onFocus={() => {
               setHistoryQuery("");
@@ -971,7 +979,7 @@ export function BrowserToolbar({
             data-shortcut="browser.bookmarkPage"
             className="ml-1 p-1 rounded hover:bg-muted text-muted-foreground hover:text-foreground disabled:opacity-30 transition-colors"
           >
-            <Star className={`w-3.5 h-3.5 ${currentBookmark ? "fill-current text-amber-400" : ""}`} />
+            <Star className={`w-3.5 h-3.5 ${currentBookmark ? "fill-current text-status-warning" : ""}`} />
           </button>
         </form>
 
@@ -1098,7 +1106,7 @@ export function BrowserToolbar({
               ) : entry.kind === "tab" ? (
                 <AppWindow className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
               ) : entry.bookmarked ? (
-                <BookmarkIcon className="size-3 shrink-0 text-amber-400" aria-hidden="true" />
+                <BookmarkIcon className="size-3 shrink-0 text-status-warning" aria-hidden="true" />
               ) : (
                 <HistoryIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
               )}

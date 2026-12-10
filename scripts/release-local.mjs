@@ -22,10 +22,12 @@ import { fileURLToPath } from "node:url";
 import { inflateRawSync } from "node:zlib";
 
 import { assembleRelease } from "./build-latest-json.mjs";
+import { ghLatestReleaseTag } from "./bump-mhc.mjs";
 import { appendSurvivalReport, generateChangelog } from "./lib/release-changelog.mjs";
 import { parsePlan, parseReceipt } from "./lib/release-contract.mjs";
 import { loadHostConfig, redactProcessOutput } from "./lib/release-hosts.mjs";
 import { buildHost, preflightAll } from "./lib/release-platforms.mjs";
+import { exportReliabilityData } from "./lib/release-reliability.mjs";
 import { assertSurvivalGate } from "./lib/release-survival.mjs";
 import { assertSymbolicationGate } from "./lib/release-symbolication.mjs";
 import {
@@ -39,6 +41,9 @@ import {
 
 /** The checked-in keeper ledger that owns the oldest-safe-rollback floor. */
 const KEEPER_LEDGER_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "..", "packaging", "keeper", "releases.json");
+
+/** Where the site reads the published reliability results (site/src/content/docs/docs/reliability.mdx). */
+export const RELIABILITY_SITE_DATA_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", "site", "src", "data", "reliability");
 import { writeHomebrewPackages } from "./release-packaging.mjs";
 import {
   attachReleaseProvenance,
@@ -291,6 +296,45 @@ function parseCliArgs(argv) {
 }
 
 /**
+ * The bundled supervisor runtime must follow upstream: a release commit whose
+ * src-tauri/resources/mhc/pin.json is behind the latest Indosaram/mhc release is refused, so the
+ * operator runs `bun scripts/bump-mhc.mjs`, commits the pin, and prepares that commit. A lookup
+ * failure is refused the same way. `allowStaleMhc` (a reason) ships the pinned mhc anyway and is
+ * recorded in source-inputs.json.
+ */
+export function checkMhcPin({ repoDir, commitSha, latestMhcTag = ghLatestReleaseTag, allowStaleMhc = null }) {
+  const pin = JSON.parse(
+    execFileSync("git", ["show", `${commitSha}:src-tauri/resources/mhc/pin.json`], {
+      cwd: repoDir,
+      encoding: "utf8",
+    }),
+  );
+  const pinnedTag = pin.mhc?.tag;
+  const repo = pin.mhc?.repo;
+  if (!pinnedTag || !repo) throw new Error("src-tauri/resources/mhc/pin.json at the release commit names no mhc repo/tag");
+  const waiver = typeof allowStaleMhc === "string" && allowStaleMhc.trim() ? allowStaleMhc.trim() : null;
+  let latestTag;
+  try {
+    latestTag = latestMhcTag(repo);
+  } catch (error) {
+    if (!waiver) {
+      throw new Error(
+        `Could not look up the latest ${repo} release (${error.message}). Retry, or pass --allow-stale-mhc "<reason>" to ship the pinned ${pinnedTag}.`,
+      );
+    }
+    return { repo, tag: pinnedTag, latestTag: null, staleWaiver: waiver };
+  }
+  if (latestTag !== pinnedTag && !waiver) {
+    throw new Error(
+      `The release commit pins mhc ${pinnedTag}, but ${repo} latest is ${latestTag}. ` +
+        "Run `bun scripts/bump-mhc.mjs`, commit src-tauri/resources/mhc/pin.json, and prepare that commit " +
+        '(or pass --allow-stale-mhc "<reason>").',
+    );
+  }
+  return { repo, tag: pinnedTag, latestTag, staleWaiver: latestTag === pinnedTag ? null : waiver };
+}
+
+/**
  * Prepares an isolated release run directory and immutable release plan.
  */
 export function prepareRelease({
@@ -299,6 +343,8 @@ export function prepareRelease({
   commit = "HEAD",
   outDir,
   nsisMigration = false,
+  allowStaleMhc = null,
+  latestMhcTag = ghLatestReleaseTag,
   changelog = generateChangelog,
 }) {
   assertNotInCI("prepare");
@@ -383,6 +429,8 @@ export function prepareRelease({
     throw new Error("plugins.updater.pubkey missing from committed src-tauri/tauri.conf.json");
   }
 
+  const mhc = checkMhcPin({ repoDir, commitSha, latestMhcTag, allowStaleMhc });
+
   const runId = `rel-${tag.replace(/^v/, "")}-${commitSha.slice(0, 8)}`;
   const channels = {
     store: true,
@@ -442,6 +490,7 @@ export function prepareRelease({
     sourceDateEpoch,
     ghosttyPin,
     ghosttyHead,
+    mhc,
   };
 
   writeFileSync(join(resolvedOutDir, "plan.json"), planContent);
@@ -1260,6 +1309,21 @@ export function survivalGateRelease({ runDir, survivalWaiver = null }) {
 }
 
 /**
+ * Copies the run's survival table, footprint.json and throughput.json into the site's data dir,
+ * stamped with the plan's version, tag and commit and the publication date. Run at release time
+ * (the `publish` subcommand does it after the release is public, with its survival waiver); pass
+ * the same `survivalWaiver` on a manual rerun so the page still shows it. Commit the changed files.
+ */
+export function reliabilityDataRelease({ runDir, outDir = RELIABILITY_SITE_DATA_DIR, date = new Date().toISOString(), survivalWaiver = null }) {
+  if (!runDir) throw new Error("Missing required argument: --run");
+  const resolvedRunDir = resolve(runDir);
+  const plan = validateAssemblyState(resolvedRunDir);
+  const release = { version: plan.appVersion, tag: plan.tag, commit: plan.commitSha, date };
+  const manifest = exportReliabilityData({ releaseDir: resolvedRunDir, release, outDir: resolve(outDir), waiver: survivalWaiver });
+  return { manifest, outDir: resolve(outDir) };
+}
+
+/**
  * Crash symbolication gate (runbook section 4c): symbolication/report.json from
  * scripts/qa/dsym-symbolication-acceptance.mjs must show a named frame for the release binary's
  * forced SIGSEGV and a refused mismatched dSYM, with UUIDs matching this run's dsyms/manifest.json.
@@ -1710,13 +1774,14 @@ async function main() {
 Usage: release-local <subcommand> [options]
 
 Subcommands:
-  prepare --config <json> --tag <date> --commit <sha-or-ref> --out <new-run-dir> [--nsis-migration]
+  prepare --config <json> --tag <date> --commit <sha-or-ref> --out <new-run-dir> [--nsis-migration] [--allow-stale-mhc "<reason>"]
   preflight --config <json> [--plan <path>]
   build --config <json> --run <dir> --host macbook|omaki|maho-win [--approve-notarization]
   assemble --run <dir> [--pubkey <fixture-key>]
   verify --run <dir> [--pubkey <fixture-key>]
   survival-gate --run <dir> [--survival-waiver "<reason>"]
   symbolication-gate --run <dir>
+  reliability-data --run <dir> [--out <site data dir>] [--survival-waiver "<reason>"]
   publish --run <dir> --approve-publish [--survival-waiver "<reason>"]
   reconcile [--repo <owner/name>]
   verify-remote --run <dir>
@@ -1734,7 +1799,9 @@ Subcommands:
         const commit = options.get("commit") || "HEAD";
         const outDir = options.get("out");
         const nsisMigration = flags.has("nsis-migration");
-        const result = prepareRelease({ configPath, tag, commit, outDir, nsisMigration });
+        const allowStaleMhc = options.get("allow-stale-mhc") ?? null;
+        if (flags.has("allow-stale-mhc")) throw new Error('--allow-stale-mhc needs a reason: --allow-stale-mhc "<reason>"');
+        const result = prepareRelease({ configPath, tag, commit, outDir, nsisMigration, allowStaleMhc });
         console.log(`Release run prepared successfully at ${result.outDir}`);
         console.log(JSON.stringify(result.plan, null, 2));
         break;
@@ -1812,6 +1879,24 @@ Subcommands:
         }
         console.log(result.storeSubmission);
         console.log(`Submit via docs/releases/MS_STORE_RESUBMISSION_RECOVERY.md (product ${STORE_PRODUCT_ID})`);
+        // The release is public; publishing its results on the site cannot un-publish it, so a
+        // failure here is reported for a manual `reliability-data` rerun instead of thrown.
+        try {
+          // The waiver the gate accepted at publish time goes onto the page with the results.
+          const site = reliabilityDataRelease({ runDir, survivalWaiver: result.survivalWaiver });
+          console.log(`Reliability results for ${site.manifest.release.version} written to ${site.outDir}; review and commit them`);
+        } catch (error) {
+          console.error(`Reliability results were not written: ${error.message}. Rerun \`release-local.mjs reliability-data --run ${runDir}\`.`);
+        }
+        break;
+      }
+      case "reliability-data": {
+        const runDir = options.get("run");
+        const outDir = options.get("out") || RELIABILITY_SITE_DATA_DIR;
+        const survivalWaiver = options.get("survival-waiver") || null;
+        const { manifest, outDir: written } = reliabilityDataRelease({ runDir, outDir, survivalWaiver });
+        console.log(`Reliability results for ${manifest.release.version} written to ${written}`);
+        console.log(JSON.stringify(manifest, null, 2));
         break;
       }
       case "reconcile": {

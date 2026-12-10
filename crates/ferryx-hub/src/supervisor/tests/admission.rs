@@ -28,11 +28,11 @@ use crate::lanes::state::{set_pane, transition, LaneStatus};
 use crate::supervisor::admission::{
     adopt_work, handle_message, is_ordinary_question, submit_work, ActorContext, AdmittedWork,
     AdoptWork, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork, LEGACY_GOAL_OFF,
-    LEGACY_LANE_LIVE, LEGACY_TERMS_CHANGED, SCOPE_NEEDS_OWNER,
+    LEGACY_LANE_LIVE, LEGACY_TERMS_CHANGED, SCOPE_NEEDS_OWNER, SUPERVISOR_GOAL_LIVE, WORKER_CONTRACT,
 };
 use crate::supervisor::dispatcher::{
     DispatchResult, Dispatcher, DISPATCH_FAILED, GRANT_REVOKED, OWNER_APPROVAL_REQUIRED,
-    SEND_REFUSED,
+    REFUSED_RETRY_DELAY, REFUSED_RETRY_LIMIT, SEND_REFUSED, SEND_REFUSED_RETRY,
 };
 use crate::supervisor::{
     admit_request, admit_request_with, bind_project_host, claim_dispatch, create_project,
@@ -671,6 +671,37 @@ async fn a_read_only_request_is_granted_no_write_operation() {
     assert_eq!(allowed_operations(&instruction), "test", "{instruction}");
 }
 
+/// Every first instruction ends with the worker contract (how to finish, how to ask, stay idle),
+/// once, after the `Done when:` list.
+#[tokio::test]
+async fn the_first_instruction_carries_the_worker_contract_once() {
+    let pool = owner_pool().await;
+    let admitted = admitted(submit_work(&pool, &actor("m-contract", BODY), &work()).await.unwrap());
+    let instruction: String =
+        sqlx::query_scalar("SELECT instruction FROM supervisor_dispatches WHERE request_id = ?")
+            .bind(&admitted.receipt.dispatch_request_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(instruction.matches(WORKER_CONTRACT).count(), 1, "{instruction}");
+    assert_eq!(instruction.matches("BLOCKED:").count(), 1, "{instruction}");
+    let done_when = instruction.find("Done when:").expect("a Done when list");
+    let contract = instruction.find(WORKER_CONTRACT).unwrap();
+    assert!(done_when < contract, "{instruction}");
+    assert!(
+        instruction[done_when..contract].contains("r1: result.txt contains READY"),
+        "{instruction}"
+    );
+    for part in [
+        "at most three sentences",
+        "exact commands you ran with their results",
+        "one line starting with `BLOCKED:` followed by the question, then stop",
+        "stay idle: do not poll or start other work",
+    ] {
+        assert!(WORKER_CONTRACT.contains(part), "{part}");
+    }
+}
+
 #[tokio::test]
 async fn two_goals_on_one_project_start_in_their_own_worktrees_not_the_checkout() {
     crate::lanes::worktree::isolate_test_env();
@@ -763,7 +794,7 @@ async fn a_store_error_after_the_claim_releases_it_and_sends_nothing() {
 async fn an_ordinary_question_creates_no_goal() {
     let pool = owner_pool().await;
     let question = actor("m-q", "What can you do?");
-    let outcome = handle_message(&pool, &question, None).await.unwrap();
+    let outcome = handle_message(&pool, &question, None, false).await.unwrap();
     assert!(matches!(outcome, SubmitOutcome::Conversational { .. }), "{outcome:?}");
     // A model that calls submit_work on a question still launches nothing.
     let outcome = submit_work(&pool, &question, &work()).await.unwrap();
@@ -968,17 +999,216 @@ async fn a_lane_with_no_installed_agent_is_held_and_types_nothing() {
     );
 }
 
+/// A transport that refuses every send with one pre-write code. Nothing is typed.
+struct RefusingWith(&'static str);
+
+#[async_trait]
+impl AgentControl for RefusingWith {
+    async fn execute(&self, _host_id: Option<&str>, _op: AgentOp) -> crate::error::Result<Value> {
+        Ok(json!({}))
+    }
+
+    async fn deliver(&self, _send: &WorkerSend) -> Delivery {
+        Delivery::Refused {
+            code: self.0.into(),
+        }
+    }
+}
+
+/// A transport whose wait for the pane sees the owner revoke the request (a pause, cancel or
+/// correction landing during the wait), so its typing fence refuses before the first byte.
+struct RevokedWhileWaiting;
+
+#[async_trait]
+impl AgentControl for RevokedWhileWaiting {
+    async fn execute(&self, _host_id: Option<&str>, _op: AgentOp) -> crate::error::Result<Value> {
+        Ok(json!({}))
+    }
+
+    async fn deliver(&self, send: &WorkerSend) -> Delivery {
+        crate::supervisor::delivery::revoke([send.request_id.clone()]);
+        Delivery::Refused {
+            code: "CONTROL_CONFLICT".into(),
+        }
+    }
+}
+
+/// The goal's busy-pane refusal record, as (revision, count, not-before ms).
+async fn refused_record(pool: &SqlitePool, goal_id: &str) -> Option<(i64, i64, i64)> {
+    sqlx::query_as(
+        "SELECT json_extract(value, '$.revision'), json_extract(value, '$.count'),
+                json_extract(value, '$.notBeforeMs')
+         FROM hub_meta WHERE key = 'supervisor.refused_retry.' || ?",
+    )
+    .bind(goal_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+/// Moves the goal's resend delay into the past, as if [`REFUSED_RETRY_DELAY`] had passed.
+async fn expire_refused_delay(pool: &SqlitePool, goal_id: &str) {
+    let moved = sqlx::query(
+        "UPDATE hub_meta SET value = json_set(value, '$.notBeforeMs', 0)
+         WHERE key = 'supervisor.refused_retry.' || ?",
+    )
+    .bind(goal_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(moved.rows_affected(), 1, "the refusal record exists");
+}
+
+/// Request ids of the goal's dispatches in `state`, oldest first.
+async fn dispatches_in(pool: &SqlitePool, goal_id: &str, state: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT request_id FROM supervisor_dispatches WHERE goal_id = ? AND state = ? ORDER BY id",
+    )
+    .bind(goal_id)
+    .bind(state)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn state_detail(pool: &SqlitePool, goal_id: &str) -> String {
+    goal_of(pool, goal_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .state_detail
+        .unwrap_or_default()
+}
+
 #[tokio::test]
-async fn a_refused_send_is_held_for_the_owner_and_never_resent() {
+async fn a_busy_pane_refusal_is_resent_with_a_new_request_only_after_the_delay() {
+    assert_eq!(REFUSED_RETRY_DELAY, Duration::from_secs(90));
     let pool = owner_pool().await;
     let work = admitted(submit_work(&pool, &actor("m-1", BODY), &work()).await.unwrap());
+    let goal_id = work.receipt.goal_id.clone();
+    let first = work.receipt.dispatch_request_id.clone();
     let refusing = dispatcher(&pool, Arc::new(RefusingControl), Arc::new(FixedLauncher::new(PANE)));
+    let results = refusing.drain().await;
+    assert!(
+        matches!(
+            &results[..],
+            [DispatchResult::Released { request_id, code, why }]
+                if *request_id == first && code == SEND_REFUSED_RETRY
+                    && why.starts_with("SEND_REFUSED_RETRY 1/5: CONTROL_CONFLICT")
+        ),
+        "{results:?}"
+    );
+    // Nothing was typed: the claim is given back, never left uncertain.
+    assert_eq!(dispatch_state(&pool, &first).await, "released");
+    assert_eq!(run_state(&pool, &goal_id).await, RunState::Ready);
+    assert!(
+        state_detail(&pool, &goal_id).await.starts_with("SEND_REFUSED_RETRY 1/5: CONTROL_CONFLICT"),
+        "{}",
+        state_detail(&pool, &goal_id).await
+    );
+    let resend = dispatches_in(&pool, &goal_id, "ready").await;
+    assert_eq!(resend.len(), 1, "one new intent carries the same instruction");
+    assert_ne!(resend[0], first, "the resend is a new request, never the refused one");
+    let revision = goal_of(&pool, &goal_id).await.unwrap().unwrap().revision;
+    let (at, refusals, not_before) = refused_record(&pool, &goal_id).await.unwrap();
+    assert_eq!((at, refusals), (revision, 1));
+    assert!(not_before > chrono::Utc::now().timestamp_millis() + 60_000, "{not_before}");
+
+    // Inside the delay nothing is claimed, launched or typed.
+    let control = Arc::new(RecordingControl::observing());
+    let early = dispatcher(&pool, control.clone(), Arc::new(FixedLauncher::new(PANE)));
+    assert_eq!(
+        early.drain().await,
+        vec![DispatchResult::Skipped {
+            request_id: resend[0].clone(),
+            code: SEND_REFUSED_RETRY.into(),
+        }]
+    );
+    assert!(sends(&control).is_empty());
+    assert_eq!(dispatch_state(&pool, &resend[0]).await, "ready");
+    assert_eq!(run_state(&pool, &goal_id).await, RunState::Ready);
+
+    // After it, the resend is claimed and starts; the refusal streak is cleared.
+    expire_refused_delay(&pool, &goal_id).await;
+    assert_eq!(
+        early.drain().await,
+        vec![DispatchResult::Transmitted {
+            request_id: resend[0].clone(),
+            outcome: SendOutcome::Started,
+        }]
+    );
+    assert_eq!(
+        sends(&control),
+        vec![(None, PANE.to_owned(), resend[0].clone())],
+        "the instruction is typed once, under the new request id"
+    );
+    assert_eq!(run_state(&pool, &goal_id).await, RunState::Running);
+    assert_eq!(refused_record(&pool, &goal_id).await, None);
+}
+
+#[tokio::test]
+async fn busy_pane_refusals_past_the_limit_hold_the_goal_for_the_owner() {
+    assert_eq!(REFUSED_RETRY_LIMIT, 5);
+    let pool = owner_pool().await;
+    let work = admitted(submit_work(&pool, &actor("m-1", BODY), &work()).await.unwrap());
+    let goal_id = work.receipt.goal_id.clone();
+    let refusing = dispatcher(&pool, Arc::new(RefusingControl), Arc::new(FixedLauncher::new(PANE)));
+    for attempt in 1..=REFUSED_RETRY_LIMIT {
+        if attempt > 1 {
+            expire_refused_delay(&pool, &goal_id).await;
+        }
+        let results = refusing.drain().await;
+        let expected = format!("SEND_REFUSED_RETRY {attempt}/5: CONTROL_CONFLICT");
+        assert!(
+            matches!(
+                &results[..],
+                [DispatchResult::Released { code, why, .. }]
+                    if code == SEND_REFUSED_RETRY && why.starts_with(&expected)
+            ),
+            "attempt {attempt}: {results:?}"
+        );
+        assert_eq!(run_state(&pool, &goal_id).await, RunState::Ready);
+    }
+    expire_refused_delay(&pool, &goal_id).await;
     let results = refusing.drain().await;
     assert!(
         matches!(
             &results[..],
             [DispatchResult::Held { state: RunState::AwaitingOwner, detail, .. }]
                 if detail.starts_with(SEND_REFUSED) && detail.contains("CONTROL_CONFLICT")
+                    && detail.contains("refusal 6") && detail.contains("all 5 automatic resends")
+        ),
+        "{results:?}"
+    );
+    assert_eq!(run_state(&pool, &goal_id).await, RunState::AwaitingOwner);
+    assert_eq!(
+        dispatches_in(&pool, &goal_id, "released").await.len(),
+        6,
+        "every refused claim was given back"
+    );
+    assert!(dispatches_in(&pool, &goal_id, "ready").await.is_empty(), "nothing is resent on its own");
+    let control = Arc::new(RecordingControl::observing());
+    let again = dispatcher(&pool, control.clone(), Arc::new(FixedLauncher::new(PANE)));
+    assert!(again.drain().await.is_empty());
+    assert!(sends(&control).is_empty(), "the owner decides whether to send it again");
+}
+
+#[tokio::test]
+async fn another_refusal_code_is_held_for_the_owner_and_never_resent() {
+    let pool = owner_pool().await;
+    let work = admitted(submit_work(&pool, &actor("m-1", BODY), &work()).await.unwrap());
+    let refusing = dispatcher(
+        &pool,
+        Arc::new(RefusingWith("INVALID_REQUEST")),
+        Arc::new(FixedLauncher::new(PANE)),
+    );
+    let results = refusing.drain().await;
+    assert!(
+        matches!(
+            &results[..],
+            [DispatchResult::Held { state: RunState::AwaitingOwner, detail, .. }]
+                if detail.starts_with(SEND_REFUSED) && detail.contains("INVALID_REQUEST")
+                    && detail.contains("refusal 1")
         ),
         "{results:?}"
     );
@@ -992,10 +1222,35 @@ async fn a_refused_send_is_held_for_the_owner_and_never_resent() {
     .unwrap();
     assert_eq!((state.as_str(), code.as_deref()), ("released", None));
     assert_eq!(run_state(&pool, &work.receipt.goal_id).await, RunState::AwaitingOwner);
+    assert_eq!(refused_record(&pool, &work.receipt.goal_id).await, None);
     let control = Arc::new(RecordingControl::observing());
     let again = dispatcher(&pool, control.clone(), Arc::new(FixedLauncher::new(PANE)));
     assert!(again.drain().await.is_empty());
     assert!(sends(&control).is_empty(), "a refused dispatch waits for the owner's resolution");
+}
+
+#[tokio::test]
+async fn a_refusal_of_a_request_the_owner_revoked_is_not_resent() {
+    let pool = owner_pool().await;
+    let work = admitted(submit_work(&pool, &actor("m-1", BODY), &work()).await.unwrap());
+    let goal_id = work.receipt.goal_id.clone();
+    let revoked = dispatcher(
+        &pool,
+        Arc::new(RevokedWhileWaiting),
+        Arc::new(FixedLauncher::new(PANE)),
+    );
+    let results = revoked.drain().await;
+    assert!(
+        !results.iter().any(|result| matches!(
+            result,
+            DispatchResult::Released { code, .. } if code == SEND_REFUSED_RETRY
+        )),
+        "{results:?}"
+    );
+    assert_eq!(dispatch_state(&pool, &work.receipt.dispatch_request_id).await, "released");
+    assert_ne!(run_state(&pool, &goal_id).await, RunState::Ready, "held, not requeued");
+    assert!(dispatches_in(&pool, &goal_id, "ready").await.is_empty());
+    assert_eq!(refused_record(&pool, &goal_id).await, None);
 }
 
 #[tokio::test]
@@ -2184,4 +2439,97 @@ async fn an_adopted_lanes_worktree_is_never_removed_by_a_legacy_close() {
     );
     assert_eq!(tree_state().await, "registered");
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// One Slack-style binding of the owner's supervisor; `thread` empty binds the whole channel.
+async fn bound_actor_factory(pool: &SqlitePool, channel: &str, thread: &str) -> String {
+    let identity = identity_of(pool, OWNER).await.unwrap().unwrap();
+    let address = crate::supervisor::ChannelAddress {
+        provider: ChannelProvider::Slack,
+        workspace_id: "T1".into(),
+        account_id: "UBOT".into(),
+        channel_id: channel.into(),
+        thread_id: thread.into(),
+        owner_principal: OWNER.into(),
+    };
+    crate::supervisor::bind_channel(pool, &identity.supervisor_id, &address, None, None)
+        .await
+        .unwrap()
+        .binding_id
+}
+
+fn bound(binding_id: &str, message_id: &str, body: &str) -> ActorContext {
+    ActorContext {
+        channel_binding_id: Some(binding_id.to_owned()),
+        ..actor(message_id, body)
+    }
+}
+
+/// Plan todo 15: with an engine that sends `correct`, a second submit in a bound thread whose
+/// goal still runs is refused `SUPERVISOR_GOAL_LIVE` with that goal's id (the engine sends it as
+/// a correction instead); the first message's replay still answers its goal; a thread-less
+/// binding never refuses; and once the thread's goal is completed, a new submit there is
+/// admitted as new work. Without such an engine (the pinned one), and for every caller that is
+/// not an engine turn, the follow-up is admitted as new work, as before.
+#[tokio::test]
+async fn a_second_submit_in_a_bound_thread_with_live_work_names_the_running_goal() {
+    let pool = owner_pool().await;
+    let corrects = true;
+    let thread = bound_actor_factory(&pool, "C1", "1700.000001").await;
+    let first = admitted(
+        handle_message(&pool, &bound(&thread, "C1/1", BODY), Some(&work()), corrects).await.unwrap(),
+    );
+    let goal_id = first.receipt.goal_id.clone();
+
+    let refused = handle_message(&pool, &bound(&thread, "C1/2", "Also log the result."), Some(&work()), corrects)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), SUPERVISOR_GOAL_LIVE, "{refused}");
+    assert!(refused.to_string().contains(&goal_id), "{refused}");
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 1);
+
+    let replay = admitted(
+        handle_message(&pool, &bound(&thread, "C1/1", BODY), Some(&work()), corrects).await.unwrap(),
+    );
+    assert_eq!(replay.receipt.goal_id, goal_id, "a replay is unaffected");
+    assert!(replay.duplicate);
+
+    // A whole-channel binding (thread-less, like a Telegram chat) carries unrelated requests.
+    let channel = bound_actor_factory(&pool, "C2", "").await;
+    for (id, body) in [("C2/1", BODY), ("C2/2", "Write notes.txt.")] {
+        admitted(handle_message(&pool, &bound(&channel, id, body), Some(&work()), corrects).await.unwrap());
+    }
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 3);
+
+    // QA failure scenario: the thread's goal completed, so the next submit is new work.
+    sqlx::query("UPDATE supervisor_goals SET run_state = 'verifying' WHERE goal_id = ?")
+        .bind(&goal_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
+    transition_goal(&pool, &goal_id, goal.revision, RunState::Verifying, RunState::Completed, Some("verified"))
+        .await
+        .unwrap();
+    let next = admitted(
+        handle_message(&pool, &bound(&thread, "C1/3", "Now add a README line."), Some(&work()), corrects)
+            .await
+            .unwrap(),
+    );
+    assert_ne!(next.receipt.goal_id, goal_id);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 4);
+
+    // The pinned engine cannot send `correct`: its follow-up in a live thread is new work, and
+    // so is a submit that does not come from an engine turn.
+    let pinned = bound_actor_factory(&pool, "C3", "1700.000003").await;
+    let live = admitted(handle_message(&pool, &bound(&pinned, "C3/1", BODY), Some(&work()), false).await.unwrap());
+    let follow_up = admitted(
+        handle_message(&pool, &bound(&pinned, "C3/2", "Also log the result."), Some(&work()), false)
+            .await
+            .unwrap(),
+    );
+    let direct = admitted(submit_work(&pool, &bound(&pinned, "C3/3", "Write notes.txt."), &work()).await.unwrap());
+    assert_ne!(follow_up.receipt.goal_id, live.receipt.goal_id);
+    assert_ne!(direct.receipt.goal_id, live.receipt.goal_id);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 7);
 }

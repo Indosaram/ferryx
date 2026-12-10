@@ -2,9 +2,9 @@
 //
 // Nothing here spawns a process, reads a clock or touches a socket: the soak's runtime half needs
 // real binaries and 60 wall-clock minutes, so what is pinned here is exactly the arithmetic and the
-// argument shapes that decide whether a run can be believed. `node --test` only.
+// argument shapes that decide whether a run can be believed. `bun test` only.
 
-import test from 'node:test';
+import { test } from 'bun:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
@@ -639,7 +639,10 @@ test('unverified outranks breach, so an unprovable run is never reported as a br
 
 test('outputCommand makes the child print the requested bytes and types almost nothing', () => {
   assert.equal(outputCommand(0), null, 'a zero budget writes nothing at all');
-  assert.equal(outputCommand(12288), `head -c 12288 /dev/zero | tr '\\000' x`);
+  assert.equal(outputCommand(12288, 'linux'), `head -c 12288 /dev/zero | tr '\\000' x`);
+  assert.equal(outputCommand(12288, 'darwin'), `head -c 12288 /dev/zero | tr '\\000' x`);
+  // Windows panes run PowerShell, where `head` and /dev/zero do not exist.
+  assert.equal(outputCommand(12288, 'win32'), `[Console]::Out.Write('x' * 12288)`);
   // The whole point of the rework: the harness types a command, the child produces the payload.
   // run14d typed the 12 KiB itself, hit MAX_CANON plus tty echo, and took 139-366 s per tick.
   assert.ok(

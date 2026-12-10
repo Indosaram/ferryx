@@ -50,7 +50,7 @@ pub async fn connect(path: &Path) -> Result<SqlitePool> {
         .pragma("journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES.to_string())
         .pragma("temp_store", "MEMORY");
     let pool = SqlitePoolOptions::new()
-        .max_connections(4)
+        .max_connections(2)
         .connect_with(options)
         .await?;
     migrate(&pool).await?;
@@ -92,6 +92,21 @@ pub async fn close_fully(pool: &SqlitePool) {
 
 const CLOSE_ROUNDS: usize = 200;
 const CLOSE_ROUND_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Opens an existing hub database on one connection without creating it or applying
+/// migrations: a short read (or flag write) by a daemon whose hub is not open. Fails when the
+/// file does not exist.
+pub async fn connect_existing(path: &Path) -> Result<SqlitePool> {
+    let uri = format!("sqlite://{}", path.display());
+    let options = SqliteConnectOptions::from_str(&uri)
+        .map_err(|error| crate::error::HubError::config(format!("hub database url: {error}")))?
+        .busy_timeout(BUSY_TIMEOUT);
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .map_err(crate::error::HubError::from)
+}
 
 /// Opens an existing database without applying migrations. Import uses this so a
 /// live omo-gateway file is never rewritten by the hub's own schema.

@@ -217,7 +217,9 @@ pub fn classify_cli(request: &BrowserCliRequest) -> Result<Classification, Autho
         }
         R::List | R::TabList => Classification::new(ToolId::List, Target::Global),
         R::Identify => Classification::new(ToolId::Identify, Target::Global),
-        R::Snapshot { browser_id } => Classification::new(ToolId::Snapshot, browser(browser_id)),
+        R::Snapshot { browser_id } | R::SnapshotText { browser_id, .. } => {
+            Classification::new(ToolId::Snapshot, browser(browser_id))
+        }
         R::Act { request } => Classification::new(ToolId::Act, browser(&request.browser_id)),
         R::OpenFile { .. } => Classification::new(ToolId::OpenFile, Target::Global),
         R::OpenInboundUrl { .. } => Classification::new(ToolId::OpenInboundUrl, Target::Global),
@@ -340,6 +342,10 @@ pub fn classify_cli(request: &BrowserCliRequest) -> Result<Classification, Autho
             };
             Classification::new(tool, Target::Global)
         }
+        R::NetworkList { browser_id, .. } => Classification::new(ToolId::NetworkList, browser(browser_id)),
+        R::NetworkBody { browser_id, .. } => Classification::new(ToolId::NetworkBody, browser(browser_id)),
+        R::ViewportSet { browser_id, .. } => Classification::new(ToolId::ViewportSet, browser(browser_id)),
+        R::ViewportReset { browser_id } => Classification::new(ToolId::ViewportReset, browser(browser_id)),
     };
     Ok(classification)
 }
@@ -651,6 +657,10 @@ pub fn authorize(
                 | ToolId::DownloadStart
                 | ToolId::ExtensionsRead
                 | ToolId::ExtensionsWrite
+                | ToolId::NetworkList
+                | ToolId::NetworkBody
+                | ToolId::ViewportSet
+                | ToolId::ViewportReset
                 | ToolId::OpenFile
                 | ToolId::OpenInboundUrl => {
                     return Err(forbidden(
@@ -1091,6 +1101,27 @@ mod tests {
                 },
                 ToolId::ExtensionsWrite,
             ),
+            (
+                BrowserCliRequest::NetworkList { browser_id: "b1".into(), limit: Some(20), clear: None },
+                ToolId::NetworkList,
+            ),
+            (
+                BrowserCliRequest::NetworkBody { browser_id: "b1".into(), request_id: "1.2".into(), max_bytes: None },
+                ToolId::NetworkBody,
+            ),
+            (
+                BrowserCliRequest::ViewportSet {
+                    browser_id: "b1".into(),
+                    width: 390,
+                    height: 844,
+                    device_scale_factor: Some(3.into()),
+                    mobile: Some(true),
+                    touch: Some(true),
+                    user_agent: None,
+                },
+                ToolId::ViewportSet,
+            ),
+            (BrowserCliRequest::ViewportReset { browser_id: "b1".into() }, ToolId::ViewportReset),
         ]
     }
 

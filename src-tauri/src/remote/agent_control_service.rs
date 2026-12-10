@@ -3985,6 +3985,7 @@ mod tests {
                     log: Some(autonomy.action_log()),
                     rules: Some(autonomy.rule_store()),
                     escalations: Some(autonomy.escalation_source()),
+                    work: None,
                 })
             })
         };

@@ -219,7 +219,7 @@ pub trait ModelTurn: Send + Sync {
 /// The decision instruction; `suggested` is asked for in the owner's language.
 fn kibitzer_prompt() -> String {
     format!(
-        "Return only JSON with exactly wake (boolean), reason (string), suggested (string), target_lane (string or null). Decide whether the owner needs proactive action. Do not perform actions. Set wake to true only when there is something concrete the owner should act on now (from the open owner items, recent events and lanes); otherwise set wake to false. When wake is true, write suggested as a short message in {} to the owner that names the 1-3 most important concrete things to do now and why each matters.",
+        "Return only JSON with exactly wake (boolean), reason (string), suggested (string), target_lane (string or null). Decide whether the owner needs proactive action. Do not perform actions. Set wake to true only when there is something concrete the owner should act on now (from the open owner items, recent events and lanes); otherwise set wake to false. When wake is true, write suggested as a short message in {}: a short factual list of the 1-3 open items and their state, not things to do.",
         crate::locale::current().language_name()
     )
 }
@@ -261,6 +261,18 @@ pub async fn evaluate_at(
     model: &dyn ModelTurn,
     now: DateTime<Utc>,
 ) -> Result<bool> {
+    evaluate_with(pool, lead, model, now, crate::owner_directives::current(pool)).await
+}
+
+/// [`evaluate_at`] with the owner directive load given; it is awaited only when a model turn is
+/// due, so a test can read the stored projection instead of the owner's memory repo.
+async fn evaluate_with(
+    pool: &SqlitePool,
+    lead: &str,
+    model: &dyn ModelTurn,
+    now: DateTime<Utc>,
+    directives: impl std::future::Future<Output = Result<Option<crate::owner_directives::Projection>>>,
+) -> Result<bool> {
     ensure_lead(pool, lead).await?;
     // Before a cutover a wake becomes a lead turn (a legacy intake). After it the legacy turn
     // is closed, so the same heartbeat reaches the owner as a gated notice instead of stopping.
@@ -290,7 +302,7 @@ pub async fn evaluate_at(
             return Err(error);
         }
     }
-    let directives = match crate::owner_directives::current(pool).await {
+    let directives = match directives.await {
         Ok(projection) => projection.map(|projection| projection.body),
         Err(error) => {
             tracing::warn!("owner directive projection unavailable for the kibitzer: {error}");
@@ -354,12 +366,12 @@ pub async fn evaluate_at(
     }
     if !legacy {
         // The same topic and state identity the lead-turn path uses, so an unchanged reminder
-        // is not repeated.
+        // is not repeated. It is an open-items summary, not a request: it rides the digest.
         let report = crate::report_gate::Report::new(
             uuid::Uuid::new_v4().to_string(),
             "kibitzer",
             format!("kibitzer:open-items:{lead}"),
-            crate::report_gate::Salience::Action,
+            crate::report_gate::Salience::Fyi,
             decision.suggested,
         )
         .with_state(&state);
@@ -730,10 +742,10 @@ mod tests {
 
 
 
-    /// After a cutover the legacy lead turn is closed; the heartbeat still reaches the owner,
-    /// as a gated notice in the outbox, and never as a pending lane event.
+    /// After a cutover the legacy lead turn is closed; the heartbeat reaches the owner as a
+    /// daily-digest topic, never as an outbox notice or a pending lane event.
     #[tokio::test]
-    async fn after_a_cutover_a_wake_becomes_an_owner_notice_not_a_lead_turn() {
+    async fn after_a_cutover_a_wake_becomes_a_digest_topic_not_a_lead_turn_or_owner_notice() {
         let pool = crate::storage::memory().await.unwrap();
         ensure_schema(&pool).await.unwrap();
         let lead = crate::chat::session::SessionKey::new(
@@ -762,7 +774,7 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         let model = Scripted {
-            text: r#"{"wake":true,"reason":"sign","suggested":"오늘 계약서에 서명해 주세요","target_lane":null}"#.into(),
+            text: r#"{"wake":true,"reason":"sign","suggested":"계약서 서명: 오늘 마감, 아직 미서명","target_lane":null}"#.into(),
             fail: false,
             expect: &[],
             reject: &[],
@@ -777,12 +789,26 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(pending, 0, "no legacy lead turn is queued");
-        let notices: Vec<(String, String)> =
-            sqlx::query_as("SELECT session_key, text FROM chat_outbox")
+        let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(outbox, 0, "no Action notice reaches the owner chat");
+        let digest: Vec<(String, String)> =
+            sqlx::query_as("SELECT topic_key, body FROM report_digest_pending")
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(notices, vec![(lead.to_owned(), "오늘 계약서에 서명해 주세요".to_owned())]);
+        assert_eq!(
+            digest,
+            vec![(format!("kibitzer:open-items:{lead}"), "계약서 서명: 오늘 마감, 아직 미서명".to_owned())]
+        );
+        let decision: (String, String) =
+            sqlx::query_as("SELECT salience, decision FROM report_suppressions WHERE source = 'kibitzer'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(decision, ("fyi".to_owned(), "digest".to_owned()));
     }
 
     #[tokio::test]
@@ -860,8 +886,9 @@ mod tests {
             ],
             reject: &["Old invoice", "already handled"],
         };
+        // Only the projection stored above: the owner's real memory repo never reaches the test.
         assert!(
-            evaluate_at(&pool, "meta", &model, now)
+            evaluate_with(&pool, "meta", &model, now, crate::owner_directives::latest(&pool))
                 .await
                 .unwrap()
         );

@@ -1,10 +1,9 @@
 // allow: SIZE_OK — Terminal event bus managing raw byte channels, OSC titles, backlog buffering, and lifecycle events within constrained write scope
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 
-import { attachTerminal, onTerminalLifecycle, onTerminalOutput } from "./tauri";
+import { attachTerminal, onTerminalLifecycle, setTerminalOutputListening } from "./tauri";
 import type { SpawnTerminalResult } from "./tauri";
 import {
-  decodeBase64,
   decodeTerminalOutputFrame,
   type DecodedTerminalOutputFrame,
   TerminalOutputDecoderRegistry,
@@ -12,7 +11,7 @@ import {
 import { metricsNow, terminalThroughputMetricsEnabled } from "./terminalThroughputMetrics";
 import { observeNativeOutput } from "./nativeQaReceipts";
 import { getDurableNativeBinding } from "./nativeTerminalLifecycle";
-import type { TerminalLifecyclePayload, TerminalOutputPayload, TerminalSession } from "./types";
+import type { TerminalLifecyclePayload, TerminalSession } from "./types";
 
 const MAX_BACKLOG_BYTES = 512 * 1024;
 const MAX_OSC_TITLE_CHARS = 8 * 1024;
@@ -31,14 +30,6 @@ type OutputListener = (
 ) => void;
 type LifecycleListener = (payload: TerminalLifecyclePayload) => void;
 type TitleListener = (sessionId: string, title: string) => void;
-
-type TerminalControlPayload = TerminalOutputPayload & {
-  kind?: "output" | "replayGap";
-  requestedAfterSequence?: string | null;
-  availableFromSequence?: string | null;
-  startSequence?: string | null;
-  endSequence?: string | null;
-};
 
 export type TerminalRuntimeReplayGap = {
   requestedAfterSequence: string;
@@ -156,11 +147,13 @@ export class TerminalEventBus {
   private readonly lastTitle = new Map<string, string>();
   private binaryOutputChannel: Channel<ArrayBuffer> | null = null;
   private startPromise: Promise<void> | null = null;
+  /** Sessions the backend was last told have an output listener. */
+  private readonly outputInterest = new Set<string>();
+  private outputInterestQueue: Promise<void> = Promise.resolve();
 
   ensureStarted(): Promise<void> {
     if (this.startPromise) return this.startPromise;
     const startupTasks: Array<Promise<unknown>> = [
-      onTerminalOutput((payload) => this.handleControlOutput(payload)),
       onTerminalLifecycle((payload) => this.handleLifecycle(payload)),
     ];
     // Only register the raw-byte PTY channel eagerly if something already consumes output.
@@ -178,6 +171,7 @@ export class TerminalEventBus {
     const listeners = this.outputListeners.get(sessionId) ?? new Set<OutputListener>();
     listeners.add(listener);
     this.outputListeners.set(sessionId, listeners);
+    if (listeners.size === 1) this.syncOutputInterest(sessionId);
 
     if (replay) {
       const existing = this.backlog.get(sessionId);
@@ -200,6 +194,7 @@ export class TerminalEventBus {
         // pane or switching tabs hits this path constantly, while clearSession()
         // only runs on actual session teardown.
         this.backlog.delete(sessionId);
+        this.syncOutputInterest(sessionId);
       }
     };
   }
@@ -241,6 +236,7 @@ export class TerminalEventBus {
     this.replayGapListeners.delete(sessionId);
     this.titleCarry.delete(sessionId);
     this.lastTitle.delete(sessionId);
+    this.syncOutputInterest(sessionId);
   }
 
   getBacklogMetricsForTest(sessionId?: string): { sessions: number; chunks: number; chars: number } {
@@ -275,9 +271,30 @@ export class TerminalEventBus {
       await invoke<void>("cmd_terminal_output_channel", { channel });
       this.binaryOutputChannel = channel;
     } catch (error) {
-      // The Rust side keeps the legacy terminal_output event as a no-loss fallback.
-      console.warn("Failed to register terminal output channel; using event fallback", error);
+      console.warn("Failed to register terminal output channel", error);
     }
+  }
+
+  /**
+   * Tells the backend whether this session has an output listener, so only listened sessions get
+   * a byte-carrying managed pump. Updates run one at a time and send the state current when they
+   * run, so a quick subscribe/unsubscribe pair cannot leave the backend with a stale answer. The
+   * binary channel is registered before the backend is asked to stream bytes into it.
+   */
+  private syncOutputInterest(sessionId: string) {
+    if (!isTauri()) return;
+    this.outputInterestQueue = this.outputInterestQueue.then(async () => {
+      const listening = this.outputListeners.has(sessionId);
+      if (this.outputInterest.has(sessionId) === listening) return;
+      try {
+        if (listening) await this.ensureBinaryOutputChannel();
+        await setTerminalOutputListening(sessionId, listening);
+        if (listening) this.outputInterest.add(sessionId);
+        else this.outputInterest.delete(sessionId);
+      } catch (error) {
+        console.warn("Failed to update terminal output listener", error);
+      }
+    });
   }
 
   private handleChannelFrame(frame: ArrayBuffer | Uint8Array) {
@@ -331,29 +348,6 @@ export class TerminalEventBus {
     for (const id of sessionIds) {
       this.handleReplayGap(id, "0", "0", null, null, new Uint8Array(0), null, "decodeError");
     }
-  }
-
-  private handleControlOutput(payload: TerminalControlPayload) {
-    if (payload.kind === "replayGap") {
-      this.handleReplayGap(
-        payload.sessionId,
-        payload.requestedAfterSequence ?? "0",
-        payload.availableFromSequence ?? "0",
-        payload.startSequence ?? null,
-        payload.endSequence ?? null,
-        payload.data,
-        payload.daemonEpoch ?? null,
-      );
-      return;
-    }
-
-    // Compatibility/failure fallback from Rust. Normal stdout arrives on the binary channel.
-    this.handleBinaryOutput({
-      sessionId: payload.sessionId,
-      data: decodeBase64(payload.data),
-      sequence: payload.sequence,
-      daemonEpoch: payload.daemonEpoch,
-    });
   }
 
   private handleBinaryOutput(payload: DecodedTerminalOutputFrame, receivedAtMs?: number) {

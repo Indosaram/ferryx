@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   cpSync,
+  createReadStream,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -25,6 +26,7 @@ import {
   quoteSh,
   quotePowerShell,
 } from "./release-hosts.mjs";
+import { downloadRelayFile, uploadRelayFile } from "./release-relay.mjs";
 import { verifyMinisign } from "./minisign-verify.mjs";
 import {
   assertDsymGate,
@@ -77,6 +79,7 @@ export async function probeMacbook(hostConfig, options = {}) {
   let os = { platform: "darwin", arch: process.arch, ok: false };
   const tools = {};
   const signing = { hasSigningIdentity: false, hasNotaryProfile: false };
+  let buildHost = null;
 
   try {
     // Reachability and OS/arch check
@@ -130,7 +133,8 @@ export async function probeMacbook(hostConfig, options = {}) {
       { name: "node", cmd: "node", args: ["--version"], regex: /^v?(\d+\.\d+\.\d+)/ },
     ];
 
-    for (const tq of toolQueries) {
+    // With a build host the compile runs there, so this Mac only needs bun (version stamp).
+    for (const tq of hostConfig.buildSsh ? toolQueries.filter((query) => query.name === "bun") : toolQueries) {
       try {
         const res = spawnSync(tq.cmd, tq.args, { encoding: "utf8" });
         if (res.status === 0) {
@@ -148,10 +152,16 @@ export async function probeMacbook(hostConfig, options = {}) {
       }
     }
 
-    // Check expectedTools if specified
+    if (hostConfig.buildSsh) {
+      buildHost = await probeMacosBuildHost(hostConfig, options);
+      failures.push(...buildHost.failures);
+    }
+
+    // Check expectedTools if specified (on the build host when there is one)
     if (hostConfig.expectedTools) {
+      const compileTools = buildHost ? buildHost.tools : tools;
       for (const [tool, expVer] of Object.entries(hostConfig.expectedTools)) {
-        if (!tools[tool] || !tools[tool].ok) {
+        if (!compileTools[tool] || !compileTools[tool].ok) {
           failures.push(`Expected tool ${tool} version ${expVer} is missing`);
         }
       }
@@ -192,10 +202,62 @@ export async function probeMacbook(hostConfig, options = {}) {
     disk,
     os,
     tools,
+    ...(buildHost ? { buildHost } : {}),
     signing,
     ok: failures.length === 0,
     failures,
   };
+}
+
+/**
+ * Probes the macbook's Darwin build host (`buildSsh`) over SSH: arm64 Darwin, free space under
+ * `buildRoot` (against `minFreeBytes`) and the compile toolchain on `path`.
+ */
+export async function probeMacosBuildHost(hostConfig, options = {}) {
+  const failures = [];
+  const name = hostConfig.buildSsh;
+  const result = { destination: name, reachable: false, os: null, disk: null, tools: {}, failures };
+  const pathPrefix = hostConfig.path ? `export PATH=${quoteSh(hostConfig.path)}:$PATH\n` : "";
+  const script = `set -u
+${pathPrefix}echo "os=$(uname -sm)"
+p=${quoteSh(hostConfig.buildRoot)}
+while [ ! -e "$p" ]; do p=$(dirname "$p"); done
+echo "availKb=$(df -k -P "$p" | awk 'NR==2 {print $4}')"
+echo "bun=$(bun --version 2>/dev/null)"
+echo "zig=$(zig version 2>/dev/null)"
+echo "rust=$(rustc --version 2>/dev/null | awk '{print $2}')"
+echo "cargo=$(cargo --version 2>/dev/null | awk '{print $2}')"
+echo "node=$(node --version 2>/dev/null | sed 's/^v//')"
+`;
+  let stdout;
+  try {
+    ({ stdout } = await runProcess(
+      options.sshCommand || process.env.FERRYX_SSH_COMMAND || "ssh",
+      ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", name, "bash", "-s"],
+      { input: script, timeoutMs: options.timeoutMs ?? 60000 },
+    ));
+  } catch (error) {
+    failures.push(`macOS build host '${name}' is unreachable: ${error.message}`);
+    return result;
+  }
+  result.reachable = true;
+  const values = Object.fromEntries(
+    stdout.split("\n").filter((line) => line.includes("=")).map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1).trim()]),
+  );
+  result.os = { value: values.os ?? "", ok: values.os === "Darwin arm64" };
+  if (!result.os.ok) failures.push(`macOS build host '${name}' must be Darwin arm64, got '${values.os ?? ""}'`);
+  const availableBytes = Number(values.availKb) * 1024;
+  result.disk = { requiredBytes: hostConfig.minFreeBytes, availableBytes, ok: availableBytes >= hostConfig.minFreeBytes };
+  if (!result.disk.ok) {
+    failures.push(`Insufficient disk space on macOS build host '${name}': required ${hostConfig.minFreeBytes} bytes, available ${availableBytes} bytes`);
+  }
+  for (const tool of ["bun", "zig", "rust", "cargo", "node"]) {
+    const version = values[tool] || null;
+    result.tools[tool] = { version, ok: Boolean(version) };
+    // node is optional there: release-macos-prebuilt.sh records "none" without it.
+    if (!version && tool !== "node") failures.push(`Required tool '${tool}' is missing on macOS build host '${name}'`);
+  }
+  return result;
 }
 
 /**
@@ -713,7 +775,6 @@ mkdir -p "$source_dir/src-tauri/vendor"
 cp -R "$ghostty_dir" "$source_dir/src-tauri/vendor/ghostty"
 node "$source_dir/scripts/sync-version.mjs" --tag ${quoteSh(plan.tag)}
 bun install --cwd "$source_dir/ui" --frozen-lockfile
-bun "$source_dir/scripts/fetch-mhc.mjs" --target x86_64-unknown-linux-gnu --prune
 ${ffmpegPrelude}mkdir "$out_dir"
 ${targetDirCode}
 export SOURCE_DATE_EPOCH=${quoteSh(String(plan.sourceDateEpoch))}
@@ -932,6 +993,9 @@ $ffmpegPayload = Join-Path $sourceDir '${FFMPEG_PAYLOAD_REL}/x86_64-pc-windows-m
 $env:FFMPEG_DIR = Join-Path $ffmpegPayload 'sdk'
 $nsisConfig = Get-Content -LiteralPath (Join-Path $ffmpegPayload 'tauri.ffmpeg.conf.json') -Raw | ConvertFrom-Json
 $nsisConfig | Add-Member -NotePropertyName build -NotePropertyValue ([PSCustomObject]@{ beforeBuildCommand = '' }) -Force
+# Windows packages ship the verified mhc + bun (the Microsoft Store forbids downloading executables):
+# the same resource tauri.offline-mhc.conf.json adds, merged into the NSIS overlay.
+$nsisConfig.bundle.resources | Add-Member -NotePropertyName 'resources/mhc/payload' -NotePropertyValue 'mhc' -Force
 $nsisConfigPath = Join-Path $workspace 'tauri.nsis.ffmpeg.conf.json'
 [System.IO.File]::WriteAllText($nsisConfigPath, ($nsisConfig | ConvertTo-Json -Depth 10))
 `;
@@ -1028,7 +1092,7 @@ $rdMissing = @($rdStaged | Where-Object { $rdEntries -notcontains $_ })
 if ($rdMissing.Count -gt 0) { throw "The RD client zip is missing: $($rdMissing -join ', ')" }
 if ($rdEntries.Count -ne $rdStaged.Count) { throw "The RD client zip carries $($rdEntries.Count) entries, expected $($rdStaged.Count)" }
 if ((Get-Item -LiteralPath $rdZip).Length -le 0) { throw 'The RD client zip is empty' }
-& (Join-Path $sourceDir 'scripts/build-msix.ps1') -ExePath $executables[0].FullName -Version ${quotePowerShell(plan.msixVersion)} -OutputDir $outDir -SkipSigning -FfmpegPayloadDir $ffmpegPayload
+& (Join-Path $sourceDir 'scripts/build-msix.ps1') -ExePath $executables[0].FullName -Version ${quotePowerShell(plan.msixVersion)} -OutputDir $outDir -SkipSigning -FfmpegPayloadDir $ffmpegPayload -BundleMhc
 if ($LASTEXITCODE -ne $null -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 ${nsisBuild}Pop-Location
 $msix = @(Get-ChildItem -Path $outDir -Filter '*.msix' -File)
@@ -1721,6 +1785,100 @@ export function importMacosPrebuilt({ prebuiltDir, plan, isolatedSource, aarch64
 }
 
 /**
+ * The script `buildMacosOnRemoteHost` runs on the Darwin build host: it checks out the plan's
+ * commit and ghostty pin from the uploaded bundles, compiles with scripts/release-macos-prebuilt.sh
+ * (unsigned; it unsets every signing variable) and packs the output as `prebuilt.tar.gz`.
+ */
+export function createMacosRemoteBuildScript({ remoteDir, plan, hostConfig }) {
+  const pathPrefix = hostConfig.path ? `export PATH=${quoteSh(hostConfig.path)}:$PATH\n` : "";
+  return `set -euo pipefail
+${pathPrefix}workspace=${quoteSh(remoteDir)}
+source_dir="$workspace/source"
+git clone --quiet "$workspace/source.bundle" "$source_dir"
+git -C "$source_dir" checkout --quiet --detach ${quoteSh(plan.commitSha)}
+test "$(git -C "$source_dir" rev-parse HEAD)" = ${quoteSh(plan.commitSha)}
+rm -rf "$source_dir/src-tauri/vendor/ghostty"
+git clone --quiet "$workspace/ghostty.bundle" "$source_dir/src-tauri/vendor/ghostty"
+git -C "$source_dir/src-tauri/vendor/ghostty" checkout --quiet --detach ${quoteSh(plan.ghosttyPin ?? "HEAD")}
+actual_ghostty="$(git -C "$source_dir/src-tauri/vendor/ghostty" rev-parse HEAD)"
+expected_ghostty="$(sed -n 's/.*EXPECTED_GHOSTTY_SHA:.*"\\([0-9a-f]\\{40\\}\\)".*/\\1/p' "$source_dir/src-tauri/native_terminal/build_ghostty.rs")"
+test "$actual_ghostty" = "$expected_ghostty"
+cd "$source_dir"
+CARGO_TARGET_DIR=${quoteSh(`${hostConfig.buildRoot}/cargo-target`)} FERRYX_FFMPEG_CACHE=${quoteSh(`${hostConfig.buildRoot}/ffmpeg-cache`)} \\
+  bash scripts/release-macos-prebuilt.sh ${quoteSh(plan.commitSha)} ${quoteSh(plan.tag)} ${quoteSh(String(plan.sourceDateEpoch))} "$workspace/prebuilt"
+COPYFILE_DISABLE=1 tar --no-xattrs -czf "$workspace/prebuilt.tar.gz" -C "$workspace/prebuilt" .
+printf '%s\\n' '---PREBUILT_SHA256---'
+shasum -a 256 "$workspace/prebuilt.tar.gz" | awk '{print $1}'
+`;
+}
+
+/**
+ * Compiles the macOS release on `hostConfig.buildSsh` and returns the local directory holding its
+ * unsigned outputs, in the layout importMacosPrebuilt takes. Only the plan's source and ghostty
+ * bundles go to the build host and only unsigned bytes come back: the Developer ID identity,
+ * notary profile and updater key never leave this Mac, which signs, notarizes and packages
+ * afterwards. The remote workspace `<buildRoot>/<runId>` is removed when this returns or fails.
+ */
+export async function buildMacosOnRemoteHost({
+  hostConfig,
+  plan,
+  sourceBundlePath,
+  ghosttyBundlePath,
+  localDir,
+  buildTimeoutMs,
+  transferTimeoutMs,
+  logFile,
+  sshCommand = process.env.FERRYX_SSH_COMMAND || "ssh",
+  scpCommand = process.env.FERRYX_SCP_COMMAND || "scp",
+}) {
+  const destination = hostConfig.buildSsh;
+  const remoteDir = `${hostConfig.buildRoot}/${plan.runId}`;
+  const sshOptions = [
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=30",
+    "-o", "ServerAliveInterval=15",
+    "-o", "ServerAliveCountMax=6",
+  ];
+  const remote = (script, options) =>
+    runProcess(sshCommand, [...sshOptions, destination, "bash", "-s"], { input: script, ...options });
+
+  await remote(`set -eu\nmkdir -p ${quoteSh(hostConfig.buildRoot)}\nmkdir ${quoteSh(remoteDir)}\n`, { timeoutMs: 30000 });
+  try {
+    for (const [path, name] of [[sourceBundlePath, "source.bundle"], [ghosttyBundlePath, "ghostty.bundle"]]) {
+      await runProcess(scpCommand, [...sshOptions, "-q", path, `${destination}:${remoteDir}/${name}`], {
+        timeoutMs: transferTimeoutMs,
+      });
+    }
+    const result = await remote(createMacosRemoteBuildScript({ remoteDir, plan, hostConfig }), {
+      timeoutMs: buildTimeoutMs,
+      logFile,
+    });
+    const expected = result.stdout.match(/---PREBUILT_SHA256---\s*([0-9a-f]{64})/)?.[1];
+    if (!expected) throw new Error(`macOS build on '${destination}' reported no prebuilt digest; see ${logFile}`);
+
+    const archive = join(localDir, "prebuilt.tar.gz");
+    await runProcess(scpCommand, [...sshOptions, "-q", `${destination}:${remoteDir}/prebuilt.tar.gz`, archive], {
+      timeoutMs: transferTimeoutMs,
+    });
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(archive)) hash.update(chunk);
+    const actual = hash.digest("hex");
+    if (actual !== expected) {
+      throw new Error(`macOS prebuilt archive from '${destination}' is corrupt: sha256 ${actual}, host reported ${expected}`);
+    }
+    const prebuiltDir = join(localDir, "prebuilt");
+    mkdirSync(prebuiltDir);
+    execFileSync("tar", ["-xzf", archive, "-C", prebuiltDir], { stdio: "pipe" });
+    rmSync(archive);
+    return prebuiltDir;
+  } finally {
+    await remote(`rm -rf ${quoteSh(remoteDir)}\n`, { timeoutMs: 120000 }).catch((error) => {
+      console.error(`Warning: could not remove ${destination}:${remoteDir}: ${error.message}`);
+    });
+  }
+}
+
+/**
  * Orchestrates an isolated platform build for a specific host.
  */
 export async function buildHost({
@@ -1922,7 +2080,21 @@ export async function buildHost({
       // compiled outputs from there and does everything else -- keeper install, dSYM gate, signing,
       // notarization and packaging -- exactly as below. The prebuilt receipt must name this plan's
       // commit, tag and version, so outputs of another source tree are refused.
-      const prebuiltDir = process.env.FERRYX_MACOS_PREBUILT ? resolve(process.env.FERRYX_MACOS_PREBUILT) : null;
+      // `buildSsh` does the same with a Darwin build host reached over SSH: the compile runs there
+      // (buildMacosOnRemoteHost) and only its unsigned outputs come back.
+      let prebuiltDir = process.env.FERRYX_MACOS_PREBUILT ? resolve(process.env.FERRYX_MACOS_PREBUILT) : null;
+      if (!prebuiltDir && hostConfig.buildSsh) {
+        prebuiltDir = await buildMacosOnRemoteHost({
+          hostConfig,
+          plan,
+          sourceBundlePath,
+          ghosttyBundlePath,
+          localDir: workspaceDir,
+          buildTimeoutMs,
+          transferTimeoutMs,
+          logFile: join(logsDir, "macbook-remote-build.log"),
+        });
+      }
       const cargoTargetDir = hostConfig.root
         ? join(hostConfig.root, "cargo-target")
         : join(workspaceDir, "cargo-target");
@@ -1939,12 +2111,9 @@ export async function buildHost({
           stdio: "pipe",
         });
 
-        // Verified mhc + bun for the arm64 app (Contents/Resources/mhc/<triple>)
-        execFileSync("bun", ["scripts/fetch-mhc.mjs", "--target", "aarch64-apple-darwin", "--prune"], {
-          cwd: isolatedSource,
-          stdio: "pipe",
-        });
-
+        // No mhc payload: macOS packages ship without the supervisor runtime, which
+        // `ferryx hub setup` installs on demand (src-tauri/src/mhc_install.rs). Only Windows
+        // packages and an offline build bundle it (src-tauri/tauri.offline-mhc.conf.json, LOCAL_RELEASE_RUNBOOK.md).
         mkdirSync(cargoTargetDir, { recursive: true });
 
         buildEnv = {
@@ -1986,7 +2155,8 @@ export async function buildHost({
         );
 
         // ferryx-cli includes remote-desktop hosting by default (no GUI/Tauri stack); server-only
-        // binaries (ferryx-account, ferryx-relay) build without default features.
+        // binaries (ferryx-account, ferryx-relay) build with `--no-default-features --features
+        // server`.
         for (const triple of ["aarch64-apple-darwin"]) {
           runMacExec(
             "cargo",
@@ -2001,7 +2171,7 @@ export async function buildHost({
             "cargo",
             [
               "build", "--manifest-path", join(isolatedSource, "src-tauri", "Cargo.toml"), "--release",
-              "--no-default-features", "--target", triple,
+              "--no-default-features", "--features", "server", "--target", triple,
               "--bin", "ferryx-account", "--bin", "ferryx-relay",
             ],
             { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: buildTimeoutMs },
@@ -2344,9 +2514,18 @@ export async function buildHost({
           powershell: `$ErrorActionPreference = 'Stop'\nif (-not (Test-Path ${quotePowerShell(hostConfig.root)})) { New-Item -ItemType Directory -Path ${quotePowerShell(hostConfig.root)} -Force | Out-Null }\nNew-Item -ItemType Directory -Path ${quotePowerShell(workspaceDir)} | Out-Null`,
         }, { timeoutMs: 10000 });
       }
-      await runProcess(scpCommand, [...sshArgs, sourceBundlePath, ghosttyBundlePath, bundleTarget], {
-        timeoutMs: transferTimeoutMs,
-      });
+      const relay = hostConfig.platform === "linux" && hostConfig.transport === "relay";
+      if (relay) {
+        for (const bundlePath of [sourceBundlePath, ghosttyBundlePath]) {
+          await uploadRelayFile(hostConfig, bundlePath, `${workspaceDir}/${basename(bundlePath)}`, {
+            timeoutMs: transferTimeoutMs,
+          });
+        }
+      } else {
+        await runProcess(scpCommand, [...sshArgs, sourceBundlePath, ghosttyBundlePath, bundleTarget], {
+          timeoutMs: transferTimeoutMs,
+        });
+      }
 
       if (hostConfig.platform === "linux") {
         const script = createLinuxBuildScript({ workspaceDir, plan, hostConfig });
@@ -2357,6 +2536,12 @@ export async function buildHost({
         );
         toolchains = parseBuildResult(result.stdout);
         for (const name of ["Ferryx_amd64.AppImage", "Ferryx_amd64.deb", "ferryx-cli-linux-amd64", "ferryx-cli-linux-amd64.tar.gz", "ferryx-rd-client-linux-amd64"]) {
+          if (relay) {
+            await downloadRelayFile(hostConfig, `${workspaceDir}/out/${name}`, join(artifactsOutDir, name), {
+              timeoutMs: transferTimeoutMs,
+            });
+            continue;
+          }
           await runProcess(scpCommand, [...sshArgs, `${hostConfig.ssh}:${workspaceDir}/out/${name}`, artifactsOutDir], {
             timeoutMs: transferTimeoutMs,
           });

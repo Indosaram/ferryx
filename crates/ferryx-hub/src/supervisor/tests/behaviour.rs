@@ -1,0 +1,1257 @@
+//! Supervisor behaviour scenarios (plan todo 20): one test per scenario, named `s<NN>_<what>`.
+//! Each drives the production path end to end on a real SQLite store: the real report gate and
+//! outbox, the real admission and completion code, a scripted engine (`Harness`, the mhc RPC
+//! stand-in) or a scripted conversation where the surface takes one, and a recording agent
+//! control instead of panes. Only the edges are stand-ins: the model, the Slack and Telegram
+//! APIs (local stubs) and the `ferryx-cli` a cron verifier runs.
+//! No test sleeps: clock-dependent rules take the `now` the code already accepts, and
+//! asynchronous turns are awaited on their own settle signal under a bounded deadline.
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use serde_json::json;
+use sqlx::SqlitePool;
+use tokio::time::timeout;
+
+use crate::inbox_prefilter::PrefilterRules;
+use crate::lanes::kibitzer::ModelTurn;
+use crate::meta::mhc_supervisor::tests::{all_capabilities, Harness};
+use crate::owner_alert::{self, sweep_with, KAKAO_HOLD_MINUTES};
+use crate::supervisor::system_work::tests::{dm, engine, owner_pool, queue_event, system_prompts};
+use crate::supervisor::system_work::{LaneDispatch, LaneEventBrain, SystemTurns};
+use crate::supervisor::RunState;
+
+/// Bound on every awaited signal. Reaching it fails the test; it never makes one pass.
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The owner DM session the hub's alerts are queued to.
+const OWNER_DM: &str = "owner-dm";
+
+async fn count(pool: &SqlitePool, sql: &str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+}
+
+/// `(report_id, decision)` of every gate decision, in report id order.
+async fn decisions(pool: &SqlitePool) -> Vec<(String, String)> {
+    sqlx::query_as("SELECT report_id, decision FROM report_suppressions ORDER BY report_id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// The owner's KakaoTalk names, as `inbox-filters.json` would set them.
+fn owner_rules() -> PrefilterRules {
+    PrefilterRules {
+        owner_kakao_name: "Indo".into(),
+        owner_kakao_authors: vec!["윤인도".into()],
+        ..Default::default()
+    }
+}
+
+/// One open owner item from KakaoTalk room `room` of type `room_type`: message log id `id`,
+/// arrived (and judged the owner's) at `arrived`.
+async fn kakao_item(
+    pool: &SqlitePool,
+    id: &str,
+    room: &str,
+    room_type: &str,
+    snippet: &str,
+    arrived: DateTime<Utc>,
+) {
+    sqlx::query(
+        "INSERT INTO inbox_items(id, source, source_ref, thread_ref, author, title, snippet, received_at, raw_hash, collected_at, room_type)
+         VALUES(?, 'kakao', ?, ?, 'Ada', 'Ada', ?, ?, 'h', ?, ?)",
+    )
+    .bind(format!("kakao:{id}"))
+    .bind(id)
+    .bind(room)
+    .bind(snippet)
+    .bind(arrived.to_rfc3339())
+    .bind(arrived.to_rfc3339())
+    .bind(room_type)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO inbox_decisions(item_id, class, reason, status, decided_at) VALUES(?, 'owner', 'needs you', 'open', ?)",
+    )
+    .bind(format!("kakao:{id}"))
+    .bind(arrived.to_rfc3339())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The owner's KakaoTalk app read room `room` up to message `last_read`.
+async fn read_up_to(pool: &SqlitePool, room: &str, last_read: &str, unread: i64) {
+    sqlx::query(
+        "INSERT INTO kakao_room_reads(room_id, last_read_log_id, unread_count, updated_at) VALUES(?, ?, ?, 'now')",
+    )
+    .bind(room)
+    .bind(last_read)
+    .bind(unread)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn alert(item: &str) -> String {
+    format!("{}kakao:{item}", owner_alert::OBLIGATION_PREFIX)
+}
+
+#[tokio::test]
+async fn s01_an_open_chat_message_reaches_only_the_digest() {
+    let pool = crate::storage::memory().await.unwrap();
+    let arrived = Utc::now() - Duration::minutes(30);
+    kakao_item(
+        &pool,
+        "101",
+        "open-room",
+        "OM",
+        "윤인도님 이 링크 보셨어요?",
+        arrived,
+    )
+    .await;
+    let after_hold = arrived + Duration::minutes(KAKAO_HOLD_MINUTES);
+    assert_eq!(
+        sweep_with(&pool, OWNER_DM, after_hold, &owner_rules())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM chat_outbox").await,
+        0,
+        "no owner message"
+    );
+    assert_eq!(
+        decisions(&pool).await,
+        [(alert("101"), "digest".to_owned())]
+    );
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM report_digest_pending").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn s02_an_unread_direct_chat_is_one_action_alert_after_the_hold() {
+    let pool = crate::storage::memory().await.unwrap();
+    let arrived = Utc::now() - Duration::minutes(30);
+    kakao_item(
+        &pool,
+        "201",
+        "direct-room",
+        "DirectChat",
+        "내일 시간 돼?",
+        arrived,
+    )
+    .await;
+    read_up_to(&pool, "direct-room", "150", 1).await;
+    let before_hold = arrived + Duration::minutes(KAKAO_HOLD_MINUTES - 1);
+    assert_eq!(
+        sweep_with(&pool, OWNER_DM, before_hold, &owner_rules())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM chat_outbox").await,
+        0,
+        "held for 15 minutes"
+    );
+    let after_hold = arrived + Duration::minutes(KAKAO_HOLD_MINUTES);
+    assert_eq!(
+        sweep_with(&pool, OWNER_DM, after_hold, &owner_rules())
+            .await
+            .unwrap(),
+        1
+    );
+    // A later sweep does not repeat it.
+    assert_eq!(
+        sweep_with(
+            &pool,
+            OWNER_DM,
+            after_hold + Duration::minutes(1),
+            &owner_rules()
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    let rows: Vec<String> = sqlx::query_scalar("SELECT session_key FROM chat_outbox")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, [OWNER_DM]);
+    let salience: (String, String) =
+        sqlx::query_as("SELECT salience, decision FROM report_suppressions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(salience, ("action".to_owned(), "sent".to_owned()));
+}
+
+#[tokio::test]
+async fn s03_a_direct_chat_read_within_the_hold_goes_to_the_digest() {
+    let pool = crate::storage::memory().await.unwrap();
+    let arrived = Utc::now() - Duration::minutes(30);
+    kakao_item(
+        &pool,
+        "301",
+        "direct-room",
+        "DirectChat",
+        "내일 시간 돼?",
+        arrived,
+    )
+    .await;
+    let before_hold = arrived + Duration::minutes(KAKAO_HOLD_MINUTES - 1);
+    assert_eq!(
+        sweep_with(&pool, OWNER_DM, before_hold, &owner_rules())
+            .await
+            .unwrap(),
+        0
+    );
+    // The owner reads the room in KakaoTalk before the hold ends.
+    read_up_to(&pool, "direct-room", "301", 0).await;
+    let after_hold = arrived + Duration::minutes(KAKAO_HOLD_MINUTES);
+    assert_eq!(
+        sweep_with(&pool, OWNER_DM, after_hold, &owner_rules())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, 0);
+    assert_eq!(
+        decisions(&pool).await,
+        [(alert("301"), "digest".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn s04_a_group_chat_naming_the_owner_is_an_action_alert() {
+    let pool = crate::storage::memory().await.unwrap();
+    let arrived = Utc::now() - Duration::minutes(30);
+    kakao_item(
+        &pool,
+        "401",
+        "team-room",
+        "MultiChat",
+        "윤인도님 확인 부탁해요",
+        arrived,
+    )
+    .await;
+    kakao_item(
+        &pool,
+        "402",
+        "other-room",
+        "MultiChat",
+        "다들 점심 먹었어?",
+        arrived,
+    )
+    .await;
+    let after_hold = arrived + Duration::minutes(KAKAO_HOLD_MINUTES);
+    assert_eq!(
+        sweep_with(&pool, OWNER_DM, after_hold, &owner_rules())
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, 1);
+    assert_eq!(
+        decisions(&pool).await,
+        [
+            (alert("401"), "sent".to_owned()),
+            (alert("402"), "digest".to_owned())
+        ]
+    );
+}
+
+/// A judge binary that answers `hold` to every call.
+fn judge_bin() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("fx-behaviour-judge-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (name, contents) = if cfg!(windows) {
+        ("typesafe-judge.cmd", "@echo off\r\necho hold\r\n")
+    } else {
+        ("typesafe-judge", "#!/bin/sh\necho hold\n")
+    };
+    let path = dir.join(name);
+    std::fs::write(&path, contents).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+#[tokio::test]
+async fn s05_a_breaker_trip_writes_no_chat_row_and_status_shows_it() {
+    use crate::judge::{Judge, Purpose};
+    let pool = crate::storage::memory().await.unwrap();
+    // 26 of the last 49 calls failed: the fiftieth trips the breaker.
+    let outcomes = std::iter::repeat_n("failed", 26).chain(std::iter::repeat_n("ok", 23));
+    for outcome in outcomes {
+        sqlx::query(
+            "INSERT INTO judge_calls(id, purpose, kind, ms, outcome, used_fallback, created_at) VALUES(?, 'inbox_class', 'choice', 1, ?, 0, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(outcome)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let bin = judge_bin();
+    let judge = Judge::bare()
+        .with_pool(pool.clone())
+        .with_bin(&bin)
+        .with_caps(1000, 1000);
+    judge
+        .choice(Purpose::InboxClass, "s", "i", &["owner_must_act", "hold"])
+        .await
+        .unwrap();
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM chat_outbox").await,
+        0,
+        "no owner notice"
+    );
+    let status = crate::control::status_report(&pool, &crate::control::LiveHub::default()).await;
+    let breakers = status["judgeBreakers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(breakers.len(), 1, "{status}");
+    assert_eq!(breakers[0]["purpose"], "inbox_class");
+    assert!(breakers[0]["openUntil"].is_string(), "{status}");
+    let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+}
+
+/// A model turn that answers one fixed text.
+struct Fixed(&'static str);
+
+#[async_trait]
+impl ModelTurn for Fixed {
+    async fn complete(&self, _prompt: &str) -> crate::error::Result<String> {
+        Ok(self.0.to_owned())
+    }
+}
+
+#[tokio::test]
+async fn s06_a_kibitzer_wake_reaches_only_the_digest() {
+    use crate::lanes::kibitzer::{ensure_lead, ensure_schema, evaluate_at};
+    let pool = crate::storage::memory().await.unwrap();
+    ensure_schema(&pool).await.unwrap();
+    let lead = dm();
+    ensure_lead(&pool, &lead).await.unwrap();
+    let supervisor = "00000000-0000-4000-8000-000000000020";
+    sqlx::query("INSERT INTO supervisor_identity(supervisor_id, owner_principal, created_at) VALUES(?, 'slack:T1:U0OWNER', '2026-10-21T00:00:00Z')")
+        .bind(supervisor)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO supervisor_cutover(supervisor_id, legacy_intake, unified_intake, origin, updated_at) VALUES(?, 'stopped', 'open', 'cutover', '2026-10-21T00:00:00Z')")
+        .bind(supervisor)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO inbox_items(id, source, source_ref, snippet, received_at, raw_hash, collected_at) VALUES('i1','mail','r1','please sign today','2026-10-21T02:00:00Z','h','2026-10-21T02:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let now = DateTime::parse_from_rfc3339("2026-10-21T02:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let model = Fixed(
+        r#"{"wake":true,"reason":"sign","suggested":"계약서 서명: 오늘 마감, 아직 미서명","target_lane":null}"#,
+    );
+    assert!(evaluate_at(&pool, &lead, &model, now).await.unwrap());
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, 0);
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL"
+        )
+        .await,
+        0
+    );
+    let digest: Vec<String> = sqlx::query_scalar("SELECT topic_key FROM report_digest_pending")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(digest, [format!("kibitzer:open-items:{lead}")]);
+}
+
+#[tokio::test]
+async fn s07_the_same_notice_twice_in_ten_minutes_is_one_row() {
+    let pool = crate::storage::memory().await.unwrap();
+    let text = "허브 저장소가 가득 찼습니다.";
+    owner_alert::notify_owner(&pool, OWNER_DM, text)
+        .await
+        .unwrap();
+    owner_alert::notify_owner(&pool, OWNER_DM, text)
+        .await
+        .unwrap();
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, 1);
+    let verdicts: Vec<String> =
+        sqlx::query_scalar("SELECT decision FROM report_suppressions ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(verdicts, ["sent", "duplicate"]);
+}
+
+/// `(goal_id, lane_key, run_state, state_detail)` of the hub's one goal.
+async fn the_goal(pool: &SqlitePool) -> (String, String, String, Option<String>) {
+    sqlx::query_as("SELECT goal_id, lane_key, run_state, state_detail FROM supervisor_goals")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn s08_a_cron_problem_is_one_system_goal_with_a_runnable_verifier() {
+    use crate::cron_remediate::tests::{goal_hub, job_checkout, quiet_hub};
+    let checkout = job_checkout(true);
+    let cwd = checkout.join("jobs");
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    let remediator = quiet_hub(&pool, &checkout);
+    crate::lanes::dispatch::enqueue(
+        &pool,
+        "nightly-report",
+        "meta",
+        "cron_problem",
+        &json!({"problem_id": id}).to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        crate::cron_remediate::dispatch_once(&pool, &remediator)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+        1
+    );
+    let (goal_id, lane_key, state, _) = the_goal(&pool).await;
+    assert_eq!(state, "ready");
+    let (adapter, source): (String, String) =
+        sqlx::query_as("SELECT source_adapter, source_message_id FROM supervisor_requests")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (adapter.as_str(), source.as_str()),
+        ("system", format!("system:cron-problem-{id}").as_str())
+    );
+    let verifier: String =
+        sqlx::query_scalar("SELECT verifier FROM lane_goal_requirements WHERE lane_key = ?")
+            .bind(&lane_key)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let signal = crate::goals::evidence::verifier_signal(&verifier);
+    assert!(
+        matches!(&signal, Some(crate::lanes::signals::DoneSignal::Command { argv, .. })
+            if *argv == crate::cron_remediate::verifier_argv("nightly-report", &goal_id)),
+        "{signal:?}"
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM lanes WHERE key LIKE 'cron-fix-%'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM lane_events WHERE body LIKE '%lane.drive%'"
+        )
+        .await,
+        0
+    );
+    let instruction: String =
+        sqlx::query_scalar("SELECT instruction FROM supervisor_dispatches WHERE goal_id = ?")
+            .bind(&goal_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!instruction.contains("lane.drive"), "{instruction}");
+    let _ = std::fs::remove_dir_all(checkout);
+}
+
+/// Cites the check Ferryx ran from the cron goal's verifier.
+#[cfg(unix)]
+const CRON_CONVERGED: &str =
+    r#"{"requirements":[{"req_id":"r1","met":true,"evidence_refs":["sig:req:r1"]}]}"#;
+
+/// A `ferryx-cli` stand-in in its own directory: `hub cron run-now ... --json` answers the
+/// receipt of a successful run, as the hub does after running the job.
+#[cfg(unix)]
+fn ferryx_cli_stand_in() -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("fx-behaviour-cli-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cli = dir.join("ferryx-cli");
+    std::fs::write(
+        &cli,
+        "#!/bin/sh\necho '{\"runId\":\"v1\",\"status\":\"succeeded\"}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+/// Intended behaviour (plan todo 14, completed by its follow-up fix): the worker edits the job's
+/// script in the live checkout, the run settles, the verifier's run-now succeeds, and the goal
+/// completes with one result report. The edit stays uncommitted in that checkout, which is
+/// where the job runs; a later scheduled clean run does not turn the fix into a recovery.
+#[cfg(unix)]
+#[tokio::test]
+async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
+    use super::completion::{
+        epoch, git, idle_control, judge, reports_of, ScriptedModel, ASSESS_COMPLETE, EPOCH, PANE,
+    };
+    use std::sync::Arc;
+
+    use crate::agent_control::{FixedLauncher, LOCAL_HOST_ID};
+    use crate::cron_remediate::tests::{clean_run, goal_hub, job_checkout, quiet_hub};
+    use crate::supervisor::completion::{CompletionDriver, CompletionHandler};
+    use crate::supervisor::dispatcher::Dispatcher;
+    use crate::supervisor::receipts::{record_pty_settle, PtySettle};
+    use crate::supervisor::wakes::WakeScheduler;
+
+    // The job's live checkout: a real repository whose committed script fails.
+    let checkout = job_checkout(false);
+    let cwd = checkout.join("jobs");
+    git(&checkout, &["init", "-q"]);
+    std::fs::write(cwd.join("run.sh"), "exit 1\n").unwrap();
+    git(&checkout, &["add", "jobs/run.sh"]);
+    git(&checkout, &["commit", "-q", "-m", "nightly job"]);
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    quiet_hub(&pool, &checkout)
+        .on_problem(id, "meta")
+        .await
+        .unwrap();
+    let (goal_id, _, state, _) = the_goal(&pool).await;
+    assert_eq!(state, "ready");
+
+    let control = idle_control();
+    Dispatcher::new(
+        pool.clone(),
+        control.clone(),
+        Arc::new(FixedLauncher::new(PANE)),
+        LOCAL_HOST_ID,
+    )
+    .drain()
+    .await;
+    // The worker fixes the script where the job runs, then its run settles.
+    std::fs::write(cwd.join("run.sh"), "exit 0\n").unwrap();
+    let settled = record_pty_settle(&pool, LOCAL_HOST_ID, PANE, EPOCH, 1_000)
+        .await
+        .unwrap();
+    assert!(matches!(settled, PtySettle::Settled(_)), "{settled:?}");
+
+    // The hub records the verifier's run-now as the job's run started by this goal's verifier;
+    // the stand-in below only answers its receipt.
+    clean_run(
+        &pool,
+        "nightly-report",
+        "v1",
+        &format!("{}{goal_id}", crate::schedule::STARTED_BY_VERIFIER_PREFIX),
+    )
+    .await;
+
+    let model = ScriptedModel::new(&[ASSESS_COMPLETE, CRON_CONVERGED]);
+    let driver = CompletionDriver::new(pool.clone(), judge(&pool, model), control, LOCAL_HOST_ID);
+    let scheduler = WakeScheduler::new(
+        pool.clone(),
+        Arc::new(CompletionHandler::new(pool.clone(), driver)),
+    );
+    let cli = ferryx_cli_stand_in();
+    crate::child_env::TEST_BIN_DIR
+        .scope(cli.clone(), scheduler.tick(epoch()))
+        .await
+        .unwrap();
+    let goal = crate::supervisor::goal_of(&pool, &goal_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        goal.run_state,
+        RunState::Completed,
+        "{:?}",
+        goal.state_detail
+    );
+    let reports = reports_of(&pool, &goal_id).await;
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(
+        reports[0].starts_with("completed: Fix cron nightly"),
+        "{reports:?}"
+    );
+
+    // The job's next scheduled clean run neither reopens nor cancels the completed goal.
+    clean_run(
+        &pool,
+        "nightly-report",
+        "s1",
+        crate::schedule::STARTED_BY_SCHEDULED,
+    )
+    .await;
+    crate::cron_remediate::follow_goals(&pool).await.unwrap();
+    let goal = crate::supervisor::goal_of(&pool, &goal_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        goal.run_state,
+        RunState::Completed,
+        "{:?}",
+        goal.state_detail
+    );
+    let status: String = sqlx::query_scalar("SELECT status FROM cron_problems WHERE id = ?")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "fixed");
+    assert_eq!(reports_of(&pool, &goal_id).await, reports, "reported once");
+    let _ = std::fs::remove_dir_all(cli);
+    let _ = std::fs::remove_dir_all(checkout);
+}
+
+#[tokio::test]
+async fn s10_a_cron_job_that_recovers_on_its_own_cancels_its_goal_silently() {
+    use crate::cron_remediate::tests::{clean_run, goal_hub, job_checkout, quiet_hub};
+    let checkout = job_checkout(true);
+    let cwd = checkout.join("jobs");
+    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report", ("stopped", "open")).await;
+    quiet_hub(&pool, &checkout)
+        .on_problem(id, "meta")
+        .await
+        .unwrap();
+    let posted = count(&pool, "SELECT COUNT(*) FROM chat_outbox").await;
+    clean_run(
+        &pool,
+        "nightly-report",
+        "s1",
+        crate::schedule::STARTED_BY_SCHEDULED,
+    )
+    .await;
+    let (_, _, state, detail) = the_goal(&pool).await;
+    assert_eq!(state, "cancelled");
+    assert!(
+        detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with(crate::cron_remediate::CRON_RECOVERED)),
+        "{detail:?}"
+    );
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM chat_outbox").await,
+        posted,
+        "no message"
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM supervisor_app_transcript WHERE request_id LIKE 'goal-report:%'"
+        )
+        .await,
+        0,
+        "no goal report"
+    );
+    let _ = std::fs::remove_dir_all(checkout);
+}
+
+#[cfg(feature = "hub-slack")]
+mod slack {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use serde_json::Value;
+
+    use super::*;
+    use crate::chat::slack::with_test_api;
+    use crate::chat::slack_supervisor::{
+        route, SlackWorkTools, SupervisorConversation, TEST_CONVERSATION,
+    };
+    use crate::chat::slack_turn::{admit, handle, known_thread, AllowBots, SlackTurnConfig};
+    use crate::chat::slack_web::mock::{serve_scripted, Calls};
+    use crate::meta::mhc_profile::ConversationScope;
+    use crate::meta::mhc_supervisor::{
+        WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference,
+    };
+    use crate::meta::omo_client::OmoClientConfig;
+    use crate::supervisor::admission::SUPERVISOR_GOAL_LIVE;
+    use crate::supervisor::{bind_project_host, create_project, ensure_identity};
+
+    pub(super) fn config() -> SlackTurnConfig {
+        SlackTurnConfig {
+            omo: OmoClientConfig::new("ws://127.0.0.1:9"),
+            allowed_users: vec!["UOWNER".into()],
+            free_channels: Vec::new(),
+            default_model: None,
+            allowed_channels: Vec::new(),
+            ignored_channels: Vec::new(),
+            thread_require_mention: false,
+            auto_thread: true,
+            allow_bots: AllowBots::None,
+            allow_all_users: false,
+        }
+    }
+
+    /// A Slack installation: the owner `slack:T1:UOWNER` with one project on one host.
+    pub(super) async fn slack_pool() -> SqlitePool {
+        let pool = crate::storage::memory().await.unwrap();
+        let identity = ensure_identity(&pool, "slack:T1:UOWNER").await.unwrap();
+        let project = create_project(
+            &pool,
+            &identity.supervisor_id,
+            "ferryx",
+            "github.com/example/ferryx",
+        )
+        .await
+        .unwrap();
+        bind_project_host(
+            &pool,
+            &project.project_id,
+            "host-a",
+            "/home/owner/code/ferryx/.git",
+        )
+        .await
+        .unwrap();
+        pool
+    }
+
+    pub(super) fn direct(channel: &str, ts: &str, text: &str) -> Value {
+        json!({"team_id": "T1", "authorizations": [{"user_id": "UBOT"}], "event": {
+            "type": "message", "channel_type": "im", "team": "T1", "user": "UOWNER",
+            "channel": channel, "ts": ts, "text": text}})
+    }
+
+    fn mention(channel: &str, ts: &str, text: &str) -> Value {
+        json!({"team_id": "T1", "authorizations": [{"user_id": "UBOT"}], "event": {
+            "type": "app_mention", "team": "T1", "user": "UOWNER",
+            "channel": channel, "ts": ts, "text": format!("<@UBOT> {text}")}})
+    }
+
+    fn in_thread(channel: &str, ts: &str, root: &str, text: &str) -> Value {
+        json!({"team_id": "T1", "authorizations": [{"user_id": "UBOT"}], "event": {
+            "type": "message", "team": "T1", "user": "UOWNER", "channel": channel,
+            "ts": ts, "thread_ts": root, "text": text}})
+    }
+
+    pub(super) fn posted(calls: &Calls) -> Vec<Value> {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| method == "chat.postMessage")
+            .map(|(_, body)| body.clone())
+            .collect()
+    }
+
+    /// A conversation that follows the reply rules the way the engine is told to: it submits
+    /// the owner's work, and when the thread's goal still runs (`SUPERVISOR_GOAL_LIVE`) it
+    /// sends the message to that goal as `correct`.
+    struct FollowsUp {
+        tools: SlackWorkTools,
+        turns: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl SupervisorConversation for FollowsUp {
+        async fn converse(
+            &self,
+            scope: &ConversationScope,
+            turn: u64,
+            message: &str,
+        ) -> Result<String, String> {
+            let n = self.turns.fetch_add(1, Ordering::SeqCst);
+            let request = |call: WorkToolCall| WorkToolRequest {
+                engine_corrects: true,
+                request_id: format!("req-{n}"),
+                scope: scope.clone(),
+                turn: Some(turn),
+                call,
+            };
+            let submit = WorkToolCall::Submit {
+                title: "Write result.txt".into(),
+                requirements: vec!["result.txt contains READY".into()],
+                worker: WorkerPreference::Any,
+                project: None,
+                cwd: None,
+            };
+            match self.tools.handle(request(submit)).await {
+                Ok(_) => Ok("On it.".into()),
+                Err(refused) if refused.code == SUPERVISOR_GOAL_LIVE => {
+                    let goal_id = refused
+                        .message
+                        .strip_prefix("goal ")
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .ok_or_else(|| refused.message.clone())?
+                        .to_owned();
+                    let correct = WorkToolCall::Correct {
+                        goal_id,
+                        text: message.to_owned(),
+                    };
+                    self.tools
+                        .handle(request(correct))
+                        .await
+                        .map_err(|refused| refused.message)?;
+                    Ok("Passed it on.".into())
+                }
+                Err(refused) => Err(refused.message),
+            }
+        }
+
+        async fn ingest_owner(&self, _source_message_id: &str, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn s11_a_follow_up_in_a_bound_thread_corrects_the_running_goal() {
+        let pool = slack_pool().await;
+        let config = config();
+        let engine = Arc::new(FollowsUp {
+            tools: SlackWorkTools::new(pool.clone()),
+            turns: AtomicUsize::new(0),
+        });
+        let conversation: Arc<dyn SupervisorConversation> = engine.clone();
+        let root = mention(
+            "CBHV11",
+            "8011.000001",
+            "Create result.txt containing READY. Run the verifier.",
+        );
+        let follow = in_thread(
+            "CBHV11",
+            "8011.000002",
+            "8011.000001",
+            "and make it say DONE instead",
+        );
+        let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
+        let (first, second) = with_test_api(base, "xoxb-test".into(), async {
+            TEST_CONVERSATION
+                .scope(conversation, async {
+                    let first = admit(&config, &root, "UBOT", false).expect("owner mention");
+                    let first_route = route(&pool, &first).await.expect("owner-led thread");
+                    assert!(handle(&config, &pool, first).await);
+                    let known = known_thread(&pool, &follow).await;
+                    let second = admit(&config, &follow, "UBOT", known).expect("thread reply");
+                    let second_route = route(&pool, &second).await.expect("bound thread");
+                    assert!(handle(&config, &pool, second).await);
+                    (first_route, second_route)
+                })
+                .await
+        })
+        .await;
+        assert!(first.channel_binding_id.is_some());
+        assert_eq!(
+            first.channel_binding_id, second.channel_binding_id,
+            "one bound thread"
+        );
+        assert_eq!(engine.turns.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+            1,
+            "no second goal"
+        );
+        assert_eq!(
+            count(&pool, "SELECT revision FROM supervisor_goals").await,
+            2,
+            "the follow-up corrected it"
+        );
+        let replies = posted(&calls);
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert!(
+            replies
+                .iter()
+                .all(|reply| reply["thread_ts"] == "8011.000001"),
+            "{replies:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn s19_three_undeliverable_notices_in_a_minute_are_one_row() {
+        use crate::chat::session::SessionKey;
+        use crate::chat::slack_turn::{notify_ack_failure, AckNotice, SessionTurn};
+        let pool = crate::storage::memory().await.unwrap();
+        let turn = |ts: &str| SessionTurn {
+            key: SessionKey::new("slack", None::<String>, "DBHV19", None::<String>, "UOWNER"),
+            reply_channel: Some("DBHV19".into()),
+            reply_thread: None,
+            status_ts: Some(ts.into()),
+            text: "deploy it".into(),
+            background: false,
+        };
+        let never_acknowledged = || -> crate::Result<crate::meta::omo_client::TurnOutcome> {
+            Err(crate::HubError::message(
+                crate::meta::omo_client::TURN_START_ACK_TIMEOUT,
+            ))
+        };
+        assert!(matches!(
+            notify_ack_failure(&pool, &turn("1.0"), &never_acknowledged()).await,
+            Some(AckNotice::Queued(_))
+        ));
+        for ts in ["2.0", "3.0"] {
+            assert_eq!(
+                notify_ack_failure(&pool, &turn(ts), &never_acknowledged()).await,
+                Some(AckNotice::Duplicate)
+            );
+        }
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, 1);
+    }
+}
+
+#[tokio::test]
+async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
+    use crate::supervisor::transcript::{converse, page, Converse, ConverseInput, Flights};
+    use crate::supervisor::ChannelProvider;
+    // One scripted engine answers NO_REPLY to a message that needs no answer.
+    let harness = Harness::new("behaviour-silence", all_capabilities());
+    let supervisor = harness.supervisor();
+
+    // The app conversation stores the owner's message and no reply.
+    let pool = crate::storage::memory().await.unwrap();
+    let flights = Flights::default();
+    let now = || 7_i64;
+    let changed = || {};
+    let done = converse(
+        &Converse {
+            pool: &pool,
+            engine: &supervisor,
+            adapter: ChannelProvider::Desktop,
+            rules: None,
+            flights: &flights,
+            now: &now,
+            changed: &changed,
+            learning: None,
+        },
+        &ConverseInput {
+            text: "SAY_NOTHING, thanks".into(),
+            mentions: Vec::new(),
+            request_id: "app-silent-1".into(),
+            question_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(done["silent"], true, "{done}");
+    assert!(done["reply"].is_null(), "{done}");
+    let messages = page(&pool, 0, 10).await.unwrap()["messages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(messages.len(), 1, "only the owner's row: {messages:?}");
+
+    #[cfg(feature = "hub-slack")]
+    {
+        use std::sync::Arc;
+
+        use crate::chat::slack::with_test_api;
+        use crate::chat::slack_supervisor::{SupervisorConversation, TEST_CONVERSATION};
+        use crate::chat::slack_turn::{admit, handle};
+        use crate::chat::slack_web::mock::serve_scripted;
+        let pool = slack::slack_pool().await;
+        let config = slack::config();
+        let conversation: Arc<dyn SupervisorConversation> = Arc::new(supervisor.clone());
+        let admitted = admit(
+            &config,
+            &slack::direct("DBHV12", "8012.000001", "SAY_NOTHING, thanks"),
+            "UBOT",
+            false,
+        )
+        .expect("the owner DM is admitted");
+        let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
+        let handled = with_test_api(base, "xoxb-test".into(), async {
+            TEST_CONVERSATION
+                .scope(conversation, handle(&config, &pool, admitted))
+                .await
+        })
+        .await;
+        assert!(handled, "the supervisor owned the message");
+        assert!(
+            slack::posted(&calls).is_empty(),
+            "{:?}",
+            slack::posted(&calls)
+        );
+    }
+
+    #[cfg(feature = "hub-telegram")]
+    {
+        use std::sync::Arc;
+
+        use crate::chat::telegram::stub_tests::{calls_of, private, serve_stub, OWNER_ID, TOKEN};
+        use crate::chat::telegram::{parse_update, with_test_api, Engine, Handled, Telegram};
+        let pool = owner_pool(None).await;
+        let (base, calls) = serve_stub(Vec::new()).await;
+        let telegram = Telegram::new(
+            pool.clone(),
+            Arc::new(crate::agent_control::RecordingControl::default()),
+            &OWNER_ID.to_string(),
+            Engine::Fixed(Arc::new(supervisor.clone())),
+        );
+        let handled = with_test_api(base, TOKEN.into(), async {
+            let message = parse_update(&private(1, OWNER_ID, 5, "SAY_NOTHING, thanks")).unwrap();
+            telegram.handle_update(message).await.unwrap()
+        })
+        .await;
+        assert_eq!(handled, Handled::Silent);
+        assert!(calls_of(&calls, "sendMessage").is_empty());
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, 0);
+    }
+}
+
+#[tokio::test]
+async fn s13_a_blocked_worker_waits_for_the_owner_with_one_question() {
+    use super::completion::{
+        admit, completion_scheduler, dispatcher, epoch, goal_state, idle_control, owner_pool,
+        reports_of, settle, show_screen, use_clean_repo, ScriptedModel, ASSESS_COMPLETE, CONVERGED,
+        PANE,
+    };
+    use crate::supervisor::completion::WORKER_BLOCKED;
+    let pool = owner_pool().await;
+    let (goal, lane) = admit(&pool, "m-blocked", None).await;
+    let control = idle_control();
+    dispatcher(&pool, control.clone(), PANE).drain().await;
+    let _repo = use_clean_repo(&pool, &lane, "READY").await;
+    show_screen(
+        &control,
+        "$ sh verify.sh\nverify.sh: needs a staging token\n\n⏺ BLOCKED: Which staging token should the verifier use?\n\n",
+    );
+    settle(&pool, PANE, 1_000).await;
+    let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
+    let scheduler = completion_scheduler(&pool, model.clone(), control);
+    scheduler.tick(epoch()).await.unwrap();
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert_eq!(state, RunState::AwaitingOwner, "{detail}");
+    assert!(detail.starts_with(WORKER_BLOCKED), "{detail}");
+    assert!(model.prompts().is_empty(), "a blocked run is never graded");
+    let reports = reports_of(&pool, &goal).await;
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(
+        reports[0].contains("Which staging token should the verifier use?"),
+        "{reports:?}"
+    );
+    // A retried wake asks nothing again.
+    scheduler
+        .tick(epoch() + Duration::minutes(5))
+        .await
+        .unwrap();
+    assert_eq!(reports_of(&pool, &goal).await, reports);
+}
+
+#[tokio::test]
+async fn s14_the_worker_instruction_carries_the_contract() {
+    use super::completion::{admit, dispatcher, idle_control, owner_pool, sends_text, PANE};
+    use crate::supervisor::admission::WORKER_CONTRACT;
+    let pool = owner_pool().await;
+    admit(&pool, "m-contract", None).await;
+    let control = idle_control();
+    dispatcher(&pool, control.clone(), PANE).drain().await;
+    let sent = sends_text(&control);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].matches(WORKER_CONTRACT).count(), 1, "{}", sent[0]);
+}
+
+/// One tick of the legacy lane-event loop over `lanes`; returns the batches it admitted.
+async fn legacy_tick(pool: &SqlitePool, lanes: &LaneDispatch) -> usize {
+    let mut admitted = 0;
+    lanes
+        .tick(pool, Utc::now(), LaneEventBrain::Legacy, |_, _| {
+            admitted += 1;
+            std::future::ready(true)
+        })
+        .await
+        .unwrap();
+    admitted
+}
+
+#[tokio::test]
+async fn s15_after_cutover_a_lane_event_runs_in_the_engine_never_the_legacy_turn() {
+    let pool = owner_pool(Some(("stopped", "open"))).await;
+    queue_event(&pool, &dm(), "action_loop", "nightly build failed twice").await;
+    let (harness, supervisor) = engine("behaviour-cutover", &pool);
+    let lanes = LaneDispatch::new(true);
+    assert_eq!(
+        legacy_tick(&pool, &lanes).await,
+        0,
+        "the legacy turn stands down"
+    );
+    let turns = SystemTurns::new(pool.clone(), supervisor, dm(), lanes);
+    assert_eq!(turns.tick(Utc::now()).await.unwrap(), 1);
+    timeout(DEADLINE, turns.settled())
+        .await
+        .expect("the lane event turn settles");
+    let prompts = system_prompts(&harness);
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(
+        prompts[0].contains("[LANE_EVENT]") && prompts[0].contains("action_loop"),
+        "{prompts:?}"
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL"
+        )
+        .await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn s16_with_the_legacy_intake_open_lane_events_take_the_legacy_path() {
+    let pool = owner_pool(Some(("open", "closed"))).await;
+    queue_event(&pool, &dm(), "action_loop", "nightly build failed twice").await;
+    let (harness, supervisor) = engine("behaviour-legacy", &pool);
+    let lanes = LaneDispatch::new(true);
+    let turns = SystemTurns::new(pool.clone(), supervisor, dm(), lanes.clone());
+    assert_eq!(
+        turns.tick(Utc::now()).await.unwrap(),
+        0,
+        "the engine stands down"
+    );
+    assert!(harness.peer.of_type("prompt").is_empty());
+    assert_eq!(legacy_tick(&pool, &lanes).await, 1);
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL"
+        )
+        .await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn s17_a_system_submit_with_push_waits_for_the_owner() {
+    use crate::supervisor::admission::{OperationClass, SubmitOutcome, SubmitWork};
+    let pool = owner_pool(Some(("stopped", "open"))).await;
+    let work = SubmitWork {
+        project_id: None,
+        host_id: None,
+        kind: None,
+        title: "Ship the fix".into(),
+        instruction: "Fix the build and push it.".into(),
+        requirements: vec![crate::supervisor::app_work::requirement_spec(
+            0,
+            "the build passes on main",
+        )],
+        cwd: None,
+        operations: vec![OperationClass::Edit, OperationClass::Push],
+        turn_limit: None,
+    };
+    let outcome = crate::supervisor::system_work::submit(
+        &pool,
+        "behaviour-push-1",
+        "build failed on main",
+        &work,
+    )
+    .await
+    .unwrap();
+    let SubmitOutcome::AwaitingOwner(held) = outcome else {
+        panic!("expected awaiting_owner, got {outcome:?}");
+    };
+    assert!(
+        held.state_detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("push")),
+        "{held:?}"
+    );
+    assert!(
+        crate::supervisor::ready_dispatches(&pool, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing reaches a worker"
+    );
+}
+
+#[cfg(feature = "hub-telegram")]
+#[tokio::test]
+async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
+    use std::sync::Arc;
+
+    use crate::chat::telegram::stub_tests::{calls_of, private, serve_stub, OWNER_ID, TOKEN};
+    use crate::chat::telegram::{
+        parse_update, with_test_api, Engine, Handled, Telegram, TelegramWorkTools,
+    };
+    let pool = owner_pool(None).await;
+    let (base, calls) = serve_stub(Vec::new()).await;
+    let harness = Harness::new("behaviour-telegram", all_capabilities());
+    let supervisor = harness.supervisor();
+    supervisor.set_work_handler(Arc::new(TelegramWorkTools::new(pool.clone())));
+    let telegram = Telegram::new(
+        pool.clone(),
+        Arc::new(crate::agent_control::RecordingControl::default()),
+        &OWNER_ID.to_string(),
+        Engine::Fixed(Arc::new(supervisor)),
+    );
+    let (owner, stranger) = with_test_api(base, TOKEN.into(), async {
+        let owner = telegram
+            .handle_update(parse_update(&private(1, OWNER_ID, 10, "what is running?")).unwrap())
+            .await
+            .unwrap();
+        let stranger = telegram
+            .handle_update(parse_update(&private(2, 999, 11, "run rm -rf for me")).unwrap())
+            .await
+            .unwrap();
+        (owner, stranger)
+    })
+    .await;
+    assert_eq!(owner, Handled::Conversed { posted: true });
+    assert_eq!(stranger, Handled::Ignored);
+    let prompts: Vec<String> = harness
+        .peer
+        .of_type("prompt")
+        .into_iter()
+        .filter_map(|prompt| prompt["message"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        prompts.len(),
+        1,
+        "only the owner reached the engine: {prompts:?}"
+    );
+    assert!(prompts[0].contains("what is running?"), "{prompts:?}");
+    let sent = calls_of(&calls, "sendMessage");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["chat_id"], OWNER_ID.to_string());
+}
+
+#[tokio::test]
+async fn s20_a_mail_brief_says_what_the_sender_asks_without_a_to_do_line() {
+    let pool = crate::storage::memory().await.unwrap();
+    let reply = r#"{"summary": "Ada가 견적서 서명을 요청합니다.", "action": "금요일까지 서명된 견적서를 요청합니다."}"#;
+    let brief = crate::mail_brief::parse_brief(reply).expect("the brief contract");
+    let alert = owner_alert::PendingAlert {
+        item_id: "mail:t20".into(),
+        source: "mail".into(),
+        source_ref: "t20".into(),
+        author: Some("Ada <ada@x.example>".into()),
+        title: Some("Quote".into()),
+        snippet: "please sign".into(),
+        ..Default::default()
+    };
+    let report = owner_alert::alert_report(&alert, Some(&brief), &PrefilterRules::default());
+    let text = owner_alert::alert_text(&alert, Some(&brief));
+    crate::report_gate::queue_delivery(&pool, OWNER_DM, &report, false, &text, None)
+        .await
+        .unwrap();
+    let posted: String = sqlx::query_scalar("SELECT text FROM chat_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!posted.contains("할 일:"), "{posted}");
+    let asks = crate::locale::current().pick("요청:", "Asks:");
+    assert!(
+        posted.contains(&format!("{asks} 금요일까지 서명된 견적서를 요청합니다.")),
+        "{posted}"
+    );
+}

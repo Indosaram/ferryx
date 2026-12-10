@@ -6,6 +6,7 @@
 //! `vault-agent.token` where there are no unix sockets).
 
 pub mod broker_host;
+pub mod browser_sync_keys;
 #[cfg(feature = "desktop")]
 pub mod browser_fill_handler;
 pub mod browser_fill_proxy;

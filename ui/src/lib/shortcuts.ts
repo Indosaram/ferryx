@@ -792,13 +792,53 @@ export function shortcutAliasesLabels(
   return shortcut.aliases.map((alias) => formatBindingLabel(alias, isMac)).filter((label) => label !== primary);
 }
 
+/**
+ * Marks the surfaces whose text fields keep the Browser-mode tab chords, as a browser's omnibox
+ * does: the Maho Command Bar and the address fields. Any other app field (Settings, Create
+ * Space, Space rename) types the chord instead. A marked dialog also never counts as a modal
+ * that blocks the Maho tab routes (see [`isBrowserModeBlockedByModal`]).
+ */
+export const MAHO_TAB_CHORDS_ATTRIBUTE = "data-maho-tab-chords";
+const MAHO_TAB_CHORDS_SELECTOR = `[${MAHO_TAB_CHORDS_ATTRIBUTE}]`;
+
+/** Mod+T (new tab) and Mod+W (close tab); Mod+L is `browser.focusAddress`, already let through. */
+const BROWSER_MODE_EDITABLE_ACTIONS: ReadonlySet<ShortcutActionId> = new Set(["tab.newTerminal", "tab.close"]);
+
+/**
+ * Marks a dialog-role surface that is not a modal: an in-flow prompt or card the user can work
+ * around (site permission bar, star toast, agent and vault approval cards, the drawer's Create
+ * Space and Space edit panes). It does not block the Browser-mode tab chords.
+ *
+ * A separate marker, not `data-native-terminal-yield="off"`: the approval cards must keep
+ * yielding (hiding the native page under them), and `FeatureTipDialog` opts out of yielding
+ * while being a real backdrop modal. Nor `aria-modal`: Settings renders `aria-modal={false}`.
+ */
+export const MAHO_NONMODAL_ATTRIBUTE = "data-maho-nonmodal";
+
+/**
+ * Whether a real app modal is open over Browser mode: a visible dialog or alertdialog that is
+ * neither a Maho tab-chord surface nor marked [`MAHO_NONMODAL_ATTRIBUTE`] (Settings, the command
+ * palette, app dialogs). While one is, Browser mode drops its tab routes, so Cmd/Ctrl+W cannot
+ * close the Maho tab hidden behind it from any path: DOM chord, macOS menu event or a native
+ * guest chord. It reads the DOM on every call, so the routes recover as soon as the modal closes.
+ */
+export function isBrowserModeBlockedByModal(doc: Document = document): boolean {
+  for (const dialog of doc.querySelectorAll('[role="dialog"], [role="alertdialog"]')) {
+    if (dialog.closest(`${MAHO_TAB_CHORDS_SELECTOR}, [${MAHO_NONMODAL_ATTRIBUTE}]`)) continue;
+    if (dialog.closest('[aria-hidden="true"], [hidden]')) continue;
+    return true;
+  }
+  return false;
+}
+
 export function useShortcuts(
   handlers: Partial<Record<ShortcutActionId, () => void>>,
-  options: { isMac?: boolean; overrides?: ShortcutOverrideMap; preset?: ShortcutPreset } = {},
+  options: { isMac?: boolean; overrides?: ShortcutOverrideMap; preset?: ShortcutPreset; browserMode?: boolean } = {},
 ) {
   const isMac = options.isMac ?? detectMacPlatform();
   const overrides = options.overrides ?? NO_OVERRIDES;
   const preset = options.preset ?? "default";
+  const browserMode = options.browserMode ?? false;
 
   useEffect(() => {
     const registration = ++shortcutRegistration;
@@ -812,8 +852,9 @@ export function useShortcuts(
         if (chord) switchDebug(`shortcut.hook.${stage}`, { registration, isMac, ...chord, ...details });
       };
       trace("receipt");
-      // A chord a higher-priority surface already claimed (Browser mode routes Cmd+T/W/L and
-      // Ctrl+Tab to Maho before this runs) must not also fire an app action.
+      // A chord a higher-priority surface already claimed (the Browser-mode router opens the Maho
+      // switcher on bare Ctrl+Tab / Ctrl+PageUp/PageDown before this runs) must not also fire an
+      // app action.
       if (event.defaultPrevented) {
         trace("reject", { reason: "already-handled" });
         return;
@@ -857,7 +898,8 @@ export function useShortcuts(
           !shortcut.id.startsWith("browser.") &&
           !shortcut.id.startsWith("activity.") &&
           shortcut.id !== "settings.toggle" &&
-          shortcut.id !== "notifications.toggle"
+          shortcut.id !== "notifications.toggle" &&
+          !(browserMode && BROWSER_MODE_EDITABLE_ACTIONS.has(shortcut.id) && isMahoTabChordTarget(event.target))
         ) {
           trace("reject", { action: shortcut.id, reason: "editable-target" });
           continue;
@@ -874,7 +916,7 @@ export function useShortcuts(
       window.removeEventListener("keydown", handleKeyDown, true);
       switchDebug("shortcut.hook.unregister", { registration });
     };
-  }, [handlers, isMac, overrides, preset]);
+  }, [browserMode, handlers, isMac, overrides, preset]);
 }
 
 export function isMacShortcutPlatform() {
@@ -890,7 +932,13 @@ export type MahoBrowserShortcutAction =
   | "close-tab"
   | "command-bar"
   | "switcher-next"
-  | "switcher-prev";
+  | "switcher-prev"
+  | "cycle-next"
+  | "cycle-prev"
+  | MahoTabSelectAction;
+
+/** Activate the Nth Maho tab in drawer order (`tab.select1`..`tab.select9` in Browser mode). */
+export type MahoTabSelectAction = `select-${1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9}`;
 
 /** The subset of a keydown the router reads, so tests can pass a plain object. */
 export type BrowserModeShortcutEvent = Pick<
@@ -899,10 +947,12 @@ export type BrowserModeShortcutEvent = Pick<
 >;
 
 /**
- * Browser mode owns the tab chords a browser user expects: Cmd/Ctrl+T opens a Maho tab,
- * Cmd/Ctrl+W closes one, Cmd/Ctrl+L targets the command bar, and Ctrl+Tab walks the tab
- * switcher. Every other mode keeps the registry above untouched - in Worktrees mode
- * Ctrl+Tab stays `tab.next`/`tab.previous` and Cmd+Shift+I stays the Supervisor shortcut.
+ * Browser mode claims only the switcher chords: bare Ctrl+Tab and Ctrl+PageUp/PageDown walk the
+ * tab switcher (the same chords the page-focused native path sends as switcher ids). Every other
+ * Browser-mode tab chord (new tab, close tab, command bar, tab N, direct steps) is a registry
+ * action that useShortcuts dispatches with the user's overrides applied, and App routes it to
+ * Maho. Every other mode keeps the registry untouched - in Worktrees mode Ctrl+Tab stays
+ * `tab.next`/`tab.previous` and Cmd+Shift+I stays the Supervisor shortcut.
  *
  * Returns `null` when the mode does not own the chord, so the caller falls through to the
  * normal shortcut dispatcher.
@@ -910,38 +960,82 @@ export type BrowserModeShortcutEvent = Pick<
 export function routeBrowserModeShortcut(
   event: BrowserModeShortcutEvent,
   activityMode: ShortcutActivityMode,
-  isMac = detectMacPlatform(),
 ): MahoBrowserShortcutAction | null {
   if (activityMode !== "browser") return null;
   if (event.altKey) return null;
 
-  const mod = isMac ? event.metaKey : event.ctrlKey;
   // The switcher chords are Ctrl+Tab / Ctrl+Shift+Tab on every platform (a "bare Ctrl" chord);
-  // Cmd+Tab on macOS belongs to the OS window switcher, so `mod` must not reach them.
+  // Cmd+Tab on macOS belongs to the OS window switcher, so Meta must not reach them.
   const isTab = event.key === "Tab" || event.code === "Tab";
 
   if (isTab) {
     if (!event.ctrlKey || event.metaKey) return null;
     return event.shiftKey ? "switcher-prev" : "switcher-next";
   }
-
-  if (!mod || event.shiftKey) return null;
-  const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
-  if (key === "t") return "new-tab";
-  if (key === "w") return "close-tab";
-  if (key === "l") return "command-bar";
+  // Like the native guest table, Shift does not change Ctrl+PageUp/PageDown.
+  const isPage = (name: "PageUp" | "PageDown") => event.key === name || event.code === name;
+  if (event.ctrlKey && !event.metaKey && (isPage("PageDown") || isPage("PageUp"))) {
+    return isPage("PageDown") ? "switcher-next" : "switcher-prev";
+  }
   return null;
 }
 
+/** Native shortcut actions (forwarded by the guest bridge while a page owns OS focus) that
+ * Browser mode answers itself. The DOM router above covers the same chords when the app
+ * webview has focus; this map covers the page-focused path so both land on Maho. */
+const NATIVE_BROWSER_MODE_ACTIONS: Readonly<Record<string, MahoBrowserShortcutAction>> = {
+  "tab-close": "close-tab",
+  "tab-new-browser": "new-tab",
+  "tab-next": "switcher-next",
+  "tab-previous": "switcher-prev",
+  "tab-cycle-next": "cycle-next",
+  "tab-cycle-previous": "cycle-prev",
+  "focus-address": "command-bar",
+};
+
+/**
+ * Native actions Browser mode answers by doing nothing: they would split or add a terminal to
+ * the worktree layout hidden behind Maho, which the user cannot see.
+ */
+const NATIVE_BROWSER_MODE_SWALLOWED = new Set(["split-right", "split-down", "tab-new-terminal"]);
+
+/** Sentinel from [`routeNativeBrowserModeShortcut`]: Browser mode owns the chord and drops it. */
+export const NATIVE_BROWSER_MODE_SWALLOW = "swallow";
+
+/**
+ * Maps a native browser shortcut action to the Maho action Browser mode owns,
+ * [`NATIVE_BROWSER_MODE_SWALLOW`] for a worktree-layout action Browser mode must not run
+ * (split, new terminal), or `null` when the mode does not own it (any
+ * other mode, or an action that is not about the layout), so the caller falls through to the
+ * worktree handlers.
+ */
+export function routeNativeBrowserModeShortcut(
+  action: string,
+  activityMode: ShortcutActivityMode,
+): MahoBrowserShortcutAction | typeof NATIVE_BROWSER_MODE_SWALLOW | null {
+  if (activityMode !== "browser") return null;
+  if (Object.prototype.hasOwnProperty.call(NATIVE_BROWSER_MODE_ACTIONS, action)) return NATIVE_BROWSER_MODE_ACTIONS[action];
+  const select = /^tab-select-([1-9])$/.exec(action);
+  if (select) return `select-${select[1]}` as MahoTabSelectAction;
+  if (NATIVE_BROWSER_MODE_SWALLOWED.has(action)) return NATIVE_BROWSER_MODE_SWALLOW;
+  return null;
+}
+
+/** Whether Browser mode drops this action (a native shortcut or menu event, by its native
+ * action id) because it would change the worktree layout hidden behind Maho. */
+export function isBrowserModeLayoutAction(action: string, activityMode: ShortcutActivityMode): boolean {
+  return routeNativeBrowserModeShortcut(action, activityMode) === NATIVE_BROWSER_MODE_SWALLOW;
+}
+
 /** Whether this platform's webview exposes a native cache-bypassing reload: macOS WKWebView
- * `reloadFromOrigin` and Linux WebKitGTK `reload_bypass_cache`. This build carries no WebView2
- * binding, so Windows keeps the hard-reload affordance hidden instead of failing the request. */
+ * `reloadFromOrigin`, Linux WebKitGTK `reload_bypass_cache` and Windows WebView2 CDP
+ * `Page.reload {ignoreCache}` (`src-tauri/src/browser/hard_reload.rs`). */
 export function isHardReloadSupportedPlatform() {
   if (typeof process !== "undefined" && typeof process.platform === "string") {
-    return process.platform === "darwin" || process.platform === "linux";
+    return process.platform === "darwin" || process.platform === "linux" || process.platform === "win32";
   }
   if (typeof navigator === "undefined") return false;
-  return /Mac|iPhone|iPad|iPod|Linux|Android|X11/.test(`${navigator.userAgent ?? ""} ${navigator.platform ?? ""}`);
+  return /Mac|iPhone|iPad|iPod|Linux|Android|X11|Win/.test(`${navigator.userAgent ?? ""} ${navigator.platform ?? ""}`);
 }
 
 export /**
@@ -1034,6 +1128,10 @@ export function matchesBinding(event: KeyboardEvent, rawBinding: ShortcutBinding
 function isEditableTarget(target: EventTarget | null) {
   if (!(target instanceof HTMLElement)) return false;
   return target.isContentEditable || target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT";
+}
+
+function isMahoTabChordTarget(target: EventTarget | null) {
+  return target instanceof HTMLElement && target.closest(MAHO_TAB_CHORDS_SELECTOR) !== null;
 }
 
 function isTerminalTarget(target: EventTarget | null) {

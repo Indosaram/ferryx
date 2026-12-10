@@ -15,6 +15,30 @@ use serde_json::{json, Value};
 use crate::browser::model::{
     BrowserAutomationAction, BrowserAutomationElement, BrowserAutomationFrame, BrowserWaitCondition,
 };
+
+/// Separates a frame key from the in-frame ref: `f3:<doc>.<n>` names node `<doc>.<n>` of the
+/// frame the host entered as `f3`. Main-frame refs (and refs of same-origin frames the main
+/// observe entered) carry no prefix.
+pub const FRAME_REF_SEPARATOR: char = ':';
+
+/// Splits a frame-qualified ref into its frame key and the ref inside that frame.
+pub fn split_frame_ref(reference: &str) -> (Option<&str>, &str) {
+    match reference.split_once(FRAME_REF_SEPARATOR) {
+        Some((frame, inner)) if is_frame_key(frame) => (Some(frame), inner),
+        _ => (None, reference),
+    }
+}
+
+/// `f<n>` with `n` a positive decimal.
+pub fn is_frame_key(key: &str) -> bool {
+    key.strip_prefix('f')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) && !digits.starts_with('0'))
+}
+
+/// The ref an agent sees for `inner` in the frame `frame`.
+pub fn frame_ref(frame: &str, inner: &str) -> String {
+    format!("{frame}{FRAME_REF_SEPARATOR}{inner}")
+}
 use crate::browser::BrowserError;
 
 /// The page script; evaluated as `(<source>)(<op>)`.
@@ -37,7 +61,7 @@ fn store_key() -> &'static str {
 fn script(mut op: Value) -> String {
     if let Value::Object(fields) = &mut op {
         fields.insert("key".into(), Value::from(store_key()));
-        for name in ["isolated", "max", "ref", "expect", "action", "check"] {
+        for name in ["isolated", "max", "ref", "expect", "action", "check", "mode", "maxChars"] {
             fields.entry(name).or_insert(Value::Null);
         }
     }
@@ -51,6 +75,22 @@ pub fn observe_script(isolated: bool) -> String {
         "op": "observe",
         "isolated": isolated,
         "max": MAX_OBSERVED_ELEMENTS,
+    }))
+}
+
+/// Most characters a text-mode observe returns by default, and the most a caller may ask for.
+pub const DEFAULT_TEXT_CHARS: u32 = 20_000;
+pub const MAX_TEXT_CHARS: u32 = 200_000;
+
+/// The text-mode observe: the page in reading order (headings, landmarks, `[ref] role "name"`
+/// lines and visible text), at most `max_chars` characters. Form values are never read.
+pub fn observe_text_script(isolated: bool, max_chars: Option<u32>) -> String {
+    script(json!({
+        "op": "observe",
+        "mode": "text",
+        "isolated": isolated,
+        "max": MAX_OBSERVED_ELEMENTS,
+        "maxChars": max_chars.unwrap_or(DEFAULT_TEXT_CHARS).clamp(1, MAX_TEXT_CHARS),
     }))
 }
 
@@ -72,7 +112,9 @@ fn page_action(action: &BrowserAutomationAction) -> Option<(&str, Value)> {
             (reference, json!({ "type": "scroll", "x": x.unwrap_or(0), "y": y.unwrap_or(0) }))
         }
         A::Type { reference: Some(reference), text } => (reference, json!({ "type": "type", "text": text })),
-        A::Keypress { .. } | A::Scroll { reference: None, .. } | A::Type { reference: None, .. } => return None,
+        A::Keypress { .. } | A::Scroll { reference: None, .. } | A::Type { reference: None, .. } | A::Drag { .. } => {
+            return None
+        }
     };
     Some((reference.as_str(), body))
 }
@@ -92,19 +134,25 @@ pub fn act_script(action: &BrowserAutomationAction, expect: &str, isolated: bool
 /// The script that resolves a ref and returns the viewport point a trusted click lands on
 /// (`null` when the element has no box or something else covers it).
 pub fn point_script(reference: &str, expect: &str, isolated: bool) -> String {
+    element_op_script(reference, expect, isolated, "point")
+}
+
+/// One of the element ops trusted input runs before it dispatches (`point`, `credentialCheck`,
+/// `focusBind`) in either world: `isolated` false for a system webview tab, where observe.js
+/// builds its own clean realm instead of trusting the page's prototypes.
+pub fn element_op_script(reference: &str, expect: &str, isolated: bool, op: &str) -> String {
     script(json!({
         "op": "act",
         "isolated": isolated,
         "ref": reference,
         "expect": expect,
-        "action": { "type": "point" },
+        "action": { "type": op },
     }))
 }
 
 /// Checks the same ref as a trusted type action before inserting text through CDP.
 pub fn credential_check_script(reference: &str, expect: &str) -> String {
-    script(json!({ "op": "act", "isolated": true, "ref": reference, "expect": expect,
-        "action": { "type": "credentialCheck" } }))
+    element_op_script(reference, expect, true, "credentialCheck")
 }
 
 pub fn focused_credential_check_script() -> &'static str {
@@ -117,13 +165,7 @@ pub fn focused_credential_check_script() -> &'static str {
 /// Focuses the addressed element and verifies that the page did not move focus elsewhere.
 /// Used before trusted text insertion on CEF tabs.
 pub fn focus_bind_script(reference: &str, expect: &str) -> String {
-    script(json!({
-        "op": "act",
-        "isolated": true,
-        "ref": reference,
-        "expect": expect,
-        "action": { "type": "focusBind" },
-    }))
+    element_op_script(reference, expect, true, "focusBind")
 }
 
 /// Evaluates in the isolated world and returns the raw `<input type="file">` DOM element
@@ -157,6 +199,29 @@ pub fn upload_webview_script(
             "base64": base64,
         },
     }))
+}
+
+/// The same action addressing `reference` instead; `None` for an action that addresses no
+/// element.
+pub fn with_reference(action: &BrowserAutomationAction, reference: &str) -> Option<BrowserAutomationAction> {
+    use BrowserAutomationAction as A;
+    let mut action = action.clone();
+    match &mut action {
+        A::Click { reference: target }
+        | A::Dblclick { reference: target }
+        | A::Hover { reference: target }
+        | A::Focus { reference: target }
+        | A::Check { reference: target }
+        | A::Uncheck { reference: target }
+        | A::ScrollIntoView { reference: target }
+        | A::Fill { reference: target, .. }
+        | A::Select { reference: target, .. } => *target = reference.to_string(),
+        A::Scroll { reference: Some(target), .. } | A::Type { reference: Some(target), .. } => {
+            *target = reference.to_string()
+        }
+        _ => return None,
+    }
+    Some(action)
 }
 
 /// The ref an action addresses, if any.
@@ -248,6 +313,39 @@ impl ObservedElement {
     }
 }
 
+/// One embedded frame as the page reports it. `reason` is read leniently: the page script only
+/// ever writes `frame_unsupported`, and anything else a page could put there reads as that.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageFrame {
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub src: String,
+    #[serde(default)]
+    pub entered: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl PageFrame {
+    pub fn into_frame(self) -> BrowserAutomationFrame {
+        use super::limits::AutomationLimit;
+        BrowserAutomationFrame {
+            kind: self.kind,
+            title: self.title,
+            src: self.src,
+            entered: self.entered,
+            frame: None,
+            origin: None,
+            reason: self
+                .reason
+                .map(|token| AutomationLimit::from_token(&token).unwrap_or(AutomationLimit::FrameUnsupported)),
+        }
+    }
+}
+
 /// A parsed observe.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -256,9 +354,12 @@ pub struct Observation {
     pub title: String,
     pub elements: Vec<ObservedElement>,
     #[serde(default)]
-    pub frames: Vec<BrowserAutomationFrame>,
+    pub frames: Vec<PageFrame>,
     #[serde(default)]
     pub truncated: bool,
+    /// The text-mode page text; empty for an element observe.
+    #[serde(default)]
+    pub text: String,
 }
 
 /// An evaluation result is the JSON text of the script's value; a value that is itself a
@@ -366,7 +467,21 @@ mod tests {
         assert_eq!(direct, wrapped);
         assert!(direct.truncated);
         assert_eq!(direct.frames[0].src, "https://b.test/frame");
+        assert!(!direct.frames[0].entered);
         assert_eq!(direct.elements[0].fingerprint(), "button\nbutton\nSave");
+    }
+
+    #[test]
+    fn text_mode_scripts_carry_a_bounded_budget_and_parse_the_text() {
+        let text = observe_text_script(true, None);
+        assert!(text.contains(r#""mode":"text""#) && text.contains(r#""maxChars":20000"#));
+        assert!(observe_text_script(false, Some(u32::MAX)).contains(r#""maxChars":200000"#));
+        assert!(observe_text_script(false, Some(0)).contains(r#""maxChars":1"#));
+        assert!(observe_script(false).contains(r#""mode":null"#), "an element observe names no mode");
+        let page = r##"{"ok":true,"url":"https://a.test/","title":"A","doc":"d1","elements":[{"reference":"d1.1","role":"button","name":"Save","tagName":"button"}],"frames":[],"truncated":false,"text":"# Docs\n[d1.1] button \"Save\""}"##;
+        let observed = parse_observation(page).expect("text observe");
+        assert_eq!(observed.text, "# Docs\n[d1.1] button \"Save\"");
+        assert_eq!(observed.elements[0].reference, "d1.1");
     }
 
     #[test]
@@ -381,6 +496,28 @@ mod tests {
         assert!(matches!(parse_act(refused), Err(BrowserError::AutomationFailed(_))));
         assert_eq!(parse_act(r#"{"ok":true}"#), Ok(()));
         assert!(parse_act("undefined").is_err());
+    }
+
+    #[test]
+    fn frame_refs_split_on_a_frame_key_only_and_page_reasons_read_leniently() {
+        assert_eq!(split_frame_ref("f3:abc.5"), (Some("f3"), "abc.5"));
+        assert_eq!(split_frame_ref("abc.5"), (None, "abc.5"));
+        // Not a frame key: the whole text is the ref (the page fails it as unknown or stale).
+        for raw in ["f:abc.1", "f0:abc.1", "x3:abc.1", "f3x:abc.1", "f03:abc.1"] {
+            assert_eq!(split_frame_ref(raw), (None, raw));
+        }
+        assert_eq!(frame_ref("f12", "d.4"), "f12:d.4");
+        let page = r#"{"ok":true,"url":"u","title":"t","doc":"d","elements":[],"frames":[
+            {"kind":"iframe","title":"","src":"https://x.test/","entered":false,"reason":"frame_unsupported"},
+            {"kind":"iframe","title":"","src":"","entered":false,"reason":"made-up"},
+            {"kind":"iframe","title":"","src":"","entered":true}]}"#;
+        let frames: Vec<BrowserAutomationFrame> =
+            parse_observation(page).unwrap().frames.into_iter().map(PageFrame::into_frame).collect();
+        use super::super::limits::AutomationLimit;
+        assert_eq!(frames[0].reason, Some(AutomationLimit::FrameUnsupported));
+        assert_eq!(frames[1].reason, Some(AutomationLimit::FrameUnsupported));
+        assert_eq!(frames[2].reason, None);
+        assert!(frames[2].entered);
     }
 
     #[test]

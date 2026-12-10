@@ -8,6 +8,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 // These groups have their own tests and talk to the backend on mount.
 vi.mock("./SiteSettingsGroup", () => ({ SiteSettingsGroup: () => null }));
+vi.mock("./BrowserSyncGroup", () => ({ BrowserSyncGroup: () => null }));
 vi.mock("./BrowserAgentAccessGroup", () => ({ BrowserAgentAccessGroup: () => null }));
 vi.mock("./DefaultBrowserGroup", () => ({ DefaultBrowserGroup: () => null }));
 vi.mock("./BrowserPasswordsGroup", () => ({ BrowserPasswordsGroup: () => null }));

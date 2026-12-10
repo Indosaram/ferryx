@@ -51,6 +51,9 @@ pub enum SetupError {
     Standby(ferryx_hub::supervisor::request::RequestFailure),
     #[error("{0}")]
     Supervisor(#[from] SupervisorError),
+    /// The supervisor runtime (mhc) was missing and could not be installed.
+    #[error("the supervisor runtime (mhc) was not installed: {0}")]
+    MhcInstall(String),
 }
 
 /// The wire code of [`SetupError::SlackTeamUnresolved`]: retryable, nothing was provisioned.
@@ -65,6 +68,7 @@ impl SetupError {
             Self::SlackTeamUnresolved(_) => SLACK_TEAM_UNRESOLVED,
             Self::Standby(_) => ferryx_hub::holder::SUPERVISOR_STANDBY,
             Self::Supervisor(error) => error.code(),
+            Self::MhcInstall(_) => setup::MHC_INSTALL_FAILED,
         }
     }
 }
@@ -91,8 +95,9 @@ pub(crate) struct SlackOwner {
 
 /// The hub pool, and whether it is this daemon's live hub (whose generation setup may restart).
 /// A standby is refused (SUPERVISOR_STANDBY naming the holder): its local hub is not the
-/// supervisor, so setup, cutover, adoption and memory seeding happen on the holder only.
-pub(super) fn hub_pool(state: &RemoteGatewayState) -> Result<(ferryx_hub::goals::SqlitePool, bool), SetupError> {
+/// supervisor, so setup, cutover, adoption and memory seeding happen on the holder only. A
+/// parked hub is opened first.
+pub(super) async fn hub_pool(state: &RemoteGatewayState) -> Result<(ferryx_hub::goals::SqlitePool, bool), SetupError> {
     if let Some(refusal) = super::standby_refusal() {
         return Err(SetupError::Standby(refusal));
     }
@@ -101,6 +106,7 @@ pub(super) fn hub_pool(state: &RemoteGatewayState) -> Result<(ferryx_hub::goals:
         return Ok((pool, false));
     }
     let _ = state;
+    super::ensure_open().await;
     let (hub, _) = supervisor_view().ok_or(SetupError::Unavailable)?;
     Ok((hub.pool.clone(), true))
 }
@@ -139,6 +145,12 @@ impl HubEnv {
             #[cfg(test)]
             Self::At { process, .. } => process.clone(),
         }
+    }
+
+    /// Whether setup installs the supervisor runtime into this user's home (never for a test
+    /// env file, which must not download anything).
+    fn installs_runtime(&self) -> bool {
+        matches!(self, Self::Live)
     }
 
     /// Merges ENABLE_KEY=1 into the env file. Blocking.
@@ -340,6 +352,9 @@ pub(crate) async fn run_setup_on(
     .await??;
     setup::set_setup_flags(pool, Some(true), Some(request.import_memory)).await?;
     let projects = map_projects(pool, &identity.supervisor_id, request.projects).await;
+    if env.installs_runtime() {
+        ensure_runtime(pool).await?;
+    }
     // An engine this process turns off never installs: a restart would change nothing.
     let may_restart = restart && engine.is_none() && engine_view(env).await?.enabled;
     let mut restarted = false;
@@ -363,6 +378,68 @@ pub(crate) async fn run_setup_on(
     }
     tracing::info!(restarted, cut_over, "supervisor setup ran");
     Ok(answer)
+}
+
+/// Installs the pinned supervisor runtime when neither `FERRYX_HUB_MHC_BIN`, a bundled mhc nor an
+/// installed one exists, and records the outcome so `hub setup --status` and `hub status` name a
+/// failure as `MHC_INSTALL_FAILED`. A user's own mhc on PATH is left alone and not used by
+/// setup's check: the hub prefers the pinned one it installs.
+async fn ensure_runtime(pool: &ferryx_hub::goals::SqlitePool) -> Result<(), SetupError> {
+    match crate::mhc_install::ensure().await {
+        Ok(ensured) => {
+            tracing::info!(?ensured, "supervisor runtime is in place");
+            setup::record_mhc_install(pool, None).await?;
+            Ok(())
+        }
+        Err(error) => {
+            let reason = error.to_string();
+            tracing::warn!(%reason, "supervisor runtime install failed");
+            setup::record_mhc_install(pool, Some(&reason)).await?;
+            Err(SetupError::MhcInstall(reason))
+        }
+    }
+}
+
+/// The upgrade path at hub start: an installation already cut over to the unified intake (it
+/// ran setup on a build that bundled mhc) whose hub resolves no mhc at all, not even on PATH,
+/// installs the pinned runtime once per process in the background. The engine and per-turn
+/// children resolve mhc at each launch, so it takes effect without a restart. A PATH mhc is
+/// looked up the way the hub launches it (`PATHEXT` on Windows, so `mhc.exe` counts). An attempt
+/// cancelled with its generation (hub stop, handover) does not count as the one try: the
+/// install removes its staging dir and the next generation tries again.
+pub(super) async fn ensure_runtime_on_start(pool: ferryx_hub::goals::SqlitePool) {
+    static TRIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Clears [`TRIED`] unless the attempt ran to the end.
+    struct Attempt(bool);
+    impl Drop for Attempt {
+        fn drop(&mut self) {
+            if !self.0 {
+                TRIED.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+    let unified = match ferryx_hub::supervisor::cutover::installation_intake(&pool).await {
+        Ok(intake) => intake.unified_open,
+        Err(error) => {
+            tracing::warn!(%error, "supervisor intake was not read; the runtime check is skipped");
+            return;
+        }
+    };
+    if !unified {
+        return;
+    }
+    let resolves = tokio::task::spawn_blocking(|| {
+        ferryx_hub::child_env::resolve_executable(&ferryx_hub::meta::supervisor::mhc_bin()).is_some()
+    })
+    .await
+    .unwrap_or(true);
+    if resolves || TRIED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let mut attempt = Attempt(false);
+    // The error is recorded for `hub status`; the hub keeps running without an engine.
+    let _ = ensure_runtime(&pool).await;
+    attempt.0 = true;
 }
 
 /// The generation's automatic setup task: on every engine transition to Ready it runs the
@@ -481,7 +558,7 @@ pub async fn supervisor_adopt_all(
     state: &RemoteGatewayState,
     caller: super::SupervisorCaller,
 ) -> Result<Value, SetupError> {
-    let (pool, _) = hub_pool(state)?;
+    let (pool, _) = hub_pool(state).await?;
     let lanes = setup::adoptable_lane_keys(&pool).await?;
     let mut adopted = Vec::new();
     let mut refused = Vec::new();
@@ -514,7 +591,7 @@ pub async fn supervisor_setup(
         SupervisorSetupAction::AdoptAll => supervisor_adopt_all(state, super::SupervisorCaller::Desktop).await,
         SupervisorSetupAction::ProjectMemory => project_memory_switches(state).await,
         SupervisorSetupAction::SetProjectMemory { repo_identity, enabled } => {
-            let (pool, _) = hub_pool(state)?;
+            let (pool, _) = hub_pool(state).await?;
             let known = ferryx_hub::supervisor::project_memory::project_switches(&pool)
                 .await
                 .map_err(SupervisorError::from)?
@@ -538,7 +615,7 @@ pub async fn supervisor_setup(
 /// `{projects: [{projectId, name, repoIdentity, enabled, items}]}`: every supervised project
 /// with its "give my project decisions to agents" switch (off until the owner turns it on).
 async fn project_memory_switches(state: &RemoteGatewayState) -> Result<Value, SetupError> {
-    let (pool, _) = hub_pool(state)?;
+    let (pool, _) = hub_pool(state).await?;
     let switches = ferryx_hub::supervisor::project_memory::project_switches(&pool)
         .await
         .map_err(SupervisorError::from)?;
@@ -569,13 +646,25 @@ fn repo_identity_of_dir(cwd: &str) -> Option<String> {
 /// The owner-notes block for a new agent session in `cwd`, or None: no hub open here (standby
 /// or none), not a git checkout, the project's switch off, nothing taught, or any failure.
 pub async fn agent_memory_block(state: &RemoteGatewayState, cwd: String) -> Option<String> {
-    let (pool, _) = hub_pool(state).ok()?;
+    // A parked hub is read on a short-lived connection: a session start never opens it.
+    if super::hub_parked() {
+        let pool = super::existing_pool(&super::parked_database()).await?;
+        let block = memory_block_on(&pool, cwd).await;
+        ferryx_hub::storage::close_fully(&pool).await;
+        return block;
+    }
+    let (pool, _) = hub_pool(state).await.ok()?;
+    memory_block_on(&pool, cwd).await
+}
+
+/// [`agent_memory_block`] read from `pool`.
+async fn memory_block_on(pool: &ferryx_hub::goals::SqlitePool, cwd: String) -> Option<String> {
     // Nothing is switched on (the default): no git call per session start.
-    if !ferryx_hub::supervisor::project_memory::any_injection_enabled(&pool).await.unwrap_or(false) {
+    if !ferryx_hub::supervisor::project_memory::any_injection_enabled(pool).await.unwrap_or(false) {
         return None;
     }
     let identity = crate::ipc::run_blocking(move || Ok(repo_identity_of_dir(&cwd))).await.ok()??;
-    match ferryx_hub::supervisor::project_memory::agent_memory_block(&pool, &identity).await {
+    match ferryx_hub::supervisor::project_memory::agent_memory_block(pool, &identity).await {
         Ok(block) => block,
         Err(error) => {
             tracing::warn!(%error, "project memory block was not read");
@@ -604,7 +693,7 @@ pub(super) async fn snapshot_setup(pool: &ferryx_hub::goals::SqlitePool) -> Valu
 
 /// The shared SetupStatus of this installation. Reads only.
 pub async fn supervisor_setup_status(state: &RemoteGatewayState) -> Result<Value, SetupError> {
-    let (pool, _) = hub_pool(state)?;
+    let (pool, _) = hub_pool(state).await?;
     let status = setup::setup_status(&pool, engine_view(&HubEnv::Live).await?).await?;
     Ok(serde_json::to_value(status).unwrap_or(Value::Null))
 }
@@ -615,7 +704,7 @@ pub async fn supervisor_setup_run(
     state: &std::sync::Arc<RemoteGatewayState>,
     request: SetupRunRequest,
 ) -> Result<Value, SetupError> {
-    let (pool, live) = hub_pool(state)?;
+    let (pool, live) = hub_pool(state).await?;
     let slack = if live { slack_owner(&pool).await } else { SlackOwner::default() };
     let installed = if live { ferryx_hub::meta::mhc_supervisor::installed() } else { None };
     let health = installed.as_ref().map(|engine| engine.health());
@@ -738,6 +827,9 @@ fn print_human(value: &Value) {
     }
     if let Some(fault) = value["engineFault"].as_object() {
         println!("engine fault     {} {}", fault["code"].as_str().unwrap_or(""), fault["message"].as_str().unwrap_or(""));
+    }
+    if let Some(fault) = value["mhcInstall"].as_object() {
+        println!("mhc install      {} {}", fault["code"].as_str().unwrap_or(""), fault["message"].as_str().unwrap_or(""));
     }
     println!("owner            {}", value["owner"]["ownerPrincipal"].as_str().unwrap_or("(none)"));
     println!("projects         {}", value["projects"]);

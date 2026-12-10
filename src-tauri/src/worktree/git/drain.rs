@@ -2,7 +2,7 @@
 //! checked against the unreaped leader's PGID; signals remain group-only.
 use std::{
     io,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::fd::{AsRawFd, OwnedFd},
     time::Instant,
 };
 
@@ -94,53 +94,7 @@ pub(super) fn members(group: i32) -> io::Result<Vec<i32>> {
     Ok(result)
 }
 
-#[cfg(target_os = "macos")]
-pub(super) fn subscribe(pid: i32) -> io::Result<Option<OwnedFd>> {
-    let raw = unsafe { libc::kqueue() };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let event = libc::kevent {
-        ident: pid as usize,
-        filter: libc::EVFILT_PROC,
-        flags: libc::EV_ADD | libc::EV_ONESHOT,
-        fflags: libc::NOTE_EXIT,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    };
-    if unsafe { libc::kevent(raw, &event, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(None);
-        }
-        return Err(error);
-    }
-    Ok(Some(fd))
-}
-
-/// Kernel answers that mean "no pidfd observation exists", never "the drain
-/// failed": `ESRCH` for a leader that is already gone, `ENOSYS` on kernels
-/// older than 5.3, and `EINVAL` when the kernel rejects the call itself.
-/// `subscribe` reports those as `Ok(None)` so the caller keeps draining through
-/// the `/proc` inventory in `members` instead of failing the whole command.
-#[cfg(target_os = "linux")]
-fn pidfd_unobservable(errno: i32) -> bool {
-    matches!(errno, libc::ESRCH | libc::ENOSYS | libc::EINVAL)
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn subscribe(pid: i32) -> io::Result<Option<OwnedFd>> {
-    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
-    if raw < 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error().is_some_and(pidfd_unobservable) {
-            return Ok(None);
-        }
-        return Err(error);
-    }
-    Ok(Some(unsafe { OwnedFd::from_raw_fd(raw) }))
-}
+pub(super) use crate::util::process_exit::subscribe;
 
 pub(super) fn wait(fd: OwnedFd, deadline: Instant) -> io::Result<()> {
     loop {
@@ -204,18 +158,5 @@ mod tests {
         // A real inventory failure must still reach the caller.
         assert!(!process_vanished(&io::Error::from_raw_os_error(libc::EACCES)));
         assert!(!process_vanished(&io::Error::from_raw_os_error(libc::EMFILE)));
-    }
-
-    #[test]
-    fn pidfd_absence_is_not_a_drain_failure() {
-        // Kernels older than 5.3 answer ENOSYS, kernels that reject the call
-        // itself answer EINVAL, and a leader already gone answers ESRCH. Each
-        // reads as "no watch", so the caller keeps its /proc inventory path.
-        assert!(pidfd_unobservable(libc::ENOSYS));
-        assert!(pidfd_unobservable(libc::EINVAL));
-        assert!(pidfd_unobservable(libc::ESRCH));
-        // Genuine observation failures must still reach the caller.
-        assert!(!pidfd_unobservable(libc::EMFILE));
-        assert!(!pidfd_unobservable(libc::EPERM));
     }
 }

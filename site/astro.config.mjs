@@ -5,6 +5,7 @@ import starlight from '@astrojs/starlight';
 import sitemap from '@astrojs/sitemap';
 import react from '@astrojs/react';
 import tailwind from '@astrojs/tailwind';
+import { reliabilityDataPlugin } from './src/lib/reliability.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const baseUrl = process.env.BASE_URL
@@ -35,6 +36,29 @@ function rehypeBasePath() {
       for (const child of node.children ?? []) walk(child);
     };
     walk(tree);
+  };
+}
+
+// ui/src imports its own modules as `@/...`. The site's `@` is site/src, which shims a few of them
+// (`@/lib/cn`); anything site/src does not provide resolves to ui/src, so a new ui module does not
+// break the site build.
+function uiAtFallback() {
+  const siteSrc = path.resolve(__dirname, './src');
+  const uiSrc = path.resolve(__dirname, '../ui/src');
+  return {
+    name: 'ferryx-ui-at-fallback',
+    enforce: 'pre',
+    async resolveId(source, importer, options) {
+      if (!source.startsWith('@/')) return null;
+      const rest = source.slice(2);
+      const opts = { ...options, skipSelf: true };
+      const site = await this.resolve(path.join(siteSrc, rest), importer, opts);
+      if (site || !importer) return site;
+      // Vite importer ids use `/` even on Windows; path.relative normalizes both separators.
+      const fromUi = path.relative(uiSrc, path.normalize(importer));
+      if (!fromUi || fromUi.startsWith('..') || path.isAbsolute(fromUi)) return site;
+      return this.resolve(path.join(uiSrc, rest), importer, opts);
+    },
   };
 }
 
@@ -73,6 +97,7 @@ export default defineConfig({
             { label: 'License FAQ', slug: 'docs/license' },
             { label: 'Self-hosted relay', slug: 'docs/self-hosted-relay' },
             { label: 'Security & operations', slug: 'docs/security' },
+            { label: 'Reliability results', slug: 'docs/reliability' },
             { label: 'Privacy', slug: 'privacy' },
             {
               label: 'Security policy',
@@ -96,6 +121,7 @@ export default defineConfig({
           items: [
             { label: 'Keyboard Shortcuts', slug: 'docs/shortcuts' },
             { label: 'Product facts', slug: 'docs/facts' },
+            { label: 'Agent control', slug: 'docs/agent-control' },
           ],
         },
         {
@@ -136,12 +162,13 @@ export default defineConfig({
     tailwind({ applyBaseStyles: false }),
   ],
   vite: {
+    // site/src/data/reliability is written at release time by scripts/release-local.mjs.
+    plugins: [uiAtFallback(), reliabilityDataPlugin(path.resolve(__dirname, './src/data/reliability'))],
     resolve: {
       alias: {
         '@tauri-apps/api/core': path.resolve(__dirname, './src/mock/core.ts'),
         '@tauri-apps/api/event': path.resolve(__dirname, './src/mock/events.ts'),
         '@tauri-apps/plugin-dialog': path.resolve(__dirname, './src/mock/dialog.ts'),
-        '@': path.resolve(__dirname, './src'),
         '@ui': path.resolve(__dirname, '../ui/src'),
       },
     },

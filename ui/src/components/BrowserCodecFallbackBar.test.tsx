@@ -1,0 +1,68 @@
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { BrowserMediaUnsupported } from "../lib/browserEngineFallback";
+import { BrowserCodecFallbackBar } from "./BrowserCodecFallbackBar";
+
+const media = vi.hoisted(() => ({
+  listener: null as ((report: BrowserMediaUnsupported) => void) | null,
+  onBrowserMediaUnsupported: vi.fn(),
+}));
+
+vi.mock("../lib/browserEngineFallback", () => ({
+  onBrowserMediaUnsupported: media.onBrowserMediaUnsupported,
+}));
+
+async function renderBar(props: { chromium?: boolean; onOpenInSystemEngine?: () => Promise<void> } = {}) {
+  const onOpenInSystemEngine = props.onOpenInSystemEngine ?? vi.fn(async () => undefined);
+  const view = render(
+    <BrowserCodecFallbackBar browserId="b1" chromium={props.chromium ?? true} onOpenInSystemEngine={onOpenInSystemEngine} />,
+  );
+  await vi.waitFor(() => expect(media.listener).not.toBeNull());
+  return { ...view, onOpenInSystemEngine };
+}
+
+describe("BrowserCodecFallbackBar", () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    media.listener = null;
+    media.onBrowserMediaUnsupported.mockImplementation(async (listener: (report: BrowserMediaUnsupported) => void) => {
+      media.listener = listener;
+      return () => undefined;
+    });
+  });
+  afterEach(cleanup);
+
+  it("offers the system engine for its own tab's unplayable media only", async () => {
+    await renderBar();
+    act(() => media.listener?.({ browserId: "b2", kind: "decode" }));
+    expect(screen.queryByTestId("browser-codec-fallback")).toBeNull();
+    act(() => media.listener?.({ browserId: "b1", kind: "drm" }));
+    expect(screen.getByTestId("browser-codec-fallback")).toHaveTextContent("Widevine");
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss media notice" }));
+    expect(screen.queryByTestId("browser-codec-fallback")).toBeNull();
+  });
+
+  it("opens the page in the system engine and hides once it did", async () => {
+    const { onOpenInSystemEngine } = await renderBar();
+    act(() => media.listener?.({ browserId: "b1", kind: "decode" }));
+    expect(screen.getByTestId("browser-codec-fallback")).toHaveTextContent("H.264");
+    fireEvent.click(screen.getByRole("button", { name: "Open this page in the system engine" }));
+    expect(onOpenInSystemEngine).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(screen.queryByTestId("browser-codec-fallback")).toBeNull());
+  });
+
+  it("says so when the switch fails and keeps the offer", async () => {
+    await renderBar({ onOpenInSystemEngine: vi.fn(async () => Promise.reject(new Error("closed"))) });
+    act(() => media.listener?.({ browserId: "b1", kind: "decode" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open this page in the system engine" }));
+    expect(await screen.findByText("Could not switch this page to the system engine.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Open this page in the system engine" })).not.toBeDisabled();
+  });
+
+  it("stays hidden on a system-engine tab", async () => {
+    await renderBar({ chromium: false });
+    act(() => media.listener?.({ browserId: "b1", kind: "decode" }));
+    expect(screen.queryByTestId("browser-codec-fallback")).toBeNull();
+  });
+});

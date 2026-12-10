@@ -8,6 +8,9 @@ use std::sync::Arc;
 pub struct WorkspaceRegistry {
     workspaces: Arc<RwLock<HashMap<String, WorktreeManager>>>,
     revision: Arc<std::sync::atomic::AtomicU64>,
+    /// Signalled whenever a workspace is added, replaced or removed. One listener: the GUI
+    /// worktree rescan, which re-arms its watches for the new set.
+    membership: Arc<tokio::sync::Notify>,
 }
 
 impl WorkspaceRegistry {
@@ -54,15 +57,13 @@ impl WorkspaceRegistry {
             // If the existing entry was a bogus filesystem root, replace it.
             if existing.repo_root().parent().is_none() {
                 workspaces.insert(workspace_id, manager);
-                self.revision
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                self.note_membership_change();
                 return Ok(());
             }
             return Err(WorktreeError::WorkspaceAlreadyRegistered { workspace_id });
         }
         workspaces.insert(workspace_id, manager);
-        self.revision
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.note_membership_change();
         Ok(())
     }
 
@@ -88,8 +89,7 @@ impl WorkspaceRegistry {
         if let Some(existing) = workspaces.get(&workspace_id) {
             if existing.repo_root().parent().is_none() {
                 workspaces.insert(workspace_id.clone(), manager);
-                self.revision
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                self.note_membership_change();
                 return Ok(workspace_id);
             }
         }
@@ -107,8 +107,7 @@ impl WorkspaceRegistry {
             suffix += 1;
         }
         workspaces.insert(resolved_id.clone(), manager);
-        self.revision
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.note_membership_change();
         Ok(resolved_id)
     }
 
@@ -120,7 +119,19 @@ impl WorkspaceRegistry {
     /// probing the filesystem again after commit.
     pub(crate) fn publish(&self, workspace_id: String, manager: WorktreeManager) {
         self.workspaces.write().insert(workspace_id, manager);
-        self.bump_revision();
+        self.note_membership_change();
+    }
+
+    fn note_membership_change(&self) {
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        // A stored permit: a change made while the listener is busy is not lost.
+        self.membership.notify_one();
+    }
+
+    /// Wakes after workspace membership changes (see `membership`).
+    pub fn membership_changes(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.membership)
     }
 
     pub fn revision(&self) -> u64 {
@@ -156,6 +167,7 @@ impl WorkspaceRegistry {
                 manager.revision().saturating_add(1),
                 std::sync::atomic::Ordering::AcqRel,
             );
+            self.membership.notify_one();
             true
         } else {
             false

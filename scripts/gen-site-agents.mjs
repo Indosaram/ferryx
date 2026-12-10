@@ -8,6 +8,8 @@
 //   <!-- agents:count -->16<!-- /agents:count -->   number of agents with shipped detection
 //   <!-- agents:list -->...<!-- /agents:list -->    "A, B, and C" in display order
 //   <!-- agents:matrix -->...<!-- /agents:matrix --> per-agent capability table
+//   <!-- agents:resumable -->...<!-- /agents:resumable -->  agent ids whose conversation can be
+//                                                         resumed, from RESUMABLE_TUI_AGENTS
 import { readdirSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +18,7 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 export const MANIFEST_DIR = join(REPO_ROOT, "src-tauri/src/agent_detect/manifests");
 export const OUTPUT = join(REPO_ROOT, "site/src/data/agents.json");
 export const CONTENT_DIR = join(REPO_ROOT, "site/src/content");
+export const RESUME_SOURCE = join(REPO_ROOT, "ui/src/lib/agentResume.ts");
 
 // Capabilities the manifests cannot express, keyed by manifest id. Sources:
 //   resume       ui/src/lib/agentResume.ts RESUME_BUILDERS
@@ -72,6 +75,15 @@ export function readAgents(manifestDir = MANIFEST_DIR) {
   return agents;
 }
 
+// The ids in `export const RESUMABLE_TUI_AGENTS = [...] as const;`, in source order.
+export function readResumableAgents(source = RESUME_SOURCE) {
+  const match = /export const RESUMABLE_TUI_AGENTS = \[([^\]]*)\] as const;/.exec(readFileSync(source, "utf8"));
+  if (!match) throw new Error(`${source}: RESUMABLE_TUI_AGENTS not found`);
+  const ids = [...match[1].matchAll(/"([^"]+)"/g)].map((id) => id[1]);
+  if (ids.length === 0) throw new Error(`${source}: RESUMABLE_TUI_AGENTS is empty`);
+  return ids;
+}
+
 export function formatList(names) {
   if (names.length < 3) return names.join(" and ");
   return `${names.slice(0, -1).join(", ")}, and ${names.at(-1)}`;
@@ -92,16 +104,18 @@ export function renderMatrix(agents) {
   ].join("\n");
 }
 
-const REGION = /<!-- agents:(count|list|matrix) -->[\s\S]*?<!-- \/agents:\1 -->/g;
+const REGION = /<!-- agents:(count|list|matrix|resumable) -->[\s\S]*?<!-- \/agents:\1 -->/g;
 
-export function fillRegions(text, agents) {
+export function fillRegions(text, agents, resumable = []) {
   return text.replace(REGION, (_whole, kind) => {
     const body =
       kind === "count"
         ? String(agents.length)
         : kind === "list"
           ? formatList(agents.map((agent) => agent.displayName))
-          : `\n\n${renderMatrix(agents)}\n\n`;
+          : kind === "resumable"
+            ? formatList(resumable.map((id) => `\`${id}\``))
+            : `\n\n${renderMatrix(agents)}\n\n`;
     return `<!-- agents:${kind} -->${body}<!-- /agents:${kind} -->`;
   });
 }
@@ -114,8 +128,14 @@ function markdownFiles(dir) {
   });
 }
 
-export function generate({ manifestDir = MANIFEST_DIR, output = OUTPUT, contentDir = CONTENT_DIR } = {}) {
+export function generate({
+  manifestDir = MANIFEST_DIR,
+  output = OUTPUT,
+  contentDir = CONTENT_DIR,
+  resumeSource = RESUME_SOURCE,
+} = {}) {
   const agents = readAgents(manifestDir);
+  const resumable = readResumableAgents(resumeSource);
   for (const agent of agents) {
     if (!CAPABILITIES[agent.id]) {
       throw new Error(`no CAPABILITIES entry for manifest id "${agent.id}" in scripts/gen-site-agents.mjs`);
@@ -126,7 +146,7 @@ export function generate({ manifestDir = MANIFEST_DIR, output = OUTPUT, contentD
   const updated = [];
   for (const path of markdownFiles(contentDir)) {
     const before = readFileSync(path, "utf8");
-    const after = fillRegions(before, agents);
+    const after = fillRegions(before, agents, resumable);
     if (after !== before) {
       writeFileSync(path, after);
       updated.push(path);

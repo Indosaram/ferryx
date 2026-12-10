@@ -9,6 +9,12 @@
 
 use super::keys::{chord_to_action, Chord, KeyId, KeyPlatform};
 use super::{Attestation, BridgeInstallCtx, TrustedBridgeKind, TRUSTED_BROKER_SCRIPT};
+use crate::browser::load_error::{
+    challenge_host, challenge_id, map_webkitgtk_error, BrowserChallengeClosed, LoadErrorCode,
+    BROWSER_CHALLENGE_CLOSED_EVENT,
+};
+use crate::browser::manager::BrowserManager;
+use crate::browser::model::{BrowserChallenge, BrowserChallengeAnswer, BrowserChallengeKind, BROWSER_CHALLENGE_EVENT};
 use crate::browser::security::BrowserError;
 use gtk::gdk;
 use gtk::glib;
@@ -114,6 +120,7 @@ pub(crate) fn install<R: tauri::Runtime>(
         use webkit2gtk::WebViewExt;
 
         let guest = platform_webview.inner();
+        install_navigation_observers(&guest, &app, &ctx);
         install_key_source(&guest, app, ctx.browser_id.clone());
         let kind = match guest.user_content_manager() {
             Some(ucm) => install_world(&GtkWorldApi { ucm: &ucm, ctx: &ctx }),
@@ -135,6 +142,35 @@ pub(crate) fn install<R: tauri::Runtime>(
         tracing::warn!("trusted bridge install did not run synchronously; treating the tab as Unavailable");
         TrustedBridgeKind::Unavailable
     })
+}
+
+/// Adds `script` to the page world of the top frame at document start. WebKitGTK runs a user
+/// content manager's scripts in the order they were added. `done` hears the outcome from inside
+/// the webview callback.
+pub(crate) fn add_page_document_start_script<R: tauri::Runtime>(
+    webview: &tauri::Webview<R>,
+    script: String,
+    done: super::DocumentStartDone,
+) -> Result<(), BrowserError> {
+    webview
+        .with_webview(move |platform_webview| {
+            use webkit2gtk::{UserContentManagerExt, WebViewExt};
+            let Some(ucm) = platform_webview.inner().user_content_manager() else {
+                done(Err(BrowserError::AutomationFailed(
+                    "the guest webview has no user content manager".into(),
+                )));
+                return;
+            };
+            ucm.add_script(&webkit2gtk::UserScript::new(
+                &script,
+                webkit2gtk::UserContentInjectedFrames::TopFrame,
+                webkit2gtk::UserScriptInjectionTime::Start,
+                &[],
+                &[],
+            ));
+            done(Ok(()));
+        })
+        .map_err(|error| BrowserError::AutomationFailed(error.to_string()))
 }
 
 pub(crate) async fn eval_in_world<R: tauri::Runtime>(
@@ -248,6 +284,211 @@ fn base_layout_keyval(event: &gdk::EventKey) -> Option<u32> {
 /// Native key source (design 3.0): GTK key-press-event on the guest WebView. Page script cannot
 /// synthesize these. A matched chord emits browser_shortcut_requested exactly like the macOS
 /// key monitor and stops the event; everything else goes on to WebKit.
+/// A WebKitGTK request held open until the user answers it. GObjects stay on the main thread;
+/// only the challenge id and the answer cross threads.
+enum PendingRequest {
+    Certificate { guest: webkit2gtk::WebView, certificate: webkit2gtk::gio::TlsCertificate, host: String, uri: String },
+    Credentials { request: webkit2gtk::AuthenticationRequest },
+}
+
+thread_local! {
+    /// Requests waiting for the user, by challenge id. Main thread only.
+    static PENDING_REQUESTS: std::cell::RefCell<std::collections::HashMap<String, PendingRequest>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Completes challenge `id` with the user's answer. Main thread.
+fn finish_challenge(id: &str, answer: BrowserChallengeAnswer) {
+    use glib::translate::ToGlibPtr;
+    use webkit2gtk::{AuthenticationRequestExt, WebContextExt, WebViewExt};
+
+    let Some(pending) = PENDING_REQUESTS.with_borrow_mut(|pending| pending.remove(id)) else {
+        return;
+    };
+    match (pending, answer) {
+        (PendingRequest::Certificate { guest, certificate, host, uri }, BrowserChallengeAnswer::Proceed) => {
+            // Allowed for this certificate and host, for the web context's lifetime (memory only).
+            match guest.context() {
+                Some(context) => {
+                    context.allow_tls_certificate_for_host(&certificate, &host);
+                    guest.load_uri(&uri);
+                }
+                None => tracing::warn!(%host, "the guest has no web context; the certificate stays refused"),
+            }
+        }
+        // The load already failed; the error panel stays.
+        (PendingRequest::Certificate { .. }, _) => {}
+        (PendingRequest::Credentials { request }, BrowserChallengeAnswer::Credentials { username, password }) => {
+            let credential =
+                webkit2gtk::Credential::new(&username, &password, webkit2gtk::CredentialPersistence::ForSession);
+            // SAFETY: both pointers are live for the call; WebKit copies the credential.
+            unsafe {
+                webkit2gtk::ffi::webkit_authentication_request_authenticate(
+                    ToGlibPtr::<*mut webkit2gtk::ffi::WebKitAuthenticationRequest>::to_glib_none(&request).0,
+                    ToGlibPtr::<*const webkit2gtk::ffi::WebKitCredential>::to_glib_none(&credential).0 as *mut _,
+                );
+            }
+        }
+        (PendingRequest::Credentials { request }, _) => request.cancel(),
+    }
+}
+
+/// Holds `pending`, asks the pane, and completes the request with the answer (or a cancel
+/// after the challenge timeout) back on the main thread.
+fn ask_user<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    manager: &std::sync::Arc<BrowserManager>,
+    ask: BrowserChallenge,
+    pending: PendingRequest,
+) {
+    use tauri::Emitter;
+
+    let id = ask.challenge_id.clone();
+    PENDING_REQUESTS.with_borrow_mut(|requests| requests.insert(id.clone(), pending));
+    manager.mark_load_answered(&ask.browser_id);
+    let runner = app.clone();
+    let closed = BrowserChallengeClosed { browser_id: ask.browser_id.clone(), challenge_id: id.clone() };
+    manager.wait_for_challenge_answer(&ask, move |answer| {
+        let _ = runner.emit(BROWSER_CHALLENGE_CLOSED_EVENT, &closed);
+        if let Err(error) = runner.run_on_main_thread(move || finish_challenge(&id, answer)) {
+            tracing::warn!(%error, "could not answer a browser challenge on the main thread");
+        }
+    });
+    if let Err(error) = app.emit(BROWSER_CHALLENGE_EVENT, &ask) {
+        tracing::warn!(%error, "could not show a browser challenge");
+    }
+}
+
+/// Reports the engine's own Back/Forward flags. Loading is left alone unless `idle_clears_loading`.
+fn report_history_flags(
+    guest: &webkit2gtk::WebView,
+    manager: &BrowserManager,
+    browser_id: &str,
+    idle_clears_loading: bool,
+) {
+    use webkit2gtk::WebViewExt;
+    if let Ok(state) = manager.update_navigation_state(
+        browser_id,
+        None,
+        None,
+        uri_change_loading(idle_clears_loading, guest.is_loading()),
+        Some(guest.can_go_back()),
+        Some(guest.can_go_forward()),
+        None,
+    ) {
+        manager.notify_state(&state);
+    }
+}
+
+/// The loading a URI change reports: `Some(false)` for a same-document move (no load running),
+/// else unchanged.
+fn uri_change_loading(idle_clears_loading: bool, engine_loading: bool) -> Option<bool> {
+    (idle_clears_loading && !engine_loading).then_some(false)
+}
+
+/// Moves the guest's own history one step. False when the engine has no entry that way.
+pub(crate) fn history_step(guest: &webkit2gtk::WebView, forward: bool) -> bool {
+    use webkit2gtk::WebViewExt;
+    let can_move = if forward { guest.can_go_forward() } else { guest.can_go_back() };
+    if can_move {
+        if forward {
+            guest.go_forward();
+        } else {
+            guest.go_back();
+        }
+    }
+    can_move
+}
+
+/// Load failures, certificate and HTTP auth challenges, and engine history flags.
+fn install_navigation_observers<R: tauri::Runtime>(
+    guest: &webkit2gtk::WebView,
+    app: &tauri::AppHandle<R>,
+    ctx: &BridgeInstallCtx,
+) {
+    use glib::translate::ToGlibPtr;
+    use webkit2gtk::{AuthenticationRequestExt, WebViewExt};
+
+    let (manager, browser_id) = (std::sync::Arc::clone(&ctx.manager), ctx.browser_id.clone());
+    guest.connect_load_failed(move |_, _, failing_uri, error| {
+        // The load ended (failed or cancelled), so a challenge it raised can no longer be
+        // answered; its waiter closes it.
+        manager.cancel_tab_challenges(&browser_id);
+        // SAFETY: the signal passes a live GError for the duration of the call.
+        let code = unsafe { (*ToGlibPtr::<*const glib::ffi::GError>::to_glib_none(error).0).code };
+        let Some(code) = map_webkitgtk_error(error.domain().as_str().as_str(), code) else {
+            return false;
+        };
+        // A load the page started that fails before it commits never reported its address.
+        if let Ok(state) = manager.fail_load(&browser_id, code, Some(failing_uri)) {
+            manager.notify_state(&state);
+        }
+        // Handled: the pane draws the error, so WebKit's own error page (a second load that
+        // would clear the code) is not loaded.
+        true
+    });
+
+    let (manager, browser_id, app_for_tls) = (std::sync::Arc::clone(&ctx.manager), ctx.browser_id.clone(), app.clone());
+    guest.connect_load_failed_with_tls_errors(move |guest, uri, certificate, _| {
+        if let Ok(state) = manager.fail_load(&browser_id, LoadErrorCode::Tls, Some(uri)) {
+            manager.notify_state(&state);
+        }
+        let host = challenge_host(uri);
+        let ask = BrowserChallenge {
+            browser_id: browser_id.clone(),
+            challenge_id: challenge_id(&browser_id),
+            kind: BrowserChallengeKind::Certificate,
+            host: host.clone(),
+            realm: None,
+            detail: None,
+        };
+        let pending = PendingRequest::Certificate {
+            guest: guest.clone(),
+            certificate: certificate.clone(),
+            host,
+            uri: uri.to_string(),
+        };
+        ask_user(&app_for_tls, &manager, ask, pending);
+        true
+    });
+
+    let (manager, browser_id, app_for_auth) = (std::sync::Arc::clone(&ctx.manager), ctx.browser_id.clone(), app.clone());
+    guest.connect_authenticate(move |_, request| {
+        use webkit2gtk::AuthenticationScheme;
+        if !matches!(
+            request.scheme(),
+            AuthenticationScheme::HttpBasic | AuthenticationScheme::HttpDigest | AuthenticationScheme::Ntlm | AuthenticationScheme::Default
+        ) {
+            // Client certificates, Negotiate and the rest keep WebKit's default handling.
+            return false;
+        }
+        let id = challenge_id(&browser_id);
+        // WebKit drops the request when its load ends (Stop, a new load); the waiter then
+        // closes the prompt. Fired by Ferryx's own cancel too, after the challenge was taken.
+        let (cancel_manager, cancelled_id) = (std::sync::Arc::clone(&manager), id.clone());
+        request.connect_cancelled(move |_| cancel_manager.cancel_challenge(&cancelled_id));
+        let ask = BrowserChallenge {
+            browser_id: browser_id.clone(),
+            challenge_id: id,
+            kind: BrowserChallengeKind::Credentials,
+            host: request.host().map(|host| host.to_string()).unwrap_or_default(),
+            realm: request.realm().map(|realm| realm.to_string()).filter(|realm| !realm.is_empty()),
+            detail: None,
+        };
+        ask_user(&app_for_auth, &manager, ask, PendingRequest::Credentials { request: request.clone() });
+        true
+    });
+
+    // The back-forward list's own changed signal has no binding; a URI change (which also
+    // covers pushState and fragments) and every load step are when it can change.
+    let (manager, browser_id) = (std::sync::Arc::clone(&ctx.manager), ctx.browser_id.clone());
+    // A URI change with no load running is a same-document move (Back onto a pushState entry),
+    // which sends no load-changed: it ends the loading a history dispatch set.
+    guest.connect_uri_notify(move |guest| report_history_flags(guest, &manager, &browser_id, true));
+    let (manager, browser_id) = (std::sync::Arc::clone(&ctx.manager), ctx.browser_id.clone());
+    guest.connect_load_changed(move |guest, _| report_history_flags(guest, &manager, &browser_id, false));
+}
+
 fn install_key_source<R: tauri::Runtime>(
     guest: &webkit2gtk::WebView,
     app: tauri::AppHandle<R>,
@@ -269,6 +510,7 @@ fn install_key_source<R: tauri::Runtime>(
         let finished = Rc::clone(&composing);
         context.connect_preedit_finished(move |_| finished.set(false));
     }
+    let (release_app, release_browser_id) = (app.clone(), browser_id.clone());
     guest.connect_key_press_event(move |_, event| {
         if composing.get() || event.is_modifier() {
             return glib::Propagation::Proceed;
@@ -289,6 +531,27 @@ fn install_key_source<R: tauri::Runtime>(
         );
         glib::Propagation::Stop
     });
+    // Releasing Control commits the Maho tab switcher: the app webview never sees the DOM keyup
+    // while the guest owns focus. The event still reaches the page.
+    guest.connect_key_release_event(move |_, event| {
+        if let Some(action) = control_release_action(*event.keyval()) {
+            let _ = release_app.emit(
+                crate::browser::BROWSER_SHORTCUT_REQUESTED_EVENT,
+                crate::browser::BrowserShortcutRequestedPayload {
+                    browser_id: release_browser_id.clone(),
+                    action: action.to_string(),
+                },
+            );
+        }
+        glib::Propagation::Proceed
+    });
+}
+
+/// The guest action for a key release: Control_L/Control_R give the switcher commit.
+pub(crate) fn control_release_action(keyval: u32) -> Option<&'static str> {
+    use gdk::keys::constants as k;
+    let key = gdk::keys::Key::from(keyval);
+    (key == k::Control_L || key == k::Control_R).then_some(crate::browser::bridge::keys::CONTROL_RELEASED_ACTION)
 }
 
 #[cfg(test)]
@@ -297,6 +560,22 @@ mod tests {
     use gdk::keys::constants as k;
     use gdk::ModifierType as M;
     use std::cell::RefCell;
+
+    #[test]
+    fn an_idle_uri_change_ends_a_same_document_history_move() {
+        assert_eq!(uri_change_loading(true, false), Some(false));
+        assert_eq!(uri_change_loading(true, true), None);
+        assert_eq!(uri_change_loading(false, false), None);
+    }
+
+    #[test]
+    fn only_a_control_release_commits_the_switcher() {
+        assert_eq!(control_release_action(*k::Control_L), Some("control-released"));
+        assert_eq!(control_release_action(*k::Control_R), Some("control-released"));
+        assert_eq!(control_release_action(*k::Tab), None);
+        assert_eq!(control_release_action(*k::Shift_L), None);
+        assert_eq!(control_release_action(*k::Alt_L), None);
+    }
 
     #[test]
     fn letters_digits_and_symbols_map_to_physical_keys() {
@@ -359,7 +638,7 @@ mod tests {
         assert_eq!(guest_key_action(*k::T, ctrl | shift), Some("tab-reopen-closed"));
         assert_eq!(guest_key_action(*k::l, ctrl | M::LOCK_MASK), Some("focus-address"));
         assert_eq!(guest_key_action(*k::plus, ctrl | shift), Some("zoom-in"));
-        assert_eq!(guest_key_action(*k::braceleft, ctrl | shift), Some("tab-previous"));
+        assert_eq!(guest_key_action(*k::braceleft, ctrl | shift), Some("tab-cycle-previous"));
         assert_eq!(guest_key_action(*k::Tab, ctrl), Some("tab-next"));
         assert_eq!(guest_key_action(*k::ISO_Left_Tab, ctrl | shift), Some("tab-previous"));
         assert_eq!(guest_key_action(*k::Page_Down, ctrl), Some("tab-next"));

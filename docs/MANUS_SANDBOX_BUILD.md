@@ -138,7 +138,7 @@ FFmpeg SDK is never linked — but do not copy the box's config back into the ch
 cd ~/src/ferryx/src-tauri
 cargo build --offline --no-default-features \
   --features hub-slack,hub-discord,hub-voice \
-  --bin ferryx-cli --bin ferryx-relay --bin ferryx-account -j6
+  --features server --bin ferryx-cli --bin ferryx-relay --bin ferryx-account -j6
 ```
 
 Output lands in `src-tauri/target/debug/`. Copy the three binaries somewhere durable before any

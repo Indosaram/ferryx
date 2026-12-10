@@ -271,6 +271,71 @@ pub fn agent_world_isolated(browser_id: &str) -> bool {
     is_engine_tab(browser_id)
 }
 
+/// Completes an observe with its frames and returns the frame list (unredacted).
+///
+/// The page script entered every same-origin frame itself. On a Chromium engine tab whose engine
+/// runs child sessions, the host then enters each frame of another origin in its own world
+/// (`cdp_automation::observe_frames`), adding its elements (refs `f<n>:`), its text section and
+/// its frame entry, which replaces the page's unentered entry for it. An engine that predates
+/// child sessions keeps the page's list, those frames marked `engine_update_required`. A system
+/// webview keeps the page's list as is: a frame of another origin is `frame_unsupported`.
+pub async fn complete_frames(
+    browser_id: &str,
+    observation: &mut super::observe::Observation,
+    text_chars: Option<u32>,
+) -> Vec<crate::browser::model::BrowserAutomationFrame> {
+    use super::limits::AutomationLimit;
+    let page_frames: Vec<_> = observation.frames.drain(..).map(super::observe::PageFrame::into_frame).collect();
+    if !is_engine_tab(browser_id) {
+        return page_frames;
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    {
+        let is_frame = |kind: &str| matches!(kind, "iframe" | "frame");
+        if !super::cdp_automation::frames_supported(browser_id) {
+            return page_frames
+                .into_iter()
+                .map(|mut frame| {
+                    if !frame.entered && is_frame(&frame.kind) {
+                        frame.reason = Some(AutomationLimit::EngineUpdateRequired);
+                    }
+                    frame
+                })
+                .collect();
+        }
+        let max = super::observe::MAX_OBSERVED_ELEMENTS.saturating_sub(observation.elements.len() as u32);
+        let chars = text_chars.map(|chars| chars.saturating_sub(observation.text.len() as u32).max(1));
+        match super::cdp_automation::observe_frames(browser_id, max, chars).await {
+            Ok(entered) => {
+                observation.elements.extend(entered.elements);
+                observation.truncated |= entered.truncated;
+                for section in entered.text {
+                    if !observation.text.is_empty() {
+                        observation.text.push('\n');
+                    }
+                    observation.text.push_str(&section);
+                }
+                // The host's inventory names every frame of another origin; the page's own
+                // unentered entries for them would list each twice.
+                page_frames
+                    .into_iter()
+                    .filter(|frame| frame.entered || !is_frame(&frame.kind))
+                    .chain(entered.frames)
+                    .collect()
+            }
+            Err(error) => {
+                tracing::warn!(%browser_id, %error, "the cross-origin frames of the page were not observed");
+                page_frames
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (text_chars, AutomationLimit::FrameUnsupported);
+        page_frames
+    }
+}
+
 /// Runs an element action addressed by ref, bound to the fingerprint its observe recorded.
 pub async fn act_element<R: tauri::Runtime>(
     app: &AppHandle<R>,
@@ -283,10 +348,48 @@ pub async fn act_element<R: tauri::Runtime>(
     if is_engine_tab(browser_id) {
         return super::cef_backend::act_element(browser_id, action, expect).await;
     }
+    // A system webview tab clicks and types with the platform's trusted input where its act
+    // uses it, as an engine tab does over CDP; otherwise (or for a covered element) the
+    // page-side action runs.
+    let page = WebviewPage { app, manager, browser_id };
+    let recheck = || super::service::recheck_act(browser_id);
+    if super::trusted_input::act_element(&page, action, expect, &recheck, &super::trusted_input::act_uses_trusted).await? {
+        return Ok(());
+    }
     let script = super::observe::act_script(action, expect, false)
         .ok_or_else(|| BrowserError::AutomationFailed("the action addresses no element".into()))?;
     super::service::recheck_act(browser_id)?;
     super::observe::parse_act(&eval(app, manager, browser_id, script).await?)
+}
+
+/// A system webview tab as the trusted element act sees it.
+struct WebviewPage<'a, R: tauri::Runtime> {
+    app: &'a AppHandle<R>,
+    manager: &'a BrowserManager,
+    browser_id: &'a str,
+}
+
+impl<R: tauri::Runtime> super::trusted_input::TrustedPage for WebviewPage<'_, R> {
+    async fn eval(&self, script: String) -> Result<String, BrowserError> {
+        eval(self.app, self.manager, self.browser_id, script).await
+    }
+
+    async fn dispatch(&self, step: super::trusted_input::Step) -> Result<(), BrowserError> {
+        dispatch_trusted(self.app, self.manager, self.browser_id, step).await
+    }
+}
+
+/// Dispatches one trusted input step to a system webview tab, after the act fence.
+pub async fn dispatch_trusted<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    browser_id: &str,
+    step: super::trusted_input::Step,
+) -> Result<(), BrowserError> {
+    let label = manager.get_webview_label(browser_id)?;
+    let webview = app.get_webview(&label).ok_or(BrowserError::WebviewNotFound(label))?;
+    super::service::recheck_act(browser_id)?;
+    super::trusted_input::dispatch(&webview, step).await
 }
 
 /// Runs the trusted-input form of an action that addresses no element, in an engine tab.
@@ -357,21 +460,138 @@ pub async fn upload_file<R: tauri::Runtime>(
     Ok((staged.file_name, byte_len, staged.sha256))
 }
 
-/// Dispatches trusted native input on a Chromium engine tab; refuses honestly on system webviews
-/// where synthetic DOM events cannot be trusted.
-pub async fn native_input(
+/// Dispatches trusted native input (`isTrusted === true`): over CDP on a Chromium engine tab,
+/// through the platform's own input path on a system webview tab (`trusted_input`). A path a
+/// platform cannot serve is refused with a typed `PlatformUnsupported`, never faked with DOM
+/// events.
+pub async fn native_input<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
     browser_id: &str,
     action: &BrowserNativeInputAction,
 ) -> Result<&'static str, BrowserError> {
+    use super::trusted_input::{click_step, Step};
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if is_engine_tab(browser_id) {
         super::cef_backend::native_input(browser_id, action).await?;
         return Ok("trusted");
     }
-    let _ = (browser_id, action);
-    Err(BrowserError::PlatformUnsupported(
-        "trusted native input requires a Chromium engine tab; use request_help to hand off to the user".into(),
-    ))
+    if !cfg!(any(target_os = "windows", target_os = "macos", target_os = "linux")) {
+        return Err(BrowserError::PlatformUnsupported(format!(
+            "{}; use request_help to hand off to the user",
+            super::trusted_input::UNSUPPORTED_REASON
+        )));
+    }
+    let step = match action {
+        BrowserNativeInputAction::Key { key } => Step::Key(crate::ipc::browser::parse_keypress(key)?),
+        BrowserNativeInputAction::Type { text } => {
+            // Typing goes wherever the focus is: never into a password field.
+            super::service::recheck_act(browser_id)?;
+            super::observe::parse_act(
+                &eval(app, manager, browser_id, super::observe::focused_credential_check_script().to_string()).await?,
+            )?;
+            Step::InsertText(text.clone())
+        }
+        BrowserNativeInputAction::Click { x, y, click_count } => click_step(x.as_f64(), y.as_f64(), *click_count)?,
+    };
+    dispatch_trusted(app, manager, browser_id, step).await?;
+    Ok("trusted")
+}
+
+/// One resolved end of a drag: an observed element (with the fingerprint its observe recorded,
+/// a frame-qualified ref included) or a viewport point in CSS pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DragEnd {
+    Element { reference: String, expect: String },
+    Point { x: f64, y: f64 },
+}
+
+/// The typed refusal of a tool a system webview tab has no equivalent for.
+fn system_webview_refusal() -> BrowserError {
+    BrowserError::AutomationUnsupported(super::limits::AutomationLimit::SystemWebview)
+}
+
+/// Drags from `from` to `to` with trusted pointer input on a Chromium engine tab, HTML5
+/// drag-and-drop included. A system webview has no trusted pointer input an agent may drive
+/// (synthetic DOM drag events are untrusted and most drop targets ignore them), so it is
+/// refused with the typed `system_webview` limit rather than faked.
+pub async fn drag(browser_id: &str, from: &DragEnd, to: &DragEnd) -> Result<(), BrowserError> {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if is_engine_tab(browser_id) {
+        let html5 = super::cdp_automation::drag(browser_id, from, to).await?;
+        tracing::debug!(%browser_id, html5, "agent drag dispatched");
+        return Ok(());
+    }
+    let _ = (browser_id, from, to);
+    Err(system_webview_refusal())
+}
+
+/// The tab's recent requests (`browser.network.list`), redacted; Chromium engine tabs only. A
+/// system webview exposes no request log: WKWebView and WebKitGTK have no network observer API
+/// for page loads, and WebView2's `WebResourceResponseReceived` is not wired here.
+pub async fn network_list(
+    browser_id: &str,
+    limit: Option<u32>,
+    clear: bool,
+) -> Result<serde_json::Value, BrowserError> {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if is_engine_tab(browser_id) {
+        let listing =
+            super::cdp_automation::network_list(browser_id, limit.map(|limit| limit as usize), clear).await?;
+        return serde_json::to_value(listing).map_err(|error| BrowserError::Internal(error.to_string()));
+    }
+    let _ = (browser_id, limit, clear);
+    Err(system_webview_refusal())
+}
+
+/// One logged response body (`browser.network.body`), capped and redacted; Chromium engine tabs
+/// only.
+pub async fn network_body(
+    browser_id: &str,
+    request_id: &str,
+    max_bytes: Option<u32>,
+) -> Result<serde_json::Value, BrowserError> {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if is_engine_tab(browser_id) {
+        let body =
+            super::cdp_automation::network_body(browser_id, request_id, max_bytes.map(|max| max as usize)).await?;
+        return serde_json::to_value(body).map_err(|error| BrowserError::Internal(error.to_string()));
+    }
+    let _ = (browser_id, request_id, max_bytes);
+    Err(system_webview_refusal())
+}
+
+/// A device emulation for `browser.viewport.set`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewportOverride {
+    pub width: u32,
+    pub height: u32,
+    /// `None` keeps the display's pixel ratio.
+    pub device_scale_factor: Option<f64>,
+    pub mobile: bool,
+    pub touch: bool,
+    pub user_agent: Option<String>,
+}
+
+/// Emulates a device in a Chromium engine tab. A system webview cannot override its layout
+/// viewport or pixel ratio without resizing the pane, so it is refused.
+pub async fn viewport_set(browser_id: &str, viewport: &ViewportOverride) -> Result<(), BrowserError> {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if is_engine_tab(browser_id) {
+        return super::cdp_automation::viewport_set(browser_id, viewport).await;
+    }
+    let _ = (browser_id, viewport);
+    Err(system_webview_refusal())
+}
+
+/// Ends a Chromium engine tab's device emulation.
+pub async fn viewport_reset(browser_id: &str) -> Result<(), BrowserError> {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if is_engine_tab(browser_id) {
+        return super::cdp_automation::viewport_reset(browser_id).await;
+    }
+    let _ = browser_id;
+    Err(system_webview_refusal())
 }
 
 #[cfg(test)]
@@ -818,13 +1038,93 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_input_on_non_engine_tab_returns_platform_unsupported() {
-        let err = native_input(
-            "non-engine-tab-id",
-            &BrowserNativeInputAction::Key { key: "Tab".into() },
+    async fn agent_inspection_ops_on_an_engine_tab_reach_the_engine_not_a_webview() {
+        use crate::ipc::browser::{
+            browser_get_dialogs, browser_set_dialog_policy, console_browser_session, cookies_browser_session,
+            storage_browser_session_extended, BrowserCookieParams, BrowserStorageParams,
+        };
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        let cdp = FakeCdp::start("page-inspect", |method, params| match method {
+            "Network.getCookies" => Reply::Ok(json!({ "cookies": [
+                { "name": "sid", "value": "httponly", "httpOnly": true, "domain": "fixture.test", "path": "/" }
+            ] })),
+            "Runtime.evaluate" => {
+                let expression = params["expression"].as_str().unwrap_or_default();
+                let value = if expression.contains("__FERRYX_BROWSER_CONSOLE__ ||") {
+                    json!(r#"[{"level":"error","text":"boom","atMs":1}]"#)
+                } else if expression.contains("__FERRYX_BROWSER_DIALOGS__ ||") {
+                    json!("[]")
+                } else if expression.contains("localStorage") {
+                    json!("v1")
+                } else {
+                    return Reply::Ok(json!({ "result": { "type": "undefined" } }));
+                };
+                Reply::Ok(json!({ "result": { "type": "string", "value": value } }))
+            }
+            _ => Reply::Ok(json!({})),
+        });
+        session(&manager, &cdp.tab);
+
+        let console = console_browser_session(app.handle(), &manager, &cdp.tab, false, false).await.unwrap();
+        assert_eq!((console.len(), console[0].text.as_str()), (1, "boom"));
+        let cookies = cookies_browser_session(
+            app.handle(),
+            &manager,
+            &cdp.tab,
+            BrowserCookieParams { action: "list", name: None, value: None, domain: None, path: None },
         )
         .await
-        .expect_err("non-engine tab must refuse trusted native input");
-        assert!(matches!(err, BrowserError::PlatformUnsupported(_)));
+        .unwrap();
+        assert_eq!((cookies[0].name.as_str(), cookies[0].value.as_str()), ("sid", "httponly"));
+        let stored = storage_browser_session_extended(
+            app.handle(),
+            &manager,
+            &cdp.tab,
+            BrowserStorageParams { kind: "local", action: "get", key: Some("k"), value: None, clear_all: false, url: None, domain: None },
+        )
+        .await
+        .unwrap();
+        assert!(stored.is_some());
+        browser_set_dialog_policy(app.handle(), &manager, &cdp.tab, "auto-accept").await.unwrap();
+        assert!(browser_get_dialogs(app.handle(), &manager, &cdp.tab).await.unwrap().is_empty());
+        // A bad cookie write is refused before the engine is asked anything.
+        let before = cdp.calls().len();
+        let refused = cookies_browser_session(
+            app.handle(),
+            &manager,
+            &cdp.tab,
+            BrowserCookieParams { action: "set", name: Some("a;b"), value: None, domain: None, path: None },
+        )
+        .await
+        .expect_err("a forbidden character");
+        assert_eq!(refused.code, IpcErrorCode::InvalidArgument);
+        assert_eq!(cdp.calls().len(), before);
+        assert!(cdp.methods().contains(&"Page.addScriptToEvaluateOnNewDocument".to_string()));
+    }
+
+    #[tokio::test]
+    async fn native_input_on_a_webview_tab_takes_the_platform_path_and_validates_first() {
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        // An unknown tab is refused before anything is dispatched.
+        let err = native_input(app.handle(), &manager, "no-such-tab", &BrowserNativeInputAction::Key { key: "Tab".into() })
+            .await
+            .expect_err("an unknown tab");
+        assert!(matches!(err, BrowserError::NotFound(_)), "{err:?}");
+        // A bad click or key is refused before the webview is looked up.
+        session(&manager, "webview-tab");
+        let bad_click = BrowserNativeInputAction::Click { x: serde_json::Number::from(-1), y: serde_json::Number::from(1), click_count: None };
+        let err = native_input(app.handle(), &manager, "webview-tab", &bad_click).await.expect_err("negative x");
+        assert!(matches!(err, BrowserError::AutomationFailed(_)), "{err:?}");
+        let err = native_input(app.handle(), &manager, "webview-tab", &BrowserNativeInputAction::Key { key: "Ctrl+".into() })
+            .await
+            .expect_err("no base key");
+        assert!(matches!(err, BrowserError::AutomationFailed(_)), "{err:?}");
+        // A valid step reaches the webview lookup (the mock app has no native webview).
+        let err = native_input(app.handle(), &manager, "webview-tab", &BrowserNativeInputAction::Key { key: "Tab".into() })
+            .await
+            .expect_err("the mock app has no webview");
+        assert!(matches!(err, BrowserError::WebviewNotFound(_)), "{err:?}");
     }
 }

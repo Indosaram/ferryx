@@ -29,7 +29,13 @@ use super::cdp_order::{
     leak_probe_outcome, parse_script_identifier, CdpBridgeCommand, CdpBridgeEvent,
     CdpBridgeLifecycle, ProbeOutcome, DISARM_BROKER_SCRIPT,
 };
-use super::{Attestation, BridgeInstallCtx, TrustedBridgeKind, TRUSTED_BROKER_SCRIPT};
+use super::{normalize_user_initiated_uri, Attestation, BridgeInstallCtx, TrustedBridgeKind, TRUSTED_BROKER_SCRIPT};
+use crate::browser::load_error::{
+    auth_header_realm, challenge_host, challenge_id, map_webview2_error, BrowserChallengeClosed,
+    BROWSER_CHALLENGE_CLOSED_EVENT,
+};
+use crate::browser::manager::BrowserManager;
+use crate::browser::model::{BrowserChallenge, BrowserChallengeAnswer, BrowserChallengeKind, BROWSER_CHALLENGE_EVENT};
 use crate::browser::security::BrowserError;
 use crate::browser::{BrowserShortcutRequestedPayload, BROWSER_SHORTCUT_REQUESTED_EVENT};
 use parking_lot::Mutex;
@@ -41,18 +47,27 @@ use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 use tauri::{Emitter, Manager};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2, ICoreWebView2Controller, COREWEBVIEW2_KEY_EVENT_KIND,
-    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
-    COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+    ICoreWebView2, ICoreWebView2BasicAuthenticationRequestedEventArgs, ICoreWebView2Controller,
+    ICoreWebView2Deferral, ICoreWebView2NavigationCompletedEventArgs2,
+    ICoreWebView2ServerCertificateErrorDetectedEventArgs, ICoreWebView2_10,
+    ICoreWebView2_14, COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_UP, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+    COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+    COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW,
+    COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL, COREWEBVIEW2_WEB_ERROR_STATUS,
 };
 use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
-    DevToolsProtocolEventReceivedEventHandler, ExecuteScriptCompletedHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler, BasicAuthenticationRequestedEventHandler,
+    CallDevToolsProtocolMethodCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
+    ExecuteScriptCompletedHandler, HistoryChangedEventHandler, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
+    ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
 };
-use windows::core::{BOOL, HSTRING, PWSTR};
+use windows::core::{Interface, BOOL, HSTRING, PWSTR};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetKeyState, VK_CONTROL, VK_LCONTROL, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RWIN, VK_SHIFT,
 };
 
 /// The isolated world name, shared with the broker and Page.addScriptToEvaluateOnNewDocument.
@@ -71,6 +86,11 @@ pub type CdpMessage = (&'static str, String);
 
 pub fn page_enable() -> CdpMessage {
     ("Page.enable", "{}".into())
+}
+
+/// Reloads the main frame bypassing the HTTP cache (the hard reload WebView2 has no API for).
+pub fn page_reload_ignore_cache() -> CdpMessage {
+    ("Page.reload", json!({ "ignoreCache": true }).to_string())
 }
 
 pub fn page_get_frame_tree() -> CdpMessage {
@@ -337,16 +357,24 @@ pub enum AcceleratorOutcome {
     Emit(&'static str),
     /// Auto-repeat of an app-chrome chord: mark handled, emit nothing (dedupe).
     Swallow,
+    /// Control released: emit the action but leave the event to the page (not handled).
+    Notify(&'static str),
 }
 
-/// Decides one AcceleratorKeyPressed event. Only KeyDown/SystemKeyDown count; a key that
-/// was already down (auto-repeat) is swallowed without a second emit.
+/// Decides one AcceleratorKeyPressed event. Chords count on KeyDown/SystemKeyDown only; a key
+/// that was already down (auto-repeat) is swallowed without a second emit. A Control key-up
+/// (WebView2 raises the event for releases too) notifies the tab switcher without consuming it.
 pub fn accelerator_outcome(
     kind: i32,
     was_key_down: bool,
     virtual_key: u32,
     mods: WinModifiers,
 ) -> AcceleratorOutcome {
+    let up = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP.0 || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_UP.0;
+    let control = [VK_CONTROL.0, VK_LCONTROL.0, VK_RCONTROL.0].map(u32::from).contains(&virtual_key);
+    if up && control {
+        return AcceleratorOutcome::Notify(crate::browser::bridge::keys::CONTROL_RELEASED_ACTION);
+    }
     let down = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN.0
         || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN.0;
     if !down || virtual_key == VK_PROCESSKEY {
@@ -356,15 +384,6 @@ pub fn accelerator_outcome(
         None => AcceleratorOutcome::Ignore,
         Some(_) if was_key_down => AcceleratorOutcome::Swallow,
         Some(action) => AcceleratorOutcome::Emit(action),
-    }
-}
-
-/// A native user-initiated URI in the form admit() compares against (tauri::Url
-/// normalization, http(s) only). Anything else is not worth recording.
-pub fn normalize_user_initiated_uri(uri: &str) -> Option<String> {
-    match tauri::Url::parse(uri) {
-        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => Some(parsed.to_string()),
-        _ => None,
     }
 }
 
@@ -397,13 +416,13 @@ pub(crate) fn forget_webview(label: &str) {
 // COM glue (UI thread only).
 // ---------------------------------------------------------------------------------------
 
-type Done<T> = Box<dyn FnOnce(T)>;
+pub(crate) type Done<T> = Box<dyn FnOnce(T)>;
 
 /// Shared single-use completion for one CDP call.
 type CdpDoneSlot = Rc<RefCell<Option<Done<Result<String, String>>>>>;
 
 /// Calls one CDP method; done gets the result JSON or an error string exactly once.
-fn cdp_call(core: &ICoreWebView2, message: CdpMessage, done: Done<Result<String, String>>) {
+pub(crate) fn cdp_call(core: &ICoreWebView2, message: CdpMessage, done: Done<Result<String, String>>) {
     let (method, params) = message;
     let slot: CdpDoneSlot = Rc::new(RefCell::new(Some(done)));
     let handler_slot = Rc::clone(&slot);
@@ -426,7 +445,7 @@ fn cdp_call(core: &ICoreWebView2, message: CdpMessage, done: Done<Result<String,
 }
 
 /// Runs CDP calls strictly one after another; stops at the first failure.
-fn cdp_chain(
+pub(crate) fn cdp_chain(
     core: ICoreWebView2,
     mut steps: VecDeque<(CdpMessage, Option<Done<String>>)>,
     finish: Done<Result<(), String>>,
@@ -750,6 +769,15 @@ fn register_accelerators<R: tauri::Runtime>(
         match accelerator_outcome(kind.0, status.WasKeyDown.as_bool(), virtual_key, read_modifiers()) {
             AcceleratorOutcome::Ignore => {}
             AcceleratorOutcome::Swallow => unsafe { args.SetHandled(true) }?,
+            AcceleratorOutcome::Notify(action) => {
+                let _ = app.emit(
+                    BROWSER_SHORTCUT_REQUESTED_EVENT,
+                    BrowserShortcutRequestedPayload {
+                        browser_id: browser_id.clone(),
+                        action: action.to_string(),
+                    },
+                );
+            }
             AcceleratorOutcome::Emit(action) => {
                 let _ = app.emit(
                     BROWSER_SHORTCUT_REQUESTED_EVENT,
@@ -811,6 +839,353 @@ fn register_user_initiated_observers(core: &ICoreWebView2, ctx: &BridgeInstallCt
     unsafe { core.add_NewWindowRequested(&new_window, &mut token) }
 }
 
+/// A WebView2 request held open (by its deferral) until the user answers it.
+enum PendingRequest {
+    Certificate {
+        args: ICoreWebView2ServerCertificateErrorDetectedEventArgs,
+        deferral: ICoreWebView2Deferral,
+    },
+    Credentials {
+        args: ICoreWebView2BasicAuthenticationRequestedEventArgs,
+        deferral: ICoreWebView2Deferral,
+    },
+}
+
+thread_local! {
+    /// Requests waiting for the user, by challenge id. UI thread only: the COM objects never
+    /// leave it, only the id and the answer cross threads.
+    static PENDING_REQUESTS: RefCell<HashMap<String, PendingRequest>> = RefCell::new(HashMap::new());
+}
+
+/// Completes challenge `id` with the user's answer. UI thread.
+fn finish_challenge(id: &str, answer: BrowserChallengeAnswer) {
+    let Some(pending) = PENDING_REQUESTS.with_borrow_mut(|pending| pending.remove(id)) else {
+        return;
+    };
+    let (answered, deferral) = match pending {
+        PendingRequest::Certificate { args, deferral } => {
+            // ALWAYS_ALLOW lasts for this WebView2 session and this certificate only.
+            let action = if answer == BrowserChallengeAnswer::Proceed {
+                COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW
+            } else {
+                COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL
+            };
+            (unsafe { args.SetAction(action) }, deferral)
+        }
+        PendingRequest::Credentials { args, deferral } => {
+            let answered = match answer {
+                BrowserChallengeAnswer::Credentials { username, password } => (|| unsafe {
+                    let response = args.Response()?;
+                    response.SetUserName(&HSTRING::from(username.as_str()))?;
+                    response.SetPassword(&HSTRING::from(password.as_str()))
+                })(),
+                // The server's 401 page stands.
+                BrowserChallengeAnswer::Proceed | BrowserChallengeAnswer::Cancel => unsafe { args.SetCancel(true) },
+            };
+            (answered, deferral)
+        }
+    };
+    if let Err(error) = answered {
+        tracing::warn!(%error, "could not apply the browser challenge answer");
+    }
+    if let Err(error) = unsafe { deferral.Complete() } {
+        tracing::warn!(%error, "could not resume the challenged browser request");
+    }
+}
+
+/// Holds `pending`, asks the pane, and completes the request with the answer (or a cancel
+/// after the challenge timeout) back on the UI thread.
+fn ask_user<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    ask: BrowserChallenge,
+    pending: PendingRequest,
+) {
+    let id = ask.challenge_id.clone();
+    PENDING_REQUESTS.with_borrow_mut(|requests| requests.insert(id.clone(), pending));
+    manager.mark_load_answered(&ask.browser_id);
+    let runner = app.clone();
+    let closed = BrowserChallengeClosed { browser_id: ask.browser_id.clone(), challenge_id: id.clone() };
+    manager.wait_for_challenge_answer(&ask, move |answer| {
+        let _ = runner.emit(BROWSER_CHALLENGE_CLOSED_EVENT, &closed);
+        if let Err(error) = runner.run_on_main_thread(move || finish_challenge(&id, answer)) {
+            tracing::warn!(%error, "could not answer a browser challenge on the UI thread");
+        }
+    });
+    if let Err(error) = app.emit(BROWSER_CHALLENGE_EVENT, &ask) {
+        tracing::warn!(%error, "could not show a browser challenge");
+    }
+}
+
+/// Whether a SourceChanged ends the tab's loading: only a same-document move with no main-frame
+/// navigation in flight. A pushState during a running load (or by the old page just after the
+/// user started a new one) must leave that load, and the URL it is heading for, alone.
+fn source_change_clears_loading(new_document: bool, navigations_in_flight: usize) -> bool {
+    !new_document && navigations_in_flight == 0
+}
+
+/// Main-frame navigations between NavigationStarting and NavigationCompleted, by navigation id
+/// (a redirect keeps its id), each with the address it is heading for (a redirect's start brings
+/// the new one). Only navigations that will report a completion count: one a
+/// NavigationStarting handler cancelled (wry cancels external-scheme links, blocked targets and
+/// downloads) may never complete, and one in a process that died never will.
+#[derive(Default)]
+struct NavigationsInFlight(HashMap<u64, String>);
+
+impl NavigationsInFlight {
+    /// A redirect starts again under its navigation's id, so a cancelled start also ends a
+    /// navigation already in flight under that id.
+    fn started(&mut self, id: u64, uri: String, cancelled: bool) {
+        if cancelled {
+            self.0.remove(&id);
+        } else {
+            self.0.insert(id, uri);
+        }
+    }
+
+    /// Ends navigation `id` and hands back the address it was loading. NavigationCompleted names
+    /// no address, and a failed page-started load never committed one to the session.
+    fn completed(&mut self, id: u64) -> Option<String> {
+        self.0.remove(&id)
+    }
+
+    /// A browser or page renderer exit ends every running main-frame navigation; a GPU,
+    /// utility or iframe process exit, or an unresponsive renderer, leaves them running.
+    fn process_failed(&mut self, kind: COREWEBVIEW2_PROCESS_FAILED_KIND) {
+        if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+            || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+        {
+            self.0.clear();
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+fn history_flags(core: &ICoreWebView2) -> windows::core::Result<(bool, bool)> {
+    let mut back = BOOL::default();
+    let mut forward = BOOL::default();
+    unsafe { core.CanGoBack(&mut back) }?;
+    unsafe { core.CanGoForward(&mut forward) }?;
+    Ok((back.as_bool(), forward.as_bool()))
+}
+
+/// Moves the guest's own history one step. False when the engine has no entry that way.
+pub(crate) fn history_step(platform: &tauri::webview::PlatformWebview, forward: bool) -> Result<bool, String> {
+    (|| -> windows::core::Result<bool> {
+        let core = unsafe { platform.controller().CoreWebView2() }?;
+        let (back, ahead) = history_flags(&core)?;
+        let can_move = if forward { ahead } else { back };
+        if can_move {
+            unsafe { if forward { core.GoForward() } else { core.GoBack() } }?;
+        }
+        Ok(can_move)
+    })()
+    .map_err(|error| error.to_string())
+}
+
+/// Starts a cache-bypassing reload; `on_error` hears any failure, now or from the CDP reply.
+pub(crate) fn hard_reload(platform: &tauri::webview::PlatformWebview, on_error: Box<dyn FnOnce(String) + Send>) {
+    match unsafe { platform.controller().CoreWebView2() } {
+        Ok(core) => cdp_call(
+            &core,
+            page_reload_ignore_cache(),
+            Box::new(move |result| {
+                if let Err(error) = result {
+                    on_error(error);
+                }
+            }),
+        ),
+        Err(error) => on_error(error.to_string()),
+    }
+}
+
+/// Load failures, certificate and HTTP auth challenges, and engine history flags.
+fn register_navigation_observers<R: tauri::Runtime>(
+    core: &ICoreWebView2,
+    app: &tauri::AppHandle<R>,
+    ctx: &BridgeInstallCtx,
+) -> windows::core::Result<()> {
+    let manager = Arc::clone(&ctx.manager);
+    let browser_id = ctx.browser_id.clone();
+    // Main-frame navigations that will still report a completion. UI thread only, like every
+    // handler here.
+    let in_flight: Rc<RefCell<NavigationsInFlight>> = Rc::default();
+    let starting_in_flight = Rc::clone(&in_flight);
+    let starting = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut id = 0u64;
+        unsafe { args.NavigationId(&mut id) }?;
+        // wry's handler runs first and may already have cancelled this navigation.
+        let mut cancelled = BOOL::default();
+        unsafe { args.Cancel(&mut cancelled) }?;
+        let mut uri = PWSTR::null();
+        unsafe { args.Uri(&mut uri) }?;
+        starting_in_flight.borrow_mut().started(id, take_pwstr(uri), cancelled.as_bool());
+        Ok(())
+    }));
+    let mut token = 0i64;
+    unsafe { core.add_NavigationStarting(&starting, &mut token) }?;
+
+    let failed_in_flight = Rc::clone(&in_flight);
+    let process_failed = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+        unsafe { args.ProcessFailedKind(&mut kind) }?;
+        failed_in_flight.borrow_mut().process_failed(kind);
+        Ok(())
+    }));
+    let mut token = 0i64;
+    unsafe { core.add_ProcessFailed(&process_failed, &mut token) }?;
+
+    let completed_in_flight = Rc::clone(&in_flight);
+    let completed = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut id = 0u64;
+        unsafe { args.NavigationId(&mut id) }?;
+        let failed_uri = completed_in_flight.borrow_mut().completed(id);
+        let mut success = BOOL::default();
+        unsafe { args.IsSuccess(&mut success) }?;
+        if success.as_bool() {
+            return Ok(());
+        }
+        // The load ended (failed, stopped or superseded), so a challenge it raised can no
+        // longer be answered; its waiter closes it.
+        manager.cancel_tab_challenges(&browser_id);
+        let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+        unsafe { args.WebErrorStatus(&mut status) }?;
+        // An HTTP error page the server sent also completes with IsSuccess false.
+        let http_status = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>().ok().and_then(|args| {
+            let mut code = 0i32;
+            unsafe { args.HttpStatusCode(&mut code) }.ok().map(|()| code)
+        });
+        if let Some(code) = map_webview2_error(status.0, http_status) {
+            if let Ok(state) = manager.fail_load(&browser_id, code, failed_uri.as_deref()) {
+                manager.notify_state(&state);
+            }
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    unsafe { core.add_NavigationCompleted(&completed, &mut token) }?;
+
+    // Same-document entries (pushState, fragments) never reach the shadow history, so the
+    // engine's flags own Back/Forward. Loading is left alone: this can fire mid-load.
+    let manager = Arc::clone(&ctx.manager);
+    let browser_id = ctx.browser_id.clone();
+    let history = HistoryChangedEventHandler::create(Box::new(move |sender, _| {
+        let Some(core) = sender else {
+            return Ok(());
+        };
+        let (back, forward) = history_flags(&core)?;
+        if let Ok(state) =
+            manager.update_navigation_state(&browser_id, None, None, None, Some(back), Some(forward), None)
+        {
+            manager.notify_state(&state);
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    unsafe { core.add_HistoryChanged(&history, &mut token) }?;
+
+    // A same-document move (Back onto a pushState entry, a fragment) raises no ContentLoading
+    // or NavigationCompleted, so the loading a history dispatch set is cleared here, unless a
+    // real navigation is still in flight (a pushState while the next document loads).
+    let manager = Arc::clone(&ctx.manager);
+    let browser_id = ctx.browser_id.clone();
+    let source = SourceChangedEventHandler::create(Box::new(move |sender, args| {
+        let (Some(core), Some(args)) = (sender, args) else {
+            return Ok(());
+        };
+        let mut new_document = BOOL::default();
+        unsafe { args.IsNewDocument(&mut new_document) }?;
+        if !source_change_clears_loading(new_document.as_bool(), in_flight.borrow().len()) {
+            return Ok(());
+        }
+        let mut uri = PWSTR::null();
+        unsafe { core.Source(&mut uri) }?;
+        let url = Some(take_pwstr(uri)).filter(|url| !url.is_empty());
+        if let Ok(state) = manager.update_navigation_state(&browser_id, url, None, Some(false), None, None, None) {
+            manager.notify_state(&state);
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    unsafe { core.add_SourceChanged(&source, &mut token) }?;
+
+    match core.cast::<ICoreWebView2_14>() {
+        Ok(core) => {
+            let manager = Arc::clone(&ctx.manager);
+            let browser_id = ctx.browser_id.clone();
+            let app = app.clone();
+            let certificate = ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut uri = PWSTR::null();
+                unsafe { args.RequestUri(&mut uri) }?;
+                let uri = take_pwstr(uri);
+                let deferral = unsafe { args.GetDeferral() }?;
+                let ask = BrowserChallenge {
+                    browser_id: browser_id.clone(),
+                    challenge_id: challenge_id(&browser_id),
+                    kind: BrowserChallengeKind::Certificate,
+                    host: challenge_host(&uri),
+                    realm: None,
+                    detail: None,
+                };
+                ask_user(&app, &manager, ask, PendingRequest::Certificate { args, deferral });
+                Ok(())
+            }));
+            let mut token = 0i64;
+            unsafe { core.add_ServerCertificateErrorDetected(&certificate, &mut token) }?;
+        }
+        Err(error) => tracing::warn!(browser_id = %ctx.browser_id, %error, "this WebView2 runtime reports no certificate errors; they show as load errors"),
+    }
+
+    match core.cast::<ICoreWebView2_10>() {
+        Ok(core) => {
+            let manager = Arc::clone(&ctx.manager);
+            let browser_id = ctx.browser_id.clone();
+            let app = app.clone();
+            let credentials = BasicAuthenticationRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut uri = PWSTR::null();
+                unsafe { args.Uri(&mut uri) }?;
+                let uri = take_pwstr(uri);
+                let mut header = PWSTR::null();
+                unsafe { args.Challenge(&mut header) }?;
+                let header = take_pwstr(header);
+                let deferral = unsafe { args.GetDeferral() }?;
+                let ask = BrowserChallenge {
+                    browser_id: browser_id.clone(),
+                    challenge_id: challenge_id(&browser_id),
+                    kind: BrowserChallengeKind::Credentials,
+                    host: challenge_host(&uri),
+                    realm: auth_header_realm(&header),
+                    detail: None,
+                };
+                ask_user(&app, &manager, ask, PendingRequest::Credentials { args, deferral });
+                Ok(())
+            }));
+            let mut token = 0i64;
+            unsafe { core.add_BasicAuthenticationRequested(&credentials, &mut token) }?;
+        }
+        Err(error) => tracing::warn!(browser_id = %ctx.browser_id, %error, "this WebView2 runtime has no HTTP auth event; WebView2 keeps its own prompt"),
+    }
+    Ok(())
+}
+
 fn install_on_ui_thread<R: tauri::Runtime>(
     controller: ICoreWebView2Controller,
     app: tauri::AppHandle<R>,
@@ -825,6 +1200,9 @@ fn install_on_ui_thread<R: tauri::Runtime>(
         }
     };
     // Independent of CDP: native shortcuts and user-initiated attestation.
+    if let Err(error) = register_navigation_observers(&core, &app, &installed.ctx) {
+        tracing::warn!(browser_id = %browser_id, %error, "navigation observer registration failed; load errors stay generic");
+    }
     if let Err(error) = register_accelerators(&controller, app, browser_id.clone()) {
         tracing::warn!(browser_id = %browser_id, %error, "AcceleratorKeyPressed registration failed");
     }
@@ -855,6 +1233,45 @@ pub(crate) fn install<R: tauri::Runtime>(
         WORLDS.lock().remove(&label);
     }
     TrustedBridgeKind::Unavailable
+}
+
+/// A page-world new-document script (no `worldName`), for [`add_page_document_start_script`].
+pub fn add_page_script(source: &str) -> CdpMessage {
+    ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": source }).to_string())
+}
+
+/// Adds `script` to the page world of every later document over CDP. `done` hears the CDP
+/// completion. Order relative to the guest bridge: wry registers its initialization script with
+/// `AddScriptToExecuteOnDocumentCreated` while it builds the webview, so it is registered first,
+/// but neither WebView2 nor CDP documents how scripts from the two APIs interleave when a
+/// document starts. The policy script and the guest bridge each create
+/// `__FERRYX_DIALOG_STATE__` if it is missing and reuse it otherwise, so either order leaves the
+/// policy in force.
+pub(crate) fn add_page_document_start_script<R: tauri::Runtime>(
+    webview: &tauri::Webview<R>,
+    script: String,
+    done: super::DocumentStartDone,
+) -> Result<(), BrowserError> {
+    webview
+        .with_webview(move |platform| match unsafe { platform.controller().CoreWebView2() } {
+            Ok(core) => cdp_call(
+                &core,
+                add_page_script(&script),
+                Box::new(move |result| {
+                    done(
+                        result
+                            .and_then(|json| {
+                                parse_script_identifier(&json).map(|_| ()).ok_or_else(|| {
+                                    "Page.addScriptToEvaluateOnNewDocument returned no identifier".to_string()
+                                })
+                            })
+                            .map_err(BrowserError::AutomationFailed),
+                    )
+                }),
+            ),
+            Err(error) => done(Err(BrowserError::AutomationFailed(error.to_string()))),
+        })
+        .map_err(|error| BrowserError::AutomationFailed(error.to_string()))
 }
 
 /// Runtime.evaluate in the tracked main-frame ferryx-bridge context.
@@ -912,7 +1329,8 @@ mod tests {
 
     const KEY_DOWN: i32 = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN.0;
     const SYSTEM_KEY_DOWN: i32 = COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN.0;
-    const KEY_UP: i32 = 1;
+    const KEY_UP: i32 = COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP.0;
+    const SYSTEM_KEY_UP: i32 = COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_UP.0;
     const CTRL: WinModifiers = WinModifiers { ctrl: true, alt: false, shift: false, win: false };
     const ALT: WinModifiers = WinModifiers { ctrl: false, alt: true, shift: false, win: false };
 
@@ -965,6 +1383,17 @@ mod tests {
             AcceleratorOutcome::Emit("workspace-select-1")
         );
         assert_eq!(accelerator_outcome(KEY_UP, false, 0x57, CTRL), AcceleratorOutcome::Ignore);
+        // Releasing Control (generic, left or right; plain or system key-up) commits the switcher
+        // and is never consumed; pressing it is not a chord.
+        for vk in [0x11, 0xA2, 0xA3] {
+            for up in [KEY_UP, SYSTEM_KEY_UP] {
+                assert_eq!(
+                    accelerator_outcome(up, false, vk, WinModifiers::default()),
+                    AcceleratorOutcome::Notify("control-released")
+                );
+            }
+            assert_eq!(accelerator_outcome(KEY_DOWN, false, vk, CTRL), AcceleratorOutcome::Ignore);
+        }
         assert_eq!(accelerator_outcome(3, false, 0x31, ALT), AcceleratorOutcome::Ignore);
         assert_eq!(accelerator_outcome(KEY_DOWN, false, VK_PROCESSKEY, CTRL), AcceleratorOutcome::Ignore);
         assert_eq!(accelerator_outcome(KEY_DOWN, false, 0x41, CTRL), AcceleratorOutcome::Ignore);
@@ -973,6 +1402,14 @@ mod tests {
 
     #[test]
     fn cdp_builders_produce_the_documented_messages() {
+        let (method, params) = page_reload_ignore_cache();
+        assert_eq!(method, "Page.reload");
+        assert_eq!(serde_json::from_str::<Value>(&params).unwrap(), json!({ "ignoreCache": true }));
+
+        let (method, params) = add_page_script("SRC");
+        assert_eq!(method, "Page.addScriptToEvaluateOnNewDocument");
+        assert_eq!(serde_json::from_str::<Value>(&params).unwrap(), json!({ "source": "SRC" }));
+
         let (method, params) = add_broker_script("SRC");
         assert_eq!(method, "Page.addScriptToEvaluateOnNewDocument");
         let value: Value = serde_json::from_str(&params).unwrap();
@@ -1141,12 +1578,62 @@ mod tests {
         assert_eq!(accept_binding_call("not json", &[9]), None);
     }
 
+    /// N2: a same-document URL change ends loading only when no real navigation is running.
     #[test]
-    fn user_initiated_uris_are_normalized_like_admit() {
-        assert_eq!(normalize_user_initiated_uri("https://Example.com").as_deref(), Some("https://example.com/"));
-        assert_eq!(normalize_user_initiated_uri("http://e.com/a?b=1").as_deref(), Some("http://e.com/a?b=1"));
-        assert_eq!(normalize_user_initiated_uri("about:blank"), None);
-        assert_eq!(normalize_user_initiated_uri("javascript:alert(1)"), None);
-        assert_eq!(normalize_user_initiated_uri("not a url"), None);
+    fn source_change_clears_loading_only_with_no_navigation_in_flight() {
+        assert!(source_change_clears_loading(false, 0), "Back onto a pushState entry");
+        assert!(!source_change_clears_loading(false, 1), "pushState while a document loads");
+        assert!(!source_change_clears_loading(false, 2));
+        assert!(!source_change_clears_loading(true, 0), "a new document reports its own load");
+        assert!(!source_change_clears_loading(true, 1));
+    }
+
+    /// R2: a navigation wry already cancelled, or one whose process died, never holds the tab's
+    /// same-document loading clear back, so Back onto a pushState entry still ends loading.
+    #[test]
+    fn only_navigations_that_will_complete_stay_in_flight() {
+        let mut in_flight = NavigationsInFlight::default();
+        in_flight.started(1, "https://a.test/".into(), true);
+        assert_eq!(in_flight.len(), 0, "a cancelled navigation raises no completion");
+        assert!(source_change_clears_loading(false, in_flight.len()));
+
+        in_flight.started(2, "https://a.test/".into(), false);
+        in_flight.started(3, "https://b.test/".into(), false);
+        in_flight.completed(2);
+        assert_eq!(in_flight.len(), 1);
+        in_flight.process_failed(COREWEBVIEW2_PROCESS_FAILED_KIND(6)); // GPU process
+        in_flight.process_failed(COREWEBVIEW2_PROCESS_FAILED_KIND(3)); // iframe renderer
+        assert_eq!(in_flight.len(), 1, "the page's navigation is still running");
+        in_flight.process_failed(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED);
+        assert_eq!(in_flight.len(), 0);
+
+        in_flight.started(4, "https://c.test/".into(), false);
+        in_flight.process_failed(COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED);
+        assert!(source_change_clears_loading(false, in_flight.len()));
+    }
+
+    /// R4 defect 2: a redirect reuses its navigation's id; when the redirect is cancelled, the
+    /// navigation raises no completion, so its id leaves the in-flight set.
+    #[test]
+    fn a_cancelled_redirect_ends_its_navigation() {
+        let mut in_flight = NavigationsInFlight::default();
+        in_flight.started(7, "https://a.test/".into(), false);
+        in_flight.started(7, "https://b.test/".into(), true);
+        assert_eq!(in_flight.len(), 0);
+        assert!(source_change_clears_loading(false, in_flight.len()));
+    }
+
+    /// A failed navigation hands back the address it was loading, after any redirect, so Retry
+    /// loads that address and not the page the tab still shows.
+    #[test]
+    fn a_completed_navigation_hands_back_the_address_it_was_loading() {
+        let mut in_flight = NavigationsInFlight::default();
+        in_flight.started(9, "https://link.test/".into(), false);
+        in_flight.started(9, "https://redirected.test/".into(), false);
+        assert_eq!(in_flight.completed(9).as_deref(), Some("https://redirected.test/"));
+        assert_eq!(in_flight.completed(9), None, "one completion per navigation");
+        in_flight.started(10, "https://gone.test/".into(), false);
+        in_flight.process_failed(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED);
+        assert_eq!(in_flight.completed(10), None);
     }
 }

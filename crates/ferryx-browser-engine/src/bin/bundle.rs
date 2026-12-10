@@ -29,7 +29,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(target_os = "macos")]
 fn bundle(output: &std::path::Path, release: bool) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     use cef::build_util::mac::{build_bundle, bundle as bundle_app, BundleInfo};
-    let version = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
+    // CFBundleVersion is numeric only, so the `-ferryx.N` engine build suffix stays out of it.
+    let mut version = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
+    version.pre = semver::Prerelease::EMPTY;
     let info = BundleInfo::new("ferryx_engine", "app.ferryx.browser-engine", "Ferryx Browser Engine", "English", version);
     let app = if release {
         // cef's build_bundle always builds debug binaries; a release bundle builds them here.

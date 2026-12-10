@@ -386,10 +386,23 @@ export function TerminalPane({
     // Lazy restore: only the pane the user is looking at may start its shell. A hidden tab
     // stays asleep until it becomes active, so restoring a workspace spawns nothing unseen.
     const confirmedAgentExit = isAgentSession && isRecoveryExited && session.backendSessionId === null;
-    if (!active || splitIntent || !isExited || isPending || isRecoveryBlocked || (isRecoveryExited && !confirmedAgentExit) || isSshSession || !(isSessionSleeping(session.id) || isRemoteGone || confirmedAgentExit) || isSessionAutoResumeHeld(session.id)) return;
+    // The daemon answered, more than once, that it holds no such session: the daemon that owned it
+    // is gone (a machine crash or power loss with no pre-boot proof, e.g. a save without an epoch).
+    // That is the same fact the pre-boot restore acts on, so the pane takes the same path: the
+    // focused shell starts again in its cwd, instead of sitting "exited" until the user notices.
+    // An affirmative exit (the shell itself ended) is not this and stays exited.
+    const confirmedShellAbsent = !isAgentSession && isRecoveryExited && session.backendSessionId === null &&
+      session.backendUnavailableReason === "absent";
+    const restartable = confirmedAgentExit || confirmedShellAbsent;
+    if (!active || splitIntent || !isExited || isPending || isRecoveryBlocked || (isRecoveryExited && !restartable) || isSshSession || !(isSessionSleeping(session.id) || isRemoteGone || restartable) || isSessionAutoResumeHeld(session.id)) return;
     const key = `${session.id}:${session.backendSessionId ?? "none"}`;
     if (autoResumeKeyRef.current === key) return;
-    if (isAgentSession) {
+    // An agent pane whose conversation was never captured has nothing to resume. Leaving it
+    // dead lost the pane after a crash; it gets its shell back in the same cwd instead (the agent
+    // label goes, because no conversation can come back with it). A pane that does hold a
+    // conversation but cannot resume it right now (a conflict, a pending claim) is left alone.
+    const nothingToResume = !session.providerSession && !session.agentSessionId;
+    if (isAgentSession && !(nothingToResume && !affordance.canReconnect)) {
       if (!affordance.canReconnect || !onReconnect) return;
       autoResumeKeyRef.current = key;
       setPendingLocal(true);
@@ -408,7 +421,7 @@ export function TerminalPane({
       .then(() => setSessionSleeping(session.id, false))
       .catch((error) => setReplacementError(toIpcError(error).message))
       .finally(() => setPendingLocal(false));
-  }, [active, affordance.canReconnect, canReplaceShell, isAgentSession, isExited, isPending, isRecoveryBlocked, isRecoveryExited, isRemoteGone, isSshSession, onOpenNewShell, onReconnect, session.backendSessionId, session.id, session.reconnectLifecycle]);
+  }, [active, affordance.canReconnect, canReplaceShell, isAgentSession, isExited, isPending, isRecoveryBlocked, isRecoveryExited, isRemoteGone, isSshSession, onOpenNewShell, onReconnect, session.agentSessionId, session.backendSessionId, session.backendUnavailableReason, session.id, session.providerSession, session.reconnectLifecycle]);
 
   const splitStatusShown = Boolean(splitIntent && session.reconnectLifecycle !== "idle");
   const [graceElapsed, setGraceElapsed] = useState(false);
@@ -438,7 +451,11 @@ export function TerminalPane({
     return () => clearInterval(timer);
   }, [outageStartedAt, statusBarHidden]);
   const outageElapsed = outageStartedAt === null ? null : formatOutageDuration(now - outageStartedAt);
-  const statusBarShown = (splitStatusShown || isExited || isSuspended) && !statusBarHidden;
+  // The setup command of a new worktree was typed into this shell; nothing reports when it ends,
+  // so the note stays until the user dismisses it or another state takes the bar.
+  const [setupNoteDismissed, setSetupNoteDismissed] = useState(false);
+  const setupNoteShown = Boolean(session.setupCommand) && !setupNoteDismissed && !splitStatusShown && !isExited && !isSuspended;
+  const statusBarShown = (splitStatusShown || isExited || isSuspended || setupNoteShown) && !statusBarHidden;
   useLayoutEffect(() => {
     const bar = statusBarRef.current;
     if (!statusBarShown || !bar) {
@@ -456,7 +473,7 @@ export function TerminalPane({
     return () => {
       observer.disconnect();
     };
-  }, [statusBarShown, splitStatusShown, isExited, isSuspended]);
+  }, [statusBarShown, splitStatusShown, isExited, isSuspended, setupNoteShown]);
 
   const hasOnReconnect = Boolean(onReconnect);
   const hasOnOpenNewShell = Boolean(onOpenNewShell);
@@ -638,6 +655,28 @@ export function TerminalPane({
                 </div>
               </>
             ) : null}
+          </div>
+        </div>
+      ) : null}
+      {setupNoteShown ? (
+        <div
+          role="status"
+          ref={statusBarRef}
+          data-testid="worktree-setup-note"
+          data-pane-status-bar="docked"
+          className="absolute inset-x-0 bottom-0 z-20 border-t border-border bg-card px-3 py-1.5 text-left"
+        >
+          <div className="flex min-w-0 items-center gap-x-2.5">
+            <h2 className="shrink-0 whitespace-nowrap text-[12px] font-medium text-foreground">Setup running</h2>
+            <code className="min-w-0 truncate text-[12px] text-muted-foreground">{session.setupCommand}</code>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="ml-auto h-7 shrink-0 text-[11px]"
+              onClick={() => setSetupNoteDismissed(true)}
+            >
+              Dismiss
+            </Button>
           </div>
         </div>
       ) : null}

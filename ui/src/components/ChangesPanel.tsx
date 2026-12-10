@@ -1,20 +1,40 @@
-import { Columns2, GitCommitHorizontal, RefreshCw, Rows2, Upload } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Bot, Columns2, GitCommitHorizontal, MessageSquare, Pencil, Plus, RefreshCw, Rows2, Trash2, Upload } from "lucide-react";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { cn } from "../lib/cn";
+import { agentDisplayNameForType, normalizeTerminalTitle } from "../lib/agentTitle";
+import {
+  addNote,
+  clearNotes,
+  deleteNote,
+  formatDiffNotes,
+  MAX_NOTE_EXCERPT_LINES,
+  updateNoteBody,
+  useDiffNotes,
+  type DiffNote,
+  type DiffNoteDraft,
+} from "../lib/diffNotes";
 import { highlightLines } from "../lib/previewHighlight";
+import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
+import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
+import { HAND_OFF_AGENT } from "../lib/supervisorPanel/prLane";
+import { staticTabLabel } from "../lib/tabTitle";
 import {
   commitWorktree,
+  deliverToAgent,
   getWorktreeDiff,
   getChangesStatus,
   pushWorktree,
+  spawnAgent,
   stageWorktreePaths,
   toIpcError,
   unstageWorktreePaths,
   type ChangesTarget,
   type GitDiffScope,
 } from "../lib/tauri";
-import type { DirtyFile, StructuredIpcError, WorktreeIdentity } from "../lib/types";
+import { isTerminalTab, type DirtyFile, type StructuredIpcError, type WorktreeIdentity } from "../lib/types";
+import { listWorkspaceSnapshots } from "../state/workspaceSnapshotCache";
+import { normalizeWorktreePath } from "./sidebar/sidebarSupervisor";
 import { SegmentedControl } from "./ui/SegmentedControl";
 
 export type ChangesPanelProps = {
@@ -48,6 +68,36 @@ type DiffRow = {
 };
 
 type DiffViewMode = "unified" | "split";
+
+function isNoteable(row: DiffRow): boolean {
+  return row.kind === "add" || row.kind === "del" || row.kind === "ctx";
+}
+
+function rowSide(row: DiffRow): DiffNote["side"] {
+  return row.kind === "del" ? "old" : "new";
+}
+
+function rowLine(row: DiffRow): number | null {
+  return rowSide(row) === "old" ? row.oldLine : row.newLine;
+}
+
+/** A note draft for the selected rows: old side only when every row is a removal. */
+function noteDraftForRows(filePath: string, picked: readonly DiffRow[]): DiffNoteDraft {
+  const side: DiffNote["side"] = picked.every((row) => row.kind === "del") ? "old" : "new";
+  const lines = picked
+    .map((row) => (side === "old" ? row.oldLine : row.newLine))
+    .filter((line): line is number => line !== null);
+  return {
+    filePath,
+    side,
+    startLine: Math.min(...lines),
+    endLine: Math.max(...lines),
+    lineText: picked.slice(0, MAX_NOTE_EXCERPT_LINES).map((row) => row.text).join("\n"),
+    body: "",
+  };
+}
+
+const CROSS_FILE_RANGE_MESSAGE = "A note range must stay within one file. Click a row in this file to start a new note.";
 
 /** Splits `git status --porcelain` rows into the unstaged and staged sides. */
 export function groupChanges(files: readonly DirtyFile[]): Record<ChangeGroup, ChangeEntry[]> {
@@ -377,6 +427,7 @@ export function ChangesPanel({ workspaceId, worktree, worktreePath, active = tru
         </div>
 
         <ChangesDiffView
+          worktreePath={worktreePath}
           selection={selection}
           mode={mode}
           onModeChange={setMode}
@@ -398,6 +449,7 @@ export function ChangesPanel({ workspaceId, worktree, worktreePath, active = tru
 }
 
 type ChangesDiffViewProps = {
+  worktreePath: string;
   selection: Selection | null;
   mode: DiffViewMode;
   onModeChange: (mode: DiffViewMode) => void;
@@ -407,6 +459,7 @@ type ChangesDiffViewProps = {
 };
 
 const ChangesDiffView = memo(function ChangesDiffView({
+  worktreePath,
   selection,
   mode,
   onModeChange,
@@ -417,6 +470,55 @@ const ChangesDiffView = memo(function ChangesDiffView({
   const rows = useMemo(() => (patch ? parseUnifiedDiff(patch) : []), [patch]);
   const split = useMemo(() => (mode === "split" ? splitRows(rows) : []), [mode, rows]);
   const highlighted = useMemo(() => (patch ? highlightLines(patch, "diff") : null), [patch]);
+  const notes = useDiffNotes(worktreePath);
+  const filePath = selection?.path ?? null;
+  // The shift-click anchor outlives file switches so a range across two files can be refused.
+  const [anchor, setAnchor] = useState<{ filePath: string; index: number } | null>(null);
+  const [composer, setComposer] = useState<{ draft: DiffNoteDraft; afterIndex: number } | null>(null);
+  const [noteError, setNoteError] = useState<string | null>(null);
+  const notedLines = useMemo(() => {
+    const keys = new Set<string>();
+    for (const note of notes) {
+      if (note.filePath !== filePath) continue;
+      for (let line = note.startLine; line <= note.endLine; line++) keys.add(`${note.side}:${line}`);
+    }
+    return keys;
+  }, [filePath, notes]);
+  const isNoted = (row: DiffRow) => isNoteable(row) && notedLines.has(`${rowSide(row)}:${rowLine(row)}`);
+
+  const startNote = (row: DiffRow, extend: boolean) => {
+    if (!filePath) return;
+    setNoteError(null);
+    if (extend && anchor) {
+      if (anchor.filePath !== filePath) {
+        setComposer(null);
+        setNoteError(CROSS_FILE_RANGE_MESSAGE);
+        return;
+      }
+      const low = Math.min(anchor.index, row.index);
+      const high = Math.max(anchor.index, row.index);
+      const picked = rows.filter((candidate) => isNoteable(candidate) && candidate.index >= low && candidate.index <= high);
+      setComposer({ draft: noteDraftForRows(filePath, picked), afterIndex: high });
+      return;
+    }
+    setAnchor({ filePath, index: row.index });
+    setComposer({ draft: noteDraftForRows(filePath, [row]), afterIndex: row.index });
+  };
+
+  const composerFor = (index: number | undefined) =>
+    composer && composer.draft.filePath === filePath && composer.afterIndex === index ? (
+      <div className="border-y border-border bg-muted/30 px-3 py-2 font-sans">
+        <NoteEditor
+          label={`Note on ${noteLocation(composer.draft)}`}
+          initialBody=""
+          onSave={(body) => {
+            addNote(worktreePath, { ...composer.draft, body });
+            setComposer(null);
+          }}
+          onCancel={() => setComposer(null)}
+        />
+      </div>
+    ) : null;
 
   return (
     <div className="flex min-w-0 flex-1 flex-col">
@@ -440,7 +542,11 @@ const ChangesDiffView = memo(function ChangesDiffView({
           ]}
         />
       </div>
+      <DiffNotesBar worktreePath={worktreePath} notes={notes} />
       <div data-testid="changes-diff" data-mode={mode} className="min-h-0 flex-1 overflow-auto font-mono text-xs leading-5 scrollbar-sleek">
+        {noteError ? (
+          <div role="alert" data-testid="diff-note-error" className="px-3 py-1.5 font-sans text-destructive">{noteError}</div>
+        ) : null}
         {diffError ? (
           <div role="alert" data-error-code={diffError.code} className="px-3 py-2 text-destructive">{errorText(diffError)}</div>
         ) : !selection ? null : rows.length === 0 && patch !== null ? (
@@ -452,28 +558,36 @@ const ChangesDiffView = memo(function ChangesDiffView({
         ) : mode === "unified" ? (
           <div className="min-w-max py-1">
             {rows.map((row) => (
-              <div key={row.index} data-testid="diff-row" data-kind={row.kind} className={cn("flex", ROW_TONE[row.kind], GUTTER_TONE[row.kind])}>
-                <span aria-hidden className="w-10 shrink-0 select-none pr-1 text-right text-muted-foreground/70 tabular-nums">{row.oldLine ?? ""}</span>
-                <span aria-hidden className="w-10 shrink-0 select-none pr-2 text-right text-muted-foreground/70 tabular-nums">{row.newLine ?? ""}</span>
-                <DiffText row={row} html={highlighted?.[row.index]} />
-              </div>
+              <Fragment key={row.index}>
+                <div data-testid="diff-row" data-kind={row.kind} data-noted={isNoted(row) || undefined} className={cn("group flex", ROW_TONE[row.kind], GUTTER_TONE[row.kind])}>
+                  <NoteGutter row={row} noted={isNoted(row)} onAdd={startNote} />
+                  <span aria-hidden className="w-10 shrink-0 select-none pr-1 text-right text-muted-foreground/70 tabular-nums">{row.oldLine ?? ""}</span>
+                  <span aria-hidden className="w-10 shrink-0 select-none pr-2 text-right text-muted-foreground/70 tabular-nums">{row.newLine ?? ""}</span>
+                  <DiffText row={row} html={highlighted?.[row.index]} />
+                </div>
+                {composerFor(row.index)}
+              </Fragment>
             ))}
           </div>
         ) : (
           <div className="py-1">
-            {split.map((pair, i) =>
-              pair.full ? (
-                <div key={i} data-testid="diff-row" data-kind={pair.full.kind} className={cn("flex", ROW_TONE[pair.full.kind])}>
-                  <span className="w-10 shrink-0" />
-                  <DiffText row={pair.full} html={highlighted?.[pair.full.index]} />
-                </div>
-              ) : (
-                <div key={i} className="grid grid-cols-2">
-                  <SplitCell row={pair.left} line={pair.left?.oldLine ?? null} html={pair.left ? highlighted?.[pair.left.index] : undefined} />
-                  <SplitCell row={pair.right} line={pair.right?.newLine ?? null} html={pair.right ? highlighted?.[pair.right.index] : undefined} />
-                </div>
-              ),
-            )}
+            {split.map((pair, i) => (
+              <Fragment key={i}>
+                {pair.full ? (
+                  <div data-testid="diff-row" data-kind={pair.full.kind} className={cn("flex", ROW_TONE[pair.full.kind])}>
+                    <span className="w-14 shrink-0" />
+                    <DiffText row={pair.full} html={highlighted?.[pair.full.index]} />
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2">
+                    <SplitCell row={pair.left} line={pair.left?.oldLine ?? null} html={pair.left ? highlighted?.[pair.left.index] : undefined} noted={pair.left ? isNoted(pair.left) : false} onAdd={startNote} />
+                    <SplitCell row={pair.right} line={pair.right?.newLine ?? null} html={pair.right ? highlighted?.[pair.right.index] : undefined} noted={pair.right ? isNoted(pair.right) : false} onAdd={startNote} />
+                  </div>
+                )}
+                {composerFor(pair.right?.index ?? pair.left?.index ?? pair.full?.index)}
+                {pair.left && pair.right && pair.left !== pair.right ? composerFor(pair.left.index) : null}
+              </Fragment>
+            ))}
           </div>
         )}
       </div>
@@ -572,12 +686,265 @@ function DiffText({ row, html }: { row: DiffRow; html: string | undefined }) {
   );
 }
 
-function SplitCell({ row, line, html }: { row: DiffRow | null; line: number | null; html: string | undefined }) {
+type SplitCellProps = {
+  row: DiffRow | null;
+  line: number | null;
+  html: string | undefined;
+  noted: boolean;
+  onAdd: (row: DiffRow, extend: boolean) => void;
+};
+
+function SplitCell({ row, line, html, noted, onAdd }: SplitCellProps) {
   if (!row) return <div className="min-w-0 bg-muted/20" />;
   return (
-    <div data-testid="diff-row" data-kind={row.kind} className={cn("flex min-w-0 overflow-hidden", ROW_TONE[row.kind], GUTTER_TONE[row.kind])}>
+    <div data-testid="diff-row" data-kind={row.kind} data-noted={noted || undefined} className={cn("group flex min-w-0 overflow-hidden", ROW_TONE[row.kind], GUTTER_TONE[row.kind])}>
+      <NoteGutter row={row} noted={noted} onAdd={onAdd} />
       <span aria-hidden className="w-10 shrink-0 select-none pr-2 text-right text-muted-foreground/70 tabular-nums">{line ?? ""}</span>
       <DiffText row={row} html={html} />
     </div>
+  );
+}
+
+function noteLocation(note: Pick<DiffNote, "filePath" | "side" | "startLine" | "endLine">): string {
+  const lines = note.startLine === note.endLine ? `${note.startLine}` : `${note.startLine}-${note.endLine}`;
+  return `${note.filePath}:${lines} (${note.side})`;
+}
+
+/** The "+" that opens a note on a row (shift-click extends from the last clicked row) and the saved-note marker. */
+function NoteGutter({ row, noted, onAdd }: { row: DiffRow; noted: boolean; onAdd: (row: DiffRow, extend: boolean) => void }) {
+  if (!isNoteable(row)) return <span className="w-4 shrink-0" />;
+  return (
+    <span className="relative flex w-4 shrink-0 items-center justify-center">
+      {noted ? <MessageSquare data-testid="diff-note-marker" aria-label="Has note" className="size-3 text-amber-500 group-hover:invisible" /> : null}
+      <button
+        type="button"
+        aria-label={`Add note on ${rowSide(row)} line ${rowLine(row)}`}
+        title="Add note (shift-click to extend a range)"
+        onClick={(event) => onAdd(row, event.shiftKey)}
+        className="absolute inset-0 flex items-center justify-center rounded-sm bg-primary text-primary-foreground opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none"
+      >
+        <Plus className="size-3" />
+      </button>
+    </span>
+  );
+}
+
+function NoteEditor({
+  label,
+  initialBody,
+  onSave,
+  onCancel,
+}: {
+  label: string;
+  initialBody: string;
+  onSave: (body: string) => void;
+  onCancel: () => void;
+}) {
+  const [body, setBody] = useState(initialBody);
+  const blank = body.trim().length === 0;
+  const save = () => {
+    if (!blank) onSave(body.trim());
+  };
+  return (
+    <div className="flex flex-col gap-1.5">
+      <span className="font-mono text-[10px] text-muted-foreground">{label}</span>
+      <textarea
+        autoFocus
+        value={body}
+        onChange={(event) => setBody(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+            event.preventDefault();
+            save();
+          } else if (event.key === "Escape") {
+            event.preventDefault();
+            onCancel();
+          }
+        }}
+        aria-label="Note"
+        placeholder="Leave a note for the agent"
+        rows={2}
+        className="min-h-[2.5rem] w-full resize-y rounded-md border border-input bg-background px-2 py-1 text-xs outline-none placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring"
+      />
+      <div className="flex justify-end gap-1">
+        <button type="button" onClick={onCancel} className="h-6 rounded-md border border-input px-2 text-xs hover:bg-accent">
+          Cancel
+        </button>
+        <button
+          type="button"
+          onClick={save}
+          disabled={blank}
+          className="h-6 rounded-md bg-primary px-2 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:pointer-events-none disabled:opacity-50"
+        >
+          Save
+        </button>
+      </div>
+    </div>
+  );
+}
+
+const AGENT_NOTES_PREFIX = "Review notes on this worktree's diff:\n\n";
+
+type AgentTarget = { backendSessionId: string; title: string };
+
+/**
+ * Live agent panes in this worktree, read from every local workspace store snapshot at send
+ * time: a session with a real (non-standby) backend id and a detected agent type. SSH and paired
+ * workspaces are skipped, because a delivery goes to this machine's daemon. Titles are the pane's
+ * live terminal title, else its tab label, else the agent's name.
+ */
+function liveAgentTargets(worktreePath: string): AgentTarget[] {
+  const targets: AgentTarget[] = [];
+  const wanted = normalizeWorktreePath(worktreePath);
+  for (const [workspaceId, state] of listWorkspaceSnapshots()) {
+    if (isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId)) continue;
+    const tabLabels = new Map<string, string>();
+    for (const tab of state.layout.tabs) {
+      if (!isTerminalTab(tab)) continue;
+      const leafSessions = Object.values(state.layout.layoutsByTabId[tab.id]?.sessionIdsByLeafId ?? {});
+      for (const sessionId of [tab.sessionId, ...leafSessions]) {
+        if (!tabLabels.has(sessionId)) tabLabels.set(sessionId, staticTabLabel(tab));
+      }
+    }
+    for (const [sessionId, session] of Object.entries(state.sessions)) {
+      const backendSessionId = session.backendSessionId;
+      if (!session.worktreePath || normalizeWorktreePath(session.worktreePath) !== wanted) continue;
+      if (!backendSessionId || isStandbyBackendSessionId(backendSessionId)) continue;
+      if (!session.agentType || session.lifecycle === "exited" || session.lifecycle === "failed") continue;
+      const liveTitle = normalizeTerminalTitle(state.activityBySessionId?.[sessionId]?.title ?? "");
+      const title = liveTitle || tabLabels.get(sessionId) || agentDisplayNameForType(session.agentType) || session.agentType;
+      targets.push({ backendSessionId, title });
+    }
+  }
+  return targets;
+}
+
+/** Every note on this worktree, across files, with edit and delete. The header row holds the bar's actions. */
+function DiffNotesBar({ worktreePath, notes }: { worktreePath: string; notes: readonly DiffNote[] }) {
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+  const [picker, setPicker] = useState<AgentTarget[] | null>(null);
+  const [sendError, setSendError] = useState<StructuredIpcError | null>(null);
+  // One request id per (target, text): a retry of the same send reuses it so the daemon
+  // deduplicates it; a changed note or another target is a new send.
+  const attempt = useRef<{ key: string; requestId: string } | null>(null);
+
+  const send = async (target: AgentTarget | null) => {
+    if (sending) return;
+    const text = AGENT_NOTES_PREFIX + formatDiffNotes(notes);
+    const key = `${target?.backendSessionId ?? "spawn"}\u0000${text}`;
+    if (attempt.current?.key !== key) attempt.current = { key, requestId: crypto.randomUUID() };
+    const { requestId } = attempt.current;
+    setPicker(null);
+    setSending(true);
+    setSendError(null);
+    try {
+      if (target) {
+        const { delivery } = await deliverToAgent({ sessionId: target.backendSessionId, text, requestId });
+        // `notReady` typed nothing: keep the notes and the request id so "Send" can be retried.
+        if (delivery.stage === "notReady") {
+          setSendError({ code: delivery.code, message: "The agent is busy, try again when it is idle.", details: {} });
+          return;
+        }
+      } else {
+        // A spawn reply names the new pane and has no stage: resolving means the pane opened.
+        await spawnAgent({ agent: HAND_OFF_AGENT, cwd: worktreePath, prompt: text, requestId });
+      }
+      attempt.current = null;
+      clearNotes(worktreePath);
+    } catch (error) {
+      setSendError(toIpcError(error));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const sendToAgent = () => {
+    const targets = liveAgentTargets(worktreePath);
+    if (targets.length > 1) {
+      setSendError(null);
+      setPicker(targets);
+      return;
+    }
+    void send(targets[0] ?? null);
+  };
+
+  if (notes.length === 0) return null;
+  return (
+    <section aria-label="Notes" data-testid="diff-notes-bar" className="max-h-48 shrink-0 overflow-y-auto border-b border-border bg-muted/20 px-3 py-1.5 text-xs scrollbar-sleek">
+      <div className="flex h-6 items-center gap-2">
+        <h3 className="flex-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Notes ({notes.length})</h3>
+        <button
+          type="button"
+          onClick={sendToAgent}
+          disabled={sending}
+          className="inline-flex h-6 items-center gap-1 rounded-md bg-primary px-2 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:pointer-events-none disabled:opacity-50"
+        >
+          <Bot className="size-3.5" />
+          {sending ? "Sending..." : "Send to agent"}
+        </button>
+      </div>
+      {picker ? (
+        <div role="group" aria-label="Choose an agent" className="mb-1 flex flex-wrap items-center gap-1 rounded border border-border bg-background px-2 py-1">
+          <span className="text-[11px] text-muted-foreground">Several agents run in this worktree:</span>
+          {picker.map((target) => (
+            <button
+              key={target.backendSessionId}
+              type="button"
+              onClick={() => void send(target)}
+              className="h-6 max-w-56 truncate rounded-md border border-input px-2 text-xs hover:bg-accent"
+            >
+              {target.title}
+            </button>
+          ))}
+          <button type="button" onClick={() => setPicker(null)} className="h-6 rounded-md px-2 text-xs text-muted-foreground hover:bg-accent">
+            Cancel
+          </button>
+        </div>
+      ) : null}
+      {sendError ? (
+        <div role="alert" data-testid="diff-notes-send-error" data-error-code={sendError.code} className="mb-1 rounded border border-destructive/40 bg-destructive/10 px-2 py-1 text-destructive">
+          Not sent ({sendError.code}): {sendError.message}
+        </div>
+      ) : null}
+      <ul className="m-0 list-none p-0">
+        {notes.map((note) => (
+          <li key={note.id} data-testid="diff-note" className="py-1">
+            {editingId === note.id ? (
+              <NoteEditor
+                label={`Note on ${noteLocation(note)}`}
+                initialBody={note.body}
+                onSave={(body) => {
+                  updateNoteBody(worktreePath, note.id, body);
+                  setEditingId(null);
+                }}
+                onCancel={() => setEditingId(null)}
+              />
+            ) : (
+              <div className="flex items-start gap-2">
+                <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{noteLocation(note)}</span>
+                <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{note.body}</span>
+                <button
+                  type="button"
+                  aria-label={`Edit note on ${noteLocation(note)}`}
+                  onClick={() => setEditingId(note.id)}
+                  className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                >
+                  <Pencil className="size-3" />
+                </button>
+                <button
+                  type="button"
+                  aria-label={`Delete note on ${noteLocation(note)}`}
+                  onClick={() => deleteNote(worktreePath, note.id)}
+                  className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-destructive"
+                >
+                  <Trash2 className="size-3" />
+                </button>
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }

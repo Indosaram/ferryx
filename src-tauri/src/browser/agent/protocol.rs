@@ -207,7 +207,10 @@ pub enum ApprovalKind {
     },
     OriginGrant {
         controller: ControllerId,
+        /// Canonical grant target: an exact origin, `https://*.<domain>:<port>` or `*`.
         origin: String,
+        /// How wide `origin` is; the approval card warns for domain and all-sites grants.
+        breadth: super::grants::GrantBreadth,
         scopes: Vec<super::catalog::GrantScope>,
     },
     FileCapability {
@@ -229,6 +232,9 @@ pub enum ApprovalResolution {
     ApproveOnce,
     /// Requires the separate explicit persistence checkbox (off by default).
     ApprovePersistent,
+    /// A native capability (focus, tab activate) kept for the controller's current session:
+    /// it ends when the controller is revoked or pairs again. Refused for every other kind.
+    ApproveForSession,
     Deny,
     Expired,
 }

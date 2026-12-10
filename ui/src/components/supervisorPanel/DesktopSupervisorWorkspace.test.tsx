@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
+import type { WorkItem } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import { DesktopSupervisorWorkspace } from "./DesktopSupervisorWorkspace";
 
@@ -88,6 +89,54 @@ describe("DesktopSupervisorWorkspace", () => {
       fireEvent.click(toggle);
     });
     expect(actions.converse).toHaveBeenCalledWith(expect.stringContaining("retrying upstream server errors"), []);
+  });
+
+  it("lists every supervisor goal in Work with its origin, state and what done means", () => {
+    const work: WorkItem[] = [
+      {
+        goalId: "goal-owner",
+        title: "Write result.txt",
+        runState: "running",
+        origin: "owner",
+        doneMeans: ["result.txt contains READY", "the verifier exits 0"],
+        detail: null,
+        updatedAtMs: NOW,
+      },
+      {
+        goalId: "goal-cron",
+        title: "Fix cron nightly",
+        runState: "awaiting_owner",
+        origin: "cron",
+        doneMeans: ["the job's next run succeeds"],
+        detail: "CRON_PUBLISH_APPROVAL: approve the rerun",
+        updatedAtMs: NOW - 60_000,
+      },
+    ];
+    render(<DesktopSupervisorWorkspace snapshot={{ ...panelSnapshotFixture, work }} actions={actionsMock()} nowMs={NOW} />);
+
+    const section = screen.getByRole("region", { name: "Work" });
+    const rows = within(section).getAllByTestId("work-row");
+    expect(rows.map((row) => row.dataset.origin)).toEqual(["owner", "cron"]);
+    expect(rows[0]).toHaveTextContent("Write result.txt");
+    expect(rows[0]).toHaveTextContent("You · Running");
+    expect(within(rows[0]).getByRole("list", { name: "Done means for Write result.txt" }).textContent).toBe(
+      "result.txt contains READYthe verifier exits 0",
+    );
+    expect(rows[1]).toHaveTextContent("Cron · Needs you");
+    expect(rows[1]).toHaveTextContent("CRON_PUBLISH_APPROVAL: approve the rerun");
+    expect(within(rows[1]).getByRole("img", { name: "Needs you" })).toBeInTheDocument();
+    expect(within(rows[1]).getByRole("listitem")).toHaveTextContent("the job's next run succeeds");
+    // Work sits above In progress.
+    const inProgress = screen.getByRole("region", { name: "In progress" });
+    expect(section.compareDocumentPosition(inProgress) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("renders an older hub's snapshot without a work list and without the Work section", () => {
+    expect(panelSnapshotFixture).not.toHaveProperty("work");
+    render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} />);
+    expect(screen.getByRole("region", { name: "In progress" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Work" })).not.toBeInTheDocument();
+    expect(screen.queryAllByTestId("work-row")).toHaveLength(0);
   });
 
   it("opens the unified Speaking pixel call surface from Call supervisor", () => {

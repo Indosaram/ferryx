@@ -4,7 +4,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use rusqlite::Connection;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 
 /// Schema version written by the original table set, before the onboarding migration.
 const BASE_SCHEMA_VERSION: u32 = 1;
@@ -16,6 +16,9 @@ const ONBOARDING_SCHEMA_VERSION: u32 = 2;
 const SUPERVISOR_LEASE_SCHEMA_VERSION: u32 = 3;
 
 const CONTINUITY_SCHEMA_VERSION: u32 = 4;
+
+/// Schema version written by the browser sync migration (ciphertext blobs, change feed, devices).
+const BROWSER_SYNC_SCHEMA_VERSION: u32 = 5;
 
 /// Dedicated lock file that serializes database initialization inside an account dir.
 pub const INIT_LOCK_FILENAME: &str = "account-store.init.lock";
@@ -269,6 +272,9 @@ pub fn init_schema(conn: &mut Connection, read_only: bool) -> Result<(), String>
     if user_version < CONTINUITY_SCHEMA_VERSION && !read_only {
         migrate_to_v4(conn)?;
     }
+    if user_version < BROWSER_SYNC_SCHEMA_VERSION && !read_only {
+        migrate_to_v5(conn)?;
+    }
 
     Ok(())
 }
@@ -394,6 +400,51 @@ fn migrate_to_v4(conn: &mut Connection) -> Result<(), String> {
         .map_err(|error| format!("Failed to commit v4 continuity migration: {error}"))
 }
 
+/// Additive browser sync migration. The service stores only ciphertext it cannot read: one row
+/// per (account, collection, record id) with a client-chosen version for optimistic concurrency,
+/// and a per-account sequence that orders the change feed. Every table cascades from `users`, so
+/// deleting an account deletes its sync data.
+fn migrate_to_v5(conn: &mut Connection) -> Result<(), String> {
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("Failed to begin v5 migration transaction: {error}"))?;
+    tx.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS sync_accounts (
+            user_id TEXT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+            key_id TEXT,
+            seq INTEGER NOT NULL DEFAULT 0,
+            used_bytes INTEGER NOT NULL DEFAULT 0,
+            record_count INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS sync_records (
+            user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+            collection TEXT NOT NULL,
+            record_id TEXT NOT NULL,
+            version INTEGER NOT NULL CHECK (version > 0),
+            seq INTEGER NOT NULL,
+            ciphertext BLOB NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, collection, record_id)
+        );
+        CREATE INDEX IF NOT EXISTS sync_records_feed ON sync_records(user_id, seq);
+        CREATE TABLE IF NOT EXISTS sync_devices (
+            user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+            device_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            last_seen_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, device_id)
+        );
+        "#,
+    )
+    .map_err(|error| format!("Failed to apply v5 browser sync migration: {error}"))?;
+    tx.pragma_update(None, "user_version", BROWSER_SYNC_SCHEMA_VERSION)
+        .map_err(|error| format!("Failed to set user_version to {BROWSER_SYNC_SCHEMA_VERSION}: {error}"))?;
+    tx.commit()
+        .map_err(|error| format!("Failed to commit v5 browser sync migration: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,7 +484,7 @@ mod tests {
             }
             init_schema(&mut conn, false).unwrap();
             init_schema(&mut conn, false).unwrap();
-            assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0)).unwrap(), 4);
+            assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0)).unwrap(), CURRENT_SCHEMA_VERSION);
             assert_eq!(conn.query_row("SELECT count(*) FROM continuity_pointers", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
             let expected_users = if version == 0 { 0 } else { 1 };
             assert_eq!(conn.query_row("SELECT count(*) FROM users", [], |row| row.get::<_, i64>(0)).unwrap(), expected_users);
@@ -454,6 +505,48 @@ mod tests {
             init_schema(&mut conn, false).unwrap();
             assert!(super::super::codec::table_exists(&conn, "continuity_pointers").unwrap());
         }
+    }
+
+    #[test]
+    fn browser_sync_migration_from_v4_keeps_users_and_cascades_on_account_delete() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users (user_id TEXT PRIMARY KEY, email TEXT NOT NULL, created_at INTEGER NOT NULL);
+             CREATE TABLE enrollment_codes (code_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                account_origin TEXT NOT NULL, expires_at INTEGER NOT NULL);
+             INSERT INTO users VALUES ('u', 'u@test.local', 1);
+             PRAGMA user_version = 1;",
+        ).unwrap();
+        migrate_to_v2(&mut conn).unwrap();
+        migrate_to_v3(&mut conn).unwrap();
+        migrate_to_v4(&mut conn).unwrap();
+        init_schema(&mut conn, false).unwrap();
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0)).unwrap(), 5);
+        assert_eq!(conn.query_row("SELECT count(*) FROM users", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+        conn.execute_batch(
+            "INSERT INTO sync_accounts (user_id, key_id, seq) VALUES ('u', 'k', 1);
+             INSERT INTO sync_records VALUES ('u', 'bookmarks', 'r', 1, 1, x'00', 1);
+             INSERT INTO sync_devices VALUES ('u', 'd', 'Mac', 1, 1);
+             DELETE FROM users WHERE user_id = 'u';",
+        ).unwrap();
+        for table in ["sync_accounts", "sync_records", "sync_devices"] {
+            let count: i64 = conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+            assert_eq!(count, 0, "{table} must cascade from users");
+        }
+    }
+
+    #[test]
+    fn browser_sync_migration_is_skipped_on_a_v4_standby() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_schema(&mut conn, true).unwrap();
+        migrate_to_v3(&mut conn).unwrap();
+        migrate_to_v4(&mut conn).unwrap();
+        init_schema(&mut conn, true).unwrap();
+        assert!(!super::super::codec::table_exists(&conn, "sync_records").unwrap());
+        init_schema(&mut conn, false).unwrap();
+        assert!(super::super::codec::table_exists(&conn, "sync_records").unwrap());
     }
 
     fn run_probe(lock_path: &Path, want: &str) -> String {

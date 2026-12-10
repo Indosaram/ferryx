@@ -26,7 +26,6 @@ import { MahoPinnedSection } from "./MahoPinnedSection";
 import { MahoSidebarFooter } from "./MahoSidebarFooter";
 import { MahoSidebarTopBar } from "./MahoSidebarTopBar";
 import { MahoTodayList } from "./MahoTodayList";
-import { MahoUrlPill } from "./MahoUrlPill";
 import {
   FAVORITE_LIMIT_MESSAGE,
   applyMahoDrop,
@@ -43,9 +42,15 @@ const toastMocks = vi.hoisted(() => ({
   info: vi.fn(),
 }));
 
+import { browserAgentAttachments, onBrowserAgentAction } from "../../../lib/browserAgentAttach";
 vi.mock("sonner", () => ({ toast: toastMocks, Toaster: () => null }));
-const lifecycleMock = vi.hoisted(() => ({ close: vi.fn(), create: vi.fn() }));
-vi.mock("../../../lib/browserTauri", () => ({ closeBrowser: lifecycleMock.close, createBrowser: lifecycleMock.create }));
+const lifecycleMock = vi.hoisted(() => ({ close: vi.fn(), create: vi.fn(), ensure: vi.fn() }));
+vi.mock("../../../lib/browserTauri", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../lib/browserTauri")>()),
+  closeBrowser: lifecycleMock.close,
+  createBrowser: lifecycleMock.create,
+  ensureBrowser: lifecycleMock.ensure,
+}));
 const menuMock = vi.hoisted(() => ({ open: vi.fn() }));
 vi.mock("../../../lib/nativeMenu", () => ({ openNativePopupMenu: menuMock.open }));
 
@@ -90,6 +95,7 @@ function favoriteOrder(store: BrowserStore): string[] {
 beforeEach(() => {
   lifecycleMock.close.mockReset().mockResolvedValue(undefined);
   lifecycleMock.create.mockReset().mockResolvedValue(undefined);
+  lifecycleMock.ensure.mockReset().mockResolvedValue(undefined);
   menuMock.open.mockReset().mockResolvedValue(() => undefined);
   for (const mock of Object.values(toastMocks)) mock.mockClear();
 });
@@ -237,6 +243,35 @@ describe("Favorites grid", () => {
     expect(onActivateTab).toHaveBeenCalledWith("github");
   });
 
+  it("shows the attached agent on the row and routes the agent menu items to the shell", () => {
+    const store = makeStore();
+    addTab(store, "github", { title: "GitHub" });
+    const requests: unknown[] = [];
+    const stop = onBrowserAgentAction((detail) => requests.push(detail));
+    sidebar(store);
+    expect(screen.queryByTestId("maho-agent-attached-github")).toBeNull();
+
+    tabMenu("Today: GitHub", "agent-attach");
+    tabMenu("Today: GitHub", "agent-ask-selection");
+    const items = menuMock.open.mock.calls[menuMock.open.mock.calls.length - 1]![1] as { id?: string }[];
+    expect(items.map((item) => item.id)).toContain("agent-attach");
+
+    act(() => browserAgentAttachments.set({
+      browserId: "github", controllerId: "c1", agent: "codex", label: "Codex", backendSessionId: "b1", attachedAt: 1,
+    }));
+    expect(screen.getByTestId("maho-agent-attached-github")).toHaveTextContent("Codex attached");
+    tabMenu("Today: GitHub", "agent-detach");
+    const detachItems = menuMock.open.mock.calls[menuMock.open.mock.calls.length - 1]![1] as { id?: string; label?: string }[];
+    expect(detachItems.find((item) => item.id === "agent-detach")?.label).toBe("Detach Codex");
+    expect(requests).toEqual([
+      { browserId: "github", action: "attach" },
+      { browserId: "github", action: "ask-selection" },
+      { browserId: "github", action: "detach" },
+    ]);
+    stop();
+    act(() => browserAgentAttachments.reset());
+  });
+
   it("moves a Today tab into Favorites from the row action", () => {
     const store = makeStore();
     addTab(store, "github", { title: "GitHub" });
@@ -306,10 +341,57 @@ describe("Pinned and folders", () => {
     expect(row().getAttribute("data-suspended")).toBe("true");
     expect(screen.getByRole("button", { name: "Close Saved" })).toBeInTheDocument();
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Pinned: Saved" })); });
-    expect(lifecycleMock.create).toHaveBeenCalledWith(expect.objectContaining({ browserId: "saved", url: "https://saved.example.com/", visible: false }));
+    expect(lifecycleMock.ensure).toHaveBeenCalledWith(expect.objectContaining({ browserId: "saved", url: "https://saved.example.com/", visible: false }));
     expect(store.getState().tabs.saved.suspended).toBe(false);
     expect(row().getAttribute("data-suspended")).toBeNull();
     expect(screen.getByRole("button", { name: "Unload Saved" })).toBeInTheDocument();
+  });
+
+  it("marks a row whose session failed and recreates it on activation, keeping the error on failure", async () => {
+    const store = makeStore();
+    addTab(store, "broken", { title: "Broken", section: "pinned" });
+    store.setState((prev) => ({ ...prev, tabs: { ...prev.tabs, broken: { ...prev.tabs.broken, hydrationError: "BROWSER_CREATE_FAILED" } } }));
+    const onActivate = vi.fn();
+    const { container } = withDnd(<MahoPinnedSection store={store} onActivateTab={onActivate} />);
+    const row = () => container.querySelector(".maho-tab-row") as HTMLElement;
+    const main = screen.getByRole("button", { name: "Pinned: Broken" });
+
+    expect(row().getAttribute("data-error")).toBe("BROWSER_CREATE_FAILED");
+    expect(screen.getByTestId("maho-tab-error-broken")).toBeInTheDocument();
+    // A referenced element, not aria-description, which WebKit does not expose to VoiceOver.
+    expect(main).not.toHaveAttribute("aria-description");
+    expect(main).toHaveAccessibleDescription(/retry/);
+    expect(main).not.toHaveAccessibleDescription(/BROWSER_CREATE_FAILED/);
+
+    lifecycleMock.ensure.mockRejectedValueOnce({ code: "BROWSER_CREATE_FAILED" });
+    await act(async () => { fireEvent.click(main); });
+    expect(toastMocks.error).toHaveBeenCalledWith("Could not restore tab");
+    expect(store.getState().tabs.broken.hydrationError).toBe("BROWSER_CREATE_FAILED");
+    expect(onActivate).not.toHaveBeenCalled();
+
+    lifecycleMock.ensure.mockResolvedValueOnce({});
+    await act(async () => { fireEvent.click(main); });
+    expect(lifecycleMock.ensure).toHaveBeenLastCalledWith(expect.objectContaining({ browserId: "broken", url: "https://broken.example.com/", visible: false }));
+    expect(store.getState().tabs.broken.hydrationError).toBeUndefined();
+    expect(main).not.toHaveAttribute("aria-describedby");
+    expect(row().getAttribute("data-error")).toBeNull();
+    expect(screen.queryByTestId("maho-tab-error-broken")).toBeNull();
+    expect(onActivate).toHaveBeenCalledWith("broken");
+  });
+
+  it("marks an errored favorite tile and recreates its session when opened", async () => {
+    const store = makeStore();
+    addTab(store, "fav", { title: "Fav", section: "favorite" });
+    store.setState((prev) => ({ ...prev, tabs: { ...prev.tabs, fav: { ...prev.tabs.fav, hydrationError: "BROWSER_HOST_UNAVAILABLE" } } }));
+    withDnd(<MahoFavoritesGrid store={store} />);
+
+    expect(screen.getByTestId("maho-tab-error-fav")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open Fav" })).toHaveAccessibleDescription(/retry/);
+    lifecycleMock.ensure.mockResolvedValueOnce({});
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Open Fav" })); });
+    expect(lifecycleMock.ensure).toHaveBeenLastCalledWith(expect.objectContaining({ browserId: "fav", visible: false }));
+    expect(store.getState().tabs.fav.hydrationError).toBeUndefined();
+    expect(screen.queryByTestId("maho-tab-error-fav")).toBeNull();
   });
 
   it("renders the Space icon in the footer dots and the Space header, and retints it from the popover", () => {
@@ -465,27 +547,9 @@ describe("Action row", () => {
 });
 
 describe("URL pill, top bar and accessibility", () => {
-  it("shows the clean host, opens the Command Bar, and copies the URL", () => {
-    const store = makeStore();
-    addTab(store, "github", { url: "https://www.github.com/ferryx/ui", title: "GitHub" });
-    const onOpenCommandBar = vi.fn();
-    const onCopyUrl = vi.fn();
-    render(
-      <MahoUrlPill
-        tab={store.getState().tabs.github}
-        onOpenCommandBar={onOpenCommandBar}
-        onCopyUrl={onCopyUrl}
-      />,
-    );
-
+  it("reduces a URL to its clean host", () => {
     expect(displayHost("https://www.github.com/ferryx/ui")).toBe("github.com");
     expect(displayHost("about:blank")).toBe("New Tab");
-
-    fireEvent.click(screen.getByRole("button", { name: "Address: github.com" }));
-    expect(onOpenCommandBar).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(screen.getByRole("button", { name: "Copy URL" }));
-    expect(onCopyUrl).toHaveBeenCalledWith("https://www.github.com/ferryx/ui");
   });
 
   it("keeps address and navigation controls in the contents header, not the sidebar", () => {
