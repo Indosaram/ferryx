@@ -1612,6 +1612,14 @@ impl Keeper {
         let (epoch, checkpoint, page) = {
             let _ownership = lock(&session.ownership);
             let epoch = lock(&self.epochs).fence(session_id, epoch)?;
+            // A daemon still holding the PTY under an older epoch is superseded: its writer role is
+            // fenced before the page is copied, so the gap for a read it had in flight is in it.
+            let mut pty_holder = lock(&session.pty_holder);
+            if pty_holder.is_some() {
+                reclaim_pty(session_id, &session)?;
+                *pty_holder = None;
+            }
+            drop(pty_holder);
             // Checkpoints then replay, under the store guard, exactly as the commit path takes them:
             // a committer that has trimmed the replay has also already stored its checkpoint, so
             // this reader can never see the checkpoint beside bytes that checkpoint already covers.
@@ -1719,19 +1727,8 @@ impl Keeper {
                 format!("session {session_id}: connection {holder} does not hold the PTY"),
             ));
         }
-        let gap = lock(&session.replay)
-            .take_over(crate::rawlog::WriterRole::Daemon, crate::rawlog::WriterRole::Keeper)
-            .map_err(|error| {
-                KeeperError::new(
-                    KeeperErrorCode::PtyHandoffRefused,
-                    format!("session {session_id}: the output log could not be taken back: {error}"),
-                )
-            })?;
+        let gap = reclaim_pty(session_id, &session)?;
         *pty_holder = None;
-        drop(pty_holder);
-        session.pump_control.request_pause(false);
-        session.wake.wake();
-        session.output_wakers.notify();
         Ok(gap)
     }
 
@@ -2466,6 +2463,24 @@ pub struct AcquiredPty {
     pub write_offset: u64,
     pub head: u64,
     pub writer_epoch: u64,
+}
+
+/// Takes the PTY back from whichever daemon holds it and resumes the keeper's reader. The writer
+/// epoch bump fences the old writer; a read it had in flight becomes a gap record (returned `true`).
+/// The caller holds `session.pty_holder` and clears it.
+fn reclaim_pty(session_id: &str, session: &Session) -> KeeperResult<bool> {
+    let gap = lock(&session.replay)
+        .take_over(crate::rawlog::WriterRole::Daemon, crate::rawlog::WriterRole::Keeper)
+        .map_err(|error| {
+            KeeperError::new(
+                KeeperErrorCode::PtyHandoffRefused,
+                format!("session {session_id}: the output log could not be taken back: {error}"),
+            )
+        })?;
+    session.pump_control.request_pause(false);
+    session.wake.wake();
+    session.output_wakers.notify();
+    Ok(gap)
 }
 
 fn dup_cloexec(fd: std::os::fd::RawFd) -> std::io::Result<std::os::fd::OwnedFd> {

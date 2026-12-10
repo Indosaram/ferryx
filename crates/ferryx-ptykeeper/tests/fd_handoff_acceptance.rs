@@ -32,6 +32,7 @@ struct Keeper {
     child: Child,
     control: UnixStream,
     next_seq: u64,
+    epoch: u64,
 }
 
 impl Keeper {
@@ -56,7 +57,7 @@ impl Keeper {
             }
         };
         control.set_read_timeout(Some(WAIT)).unwrap();
-        let mut keeper = Self { _runtime: dir, runtime, child, control, next_seq: 1 };
+        let mut keeper = Self { _runtime: dir, runtime, child, control, next_seq: 1, epoch: 2 };
         let hello = keeper.call(Kind::Hello, json!({ "protocolMajor": ferryx_ptykeeper::PROTOCOL_MAJOR }));
         let capabilities = hello.payload["capabilities"].to_string();
         assert!(capabilities.contains(ferryx_ptykeeper::CAPABILITY_FD_HANDOFF), "{capabilities}");
@@ -100,18 +101,18 @@ impl Keeper {
     }
 
     fn head(&mut self, session_id: &str) -> u64 {
-        let ack = self.call(Kind::Head, json!({ "sessionId": session_id, "epoch": 2 }));
+        let ack = self.call(Kind::Head, json!({ "sessionId": session_id, "epoch": self.epoch }));
         ack.payload["sequenceOffset"].as_u64().expect("head")
     }
 
     fn write(&mut self, session_id: &str, bytes: &[u8]) {
-        let ack = self.call(Kind::Write, json!({ "sessionId": session_id, "epoch": 2, "data": base64_encode(bytes) }));
+        let ack = self.call(Kind::Write, json!({ "sessionId": session_id, "epoch": self.epoch, "data": base64_encode(bytes) }));
         assert_eq!(ack.kind, Kind::Write, "{ack:?}");
     }
 
     /// Every byte the keeper serves from `from` (one `REPLAY` run), or the gap it answers.
     fn replay(&mut self, session_id: &str, from: u64) -> Result<Vec<u8>, u64> {
-        let request_id = self.send(Kind::Replay, json!({ "sessionId": session_id, "epoch": 2, "fromSequence": from }));
+        let request_id = self.send(Kind::Replay, json!({ "sessionId": session_id, "epoch": self.epoch, "fromSequence": from }));
         let mut data = Vec::new();
         loop {
             let frame = protocol::recv_frame(self.control.as_raw_fd()).expect("replay frame");
@@ -234,6 +235,24 @@ fn acquire_release_and_eof_move_the_pty_between_keeper_and_daemon() {
     let (_again, mut again) = acquire_with_retry(&socket, "s1");
     keeper.write("s1", b"reacquired\n");
     read_until(&mut again, b"reacquired");
+
+    // A newer attach supersedes the holder: its writer is fenced and the keeper reads again.
+    let attach = keeper.call(Kind::Attach, json!({ "sessionId": "s1", "epoch": 3, "afterSequence": 0 }));
+    assert_eq!(attach.kind, Kind::AttachAck, "{attach:?}");
+    keeper.epoch = 3;
+    let head = keeper.head("s1");
+    keeper.write("s1", b"superseded\n");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        assert!(Instant::now() < deadline, "the superseded reader was never fenced");
+        match again.read_once(None, Duration::from_millis(200)).expect("read") {
+            DirectRead::Fenced => break,
+            DirectRead::Data { bytes, .. } => panic!("a superseded reader published {bytes:?}"),
+            DirectRead::Idle => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    keeper.await_output("s1", head, b"superseded");
 }
 
 /// One kill point per reader generation.
