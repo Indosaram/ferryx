@@ -12618,7 +12618,7 @@ mod protocol_release_tests {
                 tokio::time::timeout(Duration::from_secs(10), async {
                     loop {
                         match output.recv().await {
-                            Ok(chunk) => text.push_str(&String::from_utf8_lossy(&chunk)),
+                            Ok(chunk) => text.push_str(&String::from_utf8_lossy(&chunk.bytes)),
                             Err(broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(broadcast::error::RecvError::Closed) => {
                                 panic!("PTY closed before {}", marker)
@@ -12705,12 +12705,15 @@ mod protocol_release_tests {
     }
 
     /// Collects the pane's output until `marker` appears; a protocol handshake, not a delay.
-    async fn output_until(output: &mut broadcast::Receiver<Vec<u8>>, marker: &str) {
+    async fn output_until(
+        output: &mut broadcast::Receiver<crate::terminal::output_hub::OutputChunk>,
+        marker: &str,
+    ) {
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut seen = Vec::new();
             loop {
                 match output.recv().await {
-                    Ok(chunk) => seen.extend(chunk),
+                    Ok(chunk) => seen.extend_from_slice(&chunk.bytes),
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => {
                         panic!("PTY closed before {}", marker)
@@ -13260,7 +13263,7 @@ mod protocol_release_tests {
             let mut text = String::new();
             loop {
                 match pty_output.recv().await {
-                    Ok(chunk) => text.push_str(&String::from_utf8_lossy(&chunk)),
+                    Ok(chunk) => text.push_str(&String::from_utf8_lossy(&chunk.bytes)),
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => panic!("PTY closed before PIDEND"),
                 }
@@ -14245,7 +14248,7 @@ mod tests {
     async fn binary_stream_pump_carries_output_gap_and_exit() {
         use crate::daemon::protocol::{read_daemon_stream_message, DaemonStreamRead};
         let hub = Arc::new(TerminalOutputHub::default());
-        let (_, rx) = hub.register_session_channels("binary-pump");
+        let rx = hub.register_session("binary-pump");
         let status = hub.exit_status("binary-pump").expect("exit slot");
         let (client, server_side) = tokio::io::duplex(64 * 1024);
         let pump = tokio::spawn(DaemonServer::pump_sequenced_stream_inner(
@@ -14304,7 +14307,7 @@ mod tests {
     #[tokio::test]
     async fn delayed_exit_stream_keeps_its_status_after_hub_removal_and_id_reuse() {
         let hub = Arc::new(TerminalOutputHub::default());
-        let (_, rx) = hub.register_session_channels("delayed-exit");
+        let rx = hub.register_session("delayed-exit");
         let status = hub.exit_status("delayed-exit").expect("original status");
         hub.record_exit("delayed-exit", Some(37));
         hub.remove_session("delayed-exit");
@@ -15561,7 +15564,7 @@ mod tests {
     async fn test_stream_lagged_replay_gap_full_recovery() {
         let hub = Arc::new(TerminalOutputHub::new(128));
         let session_id = "test-lag-session".to_string();
-        let (_raw_rx, rx) = hub.register_session_channels(&session_id);
+        let rx = hub.register_session(&session_id);
 
         for i in 0..1100 {
             hub.publish(&session_id, format!("chunk_{i:04};").into_bytes());
@@ -15877,7 +15880,7 @@ mod tests {
         let other_session = "unrelated-session".to_string();
 
         let hub = Arc::clone(server.terminal_service().output_hub());
-        let (_raw_rx, rx) = hub.register_session_channels(&session_id);
+        let rx = hub.register_session(&session_id);
         let agent_rx = server.agent_states.subscribe(&session_id);
 
         let pump = tokio::spawn(DaemonServer::pump_sequenced_stream_with_agent_state(
@@ -18312,7 +18315,7 @@ mod instance_lock_deadline_tests {
         let session_id = server.terminal_service.paired().install(proxy).unwrap();
 
         let (client, server_writer) = tokio::io::duplex(32 * 1024);
-        let (_, rx) = hub.register_session_channels(&session_id);
+        let rx = hub.register_session(&session_id);
 
         let pump_server = server.clone();
         let pump_session_id = session_id.clone();

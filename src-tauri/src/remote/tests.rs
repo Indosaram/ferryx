@@ -2092,7 +2092,7 @@ fn backend_test_send_gap(
 ) {
     tx.send(crate::terminal::output_hub::OutputChunk {
         sequence,
-        bytes: std::sync::Arc::from([]),
+        bytes: bytes::Bytes::new(),
         metrics_read_unix_micros: None,
         replay_gap: Some(crate::terminal::output_hub::ReplayGap {
             requested_after_sequence: sequence.saturating_sub(1),
@@ -2108,7 +2108,7 @@ fn backend_test_send_output(
 ) {
     tx.send(crate::terminal::output_hub::OutputChunk {
         sequence,
-        bytes: std::sync::Arc::from(bytes),
+        bytes: bytes.into(),
         metrics_read_unix_micros: None,
         replay_gap: None,
     }).expect("grid websocket receiver must be subscribed before test event");
@@ -2227,7 +2227,7 @@ async fn recovery_consistency_grid_socket_non_empty_gap_chunk_covered_by_snapsho
     // is already covered by the snapshot's history_end_sequence (10).
     tx.send(crate::terminal::output_hub::OutputChunk {
         sequence: 10,
-        bytes: std::sync::Arc::from(b"NON_DUPLICATE_TEXT\r\n".as_slice()),
+        bytes: bytes::Bytes::from_static(b"NON_DUPLICATE_TEXT\r\n"),
         metrics_read_unix_micros: None,
         replay_gap: Some(crate::terminal::output_hub::ReplayGap {
             requested_after_sequence: 1,
@@ -3014,7 +3014,7 @@ async fn test_remote_terminal_forced_lag_replays_with_explicit_gap_and_sequence_
     let (session_id, _pty_rx) = pty
         .spawn(command, 80, 24)
         .expect("spawn forced-lag session");
-    hub.register_session_with_sequence(&session_id);
+    hub.register_session(&session_id);
 
     let mut initial = terminal_service
         .attach_with_sequence(&session_id, None)

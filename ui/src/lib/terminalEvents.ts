@@ -1,4 +1,4 @@
-// allow: SIZE_OK — Terminal event bus managing raw byte channels, OSC titles, backlog buffering, and lifecycle events within constrained write scope
+// allow: SIZE_OK — Terminal event bus managing raw byte channels, OSC titles, and lifecycle events within constrained write scope
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 
 import { attachTerminal, onTerminalLifecycle, setTerminalOutputListening } from "./tauri";
@@ -13,9 +13,7 @@ import { observeNativeOutput } from "./nativeQaReceipts";
 import { getDurableNativeBinding } from "./nativeTerminalLifecycle";
 import type { TerminalLifecyclePayload, TerminalSession } from "./types";
 
-const MAX_BACKLOG_BYTES = 512 * 1024;
 const MAX_OSC_TITLE_CHARS = 8 * 1024;
-const UTF8_MAX_CONTINUATION_BYTES = 3;
 const TERMINAL_OUTPUT_FRAME_FIXED_BYTES = 20;
 const TERMINAL_OUTPUT_FRAME_VERSIONS = [1, 2];
 const OSC_TITLE_START_RE = /\u001b\](?:0|1|2);/g;
@@ -44,11 +42,6 @@ export type TerminalRuntimeReplayGap = {
 
 type ReplayGapListener = (gap: TerminalRuntimeReplayGap) => void;
 
-type SessionBacklog = {
-  chunks: Uint8Array[];
-  totalBytes: number;
-};
-
 /** Recovers the session id from a frame header whose body failed to decode, or null if untrustworthy. */
 function peekFrameSessionId(frame: ArrayBuffer | Uint8Array): string | null {
   const bytes = ArrayBuffer.isView(frame)
@@ -66,26 +59,6 @@ export type OscTitleScanResult = {
   titles: string[];
   carry: string;
 };
-
-/**
- * After the backlog head is trimmed it may start inside a multi-byte UTF-8 sequence. Drop the
- * orphaned continuation bytes (0b10xxxxxx) so a replay never begins with a split character.
- */
-function alignBacklogToUtf8Boundary(entry: SessionBacklog) {
-  let dropped = 0;
-  while (dropped < UTF8_MAX_CONTINUATION_BYTES && entry.chunks.length > 0) {
-    const head = entry.chunks[0]!;
-    if (head.byteLength === 0) {
-      entry.chunks.shift();
-      continue;
-    }
-    if ((head[0]! & 0xc0) !== 0x80) break;
-    if (head.byteLength === 1) entry.chunks.shift();
-    else entry.chunks[0] = head.slice(1);
-    entry.totalBytes -= 1;
-    dropped += 1;
-  }
-}
 
 /**
  * Extracts OSC 0/1/2 terminal titles from decoded PTY output while preserving an incomplete
@@ -142,7 +115,6 @@ export class TerminalEventBus {
   private readonly replayGapListeners = new Map<string, Set<ReplayGapListener>>();
   private readonly lifecycleListeners = new Set<LifecycleListener>();
   private readonly titleListeners = new Set<TitleListener>();
-  private readonly backlog = new Map<string, SessionBacklog>();
   private readonly titleCarry = new Map<string, string>();
   private readonly lastTitle = new Map<string, string>();
   private binaryOutputChannel: Channel<ArrayBuffer> | null = null;
@@ -158,7 +130,7 @@ export class TerminalEventBus {
     ];
     // Only register the raw-byte PTY channel eagerly if something already consumes output.
     // Otherwise it is registered lazily from subscribeOutput/subscribeTitle so unconsumed
-    // native sessions never stream, decode, or backlog bytes.
+    // native sessions never stream or decode bytes.
     if (this.outputListeners.size > 0 || this.titleListeners.size > 0) {
       startupTasks.push(this.ensureBinaryOutputChannel());
     }
@@ -166,34 +138,22 @@ export class TerminalEventBus {
     return this.startPromise;
   }
 
-  subscribeOutput(sessionId: string, listener: OutputListener, replay = true) {
+  /**
+   * Live output only. Nothing is buffered for a late subscriber: output it missed comes from the
+   * daemon, which the attach path asks for with `afterSequence` (`snapshot_after`).
+   */
+  subscribeOutput(sessionId: string, listener: OutputListener) {
     void this.ensureBinaryOutputChannel();
     const listeners = this.outputListeners.get(sessionId) ?? new Set<OutputListener>();
     listeners.add(listener);
     this.outputListeners.set(sessionId, listeners);
     if (listeners.size === 1) this.syncOutputInterest(sessionId);
 
-    if (replay) {
-      const existing = this.backlog.get(sessionId);
-      if (existing && existing.totalBytes > 0) {
-        for (const chunk of existing.chunks) {
-          listener(chunk);
-        }
-      }
-    }
-
     return () => {
       const current = this.outputListeners.get(sessionId);
       current?.delete(listener);
       if (current?.size === 0) {
         this.outputListeners.delete(sessionId);
-        // The backlog exists solely to replay into an attached listener (see the
-        // retention guard in handleOutput). With the last one gone nothing can ever
-        // consume those bytes, so keeping them is a pure leak of up to
-        // MAX_BACKLOG_BYTES per session for the lifetime of the app -- and closing a
-        // pane or switching tabs hits this path constantly, while clearSession()
-        // only runs on actual session teardown.
-        this.backlog.delete(sessionId);
         this.syncOutputInterest(sessionId);
       }
     };
@@ -231,35 +191,11 @@ export class TerminalEventBus {
 
   clearSession(sessionId: string) {
     this.decoderRegistry.reset(sessionId);
-    this.backlog.delete(sessionId);
     this.outputListeners.delete(sessionId);
     this.replayGapListeners.delete(sessionId);
     this.titleCarry.delete(sessionId);
     this.lastTitle.delete(sessionId);
     this.syncOutputInterest(sessionId);
-  }
-
-  getBacklogMetricsForTest(sessionId?: string): { sessions: number; chunks: number; chars: number } {
-    if (sessionId) {
-      const entry = this.backlog.get(sessionId);
-      if (!entry) return { sessions: 0, chunks: 0, chars: 0 };
-      return {
-        sessions: 1,
-        chunks: entry.chunks.length,
-        chars: entry.totalBytes,
-      };
-    }
-    let totalChunks = 0;
-    let totalBytes = 0;
-    for (const entry of this.backlog.values()) {
-      totalChunks += entry.chunks.length;
-      totalBytes += entry.totalBytes;
-    }
-    return {
-      sessions: this.backlog.size,
-      chunks: totalChunks,
-      chars: totalBytes,
-    };
   }
 
   private async ensureBinaryOutputChannel(): Promise<void> {
@@ -318,7 +254,6 @@ export class TerminalEventBus {
     reason: "gap" | "decodeError" = "gap",
   ) {
     this.decoderRegistry.reset(sessionId);
-    this.backlog.delete(sessionId);
     this.titleCarry.delete(sessionId);
     this.lastTitle.delete(sessionId);
     const gap: TerminalRuntimeReplayGap = {
@@ -337,7 +272,7 @@ export class TerminalEventBus {
 
   /**
    * An unreadable frame means output for its session was lost with no sequence information, so it
-   * is treated like a replay gap: decoder/backlog state is reset and gap listeners are told to
+   * is treated like a replay gap: decoder state is reset and gap listeners are told to
    * resync. When the header is too damaged to name the session, every known session resyncs.
    */
   private handleUndecodableFrame(frame: ArrayBuffer | Uint8Array) {
@@ -410,42 +345,6 @@ export class TerminalEventBus {
     receivedAtMs?: number,
   ) {
     observeNativeOutput(getDurableNativeBinding(sessionId), data, sequence, daemonEpoch);
-    // Only retain a replay backlog while an output listener is attached to this session.
-    // Unconsumed native sessions must not accumulate bytes.
-    if (data.byteLength > 0 && (this.outputListeners.get(sessionId)?.size ?? 0) > 0) {
-      let entry = this.backlog.get(sessionId);
-      if (!entry) {
-        entry = { chunks: [], totalBytes: 0 };
-        this.backlog.set(sessionId, entry);
-      }
-
-      entry.chunks.push(data);
-      entry.totalBytes += data.byteLength;
-
-      if (entry.totalBytes > MAX_BACKLOG_BYTES && entry.chunks.length > 0) {
-        let dropCount = 0;
-        let overflow = entry.totalBytes - MAX_BACKLOG_BYTES;
-        while (dropCount < entry.chunks.length && overflow > 0) {
-          const oldest = entry.chunks[dropCount];
-          if (oldest === undefined) break;
-          if (oldest.byteLength <= overflow) {
-            overflow -= oldest.byteLength;
-            entry.totalBytes -= oldest.byteLength;
-            dropCount += 1;
-          } else {
-            // slice copies, so the retained tail no longer pins the whole original frame buffer.
-            entry.chunks[dropCount] = oldest.slice(overflow);
-            entry.totalBytes -= overflow;
-            break;
-          }
-        }
-        if (dropCount > 0) {
-          entry.chunks.splice(0, dropCount);
-        }
-      }
-      alignBacklogToUtf8Boundary(entry);
-    }
-
     for (const listener of this.outputListeners.get(sessionId) ?? []) {
       listener(data, sequence, daemonEpoch, receivedAtMs);
     }
@@ -453,10 +352,6 @@ export class TerminalEventBus {
 }
 
 export const terminalEventBus = new TerminalEventBus();
-
-export function getBacklogMetricsForTest(sessionId?: string) {
-  return terminalEventBus.getBacklogMetricsForTest(sessionId);
-}
 
 export function ensureTerminalEvents() {
   return terminalEventBus.ensureStarted();
@@ -467,8 +362,8 @@ export function ensureTerminalEvents() {
  *
  * Cold reconnect starts a new PTY incarnation, so the old pane's sequence and daemon epoch must
  * never be used as an incremental replay cursor. This callback matches `reconnectAgentSession`'s
- * attach dependency and deliberately attaches from the beginning after clearing any decoder or
- * backlog state left under a daemon-reused backend id.
+ * attach dependency and deliberately attaches from the beginning after clearing any decoder
+ * state left under a daemon-reused backend id.
  *
  * `cmd_terminal_attach` refuses an attach without the seven-field pane binding, and a freshly
  * spawned backend has no native binding yet, so the binding is built here from the spawn result

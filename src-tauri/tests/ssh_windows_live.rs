@@ -228,7 +228,7 @@ async fn exercise_windows(
                     .unwrap();
                 cwd_sent = true;
             }
-            history.extend(events.recv().await.unwrap());
+            history.extend_from_slice(&events.recv().await.unwrap().bytes);
         }
     }).await;
     service.close_session(&id).await.unwrap();

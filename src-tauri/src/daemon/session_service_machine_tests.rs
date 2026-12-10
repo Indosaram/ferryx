@@ -56,7 +56,7 @@ async fn provider_resume_child() {
         let (mut bytes, mut output) = service.terminal_service.attach(&id).unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             while !String::from_utf8_lossy(&bytes).contains("A09_ARGV:--session:existing-provider-id:END") {
-                bytes.extend(output.recv().await.unwrap());
+                bytes.extend_from_slice(&output.recv().await.unwrap().bytes);
             }
         }).await.unwrap();
         let mut duplicate = request.clone(); duplicate.request_id = uuid::Uuid::new_v4().to_string();

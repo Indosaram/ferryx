@@ -190,7 +190,7 @@ async fn exercise(config: &QaConfig) {
         let expected = format!("^SSH-OK:{}", config.expected_repo_root);
         let result = tokio::time::timeout(Duration::from_secs(10), async {
             while !String::from_utf8_lossy(&history).contains(&expected) {
-                history.extend(events.recv().await.expect("SSH output event"));
+                history.extend_from_slice(&events.recv().await.expect("SSH output event").bytes);
             }
         })
         .await;

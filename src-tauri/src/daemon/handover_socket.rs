@@ -1140,7 +1140,6 @@ mod tests {
     /// and fail with PayloadTooLarge.
     #[test]
     fn test_send_session_large_hub_snapshot_does_not_exceed_payload_limit() {
-        use std::sync::Arc;
         use crate::terminal::output_hub::{OutputChunk, SessionHubSnapshot};
 
         let (sender, receiver) = UnixStream::pair().expect("socketpair");
@@ -1149,7 +1148,7 @@ mod tests {
         let chunk_size = 64 * 1024;
         let mut chunks = Vec::new();
         let chunk_data: Vec<u8> = (0..chunk_size).map(|i| (i % 256) as u8).collect();
-        let chunk_arc: Arc<[u8]> = chunk_data.into();
+        let chunk_arc: bytes::Bytes = chunk_data.into();
         for i in 1..=12 {
             chunks.push(OutputChunk {
                 sequence: i,

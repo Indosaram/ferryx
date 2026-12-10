@@ -114,8 +114,15 @@ pub use suspension::{ActuationReceipt, StopGuarantee, SuspensionError, Suspensio
 /// The retained-scrollback ceiling a freshly created native terminal starts with, before the
 /// output hub narrows it to its session's share. `create_native_terminal` sets the byte option to
 /// this instead of leaving it unset, so even a parser built outside a session's accounting is
-/// bounded rather than unbounded.
-pub const NATIVE_SCROLLBACK_CEILING_BYTES: usize = DEFAULT_SCROLLBACK_BUDGET_BYTES;
+/// bounded rather than unbounded. It is the per-session cap, never the whole daemon budget: a GUI
+/// pane parser lives outside the hub's accounting and is never narrowed afterwards, and the
+/// 50,000-line preference still applies beneath it.
+pub const NATIVE_SCROLLBACK_CEILING_BYTES: usize =
+    if MAX_SESSION_HISTORY_BYTES < DEFAULT_SCROLLBACK_BUDGET_BYTES {
+        MAX_SESSION_HISTORY_BYTES
+    } else {
+        DEFAULT_SCROLLBACK_BUDGET_BYTES
+    };
 
 /// The hard lower bound for any per-session byte ceiling: strictly above libghostty-vt's ~10 KiB
 /// default, because `lifecycle.rs` replaces that default precisely to stop its premature pruning.
