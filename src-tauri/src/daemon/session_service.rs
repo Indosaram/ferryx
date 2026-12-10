@@ -5078,6 +5078,8 @@ mod tests {
             .expect_err("a reused request identity with different parameters must be rejected");
 
         assert_eq!(error.code, crate::ipc::error::IpcErrorCode::SpawnRequestConflict);
+
+        assert_eq!(service.split_admission.lock().len(), 0, "a finished create must release its gate");
     }
 
     /// The paired describe branch must report the proxy actor's own incarnation, because the

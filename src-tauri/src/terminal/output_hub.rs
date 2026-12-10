@@ -2920,6 +2920,33 @@ mod tests {
         );
     }
 
+    /// At capacity the ledger is a wrapped ring; an attach must still walk it oldest-first, so the
+    /// snapshot it exports and the ranges it serves stay in sequence order.
+    #[tokio::test]
+    async fn wrapped_resize_ledger_stays_ordered_for_attach_and_export() {
+        let hub = TerminalOutputHub::new(24);
+        let session_id = "wrapped-resize-ledger";
+        let _rx = hub.register_session(session_id);
+        hub.record_initial_size(session_id, 80, 24);
+        let mut last = 0;
+        for step in 0..RESIZE_LEDGER_CAPACITY + 7 {
+            last = hub.record_resize(session_id, 81 + (step % 5) as u16, 25).unwrap();
+            hub.publish(session_id, b"x".to_vec());
+        }
+        let (attachment, ranges) = hub
+            .subscribe_with_sequence_ranges(session_id, None)
+            .expect("attach");
+        drop(attachment);
+        assert!(ranges.windows(2).all(|pair| pair[0].end <= pair[1].start));
+        let snapshot = hub.export_session_state(session_id).expect("snapshot");
+        assert_eq!(snapshot.resize_ledger.len(), RESIZE_LEDGER_CAPACITY);
+        assert_eq!(snapshot.resize_ledger.last().map(|point| point.sequence), Some(last));
+        assert!(snapshot
+            .resize_ledger
+            .windows(2)
+            .all(|pair| pair[0].sequence < pair[1].sequence));
+    }
+
     #[tokio::test]
     async fn a_snapshot_without_initial_size_still_imports() {
         let hub = TerminalOutputHub::new(24);
