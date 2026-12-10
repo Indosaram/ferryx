@@ -777,7 +777,7 @@ impl MhcProfile {
     /// Rewritten whenever it changes, so a hub upgrade or a different engine reaches sessions
     /// opened out of this profile directory afterwards.
     pub fn write_instructions(&self, advertised: &[String]) -> Result<()> {
-        let wanted = profile_instructions(advertised);
+        let wanted = profile_instructions(advertised) + crate::secretary::instructions::section(advertised);
         let instructions = self.instructions_path();
         if std::fs::read_to_string(&instructions).ok().as_deref() != Some(wanted.as_str()) {
             std::fs::write(&instructions, wanted)?;

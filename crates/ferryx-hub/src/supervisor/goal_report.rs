@@ -173,7 +173,7 @@ fn salience_of(state: RunState) -> Salience {
 /// The conversation lane of a bound chat origin. The sender component is the owner's provider
 /// id (the last component of the principal), so the report lands in the same lane as the
 /// inbound message it answers.
-fn session_of(
+pub(crate) fn session_of(
     provider: ChannelProvider,
     channel_id: &str,
     thread_id: &str,

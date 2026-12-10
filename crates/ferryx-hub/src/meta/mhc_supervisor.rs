@@ -458,6 +458,9 @@ pub enum WorkToolCall {
         option_index: usize,
         reason: String,
     },
+    /// An owner secretary action ([`crate::secretary`]): reminders, watches, scheduled jobs,
+    /// calendar reads and owner-approved calendar writes.
+    Secretary(crate::secretary::SecretaryCall),
 }
 
 /// A work-tool call with the scope the hub resolved for the calling conversation. Actor,
@@ -665,6 +668,9 @@ pub(crate) fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolReje
                 reason: payload.reason,
             })
         }
+        Some(action) if crate::secretary::is_action(action) => {
+            crate::secretary::parse(action, payload).map(WorkToolCall::Secretary)
+        }
         _ => Err(WorkToolRejection::new(
             "SUPERVISOR_WORK_UNKNOWN_ACTION",
             "the work request names no known action",
@@ -807,7 +813,8 @@ impl SessionTools {
             WorkToolCall::Submit { .. }
             | WorkToolCall::Status { .. }
             | WorkToolCall::Correct { .. }
-            | WorkToolCall::RecommendOption { .. } => Err(
+            | WorkToolCall::RecommendOption { .. }
+            | WorkToolCall::Secretary(_) => Err(
                 WorkToolRejection::new("SUPERVISOR_WORK_INVALID", "not a session tool"),
             ),
         }
