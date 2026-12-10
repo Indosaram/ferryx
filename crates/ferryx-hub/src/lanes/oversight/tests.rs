@@ -457,11 +457,11 @@ fn overdue_oversight_deadline_clamps_to_retry_floor_instead_of_minute_poll() {
 /// forwards: reminders while idle, one stall alert, and the ceiling hold with a stop on that host.
 #[tokio::test]
 async fn a_paired_host_lane_gets_reminders_alerts_and_holds_from_typed_state() {
-    let rig = rig(Backend::PairedHost, AgentState::Idle).await;
-    rig.minutes(0, 45).await;
-    assert_eq!(rig.reminders(), vec![reminder_text("ledger", 10), reminder_text("ledger", 20)]);
-    assert_eq!(rig.events(STALL_EVENT).await.len(), 1);
-    let shown = status(&rig.pool, "ledger", T0 + 45 * MINUTE_MS).await.unwrap().unwrap();
+    let idle = rig(Backend::PairedHost, AgentState::Idle).await;
+    idle.minutes(0, 45).await;
+    assert_eq!(idle.reminders(), vec![reminder_text("ledger", 10), reminder_text("ledger", 20)]);
+    assert_eq!(idle.events(STALL_EVENT).await.len(), 1);
+    let shown = status(&idle.pool, "ledger", T0 + 45 * MINUTE_MS).await.unwrap().unwrap();
     assert_eq!((shown.backend, shown.mode), (Backend::PairedHost, "active"));
 
     let held = rig(Backend::PairedHost, AgentState::Working).await;
