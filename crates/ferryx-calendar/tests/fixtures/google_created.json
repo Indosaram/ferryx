@@ -1,0 +1,4 @@
+{"kind": "calendar#event", "id": "created123", "status": "confirmed", "summary": "Lunch",
+ "htmlLink": "https://www.google.com/calendar/event?eid=x",
+ "start": {"dateTime": "2026-12-11T12:00:00+09:00", "timeZone": "Asia/Seoul"},
+ "end": {"dateTime": "2026-12-11T13:00:00+09:00", "timeZone": "Asia/Seoul"}}

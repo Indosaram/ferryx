@@ -100,6 +100,7 @@ fn lines_of(turns: &[ReferenceTurn]) -> Vec<String> {
         .collect()
 }
 
+pub(crate) mod lane_launch;
 pub(crate) mod panel_autonomy;
 
 #[cfg(all(test, unix))]
@@ -249,6 +250,36 @@ impl AgentControl for DaemonBridge {
         &self,
         send: &ferryx_hub::agent_control::WorkerSend,
     ) -> ferryx_hub::agent_control::Delivery {
+        let delivery = self.deliver_once(send).await;
+        log_refusal(send, &delivery);
+        delivery
+    }
+}
+
+/// The delivery boundary's record of a refusal: the code and the target's own words, which
+/// the hub's hold detail alone never kept.
+fn log_refusal(
+    send: &ferryx_hub::agent_control::WorkerSend,
+    delivery: &ferryx_hub::agent_control::Delivery,
+) {
+    if let ferryx_hub::agent_control::Delivery::Refused { code } = delivery {
+        tracing::warn!(
+            request_id = %send.request_id,
+            session_id = %send.session_id,
+            host = send.host_id.as_deref().unwrap_or(ferryx_hub::agent_control::LOCAL_HOST_ID),
+            code = %code,
+            message = code.message().unwrap_or("(the target gave no reason)"),
+            "a supervisor delivery was refused before anything was typed"
+        );
+    }
+}
+
+impl DaemonBridge {
+    /// [`AgentControl::deliver`] without its refusal log.
+    async fn deliver_once(
+        &self,
+        send: &ferryx_hub::agent_control::WorkerSend,
+    ) -> ferryx_hub::agent_control::Delivery {
         use ferryx_hub::agent_control::Delivery;
         let deadline = crate::agent_control::delivery::turn_start_deadline();
         let op = AgentControlOp::Deliver {
@@ -273,7 +304,7 @@ impl AgentControl for DaemonBridge {
             // one-shot: once the first byte is allowed, the ask before Enter always passes.
             // The lease fence is ratcheted on this machine's daemon before that.
             if let Err(refusal) = crate::agent_control::fence::admit_stamped(gateway).await {
-                return Delivery::from_error_code(Some(refusal.code()));
+                return Delivery::from_error(Some(refusal.code()), Some(refusal.message().as_str()));
             }
             let fence = crate::agent_control::delivery::supervisor_fence(&send.request_id);
             return match crate::remote::server::agent_control_service::handle_as(
@@ -291,7 +322,9 @@ impl AgentControl for DaemonBridge {
         let (supervisor_fence, supervisor_account) =
             match crate::agent_control::fence::stamp_for(&op) {
                 Ok(fence) => crate::agent_control::fence::wire(fence),
-                Err(refusal) => return Delivery::from_error_code(Some(refusal.code())),
+                Err(refusal) => {
+                    return Delivery::from_error(Some(refusal.code()), Some(refusal.message().as_str()))
+                }
             };
         let request = DaemonRequest::AgentControl {
             request: op,
@@ -303,13 +336,45 @@ impl AgentControl for DaemonBridge {
             Ok(DaemonResponse::AgentControlOk { result }) => {
                 crate::agent_control::delivery::hub_delivery_from_reply(&result)
             }
-            Ok(DaemonResponse::Error { code, .. }) => Delivery::from_error_code(code.as_deref()),
+            Ok(DaemonResponse::Error { code, message, .. }) => {
+                Delivery::from_error(code.as_deref(), Some(message.as_str()))
+            }
             // Whether the daemon forwarded the request cannot be known.
             Ok(_) | Err(_) => Delivery::Uncertain {
                 accepted: false,
                 code: ferryx_hub::agent_control::SEND_FAILED.into(),
             },
         }
+    }
+}
+
+impl DaemonBridge {
+    /// [`lane_launch::settle_new_pane`] against the in-process gateway. Nothing to settle
+    /// (no hub-created worktree for claude, no pinned model) needs no gateway; anything else
+    /// does, and a hub outside the daemon holds the pane instead.
+    async fn settle_lane_pane(
+        &self,
+        agent: &str,
+        session_id: &str,
+        cwd: &str,
+        lane: &ferryx_hub::agent_control::LaneLaunch,
+    ) -> Result<(), String> {
+        let trust_step =
+            lane_launch::trust_dialog(agent).is_some() && lane.owned_worktree.is_some();
+        if !trust_step && lane.model.is_none() {
+            return Ok(());
+        }
+        let Some(gateway) = self.gateway.as_ref() else {
+            return Err("this hub runs outside the daemon, so it cannot watch the new lane pane".to_owned());
+        };
+        let agent_trusts = match (&lane.owned_worktree, trust_step) {
+            (Some(tree), true) => lane_launch::agent_trusts_repo(agent, &tree.repo).await,
+            _ => false,
+        };
+        let pane = lane_launch::GatewayPane {
+            state: Arc::clone(gateway),
+        };
+        lane_launch::settle_new_pane(&pane, agent, session_id, cwd, lane, agent_trusts).await
     }
 }
 
@@ -380,7 +445,21 @@ impl TaskLauncher for DaemonBridge {
         &self,
         cwd: &str,
     ) -> Result<ferryx_hub::agent_control::LaunchedAgent, HubError> {
-        use ferryx_hub::agent_control::AGENT_LAUNCH_UNAVAILABLE;
+        self.launch_lane_agent_pane(cwd, &ferryx_hub::agent_control::LaneLaunch::default())
+            .await
+    }
+
+    /// [`TaskLauncher::launch_agent_pane`] with the lane's context: a pinned lane model starts
+    /// the agent with its model flag (an agent without one is not started), and once the pane
+    /// exists it must pass [`lane_launch::settle_new_pane`] (the trust handshake for a
+    /// hub-created worktree, the model readback). A pane that does not is returned with its
+    /// hold reason, so the dispatcher binds it and sends nothing.
+    async fn launch_lane_agent_pane(
+        &self,
+        cwd: &str,
+        lane: &ferryx_hub::agent_control::LaneLaunch,
+    ) -> Result<ferryx_hub::agent_control::LaunchedAgent, HubError> {
+        use ferryx_hub::agent_control::{AGENT_LAUNCH_UNAVAILABLE, LANE_MODEL_UNVERIFIED};
         let workspace = self.lane_workspace(cwd).await?;
         let preferred = ferryx_hub::hub_env::var("FERRYX_HUB_LANE_AGENT").ok();
         let Some(agent) = lane_agent(preferred.as_deref(), |command| {
@@ -395,6 +474,16 @@ impl TaskLauncher for DaemonBridge {
                 LANE_AGENT_ORDER.join(", ")
             )));
         };
+        let args = match &lane.model {
+            None => Vec::new(),
+            Some(model) => ferryx_hub::supervisor::lane_launch::model_args(agent.id, model)
+                .ok_or_else(|| {
+                    HubError::message(format!(
+                        "{LANE_MODEL_UNVERIFIED}: {} cannot be started on the pinned lane model {model}",
+                        agent.id
+                    ))
+                })?,
+        };
         // The request shape `ferryx-cli agents spawn --agent <name> --cwd <dir>` sends, with no
         // prompt: the supervisor's instruction is delivered afterwards under its own request id,
         // so the turn it starts is attributed to that dispatch.
@@ -406,7 +495,7 @@ impl TaskLauncher for DaemonBridge {
             name: None,
             prompt: None,
             command: None,
-            args: Vec::new(),
+            args,
             request_id: hub_spawn_request_id(),
         };
         let (supervisor_fence, supervisor_account) = crate::agent_control::fence::wire(
@@ -432,9 +521,11 @@ impl TaskLauncher for DaemonBridge {
                     .and_then(Value::as_str)
                     .ok_or_else(|| HubError::message("the daemon's agent spawn named no session"))?
                     .to_owned();
+                let hold = self.settle_lane_pane(agent.id, &session_id, cwd, lane).await.err();
                 Ok(ferryx_hub::agent_control::LaunchedAgent {
                     agent: agent.id.to_owned(),
                     session_id,
+                    hold,
                 })
             }
             DaemonResponse::Error { message, code, .. } => Err(HubError::message(match code {
@@ -5801,7 +5892,10 @@ fn spawn_supervisor_dispatcher(
         ferryx_hub::agent_control::LOCAL_HOST_ID,
     )
     .with_idle_ledger(idle)
-    .with_fence_gate(fence_gate);
+    .with_fence_gate(fence_gate)
+    .with_resource_probe(Arc::new(lane_launch::DaemonResourceProbe {
+        gateway: launch.bridge.gateway.clone(),
+    }));
     tokio::spawn(dispatcher.run(ferryx_hub::supervisor::dispatcher::dispatch_wake()))
 }
 
@@ -5911,38 +6005,11 @@ fn spawn_supervisor_obligation_recovery(launch: &HubLaunch) -> tokio::task::Join
 async fn rearm_owner_obligations(
     pool: &ferryx_hub::goals::SqlitePool,
 ) -> ferryx_hub::error::Result<tokio::task::JoinSet<()>> {
+    // Every surface's holding and progress lines go back where the request came from: a Slack
+    // thread, a Discord channel, a Telegram chat, or the shared app transcript.
     let notifier: std::sync::Arc<dyn ferryx_hub::supervisor::obligations::ObligationNotifier> =
-        std::sync::Arc::new(RecoveredObligationNotifier { pool: pool.clone() });
+        std::sync::Arc::new(ferryx_hub::supervisor::obligations::OwnerChatNotifier(pool.clone()));
     ferryx_hub::supervisor::obligations::reconstruct_pending_obligations(pool, notifier).await
-}
-
-/// The notifier a restart re-arms recovered obligations with: a Slack row posts its holding
-/// line back into its own channel and thread, every panel surface (desktop app, CLI, MCP, a
-/// paired phone) writes into the shared app transcript.
-struct RecoveredObligationNotifier {
-    pool: ferryx_hub::goals::SqlitePool,
-}
-
-#[async_trait]
-impl ferryx_hub::supervisor::obligations::ObligationNotifier for RecoveredObligationNotifier {
-    async fn send_holding(
-        &self,
-        obligation: &ferryx_hub::supervisor::obligations::Obligation,
-        text: &str,
-    ) -> ferryx_hub::error::Result<bool> {
-        #[cfg(feature = "hub-slack")]
-        if obligation.adapter == "slack" {
-            return <ferryx_hub::chat::slack_supervisor::SlackObligationNotifier as ferryx_hub::supervisor::obligations::ObligationNotifier>::send_holding(
-                &ferryx_hub::chat::slack_supervisor::SlackObligationNotifier,
-                obligation,
-                text,
-            )
-            .await;
-        }
-        ferryx_hub::supervisor::obligations::AppTranscriptNotifier(self.pool.clone())
-            .send_holding(obligation, text)
-            .await
-    }
 }
 
 /// The supervisor's recovery scheduler for this hub generation: it watches the fleet for
@@ -5963,19 +6030,10 @@ fn spawn_supervisor_recovery(launch: &HubLaunch) -> tokio::task::JoinHandle<()> 
     })
 }
 
-/// The supervisor's ownership loop: every running goal it owns (launched by it or handed over)
-/// is read from its bound pane, and a session silent past `FERRYX_HUB_NUDGE_AFTER_MIN` gets one
-/// progress request. A machine that is not the lease holder types nothing: its sends are refused
-/// by the daemon's fence before the first byte, the same guard every supervisor send passes.
-fn spawn_supervisor_ownership(launch: &HubLaunch) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(ferryx_hub::supervisor::ownership::serve(
-        launch.hub.pool.clone(),
-    ))
-}
-
-/// Lane oversight: reminders at 10 and 20 quiet minutes, one stall alert at 40, and ceiling
-/// holds, for lanes whose backend reports idle/working and can be held. Quiet is measured from
-/// the last new evidence a worker reported through `lane_report`.
+/// Lane oversight, the one silence system of every supervised lane (dispatched or handed
+/// over): reminders at 10 and 20 quiet minutes while the agent is idle, one stall alert at 40,
+/// the stuck rule and ceiling holds, for lanes whose backend has typed agent events and can be
+/// held. Quiet is measured from the last new evidence a worker reported through `lane_report`.
 fn spawn_lane_oversight(launch: &HubLaunch) -> tokio::task::JoinHandle<()> {
     let control: Arc<dyn ferryx_hub::agent_control::AgentControl> = launch.bridge.clone();
     tokio::spawn(ferryx_hub::lanes::oversight::serve(launch.hub.pool.clone(), control))
@@ -6084,7 +6142,6 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
     tasks.push(spawn_supervisor_wakes(launch));
     tasks.push(spawn_claim_due_driver(launch));
     tasks.push(spawn_supervisor_recovery(launch));
-    tasks.push(spawn_supervisor_ownership(launch));
     tasks.push(spawn_lane_oversight(launch));
     tasks.push(spawn_supervisor_obligation_recovery(launch));
     let addr = launch.config.tracker_addr.clone().unwrap_or_else(|| "127.0.0.1:9119".into());
@@ -6455,6 +6512,34 @@ async fn spawn_generation(launch: &HubLaunch) -> Generation {
         launch.hub.pool.clone(),
         launch.hub.owner_session().storage_key(),
     )));
+    // The owner's secretary: reminders, watches, scheduled jobs, the morning brief and the away
+    // digest, reading the calendars connected with `ferryx-cli calendar connect`.
+    {
+        let pool = launch.hub.pool.clone();
+        let home = launch.hub.owner_session().storage_key();
+        let phraser = mhc_supervisor.as_ref().map(|runtime| {
+            Arc::new(ferryx_hub::secretary::brief::ModelPhraser(Arc::new(runtime.model())))
+                as Arc<dyn ferryx_hub::secretary::brief::BriefPhraser>
+        });
+        tasks.push(tokio::spawn(async move {
+            match crate::ipc::run_blocking(|| Ok(crate::cli::calendar::open_registry())).await {
+                Ok(Ok(registry)) => ferryx_hub::secretary::install(ferryx_hub::secretary::Deps {
+                    calendar: Some(Arc::new(registry)),
+                    phraser,
+                    ..ferryx_hub::secretary::Deps::default()
+                }),
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "calendar registry was not opened; the secretary runs without calendars");
+                    ferryx_hub::secretary::install(ferryx_hub::secretary::Deps {
+                        phraser,
+                        ..ferryx_hub::secretary::Deps::default()
+                    });
+                }
+                Err(error) => tracing::warn!(%error, "calendar registry open did not run"),
+            }
+            ferryx_hub::secretary::runner::serve(pool, Some(home)).await;
+        }));
+    }
     tasks.push(tokio::spawn(ferryx_hub::retention::serve(launch.hub.pool.clone())));
     // T7: hourly supervisor measurement rollup (see docs/supervisor/measurements.md).
     tasks.push(tokio::spawn(ferryx_hub::supervisor::measurements::serve(
@@ -9207,7 +9292,12 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let pool = ferryx_hub::storage::memory().await.unwrap();
+        // A file database, opened as the hub opens it. Ending a generation drops its queries in
+        // flight, and the pool may replace the connection they ran on; an in-memory database
+        // lives only in that one connection, so its replacement would be empty and the next
+        // generation's poll would fail on missing tables instead of polling.
+        let dir = tempfile::tempdir().unwrap();
+        let pool = ferryx_hub::storage::connect(&dir.path().join("hub.db")).await.unwrap();
         let (launch, _) = test_launch(pool, HubConfig::default(), &CountingEffects::new());
         let no_token = TelegramSetup { token: false, owner: Some("4242".into()) };
         assert!(telegram_connector(&launch, &no_token).is_none(), "no token, no poller");
@@ -9225,7 +9315,12 @@ mod tests {
             let running = Generation { tasks: vec![poller], mhc_supervisor: None };
             let bot = tokio::time::timeout(std::time::Duration::from_secs(30), polled.recv())
                 .await
-                .unwrap_or_else(|_| panic!("generation {generation} never polled"))
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "generation {generation} never polled: {:?}",
+                        ferryx_hub::chat::telegram::connector_status()
+                    )
+                })
                 .expect("the stand-in is serving");
             assert_eq!(bot, format!("bot{TOKEN}"));
             assert!(polled.try_recv().is_err(), "generation {generation} polls with more than one poller");

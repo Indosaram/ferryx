@@ -30,9 +30,9 @@ struct FixedStates(Mutex<(Backend, AgentState)>);
 
 #[async_trait]
 impl LaneStates for FixedStates {
-    async fn read(&self, lanes: &[LaneRef]) -> HashMap<String, (Backend, AgentState)> {
+    async fn read(&self, lanes: &[LaneRef]) -> HashMap<String, LaneReading> {
         let state = *self.0.lock().unwrap();
-        lanes.iter().map(|lane| (lane.key.clone(), state)).collect()
+        lanes.iter().map(|lane| (lane.key.clone(), state.into())).collect()
     }
 }
 
@@ -87,12 +87,7 @@ async fn rig(backend: Backend, state: AgentState) -> Rig {
     let clock = Arc::new(FakeClock(AtomicI64::new(T0)));
     let states = Arc::new(FixedStates(Mutex::new((backend, state))));
     let effects = Arc::new(Recorded::default());
-    let oversight = Oversight {
-        pool: pool.clone(),
-        clock: clock.clone(),
-        states: states.clone(),
-        effects: effects.clone(),
-    };
+    let oversight = Oversight::new(pool.clone(), clock.clone(), states.clone(), effects.clone());
     Rig { pool, clock, states, effects, oversight }
 }
 
@@ -384,10 +379,10 @@ struct CountingStates {
 
 #[async_trait::async_trait]
 impl LaneStates for CountingStates {
-    async fn read(&self, lanes: &[LaneRef]) -> HashMap<String, (Backend, AgentState)> {
+    async fn read(&self, lanes: &[LaneRef]) -> HashMap<String, LaneReading> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let value = *self.state.lock().unwrap();
-        lanes.iter().map(|lane| (lane.key.clone(), value)).collect()
+        lanes.iter().map(|lane| (lane.key.clone(), value.into())).collect()
     }
 }
 
@@ -408,12 +403,7 @@ async fn steady_state_oversight_ticks_write_zero_wal_bytes_and_skip_empty_fleet_
         state: Mutex::new((Backend::MhcPane, AgentState::Working)),
     });
     let effects = Arc::new(Recorded::default());
-    let oversight = Oversight {
-        pool: pool.clone(),
-        clock: clock.clone(),
-        states: states.clone(),
-        effects,
-    };
+    let oversight = Oversight::new(pool.clone(), clock.clone(), states.clone(), effects);
 
     // With zero open lanes, tick skips fleet state reads completely.
     assert_eq!(oversight.tick().await.unwrap(), None);

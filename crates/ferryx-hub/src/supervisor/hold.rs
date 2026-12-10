@@ -110,14 +110,18 @@ pub async fn confirm(
 }
 
 /// Host-qualified bindings prevent one host's held pane from blocking a different host.
+/// Only a binding whose lane is still open holds: an ended lane (the lifecycle authority) never
+/// holds its old pane, whatever its goal's scheduling state says.
 pub async fn session_held(pool: &SqlitePool, session: &SessionRef) -> crate::error::Result<bool> {
-    let bound: bool = sqlx::query_scalar(
+    let bound: bool = sqlx::query_scalar(&format!(
         "SELECT EXISTS(SELECT 1 FROM supervisor_execution_bindings b
          JOIN supervisor_goals g ON g.goal_id = b.goal_id
+         JOIN lanes l ON l.key = g.lane_key AND l.status NOT IN {ended}
          WHERE b.host_id = ? AND b.provider_session_id = ?
            AND (g.run_state = 'paused' OR EXISTS(SELECT 1 FROM lane_pauses p
                 WHERE p.lane_key = g.lane_key AND p.resumed_at IS NULL)))",
-    )
+        ended = crate::lanes::view::ENDED_SQL
+    ))
     .bind(session.host_id())
     .bind(session.backend_session_id())
     .fetch_one(pool)
@@ -143,9 +147,14 @@ pub async fn session_held(pool: &SqlitePool, session: &SessionRef) -> crate::err
 }
 
 pub async fn lane_held(pool: &SqlitePool, lane: &str) -> crate::error::Result<bool> {
-    Ok(crate::lanes::pause::is_paused(pool, lane).await? || sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM supervisor_goals WHERE lane_key = ? AND run_state = 'paused')",
-    ).bind(lane).fetch_one(pool).await?)
+    // `paused` is a scheduling sub-state of the goal; whether the lane is still open at all is
+    // the lane's own status.
+    Ok(crate::lanes::pause::is_paused(pool, lane).await? || sqlx::query_scalar::<_, bool>(&format!(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_goals g JOIN lanes l ON l.key = g.lane_key
+          WHERE g.lane_key = ? AND g.run_state = 'paused' AND l.status NOT IN {}
+        )",
+        crate::lanes::view::ENDED_SQL
+    )).bind(lane).fetch_one(pool).await?)
 }
 
 /// Release only explicitly held lanes in a Slack thread; each release resets its quiet clock

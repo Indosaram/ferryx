@@ -230,6 +230,7 @@ async fn path_bearing_report_child() {
         state: "idle".into(),
         agent: Some("omo".into()),
         detail: None,
+        model: None,
         provider_session: Some(crate::daemon::protocol::AgentProviderSession {
             launcher: Some(crate::daemon::protocol::AgentLauncher::Mhc),
             key: crate::daemon::protocol::AgentProviderSessionKey::SessionId,
@@ -302,6 +303,7 @@ async fn path_bearing_report_on_a_non_mhc_owner_is_refused() {
         state: "idle".into(),
         agent: Some("omo".into()),
         detail: None,
+        model: None,
         provider_session: Some(crate::daemon::protocol::AgentProviderSession {
             launcher: Some(crate::daemon::protocol::AgentLauncher::Mhc),
             key: crate::daemon::protocol::AgentProviderSessionKey::SessionId,

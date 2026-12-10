@@ -8,8 +8,6 @@
 //!   handed to the owner, and where that hand-off is withdrawn once the session is healthy.
 //! - [`LoopRetry`]: how a goal-loop lane that was waiting on a failed worker is retried.
 //! - [`RecoveryDeps`]: every collaborator the scheduler needs, as trait objects.
-//! - [`fresh_lines`]: the terminal output that appeared between two tail snapshots.
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -121,60 +119,4 @@ pub struct RecoveryDeps {
     pub clock: Arc<dyn Clock>,
     pub pause: Arc<dyn PauseGate>,
     pub escalations: Arc<dyn RecoveryEscalations>,
-}
-
-/// The lines of `after` that `before` did not already contain, in the order of `after`.
-/// Lines are compared as a multiset: a line that occurs twice in `after` and once in `before`
-/// is reported once.
-pub fn fresh_lines(before: &str, after: &str) -> Vec<String> {
-    let mut seen: HashMap<&str, usize> = HashMap::new();
-    for line in before.lines() {
-        *seen.entry(line).or_insert(0) += 1;
-    }
-    let mut fresh = Vec::new();
-    for line in after.lines() {
-        match seen.get_mut(line) {
-            Some(count) if *count > 0 => *count -= 1,
-            _ => fresh.push(line.to_owned()),
-        }
-    }
-    fresh
-}
-
-#[cfg(test)]
-mod fresh_tests {
-    use super::fresh_lines;
-
-    #[test]
-    fn identical_snapshots_have_nothing_fresh() {
-        assert!(fresh_lines("a\nb\n", "a\nb\n").is_empty());
-        assert!(fresh_lines("", "").is_empty());
-    }
-
-    #[test]
-    fn everything_is_fresh_after_an_empty_snapshot() {
-        assert_eq!(fresh_lines("", "a\nb\n"), vec!["a".to_owned(), "b".to_owned()]);
-    }
-
-    #[test]
-    fn new_lines_keep_the_order_of_after() {
-        assert_eq!(
-            fresh_lines("a\nc\n", "a\nb\nc\nd\n"),
-            vec!["b".to_owned(), "d".to_owned()]
-        );
-    }
-
-    #[test]
-    fn repeated_lines_are_compared_as_a_multiset() {
-        assert_eq!(
-            fresh_lines("ok\n", "ok\nok\nok\n"),
-            vec!["ok".to_owned(), "ok".to_owned()]
-        );
-        assert!(fresh_lines("ok\nok\n", "ok\n").is_empty());
-    }
-
-    #[test]
-    fn scrolled_off_lines_are_not_reported() {
-        assert_eq!(fresh_lines("a\nb\nc\n", "b\nc\nd\n"), vec!["d".to_owned()]);
-    }
 }
