@@ -497,3 +497,31 @@ describe('captured linux sampler output', () => {
     expect(parsePsCpuTime(fixture('linux-ps-time.txt'))).toBe(0);
   });
 });
+
+// Captured on a real macOS host (maho-mac, arm64) by the todo 2 payload: an idle `bun` process read
+// with the exact commands the darwin sampler runs.
+describe('captured darwin sampler output', () => {
+  const fixture = (name) => readFileSync(path.join(import.meta.dir, 'fixtures', name), 'utf8');
+  const meta = JSON.parse(fixture('darwin-meta.json'));
+
+  test('footprint -p: phys_footprint from the header line', () => {
+    expect(parseMacFootprint(fixture('darwin-footprint.txt'))).toBe(4273 * 1024);
+  });
+
+  test('ps -M: one line per thread under the header', () => {
+    expect(parsePsThreadCount(fixture('darwin-ps-M.txt'))).toBe(meta.threads);
+  });
+
+  test('ps -o time=', () => {
+    expect(parsePsCpuTime(fixture('darwin-ps-time.txt'))).toBeCloseTo(0.01, 6);
+  });
+
+  test('top -stats pid,idlew,csw: cumulative csw per sample, one second apart on top\'s clock', () => {
+    const samples = parseTopStream(fixture('darwin-top.txt'), meta.pid);
+    expect(samples.map((sample) => sample.csw)).toEqual([113, 117, 119]);
+    expect(samples.map((sample) => sample.idlew)).toEqual([0, 0, 0]);
+    expect(samples[1].at - samples[0].at).toBe(1000);
+    expect(samples[2].at - samples[1].at).toBe(1000);
+    expect(parseTopStream(fixture('darwin-top.txt'), meta.pid + 1)).toEqual([]);
+  });
+});
