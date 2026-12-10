@@ -308,8 +308,11 @@ pub struct MhcProfileConfig {
     /// Provider/model of conversation sessions (the owner's own conversations). Never changed
     /// at runtime; `None` leaves the engine default.
     pub conversation_model: Option<(String, String)>,
-    /// Provider/model of every other role: owner ingest, decision and convergence. Never
-    /// changed at runtime; `None` leaves the engine default.
+    /// Provider/model of every other role (owner ingest, decision and convergence) only when
+    /// the operator set `FERRYX_HUB_MHC_BACKGROUND_PROVIDER` + `FERRYX_HUB_MHC_BACKGROUND_MODEL`
+    /// explicitly. `None` (the default) runs those roles on [`Self::conversation_model`]: owner
+    /// decision 2026-12-10, every supervisor role runs on the high-capability model. Never
+    /// changed at runtime.
     pub background_model: Option<(String, String)>,
     pub thinking_level: Option<String>,
     /// Tool names withheld from every supervisor session, [`DEFAULT_EFFECT_TOOLS`] included.
@@ -493,13 +496,16 @@ impl MhcProfileConfig {
         Some(config)
     }
 
-    /// Resolves the model of each role from `lookup` (trimmed, non-empty values). Conversation:
-    /// `FERRYX_HUB_MHC_PROVIDER` + `FERRYX_HUB_MHC_MODEL`, else `OMON_DEFAULT_MODEL`. Owner
-    /// ingest, decision and convergence: `FERRYX_HUB_MHC_BACKGROUND_PROVIDER` +
-    /// `FERRYX_HUB_MHC_BACKGROUND_MODEL`, else `OMON_BACKGROUND_MODEL`
-    /// ([`crate::model_policy::background_model`]). Each explicit pair is both or neither: a
-    /// half-set pair is ignored with a warning and the `OMON_*` model applies. With neither,
-    /// the role runs on the engine default.
+    /// Resolves the model of each role from `lookup` (trimmed, non-empty values). Every role
+    /// runs on the conversation model by default: `FERRYX_HUB_MHC_PROVIDER` +
+    /// `FERRYX_HUB_MHC_MODEL`, else `OMON_DEFAULT_MODEL` (owner decision 2026-12-10; the
+    /// small background model failed every decision turn on 2026-12-09 while the conversation
+    /// model worked). Owner ingest, decision and convergence move to a separate model only
+    /// when `FERRYX_HUB_MHC_BACKGROUND_PROVIDER` + `FERRYX_HUB_MHC_BACKGROUND_MODEL` are both
+    /// set; it is never derived from `OMON_BACKGROUND_MODEL` or `OMON_MODEL_SMALL`, which keep
+    /// governing only cron and other hub-started turns ([`crate::model_policy`]). Each explicit
+    /// pair is both or neither: a half-set pair is ignored with a warning. With no model at
+    /// all, every role runs on the engine default.
     pub fn route_models(&mut self, lookup: &dyn Fn(&str) -> Option<String>) {
         self.conversation_model =
             explicit_pair("FERRYX_HUB_MHC_PROVIDER", "FERRYX_HUB_MHC_MODEL", lookup)
@@ -508,8 +514,7 @@ impl MhcProfileConfig {
             "FERRYX_HUB_MHC_BACKGROUND_PROVIDER",
             "FERRYX_HUB_MHC_BACKGROUND_MODEL",
             lookup,
-        )
-        .or_else(|| split_route("OMON_BACKGROUND_MODEL", lookup));
+        );
     }
 
     /// Adds valid comma-separated tool names; the defaults are never removed.
@@ -838,14 +843,17 @@ impl MhcProfile {
         }
     }
 
-    /// The provider/model a role runs on: conversations on the owner's conversation model,
-    /// every other role on the background model.
+    /// The provider/model a role runs on: conversations on the owner's conversation model;
+    /// every other role on the explicitly configured background model, else on the same
+    /// conversation model ([`MhcProfileConfig::route_models`]).
     pub fn model_for(&self, role: &SessionRole) -> Option<(String, String)> {
         match role {
             SessionRole::Conversation(_) => self.config.conversation_model.clone(),
-            SessionRole::OwnerIngest | SessionRole::Decision(_) | SessionRole::Convergence => {
-                self.config.background_model.clone()
-            }
+            SessionRole::OwnerIngest | SessionRole::Decision(_) | SessionRole::Convergence => self
+                .config
+                .background_model
+                .clone()
+                .or_else(|| self.config.conversation_model.clone()),
         }
     }
 
@@ -1380,20 +1388,27 @@ mod tests {
         assert_eq!(nested.conversation_model, pair("router", "vendor/model-x"));
     }
 
+    /// Owner decision 2026-12-10: `OMON_BACKGROUND_MODEL` (and `OMON_MODEL_SMALL`) never pick
+    /// a supervisor role's model; every role runs on the conversation model unless the
+    /// background pair is set explicitly.
     #[test]
-    fn background_roles_run_on_the_background_model() {
-        let profile = profile(routed(&OWNER_ENV));
+    fn every_role_runs_on_the_conversation_model_by_default() {
+        let mut env = OWNER_ENV.to_vec();
+        env.push(("OMON_MODEL_SMALL", "mahoquot/gpt-6-luna"));
+        let config = routed(&env);
+        assert_eq!(config.background_model, None);
+        let profile = profile(config);
         for role in &BACKGROUND_ROLES {
             assert_eq!(
                 profile.model_for(role),
-                pair("mahoquot", "gpt-6-luna"),
+                pair("mahoquot", "claude-opus-5-5"),
                 "{role:?}"
             );
             let spec = profile.role_spec(role);
-            assert_eq!(spec.model, pair("mahoquot", "gpt-6-luna"), "{role:?}");
+            assert_eq!(spec.model, pair("mahoquot", "claude-opus-5-5"), "{role:?}");
             let command = profile.open_session_command(&spec, "id", None);
             assert_eq!(command["provider"], json!("mahoquot"), "{role:?}");
-            assert_eq!(command["modelId"], json!("gpt-6-luna"), "{role:?}");
+            assert_eq!(command["modelId"], json!("claude-opus-5-5"), "{role:?}");
         }
         let command = profile.open_session_command(&profile.role_spec(&scope()), "id", None);
         assert_eq!(command["provider"], json!("mahoquot"));
@@ -1413,6 +1428,11 @@ mod tests {
             config.conversation_model,
             pair("mahoquot", "claude-opus-5-5")
         );
+        let explicit = profile(config.clone());
+        for role in &BACKGROUND_ROLES {
+            assert_eq!(explicit.model_for(role), pair("judge", "small"), "{role:?}");
+        }
+        assert_eq!(explicit.model_for(&scope()), pair("mahoquot", "claude-opus-5-5"));
 
         env.extend([
             ("FERRYX_HUB_MHC_PROVIDER", "owner"),
@@ -1431,17 +1451,21 @@ mod tests {
             ("FERRYX_HUB_MHC_MODEL", "large"),
         ]);
         let config = routed(&env);
-        assert_eq!(config.background_model, pair("mahoquot", "gpt-6-luna"));
+        assert_eq!(config.background_model, None);
         assert_eq!(
             config.conversation_model,
             pair("mahoquot", "claude-opus-5-5")
         );
+        let profile = profile(config);
+        for role in &BACKGROUND_ROLES {
+            assert_eq!(profile.model_for(role), pair("mahoquot", "claude-opus-5-5"), "{role:?}");
+        }
     }
 
     #[test]
     fn without_any_model_setting_every_role_uses_the_engine_default() {
         let config = routed(&[
-            ("OMON_BACKGROUND_MODEL", "no-slash"),
+            ("OMON_BACKGROUND_MODEL", "mahoquot/gpt-6-luna"),
             ("OMON_DEFAULT_MODEL", " "),
         ]);
         assert_eq!(config.conversation_model, None);

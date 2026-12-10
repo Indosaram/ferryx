@@ -593,6 +593,24 @@ pub async fn status_report_with(
         tracing::warn!(%error, "judge breakers unavailable for hub status");
         Vec::new()
     });
+    // Per-role model health of the supervisor engine, read from its recorded calls. A failing
+    // role is a warning and makes `supervisorHealthy` false; it never changes `healthy`.
+    let roles = crate::supervisor::role_health::roles(pool).await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "supervisor role health unavailable for hub status");
+        Vec::new()
+    });
+    for role in roles.iter().filter(|role| role.failing()) {
+        warnings.push(format!(
+            "{}: supervisor role {} model calls are failing since {} ({} in a row, last {})",
+            crate::supervisor::role_health::ROLE_FAILING,
+            role.role,
+            role.failing_since.as_deref().unwrap_or("-"),
+            role.consecutive_failures,
+            role.last_error.as_deref().unwrap_or("-"),
+        ));
+    }
+    let roles_healthy = !roles.iter().any(crate::supervisor::role_health::RoleHealth::failing);
+    let owner_memory = crate::supervisor::owner_memory::summary(pool).await.ok();
     json!({
         "status": "ok",
         "op": "status",
@@ -602,7 +620,7 @@ pub async fn status_report_with(
         "healthy": problems.is_empty(),
         // The supervisor engine's own health, apart from the hub process above: a degraded
         // engine leaves `healthy` and `--check` alone and is named here.
-        "supervisorHealthy": setup.as_ref().is_none_or(|setup| setup.supervisor_healthy),
+        "supervisorHealthy": roles_healthy && setup.as_ref().is_none_or(|setup| setup.supervisor_healthy),
         "problems": problems,
         "warnings": warnings,
         "http": {"addr": live.http_addr, "bound": live.http_bound},
@@ -646,6 +664,11 @@ pub async fn status_report_with(
         "supervisor_measurements": measurements,
         // Open judge purpose breakers: logged, never sent to the owner chat, so listed here.
         "judgeBreakers": judge_breakers,
+        // Model health per supervisor role (`ok`, `failing`, `idle`), with the last error and
+        // since when; logged once on each transition, never sent to the owner chat.
+        "supervisorRoles": roles,
+        // Hub-side owner memory: rows per kind, queued owner messages and the last digest.
+        "ownerMemory": owner_memory,
         "status_hint": status_hint,
     })
 }
@@ -1063,6 +1086,51 @@ mod tests {
             !watcher.to_string().contains("secret stderr"),
             "watcher stderr is not part of status"
         );
+    }
+
+    /// A supervisor role whose model calls keep failing is named in status with its last
+    /// error and since when, as a warning: `healthy` stays, `supervisorHealthy` does not.
+    #[tokio::test]
+    async fn status_lists_a_failing_supervisor_role_with_its_last_error_and_since_when() {
+        let pool = crate::storage::memory().await.unwrap();
+        let live = LiveHub {
+            running: true,
+            http_addr: "127.0.0.1:9119".into(),
+            http_bound: true,
+            version: "test".into(),
+            ..LiveHub::default()
+        };
+        let quiet = status_report(&pool, &live).await;
+        assert_eq!(quiet["supervisorRoles"][0]["role"], "conversation");
+        assert_eq!(quiet["supervisorRoles"][1]["state"], "idle");
+        assert_eq!(quiet["ownerMemory"]["memories"], 0);
+        for (outcome, at) in [
+            ("ok", "2026-12-09T08:00:00+00:00"),
+            ("MHC_PROVIDER", "2026-12-09T09:00:00+00:00"),
+            ("MHC_PROVIDER", "2026-12-09T09:10:00+00:00"),
+            ("MHC_QUOTA", "2026-12-09T09:20:00+00:00"),
+        ] {
+            sqlx::query(
+                "INSERT INTO supervisor_model_calls(cause, role, prompt_bytes, outcome, ms, created_at)
+                 VALUES('test', 'decision', 1, ?, 1, ?)",
+            )
+            .bind(outcome)
+            .bind(at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let failing = status_report(&pool, &live).await;
+        assert_eq!(failing["healthy"], true, "{failing}");
+        assert_eq!(failing["supervisorHealthy"], false);
+        let decision = &failing["supervisorRoles"][1];
+        assert_eq!(decision["role"], "decision");
+        assert_eq!(decision["state"], "failing");
+        assert_eq!(decision["code"], "SUPERVISOR_ROLE_FAILING");
+        assert_eq!(decision["lastError"], "MHC_QUOTA");
+        assert_eq!(decision["failingSince"], "2026-12-09T09:00:00+00:00");
+        let warnings = failing["warnings"].to_string();
+        assert!(warnings.contains("supervisor role decision model calls are failing since 2026-12-09T09:00:00+00:00"), "{warnings}");
     }
 
     #[tokio::test]

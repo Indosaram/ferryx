@@ -2076,6 +2076,8 @@ impl Inner {
                 {
                     tracing::warn!(%error, "the lead recovery summary was not persisted after compaction");
                 }
+                // A lead compaction is the other moment the owner-message log is digested.
+                crate::supervisor::owner_memory::request_digest(&pool).await;
                 self.set_lead_recovery(summary);
             }
             Err(error) => {
@@ -3066,19 +3068,34 @@ impl MhcSupervisor {
         };
         let cancel = self.inner.cancel.subscribe();
         let epoch = *cancel.borrow();
+        let message = self.with_owner_memory(scope, message).await;
         let cause = crate::usage::current_cause()
             .unwrap_or_else(|| crate::usage::CallCause::new("conversation"));
         crate::usage::with_cause(
             cause,
             self.inner.clone().run(
                 SessionRole::Conversation(scope.clone()),
-                message.to_owned(),
+                message,
                 Lease::Exclusive { _guard: guard },
                 cancel,
                 epoch,
             ),
         )
         .await
+    }
+
+    /// `message` with the hub-side owner memory relevant to it in front
+    /// ([`crate::supervisor::owner_memory::conversation_message`]). The hub's own events (the
+    /// system scope) are not owner messages and carry none; without the hub's pool the message
+    /// is sent as it is.
+    async fn with_owner_memory(&self, scope: &ConversationScope, message: &str) -> String {
+        let pool = self.inner.usage.read().unwrap_or_else(PoisonError::into_inner).clone();
+        match pool {
+            Some(pool) if *scope != crate::supervisor::system_work::system_scope() => {
+                crate::supervisor::owner_memory::conversation_message(&pool, message).await
+            }
+            _ => message.to_owned(),
+        }
     }
 
     /// Sends authenticated owner-authored text to the serialized owner-ingest session, once per

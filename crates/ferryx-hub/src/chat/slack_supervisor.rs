@@ -16,9 +16,10 @@
 //! - The conversation may call the typed work tools. [`SlackWorkTools`] answers them through
 //!   [`admission::handle_message`] with the actor of the Slack turn in flight for that scope,
 //!   never with anything the model supplied.
-//! - Owner learning is forwarded separately: only the owner's own text (no forwarded block,
-//!   no quoted thread root, no attachment contents) goes to the owner-ingest session, once per
-//!   source message. Third-party context reaches the conversation fenced as untrusted.
+//! - Owner learning is recorded separately: only the owner's own text (no forwarded block,
+//!   no quoted thread root, no attachment contents) is appended to the owner-message log, once
+//!   per source message, and learned by the periodic owner-memory digest. Third-party context
+//!   reaches the conversation fenced as untrusted.
 //! - The reply never shows work as accepted unless admission persisted a goal in this turn:
 //!   acknowledgments are rendered from the persisted outcome ([`render_reply`]).
 use std::collections::HashMap;
@@ -1304,22 +1305,20 @@ pub async fn try_handle(
         prepared,
         briefings.as_ref().map(|briefings| briefings.text.as_str()),
     );
-    // Only the owner's own words, without task-only lines, with their provenance; a source
-    // already ingested (a backfill replay) is not sent again.
+    // Only the owner's own words, without task-only lines, with their provenance, appended to
+    // the owner-message log: no engine turn per message (the periodic digest learns them). A
+    // source already queued or ingested (a backfill replay) is not queued again.
     let learn = async {
         if owner_text.is_empty() {
             return;
         }
-        crate::supervisor::memory::ingest_with(
+        crate::supervisor::memory::queue_owner_text(
             pool,
             &routed.principal,
             ChannelProvider::Slack,
             &routed.source_message_id,
             routed.project_id.as_deref(),
             &owner_text,
-            |source, text| async move {
-                conversation.ingest_owner(&source, &text).await.map(|()| false)
-            },
         )
         .await;
     };
@@ -2179,10 +2178,11 @@ mod tests {
             (OWNER, "ready", "D1/7101.000001")
         );
         assert_eq!(
-            fake.ingested(),
+            crate::supervisor::memory::queued_owner_text(&pool).await.unwrap(),
             vec![("slack:D1/7101.000001".to_owned(), WORK.to_owned())],
-            "owner learning is forwarded once, with the owner's own text"
+            "owner learning is queued once, with the owner's own text"
         );
+        assert!(fake.ingested().is_empty(), "no engine turn per owner message");
         let replies = posted(&calls);
         assert_eq!(replies.len(), 1, "{replies:?}");
         assert_eq!(replies[0]["channel"], "D1");
@@ -2222,7 +2222,8 @@ mod tests {
         assert_eq!(handled, None, "the stranger keeps the legacy path");
         assert_eq!(fake.turns(), 0);
         assert!(
-            fake.ingested().is_empty(),
+            fake.ingested().is_empty()
+                && crate::supervisor::memory::queued_owner_text(&pool).await.unwrap().is_empty(),
             "nothing a stranger wrote is learned"
         );
         assert_eq!(goals(&pool).await, 0);
@@ -2909,7 +2910,7 @@ mod tests {
         .await;
         assert!(handled);
         assert_eq!(
-            fake.ingested(),
+            crate::supervisor::memory::queued_owner_text(&pool).await.unwrap(),
             vec![("slack:D5/7601.000001".to_owned(), own.to_owned())],
             "only the owner's own words are learned"
         );
