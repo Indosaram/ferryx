@@ -88,6 +88,16 @@ impl CompressionScheduler {
         }
     }
 
+    /// Starts a pass at `now` without waiting out the idle delay. Used for a pane hidden long
+    /// enough that compressing it no longer competes with rendering or input; the pass then runs
+    /// step by step to completion like any idle pass.
+    pub fn arm_now(&mut self, now: Instant) {
+        if self.supported {
+            self.due_at = Some(now);
+            self.continuing = false;
+        }
+    }
+
     /// Drops any scheduled step until the next activity.
     pub fn disarm(&mut self) {
         self.due_at = None;
@@ -245,6 +255,20 @@ mod tests {
         assert_eq!(scheduler.next_wakeup(next), Some(COMPRESSION_IDLE_DELAY));
         // The restarted wait is a fresh idle period, not a continuation.
         assert!(scheduler.should_step(next + COMPRESSION_IDLE_DELAY, 3));
+    }
+
+    #[test]
+    fn compression_scheduler_arm_now_is_due_at_once_and_respects_unsupported() {
+        let mut scheduler = CompressionScheduler::default();
+        let now = Instant::now();
+        scheduler.arm_now(now);
+        assert!(scheduler.is_due(now), "a hidden-pane pass must not wait out the idle delay");
+        assert_eq!(scheduler.next_wakeup(now), Some(Duration::ZERO));
+
+        assert!(scheduler.should_step(now, 0));
+        scheduler.record(now, CompressionStep::Unsupported);
+        scheduler.arm_now(now);
+        assert_eq!(scheduler.next_wakeup(now), None);
     }
 
     #[test]

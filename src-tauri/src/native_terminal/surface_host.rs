@@ -67,6 +67,11 @@ const RESIZE_REDRAW_ARM_WINDOW: std::time::Duration = std::time::Duration::from_
 /// pane already shows content and a live stream must not look frozen after a resize.
 const RESIZE_REDRAW_ABSORB_MAX: std::time::Duration = std::time::Duration::from_secs(1);
 const OUTPUT_BATCH_MAX: usize = 64;
+/// How long a pane stays hidden (detached from every window: another tab or workspace) before its
+/// session drops the caches that exist only for rendering and compresses its scrollback without
+/// waiting for output to go idle. Its GPU host already went with the detach; a quick tab switch
+/// back within this window finds everything warm.
+const HIDDEN_PANE_RELEASE_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The pump wakes on an idle stream only for timed work: a skipped trailing agent detection, an
 /// armed replay/redraw absorb window, or a due scrollback-compression step. It waits for the
@@ -4850,6 +4855,7 @@ impl NativeTerminalSurfaceHostState {
             pump_generation,
             absorbs_replay_burst,
             redraw_dims,
+            mut detached,
         ) = {
             if token.is_some() && existing_handle.is_none() {
                 attachment.stream_task.abort();
@@ -5186,6 +5192,7 @@ impl NativeTerminalSurfaceHostState {
             let slot = Arc::clone(&session.snapshot_slot);
             let pump_generation = session.pump_generation;
             let absorbs_replay_burst = session.is_remote;
+            let detached = session.detach_sender.subscribe();
             (
                 update_sender,
                 render_coordinator,
@@ -5194,6 +5201,7 @@ impl NativeTerminalSurfaceHostState {
                 pump_generation,
                 absorbs_replay_burst,
                 redraw_dims,
+                detached,
             )
         };
 
@@ -5282,6 +5290,13 @@ impl NativeTerminalSurfaceHostState {
             // the idle-timeout branch below, under the session lock, never while a replay or
             // redraw burst is being absorbed.
             let mut compression = CompressionScheduler::default();
+            // Hidden-pane release: armed by a detach that left the session without a surface,
+            // fired once the pane stayed hidden for HIDDEN_PANE_RELEASE_DELAY. While released, a
+            // finished compression pass frees the render caches again (agent detection rebuilds
+            // them from the screen).
+            let mut detach_watch_open = true;
+            let mut hidden_release_at: Option<tokio::time::Instant> = None;
+            let mut hidden_released = false;
             // A non-output message drained while batching output is handled on the next turn.
             let mut carried: Option<DaemonStreamMessage<'static>> = None;
             loop {
@@ -5355,6 +5370,39 @@ impl NativeTerminalSurfaceHostState {
                         // pages; restart the idle delay the way output does.
                         refresh_deadline = false;
                         compression.mark_activity(std::time::Instant::now());
+                        continue;
+                    }
+                    changed = detached.changed(), if detach_watch_open => {
+                        if changed.is_err() {
+                            detach_watch_open = false;
+                            continue;
+                        }
+                        let hidden = with_session_owned_by(&sessions, &session_id_owned, (pump_generation, &slot), |session| {
+                            !session.surface_attached
+                        })
+                        .unwrap_or(false);
+                        hidden_released = false;
+                        hidden_release_at = hidden.then(|| tokio::time::Instant::now() + HIDDEN_PANE_RELEASE_DELAY);
+                        continue;
+                    }
+                    _ = async {
+                        match hidden_release_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        hidden_release_at = None;
+                        hidden_released = with_session_owned_by(&sessions, &session_id_owned, (pump_generation, &slot), |session| {
+                            if session.surface_attached {
+                                return false;
+                            }
+                            session.terminal.release_render_caches();
+                            true
+                        })
+                        .unwrap_or(false);
+                        if hidden_released {
+                            compression.arm_now(std::time::Instant::now());
+                        }
                         continue;
                     }
                     _ = slot.animation_woken() => {
@@ -5465,6 +5513,9 @@ impl NativeTerminalSurfaceHostState {
                                 let step = compression.run_due_step(now, enabled, &mut sess.terminal);
                                 if matches!(step, Ok(Some(CompressionStep::Complete))) {
                                     trace_compressed_memory(&session_id_owned, &sess.terminal);
+                                    if hidden_released && !sess.surface_attached {
+                                        sess.terminal.release_render_caches();
+                                    }
                                 }
                                 step
                             }) {
@@ -13586,6 +13637,76 @@ mod tests {
             elapsed < crate::ipc::native_terminal::NATIVE_TERMINAL_RECEIPT_TIMEOUT,
             "send_input waited for the blocked main thread: {elapsed:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pane_hidden_past_the_delay_releases_render_caches_and_keeps_its_history() {
+        let state = NativeTerminalSurfaceHostState::default();
+        let session_id = "test-hidden-pane-release";
+        let (_tx, messages) = tokio::sync::mpsc::channel(10);
+        let attachment = DaemonAttachment {
+            session_id: session_id.to_string(),
+            epoch: 1,
+            start_sequence: Some(1),
+            end_sequence: Some(1),
+            gap: None,
+            history: bytes::Bytes::from(
+                (0..200)
+                    .map(|i| format!("hidden history line {i}\r\n"))
+                    .collect::<String>()
+                    .into_bytes(),
+            ),
+            history_segments: Vec::new(),
+            pty_cols: Some(80),
+            pty_rows: Some(24),
+            remote_generation: None,
+            messages,
+            stream_task: tokio::spawn(std::future::pending()),
+        };
+        state
+            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .expect("attach session");
+
+        let selection = {
+            let handle = state.test_session(session_id);
+            let mut session = handle.lock();
+            session.terminal.render_snapshot().expect("render snapshot");
+            session.terminal.select_line_at(2).expect("select a line");
+            let selection = session.terminal.selection_range().expect("selection range");
+            assert!(selection.is_some());
+            selection
+        };
+        let holds_caches =
+            || state.test_session(session_id).lock().terminal.holds_render_handles();
+
+        // A visible pane keeps its caches however long it sits idle.
+        tokio::time::sleep(HIDDEN_PANE_RELEASE_DELAY * 2).await;
+        assert!(holds_caches(), "an attached pane must keep its render caches");
+
+        state.detach_session(session_id);
+        tokio::time::sleep(HIDDEN_PANE_RELEASE_DELAY - std::time::Duration::from_secs(1)).await;
+        assert!(holds_caches(), "a briefly hidden pane keeps its caches for a quick switch back");
+
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert!(!holds_caches(), "a pane hidden past the delay releases its render caches");
+
+        let handle = state.test_session(session_id);
+        let session = handle.lock();
+        assert!(
+            !session
+                .terminal
+                .search_grid("hidden history line 0", false)
+                .expect("search grid")
+                .is_empty(),
+            "the earliest scrollback line must survive the release"
+        );
+        assert_eq!(session.terminal.selection_range().expect("selection range"), selection);
+        let snapshot = session.terminal.render_snapshot().expect("showing the pane renders again");
+        assert!(snapshot.rows > 0);
+        assert!(session.terminal.holds_render_handles());
+        drop(session);
+
+        state.teardown();
     }
 
     #[tokio::test]
