@@ -3573,3 +3573,48 @@ mod lead_sleep {
         generation.abort();
     }
 }
+
+/// A background role whose model's pool reported exhaustion is skipped with a typed
+/// `MODEL_UNAVAILABLE` fault and no prompt until the window ends; the owner's conversation, on
+/// its own model, is not affected.
+#[tokio::test]
+async fn an_exhausted_background_model_is_skipped_without_a_prompt_until_its_window_ends() {
+    let (registry, clock) = crate::model_health::testing::ManualClock::registry(0);
+    crate::model_health::TEST_REGISTRY
+        .scope(registry.clone(), async {
+            let harness = Harness::new("model-breaker", all_capabilities());
+            let mut configured = config();
+            configured.background_model = Some(("anthropic".into(), "claude-test".into()));
+            configured.conversation_model = Some(("other".into(), "other-model".into()));
+            let supervisor = MhcSupervisor::new(
+                harness.profile("/parent", configured),
+                harness.launcher.clone(),
+            );
+            let exhausted = supervisor
+                .decide(r#"PROVIDER_ERROR:503: {"message":"no available accounts for this model"}"#)
+                .await
+                .unwrap_err();
+            assert_eq!(exhausted.code(), "MHC_PROVIDER", "{exhausted:?}");
+            assert!(!registry.is_available("anthropic/claude-test"));
+            let prompts = harness.peer.of_type("prompt").len();
+
+            let skipped = supervisor.decide("USAGE").await.unwrap_err();
+            assert_eq!(skipped.code(), "MODEL_UNAVAILABLE", "{skipped:?}");
+            assert!(skipped.to_string().contains("anthropic/claude-test"), "{skipped}");
+            assert_eq!(
+                supervisor.converge("USAGE").await.unwrap_err().code(),
+                "MODEL_UNAVAILABLE"
+            );
+            assert_eq!(harness.peer.of_type("prompt").len(), prompts, "a skipped role sends nothing");
+
+            let scope = ConversationScope {
+                project_id: None,
+                channel_key: "slack:T1:B1:D1:breaker".to_owned(),
+            };
+            assert_eq!(supervisor.converse(&scope, "USAGE_ROUTED").await.unwrap(), "routed");
+
+            clock.advance(std::time::Duration::from_secs(30 * 60));
+            assert_eq!(supervisor.decide("USAGE").await.unwrap(), "metered");
+        })
+        .await;
+}
