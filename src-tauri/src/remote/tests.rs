@@ -4325,7 +4325,7 @@ async fn test_remote_gateway_legacy_peer_attach_write_output_exit_and_listing() 
                             let out = serde_json::to_string(&DaemonStreamMessage::Output {
                                 session_id: std::borrow::Cow::Borrowed(&legacy_session_for_stream),
                                 sequence: 2,
-                                data: std::borrow::Cow::Borrowed(b"legacy live chunk\n"),
+                                data: bytes::Bytes::from_static(b"legacy live chunk\n"),
                                 metrics_read_unix_micros: None,
                             })
                             .unwrap()
@@ -4665,7 +4665,7 @@ async fn test_headless_handover_workspace_state_selects_live_session_without_des
                             let out = serde_json::to_string(&DaemonStreamMessage::Output {
                                 session_id: std::borrow::Cow::Borrowed(&legacy_session_for_stream),
                                 sequence: 2,
-                                data: std::borrow::Cow::Borrowed(b"legacy handover live chunk\n"),
+                                data: bytes::Bytes::from_static(b"legacy handover live chunk\n"),
                                 metrics_read_unix_micros: None,
                             })
                             .unwrap()

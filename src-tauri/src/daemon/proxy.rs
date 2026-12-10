@@ -644,7 +644,7 @@ impl LegacyPeer {
                             if tx
                                 .send(OutputChunk {
                                     sequence,
-                                    bytes: data.into_owned().into(),
+                                    bytes: std::sync::Arc::from(&data[..]),
                                     metrics_read_unix_micros,
                                     replay_gap: None,
                                 })

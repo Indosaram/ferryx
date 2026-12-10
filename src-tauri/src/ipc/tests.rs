@@ -4276,7 +4276,7 @@ async fn attach_against_mock_daemon(capabilities: Vec<String>) -> (bool, Option<
                         let frame = crate::daemon::protocol::encode_daemon_stream_frame(&DaemonStreamMessage::Output {
                             session_id: std::borrow::Cow::Owned(session_id),
                             sequence: 2,
-                            data: std::borrow::Cow::Borrowed(&b"legacy-bytes"[..]),
+                            data: bytes::Bytes::from_static(b"legacy-bytes"),
                             metrics_read_unix_micros: None,
                         })
                         .unwrap();

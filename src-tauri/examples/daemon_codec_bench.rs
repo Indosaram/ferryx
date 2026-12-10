@@ -37,10 +37,12 @@ fn binary_encode(message: &DaemonStreamMessage<'_>) -> Vec<u8> {
     frame
 }
 
-/// Decodes like the client's stream reader: the payload ends up in an owned buffer.
+/// Decodes like the client's stream reader: the frame lands in a read buffer (the one copy a
+/// socket read makes) and the payload is split off it without another.
 fn binary_decode(frame: &[u8]) -> DaemonStreamMessage<'static> {
-    match decode_binary_stream_frame(frame, SESSION_ID) {
-        Some((DaemonStreamRead::Message(message), used)) if used == frame.len() => message,
+    let mut frames = bytes::BytesMut::from(frame);
+    match decode_binary_stream_frame(&mut frames, SESSION_ID) {
+        Some(DaemonStreamRead::Message(message)) if frames.is_empty() => message,
         _ => panic!("binary frame did not decode"),
     }
 }
@@ -68,7 +70,7 @@ fn benchmark_size(size: usize) -> [Measurement; 4] {
     let message = DaemonStreamMessage::Output {
         session_id: Cow::Borrowed(SESSION_ID),
         sequence: 42,
-        data: Cow::Borrowed(&payload),
+        data: bytes::Bytes::from(payload.clone()),
         metrics_read_unix_micros: None,
     };
 
