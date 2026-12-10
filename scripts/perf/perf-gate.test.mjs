@@ -3,7 +3,9 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import os from 'node:os';
 import path from 'node:path';
 
-import { GuardError, makeLayout, stageSoakDaemon } from '../lib/perf-fixture.mjs';
+import net from 'node:net';
+
+import { GuardError, connectJsonLines, daemonEndpoint, makeLayout, stageSoakDaemon } from '../lib/perf-fixture.mjs';
 import {
   defaultBin,
   guiPanesHeld,
@@ -20,24 +22,26 @@ import {
   workloadShortfall,
 } from './perf-gate.mjs';
 
+const EXE = process.platform === 'win32' ? '.exe' : '';
+
 function fakeBins() {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'perf-gate-test-'));
   for (const name of ['ferryx', 'ferryx-ptykeeper', 'ferryx-remote-helper']) {
-    writeFileSync(path.join(dir, name), '#!/bin/sh\n');
-    chmodSync(path.join(dir, name), 0o755);
+    writeFileSync(path.join(dir, name + EXE), '#!/bin/sh\n');
+    chmodSync(path.join(dir, name + EXE), 0o755);
   }
   return dir;
 }
 
 describe('parseGateArgs', () => {
   const dir = fakeBins();
-  const daemon = path.join(dir, 'ferryx');
+  const daemon = path.join(dir, `ferryx${EXE}`);
 
   test('defaults per scenario and sibling binaries of --daemon-bin', () => {
     const idle = parseGateArgs(['idle', '--daemon-bin', daemon, '--out', '/tmp/o'], {}, 'linux');
     expect(idle).toMatchObject({ scenario: 'idle', sessions: 20, minutes: 10, bytesPerTick: 0, keeper: 'off', maxRegress: 5, gates: 'none', settleS: 10 });
-    expect(idle.keeperBin).toBe(path.join(dir, 'ferryx-ptykeeper'));
-    expect(idle.helperBin).toBe(path.join(dir, 'ferryx-remote-helper'));
+    expect(idle.keeperBin).toBe(path.join(dir, `ferryx-ptykeeper${EXE}`));
+    expect(idle.helperBin).toBe(path.join(dir, `ferryx-remote-helper${EXE}`));
     expect(idle.guiBin).toBe(daemon);
     const busy = parseGateArgs(['busy', '--daemon-bin', daemon, '--out', '/tmp/o', '--sessions', '50'], {}, 'linux');
     expect(busy.bytesPerTick).toBe(12288);
@@ -88,7 +92,7 @@ describe('parseGateArgs', () => {
   });
 
   test('without --daemon-bin the cargo debug dir is used, never PATH', () => {
-    expect(defaultBin('ferryx', { env: { CARGO_TARGET_DIR: '/x/target' } })).toBe(path.join('/x/target', 'debug', `ferryx${process.platform === 'win32' ? '.exe' : ''}`));
+    expect(defaultBin('ferryx', { env: { CARGO_TARGET_DIR: '/x/target' } })).toBe(path.join(path.resolve('/x/target'), 'debug', `ferryx${EXE}`));
   });
 
   test('an incomparable --compare baseline is refused before anything is spawned, exit 2 from the CLI', async () => {
@@ -231,6 +235,56 @@ describe('stageSoakDaemon', () => {
       rmSync(bins, { recursive: true, force: true });
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('daemon endpoints', () => {
+  test('unix uses the sockets; Windows reads the published loopback ports and per-boot tokens', () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'perf-gate-endpoint-'));
+    try {
+      const layout = makeLayout(root);
+      expect(daemonEndpoint(layout, 'data', 'linux')).toEqual({ path: layout.daemonSocket });
+      expect(daemonEndpoint(layout, 'control', 'darwin')).toEqual({ path: layout.controlSocket });
+      mkdirSync(layout.runtime, { recursive: true });
+      expect(daemonEndpoint(layout, 'data', 'win32')).toBeNull();
+      writeFileSync(layout.daemonSocket, '51234');
+      writeFileSync(path.join(layout.runtime, 'daemon.token'), 'data-token\n');
+      writeFileSync(path.join(layout.runtime, 'control.port'), '51235\n');
+      expect(daemonEndpoint(layout, 'control', 'win32')).toBeNull();
+      writeFileSync(path.join(layout.runtime, 'control.token'), 'control-token');
+      expect(daemonEndpoint(layout, 'data', 'win32')).toEqual({ host: '127.0.0.1', port: 51234, token: 'data-token' });
+      expect(daemonEndpoint(layout, 'control', 'win32')).toEqual({ host: '127.0.0.1', port: 51235, token: 'control-token' });
+      writeFileSync(layout.daemonSocket, 'not a port');
+      expect(daemonEndpoint(layout, 'data', 'win32')).toBeNull();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('a token endpoint sends its token on the first frame only', async () => {
+    const lines = [];
+    const server = net.createServer((socket) => {
+      let buffer = '';
+      socket.on('data', (chunk) => {
+        buffer += chunk.toString('utf8');
+        let index;
+        while ((index = buffer.indexOf('\n')) !== -1) {
+          lines.push(JSON.parse(buffer.slice(0, index)));
+          buffer = buffer.slice(index + 1);
+          socket.write('{"type":"ok"}\n');
+        }
+      });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const connection = await connectJsonLines({ host: '127.0.0.1', port: server.address().port, token: 'boot-token' });
+      await connection.call({ type: 'handshake', version: 6 });
+      await connection.call({ type: 'listSessions' });
+      connection.close();
+      expect(lines).toEqual([{ type: 'handshake', version: 6, token: 'boot-token' }, { type: 'listSessions' }]);
+    } finally {
+      server.close();
     }
   });
 });

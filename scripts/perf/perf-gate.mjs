@@ -115,6 +115,7 @@ import {
   assertIsolated,
   connectDaemon,
   connectJsonLines,
+  daemonEndpoint,
   handshakeWith,
   connectKeeper,
   daemonArgv,
@@ -1125,6 +1126,7 @@ async function main(argv = process.argv.slice(2)) {
         pid: daemonEntry.child.pid,
         readStdout: () => daemonEntry.tail,
         isGone: () => daemonEntry.exited,
+        platform,
       });
       connections.push(connected.control, connected.data);
       data = connected.data;
@@ -1151,7 +1153,7 @@ async function main(argv = process.argv.slice(2)) {
         // An attach turns its connection into that one session's output stream (server.rs
         // pump_session_stream), so each session gets its own subscriber, as each GUI pane does.
         for (const sessionId of sessionIds) {
-          const subscriber = await connectJsonLines(layout.daemonSocket, 15_000, 30_000, (frame) => {
+          const subscriber = await connectJsonLines(daemonEndpoint(layout, 'data', platform), 15_000, 30_000, (frame) => {
             if (frame.sessionId !== undefined && frame.sessionId !== sessionId) return;
             if (frame.type === 'output') observed.bytes += Buffer.from(frame.data ?? '', 'base64').length;
             else if (frame.type === 'replayGap' || frame.type === 'gap') observed.gaps += 1;
