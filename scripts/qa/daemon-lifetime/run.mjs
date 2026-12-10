@@ -409,6 +409,24 @@ export function windowsArtifactCopyCommand(guiExecutable, cliExecutable, destRoo
 }
 
 /**
+ * The remote helper assets an installed Windows or Linux app carries next to its executable
+ * (tauri.conf.json bundle.resources maps resources/helpers to helpers). A debug --no-bundle build
+ * does not copy resources, so without this copy runtime_stage finds no assets near the QA GUI, the
+ * staged daemon generation has no helpers dir, and every SSH spawn fails with
+ * CLI_EXECUTABLE_NOT_FOUND (run 20261210t010626z Q11). macOS bundles already hold them.
+ */
+export function helperAssetsCopyCommand(platform, worktree, destRoot) {
+  const source = joinFor(platform, worktree, 'src-tauri', 'resources', 'helpers');
+  const destination = joinFor(platform, destRoot, 'helpers');
+  if (platform !== 'windows') return { command: 'cp', args: ['-R', source, destination] };
+  const literal = (s) => `'${s.replaceAll("'", "''")}'`;
+  return {
+    command: 'powershell.exe',
+    args: ['-NoProfile', '-Command', `$ErrorActionPreference='Stop'; Copy-Item -LiteralPath ${literal(source)} -Destination ${literal(destination)} -Recurse`],
+  };
+}
+
+/**
  * The owner record a release daemon writes: server.rs get_runtime_dir() of a release build
  * (/tmp/ferryx-<uid>, or %LOCALAPPDATA%\Ferryx\runtime with the product's TEMP fallback) + owner.json.
  */
@@ -704,6 +722,7 @@ async function buildVariants({ opts, host, agent, worktree, runId, runDir, local
     else await copy(host.platform === 'windows'
       ? windowsArtifactCopyCommand(fresh.guiExecutable, fresh.cliExecutable, destRoot)
       : { command: 'cp', args: [fresh.guiExecutable, fresh.cliExecutable, destRoot] });
+    if (host.platform !== 'mac') await copy(helperAssetsCopyCommand(host.platform, step.cwd, destRoot));
     const art = host.platform === 'mac'
       ? { name, appPath: joinFor(host.platform, destRoot, path.basename(src)), guiExecutable: macGuiExecutable(joinFor(host.platform, destRoot, path.basename(src))), cliExecutable: joinFor(host.platform, destRoot, path.basename(fresh.cliExecutable)) }
       : { name, appPath: null, guiExecutable: joinFor(host.platform, destRoot, hostPath.basename(fresh.guiExecutable)), cliExecutable: joinFor(host.platform, destRoot, hostPath.basename(fresh.cliExecutable)) };

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SCENARIO_IDS, newSummary, selectScenarios, assertion, settle, block, applyQ00Gate, computeExitCode, validateSummary } from './lib/summary.mjs';
 import { readFileSync } from 'node:fs';
-import { RUNNERS, assertRunnersComplete, parseArgs, artifactPaths, windowsArtifactCopyCommand, selfTestExitCode, SELF_TEST_PATCH, teardownRun, runWithTeardown, prepareSelfTestWorktree, teardownExtras, releaseOwnerFile, releaseContinuity, prepareBaselineDist, recoverAfterScenarioException } from './run.mjs';
+import { RUNNERS, assertRunnersComplete, parseArgs, artifactPaths, windowsArtifactCopyCommand, helperAssetsCopyCommand, selfTestExitCode, SELF_TEST_PATCH, teardownRun, runWithTeardown, prepareSelfTestWorktree, teardownExtras, releaseOwnerFile, releaseContinuity, prepareBaselineDist, recoverAfterScenarioException } from './run.mjs';
 import { hostFor } from './lib/hosts.mjs';
 import { confirmOwner, ownerStartMatches, ownerIdentity, parseStarting, awaitPendingStart, retireOwner, freshOwner, invalidateOwnerState, setAsideHeadCatalog, workspaceCatalogFile, recoverOwnerAfterException, STARTING_WINDOW_MS, seedLocalSession, seedShell, counterCommand, SHELL_READY_TIMEOUT_MS, COUNTER_TIMEOUT_MS, SEED_TEXT_TAIL } from './scenarios/common.mjs';
 import { outputMatches, createOutputRoute } from './lib/agent.mjs';
@@ -253,6 +253,12 @@ test('artifact paths per platform layout', () => {
     command: 'powershell.exe',
     args: ['-NoProfile', '-Command', "$ErrorActionPreference='Stop'; Copy-Item -LiteralPath 'C:\\t\\debug\\ferryx.exe','C:\\t\\debug\\ferryx-cli.exe' -Destination 'C:\\run\\artifacts\\A'; Get-ChildItem -LiteralPath 'C:\\t\\debug' -File -Filter '*.dll' | Copy-Item -Destination 'C:\\run\\artifacts\\A'"],
   });
+  // The install layout's <exe dir>/helpers (bundle.resources resources/helpers -> helpers).
+  assert.deepEqual(helperAssetsCopyCommand('windows', 'C:\\wt', 'C:\\run\\artifacts\\A'), {
+    command: 'powershell.exe',
+    args: ['-NoProfile', '-Command', "$ErrorActionPreference='Stop'; Copy-Item -LiteralPath 'C:\\wt\\src-tauri\\resources\\helpers' -Destination 'C:\\run\\artifacts\\A\\helpers' -Recurse"],
+  });
+  assert.deepEqual(helperAssetsCopyCommand('linux', '/wt', '/run/artifacts/A'), { command: 'cp', args: ['-R', '/wt/src-tauri/resources/helpers', '/run/artifacts/A/helpers'] });
 });
 
 /**
@@ -272,7 +278,7 @@ function ownerWorld({ owner = null, alive = [], starting = null, publish = [], s
       w.calls.push(method);
       switch (method) {
         case 'readFile':
-          if (params.file === `${RT}/owner.json`) return w.owner === null ? null : JSON.stringify({ pid: w.owner, startTime: w.ownerStartTime ?? startOf(w.owner) });
+          if (params.file === `${RT}/owner.json`) return w.owner === null ? null : JSON.stringify({ pid: w.owner, startTime: w.ownerStartTime ?? startOf(w.owner), ...(w.ownerKey ? { generationKey: w.ownerKey } : {}) });
           if (params.file === `${RT}/starting.json`) return w.starting;
           return null;
         case 'probe': return w.alive.has(params.pid) ? { executable: `/qa/${params.pid}`, startTime: String(startOf(params.pid)) } : null;
@@ -282,7 +288,7 @@ function ownerWorld({ owner = null, alive = [], starting = null, publish = [], s
           if (w.killRefused.has(params.pid)) throw Object.assign(new Error(`pid ${params.pid} no longer runs its recorded executable`), { code: 'KILL_REFUSED' });
           w.alive.delete(params.pid);
           return true;
-        case 'controlOpen': return { handle: w.alive.has(w.owner) ? 'ctl' : null };
+        case 'controlOpen': return { handle: w.alive.has(w.owner) && !w.controlUnbound ? 'ctl' : null };
         case 'dataOpen': return { handle: 'data2', handshake: { type: 'handshakeOk' } };
         case 'close': w.closed.push(params.handle); return true;
         case 'call': {
@@ -430,6 +436,18 @@ test('freshOwner with expectKey refuses an owner of another generation (run-9a5d
   assert.equal(stale.ctx.state.conn, undefined, 'no session seeded on the wrong generation');
   const right = withKey('KEY_A');
   assert.equal((await freshOwner(right.ctx, { name: 'A' }, { expectKey: 'KEY_A' })).pid, 9);
+});
+
+test('freshOwner with expectKey reads the generation from owner.json while control is not bound yet (run 20261210t010626z Q08b)', async () => {
+  const unbound = (key) => {
+    const world = ownerWorld({ owner: 1, publish: [{ pid: 9, alive: true }] });
+    world.w.controlUnbound = true;
+    world.w.ownerKey = key;
+    return world;
+  };
+  assert.equal((await freshOwner(unbound('KEY_A').ctx, { name: 'A' }, { expectKey: 'KEY_A' })).pid, 9);
+  await assert.rejects(freshOwner(unbound('KEY_B').ctx, { name: 'A' }, { expectKey: 'KEY_A' }), (e) => e.code === 'OWNER_WRONG_GENERATION' && e.detail.actual === 'KEY_B');
+  await assert.rejects(freshOwner(unbound(null).ctx, { name: 'A' }, { expectKey: 'KEY_A' }), (e) => e.code === 'OWNER_WRONG_GENERATION' && e.detail.actual === null);
 });
 
 test('Q07 removes the B generation job it installed, by its recorded name only', async () => {
