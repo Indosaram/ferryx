@@ -3,8 +3,9 @@
 //!
 //! # Layout
 //!
-//! A raw log is a 64-byte [`Header`] followed by `capacity` data bytes (`capacity` is a power of
-//! two, at least [`MIN_CAPACITY`]). Two backings carry the same layout:
+//! A raw log is a 64-byte [`Header`] followed by `capacity` data bytes (at least
+//! [`MIN_CAPACITY`]). Shared-memory logs use power-of-two capacities; heap logs may use any
+//! record-aligned capacity. Two backings carry the same layout:
 //!
 //! - **Shared memory** ([`RawLog::create_shm`], [`RawLog::open_shm`], Unix only): an anonymous
 //!   `memfd_create` object on Linux/Android, or a `shm_open` object with a short random name that
@@ -268,7 +269,7 @@ pub fn capacity_for(min_bytes: usize) -> usize {
     min_bytes.max(MIN_CAPACITY).next_power_of_two()
 }
 
-fn validate_capacity(capacity: usize) -> Result<(), RawLogError> {
+fn validate_shm_capacity(capacity: usize) -> Result<(), RawLogError> {
     if capacity < MIN_CAPACITY || !capacity.is_power_of_two() || capacity > u32::MAX as usize {
         return Err(RawLogError::InvalidCapacity(capacity));
     }
@@ -756,7 +757,7 @@ impl RawLog {
     /// A fresh shared-memory log with no writer. Send [`Self::shm_fd`] to the peer, then claim.
     #[cfg(unix)]
     pub fn create_shm(capacity: usize) -> Result<Self, RawLogError> {
-        validate_capacity(capacity)?;
+        validate_shm_capacity(capacity)?;
         let fd = shm::create(HEADER_LEN + capacity)?;
         let (base, len) = shm::map(&fd, HEADER_LEN + capacity)?;
         let region = Region {
@@ -796,7 +797,7 @@ impl RawLog {
             return Err(RawLogError::Corrupt("unsupported version"));
         }
         let capacity = h.capacity.load(Ordering::Acquire) as usize;
-        validate_capacity(capacity)?;
+        validate_shm_capacity(capacity)?;
         if HEADER_LEN + capacity > len {
             return Err(RawLogError::Corrupt("capacity exceeds the mapping"));
         }
