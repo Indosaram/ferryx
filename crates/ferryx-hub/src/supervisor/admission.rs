@@ -875,6 +875,18 @@ async fn admit_scoped(
         Ok(None) => {}
         Err(error) => tracing::warn!(%error, "lessons were not injected"),
     }
+    // The owner's standing preferences and facts that bear on this work (advisory, fenced).
+    if let Some(block) = super::owner_memory::context_block(
+        pool,
+        &[&work.title, &work.instruction, source.body],
+        Some(scope.project_id.as_str()),
+        super::owner_memory::CONTEXT_LINES,
+    )
+    .await
+    {
+        instruction.push_str("\n\n");
+        instruction.push_str(&block);
+    }
     let request = AdmitRequest {
         supervisor_id: identity.supervisor_id.clone(),
         owner_principal: identity.owner_principal.clone(),

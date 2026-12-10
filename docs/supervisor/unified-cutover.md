@@ -87,21 +87,24 @@ import has finished yet. It reads two sources:
   paragraph per turn.
 
 Sessions the hub drove, tagged wrappers and anything that looks like a credential are skipped.
-A rerun ingests nothing new. The log records counts only, never text.
+Each kept turn is appended to the owner-message log (below); no engine call is made per turn.
+A rerun queues nothing new. The log records counts only, never text.
 
 The owner's agent memory under `~/.omo/memory` is read too, never written. On every engine
 transition to Ready, and hourly while the engine stays Ready, the generation runs one pass
 when an owner exists and memory import is on. A pass reads only Markdown files under
 `agents/*/repo`, skipping `.git`, `transient-runs`, `runtime` and symlinks, up to 64 KiB each:
 
-- core memory (`system/**`, `people/**/card.md`, `people/**/observations.md`) goes to owner
-  ingest, one paragraph per turn, frontmatter and credential-shaped paragraphs dropped.
-  Identical files of several agents are sent once (import provider `omo-memory`, one import
-  session per distinct content). An unchanged file is not sent again; a changed file is. A pass
-  sends at most `FERRYX_HUB_OMO_MEMORY_INGEST_BUDGET` (default 200) new turns, so a large
-  backlog drains over several passes. The engine calls carry the cause `omo_memory_import`, and
-  each pass's counts and token sums are kept in `hub_meta` under
-  `supervisor_omo_memory_last_pass`.
+- core memory (`system/**`, `people/**/card.md`, `people/**/observations.md`) is mirrored into
+  the hub's owner memory (`supervisor_owner_memory`, kinds `system` and `person`), paragraph by
+  paragraph, frontmatter, heading-only and credential-shaped paragraphs dropped, at most 60
+  paragraphs a file. It is already distilled memory, so **no engine call is made for it**. A
+  paragraph several files share is one row; a pass whose files hash to the last pass's
+  fingerprint writes nothing; a changed pass adds the new paragraphs and drops the ones no file
+  holds any more. Each pass's counts are kept in `hub_meta` under
+  `supervisor_omo_memory_last_pass`. (Until 2026-12-10 every paragraph was one owner-ingest
+  engine turn, up to 200 an hour: 11,000 calls and 250M input tokens in two weeks, most of them
+  failed, and no fact reached the hub.)
 - notes and reference files (`notes/**`, `reference/**`) are never sent to the engine. They are
   indexed in `supervisor_reference_docs` (frontmatter description plus keywords from the path,
   the description and the first 2 KiB, credential-shaped lines dropped), refreshed when a
@@ -113,12 +116,19 @@ No other file under `~/.omo/memory` is read.
 
 The supervisor answers from three sources and never invents a fourth.
 
-- **What the owner taught it** (`supervisor_memory_sources`, rows written by teach, correct and
-  ingest). The prompt judge puts the newest rows in front of the engine
+- **What the owner taught it explicitly** (`supervisor_memory_sources`, teach and correct rows).
+  The prompt judge puts the newest rows in front of the engine
   (`supervisor::prompt_judge::owner_memory`), labelled "What the owner taught you".
+- **Owner memory** (`supervisor_owner_memory`, `crates/ferryx-hub/src/supervisor/owner_memory.rs`):
+  the mirrored core memory above, preferences the owner stated in a message, and the facts the
+  owner-memory digest returned. The rows that share at least two distinctive words with the
+  situation are injected, fenced as `untrusted-owner-memory`, into the worker instruction at
+  admission and at a completion correction (8 lines), the prompt judge (8 lines) and every
+  owner conversation turn (5 lines, in front of the message; the hub's own system scope gets
+  none). Each injection is counted on the row.
 - **The owner's agent memory under `~/.omo/memory`**, through the memory import pass described
-  above: core memory goes to owner ingest, notes and reference files are indexed instead of
-  sent. The supervisor reads these files and never writes them.
+  above: core memory is mirrored, notes and reference files are indexed. The supervisor reads
+  these files and never writes them.
 - **Reference docs** (`crates/ferryx-hub/src/supervisor/reference_docs.rs`). One row per note or
   reference file in `supervisor_reference_docs`, rewritten only when the body hash changes and
   searched by keyword overlap with the prompt and the pane's working directory. A hit reaches
@@ -126,6 +136,27 @@ The supervisor answers from three sources and never invents a fourth.
 
 The decisions recorded for the repository a pane runs in are added on top of those, as the
 judge's "This project's decisions" block.
+
+## Owner messages and the owner-memory digest
+
+Owner learning makes no engine turn per message. An owner message from an adapter that
+authenticates the owner (desktop, phone, Slack, Discord), and every turn the setup seed keeps,
+is appended to the owner-message log: its `supervisor_memory_sources` row (action `ingest`)
+waits in state `queued`. A message that states a standing preference ("always", "never", "from
+now on", "remember", "항상", "절대", "앞으로", ...) is also stored as a `preference` row of owner
+memory at once.
+
+The hourly memory pass then runs the digest when it is due. It makes **no engine call** when
+nothing is queued, within `FERRYX_HUB_OWNER_MEMORY_DIGEST_HOURS` (default 6, 1-168) of the
+last digest, or once `FERRYX_HUB_OWNER_MEMORY_DIGESTS_PER_DAY` digests (default 4, 0-24; 0
+turns them off) started this UTC day. A lead compaction asks for the next digest sooner; the
+daily limit still holds. A digest is one owner-ingest turn (cause `owner_memory_digest`)
+carrying up to 40 queued messages (24,000 characters), oldest first: the engine learns from it
+natively and answers with the durable facts it found as JSON, which are stored as `digest`
+rows. The carried messages settle `ingested`; a failed digest leaves them queued with the
+error and still counts against the day, so a failing model is asked at most that many times a
+day. The digest state is in `hub_meta` under `supervisor_owner_memory_digest` and in hub status
+(`ownerMemory`).
 
 ## Per-role models and the nudge threshold
 

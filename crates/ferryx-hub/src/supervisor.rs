@@ -4114,6 +4114,8 @@ pub mod measurements;
 pub mod memory;
 pub mod obligations;
 pub mod memory_import;
+pub mod owner_memory;
+pub mod role_health;
 pub mod project_memory;
 pub mod prompt_judge;
 pub mod questions;

@@ -457,14 +457,14 @@ pub(super) async fn auto_setup(
         crate::remote::server::agent_control_service::publish_supervisor_changed(&state, json!({ "setup": "cutover" }));
     };
     let seed = || {
-        let (engine, pool, state, home) = (engine.clone(), pool.clone(), std::sync::Arc::clone(&state), home.clone());
+        let (pool, state, home) = (pool.clone(), std::sync::Arc::clone(&state), home.clone());
         let seeded = std::sync::Arc::clone(&seeded);
         async move {
             use std::sync::atomic::Ordering;
             if !seeded.load(Ordering::SeqCst) {
                 // Seeded only once an import ran or had already finished; a skip (no owner
                 // or memory import off at that moment) leaves it to the next Ready or setup run.
-                seeded.store(seed_if_wanted(&engine, &pool, &state, home).await, Ordering::SeqCst);
+                seeded.store(seed_if_wanted(&pool, &state, home).await, Ordering::SeqCst);
             }
         }
     };
@@ -510,7 +510,6 @@ async fn cut_over_on_ready<C, R, Fut>(
 /// session reader. Returns whether seeding is settled: an import ran, or one had already
 /// finished with that reader.
 async fn seed_if_wanted(
-    engine: &ferryx_hub::meta::mhc_supervisor::MhcSupervisor,
     pool: &ferryx_hub::goals::SqlitePool,
     state: &RemoteGatewayState,
     home: PathBuf,
@@ -533,8 +532,7 @@ async fn seed_if_wanted(
     let (Some(owner), true) = (status.owner, status.memory_import.enabled) else {
         return false;
     };
-    let memory: std::sync::Arc<dyn ferryx_hub::meta::mhc_supervisor::OwnerMemory> = std::sync::Arc::new(engine.clone());
-    match super::seed::seed_owner_memory(pool, memory, &owner.owner_principal, home).await {
+    match super::seed::seed_owner_memory(pool, &owner.owner_principal, home).await {
         Ok(_) => {
             crate::remote::server::agent_control_service::publish_supervisor_changed(
                 state,
@@ -698,7 +696,7 @@ pub async fn supervisor_setup_run(
     if answer["cutOver"] == true {
         crate::remote::server::agent_control_service::publish_supervisor_changed(state, json!({ "setup": "cutover" }));
     }
-    if let (Some(engine), true) = (installed, answer["seedDue"] == true) {
+    if let (Some(_), true) = (installed, answer["seedDue"] == true) {
         // The engine was already Ready, so its generation's task saw no new Ready: seed here,
         // off the request path (once; a finished import makes this a no-op). It joins the
         // running generation's tasks, so a lease stand-down or `hub stop` ends it; with no
@@ -708,7 +706,7 @@ pub async fn supervisor_setup_run(
                 let state = std::sync::Arc::clone(state);
                 let pool = pool.clone();
                 let task = tokio::spawn(async move {
-                    seed_if_wanted(&engine, &pool, &state, super::home_dir()).await;
+                    seed_if_wanted(&pool, &state, super::home_dir()).await;
                 });
                 HUB_TASKS.track(&task);
                 generation.tasks.push(task);

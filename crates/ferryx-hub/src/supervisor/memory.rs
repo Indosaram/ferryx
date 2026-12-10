@@ -10,9 +10,13 @@
 //!   never a host path, so it applies in every worktree and on every host of the project.
 //! - `forget` closes a receipt with `memory_forget`; mhc records the suppression, so replaying
 //!   an old transcript never teaches the item again.
-//! - Owner-authored channel text goes to the serialized owner-ingest session ([`ingest`]),
-//!   without its task-only lines ([`split_task_only`]) and never with quoted, forwarded, worker
-//!   or supervisor text: callers pass only what the authenticated owner wrote.
+//! - Owner-authored channel text is appended to the durable owner-message log
+//!   ([`queue_owner_text`], state [`super::owner_memory::QUEUED`]) without its task-only lines
+//!   ([`split_task_only`]) and never with quoted, forwarded, worker or supervisor text: callers
+//!   pass only what the authenticated owner wrote. No engine turn is made per message: the log
+//!   is learned in batches by [`super::owner_memory::digest_if_due`], and a stated standing
+//!   preference is stored in owner memory at once. [`ingest`] still sends one text directly
+//!   (an explicit, single learning request).
 //! - A task-only exception is task context for one goal: it is appended to that goal's
 //!   instruction and never reaches learning.
 use std::sync::Arc;
@@ -582,6 +586,93 @@ where
     }
 }
 
+/// Appends authenticated owner-authored text to the owner-message log for the next digest,
+/// once per source message, with its provenance: no engine call. Task-only lines are removed
+/// first and nothing is queued when nothing learnable is left. A source already queued or
+/// ingested is a duplicate and changes nothing, so replaying an old message never re-teaches
+/// it; a source whose earlier ingest failed is queued again. Text that states a standing
+/// preference ([`super::owner_memory::is_preference`]) is also stored in owner memory now.
+pub async fn queue_owner_text(
+    pool: &SqlitePool,
+    principal: &str,
+    adapter: ChannelProvider,
+    source_message_id: &str,
+    project_id: Option<&str>,
+    owner_text: &str,
+) -> Value {
+    let (learnable, once) = split_task_only(owner_text);
+    if learnable.is_empty() {
+        return json!({"state": "skipped", "taskOnlyLines": once.len()});
+    }
+    let identity = match owner(pool, principal).await {
+        Ok(identity) => identity,
+        Err(failure) => return json!({"state": "refused", "code": failure.code}),
+    };
+    let repo = match project_id {
+        Some(project) => project_identity(pool, &identity, project).await.ok(),
+        None => None,
+    };
+    let learnable = scoped_text(&learnable, repo.as_deref());
+    let source_id = format!("{adapter}:{source_message_id}");
+    if let Err(failure) = provenance(
+        pool,
+        Provenance {
+            source_id: &source_id,
+            identity: &identity,
+            adapter,
+            source_message_id,
+            action: "ingest",
+            project_id,
+            body: &learnable,
+            target: None,
+        },
+    )
+    .await
+    {
+        return json!({"state": "refused", "code": failure.code});
+    }
+    let state: Option<String> =
+        sqlx::query_scalar("SELECT state FROM supervisor_memory_sources WHERE source_id = ?")
+            .bind(&source_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    if matches!(state.as_deref(), Some("ingested") | Some(super::owner_memory::QUEUED)) {
+        return json!({"state": state, "sourceId": source_id, "duplicate": true, "taskOnlyLines": once.len()});
+    }
+    if let Err(failure) = settle(pool, &source_id, None, super::owner_memory::QUEUED, None).await {
+        return json!({"state": "failed", "sourceId": source_id, "code": failure.code});
+    }
+    let mut preference = false;
+    if super::owner_memory::is_preference(&learnable) {
+        let item = super::owner_memory::NewMemory {
+            kind: super::owner_memory::MemoryKind::Preference,
+            text: &learnable,
+            source: super::owner_memory::SOURCE_OWNER,
+            source_ref: &source_id,
+            project_id,
+        };
+        match super::owner_memory::remember(pool, item).await {
+            Ok(_) => preference = true,
+            Err(error) => tracing::warn!(%error, "an owner preference was not stored"),
+        }
+    }
+    json!({"state": super::owner_memory::QUEUED, "sourceId": source_id, "duplicate": false,
+        "preference": preference, "taskOnlyLines": once.len()})
+}
+
+/// The queued owner-message log, oldest first: `(source id, body)`.
+pub async fn queued_owner_text(pool: &SqlitePool) -> Result<Vec<(String, String)>, RequestFailure> {
+    Ok(sqlx::query_as(
+        "SELECT source_id, body FROM supervisor_memory_sources
+          WHERE action = 'ingest' AND state = ? ORDER BY created_at, rowid",
+    )
+    .bind(super::owner_memory::QUEUED)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Whether text that arrived through `adapter` may teach. Only adapters that authenticate the
 /// owner outside every worker pane learn: the desktop app, a paired phone, and the Slack and
 /// Discord owner bindings. MCP and the CLI are reachable from inside a worker's terminal, so
@@ -599,8 +690,9 @@ pub fn learns_from(adapter: ChannelProvider) -> bool {
 
 /// Queues owner learning of one accepted request's owner text (a message, a submitted
 /// request, a correction) and returns its receipt for the caller's answer: `queued` with the
-/// source id, or `notLearned` with why. The engine turn runs in its own task, so the owner's
-/// request never waits on learning; the provenance row records what happened.
+/// source id, or `notLearned` with why. The text is appended to the owner-message log
+/// ([`queue_owner_text`]) in its own task, so the owner's request never waits on it; no engine
+/// turn is made for it (the next digest learns it).
 pub fn learn_in_background(
     pool: &SqlitePool,
     context: &RequestContext,
@@ -611,9 +703,6 @@ pub fn learn_in_background(
     if !learns_from(context.adapter) {
         return json!({"state": "notLearned", "reason": "adapter_not_owner_authenticated"});
     }
-    let Some(memory) = context.memory.clone() else {
-        return json!({"state": "notLearned", "reason": "memory_unavailable"});
-    };
     let (learnable, once) = split_task_only(owner_text);
     if learnable.is_empty() {
         return json!({"state": "notLearned", "reason": "task_only", "taskOnlyLines": once.len()});
@@ -625,27 +714,19 @@ pub fn learn_in_background(
     let project = project_id.map(str::to_owned);
     let text = owner_text.to_owned();
     tokio::spawn(async move {
-        ingest(
-            &pool,
-            memory.as_ref(),
-            &principal,
-            adapter,
-            &source,
-            project.as_deref(),
-            &text,
-        )
-        .await;
+        queue_owner_text(&pool, &principal, adapter, &source, project.as_deref(), &text).await;
     });
     json!({"state": "queued", "sourceId": format!("{adapter}:{request_id}"), "taskOnlyLines": once.len()})
 }
 
-/// The text the owner taught, newest first, limited to `limit` rows: what was sent to learning
-/// (`teach`, `correct`, `ingest`). This is the provenance read of the memory schema; nothing
-/// outside `memory.rs` reads its columns.
+/// The text the owner taught explicitly, newest first, limited to `limit` rows (`teach`,
+/// `correct`). Ingested owner messages are not taught text: what they teach reaches decisions
+/// through owner memory ([`super::owner_memory::context_block`]). This is the provenance read of
+/// the memory schema; nothing outside `memory.rs` reads its columns.
 pub async fn taught_text(pool: &SqlitePool, limit: i64) -> Result<Vec<String>, RequestFailure> {
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT body FROM supervisor_memory_sources
-          WHERE action IN ('teach','correct','ingest')
+          WHERE action IN ('teach','correct')
           ORDER BY created_at DESC, rowid DESC LIMIT ?",
     )
     .bind(limit)

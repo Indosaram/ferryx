@@ -641,6 +641,18 @@ impl CompletionDriver {
             instruction.push_str(&block);
             injected_lessons = ids;
         }
+        // What the owner told the supervisor before, relevant to this correction (advisory).
+        if let Some(block) = super::owner_memory::context_block(
+            &self.pool,
+            &[&asked],
+            Some(goal.project_id.as_str()),
+            super::owner_memory::CONTEXT_LINES,
+        )
+        .await
+        {
+            instruction.push_str("\n\n");
+            instruction.push_str(&block);
+        }
         let mut tx = self.pool.begin_write().await?;
         let now = require_goal(&mut tx, &goal.goal_id).await?;
         if check_revision(&now, goal.revision).is_err() || now.run_state != RunState::Verifying {
